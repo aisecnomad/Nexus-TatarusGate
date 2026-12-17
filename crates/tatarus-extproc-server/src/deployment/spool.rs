@@ -1,15 +1,18 @@
 //! Durable local receipt spool integration (`RS1`, `OBS-058..064`, `DEP-162..164`).
 //!
 //! Wires [`tatarus_receipt_spool::Recorder`] into [`super::Deployment`] for:
-//! - lock-free high-impact backpressure admission at Gate 5 (`admit_high_impact`),
-//!   refusing high-impact calls with `503` + `Retry-After` when the spool reaches
-//!   90% fill, stops, or the unsettled-receipt table is saturated;
+//! - admission backpressure before a call is dispatched, refusing the call
+//!   with `503` and `Retry-After` when the durable spool reaches its critical
+//!   high-water (90%), stops, or the unsettled-receipt table reaches 90% of
+//!   its bound;
 //! - strictly monotonic, non-blocking receipt recording (`OBS-058`, `OBS-060`)
 //!   with keyed HMAC-SHA256 argument digests so raw arguments never enter the
 //!   receipt body.
 //!
 //! The pending table never drops an unsettled receipt to make room. A full
 //! table or a poisoned lock fails the call closed and counts the fault.
+//! Settlement removes the pending entry under the lock before recording, so
+//! a response and an orphan cleanup cannot both record the same call.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -30,6 +33,10 @@ use super::DeploymentError;
 /// Upper bound on concurrent unsettled operations tracked for Gate 8 / orphan
 /// receipt settlement so malformed or abandoned streams cannot exhaust memory.
 const MAX_PENDING_RECEIPTS: usize = 16_384;
+
+/// Pending entries at or above this count refuse a new dispatch. The
+/// remainder of the table is headroom for calls already in flight.
+const PENDING_HIGH_WATER_PERCENT: usize = 90;
 
 /// Why evidence was not recorded. Callers must refuse the call or withhold
 /// the response; they must not continue as if the receipt existed.
@@ -158,19 +165,20 @@ impl ReceiptSpoolGate {
         );
     }
 
-    /// Lock-free high-impact admission check (`OBS-062`, `DEP-164`).
+    /// Whether a new call may be dispatched (`OBS-062`, `DEP-164`).
     ///
-    /// A saturated pending table or a poisoned lock refuses the call even
-    /// when the durable spool still has capacity.
+    /// Takes the pending lock to read the table's length. A pending table at
+    /// its high-water, a poisoned lock, or a durable spool at its critical
+    /// high-water, stopped, or failed refuses the call before dispatch.
     #[must_use]
-    pub(crate) fn admit_high_impact(&self) -> Admission {
+    pub(crate) fn admit_for_dispatch(&self) -> Admission {
         if self.failed.load(Ordering::SeqCst) {
             return Admission::Refuse {
                 retry_after_secs: 1,
             };
         }
         if let Ok(pending) = self.pending.lock() {
-            if pending.len() >= MAX_PENDING_RECEIPTS {
+            if pending_at_high_water(pending.len()) {
                 return Admission::Refuse {
                     retry_after_secs: 1,
                 };
@@ -181,7 +189,7 @@ impl ReceiptSpoolGate {
                 retry_after_secs: 1,
             };
         }
-        self.admission.admit_high_impact()
+        self.admission.admit_backpressure()
     }
 
     /// Retains receipt metadata for an allowed operation until either Gate 8
@@ -215,29 +223,30 @@ impl ReceiptSpoolGate {
 
     /// Records the settled `ReceiptDecision::Allow` receipt for `operation`.
     ///
-    /// The pending entry is removed only after the spool accepts the receipt.
-    /// A missing entry (already settled, or never tracked) is not an error.
+    /// The pending entry is removed under the lock before the spool is asked,
+    /// so a concurrent settlement cannot record the same call. A missing
+    /// entry (already taken, or never tracked) is not an error. If recording
+    /// fails, the entry is put back when it is still absent.
     ///
     /// # Errors
-    /// [`SpoolFault::Poisoned`] or [`SpoolFault::Rejected`]. On rejection the
-    /// metadata stays pending so a later settlement can try again.
+    /// [`SpoolFault::Poisoned`] or [`SpoolFault::Rejected`].
     pub(crate) fn record_settled(
         &self,
         operation: &OperationId,
         outcome: Outcome,
         timestamp: UnixMillis,
     ) -> Result<(), SpoolFault> {
-        let context = {
-            let pending = self.pending.lock().map_err(|_| {
+        let receipt = {
+            let mut pending = self.pending.lock().map_err(|_| {
                 self.note(SpoolFault::Poisoned);
                 SpoolFault::Poisoned
             })?;
-            pending.get(operation).cloned()
+            pending.remove(operation)
         };
-        let Some(receipt) = context else {
+        let Some(receipt) = receipt else {
             return Ok(());
         };
-        self.record(&SpoolRecordInput {
+        let recorded = self.record(&SpoolRecordInput {
             timestamp,
             trace_id: &receipt.trace_id,
             txn: &receipt.txn,
@@ -252,12 +261,15 @@ impl ReceiptSpoolGate {
             refusal_reason: None,
             operation_id: Some(operation.clone()),
             dispatch_outcome: Some(outcome),
-        })?;
-        let mut pending = self.pending.lock().map_err(|_| {
-            self.note(SpoolFault::Poisoned);
-            SpoolFault::Poisoned
-        })?;
-        pending.remove(operation);
+        });
+        if let Err(fault) = recorded {
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.entry(operation.clone()).or_insert(receipt);
+            } else {
+                self.note(SpoolFault::Poisoned);
+            }
+            return Err(fault);
+        }
         Ok(())
     }
 
@@ -330,12 +342,16 @@ impl ReceiptSpoolGate {
     }
 }
 
+fn pending_at_high_water(len: usize) -> bool {
+    len.saturating_mul(100) >= MAX_PENDING_RECEIPTS.saturating_mul(PENDING_HIGH_WATER_PERCENT)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use tatarus_audit_ledger::NodeInstanceId;
-    use tatarus_core::{Clock, SpiffeId, SystemClock};
+    use tatarus_core::{Clock, Outcome, SpiffeId, SystemClock};
     use tatarus_crypto::aead::SealingKey;
     use tatarus_crypto::{Secret, SignatureAlgorithm, SigningKey};
     use tatarus_receipt_spool::{
@@ -382,7 +398,7 @@ mod tests {
         }
     }
 
-    fn gate() -> ReceiptSpoolGate {
+    fn open_gate() -> (ReceiptSpoolGate, Spool) {
         let dir = tempfile::tempdir().expect("tempdir");
         let stream = NodeInstanceId::new(
             SpiffeId::parse("spiffe://acme.internal/ns/tatarus/sa/gateway").expect("node"),
@@ -403,7 +419,12 @@ mod tests {
         // Keep the directory alive for the spool threads by leaking the tempdir
         // for the process lifetime of this test. The spool opens files inside it.
         std::mem::forget(dir);
-        ReceiptSpoolGate::new(spool.recorder(), stream, 1).expect("gate")
+        let gate = ReceiptSpoolGate::new(spool.recorder(), stream, 1).expect("gate");
+        (gate, spool)
+    }
+
+    fn gate() -> ReceiptSpoolGate {
+        open_gate().0
     }
 
     #[test]
@@ -427,11 +448,66 @@ mod tests {
         );
         assert_eq!(gate.saturated_faults(), 1);
         assert_eq!(
-            gate.admit_high_impact(),
+            gate.admit_for_dispatch(),
             Admission::Refuse {
                 retry_after_secs: 1
             }
         );
+    }
+
+    #[test]
+    fn admission_refuses_at_the_pending_high_water_before_the_table_is_full() {
+        let gate = gate();
+        let mut admitted = 0usize;
+        loop {
+            let id = operation(u128::try_from(admitted).expect("n").saturating_add(1));
+            if pending_at_high_water(admitted) {
+                break;
+            }
+            gate.track_pending(id, context())
+                .expect("below the high-water");
+            admitted = admitted.saturating_add(1);
+        }
+        assert!(admitted < MAX_PENDING_RECEIPTS);
+        assert_eq!(
+            gate.admit_for_dispatch(),
+            Admission::Refuse {
+                retry_after_secs: 1
+            }
+        );
+        assert_eq!(gate.saturated_faults(), 0);
+    }
+
+    #[test]
+    fn concurrent_settlement_records_the_call_once() {
+        let (gate, spool) = open_gate();
+        let gate = Arc::new(gate);
+        let operation = operation(9);
+        gate.track_pending(operation.clone(), context())
+            .expect("tracked");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let spawn = |gate: Arc<ReceiptSpoolGate>, barrier: Arc<std::sync::Barrier>| {
+            let operation = operation.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                gate.record_settled(&operation, Outcome::Committed, SystemClock.now())
+            })
+        };
+        let first = spawn(Arc::clone(&gate), Arc::clone(&barrier));
+        let second = spawn(gate.clone(), barrier);
+        assert!(first.join().expect("first").is_ok());
+        assert!(second.join().expect("second").is_ok());
+        let started = std::time::Instant::now();
+        while spool.status().receipts != 1 {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "the call must be recorded once"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!gate.contains_pending(&operation));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(spool.status().receipts, 1);
     }
 
     #[test]
@@ -451,7 +527,7 @@ mod tests {
         assert_eq!(settled, Err(SpoolFault::Poisoned));
         assert!(gate.poisoned_faults() >= 1);
         assert_eq!(
-            gate.admit_high_impact(),
+            gate.admit_for_dispatch(),
             Admission::Refuse {
                 retry_after_secs: 1
             }

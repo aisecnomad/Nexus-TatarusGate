@@ -6,8 +6,6 @@
 //! let a call through.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -394,42 +392,17 @@ pub fn attach_gates<X: ExchangeSource>(
 }
 
 fn read_file(path: &Path) -> Result<File, SecurityAdapterError> {
-    let metadata = fs::metadata(path).map_err(|error| {
-        SecurityAdapterError::Io(format!("cannot read {}: {error}", path.display()))
-    })?;
-    if !metadata.is_file() {
-        return Err(SecurityAdapterError::Io(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
-    }
-    let mode = metadata.permissions().mode() & 0o077;
-    if mode != 0 {
-        return Err(SecurityAdapterError::Io(format!(
-            "{} is writable by group or others",
-            path.display()
-        )));
-    }
-    let bytes = fs::read(path).map_err(|error| {
-        SecurityAdapterError::Io(format!("cannot read {}: {error}", path.display()))
-    })?;
+    let bytes = crate::files::read_private(path, crate::files::MAX_SMALL_FILE_BYTES)
+        .map_err(|error| SecurityAdapterError::Io(error.to_string()))?;
     serde_json::from_slice(&bytes).map_err(|error| SecurityAdapterError::Parse(error.to_string()))
 }
 
 fn read_sealing_key(path: &Path) -> Result<SealingKey, SecurityAdapterError> {
-    let metadata = fs::metadata(path).map_err(|error| {
-        SecurityAdapterError::Io(format!("sealing key {}: {error}", path.display()))
-    })?;
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(SecurityAdapterError::Io(format!(
-            "sealing key {} is readable by group or others",
-            path.display()
-        )));
-    }
-    let bytes = fs::read(path).map_err(|error| {
-        SecurityAdapterError::Io(format!("sealing key {}: {error}", path.display()))
-    })?;
-    let secret = Secret::<32>::from_slice(&bytes).ok_or_else(|| {
+    // `read_seed` opens the descriptor with `O_NOFOLLOW`, checks the owner,
+    // mode, and length on that descriptor, and wipes the seed when it drops.
+    let seed = crate::files::read_seed(path)
+        .map_err(|error| SecurityAdapterError::Io(format!("sealing key: {error}")))?;
+    let secret = Secret::<32>::from_slice(seed.as_ref()).ok_or_else(|| {
         SecurityAdapterError::Refused("the receipt spool sealing key must be 32 bytes".to_owned())
     })?;
     SealingKey::new(&secret)

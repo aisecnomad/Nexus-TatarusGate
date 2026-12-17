@@ -19,8 +19,12 @@ use common::deployment::{
 use common::envoy::{
     Harness, check_request, request_body, request_headers, response_body, response_headers, tag_of,
 };
-use tatarus_audit_ledger::{NodeInstanceId, ReceiptDecision, ReceiptEnvelopePayload};
-use tatarus_core::{BackendName, Clock, Namespace, Outcome, Reason, RouteId, SpiffeId, Subject};
+use tatarus_audit_ledger::chain::RUNTIME_RECEIPT_SCHEMA;
+use tatarus_audit_ledger::{NodeInstanceId, ReceiptBody, ReceiptDecision, ReceiptEnvelopePayload};
+use tatarus_core::{
+    BackendName, Clock, EnforcementMode, Namespace, Outcome, Reason, RouteId, Sha256Digest,
+    SpiffeId, Subject, ToolName, TraceId, Txn, UnixMillis,
+};
 use tatarus_crypto::aead::SealingKey;
 use tatarus_crypto::{Secret, SignatureAlgorithm, SigningKey};
 use tatarus_extproc_server::deployment::{
@@ -30,7 +34,7 @@ use tatarus_extproc_server::proto::{
     Mutation, ProcessingResponse, Response as EnvoyResponse, response_status,
 };
 use tatarus_receipt_spool::{
-    LedgerLink, LinkError, NoObserver, Position, Spool, SpoolConfig, Spooled,
+    FillLevel, LedgerLink, LinkError, NoObserver, Position, Spool, SpoolConfig, Spooled,
 };
 use tatarus_relationship::{
     MAX_CACHE_ENTRIES, MAX_CACHE_TTL, RecordRef, Relation, RelationshipAdapter,
@@ -119,6 +123,31 @@ fn continued_response_headers(response: ProcessingResponse) {
         panic!("not a response-headers reply: {response:?}");
     };
     assert_eq!(h.response.unwrap().status, response_status::CONTINUE);
+}
+
+fn released_marked(response: ProcessingResponse) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
+    let Some(EnvoyResponse::ResponseBody(b)) = response.response else {
+        panic!("expected ResponseBody release, got {response:?}");
+    };
+    let common = b.response.unwrap();
+    assert_eq!(common.status, response_status::CONTINUE_AND_REPLACE);
+    let Mutation::Body(body) = common.body_mutation.unwrap().mutation.unwrap() else {
+        panic!("not a body replacement");
+    };
+    let set = common
+        .header_mutation
+        .map(|headers| {
+            headers
+                .set_headers
+                .iter()
+                .map(|option| {
+                    let header = option.header.as_ref().unwrap();
+                    (header.key.clone(), header.bytes().to_vec())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (body, set)
 }
 
 fn released_body(response: ProcessingResponse) -> Vec<u8> {
@@ -564,7 +593,8 @@ async fn receipt_spool_refuses_high_impact_call_with_503_when_spool_stopped() {
     let (status, _) = immediate_status(&stream.next().await.unwrap());
     assert_eq!(status, 503);
 
-    // Non-high-impact read continues cleanly while the spool is down.
+    // A stopped spool cannot hold any receipt, so a read is refused before
+    // it is forwarded rather than answered and then failed after the fact.
     let tag = admit(&mut envoy, &world, &token).await;
     let mut stream = envoy.process().await;
     stream.send(&request_headers(&tag, "/mcp")).await;
@@ -572,11 +602,159 @@ async fn receipt_spool_refuses_high_impact_call_with_503_when_spool_stopped() {
     stream
         .send(&request_body(&tools_call(READ_TOOL, "inv-2026-001", 2)))
         .await;
+    let (status, _) = immediate_status(&stream.next().await.unwrap());
+    assert_eq!(status, 503);
+}
+
+struct HoldingLink;
+
+impl LedgerLink for HoldingLink {
+    fn position(&mut self) -> Result<Position, LinkError> {
+        Ok(Position {
+            receipts: 0,
+            checkpoints: 0,
+        })
+    }
+
+    fn deliver(&mut self, _entries: &[Spooled]) -> Result<(), LinkError> {
+        Err(LinkError::Unavailable)
+    }
+
+    fn close_flushed(&mut self) -> Result<(), LinkError> {
+        Ok(())
+    }
+}
+
+fn filler_receipt(stream: &NodeInstanceId, n: u64, timestamp: UnixMillis) -> ReceiptBody {
+    ReceiptBody {
+        schema: RUNTIME_RECEIPT_SCHEMA.to_owned(),
+        node_id: stream.node_id.clone(),
+        pod_uid: stream.pod_uid.clone(),
+        seq: 0,
+        timestamp,
+        trace_id: TraceId::parse(&format!("{:032x}", n.saturating_add(1))).unwrap(),
+        txn: Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap(),
+        sub: Subject::parse("usr_0123456789abcdef").unwrap(),
+        actor: stream.node_id.clone(),
+        mode: EnforcementMode::Gateway,
+        lower_assurance: false,
+        backend: Some(BackendName::parse("billing").unwrap()),
+        tool: Some(ToolName::parse("read").unwrap()),
+        tool_pin: Some(Sha256Digest::from_bytes([9; 32])),
+        arguments_keyed_hash: Sha256Digest::from_bytes({
+            let mut bytes = [1u8; 32];
+            bytes[0] = u8::try_from(n % 256).unwrap_or(1);
+            bytes
+        }),
+        policy_bundle_version: 1,
+        deciding_rule: None,
+        decision: ReceiptDecision::Allow,
+        refusal_reason: None,
+        operation_id: None,
+        dispatch_outcome: None,
+        minted_jti: None,
+        partition_mode: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_spool_refuses_before_dispatch_and_does_not_503_after_the_effect() {
+    let mut world = World::new();
+    let token = world.credential();
+    let dir = tempfile::tempdir().unwrap();
+    let stream_id = NodeInstanceId {
+        node_id: SpiffeId::parse("spiffe://acme.internal/ns/tatarus/sa/gateway").unwrap(),
+        pod_uid: None,
+    };
+    let config = SpoolConfig::new(dir.path().join("spool-full"), stream_id.clone(), 10);
+    let sealing_key = SealingKey::new(&Secret::<32>::random().unwrap()).unwrap();
+    let signer = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+    let spool = Spool::open(
+        config,
+        sealing_key,
+        signer,
+        world.clock.clone(),
+        Box::new(HoldingLink),
+        Arc::new(NoObserver),
+    )
+    .unwrap();
+    let recorder = spool.recorder();
+    let mut n = 0u64;
+    while spool.status().fill < 8 {
+        recorder
+            .record(filler_receipt(&stream_id, n, world.clock.now()))
+            .unwrap();
+        n += 1;
+    }
+    assert!(spool.status().level < FillLevel::Critical);
+
+    let deployment = Arc::new(
+        world
+            .build_deployment_with(
+                Some(600),
+                world.exchange.clone(),
+                world
+                    .token_service
+                    .published_working_certificates()
+                    .to_vec(),
+            )
+            .with_receipt_spool(spool.recorder(), stream_id.clone(), 1)
+            .unwrap(),
+    );
+    let harness = Harness::start_gateway(
+        deployment,
+        world.take_ca(),
+        world.clock.clone(),
+        |settings| settings,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+
+    // Admitted while the spool still has room. The effect is in flight.
+    let tag = admit(&mut envoy, &world, &token).await;
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.unwrap());
+    stream
+        .send(&request_body(&tools_call(READ_TOOL, "inv-2026-001", 1)))
+        .await;
     let (forwarded, _) = replaced(stream.next().await.unwrap());
     assert_eq!(
         forwarded,
-        canonical_tools_call(READ_TOOL, "inv-2026-001", 2)
+        canonical_tools_call(READ_TOOL, "inv-2026-001", 1)
     );
+
+    while spool.status().fill < spool.status().capacity {
+        recorder
+            .record(filler_receipt(&stream_id, n, world.clock.now()))
+            .unwrap();
+        n += 1;
+    }
+    assert_eq!(spool.status().level, FillLevel::Full);
+
+    stream.send(&response_headers("200")).await;
+    continued_response_headers(stream.next().await.unwrap());
+    stream.send(&response_body(&backend_result(1, false))).await;
+    let (body, headers) = released_marked(stream.next().await.unwrap());
+    assert!(!body.is_empty(), "the committed read must be released");
+    assert!(
+        headers
+            .iter()
+            .any(|(name, value)| name == "x-tatarus-outcome-record" && value == b"unrecorded"),
+        "a post-effect receipt failure is unrecorded, not a retryable 503: {headers:?}"
+    );
+
+    // A new call is refused before dispatch once the spool cannot hold a receipt.
+    let tag = admit(&mut envoy, &world, &token).await;
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.unwrap());
+    stream
+        .send(&request_body(&tools_call(READ_TOOL, "inv-2026-002", 2)))
+        .await;
+    let (status, _) = immediate_status(&stream.next().await.unwrap());
+    assert_eq!(status, 503);
+    let _report = spool.shutdown(Duration::from_secs(2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

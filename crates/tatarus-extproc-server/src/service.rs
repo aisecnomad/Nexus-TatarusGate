@@ -1120,6 +1120,7 @@ impl<G: Gateway> Stream<G> {
         let tag = answered.tag();
         let operation = answered.operation().clone();
         let mut reply = hooks.response_reply(tag, &operation, response);
+        let receipt_unrecorded = hooks.receipt_unrecorded();
         if let ResponseEnd::Trailers(trailers) = &end
             && let Ok(ruling) = &mut reply
             && let ResponseAnswer::Release(released) = &ruling.answer
@@ -1196,7 +1197,7 @@ impl<G: Gateway> Stream<G> {
                 ));
             }
         };
-        self.unrecorded = unrecorded.then_some(operation);
+        self.unrecorded = (unrecorded || receipt_unrecorded).then_some(operation);
         let unrecorded = self.unrecorded.as_ref();
         match ruled {
             Ruled::Deliver(body) => {

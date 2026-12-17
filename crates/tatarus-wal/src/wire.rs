@@ -4,6 +4,16 @@
 //! the strict parser of `tatarus-canon` into a type that denies unknown
 //! members (Architecture specification, record 0015). Nothing in a message
 //! names who is calling: the replica takes that from the TLS session.
+//!
+//! # Rolling upgrade
+//!
+//! [`AppendAck`] and [`HealthReport`] require `access_version` and
+//! `access_digest`, and every message denies unknown fields. Upgrade the
+//! replicas before the writers. A writer of this revision fails closed when
+//! a replica omits the fields. A replica of this revision adds them, and a
+//! writer from before this revision fails closed on the unknown fields.
+//! Drain writers, upgrade every replica, then upgrade the writers. There is
+//! no mixed-version window that keeps serving.
 
 use std::sync::Arc;
 

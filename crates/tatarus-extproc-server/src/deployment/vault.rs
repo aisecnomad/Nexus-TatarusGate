@@ -7,6 +7,7 @@
 //! Envoy's outbound `Authorization` header mutation, never returned to the agent,
 //! and fail closed (`503`) on vault outage or timeout (`DEP-121`).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -167,11 +168,12 @@ struct GatewayProofVerifier<'a> {
     tenant_id: &'a str,
     backend: &'a BackendName,
     request_digest: &'a Sha256Digest,
+    fault: Cell<Option<super::release::ReleaseFault>>,
 }
 
 impl ReleaseProofVerifier for GatewayProofVerifier<'_> {
     fn verify_proof(&self, raw_proof: &str, now: tatarus_core::UnixMillis) -> Option<ReleaseProof> {
-        self.authority.verify_release(
+        match self.authority.verify_release(
             raw_proof,
             ReleaseContext {
                 operation: self.operation,
@@ -181,7 +183,13 @@ impl ReleaseProofVerifier for GatewayProofVerifier<'_> {
                 request_digest: self.request_digest,
             },
             now,
-        )
+        ) {
+            Ok(proof) => Some(proof),
+            Err(fault) => {
+                self.fault.set(Some(fault));
+                None
+            }
+        }
     }
 }
 
@@ -213,8 +221,8 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
         let now = self.clock.now();
         let raw_proof = self
             .releases
-            .proof_for(request.operation)
-            .ok_or(PortFailure::Malformed)?;
+            .proof_status(request.operation, now)
+            .map_err(super::release::exchange_failure)?;
         let verifier = GatewayProofVerifier {
             authority: &self.releases,
             operation: request.operation,
@@ -222,9 +230,13 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
             tenant_id: &self.tenant,
             backend: &backend.name,
             request_digest: request.request_digest,
+            fault: Cell::new(None),
         };
-        let verified_proof = VerifiedReleaseProof::verify(&verifier, &raw_proof, now)
-            .ok_or(PortFailure::Malformed)?;
+        let verified = VerifiedReleaseProof::verify(&verifier, &raw_proof, now);
+        if let Some(fault) = verifier.fault.get() {
+            return Err(super::release::exchange_failure(fault));
+        }
+        let verified_proof = verified.ok_or(PortFailure::Malformed)?;
 
         let release_request = VerifiedCredentialReleaseRequest {
             caller_role: CallerRole::from_authenticated_egress(Some(EnforcementMode::Gateway)),

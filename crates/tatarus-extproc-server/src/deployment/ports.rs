@@ -456,8 +456,7 @@ impl RoutePorts {
             return Self::refuse_with(admitted, refusal);
         }
         if let Some(spool) = &receipt_spool
-            && tool.action_classes().is_high_impact()
-            && let Admission::Refuse { retry_after_secs } = spool.admit_high_impact()
+            && let Admission::Refuse { retry_after_secs } = spool.admit_for_dispatch()
         {
             return Self::refuse_with(
                 admitted,
@@ -747,7 +746,7 @@ impl RoutePorts {
             })
         {
             tracing::error!(%fault, %operation, "vault release grant was not issued");
-            return rejected(self, Reason::DependencyUnavailable);
+            return rejected(self, super::release::admission_reason(fault));
         }
         if let Some(spool) = &receipt_spool
             && let Err(fault) = spool.track_pending(

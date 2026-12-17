@@ -384,7 +384,6 @@ impl Spool {
             dir: Arc::clone(&dir),
             key: Arc::clone(&key),
             signer,
-            signer_id,
             clock: Arc::clone(&clock),
             observer: Arc::clone(&observer),
             commands: received,
@@ -644,9 +643,23 @@ impl Recorder {
     /// while the spool is full, closed or failed.
     #[must_use]
     pub fn admit_high_impact(&self) -> Admission {
+        self.admit_at(FillLevel::Full)
+    }
+
+    /// Whether another receipt can be promised before a call is dispatched.
+    ///
+    /// Refuses at the critical high-water (90% of capacity), and when the
+    /// spool is closed or failed, so admission stops while a receipt can
+    /// still be stored for calls already in flight.
+    #[must_use]
+    pub fn admit_backpressure(&self) -> Admission {
+        self.admit_at(FillLevel::Critical)
+    }
+
+    fn admit_at(&self, refuse_at: FillLevel) -> Admission {
         let open = self.shared.accepting.load(Ordering::SeqCst)
             && !self.shared.failed.load(Ordering::SeqCst);
-        if open && self.shared.level() != FillLevel::Full {
+        if open && self.shared.level() < refuse_at {
             Admission::Admit
         } else {
             Admission::Refuse {

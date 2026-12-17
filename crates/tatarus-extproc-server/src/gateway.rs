@@ -84,6 +84,14 @@ pub trait ResponseHooks: Send + Sync {
         operation: &OperationId,
         response: BackendResponse,
     ) -> Port<ResponseReply<Vec<u8>>>;
+
+    /// The response was released, and its receipt could not be spooled.
+    ///
+    /// The caller still receives the response. The server marks it unrecorded
+    /// so a retry is not invited for an effect that may already have committed.
+    fn receipt_unrecorded(&self) -> bool {
+        false
+    }
 }
 
 /// The backend's response as Envoy buffered it.

@@ -4,15 +4,19 @@
 //! verified subject, the tenant, the backend and the request digest. The
 //! operation id alone is not a proof. A proof is single-use, expires, and is
 //! refused when the grant is revoked or the revocation replica lists the
-//! subject or backend.
+//! subject or backend. Revoking an operation records a tombstone, including
+//! an operation that has no live grant, and a later authorize of that
+//! operation is refused. The revocation oracle is called without holding the
+//! grant lock.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tatarus_core::{BackendName, Clock, OperationId, Sha256Digest, Subject, UnixMillis};
+use tatarus_core::{BackendName, Clock, OperationId, Reason, Sha256Digest, Subject, UnixMillis};
 use tatarus_crypto::{HmacKey, Secret, constant_time_eq, hmac_sha256_fields};
+use tatarus_pep::PortFailure;
 use tatarus_vault::{DelegationTokenProof, ReleaseProof};
 
 use super::DeploymentError;
@@ -46,6 +50,54 @@ pub enum ReleaseFault {
     /// The backend is not one of the vault routes.
     #[error("the backend is not vault-brokered")]
     NotVault,
+    /// The proof's lifetime has ended.
+    #[error("vault release proof has expired")]
+    Expired,
+    /// The proof was already presented.
+    #[error("vault release proof was already used")]
+    Consumed,
+    /// The proof does not match a live grant.
+    #[error("vault release proof does not match a grant")]
+    Unbound,
+}
+
+/// The admission reason for a grant that was not issued.
+///
+/// A revoked subject is a permanent refusal. An outage, a full table, a
+/// poisoned lock, or a failure to draw a nonce is retryable.
+#[must_use]
+pub(crate) fn admission_reason(fault: ReleaseFault) -> Reason {
+    match fault {
+        ReleaseFault::Revoked => Reason::Revoked,
+        ReleaseFault::RevocationUnavailable
+        | ReleaseFault::Saturated
+        | ReleaseFault::Poisoned
+        | ReleaseFault::Randomness => Reason::DependencyUnavailable,
+        ReleaseFault::NotVault
+        | ReleaseFault::Expired
+        | ReleaseFault::Consumed
+        | ReleaseFault::Unbound => Reason::PolicyError,
+    }
+}
+
+/// The exchange failure for a proof that was not released.
+///
+/// A revoked subject is a refusal (`Malformed`, which the exchange reports as
+/// 403). An expired proof is a deadline. A used proof, a revocation outage, a
+/// poisoned lock, a full table, or a missing nonce is unavailable.
+#[must_use]
+pub(crate) fn exchange_failure(fault: ReleaseFault) -> PortFailure {
+    match fault {
+        ReleaseFault::Revoked | ReleaseFault::NotVault | ReleaseFault::Unbound => {
+            PortFailure::Malformed
+        }
+        ReleaseFault::Expired => PortFailure::DeadlineExceeded,
+        ReleaseFault::Consumed
+        | ReleaseFault::RevocationUnavailable
+        | ReleaseFault::Saturated
+        | ReleaseFault::Poisoned
+        | ReleaseFault::Randomness => PortFailure::Unavailable,
+    }
 }
 
 /// Facts the Engine has already allowed, which a release proof must match.
@@ -101,13 +153,20 @@ pub struct GatewayReleaseAuthority {
     /// Tenant named by the vault routes this authority releases for.
     tenant_id: String,
     backends: BTreeSet<BackendName>,
-    grants: Mutex<BTreeMap<OperationId, Issued>>,
+    grants: Mutex<GrantState>,
     oracle: Mutex<Option<ReleaseOracle>>,
+}
+
+struct GrantState {
+    live: BTreeMap<OperationId, Issued>,
+    /// Operations that must not be authorized again, including ones revoked
+    /// before a grant existed. Bounded by [`MAX_GRANTS`].
+    revoked: BTreeSet<OperationId>,
 }
 
 impl fmt::Debug for GatewayReleaseAuthority {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let grants = self.grants.lock().map(|grants| grants.len()).ok();
+        let grants = self.grants.lock().map(|grants| grants.live.len()).ok();
         f.debug_struct("GatewayReleaseAuthority")
             .field("grants", &grants)
             .finish_non_exhaustive()
@@ -129,7 +188,10 @@ impl GatewayReleaseAuthority {
             clock,
             tenant_id: tenant_id.into(),
             backends: backends.into_iter().collect(),
-            grants: Mutex::new(BTreeMap::new()),
+            grants: Mutex::new(GrantState {
+                live: BTreeMap::new(),
+                revoked: BTreeSet::new(),
+            }),
             oracle: Mutex::new(None),
         })
     }
@@ -164,13 +226,23 @@ impl GatewayReleaseAuthority {
 
     /// Marks `operation` revoked. A later presentation of its proof is refused.
     ///
+    /// An unknown operation is recorded in the tombstone set, so a grant
+    /// issued later for it cannot succeed. The set is bounded: a revoke that
+    /// cannot be recorded fails closed.
+    ///
     /// # Errors
-    /// [`ReleaseFault::Poisoned`] when the grant lock is poisoned. An unknown
-    /// operation is recorded as revoked so a proof issued later for it cannot
-    /// succeed either.
+    /// [`ReleaseFault::Poisoned`] when the grant lock is poisoned.
+    /// [`ReleaseFault::Saturated`] when the tombstone set is full and this
+    /// operation is not already recorded.
     pub fn revoke(&self, operation: &OperationId) -> Result<(), ReleaseFault> {
         let mut grants = self.grants.lock().map_err(|_| ReleaseFault::Poisoned)?;
-        if let Some(issued) = grants.get_mut(operation) {
+        if !grants.revoked.contains(operation) {
+            if grants.revoked.len() >= MAX_GRANTS {
+                return Err(ReleaseFault::Saturated);
+            }
+            grants.revoked.insert(operation.clone());
+        }
+        if let Some(issued) = grants.live.get_mut(operation) {
             issued.revoked = true;
         }
         Ok(())
@@ -184,6 +256,9 @@ impl GatewayReleaseAuthority {
     pub fn authorize(&self, grant: ReleaseGrant) -> Result<String, ReleaseFault> {
         if !self.covers(&grant.backend) {
             return Err(ReleaseFault::NotVault);
+        }
+        if self.tombstoned(&grant.operation)? {
+            return Err(ReleaseFault::Revoked);
         }
         if self.revoked_now(&grant.subject, &grant.backend)? {
             return Err(ReleaseFault::Revoked);
@@ -205,11 +280,16 @@ impl GatewayReleaseAuthority {
         });
         let token = format!("v1.{}.{}", hex_encode(&nonce), hex_encode(&mac));
         let mut grants = self.grants.lock().map_err(|_| ReleaseFault::Poisoned)?;
-        grants.retain(|_, issued| issued.expires_at.0 > now.0 && !issued.consumed);
-        if grants.len() >= MAX_GRANTS && !grants.contains_key(&grant.operation) {
+        if grants.revoked.contains(&grant.operation) {
+            return Err(ReleaseFault::Revoked);
+        }
+        grants
+            .live
+            .retain(|_, issued| issued.expires_at.0 > now.0 && !issued.consumed);
+        if grants.live.len() >= MAX_GRANTS && !grants.live.contains_key(&grant.operation) {
             return Err(ReleaseFault::Saturated);
         }
-        grants.insert(
+        grants.live.insert(
             grant.operation,
             Issued {
                 subject: grant.subject,
@@ -227,39 +307,69 @@ impl GatewayReleaseAuthority {
         Ok(token)
     }
 
-    /// The proof token issued for `operation`, if it is still live.
-    #[must_use]
-    pub fn proof_for(&self, operation: &OperationId) -> Option<String> {
-        let grants = self.grants.lock().ok()?;
-        let issued = grants.get(operation)?;
-        if issued.revoked || issued.consumed || self.clock.now().0 >= issued.expires_at.0 {
-            return None;
+    /// The live proof token for `operation`, or why it cannot be presented.
+    ///
+    /// # Errors
+    /// A missing, revoked, expired, consumed, or unreadable grant.
+    pub fn proof_status(
+        &self,
+        operation: &OperationId,
+        now: UnixMillis,
+    ) -> Result<String, ReleaseFault> {
+        let grants = self.grants.lock().map_err(|_| ReleaseFault::Poisoned)?;
+        if grants.revoked.contains(operation) {
+            return Err(ReleaseFault::Revoked);
         }
-        Some(issued.token.clone())
+        let Some(issued) = grants.live.get(operation) else {
+            return Err(ReleaseFault::Unbound);
+        };
+        if issued.revoked {
+            return Err(ReleaseFault::Revoked);
+        }
+        if issued.consumed {
+            return Err(ReleaseFault::Consumed);
+        }
+        if now.0 >= issued.expires_at.0 {
+            return Err(ReleaseFault::Expired);
+        }
+        Ok(issued.token.clone())
     }
 
     /// Checks `raw_proof` against `context` and consumes it on success.
     ///
-    /// Returns `None` for a forged proof, a replay, a revoked grant, an
-    /// expired proof, a binding mismatch, or an oracle that cannot answer.
-    #[must_use]
+    /// # Errors
+    /// A forged proof, a replay, a revoked or expired grant, a binding
+    /// mismatch, a poisoned lock, or an oracle that cannot answer.
     pub fn verify_release(
         &self,
         raw_proof: &str,
         context: ReleaseContext<'_>,
         now: UnixMillis,
-    ) -> Option<ReleaseProof> {
-        let mut grants = self.grants.lock().ok()?;
-        let issued = grants.get_mut(context.operation)?;
-        if issued.consumed || issued.revoked || now.0 >= issued.expires_at.0 {
-            return None;
+    ) -> Result<ReleaseProof, ReleaseFault> {
+        let mut grants = self.grants.lock().map_err(|_| ReleaseFault::Poisoned)?;
+        if grants.revoked.contains(context.operation) {
+            return Err(ReleaseFault::Revoked);
+        }
+        let Some(issued) = grants.live.get_mut(context.operation) else {
+            return Err(ReleaseFault::Unbound);
+        };
+        if issued.revoked {
+            return Err(ReleaseFault::Revoked);
+        }
+        if issued.consumed {
+            return Err(ReleaseFault::Consumed);
+        }
+        if now.0 >= issued.expires_at.0 {
+            return Err(ReleaseFault::Expired);
         }
         if !constant_time_eq(issued.token.as_bytes(), raw_proof.as_bytes()) {
-            return None;
+            return Err(ReleaseFault::Unbound);
         }
-        let (nonce, mac) = parse_token(raw_proof)?;
+        let Some((nonce, mac)) = parse_token(raw_proof) else {
+            return Err(ReleaseFault::Unbound);
+        };
         if nonce != issued.nonce || !constant_time_eq(&mac, &issued.mac) {
-            return None;
+            return Err(ReleaseFault::Unbound);
         }
         let expected = self.mac(&MacParts {
             operation: context.operation,
@@ -271,14 +381,14 @@ impl GatewayReleaseAuthority {
             nonce: &issued.nonce,
         });
         if !constant_time_eq(&expected, &issued.mac) {
-            return None;
+            return Err(ReleaseFault::Unbound);
         }
         if issued.subject != *context.subject
             || issued.tenant_id != context.tenant_id
             || issued.backend != *context.backend
             || issued.request_digest != *context.request_digest
         {
-            return None;
+            return Err(ReleaseFault::Unbound);
         }
         // Claim the proof before asking the replica so two exchanges cannot
         // both pass. A revoked or unanswered oracle leaves it consumed.
@@ -288,31 +398,44 @@ impl GatewayReleaseAuthority {
         let expires_at = issued.expires_at;
         let tenant_id = issued.tenant_id.clone();
         drop(grants);
-        if self.revoked_now(&subject, &backend).ok()? {
-            let mut grants = self.grants.lock().ok()?;
-            if let Some(issued) = grants.get_mut(context.operation) {
-                issued.revoked = true;
+        match self.revoked_now(&subject, &backend) {
+            Ok(true) => {
+                let mut grants = self.grants.lock().map_err(|_| ReleaseFault::Poisoned)?;
+                if grants.revoked.len() < MAX_GRANTS {
+                    grants.revoked.insert(context.operation.clone());
+                }
+                if let Some(issued) = grants.live.get_mut(context.operation) {
+                    issued.revoked = true;
+                }
+                Err(ReleaseFault::Revoked)
             }
-            return None;
+            Ok(false) => {
+                if !tatarus_vault::is_valid_proof_id(context.operation.as_str()) {
+                    return Err(ReleaseFault::Unbound);
+                }
+                Ok(ReleaseProof::DelegationToken(DelegationTokenProof {
+                    token_id: context.operation.to_string(),
+                    subject,
+                    tenant_id,
+                    audience: backend,
+                    expires_at,
+                    revoked: false,
+                    approval_digest: None,
+                }))
+            }
+            Err(fault) => Err(fault),
         }
-        if !tatarus_vault::is_valid_proof_id(context.operation.as_str()) {
-            return None;
-        }
-        Some(ReleaseProof::DelegationToken(DelegationTokenProof {
-            token_id: context.operation.to_string(),
-            subject,
-            tenant_id,
-            audience: backend,
-            expires_at,
-            revoked: false,
-            approval_digest: None,
-        }))
+    }
+
+    fn tombstoned(&self, operation: &OperationId) -> Result<bool, ReleaseFault> {
+        let grants = self.grants.lock().map_err(|_| ReleaseFault::Poisoned)?;
+        Ok(grants.revoked.contains(operation))
     }
 
     fn revoked_now(&self, subject: &Subject, backend: &BackendName) -> Result<bool, ReleaseFault> {
-        let oracle = self.oracle.lock().map_err(|_| ReleaseFault::Poisoned)?;
-        let Some(oracle) = oracle.as_ref() else {
-            return Err(ReleaseFault::RevocationUnavailable);
+        let oracle = {
+            let guard = self.oracle.lock().map_err(|_| ReleaseFault::Poisoned)?;
+            guard.clone().ok_or(ReleaseFault::RevocationUnavailable)?
         };
         oracle(subject, backend).map_err(|_| ReleaseFault::RevocationUnavailable)
     }
@@ -406,7 +529,10 @@ fn hex_val(byte: u8) -> Option<u8> {
 mod tests {
     use std::sync::Arc;
 
-    use tatarus_core::{BackendName, Clock, OperationId, Sha256Digest, Subject, SystemClock};
+    use tatarus_core::{
+        BackendName, Clock, OperationId, Reason, Sha256Digest, Subject, SystemClock,
+    };
+    use tatarus_pep::PortFailure;
 
     use super::*;
 
@@ -447,37 +573,138 @@ mod tests {
         let token = authority.authorize(grant.clone()).expect("issued");
         let now = SystemClock.now();
         let forged = "v1.00112233445566778899aabbccddeeff.00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-        assert!(
+        assert_eq!(
             authority
                 .verify_release(forged, context(&grant), now)
-                .is_none()
+                .expect_err("forged"),
+            ReleaseFault::Unbound
         );
-        assert!(
+        assert_eq!(
             authority
                 .verify_release(grant.operation.as_str(), context(&grant), now)
-                .is_none(),
+                .expect_err("operation id"),
+            ReleaseFault::Unbound,
             "an operation id is not a proof"
         );
         assert!(
             authority
                 .verify_release(&token, context(&grant), now)
-                .is_some()
+                .is_ok()
         );
-        assert!(
+        assert_eq!(
             authority
                 .verify_release(&token, context(&grant), now)
-                .is_none(),
+                .expect_err("replay"),
+            ReleaseFault::Consumed,
             "a consumed proof must not replay"
         );
 
         let again = authority.authorize(grant.clone()).expect("reissued");
         authority.revoke(&grant.operation).expect("revoke");
-        assert!(
+        assert_eq!(
             authority
                 .verify_release(&again, context(&grant), now)
-                .is_none(),
+                .expect_err("revoked"),
+            ReleaseFault::Revoked,
             "a revoked operation must not release"
         );
+        assert_eq!(
+            authority.authorize(grant).expect_err("reauthorized"),
+            ReleaseFault::Revoked,
+            "authorize must not clear a revocation"
+        );
+    }
+
+    #[test]
+    fn revoking_an_unknown_operation_blocks_a_later_grant() {
+        let authority = authority();
+        let grant = grant();
+        authority.revoke(&grant.operation).expect("tombstone");
+        assert_eq!(
+            authority.authorize(grant).expect_err("tombstoned"),
+            ReleaseFault::Revoked
+        );
+    }
+
+    #[test]
+    fn an_expired_proof_is_not_a_malformed_refusal() {
+        let clock = Arc::new(tatarus_core::ManualClock::new(SystemClock.now()));
+        let authority = GatewayReleaseAuthority::new(
+            clock.clone(),
+            "acme",
+            [BackendName::parse("billing").expect("backend")],
+        )
+        .expect("authority");
+        authority.set_oracle(|_, _| Ok(false)).expect("oracle");
+        let grant = grant();
+        authority.authorize(grant.clone()).expect("issued");
+        clock.advance(PROOF_TTL + std::time::Duration::from_secs(1));
+        let now = clock.now();
+        assert_eq!(
+            authority
+                .proof_status(&grant.operation, now)
+                .expect_err("expired"),
+            ReleaseFault::Expired
+        );
+        assert_eq!(
+            exchange_failure(ReleaseFault::Expired),
+            PortFailure::DeadlineExceeded
+        );
+    }
+
+    #[test]
+    fn each_release_fault_maps_to_one_admission_and_exchange_class() {
+        let cases = [
+            (
+                ReleaseFault::Revoked,
+                Reason::Revoked,
+                PortFailure::Malformed,
+            ),
+            (
+                ReleaseFault::RevocationUnavailable,
+                Reason::DependencyUnavailable,
+                PortFailure::Unavailable,
+            ),
+            (
+                ReleaseFault::Saturated,
+                Reason::DependencyUnavailable,
+                PortFailure::Unavailable,
+            ),
+            (
+                ReleaseFault::Poisoned,
+                Reason::DependencyUnavailable,
+                PortFailure::Unavailable,
+            ),
+            (
+                ReleaseFault::Randomness,
+                Reason::DependencyUnavailable,
+                PortFailure::Unavailable,
+            ),
+            (
+                ReleaseFault::NotVault,
+                Reason::PolicyError,
+                PortFailure::Malformed,
+            ),
+            (
+                ReleaseFault::Expired,
+                Reason::PolicyError,
+                PortFailure::DeadlineExceeded,
+            ),
+            (
+                ReleaseFault::Consumed,
+                Reason::PolicyError,
+                PortFailure::Unavailable,
+            ),
+            (
+                ReleaseFault::Unbound,
+                Reason::PolicyError,
+                PortFailure::Malformed,
+            ),
+        ];
+        for (fault, reason, failure) in cases {
+            assert_eq!(admission_reason(fault), reason, "{fault:?}");
+            assert_eq!(exchange_failure(fault), failure, "{fault:?}");
+        }
     }
 
     #[test]

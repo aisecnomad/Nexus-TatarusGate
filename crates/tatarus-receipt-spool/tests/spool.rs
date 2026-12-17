@@ -15,11 +15,55 @@ use common::{Alerts, HeldSigner, Ledger, Node, PATIENCE, T0, record_many, spool_
 use tatarus_audit_ledger::CheckpointStatus;
 use tatarus_canon::{Limits, parse_as};
 use tatarus_core::limits::audit::CHECKPOINT_INTERVAL;
-use tatarus_crypto::Signer;
+use tatarus_crypto::{SignatureAlgorithm, Signer, SigningKey};
 use tatarus_receipt_spool::{
-    Admission, FillLevel, LedgerState, NoObserver, RecordError, SpoolAlert, SpoolError, Spooled,
-    read_spool,
+    Admission, FillLevel, LedgerState, NoObserver, RecordError, ReloadableSigner, SpoolAlert,
+    SpoolError, Spooled, read_spool,
 };
+
+/// A signer replaced while the spool runs signs receipts written after the
+/// replacement. Receipts already sealed keep the previous key.
+#[test]
+fn a_rotated_signer_signs_later_receipts_with_the_new_key() {
+    let ledger = Ledger::new();
+    ledger.set_down(true);
+    let node = Node::new(&ledger);
+    let first = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+    let signer = Arc::new(ReloadableSigner::new(Arc::clone(&first) as Arc<dyn Signer>));
+    let spool = node
+        .try_open_with(
+            node.config(32),
+            spool_key(1),
+            signer.clone(),
+            Arc::new(NoObserver),
+        )
+        .unwrap();
+    let recorder = spool.recorder();
+    recorder.record(node.receipt(1)).unwrap();
+    wait_until("the first receipt to be written", || {
+        spool.status().receipts == 1
+    });
+    let second = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+    signer.rotate(Arc::clone(&second) as Arc<dyn Signer>);
+    recorder.record(node.receipt(2)).unwrap();
+    wait_until("the second receipt to be written", || {
+        spool.status().receipts == 2
+    });
+    let spooled = spool.read_spooled().unwrap();
+    let receipts: Vec<_> = spooled
+        .iter()
+        .filter_map(|entry| match entry {
+            Spooled::Receipt(receipt) => Some(receipt),
+            Spooled::Checkpoint(_) => None,
+        })
+        .collect();
+    assert!(
+        receipts.len() >= 2,
+        "both receipts stay while the ledger is down"
+    );
+    assert_eq!(receipts[0].envelope.signatures[0].keyid, first.key_id());
+    assert_eq!(receipts[1].envelope.signatures[0].keyid, second.key_id());
+}
 
 /// `OBS-059`, `DEP-162`: with the ledger reachable, receipts are shipped as
 /// they are written and the spool stays near empty; the ledger verifies every
@@ -320,6 +364,7 @@ fn the_fill_is_reported_at_each_level_and_a_full_spool_refuses() {
     wait_until("6 receipts to be written", || spool.status().receipts == 6);
     assert_eq!(spool.status().level, FillLevel::Normal);
     assert_eq!(recorder.admit_high_impact(), Admission::Admit);
+    assert_eq!(recorder.admit_backpressure(), Admission::Admit);
 
     recorder.record(node.receipt(7)).unwrap();
     wait_until("the warning level", || {
@@ -334,6 +379,7 @@ fn the_fill_is_reported_at_each_level_and_a_full_spool_refuses() {
         }) == 1
     });
     assert_eq!(recorder.admit_high_impact(), Admission::Admit);
+    assert_eq!(recorder.admit_backpressure(), Admission::Admit);
 
     recorder.record(node.receipt(8)).unwrap();
     recorder.record(node.receipt(9)).unwrap();
@@ -349,6 +395,10 @@ fn the_fill_is_reported_at_each_level_and_a_full_spool_refuses() {
         }) == 1
     });
     assert_eq!(recorder.admit_high_impact(), Admission::Admit);
+    assert!(matches!(
+        recorder.admit_backpressure(),
+        Admission::Refuse { .. }
+    ));
 
     recorder.record(node.receipt(10)).unwrap();
     wait_until("the full level", || {

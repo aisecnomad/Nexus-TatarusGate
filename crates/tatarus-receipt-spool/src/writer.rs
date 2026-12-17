@@ -14,7 +14,7 @@ use tatarus_audit_ledger::{
     CHECKPOINT_SCHEMA, CheckpointPayload, ReceiptBody, SignedCheckpoint, SignedReceipt,
 };
 use tatarus_core::limits::audit::CHECKPOINT_INTERVAL;
-use tatarus_core::{Clock, KeyId, UnixMillis};
+use tatarus_core::{Clock, UnixMillis};
 use tatarus_crypto::Signer;
 use tatarus_crypto::aead::SealingKey;
 
@@ -44,7 +44,6 @@ pub(crate) struct Writer {
     pub(crate) dir: Arc<Directory>,
     pub(crate) key: Arc<SealingKey>,
     pub(crate) signer: Arc<dyn Signer>,
-    pub(crate) signer_id: KeyId,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) observer: Arc<dyn SpoolObserver>,
     pub(crate) commands: Receiver<Command>,
@@ -287,11 +286,14 @@ impl Writer {
             .last_index
             .checked_add(1)
             .ok_or(SpoolError::Thread)?;
+        // Ask the signer now so a key rotated since this segment opened is
+        // the one named on the next segment.
+        let signer_id = self.signer.key_id();
         let (file, segment) = create_segment(
             &self.dir,
             &self.shared.stream,
             &self.key,
-            &self.signer_id,
+            &signer_id,
             first_index,
             &self.chain,
         )?;
