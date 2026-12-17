@@ -171,6 +171,43 @@ fn a_connector_under_another_user_needs_a_shared_group() {
 }
 
 #[test]
+fn the_backend_requires_a_socket_directory_only_its_owner_can_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let credential = dir.path().join("credential");
+    fs::write(&credential, CREDENTIAL).unwrap();
+    fs::set_permissions(&credential, fs::Permissions::from_mode(0o600)).unwrap();
+    let runtime = dir.path().join("run");
+    fs::create_dir(&runtime).unwrap();
+    let socket = runtime.join("backend.sock");
+
+    for mode in [0o770, 0o707] {
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(mode)).unwrap();
+        let output = backend_command(&credential, &socket).output().unwrap();
+        assert!(!output.status.success());
+        assert!(stderr_of(output).contains("writable only by its owner"));
+        assert!(!socket.exists());
+    }
+
+    // A separate connector UID can traverse the group directory. The binary
+    // should reach the existing store check (this fixture has no store).
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o710)).unwrap();
+    let output = backend_command(&credential, Path::new("backend.sock"))
+        .current_dir(&runtime)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(stderr_of(output).contains("open record store"));
+
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(runtime, &alias).unwrap();
+    let output = backend_command(&credential, &alias.join("backend.sock"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(stderr_of(output).contains("backend socket directory"));
+}
+
+#[test]
 fn a_missing_or_already_initialized_store_is_never_silently_reseeded() {
     let dir = tempfile::tempdir().unwrap();
     let credential = dir.path().join("credential");

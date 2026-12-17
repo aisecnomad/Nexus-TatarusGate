@@ -27,6 +27,16 @@ ROOT = Path(__file__).resolve().parents[2]
 BINARIES = ("tatarus-connector", "tatarus-extproc-server", "tatarus-tokend", "tatarus-wald", "tatarusctl")
 IMAGE_KEYS = dict(zip(("connector", "extproc", "tokend", "wald", "ctl"), BINARIES))
 COMPONENTS = ("gateway", "envoy", "connector", "tokend", "revocation", "wal-0", "wal-1", "wal-2")
+JOURNAL_INVENTORY_SCRIPT = """set -eu
+for file in "$1"/*.log; do
+  if [ ! -f "$file" ] || [ -L "$file" ]; then
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then printf 'CHANGED\\n'; exit 0; fi
+    printf 'INVALID\\n'; exit 1
+  fi
+  size=$(stat -c '%s' "$file" 2>/dev/null) || { printf 'CHANGED\\n'; exit 0; }
+  printf '%s %s\\n' "${file##*/}" "$size"
+done
+"""
 
 
 def digest(path):
@@ -51,8 +61,76 @@ def journal_snapshot(data: bytes) -> dict:
     current = [row for row in segments if row[0] == generation]
     if min(row[1] for row in current) != 1:
         raise ValueError("outcome journal current generation has no first segment")
+    if all(row[2] == 0 for row in current) and len(current) != 1:
+        raise ValueError("empty outcome journal must have exactly one current segment")
     return {"generation": generation, "segments": len(current),
             "bytes": sum(row[2] for row in current)}
+
+
+def cleanup_owned(docker, prefix: str, containers: list[str], volumes: list[str],
+                  network: str, image_tags: list[str]) -> dict:
+    """Remove only this run's resources, then verify absence through successful lists."""
+    label = "io.tatarusgate.rehearsal=" + prefix
+    result = {"requested": True, "ownership_label": label, "absence_verified": False, "query_errors": [],
+              "removal_results": [], "remaining": {}}
+    deadline = time.monotonic() + 120
+
+    def invoke(*arguments, **kwargs):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("owned resource cleanup exceeded its budget")
+        return docker(*arguments, timeout=min(remaining, 10), **kwargs)
+
+    def inventory():
+        found = {}
+        for kind in ("container", "volume", "network"):
+            command = [kind, "ls", "--filter", "label=" + label, "--format"]
+            command += ["{{.Names}}" if kind == "container" else "{{.Name}}"]
+            if kind == "container":
+                command += ["--all", "--no-trunc"]
+            names = invoke(*command).decode("ascii").splitlines()
+            if len(names) > 128 or len(names) != len(set(names)):
+                raise ValueError("invalid owned resource inventory")
+            for name in names:
+                valid = (re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", name)
+                         if kind == "container" else name.startswith(prefix + "-") and re.fullmatch(r"[a-z0-9-]+", name))
+                if not valid:
+                    raise ValueError("invalid owned resource identifier")
+            found[kind] = names
+        return found
+
+    try:
+        initial = inventory()
+    except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as error:
+        initial = {kind: [] for kind in ("container", "volume", "network")}
+        result["query_errors"].append({"phase": "before", "type": type(error).__name__})
+    resources = (("container", sorted(set(containers) | set(initial["container"]))),
+                 ("volume", sorted(set(volumes) | set(initial["volume"]))),
+                 ("network", sorted({network} | set(initial["network"]))),
+                 ("image", image_tags))
+    for kind, names in resources:
+        for name in names:
+            command = [kind, "rm"] + (["--force"] if kind == "container" else []) + [name]
+            try:
+                code = invoke(*command, check=False, capture=False)
+                result["removal_results"].append({"kind": kind, "name": name, "exit_code": code})
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                result["removal_results"].append({"kind": kind, "name": name,
+                                                  "error_type": type(error).__name__})
+    try:
+        remaining = inventory()
+        remaining["image"] = []
+        for tag in image_tags:
+            rows = invoke("image", "ls", "--filter", "reference=" + tag,
+                          "--format", "{{.Repository}}:{{.Tag}}").decode("ascii").splitlines()
+            if rows not in ([], [tag]):
+                raise ValueError("invalid owned image inventory")
+            remaining["image"].extend(rows)
+        result["remaining"] = remaining
+        result["absence_verified"] = not any(remaining.values())
+    except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as error:
+        result["query_errors"].append({"phase": "after", "type": type(error).__name__})
+    return result
 
 
 def main():
@@ -114,12 +192,13 @@ def main():
         return (result.stdout + result.stderr if combined else result.stdout) if capture else result.returncode
 
     def d(*arguments, **kwargs):
+        if arguments and arguments[0] == "run" and "io.tatarusgate.rehearsal=" + prefix not in arguments:
+            arguments = ("run", "--label", "io.tatarusgate.rehearsal=" + prefix, *arguments[1:])
         return run([*docker, *arguments], **kwargs)
 
     prefix = "r1a-rehearsal-" + uuid.uuid4().hex[:12]
     network = prefix + "-control"
     volumes, containers, images, image_tags = [], [], {}, []
-    created_network = False
     evidence = {"schema":"tatarusgate/container-service-rehearsal/v1",
                 "status":"test-trust-unqualified", "environment":"isolated Docker containers, not Kubernetes",
                 "fixture_roots_sha256":record["trust_roots_sha256"],
@@ -178,8 +257,8 @@ def main():
                     f'USER 65532:65532\nENTRYPOINT ["/usr/local/bin/{name}"]\n'
                     'LABEL io.tatarusgate.status="test-trust-unqualified"\n')
                 tag = f"tatarusgate-rehearsal/{name}:{prefix}"
-                d("build", "--network=none", "--tag", tag, str(context))
                 image_tags.append(tag)
+                d("build", "--network=none", "--tag", tag, str(context))
                 image = json.loads(d("image", "inspect", tag))[0]["Id"]
                 images[name] = image
                 evidence["images"][name] = image
@@ -273,7 +352,6 @@ done
           "--mount", f"type=bind,src={output / 'envoy.yaml'},dst=/rendered-envoy.yaml,readonly",
           *mounts, helper, "/bin/sh", "-ec", script)
         d("network", "create", "--label", "io.tatarusgate.rehearsal="+prefix, network)
-        created_network = True
 
         def mount(name, target, readonly=False):
             return ["--mount", f"type=volume,src={volume[name]},dst={target}" + (",readonly" if readonly else "")]
@@ -325,16 +403,11 @@ done
             observation = {"observed_empty": False, "samples": samples,
                 "method": "two consecutive current-generation segment-size snapshots; no record payload exported"}
             evidence[label] = observation
-            script = """set -eu
-for file in /data/gateway/state/dispatch-outcomes/*.log; do
-  size=$(stat -c '%s' "$file" 2>/dev/null) || { printf 'CHANGED\n'; exit 0; }
-  printf '%s %s\n' "${file##*/}" "$size"
-done
-"""
             while True:
                 data = d("run", "--rm", "--network=none", "--user=65532:2000",
                     "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                    *mount("data-gateway", "/data", True), helper, "/bin/sh", "-ec", script)
+                    *mount("data-gateway", "/data", True), helper, "/bin/sh", "-ec",
+                    JOURNAL_INVENTORY_SCRIPT, "journal-inventory", "/data/gateway/state/dispatch-outcomes")
                 if b"CHANGED" in data.splitlines():
                     if time.monotonic() >= deadline:
                         raise ValueError("outcome journal inventory never stabilized")
@@ -394,26 +467,29 @@ done
         evidence["after_restart"] = json.loads((fixture / "probe-after-restart.json").read_text())
         evidence["outcome_journal_after_restart"] = observe_outcome_journal("outcome_journal_after_restart")
         evidence["restarted_components"] = ["wal-0", "backend", "tokend"]
-        evidence["completed"] = True
-        (output / "rehearsal.json").write_text(json.dumps(evidence, sort_keys=True, indent=2)+"\n")
-        print("Disposable service container rehearsal passed; result is unqualified test evidence.")
+        evidence["functional_checks_completed"] = True
     finally:
-        if not evidence.get("completed"):
-            evidence["completed"] = False
-            (output / "rehearsal-failed.json").write_text(json.dumps(evidence, sort_keys=True, indent=2)+"\n")
+        diagnostics_errors = []
         for name in containers:
-            (logs / (name+".log")).write_bytes(d("logs", "--tail", "100", name, check=False, combined=True))
+            try:
+                (logs / (name+".log")).write_bytes(d("logs", "--tail", "100", name, combined=True))
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                diagnostics_errors.append({"container": name, "type": type(error).__name__})
+        evidence["diagnostics_errors"] = diagnostics_errors
         if not args.keep:
-            for name in reversed(containers):
-                d("rm", "-f", name, check=False)
-            for name in volumes:
-                d("volume", "rm", name, check=False)
-            if created_network:
-                d("network", "rm", network, check=False)
-            for tag in image_tags:
-                d("image", "rm", tag, check=False)
+            evidence["cleanup"] = cleanup_owned(d, prefix, containers, volumes, network, image_tags)
         else:
-            (output / "retained-resources.json").write_text(json.dumps(evidence["resources"], indent=2)+"\n")
+            evidence["cleanup"] = {"requested": False, "absence_verified": False}
+        if args.keep or not evidence["cleanup"]["absence_verified"]:
+            (output / "retained-resources.json").write_text(json.dumps({
+                "created": evidence["resources"], "cleanup": evidence["cleanup"]}, indent=2)+"\n")
+        evidence["completed"] = bool(evidence.get("functional_checks_completed")) and not diagnostics_errors and (
+            args.keep or evidence["cleanup"]["absence_verified"])
+        result_name = "rehearsal.json" if evidence["completed"] else "rehearsal-failed.json"
+        (output / result_name).write_text(json.dumps(evidence, sort_keys=True, indent=2)+"\n")
+    if not evidence["completed"]:
+        raise ValueError("rehearsal cleanup or diagnostics failed; inspect retained resource inventory")
+    print("Disposable service container rehearsal passed; result is unqualified test evidence.")
     return 0
 
 

@@ -125,6 +125,26 @@ async fn disk_replica_recovery_waits_for_a_cancelled_append() {
     assert_eq!(recovered[0].outcomes[0].digest(), record.digest());
 }
 
+#[tokio::test]
+async fn replica_reopen_waits_for_the_last_writer_handle() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+    use tatarus_wal::{WalStore, store::default_log_options};
+
+    let dir = TempDir::new().unwrap();
+    let (store, _) = WalStore::open(&dir.path().join("0"), default_log_options()).unwrap();
+    let finishing_write = store.clone();
+    drop(store);
+    let mut reopen = std::pin::pin!(common::DiskReplicas::reopen(&dir, 0));
+    assert!(
+        poll_fn(|cx| Poll::Ready(reopen.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    drop(finishing_write);
+    assert_eq!(reopen.await.last_position(), 0);
+}
+
 // ---- The Token Service process, in this one --------------------------------
 
 /// Nothing is revoked, and the list is fresh.

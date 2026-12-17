@@ -170,6 +170,9 @@ The report gives nearest-rank p50, p95 and p99 over all attempts.
 `paired_delta.p99_ns` takes p99 of individual gateway minus baseline
 durations. Keep both, including negative values. Compare outcomes alongside
 timings because an early refusal may be faster than a successful call.
+`paired_successes` counts scheduled attempts that returned `ok` in both
+arms. Qualification requires at least one such pair in the normal run.
+An outage can have zero. All attempts contribute to the latency percentiles.
 
 Throughput uses the full offered window plus any time needed to drain.
 `errors` includes timeouts. `error_rate` divides this count by attempts

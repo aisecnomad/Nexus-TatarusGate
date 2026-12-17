@@ -41,9 +41,20 @@ recorder leaves any unconfirmed copy for reconciliation.
 
 ## Check before qualifying RC-7
 
-Run `cargo test --locked -p tatarus-dispatch-record --test dispatch_record`
-and `cargo test --locked -p tatarus-extproc-server --test server_path`.
-Use these fixture results to review the separate stages of recovery.
+The [stock Envoy write rehearsal](qualify-the-read-pilot.md) cuts off outcome
+acknowledgements after the approved note reaches disk. The caller observes
+the operation ID and the unrecorded outcome header. After the pilot closes
+the gateway, it reopens the writer's journal, restores quorum and checks the
+replayed digest against the original. It also reopens the backend and checks
+the single note against that operation. WAL transport in this test is in process.
+
+Run the component and backend process checks from the repository root.
+
+```sh
+cargo test --locked -p tatarus-dispatch-record --test dispatch_record
+cargo test --locked -p tatarus-extproc-server --test server_path
+cargo test --locked -p tatarus-connector --test backend_restart
+```
 
 | Check | Test ID |
 | --- | --- |
@@ -51,6 +62,7 @@ Use these fixture results to review the separate stages of recovery.
 | Refused intent with a minority or zero acknowledgements | `tatarus-dispatch-record::dispatch_record::restart_closes_a_confirmed_minority_intent_but_creates_no_orphan_on_total_outage` |
 | Signer rotation on a pre-existing recorder | `tatarus-dispatch-record::dispatch_record::earlier_recorder_clones_cannot_rotate_a_journal_to_another_writer` |
 | Crash between quorum and journal compaction | `tatarus-dispatch-record::dispatch_record::a_crash_after_quorum_before_compaction_replays_the_exact_same_digest` |
+| Backend process killed after acknowledging an annotation, then restarted on the same store; the commit and one note survive an exact retry | `tatarus-connector::backend_restart::an_acknowledged_annotation_survives_a_backend_process_restart_exactly_once` |
 | Capacity accounted for before the intent | `tatarus-dispatch-record::dispatch_record::exhausted_outcome_capacity_stops_dispatch_before_the_intent` |
 | Caller signal on delivered and withheld responses | `tatarus-extproc-server::server_path::a_failed_outcome_append_marks_both_release_and_withhold_replies` |
 

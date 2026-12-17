@@ -11,6 +11,7 @@ import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import package_candidate as packaging
 
@@ -94,6 +95,22 @@ class Packaging(unittest.TestCase):
         subprocess.run(["dpkg-deb", "--extract", archive, dest], check=True)
         for name in packaging.candidate.BINARIES:
             self.assertEqual((dest / "usr/bin" / name).read_bytes(), (self.source / "binaries" / name).read_bytes())
+        size = subprocess.check_output(["dpkg-deb", "--field", archive, "Installed-Size"], text=True)
+        self.assertGreater(int(size), 0)
+        expected = 1 + sum(1 if path.is_dir() else (path.stat().st_size + 1023) // 1024
+                           for path in dest.rglob("*"))
+        self.assertEqual(int(size), expected)
+
+    @unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb unavailable")
+    def test_debian_installed_size_rounds_files_separately_and_counts_directories(self):
+        files = {"usr/bin/one": (b"a" * 1024, 0o555),
+                 "usr/bin/two": (b"b" * 1025, 0o555),
+                 "usr/share/example/empty": (b"", 0o444)}
+        archive = self.root / "size.deb"
+        archive.write_bytes(packaging.deb_bytes(files, "0.1.0~pre1a.test", 1700000000))
+        size = subprocess.check_output(["dpkg-deb", "--field", archive, "Installed-Size"], text=True)
+        # 1 + 2 KiB of file contents, four parent directories and the root.
+        self.assertEqual(size.strip(), "8")
 
     @unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb unavailable")
     def test_debian_package_explicitly_creates_install_directories(self):
@@ -222,6 +239,21 @@ class Packaging(unittest.TestCase):
         path.write_bytes(packaging.deb_bytes(files, record["version"], record["source_date_epoch"]))
         self.rehash(path)
         with self.assertRaisesRegex(ValueError, "package archive metadata differs"):
+            packaging.verify(self.output)
+
+    def test_rehashed_wrong_debian_installed_size_still_refused(self):
+        record = self.build()
+        with tarfile.open(next(self.output.glob("*.tar.gz"))) as archive:
+            files = {"usr/" + entry.name: (archive.extractfile(entry).read(), entry.mode)
+                     for entry in archive.getmembers()}
+        control = packaging.debian_control(record["version"], files)
+        forged = b"\n".join(b"Installed-Size: 0" if line.startswith(b"Installed-Size: ") else line
+                            for line in control.split(b"\n"))
+        path = next(self.output.glob("*.deb"))
+        with patch.object(packaging, "debian_control", return_value=forged):
+            path.write_bytes(packaging.deb_bytes(files, record["version"], record["source_date_epoch"]))
+        self.rehash(path)
+        with self.assertRaisesRegex(ValueError, "package archive (metadata|payload) differs"):
             packaging.verify(self.output)
 
     def test_rehashed_wrong_context_binary_still_refused(self):

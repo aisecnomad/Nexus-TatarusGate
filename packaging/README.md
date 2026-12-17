@@ -49,6 +49,9 @@ not change the unsigned/unqualified status. Loaded image tags are
 registry manifest digest after an authorized registry import.
 
 All archive file ordering, ownership, permissions, and timestamps are fixed.
+The Debian package's `Installed-Size` follows `dpkg-gencontrol`'s deterministic
+KiB estimate of the unpacked files and directories; verification checks it
+against the exact payload.
 Packaging the same verified inputs with the same recipe and compression
 implementation produces the same binary/Debian archives. Image builds set
 `SOURCE_DATE_EPOCH`, use one digest-pinned base, and include no `RUN` steps. OCI

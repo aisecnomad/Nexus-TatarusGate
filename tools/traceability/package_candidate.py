@@ -171,8 +171,13 @@ def compressed(data: bytes) -> bytes:
     return buffer.getvalue()
 
 
-def debian_control(version: str) -> bytes:
+def debian_control(version: str, files: dict[str, tuple[bytes, int]]) -> bytes:
+    # Match dpkg-gencontrol's filesystem-independent estimate: round each
+    # regular file up to KiB and allow one KiB per directory, including root.
+    installed_size = sum((len(data) + 1023) // 1024 for data, _ in files.values())
+    installed_size += len(parent_directories(files)) + 1
     return ("Package: tatarusgate\nVersion: " + version + "\nArchitecture: amd64\n"
+               "Installed-Size: " + str(installed_size) + "\n"
                "Maintainer: Nexus TatarusGate contributors\n"
                "Section: admin\nPriority: optional\nDepends: libc6 (>= 2.41-12+deb13u6), libgcc-s1\n"
                "Homepage: https://github.com/aisecnomad/Nexus-TatarusGate\n"
@@ -183,7 +188,7 @@ def debian_control(version: str) -> bytes:
 
 def deb_bytes(files: dict[str, tuple[bytes, int]], version: str, epoch: int) -> bytes:
     members = {"debian-binary": b"2.0\n",
-               "control.tar.gz": compressed(tar_bytes({"control": (debian_control(version), 0o644)}, epoch)),
+               "control.tar.gz": compressed(tar_bytes({"control": (debian_control(version, files), 0o644)}, epoch)),
                "data.tar.gz": compressed(tar_bytes(files, epoch, parents=True))}
     result = bytearray(b"!<arch>\n")
     for name, content in members.items():
@@ -491,8 +496,9 @@ def check_deb(path: Path, payload: dict[str, tuple[bytes, int]], version: str, e
                 raise ValueError("truncated Debian archive member")
         if stream.read(1) or members["debian-binary"] != b"2.0\n":
             raise ValueError("unexpected Debian archive content")
-    check_tar(io.BytesIO(members["control.tar.gz"]), {"control": (debian_control(version), 0o644)}, epoch)
-    check_tar(io.BytesIO(members["data.tar.gz"]), {"usr/" + name: value for name, value in payload.items()}, epoch, parents=True)
+    files = {"usr/" + name: value for name, value in payload.items()}
+    check_tar(io.BytesIO(members["control.tar.gz"]), {"control": (debian_control(version, files), 0o644)}, epoch)
+    check_tar(io.BytesIO(members["data.tar.gz"]), files, epoch, parents=True)
 
 
 def check_image_layer(data: bytes, expected: dict[str, tuple[bytes, int]], seen: set[str]) -> None:

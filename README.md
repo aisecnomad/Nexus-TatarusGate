@@ -100,7 +100,7 @@ In December 2025, [Forrester formally recognized the Agent Control Plane](https:
 
 Cloud platforms — [Amazon Bedrock AgentCore](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/what-is-bedrock-agentcore.html), [Google Gemini Enterprise Agent Platform](https://docs.cloud.google.com/gemini-enterprise-agent-platform/build), and [Microsoft Foundry Agent Service](https://learn.microsoft.com/en-us/azure/foundry/agents/overview) + [Foundry Control Plane](https://azure.microsoft.com/en-us/products/ai-foundry/control-plane) — ship partial implementations inside their own ecosystems. No single vendor ships a complete vendor-neutral control plane.
 
-**TatarusGate implements the Agent Control Plane as concrete runtime middleware** sitting between agents and every external system (models, tools, MCP servers, APIs, databases, sub-agents). It decouples deterministic enforcement from non-deterministic model reasoning so agents retain utility on open-ended tasks while high-impact actions stay strictly bounded.
+TatarusGate places policy outside the model so the gateway can evaluate a proposed action before a connector executes it. The [stock Envoy pilot](docs/how-to/qualify-the-read-pilot.md) exercises this design over loopback for a buffered MCP `tools/call` with a first-party connector.
 
 #### Five core ACP principles
 
@@ -110,7 +110,7 @@ Cloud platforms — [Amazon Bedrock AgentCore](https://docs.aws.amazon.com/bedro
 4. **Deterministic policy + probabilistic guardrails:** Only deterministic Cedar policy can `permit`. Classifiers, auditor models, and optional OPA/Rego advisors can only restrict or hold.
 5. **OASIS XACML extended for consequence-aware authorization:** Separates **PEP** (Gateway, Egress Proxy, Sandbox, Kill Switch), **PDP** (Cedar Engine, Inspection), **PIP** (Registry, SPIFFE Identity, AgentBOM, Observability), and **PAP** (signed CI/CD policy bundles) to evaluate *what an action will do*, not merely *which credential arrived*.
 
-#### Five operational characteristics
+#### Five operational design targets
 
 - **Middleware enforcement:** Intercepts every governed tool call and API request in real time before external side effects occur.
 - **Deterministic policy:** Software-enforced Cedar rules categorically block forbidden actions regardless of what a hijacked model attempts.
@@ -224,14 +224,14 @@ Track crate-level coverage in the [component map](docs/traceability/coverage.md)
 
 ### Enforcement modes
 
-One Engine evaluates the same rules across four deployment modes. High-impact remote actions must cross a **Gateway** or **Boundary sidecar**:
+The design requires high-impact remote actions to cross a gateway or boundary sidecar. Release 1a targets one stock Envoy gateway in one cluster. The thin `agentgateway` fork and the other three modes are experimental. [Release 1a scope](docs/release-contract.md#the-path)
 
-| Mode | Bypassable by agent? | Assurance | Target use case |
-|------|---------------------|-----------|-----------------|
-| **Gateway** | No (network boundary) | Full (**Enforced**) | Production Kubernetes (`stock Envoy` in Release 1a; thin `agentgateway` fork experimental) |
-| **Boundary sidecar** | No (default-deny egress) | Full (**Enforced**) | Per-pod or VM enforcement with locked egress (experimental) |
-| **Middleware** | Yes (in-process) | Advisory only | LangGraph, OpenAI Agents SDK integration |
-| **Tool hook** | Yes (local host) | Advisory only | Claude Code, Codex CLI, Cursor, IDE agents |
+| Mode | Intended boundary | Evidence and scope today |
+|------|-------------------|--------------------------|
+| **Gateway** | Only the connector can reach the backend. | Stock Envoy exercises the route over loopback. The write pilot reopens the backend store and verifies the committed note. Isolation from both the workload and the proxy still needs a cluster test. [RC-1](docs/release-contract.md#rc-1-there-is-no-way-round) |
+| **Boundary sidecar** | Default-deny egress forces per-pod or VM traffic through the sidecar. | Experimental. Deployed isolation is outside the Release 1a contract. |
+| **Middleware** | The agent can bypass an in-process SDK. | Advisory for LangGraph and OpenAI Agents SDK integrations. |
+| **Tool hook** | The agent can bypass a local host hook. | Advisory for Claude Code, Codex CLI, Cursor and IDE agents. |
 
 ### Delegation model
 

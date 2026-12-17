@@ -97,6 +97,8 @@ Service's fresh working key. Before and after the restart it separately observes
 the gateway outcome journal draining to two consecutive empty segment snapshots;
 a successful read alone is not receipt-durability evidence. Failed runs retain a
 partial inventory with `completed: false`. It removes its containers, volumes and network on
-exit; `--keep` retains them with a private resource inventory for debugging.
+exit and verifies their absence before reporting success. A cleanup failure retains
+a private resource inventory and fails the rehearsal; diagnostic errors do not skip cleanup.
+`--keep` explicitly retains resources with a private inventory for debugging.
 `rehearsal.json` and `probe.json` remain explicitly unqualified. Container logs
 are private diagnostics and should be reviewed before sharing.

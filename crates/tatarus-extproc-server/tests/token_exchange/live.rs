@@ -6,7 +6,9 @@ use common::deployment::connector;
 use std::path::Path;
 use std::process::{Child, Command};
 use tatarus_core::{SpiffeId, SystemClock};
-use tatarus_net::{Destination, ExpectedServer, WorkloadIdentity};
+use tatarus_net::{
+    ClientError, Destination, ExpectedServer, PeerCredPolicy, UdsClient, WorkloadIdentity,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum Inventory {
@@ -114,15 +116,8 @@ pub(super) async fn start(
     let executable = dir.join("envoy");
     fs::write(&executable, bytes).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o500)).unwrap();
-    let listen = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let config = format!(
         include_str!("live.yaml"),
-        listen = listen,
         route = ROUTE,
         agent = agent(),
         gate = cluster("gate", gate, "envoy", &engine()),
@@ -144,19 +139,87 @@ pub(super) async fn start(
             .spawn()
             .unwrap(),
     );
+    let port = listener_port(&mut child.0, dir).await;
+    listener_tls_ready(&mut child.0, port, workload).await;
+    (
+        child,
+        Destination {
+            address: Address::new("127.0.0.1", port).unwrap(),
+            expected: ExpectedServer::Exact(common::envoy::envoy()),
+        },
+    )
+}
+
+// Let the child bind port zero. Ask that process for the actual address only
+// once its workers are live, without exercising an authorized business call.
+async fn listener_port(child: &mut Child, dir: &Path) -> u16 {
+    let admin = UdsClient::new(
+        dir.join("admin.sock"),
+        PeerCredPolicy::current_process().unwrap(),
+    );
+    let deadline = tokio::time::Instant::now().checked_add(GENEROUS).unwrap();
+    let get = |path: &'static str| {
+        http::Request::get(path)
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("Envoy exited before serving: {status}");
+        }
+        match admin.send_until(get("/ready"), deadline).await {
+            Ok(response) if response.status() == http::StatusCode::OK => break,
+            Ok(response) => assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE),
+            Err(ClientError::Connect(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) => {}
+            Err(error) => panic!("Envoy readiness probe failed: {error:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Envoy startup timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let response = admin
+        .send_until(get("/listeners?format=json"), deadline)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let bytes = tatarus_net::read_limited_within(response.into_body(), 8192, deadline)
+        .await
+        .unwrap();
+    let listeners: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let [listener] = listeners["listener_statuses"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected one governed listener, got {listeners}");
+    };
+    assert_eq!(listener["name"], "first_party");
+    let socket = &listener["local_address"]["socket_address"];
+    assert_eq!(socket["address"], "127.0.0.1");
+    let port = u16::try_from(socket["port_value"].as_u64().unwrap()).unwrap();
+    assert_ne!(port, 0);
+    port
+}
+
+// Confirm the governed listener's pinned peer without making a business call.
+// Admin readiness establishes which child owns the port; the handshake proves
+// that the discovered port is serving the configured workload identity.
+async fn listener_tls_ready(child: &mut Child, port: u16, workload: Arc<IdentitySource>) {
     let deadline = tokio::time::Instant::now().checked_add(GENEROUS).unwrap();
     let tls = tatarus_net::client_config(workload, ExpectedServer::Exact(common::envoy::envoy()))
         .unwrap();
     loop {
-        assert!(
-            child.0.try_wait().unwrap().is_none(),
-            "Envoy exited before serving"
-        );
-        // An accepting TCP socket precedes a ready TLS listener. Prove the
-        // configured peer without sending a governed request or adding a WAL
-        // record to the pilot's assertions.
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("Envoy exited before TLS readiness: {status}");
+        }
         let ready = tokio::time::timeout_at(deadline, async {
-            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", listen))
+            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
                 .await
                 .map_err(|error| error.to_string())?;
             tls.connect(tcp)
@@ -176,16 +239,64 @@ pub(super) async fn start(
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    (
-        child,
-        Destination {
-            address: Address::new("127.0.0.1", listen).unwrap(),
-            expected: ExpectedServer::Exact(common::envoy::envoy()),
-        },
-    )
 }
 
 const ANNOTATION: &[u8] = br#"{"id":2,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"idempotency_key":"note-2026-001","note":"Checked","record_id":"inv-2026-001"},"name":"annotate_record"}}"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned Envoy executable in TATARUS_ENVOY_BIN"]
+async fn concurrent_envoys_report_their_own_governed_listener() {
+    let mut world = World::new();
+    let ca = world.take_ca();
+    let first = TempDir::new().unwrap();
+    let second = TempDir::new().unwrap();
+    for dir in [&first, &second] {
+        fs::write(dir.path().join("ca.pem"), ca.bundle_pem()).unwrap();
+        identity(
+            &world,
+            &ca,
+            dir.path(),
+            "envoy",
+            &common::envoy::envoy(),
+            None,
+        );
+        identity(
+            &world,
+            &ca,
+            dir.path(),
+            "egress",
+            &engine(),
+            Some(&pod(GATEWAY_POD)),
+        );
+    }
+    // Hold an upstream address without serving any requests. Readiness is
+    // entirely local to each Envoy's workers and its own bound listener.
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let workload = identity(
+        &world,
+        &ca,
+        first.path(),
+        "agent",
+        &agent(),
+        Some(&pod(AGENT_POD)),
+    );
+    let ((a, destination_a), (mut b, destination_b)) = tokio::join!(
+        start(first.path(), port, port, workload.clone()),
+        start(second.path(), port, port, workload)
+    );
+    assert_ne!(destination_a.address.port(), destination_b.address.port());
+    drop(a);
+    assert_eq!(
+        listener_port(&mut b.0, second.path()).await,
+        destination_b.address.port()
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", destination_b.address.port()))
+            .await
+            .is_ok()
+    );
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn annotation_requires_current_reversal_evidence_before_mint() {
@@ -212,10 +323,19 @@ async fn devcontainer_relay_through_stock_envoy_with_mint_quorum_outage() {
     run_read_pilot(Pilot::Relay).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measures the loopback read pilot with the pinned Envoy executable"]
+async fn measure_buffered_read_response_times() {
+    for trial in 1..=20 {
+        run_read_pilot(Pilot::Timing(trial)).await;
+    }
+}
+
 enum Pilot {
     Refusals,
     Recovery,
     Relay,
+    Timing(usize),
 }
 
 async fn run_read_pilot(pilot: Pilot) {
@@ -368,8 +488,7 @@ async fn run_read_pilot(pilot: Pilot) {
             settings
         })
         .await;
-    let (_envoy, destination) =
-        start(dir.path(), harness.addr.port(), port, workload.clone()).await;
+    let (envoy, destination) = start(dir.path(), harness.addr.port(), port, workload.clone()).await;
     if matches!(pilot, Pilot::Relay) {
         check_relay(
             dir.path(),
@@ -380,6 +499,7 @@ async fn run_read_pilot(pilot: Pilot) {
             &tokens,
         )
         .await;
+        drop(envoy);
         harness.stop().await;
         stop.send(()).unwrap();
         task.await.unwrap();
@@ -388,6 +508,23 @@ async fn run_read_pilot(pilot: Pilot) {
         return;
     }
     let client = tatarus_net::Client::new(workload);
+    if let Pilot::Timing(trial) = pilot {
+        let report = measure_reads(&client, &destination, &minted, &mode, &observed).await;
+        drop(envoy);
+        harness.stop().await;
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        tokens.stop().await;
+        // The retained log has one result per complete trial and the final test status.
+        #[allow(clippy::print_stdout)]
+        {
+            println!(
+                "{}",
+                serde_json::json!({"scope": "loopback_read_pilot", "trial": trial, "runs": report})
+            );
+        }
+        return;
+    }
     if matches!(pilot, Pilot::Refusals) {
         let altered = std::str::from_utf8(write)
             .unwrap()
@@ -417,6 +554,7 @@ async fn run_read_pilot(pilot: Pilot) {
         assert!(refused.intents.is_empty());
         assert!(refused.outcomes.is_empty());
         assert!(refused.mints.is_empty());
+        drop(envoy);
         harness.stop().await;
         stop.send(()).unwrap();
         task.await.unwrap();
@@ -527,10 +665,62 @@ async fn run_read_pilot(pilot: Pilot) {
             .any(|o| o.statement().outcome == Outcome::NotSent
                 && o.statement().operation_id == refused.statement().operation_id)
     );
+    drop(envoy);
     harness.stop().await;
     stop.send(()).unwrap();
     task.await.unwrap();
     world.replicas.verify_recovery(2).await;
+}
+
+async fn measure_reads(
+    client: &tatarus_net::Client,
+    destination: &Destination,
+    minted: &MintedToken,
+    mode: &Mutex<Inventory>,
+    observed: &ObservedBackend,
+) -> serde_json::Map<String, serde_json::Value> {
+    let body = tools_call(READ_TOOL, "inv-2026-001", 1);
+    let mut runs = serde_json::Map::new();
+    for (name, scenario, status) in [
+        ("normal", Inventory::Approved, http::StatusCode::OK),
+        (
+            "inventory_unavailable",
+            Inventory::Unavailable,
+            http::StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        *mode.lock().unwrap() = scenario;
+        for attempt in 1..=2 {
+            let call = request(&body, &minted.compact_jws);
+            let start = tokio::time::Instant::now();
+            let deadline = start.checked_add(GENEROUS).unwrap();
+            let response = client
+                .send_until(destination, call, deadline)
+                .await
+                .unwrap();
+            let observed_status = response.status();
+            let payload =
+                tatarus_net::body::read_limited_within(response.into_body(), 64 * 1024, deadline)
+                    .await
+                    .unwrap();
+            let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap();
+            assert_eq!(observed_status, status, "{name} attempt {attempt}");
+            if status.is_success() {
+                let json: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                assert_eq!(json["result"]["structuredContent"]["id"], "inv-2026-001");
+            }
+            if attempt == 2 {
+                runs.insert(
+                    name.to_owned(),
+                    serde_json::json!({
+                        "http_status": observed_status.as_u16(), "elapsed_ns": elapsed_ns,
+                    }),
+                );
+            }
+        }
+        assert_eq!(observed.reads.load(Ordering::SeqCst), 2);
+    }
+    runs
 }
 
 pub(super) fn task(

@@ -150,8 +150,8 @@ struct ServeArgs {
 
 #[derive(clap::Args)]
 struct BackendArgs {
-    /// The Unix socket to listen on. Its directory must exist and belong to
-    /// this user.
+    /// The Unix socket to listen on. Its directory must exist, belong to
+    /// this user and be writable only by this user.
     #[arg(long)]
     socket: PathBuf,
     /// The file that holds the backend credential.
@@ -501,6 +501,8 @@ async fn run_backend(args: BackendArgs) -> Result<()> {
         Some(_) => SocketMode::OwnerAndGroup,
         None => SocketMode::OwnerOnly,
     };
+    // Validate the socket directory before a first start initializes the store.
+    check_socket_directory(&args.socket, own_uid)?;
     let store = Arc::new(open_backend(
         &args.state_dir,
         args.seed.as_deref(),
@@ -546,6 +548,25 @@ fn open_backend(state_dir: &Path, seed_file: Option<&Path>, owner: u32) -> Resul
         .transpose()?;
     MemoryBackend::open_durable(state_dir, owner, seed, Arc::new(SystemClock))
         .with_context(|| format!("open record store {}", state_dir.display()))
+}
+
+/// The backend creates, changes the group of and removes its socket by path.
+/// The operator must also keep the parent hierarchy under trusted control.
+fn check_socket_directory(socket: &Path, owner: u32) -> Result<()> {
+    ensure!(socket.file_name().is_some(), "expected a socket file name");
+    let directory = socket
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let metadata = fs::symlink_metadata(directory)
+        .with_context(|| format!("inspect backend socket directory {}", directory.display()))?;
+    ensure!(
+        metadata.is_dir() && metadata.uid() == owner && metadata.mode() & 0o022 == 0,
+        "backend socket directory {} must be a directory owned by UID {owner} \
+         and writable only by its owner",
+        directory.display()
+    );
+    Ok(())
 }
 
 /// Resolves on `SIGTERM` or `SIGINT`.
