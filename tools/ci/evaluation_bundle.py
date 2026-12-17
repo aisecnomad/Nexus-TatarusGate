@@ -44,6 +44,8 @@ def compile_services(target):
         CARGO_ENCODED_RUSTFLAGS="\x1f".join(["-Dwarnings"] + [
             f"--remap-path-prefix={path}={replacement}" for path, replacement in paths
         ]),
+        # cc-rs otherwise splits quoted remap paths at whitespace.
+        CC_SHELL_ESCAPED_FLAGS="1",
         CFLAGS=shlex.join([f"-ffile-prefix-map={path}={replacement}" for path, replacement in paths]),
     )
     command = ["cargo", "build", "--frozen", "--release", "--target", TARGET, "--target-dir", target]

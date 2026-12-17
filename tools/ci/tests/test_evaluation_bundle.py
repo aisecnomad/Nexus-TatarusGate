@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shlex
 from pathlib import Path
 import sys
 import tarfile
@@ -24,7 +25,7 @@ class BuildRecipe(unittest.TestCase):
     def test_frozen_build_with_pinned_host_and_fixed_targets(self, output, run):
         channel = tomllib.loads((bundle.ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
         output.side_effect = ["host: other", f"host: {bundle.TARGET}\nrelease: {channel}", "1234"]
-        target = Path("/fresh/target")
+        target = Path("/fresh build/target")
         with self.assertRaisesRegex(ValueError, "pinned Rust"):
             bundle.compile_services(target)
         run.assert_not_called()
@@ -38,7 +39,9 @@ class BuildRecipe(unittest.TestCase):
         self.assertNotIn("RUSTFLAGS", env)
         self.assertNotIn("RUSTC_WRAPPER", env)
         self.assertEqual(env["SOURCE_DATE_EPOCH"], "1234")
-        self.assertIn("--remap-path-prefix=/fresh/target=/target", env["CARGO_ENCODED_RUSTFLAGS"])
+        self.assertEqual(env["CC_SHELL_ESCAPED_FLAGS"], "1")
+        self.assertIn("-ffile-prefix-map=/fresh build/target=/target", shlex.split(env["CFLAGS"]))
+        self.assertIn("--remap-path-prefix=/fresh build/target=/target", env["CARGO_ENCODED_RUSTFLAGS"])
 
 
 class EvaluationBundle(unittest.TestCase):
