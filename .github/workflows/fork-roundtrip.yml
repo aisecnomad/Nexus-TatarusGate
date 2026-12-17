@@ -40,6 +40,9 @@ jobs:
       - name: Install the reviewed Rust compiler
         run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
       - name: Check and exercise the isolated fixture
+        env:
+          # The benchmark drops this before it builds the upstream trees.
+          FORK_FETCH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test -z "$(gofmt -l examples/fork-benchmark/*.go)"
