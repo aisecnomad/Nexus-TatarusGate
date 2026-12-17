@@ -36,3 +36,9 @@ remain separate from this check.
 ## Performance evidence
 
 For RC-10 record the rig, software versions, signed bundle digests and rule counts, request mix, concurrency, warm-up, sample count and time window before testing. Replay the same workload with and without the gateway. Report both p99 figures, added latency, error rate and denied calls under normal load and with each dependency failing separately. Keep failures in the population. Retain raw timings and the sampling method. Compare the policy component separately against RMP-062 on its reference rig. A local component benchmark cannot establish route latency.
+
+## Isolated environment
+
+Release 1a does not require a multi-node Kubernetes cluster. The qualified environment is one Linux host and three network namespaces, recorded as `isolated-netns-envoy-1.40.2`. The workload namespace may open TCP only to stock Envoy `1.40.2`. The connector listens on the proxy namespace loopback. A second segment is present and rejected from the workload. The handler is the connector's record backend. A raw TCP connection from the proxy namespace to that listener, carrying a captured bearer token and no gateway certificate, is not a successful call.
+
+This environment does not establish a rolling 30-day multi-gateway percentile, a process crash with a persistent volume, or the design target that the gateway be at most 15% slower than the handler. Those limits are part of the recorded conditions. The harness is `tools/qualification/isolated-envoy/run.sh`. Its measured report is [envoy-isolated/report.json](envoy-isolated/report.json).

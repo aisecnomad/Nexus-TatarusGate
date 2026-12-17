@@ -1,0 +1,18 @@
+{
+  "addresses": {
+    "connector": "127.0.0.1 in tg-px only",
+    "envoy": "10.88.1.1:8080",
+    "second_segment": "10.88.2.2",
+    "workload": "10.88.1.2"
+  },
+  "connector_sha256": "7882147204d001fadc5d14ab1b4ab914b6b8a3530bbc09c1175900ceae07805a",
+  "environment": "isolated-netns-envoy-1.40.2",
+  "envoy_sha256": "1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc",
+  "envoy_version": "1.40.2",
+  "extproc_server_sha256": "2fdb03281e9734c586f4c0e848bb78661ab41fe1f74009f1c9764d2f06924d33",
+  "harness_sha256": "1fe1a95fa7ee5f257deb340792d4d9b5684e05f3ae16309820622d2f71063601",
+  "schema": "tatarus.isolated-deployment.v1",
+  "tokend_sha256": "c1ff89dfd41675fae5986b67167241020ac22a3fb6db42d79d879d4be80796d9",
+  "topology": "one-host-three-netns",
+  "trust_boundary": "The connector listens on the proxy namespace loopback. The workload namespace has no route to that socket. Packets from the workload link are accepted only to TCP 8080 and rejected otherwise. This is one host, not a multi-node cluster."
+}

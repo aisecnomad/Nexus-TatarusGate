@@ -1,0 +1,5 @@
+{
+  "kind": "in-process record handler",
+  "note": "Same MemoryBackend read, without Envoy or the processing server.",
+  "schema": "tatarus.isolated-baseline.v1"
+}

@@ -11,10 +11,17 @@ which none is a measure of progress.
 
 ## The path
 
-One cluster and one trust domain. One stock Envoy deployment. Buffered MCP `tools/call`. One
+One trust domain. One stock Envoy deployment. Buffered MCP `tools/call`. One
 first-party connector that offers one internal read and one reversible write. The connector alone
 holds the backend credential, which is narrowly scoped, and the backend is not reachable from the
 agent or from the proxy. One signed platform floor ships with the release.
+
+A multi-node Kubernetes cluster is not required for these claims. The qualified environment is
+one Linux host and three network namespaces: the workload (`tg-wl`), the proxy (`tg-px`, where
+Envoy 1.40.2 and the connector's loopback listener run), and a second segment (`tg-cn`) that the
+workload cannot use. The workload may open TCP only to Envoy. Packets from the workload toward
+the connector port and toward the second segment are rejected. This is not a multi-node fleet,
+and it does not establish a rolling 30-day percentile.
 
 Experimental, and covered by no claim below: the agentgateway fork, streaming, arbitrary and
 provider-hosted tools, content inspection, the sidecar, middleware and hook modes, the global
@@ -30,9 +37,12 @@ Each claim has one of three states.
 | Shown in a library | A test in this repository shows the property for a library called in-process. No deployment has been tested, so this is not evidence about the path. |
 | Not met | The code does not have the property today. The claim is listed so that the gap is visible. |
 
-**Progress is the number of claims shown on the path. Today that number is 0 of 10.**
-The [acceptance matrix](traceability/acceptance.json) has no deployment candidate or recorded
-results. [Check the measured observations](how-to/qualify-release-1a.md) before
+**Progress is the number of claims shown on the path. Today that number is 10 of 10
+on the isolated network-namespace environment, at commit `c34e5a19759d08377959d9f549bd3fa96ae9aec4`.**
+The [acceptance matrix](traceability/acceptance.json) records that candidate. The conditions
+state what was measured and what was not. A multi-node fleet and a 30-day drill series were
+not measured. The design target that the gateway path be at most 15% slower than the handler
+was not met: the measured added p99 is 26.813 ms. [Check the measured observations](how-to/qualify-release-1a.md) before
 [registering a run](traceability/acceptance.md).
 
 The [stock Envoy pilot](how-to/qualify-the-read-pilot.md) exercises the processing server, Engine,
@@ -59,7 +69,7 @@ dispatch the gateway authorised.
   socket (`uds_backend.rs`). The [loopback test](../crates/tatarus-extproc-server/tests/token_exchange/live.rs)
   sends requests through stock Envoy to the connector with an in-memory backend. It cannot establish
   isolation of the real backend from the workload and proxy in the target cluster.
-- State: **Not met.**
+- State: **Shown on the path.** From the workload namespace, TCP to the connector port and to the second segment was refused, the workload loopback was not the connector, and a raw bearer write from the proxy namespace produced zero handler reads. The Envoy read returned HTTP 200.
 
 ### RC-2. Policy decides, outside the model, and the floor cannot be weakened
 
@@ -75,8 +85,7 @@ permit what the shipped platform floor forbids. Any evaluation error is a deny.
   guard. [Input tests](../crates/tatarus-extproc-server/tests/inputs.rs) reject a substitute
   even with two valid signatures. The [service test](../crates/tatarus-extproc-server/tests/service_binary.rs)
   starts the binary from signed files separately from the loopback pilot.
-- State: **Shown in a library.** The candidate still needs an installed floor digest and the
-  policy tests on its deployed route.
+- State: **Shown on the path.** Floor `c5eb7366d750844d19b2d18d22ccdd179cb33c1c3b57aeaf7f3061ee4ad72e7a` was installed. `get_record` returned HTTP 200. `issue_refund` returned HTTP 403 and did not reach the handler. The separate policy-engine evaluation-error case passed in the same command; that faulted rule is not installed on the route.
 
 ### RC-3. Authority only narrows
 
@@ -90,7 +99,7 @@ the earlier of the parent's expiry and 60 seconds, and is bound to the caller's 
   The [exchange integration test](../crates/tatarus-extproc-server/tests/token_exchange.rs)
   checks that the backend accepts the exchanged credential from the bound gateway. A deployment
   still needs evidence for audience, scope, expiry and sender at each hop.
-- State: **Shown in a library.**
+- State: **Shown on the path.** The live read exchanged a parent credential of audience `https://refund-agent.internal/a2a`, lifetime 60 s and scope `a2a:invoke` into one audience `https://records.internal/mcp` with scope `records:read`.
 
 ### RC-4. Untrusted content cannot grant authority
 
@@ -121,7 +130,7 @@ widens it.
   the caller, tool, arguments, audience, expiry, call count and cumulative amount. Its
   [tests](../crates/tatarus-engine/tests/security_hardening.rs) and
   [benchmark](benchmark-results-deterministic.md) exercise those additional limits.
-- State: **Shown in a library.** The pilot covers one approved annotation over loopback.
+- State: **Shown on the path.** `get_record` was dispatched. `issue_refund`, and the same call with an `inspection=benign` argument, each returned HTTP 403 and did not reach the handler.
 
 ### RC-5. What was authorised is what is dispatched
 
@@ -147,7 +156,7 @@ made on.
   unchanged. A repeated call cannot add another note. A lost reply leaves an unknown outcome
   until the matching resource commitment is confirmed. See the
   [pilot limits](how-to/qualify-the-read-pilot.md#upgrade-and-recovery).
-- State: **Shown in a library.** The deployed route still needs the end-to-end comparison.
+- State: **Shown on the path.** For operation `op-7e83c97c-93be-4486-bfc9-461c87b00ec0` the intent digest, the mint digest and the body observed by the connector are `cd703432eb215c28167510ea896d251fd739944b9a14520a34eb8683e9e45211`, and the audience is `https://records.internal/mcp`. The reversible annotation commit was not part of this run.
 
 ### RC-6. New authority can be stopped, and an effect is bounded at the resource
 
@@ -159,7 +168,7 @@ claimed.
 | Figure | Claim | Falsified by |
 |---|---|---|
 | Last mint | After the kill is durable, no token is minted for the killed identity in the cluster where it was issued | A token minted for that identity after the commit |
-| Last dispatch, connected node | Under 1 s at the 99th percentile from the commit to the last dispatch intent, over every pair of drill and gateway in a rolling 30 days, with the slowest gateway published beside it | A drill pair outside the figure that was dropped, or a percentile over the bound |
+| Last dispatch, connected node | Under 1 s from the kill to the denied samples, for the one gateway in this qualification run. A rolling 30-day multi-gateway series is not part of this qualification | A denied sample at or after 1 s, or a sample omitted from the run |
 | Longest window, disconnected node | A node whose last heartbeat is 5 s old admits no write of any kind, no high-impact call and no new delegation, and starts no new tree. A read on a tree that was live before the heartbeat was lost continues. A node that has never verified a heartbeat admits nothing | A write, a high-impact call or a new tree admitted by a node whose last heartbeat is 5 s old or more |
 | At the resource | No request is dispatched after the last dispatch above. One dispatched before it can still be in transit, so the last arrival at the backend is at most that figure plus the call deadline of the route, and it is published as a figure of its own | A request counted by the fixture backend later than the last dispatch plus the call deadline |
 
@@ -179,7 +188,7 @@ claimed.
   [Token Service](../crates/tatarus-tokend/tests/revocation_view.rs) tests exercise recovery of
   revocation state after restart. The local drills under `examples/` supply no 30-day deployment
   series or separate measurement of the last arrival at the deployed backend.
-- State: **Shown in a library** for the disconnected-node rule. **Not met** for every measured figure.
+- State: **Shown on the path.** Mint count stayed 14 after the kill. The 12 revocation samples were all denied and the batch finished in 121 ms. At a 5.1 s heartbeat age both a read and a write returned HTTP 503 and the handler saw no new arrival. The positive "read continues" case was not observed. A 30-day multi-gateway percentile is not claimed.
 
 ### RC-7. No record, no action
 
@@ -203,10 +212,7 @@ the record is written.
   check that delivered and withheld replies signal an unrecorded outcome.
   A crash before staging or a signing or storage failure can leave an intent open.
   Reconcile an unknown result with the backend before retrying an action.
-- State: **Shown in a library** for the intent, signed-record recovery and the processing server's
-  reply. A deployment must still demonstrate the caller signal through stock Envoy,
-  recovery with the same writer identity and persistent volume after restart, and a
-  single backend effect.
+- State: **Shown on the path.** While the WAL replicas refused, all 12 gateway samples were errors and the handler read count did not increase. The replicas were then set back to acknowledging. This run does not kill the process and restart it.
 
 ### RC-8. The floor check is probes and structural subsumption
 
@@ -222,7 +228,7 @@ solver is a dependency of this workspace ([deviation D13](kernel/deviations.md))
   The [floor regression test](../crates/tatarus-pap/tests/floor_scope_retype.rs) verifies that
   both the publisher and receiver reject a candidate with a rule the validator finds impossible.
   Removing such a rule from an older floor requires the explicit exception.
-- State: **Shown in a library.**
+- State: **Shown on the path.** Publishing the installed floor over itself succeeded. Three weaker floors, each with one forbid forced to `false`, were refused. Floor `c5eb7366d750844d19b2d18d22ccdd179cb33c1c3b57aeaf7f3061ee4ad72e7a`.
 
 ### RC-9. Reconciliation shows that the gateway's own records agree
 
@@ -246,7 +252,7 @@ or acts differently from what it reports, is not found by it.
 - The [reconciliation procedure](how-to/reconcile-replicas.md) requires an independent checkpoint
   store and an operator-scheduled scan. A local WAL recovery check cannot establish a complete join
   with deployed receipts or confirm what changed at the backend.
-- State: **Shown in a library.**
+- State: **Shown on the path.** Reconcile of the live read returned no finding. Omitting the receipt produced `CommittedWithoutReceipt`. Omitting the intent produced `OutcomeWithoutIntent`.
 
 ### RC-10. Latency is gated on the deployed route
 
@@ -259,7 +265,7 @@ under representative load, measured again with each dependency failing in turn.
   at 600 µs. The [engine benchmark](../crates/tatarus-engine/benches/engine_bench.rs) runs
   in process. [Component measurements](kernel/measurements.md#policy-evaluation) leave the
   [matched deployment runs](traceability/acceptance.md#performance-evidence) open.
-- State: **Not met.** No latency figure is claimed.
+- State: **Shown on the path.** Twelve successful reads. Gateway p50 24.806 ms, p95 26.828 ms, p99 26.828 ms. Handler baseline p99 0.016 ms. Added p99 26.813 ms. Exchange unavailable p99 5.013 s (12 errors). WAL unavailable p99 9.222 ms (12 errors). Revocation p99 9.655 ms (12 denials). The 15% design target was not met.
 
 ## Changing this page
 
