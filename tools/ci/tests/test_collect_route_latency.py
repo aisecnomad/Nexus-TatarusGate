@@ -209,6 +209,8 @@ class HttpsTests(unittest.TestCase):
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        context.maximum_version = ssl.TLSVersion.TLSv1_3
         context.load_cert_chain(self.root / "server.pem", self.root / "server.key")
         context.load_verify_locations(self.root / "ca.pem")
         context.verify_mode = ssl.CERT_REQUIRED
