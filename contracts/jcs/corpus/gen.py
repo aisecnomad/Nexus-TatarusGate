@@ -355,6 +355,9 @@ HAND = [
     ("num-nan", b"[NaN]", "refuse", "syntax", "NaN is not JSON"),
     ("num-infinity", b"[Infinity]", "refuse", "syntax", "Infinity is not JSON"),
     ("num-hex", b"[0x10]", "refuse", "syntax", "hex is not JSON"),
+    ("num-malformed-continuation-plus", b"3736820238493+", "refuse", "syntax", "continuation hard against the token is grammar, not trailing data (difffuzz 2026-12-17)"),
+    ("num-malformed-second-exponent", b"[2861e21669614E0984786]", "refuse", "syntax", "second exponent is grammar, judged before magnitude (difffuzz 2026-12-17)"),
+    ("num-malformed-dot-after-unsafe", b"[1e17.]", "refuse", "syntax", "trailing dot on an unsafe magnitude is still syntax first (difffuzz 2026-12-17)"),
     # Strings and keys.
     ("dup-plain", b'{"a":1,"a":2}', "refuse", "duplicate-key", "duplicate member"),
     ("dup-escape", b'{"a":1,"\\u0061":2}', "refuse", "duplicate-key", "escape-collision duplicate"),
