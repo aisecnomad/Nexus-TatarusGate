@@ -142,7 +142,7 @@ The members that carry a security decision:
 | --- | --- |
 | `trust_roots_sha256` | The roots are accepted only if they hash to this value, written as 64 lowercase hexadecimal characters without the `sha256:` prefix that `tatarusctl` takes. Pin it from the ceremony record, not from the file on disk. |
 | `entry_catalog_reviewers` | How many distinct registry reviewers must have signed the catalog. The library's floor of two applies when this is lower. |
-| `state_dir` | Where the highest catalog version the process has accepted is kept. A catalog older than that is refused even when it is validly signed, so an old file cannot be put back. Only this process may write there, and the process checks that nobody else can ([Prerequisites](#prerequisites)). |
+| `state_dir` | Where the highest catalog version the process has accepted is kept, and the [pod binding journal](#pod-binding-journal). A catalog older than that is refused even when it is validly signed, so an old file cannot be put back. Only this process may write there, and the process checks that nobody else can ([Prerequisites](#prerequisites)). |
 | `identity` | Either the Workload API socket with the SPIFFE ID expected of this process and `spire_agent_uid`, the user that the process on the other end of the socket must run as, or PEM files named `certificate_chain`, `private_key` and `trust_bundle`. Naming members of both is an error. The agent's account is checked on every connection, before anything is asked of it, and `spire_agent_uid` is required with the socket: a socket with no account named is refused, because any process that can bind the path could otherwise be taken for the agent. `spire_agent_gid` may be added to require the group as well, and does not stand alone. |
 | `receipt_wal.quorum` | Required with more than one replica, and a strict majority. With one replica it is omitted or `1`, and the receipts say that the topology is standalone. |
 | `receipt_wal.node_key`, `node_chain` | The chain must certify the key under the pinned roots, and its subject must be this process's own SPIFFE ID. Otherwise the process does not start. |
@@ -424,6 +424,31 @@ show one debit, a retry is refused and both spending limits reflect it.
 The fixture compares the full reservation and nonce state on both servers.
 It uses local signing keys and a test mint log. It does not exercise
 a live provider, replicated Receipt WAL or the three-zone deployment gate.
+
+## Pod binding journal
+
+An agent registered with `per_txn_pod` or `single_user` state isolation has each
+of its pods held for one delegation tree or one person, because the pod may
+still hold that tree's or that person's state. The process writes each binding
+to `state_dir/pod-bindings` and waits for the disk before it releases the token
+that rests on it. When it starts, it reads the journal before it serves, so a
+pod that was held before a restart is still held after it.
+
+- **Keep it.** Back the directory up with the rest of `state_dir` and restore it
+  before starting on a new disk. Do not delete it to get a process to start: an
+  empty journal is every pod unbound, and the next root mint can put a second
+  person on a pod that still holds the first one's state.
+- **A start that fails on it.** `open the pod binding journal under state_dir`
+  means the directory is open in another process, is readable or writable by
+  someone else, is damaged before its last record, or holds a record this
+  version does not read. Fix the cause or restore the backup.
+- **A write that fails.** The request is refused `503 record_unavailable`, what
+  it minted is withdrawn, and the process refuses every later mint and reports
+  `503 record_unavailable` on `/v1/token/health` until it is restarted on a disk
+  it can write. Its memory may hold a binding the disk does not, and no token
+  may rest on that.
+
+The limits are [TD18](../kernel/known-limits.md#tatarus-tokend).
 
 ## Revocation recovery
 

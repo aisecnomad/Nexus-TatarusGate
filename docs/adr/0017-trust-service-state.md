@@ -60,6 +60,24 @@ single cluster or a standalone host (record 0002).
   evaluation-custody deployment, which is why that custody refuses
   high-impact calls (record 0004).
 
+## What is implemented
+
+The Revocation service follows this record. The Token Service does not yet:
+`tatarus-tokend` journals one part of its state, and the rest is in memory.
+
+| State | Kept | On a restart |
+| --- | --- | --- |
+| Pod bindings (`PerTxnPod`, `SingleUser`) | `state_dir/pod-bindings`, a `FramedLog`, synchronised before the token is released | Restored before anything is served. A journal that cannot be read stops the start. |
+| Accepted catalog version and revocation head | `state_dir`, the version guard | An older catalog or a shorter revocation feed is refused. |
+| Mint records | Receipt WAL quorum | Unaffected. |
+| Live trees, call and hop budgets, sessions, dispatch intents, held tickets | Memory | Forgotten. Exchanges and renewals on those trees are refused. |
+
+The bindings are journalled first because they are the one loss that admits a
+mint: forgetting a tree refuses its next call, and forgetting a binding lets a
+pod that holds one person's state serve another. The rest is recorded as
+[TD1](../kernel/known-limits.md#tatarus-tokend), and the journal's own limits as
+TD18.
+
 ## Alternatives considered
 
 - **PostgreSQL now.** Matches the specification. Deferred for the reasons

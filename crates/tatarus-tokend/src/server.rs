@@ -78,6 +78,7 @@ use tokio::net::TcpListener;
 use tokio::time::Instant;
 
 use crate::admission::{Admission, AdmissionLimits, Charge, Class};
+use crate::bindings::PodBindingJournal;
 use crate::mintlog::MintLog;
 use crate::refusal::{Refused, detail_of, new_trace, refusal_for, trace_text};
 use crate::refusals::{RefusalLimiter, Verdict};
@@ -165,6 +166,7 @@ pub struct TokenEndpoint {
     request_timeout: Duration,
     refusals: RefusalLimiter,
     admission: Admission,
+    bindings: PodBindingJournal,
 }
 
 impl std::fmt::Debug for TokenEndpoint {
@@ -198,6 +200,9 @@ pub struct EndpointParts {
     pub request_timeout: Duration,
     /// How fast each kind of caller may ask for mints.
     pub admission: AdmissionLimits,
+    /// Where the service's pod bindings are kept across a restart. It was opened over
+    /// `service`, which already holds what it stored.
+    pub bindings: PodBindingJournal,
 }
 
 impl TokenEndpoint {
@@ -218,6 +223,7 @@ impl TokenEndpoint {
             request_timeout: parts.request_timeout,
             refusals: RefusalLimiter::new(),
             admission: Admission::new(parts.admission),
+            bindings: parts.bindings,
         }
     }
 
@@ -245,7 +251,17 @@ impl TokenEndpoint {
     ) -> Result<T, ServiceUnavailable> {
         let mut guard: MutexGuard<'_, TokenService> =
             self.service.lock().map_err(|_| ServiceUnavailable)?;
-        Ok(f(&mut guard))
+        let done = f(&mut guard);
+        // Whatever `f` did to the pod bindings is on disk before the lock is given up. A mint
+        // has written its own already and withdrawn on failure ([`TokenEndpoint::mint`]). What
+        // is left is a withdrawal that freed a pod: if that cannot be written the journal
+        // keeps the failure, every later mint is refused, and a restart finds the pod bound.
+        if self.bindings.persist(&mut guard).is_err() {
+            tracing::error!(
+                "a pod binding change could not be made durable; mints are refused until restart"
+            );
+        }
+        Ok(done)
     }
 
     /// Hand a ticket from the host's approval verifier to the running
@@ -643,6 +659,10 @@ impl TokenEndpoint {
                     u64::try_from(key_ends.as_secs().saturating_sub(now.as_secs())).unwrap_or(0);
                 if !current {
                     refuse(Reason::StaleFreshness, Stage::Dispatch, trace)
+                } else if self.bindings.has_failed() {
+                    // Every mint is refused until the process restarts over a disk it can
+                    // write: a service in that state does not say it is healthy.
+                    refuse(Reason::RecordUnavailable, Stage::Dispatch, trace)
                 } else if key_valid_secs < MIN_KEY_LIFE_FOR_HEALTH.as_secs() {
                     // The key's certificate is about to end, or has: a service that cannot mint
                     // for much longer does not say it is healthy.
@@ -1025,13 +1045,24 @@ impl TokenEndpoint {
         ) -> Result<MintedToken, MintError>,
     ) -> Result<Minted, Failure> {
         self.with_service(|service| {
-            start_mint(
+            // Memory may hold a binding the disk does not: nothing rests on it.
+            if self.bindings.has_failed() {
+                return Err(Failure::Unrecorded);
+            }
+            let minted = start_mint(
                 service,
                 deadline,
                 self.revocation.as_ref(),
                 self.clock.as_ref(),
                 mint,
-            )
+            )?;
+            // The binding this mint made is durable before the lock is given up, so no other
+            // request is admitted by a binding a restart would forget.
+            if self.bindings.persist(service).is_err() {
+                let _ = service.withdraw(&minted.0, minted.1);
+                return Err(Failure::Unrecorded);
+            }
+            Ok(minted)
         })
         .map_err(|ServiceUnavailable| Failure::Unavailable)?
         .map(|(token, at, revocations)| Minted {
@@ -1116,6 +1147,8 @@ enum Failure {
     Late,
     /// The service lock is poisoned.
     Unavailable,
+    /// A pod binding could not be made durable, now or earlier. What was minted is withdrawn.
+    Unrecorded,
     /// The service refused.
     Mint(MintError),
 }
@@ -1129,6 +1162,11 @@ impl Failure {
             Self::Stale => refuse(Reason::StaleFreshness, Stage::Dispatch, trace),
             Self::Late => shed(trace),
             Self::Unavailable => refuse(Reason::DependencyUnavailable, Stage::Dispatch, trace),
+            Self::Unrecorded => with_detail(
+                refuse(Reason::RecordUnavailable, Stage::Dispatch, trace),
+                "the pod binding journal is not writable; restart after the disk is repaired"
+                    .to_owned(),
+            ),
             Self::Mint(error) => {
                 let response = refusal_response(&refusal_for(&error, trace));
                 // The detail is the operator's, under the trace the caller was given: it goes

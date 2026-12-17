@@ -414,6 +414,72 @@ enum PodBindingState {
 
 type PodBinding = ((SpiffeId, PodUid), PodBindingState);
 
+/// What a pod is held for under its agent's state isolation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PodHeldFor {
+    /// One delegation tree (`PerTxnPod`).
+    Tree(Txn),
+    /// One originating subject (`SingleUser`).
+    User(Subject),
+}
+
+/// One pod of one agent, and what it is held for.
+///
+/// The service refuses a mint that would have a pod serve a second tree or a second user,
+/// because the pod may still hold the first one's state. That refusal is only as lasting as
+/// the service's memory of the binding, so a host that restarts keeps these records on disk
+/// ([`TokenService::keep_pod_binding_changes`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PodBindingRecord {
+    /// The agent workload the pod runs.
+    pub agent: SpiffeId,
+    /// The pod instance.
+    pub pod: PodUid,
+    /// The tree or user it is held for.
+    pub held_for: PodHeldFor,
+}
+
+impl PodBindingRecord {
+    fn of(key: &(SpiffeId, PodUid), state: &PodBindingState) -> Self {
+        Self {
+            agent: key.0.clone(),
+            pod: key.1.clone(),
+            held_for: match state {
+                PodBindingState::PerTxn(txn) => PodHeldFor::Tree(txn.clone()),
+                PodBindingState::SingleUser(sub) => PodHeldFor::User(sub.clone()),
+            },
+        }
+    }
+
+    fn into_parts(self) -> PodBinding {
+        let state = match self.held_for {
+            PodHeldFor::Tree(txn) => PodBindingState::PerTxn(txn),
+            PodHeldFor::User(sub) => PodBindingState::SingleUser(sub),
+        };
+        ((self.agent, self.pod), state)
+    }
+}
+
+/// A change to the pod bindings, in the order the service made it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PodBindingChange {
+    /// The pod was bound.
+    Bound(PodBindingRecord),
+    /// The binding was dropped: the root it was made for was withdrawn before its token left
+    /// the service ([`TokenService::withdraw`]).
+    Released(PodBindingRecord),
+}
+
+/// A stored pod binding change does not follow from the ones before it: the pod is already
+/// held for something else, or the binding to release is not the one held. The record of
+/// bindings is damaged or is not this service's, and the host must not serve from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a stored pod binding conflicts with the bindings before it")]
+pub struct PodBindingConflict;
+
 /// Request from an edge initiator to start a new delegation tree and mint its first token (`RMP-031`).
 #[derive(Debug, Clone)]
 pub struct RootMintRequest {
@@ -1856,6 +1922,8 @@ pub struct TokenService {
     /// How many dispatch intents are kept on record at once.
     intent_capacity: usize,
     pod_isolation: BTreeMap<(SpiffeId, PodUid), PodBindingState>,
+    /// The changes to `pod_isolation` the host has not taken yet, when it keeps them.
+    pod_binding_changes: Option<Vec<PodBindingChange>>,
     /// The session rules of each identity provider, by configured name.
     session_policies: BTreeMap<IssuerName, SessionPolicy>,
     /// The identity-provider sessions with a live tree, and the ended ones still remembered.
@@ -1936,6 +2004,7 @@ impl TokenService {
             store: TransactionalStore::default(),
             intent_capacity: MAX_INTENTS_ON_RECORD,
             pod_isolation: BTreeMap::new(),
+            pod_binding_changes: None,
             session_policies,
             sessions: BTreeMap::new(),
             tree_sessions: BTreeMap::new(),
@@ -2265,8 +2334,11 @@ impl TokenService {
                 // pod bound to this tree is freed, and a pod bound to a user never is.
                 if let Some(key) = pod
                     && self.pod_isolation.get(key) == Some(&PodBindingState::PerTxn(txn.clone()))
+                    && let Some(state) = self.pod_isolation.remove(key)
                 {
-                    self.pod_isolation.remove(key);
+                    self.note_pod_binding(PodBindingChange::Released(PodBindingRecord::of(
+                        key, &state,
+                    )));
                 }
                 self.prune_sessions(now);
                 Withdrawn::Root
@@ -2806,9 +2878,80 @@ impl TokenService {
         sub: &Subject,
     ) -> Result<(), MintError> {
         if let Some((key, state)) = self.pod_binding(agent_spiffe, pod_uid, isolation, txn, sub)? {
-            self.pod_isolation.insert(key, state);
+            self.bind_pod(key, state);
         }
         Ok(())
+    }
+
+    fn bind_pod(&mut self, key: (SpiffeId, PodUid), state: PodBindingState) {
+        self.note_pod_binding(PodBindingChange::Bound(PodBindingRecord::of(&key, &state)));
+        self.pod_isolation.insert(key, state);
+    }
+
+    fn note_pod_binding(&mut self, change: PodBindingChange) {
+        if let Some(changes) = self.pod_binding_changes.as_mut() {
+            changes.push(change);
+        }
+    }
+
+    /// Starts keeping every change to the pod bindings for the host to take
+    /// ([`TokenService::take_pod_binding_changes`]).
+    ///
+    /// A host that outlives a restart calls this once, before it serves, and after each call
+    /// that can mint or withdraw takes the changes and makes them durable before the token
+    /// leaves: a binding that is forgotten lets a pod that holds one user's state serve
+    /// another. A host that never takes them must not call this, since they would only grow.
+    pub fn keep_pod_binding_changes(&mut self) {
+        self.pod_binding_changes.get_or_insert_with(Vec::new);
+    }
+
+    /// The changes to the pod bindings since the last call, oldest first. Empty unless
+    /// [`TokenService::keep_pod_binding_changes`] was called.
+    pub fn take_pod_binding_changes(&mut self) -> Vec<PodBindingChange> {
+        self.pod_binding_changes
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Applies one stored change, as a host does for each record it kept, in order, before it
+    /// serves. The change is not reported again by [`TokenService::take_pod_binding_changes`].
+    ///
+    /// A binding that is already held as stored, and a release of a binding that is not held
+    /// at all, are accepted: a host may have written a change and stopped before it knew.
+    ///
+    /// # Errors
+    /// Returns [`PodBindingConflict`] when the pod is held for something else than the change
+    /// says. Nothing is changed, and the host must stop: bindings it cannot read are bindings
+    /// it cannot enforce.
+    pub fn restore_pod_binding(
+        &mut self,
+        change: PodBindingChange,
+    ) -> Result<(), PodBindingConflict> {
+        match change {
+            PodBindingChange::Bound(record) => {
+                let (key, state) = record.into_parts();
+                match self.pod_isolation.get(&key) {
+                    None => {
+                        self.pod_isolation.insert(key, state);
+                        Ok(())
+                    }
+                    Some(held) if *held == state => Ok(()),
+                    Some(_) => Err(PodBindingConflict),
+                }
+            }
+            PodBindingChange::Released(record) => {
+                let (key, state) = record.into_parts();
+                match self.pod_isolation.get(&key) {
+                    None => Ok(()),
+                    Some(held) if *held == state => {
+                        self.pod_isolation.remove(&key);
+                        Ok(())
+                    }
+                    Some(_) => Err(PodBindingConflict),
+                }
+            }
+        }
     }
 
     fn active_working_key<'a>(
@@ -3201,7 +3344,7 @@ impl TokenService {
             if matches!(state, PodBindingState::PerTxn(_)) {
                 bound_to_this_tree = Some(pod.clone());
             }
-            self.pod_isolation.insert(pod, state);
+            self.bind_pod(pod, state);
         }
         self.store.open_tree(tree, record, jti, lineage, meta);
 
