@@ -1,7 +1,9 @@
+//go:build difffuzz
+
 // Command difffuzz is the shipping-Go half of the JCS differential fuzz
-// harness (plan slice 4). It lives under controller/internal/ so the
-// production dependency-graph check (tools/ci/check_go_differential.py)
-// treats it as differential code: no shipped binary imports it.
+// harness (plan slice 4). It lives under controller/internal/ and is gated
+// behind the `difffuzz` build tag so the default verifier module contains
+// no command packages and no shipped binary imports it.
 //
 // Protocol, one case per line in each direction: stdin lines are base64
 // of the raw input bytes; stdout lines are

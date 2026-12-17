@@ -31,7 +31,7 @@ structured, odd mutated):
 
 ```sh
 cargo build -p tatarus-canon --features difffuzz --bin canon-difffuzz --locked
-(cd controller && go build -o ../target/difffuzz-go ./internal/jcs/difffuzz)
+(cd controller && go build -tags difffuzz -o ../target/difffuzz-go ./internal/jcs/difffuzz)
 python3 contracts/jcs/difffuzz/difffuzz.py                    # seed 20261217, 10,000 cases
 python3 contracts/jcs/difffuzz/difffuzz.py --seed 42 --cases 50000
 python3 contracts/jcs/difffuzz/difffuzz.py --seconds 3600     # campaign; seed advances per batch
@@ -68,7 +68,7 @@ fails on any mismatch. Insert after the
         run: |
           cargo +1.100.0 build -p tatarus-canon --features difffuzz \
             --bin canon-difffuzz --locked
-          (cd controller && go build -o ../target/difffuzz-go ./internal/jcs/difffuzz)
+          (cd controller && go build -tags difffuzz -o ../target/difffuzz-go ./internal/jcs/difffuzz)
           python3 contracts/jcs/difffuzz/difffuzz.py --seed 20261217 --cases 10000
 ```
 
@@ -110,7 +110,7 @@ signed for a tag that has not survived the campaign. Insert before
         run: |
           cargo +1.100.0 build -p tatarus-canon --features difffuzz \
             --bin canon-difffuzz --locked
-          (cd controller && go build -o ../target/difffuzz-go ./internal/jcs/difffuzz)
+          (cd controller && go build -tags difffuzz -o ../target/difffuzz-go ./internal/jcs/difffuzz)
           python3 contracts/jcs/difffuzz/difffuzz.py --seed 20261217 --seconds 3600
 ```
 

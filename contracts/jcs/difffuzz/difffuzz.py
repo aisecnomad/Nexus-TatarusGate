@@ -350,7 +350,7 @@ def main(argv: list[str] | None = None) -> int:
         if not Path(path).is_file():
             print(f"difffuzz: {name} helper not built: {path}\n"
                   "build: cargo build -p tatarus-canon --features difffuzz "
-                  "--bin canon-difffuzz && (cd controller && go build "
+                  "--bin canon-difffuzz && (cd controller && go build -tags difffuzz "
                   "-o ../target/difffuzz-go ./internal/jcs/difffuzz)",
                   file=sys.stderr)
             return 2
