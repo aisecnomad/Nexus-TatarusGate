@@ -52,6 +52,8 @@ impl PostgresErasure {
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE')
             AND has_table_privilege(current_user, 'tatarus_memory.tombstone', 'SELECT')
             AND has_table_privilege(current_user, 'tatarus_memory.derived', 'SELECT')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.derived', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.derived', 'INSERT,UPDATE')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.tombstone', 'UPDATE,DELETE,TRUNCATE')
             FROM pg_catalog.pg_stat_ssl JOIN pg_catalog.pg_roles ON rolname = current_user
             WHERE pid = pg_catalog.pg_backend_pid()";
@@ -258,8 +260,7 @@ async fn prepare(
     if inserted == 0 {
         return status(tx, plan, digest).await?.ok_or(Unavailable);
     }
-    for target in plan.targets() {
-        let selection = Selection::new(target)?;
+    for selection in Selection::in_lock_order(plan)? {
         let partition = selection.partition.as_slice();
         tx.query_one("SELECT tatarus_memory.lock_partition($1)", &[&partition])
             .await
@@ -338,6 +339,18 @@ struct Selection {
 }
 
 impl Selection {
+    // The signed plan is ordered by Partition fields. Both lineage writers
+    // acquire locks in PostgreSQL bytea order on the hashed partition address.
+    fn in_lock_order(plan: &Plan) -> Result<Vec<Self>, Unavailable> {
+        let mut selections = plan
+            .targets()
+            .iter()
+            .map(Self::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        selections.sort_unstable_by_key(|selection| selection.partition);
+        Ok(selections)
+    }
+
     fn new(target: &Target) -> Result<Self, Unavailable> {
         let partition = *partition_address(&target.partition)?.as_bytes();
         let (all, addresses) = match &target.selector {
@@ -375,4 +388,47 @@ async fn delete_records(tx: &Transaction<'_>, selection: &Selection) -> Result<(
                         &[&selection.partition.as_slice(), &selection.all, &selection.addresses])
                         .await.map_err(|_| Unavailable)?;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::{Owner, Partition, PartitionTrust};
+    use tatarus_core::{Namespace, OperationId, UnixMillis, UserHandle};
+
+    #[test]
+    fn erasure_locks_follow_lineage_address_order_without_reordering_the_plan() {
+        let owner = UserHandle::from_bytes([4; 8]);
+        let tenant = Namespace::parse("finance").unwrap();
+        let targets = [PartitionTrust::Curated, PartitionTrust::Scratchpad].map(|trust| Target {
+            partition: Partition {
+                tenant: tenant.clone(),
+                domain: BackendName::parse("internal").unwrap(),
+                store: BackendName::parse("notes").unwrap(),
+                owner: Owner::Personal(owner.clone()),
+                trust,
+            },
+            selector: Selector::PersonalPartition,
+            backups_expire_at: UnixMillis::from_secs(120),
+        });
+        let plan = Plan::new(
+            OperationId::from_random([7; 16]),
+            tenant,
+            owner,
+            targets.into(),
+        )
+        .unwrap();
+        let digest = plan.digest().unwrap();
+        let mut addresses: Vec<_> = plan
+            .targets()
+            .iter()
+            .map(|t| *partition_address(&t.partition).unwrap().as_bytes())
+            .collect();
+        assert!(!addresses.is_sorted(), "fixture must reverse lock order");
+        addresses.sort_unstable();
+        let selections = Selection::in_lock_order(&plan).unwrap();
+        assert!(selections.iter().map(|s| s.partition).eq(addresses));
+        assert_eq!(plan.digest().unwrap(), digest);
+    }
 }

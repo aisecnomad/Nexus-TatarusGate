@@ -116,6 +116,20 @@ async fn erasure_session(
         GRANT INSERT, UPDATE (completed) ON tatarus_memory.erasure TO tatarus_eraser;
         GRANT SELECT, INSERT ON tatarus_memory.tombstone TO tatarus_eraser;
         GRANT EXECUTE ON FUNCTION tatarus_memory.lock_subject(text, text), tatarus_memory.lock_partition(bytea) TO tatarus_eraser");
+    for privilege in ["DELETE", "UPDATE (origin_address)"] {
+        db.sql(
+            DATABASE,
+            &format!("GRANT {privilege} ON tatarus_memory.derived TO tatarus_eraser"),
+        );
+        assert!(
+            try_connect_eraser(source, server, db).await.is_err(),
+            "eraser accepted with {privilege} on derived lineage"
+        );
+        db.sql(
+            DATABASE,
+            &format!("REVOKE {privilege} ON tatarus_memory.derived FROM tatarus_eraser"),
+        );
+    }
     connect_eraser(source, server, db).await
 }
 
@@ -124,6 +138,14 @@ async fn connect_eraser(
     server: &SpiffeId,
     db: &Database,
 ) -> PostgresErasure {
+    try_connect_eraser(source, server, db).await.unwrap()
+}
+
+async fn try_connect_eraser(
+    source: &Arc<IdentitySource>,
+    server: &SpiffeId,
+    db: &Database,
+) -> Result<PostgresErasure, Unavailable> {
     let client = client_config(source.clone(), ExpectedServer::Exact(server.clone())).unwrap();
     let socket = TcpStream::connect(db.address).await.unwrap();
     let (stream, _) = client
@@ -140,9 +162,7 @@ async fn connect_eraser(
     tokio::spawn(async move {
         let _result = connection.await;
     });
-    PostgresErasure::attach(client, DATABASE, BackendName::parse("notes").unwrap())
-        .await
-        .unwrap()
+    PostgresErasure::attach(client, DATABASE, BackendName::parse("notes").unwrap()).await
 }
 
 #[tokio::test]
@@ -317,6 +337,7 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         tatarus_memory.promote_with_lineage(text, text, bytea, bytea, text, bytea, bytea, bytea, text, bytea, bigint, bytea[], bytea[])
         TO tatarus_writer",
     );
+    db.sql(DATABASE, include_str!("postgres_tests/lineage.sql"));
     let (first, second) = tokio::join!(writer.insert(&record), another.insert(&record));
     assert!(matches!(
         (first.unwrap(), second.unwrap()),

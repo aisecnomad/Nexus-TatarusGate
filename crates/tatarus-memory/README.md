@@ -116,7 +116,10 @@ not-yet-valid or overlong-scratchpad record is indistinguishable from an
 absent one on every path. Apply `sql/memory.sql`, `sql/erasure.sql`, `sql/promotion.sql`,
 `sql/holds.sql` and `sql/derived.sql` in that order through the migration
 owner. On an existing database apply only outstanding migrations. Apply each
-file atomically and budget for exclusive table locks. Grant the writer
+file atomically and budget for exclusive table locks. If `derived` already
+exists, upgrade the lineage functions by applying the marked section of
+`sql/derived.sql` from `valid_lineage_addresses` through the final `REVOKE`
+in one migration-owner transaction. Grant the writer
 `USAGE` on the schema, `SELECT` on `entry`, `tombstone` and `derived`, and
 `EXECUTE` on `tatarus_memory.put` and `tatarus_memory.put_with_lineage`.
 Grant `EXECUTE` on `tatarus_memory.promote_with_lineage` only to the identity
@@ -149,7 +152,8 @@ The hold procedure shares a subject lock with the eraser. A hold that
 commits first suspends deletion until the last matching case closes. The dedicated
 mTLS erasure role needs `USAGE` on the schema, `SELECT` on `entry`, `erasure`,
 `legal_hold`, `tombstone` and `derived`, `INSERT` on `erasure` and `tombstone`, and column-level
-`UPDATE` on `entry.ciphertext` and `erasure.completed`. Grant `EXECUTE` on
+`UPDATE` on `entry.ciphertext` and `erasure.completed`. Both the eraser and writer
+require read-only access to `derived`, including its individual columns. Grant `EXECUTE` on
 `lock_subject` and `lock_partition` to that role. Completion reads storage
 directly and retains the tombstones. Multi-provider deletion, key destruction
 and restoration from an independent tombstone record still require qualification.
@@ -209,7 +213,7 @@ and loopback TLS. Put the PostgreSQL 17+ `initdb`, `pg_ctl` and `psql` binaries 
 
 ```sh
 cargo test --locked -p tatarus-memory
-cargo test --locked -p tatarus-memory --test postgres -- --ignored
+cargo test --locked -p tatarus-memory --lib -- --ignored --exact postgres_tests::tls_store_persists_encrypted_records_and_preserves_tombstones
 ```
 
 Phase 4 qualification still requires gateway and framework integration,

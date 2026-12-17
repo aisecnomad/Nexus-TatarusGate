@@ -628,6 +628,13 @@ CONTRACTS_GATES = [
     ],
     SETUP_PYTHON,
     [
+        "      - name: Verify the shared JCS corpus checksum and regeneration",
+        "        working-directory: contracts/jcs/corpus",
+        "        run: |",
+        "          sha256sum --check --strict corpus.sha256",
+        "          python3 -I gen.py --check",
+    ],
+    [
         "      - name: Check out the producer of the ShadowScan fixtures",
         "        uses: actions/checkout@<pinned>",
         "        with:",

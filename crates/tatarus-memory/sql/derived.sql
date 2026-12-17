@@ -14,12 +14,32 @@ CREATE TABLE tatarus_memory.derived (
 CREATE INDEX memory_by_derived_origin
     ON tatarus_memory.derived (origin_partition, origin_address);
 
+-- For an existing derived table, apply from here through the final REVOKE
+-- in one migration-owner transaction. Check the shape before unnesting:
+-- multidimensional arrays expand across every dimension and NULL addresses
+-- cannot acquire the partition lock or match a tombstone.
+CREATE OR REPLACE FUNCTION tatarus_memory.valid_lineage_addresses(
+    partitions bytea[], entries bytea[]
+) RETURNS boolean
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
+    SELECT CASE WHEN array_ndims(partitions) = 1 AND array_ndims(entries) = 1
+                AND cardinality(partitions) BETWEEN 1 AND 32
+                AND cardinality(entries) = cardinality(partitions)
+        THEN NOT EXISTS (
+            SELECT FROM unnest(partitions, entries) AS origin(partition_address, entry_address)
+            WHERE octet_length(origin.partition_address) IS DISTINCT FROM 32
+               OR octet_length(origin.entry_address) IS DISTINCT FROM 32
+        )
+        ELSE false END
+$$;
+REVOKE ALL ON FUNCTION tatarus_memory.valid_lineage_addresses(bytea[], bytea[]) FROM PUBLIC;
+
 -- Like put, plus lineage: locks every involved partition in sorted order
 -- (the same locks erasure preparation takes per target partition), refuses
 -- when the entry or any origin is tombstoned, and commits the entry and
 -- its lineage rows in one transaction. Returns 1 written, 0 already
 -- present, -1 refused.
-CREATE FUNCTION tatarus_memory.put_with_lineage(
+CREATE OR REPLACE FUNCTION tatarus_memory.put_with_lineage(
     p_address bytea, p_partition bytea, p_key_id text, p_ciphertext bytea,
     p_origin_partitions bytea[], p_origin_entries bytea[]
 ) RETURNS integer
@@ -28,10 +48,10 @@ DECLARE
     inserted integer;
     part bytea;
 BEGIN
-    IF p_ciphertext IS NULL OR p_origin_partitions IS NULL OR p_origin_entries IS NULL
-       OR coalesce(array_length(p_origin_partitions, 1), 0) <> coalesce(array_length(p_origin_entries, 1), 0)
-       OR coalesce(array_length(p_origin_partitions, 1), 0) > 32 THEN
-        RAISE EXCEPTION 'a derived write requires bounded lineage';
+    IF p_ciphertext IS NULL OR octet_length(p_address) IS DISTINCT FROM 32
+       OR octet_length(p_partition) IS DISTINCT FROM 32
+       OR NOT tatarus_memory.valid_lineage_addresses(p_origin_partitions, p_origin_entries) THEN
+        RAISE EXCEPTION 'a derived write requires bounded lineage' USING ERRCODE = '22023';
     END IF;
     FOR part IN
         SELECT DISTINCT locked FROM (
@@ -63,7 +83,7 @@ $$;
 
 -- Like promote, plus the destination's full lineage (the source and its
 -- own origins), checked against tombstones and committed atomically.
-CREATE FUNCTION tatarus_memory.promote_with_lineage(
+CREATE OR REPLACE FUNCTION tatarus_memory.promote_with_lineage(
     p_tenant text, p_owner text,
     p_source_partition bytea, p_source bytea, p_source_key text, p_source_ciphertext bytea,
     p_destination_partition bytea, p_destination bytea, p_destination_key text,
@@ -75,13 +95,13 @@ DECLARE
     inserted integer;
     part bytea;
 BEGIN
-    IF p_source_partition IS NULL OR p_destination_partition IS NULL OR
+    IF octet_length(p_source_partition) IS DISTINCT FROM 32 OR
+       octet_length(p_destination_partition) IS DISTINCT FROM 32 OR
+       octet_length(p_source) IS DISTINCT FROM 32 OR octet_length(p_destination) IS DISTINCT FROM 32 OR
        p_source_partition = p_destination_partition OR p_source = p_destination OR
        p_source_ciphertext IS NULL OR p_destination_ciphertext IS NULL OR
        p_tenant IS NULL OR p_owner IS NULL OR p_valid_until IS NULL OR
-       p_origin_partitions IS NULL OR p_origin_entries IS NULL OR
-       coalesce(array_length(p_origin_partitions, 1), 0) <> coalesce(array_length(p_origin_entries, 1), 0) OR
-       coalesce(array_length(p_origin_partitions, 1), 0) > 32 THEN
+       NOT tatarus_memory.valid_lineage_addresses(p_origin_partitions, p_origin_entries) THEN
         RETURN -1;
     END IF;
 
