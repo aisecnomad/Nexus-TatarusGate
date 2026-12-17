@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tatarus_core::{
     BackendName, OperationId, Reason, ResourceUri, Sha256Digest, SpiffeId, Subject, ToolName, Txn,
+    UnixMillis,
 };
 use tatarus_dispatch_record::{
     CallByDigest, DispatchRecorder, IntentByDigest, IntentFacts, IntentRefused, OutcomeRecord,
@@ -65,8 +66,50 @@ pub(crate) struct ExchangeFacts {
     pub(crate) policy_version: Option<Sha256Digest>,
     pub(crate) intent_digest: Option<Sha256Digest>,
     pub(crate) approval_h: Option<Sha256Digest>,
+    pub(crate) call_deadline: UnixMillis,
     pub(crate) body: Vec<u8>,
     pub(crate) proof: Option<String>,
+}
+
+/// The acknowledged intent of one call, as an egress credential broker may
+/// check a release against it (`ARCH-176`, `VH1`).
+///
+/// A value exists only once the Engine allowed the operation, Gate 5 bound
+/// the decision to the exact bytes, and a WAL quorum acknowledged the signed
+/// intent: [`FactsSlot::take_acknowledged_for`] gives it out once, for the
+/// operation it was recorded for, and the slot is spent afterwards. It
+/// carries no credential, no body and no signed proof: those belong to the
+/// Token Service exchange alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcknowledgedIntent {
+    /// The operation the intent was recorded for.
+    pub operation: OperationId,
+    /// The Registry entry of the target.
+    pub backend: BackendName,
+    /// The tool called.
+    pub tool: ToolName,
+    /// The destination the credential is minted for and the request is sent to.
+    pub target: ResourceUri,
+    /// The workload Gate 1 authenticated.
+    pub actor: SpiffeId,
+    /// The delegation tree the call belongs to.
+    pub txn: Txn,
+    /// The user the tree acts for.
+    pub subject: Subject,
+    /// The target the Engine resolved and allowed.
+    pub resolved: Target,
+    /// The digest of the exact bytes the Engine allowed.
+    pub request_digest: Sha256Digest,
+    /// The Registry version the decision used.
+    pub registry_version: u64,
+    /// The digest of the policy bundle versions the decision used.
+    pub policy_version: Option<Sha256Digest>,
+    /// The digest of the signed intent the quorum acknowledged.
+    pub intent_digest: Sha256Digest,
+    /// The digest H of the approved request, when the call was approved.
+    pub approval_h: Option<Sha256Digest>,
+    /// When the call must have ended; the sealed dispatch deadline.
+    pub call_deadline: UnixMillis,
 }
 
 impl fmt::Debug for FactsSlot {
@@ -160,6 +203,7 @@ impl FactsSlot {
             policy_version: facts.policy_bundle_versions.digest(),
             intent_digest: None,
             approval_h: facts.approval_h,
+            call_deadline: facts.call_deadline,
         };
         self.install(operation, facts, Some(exchange))
     }
@@ -198,6 +242,37 @@ impl FactsSlot {
             return None;
         };
         (held_for == *operation).then_some(facts)
+    }
+
+    /// The acknowledged intent of `operation`, once.
+    ///
+    /// `Some` only while the slot is ready: the Engine allowed `operation`,
+    /// Gate 5 bound the decision to the bytes, and a WAL quorum acknowledged
+    /// the signed intent. Any other state, another operation, or a second
+    /// call answers `None`, and the slot is spent either way, so an exchange
+    /// and a brokered release can never both draw on one intent.
+    #[must_use]
+    pub fn take_acknowledged_for(&self, operation: &OperationId) -> Option<AcknowledgedIntent> {
+        let facts = self.take_exchange_for(operation)?;
+        // `Ready` is only entered through `acknowledged` with the digest set;
+        // a facts view without one is not an acknowledged intent.
+        let intent_digest = facts.intent_digest?;
+        Some(AcknowledgedIntent {
+            operation: operation.clone(),
+            backend: facts.backend,
+            tool: facts.tool,
+            target: facts.target,
+            actor: facts.actor,
+            txn: facts.txn,
+            subject: facts.subject,
+            resolved: facts.resolved,
+            request_digest: facts.digest,
+            registry_version: facts.registry_version,
+            policy_version: facts.policy_version,
+            intent_digest,
+            approval_h: facts.approval_h,
+            call_deadline: facts.call_deadline,
+        })
     }
 
     // Take both views off the slot while the WAL is in flight. Only the
@@ -494,5 +569,93 @@ impl DispatchIntentPort for WalIntentPort {
             }
             Err(failure) => Err(self.refuse(failure)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tatarus_core::{ActionClasses, Effect};
+    use tatarus_pep::TargetKind;
+
+    use super::*;
+
+    fn operation(n: u8) -> OperationId {
+        OperationId::parse(&format!("op-00000000-0000-4000-8000-0000000000{n:02}")).unwrap()
+    }
+
+    fn facts(intent_digest: Option<Sha256Digest>) -> Box<ExchangeFacts> {
+        let target = ResourceUri::parse("https://billing.acme.internal/mcp").unwrap();
+        Box::new(ExchangeFacts {
+            backend: BackendName::parse("billing").unwrap(),
+            tool: ToolName::parse("get_record").unwrap(),
+            target: target.clone(),
+            actor: SpiffeId::parse("spiffe://acme.internal/ns/agents/sa/billing-agent").unwrap(),
+            txn: Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap(),
+            subject: Subject::parse("usr_0123456789abcdef").unwrap(),
+            resolved: Target {
+                audience: Some(target),
+                kind: TargetKind::Tool,
+                classes: ActionClasses::from_recorded(Some(&[])),
+                effect: Effect::ReadOnly,
+            },
+            digest: Sha256Digest::from_bytes([7; 32]),
+            registry_version: 3,
+            policy_version: Some(Sha256Digest::from_bytes([8; 32])),
+            intent_digest,
+            approval_h: None,
+            call_deadline: UnixMillis::from_secs(1_800_000_060),
+            body: Vec::new(),
+            proof: None,
+        })
+    }
+
+    fn slot_in(state: SlotState) -> FactsSlot {
+        let slot = FactsSlot::new();
+        *slot.state.lock().unwrap() = state;
+        slot
+    }
+
+    #[test]
+    fn an_acknowledged_intent_is_given_out_once_for_its_own_operation() {
+        let digest = Sha256Digest::from_bytes([9; 32]);
+        let slot = slot_in(SlotState::Ready(operation(1), facts(Some(digest))));
+        let intent = slot
+            .take_acknowledged_for(&operation(1))
+            .expect("a ready slot answers for its operation");
+        assert_eq!(intent.operation, operation(1));
+        assert_eq!(intent.intent_digest, digest);
+        assert_eq!(intent.request_digest, Sha256Digest::from_bytes([7; 32]));
+        assert_eq!(intent.call_deadline, UnixMillis::from_secs(1_800_000_060));
+        assert_eq!(intent.backend, BackendName::parse("billing").unwrap());
+        // The slot is spent: neither view can draw on the intent again.
+        assert!(slot.take_acknowledged_for(&operation(1)).is_none());
+        assert!(slot.take_exchange_for(&operation(1)).is_none());
+    }
+
+    #[test]
+    fn another_operation_gets_nothing_and_spends_the_slot() {
+        let slot = slot_in(SlotState::Ready(
+            operation(1),
+            facts(Some(Sha256Digest::from_bytes([9; 32]))),
+        ));
+        assert!(slot.take_acknowledged_for(&operation(2)).is_none());
+        assert!(
+            slot.take_acknowledged_for(&operation(1)).is_none(),
+            "a wrong draw spends the slot for the right one too"
+        );
+    }
+
+    #[test]
+    fn a_slot_that_is_not_ready_answers_nothing() {
+        for state in [SlotState::Empty, SlotState::Recording, SlotState::Spent] {
+            let slot = slot_in(state);
+            assert!(slot.take_acknowledged_for(&operation(1)).is_none());
+        }
+    }
+
+    #[test]
+    fn a_ready_view_without_an_acknowledged_digest_is_not_an_intent() {
+        let slot = slot_in(SlotState::Ready(operation(1), facts(None)));
+        assert!(slot.take_acknowledged_for(&operation(1)).is_none());
     }
 }
