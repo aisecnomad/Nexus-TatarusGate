@@ -6,7 +6,7 @@
 //! refused when the grant is revoked or the revocation replica lists the
 //! subject or backend.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,6 +43,9 @@ pub enum ReleaseFault {
     /// No randomness for the proof nonce.
     #[error("no randomness for the vault release authority")]
     Randomness,
+    /// The backend is not one of the vault routes.
+    #[error("the backend is not vault-brokered")]
+    NotVault,
 }
 
 /// Facts the Engine has already allowed, which a release proof must match.
@@ -97,6 +100,7 @@ pub struct GatewayReleaseAuthority {
     clock: Arc<dyn Clock>,
     /// Tenant named by the vault routes this authority releases for.
     tenant_id: String,
+    backends: BTreeSet<BackendName>,
     grants: Mutex<BTreeMap<OperationId, Issued>>,
     oracle: Mutex<Option<ReleaseOracle>>,
 }
@@ -118,14 +122,25 @@ impl GatewayReleaseAuthority {
     pub fn new(
         clock: Arc<dyn Clock>,
         tenant_id: impl Into<String>,
+        backends: impl IntoIterator<Item = BackendName>,
     ) -> Result<Self, DeploymentError> {
         Ok(Self {
             key: HmacKey::from_secret(&Secret::<32>::random()?),
             clock,
             tenant_id: tenant_id.into(),
+            backends: backends.into_iter().collect(),
             grants: Mutex::new(BTreeMap::new()),
             oracle: Mutex::new(None),
         })
+    }
+
+    /// Whether a release grant is issued for `backend`.
+    ///
+    /// Calls that use the fallback token exchange are not vault releases, so
+    /// they must not occupy a grant slot.
+    #[must_use]
+    pub fn covers(&self, backend: &BackendName) -> bool {
+        self.backends.contains(backend)
     }
 
     /// Installs the revocation oracle. A second call is refused so a later
@@ -167,6 +182,9 @@ impl GatewayReleaseAuthority {
     /// # Errors
     /// Revocation unavailable, revoked, saturated, randomness, or a poisoned lock.
     pub fn authorize(&self, grant: ReleaseGrant) -> Result<String, ReleaseFault> {
+        if !self.covers(&grant.backend) {
+            return Err(ReleaseFault::NotVault);
+        }
         if self.revoked_now(&grant.subject, &grant.backend)? {
             return Err(ReleaseFault::Revoked);
         }
@@ -412,8 +430,12 @@ mod tests {
     }
 
     fn authority() -> GatewayReleaseAuthority {
-        let authority =
-            GatewayReleaseAuthority::new(Arc::new(SystemClock), "acme").expect("authority");
+        let authority = GatewayReleaseAuthority::new(
+            Arc::new(SystemClock),
+            "acme",
+            [BackendName::parse("billing").expect("backend")],
+        )
+        .expect("authority");
         authority.set_oracle(|_, _| Ok(false)).expect("oracle");
         authority
     }
@@ -459,9 +481,24 @@ mod tests {
     }
 
     #[test]
-    fn a_revocation_oracle_that_lists_the_subject_refuses_the_proof() {
+    fn a_backend_outside_the_vault_routes_takes_no_grant() {
         let authority =
-            GatewayReleaseAuthority::new(Arc::new(SystemClock), "acme").expect("authority");
+            GatewayReleaseAuthority::new(Arc::new(SystemClock), "acme", []).expect("authority");
+        assert!(!authority.covers(&grant().backend));
+        assert_eq!(
+            authority.authorize(grant()).expect_err("not vault"),
+            ReleaseFault::NotVault
+        );
+    }
+
+    #[test]
+    fn a_revocation_oracle_that_lists_the_subject_refuses_the_proof() {
+        let authority = GatewayReleaseAuthority::new(
+            Arc::new(SystemClock),
+            "acme",
+            [BackendName::parse("billing").expect("backend")],
+        )
+        .expect("authority");
         authority.set_oracle(|_, _| Ok(true)).expect("oracle");
         assert_eq!(
             authority.authorize(grant()).expect_err("revoked"),

@@ -214,6 +214,9 @@ async fn handle(
     let Ok(published) = published(state) else {
         return refuse(Reason::RecordUnavailable, Stage::Dispatch);
     };
+    if !published.current(state.config.clock.now()) {
+        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
+    }
     let access = &published.grants;
     let caller = peer.spiffe_id();
     match (&method, path.as_str()) {

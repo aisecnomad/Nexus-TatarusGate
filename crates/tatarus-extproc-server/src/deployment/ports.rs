@@ -738,6 +738,7 @@ impl RoutePorts {
             return rejected(self, Reason::PolicyError);
         }
         if let Some(authority) = &self.shared.releases
+            && authority.covers(&resolved.backend.name)
             && let Err(fault) = authority.authorize(super::release::ReleaseGrant {
                 operation: operation.clone(),
                 subject: verified.claims.sub.clone(),

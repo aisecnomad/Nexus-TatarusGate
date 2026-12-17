@@ -7,7 +7,7 @@
 //! Envoy's outbound `Authorization` header mutation, never returned to the agent,
 //! and fail closed (`503`) on vault outage or timeout (`DEP-121`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -92,6 +92,7 @@ impl<X: ExchangeSource> VaultBrokerExchange<X> {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, super::DeploymentError> {
         let tenant = Arc::<str>::from(tenant.into());
+        let backends: BTreeSet<BackendName> = routes.keys().cloned().collect();
         Ok(Self {
             fallback,
             broker: Arc::new(Mutex::new(broker)),
@@ -100,6 +101,7 @@ impl<X: ExchangeSource> VaultBrokerExchange<X> {
             releases: Arc::new(GatewayReleaseAuthority::new(
                 Arc::clone(&clock),
                 tenant.as_ref(),
+                backends,
             )?),
             tenant,
             clock,

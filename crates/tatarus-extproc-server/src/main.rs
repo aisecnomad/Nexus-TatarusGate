@@ -463,7 +463,7 @@ async fn run(args: ServeArgs) -> Result<()> {
     };
     let inventory = Arc::new(inventory);
     let node_key_for_spool = args.node_key.clone();
-    let parts = RuntimeParts {
+    let mut parts = RuntimeParts {
         node,
         listen_addr: args.listen,
         max_in_flight: args.max_in_flight,
@@ -482,6 +482,7 @@ async fn run(args: ServeArgs) -> Result<()> {
         interrupt,
         feed,
         identity_reloader,
+        spool: None,
     };
     if let Some(path) = args.security_adapters.clone() {
         let node_id = parts.node.clone();
@@ -511,9 +512,7 @@ async fn run(args: ServeArgs) -> Result<()> {
         .context("deployment")?;
         let deployment = attach_gates(deployment, advisor, relationship, &spool, stream)
             .context("security adapters")?;
-        // The spool must live as long as the process: its writer thread holds
-        // the directory open. Forgetting it here matches the process lifetime.
-        std::mem::forget(spool);
+        parts.spool = Some(spool);
         eprintln!(
             "tatarus-extproc-server: security adapters armed (OPA advisor, relationship gate, \
              receipt spool, vault broker)"
@@ -559,6 +558,7 @@ struct RuntimeParts {
     interrupt: Signal,
     feed: tokio::task::JoinHandle<()>,
     identity_reloader: tokio::task::JoinHandle<()>,
+    spool: Option<tatarus_receipt_spool::Spool>,
 }
 
 async fn finish<X>(deployment: Arc<Deployment<X>>, parts: RuntimeParts) -> Result<()>
@@ -584,6 +584,7 @@ where
         interrupt,
         feed,
         identity_reloader,
+        spool,
     } = parts;
     let server = ProcessingServer::new(
         deployment.clone(),
@@ -692,6 +693,16 @@ where
     };
     feed.abort();
     identity_reloader.abort();
+    if let Some(spool) = spool {
+        let shutdown = spool.shutdown(Duration::from_secs(5));
+        if !shutdown.flushed {
+            eprintln!(
+                "tatarus-extproc-server: receipt spool stopped with {} undelivered; no ledger \
+                 transport is wired (RS1)",
+                shutdown.undelivered
+            );
+        }
+    }
     eprintln!(
         "tatarus-extproc-server: stopped, {} connections cut off",
         report.connections_cut_off
