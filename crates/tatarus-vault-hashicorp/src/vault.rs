@@ -93,7 +93,7 @@
 //! | `3xx`, `412`, `429`, `5xx` (a sealed Vault answers `503`), no connection, a server that is not the configured one, a login that could not be made unless a refusal stands | `Unavailable` |
 //! | The deadline, except as above | `Timeout` |
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -169,6 +169,51 @@ enum Job {
     },
 }
 
+/// The worker's refusal decisions, also visible when it cannot answer before
+/// the caller's deadline. Paths are fixed by configuration and shared by aliases.
+struct Refusals {
+    login: AtomicBool,
+    paths: BTreeMap<String, AtomicBool>,
+}
+
+impl Refusals {
+    fn new(table: &Table) -> Self {
+        Self {
+            login: AtomicBool::new(false),
+            paths: table
+                .paths()
+                .map(|path| (path.to_owned(), AtomicBool::new(false)))
+                .collect(),
+        }
+    }
+
+    fn path_refused(&self, path: &str) -> bool {
+        self.paths
+            .get(path)
+            .is_none_or(|refused| refused.load(Ordering::Acquire))
+    }
+
+    fn set_path(&self, path: &str, refused: bool) {
+        if let Some(state) = self.paths.get(path) {
+            state.store(refused, Ordering::Release);
+        }
+    }
+
+    /// A delayed worker cannot turn a standing refusal into an outage, and
+    /// an already queued credential cannot override a newer refusal.
+    fn at_handoff<T>(&self, path: &str, result: Result<T, VaultError>) -> Result<T, VaultError> {
+        if matches!(
+            &result,
+            Ok(_) | Err(VaultError::Timeout | VaultError::Unavailable)
+        ) && (self.login.load(Ordering::Acquire) || self.path_refused(path))
+        {
+            Err(VaultError::SecretNotFound)
+        } else {
+            result
+        }
+    }
+}
+
 /// The external vault port over a HashiCorp Vault or OpenBao server.
 ///
 /// The worker thread ends when the adapter is dropped, and a login under
@@ -179,9 +224,8 @@ pub struct HashiCorpVault {
     table: Table,
     clock: Arc<dyn Clock>,
     server: Destination,
-    /// Whether Vault refused a login and none has succeeded since: the
-    /// worker's word, read here when the worker cannot answer.
-    refused: Arc<AtomicBool>,
+    /// The worker's current decisions, rechecked at the caller's handoff.
+    refusals: Arc<Refusals>,
 }
 
 impl fmt::Debug for HashiCorpVault {
@@ -215,14 +259,14 @@ impl HashiCorpVault {
         // One read may wait while the worker finishes the one before it.
         let (jobs, mut queue) = tokio::sync::mpsc::channel::<Job>(1);
         let (started, ready) = mpsc::sync_channel::<std::io::Result<()>>(1);
-        let refused = Arc::new(AtomicBool::new(false));
+        let refusals = Arc::new(Refusals::new(&table));
         let mut worker = Worker::new(
             Link {
                 client,
                 server: config.server.clone(),
                 login,
             },
-            Arc::clone(&refused),
+            Arc::clone(&refusals),
         );
         std::thread::Builder::new()
             .name("tatarus-vault".to_owned())
@@ -279,7 +323,7 @@ impl HashiCorpVault {
             table,
             clock,
             server: config.server,
-            refused,
+            refusals,
         })
     }
 
@@ -313,7 +357,7 @@ impl HashiCorpVault {
     /// What a read is when the worker is gone: not found while a refused
     /// login stands, as the worker would answer it.
     fn without_worker(&self) -> VaultError {
-        if self.refused.load(Ordering::Acquire) {
+        if self.refusals.login.load(Ordering::Acquire) {
             VaultError::SecretNotFound
         } else {
             VaultError::Unavailable
@@ -398,6 +442,18 @@ impl ExternalVaultPort for HashiCorpVault {
                 .get(secret_ref)
                 .ok_or(VaultError::SecretNotFound)?,
         );
+        let result = self.fetch(&secret, deadline, started);
+        self.refusals.at_handoff(&secret.request_path, result)
+    }
+}
+
+impl HashiCorpVault {
+    fn fetch(
+        &self,
+        secret: &Arc<Secret>,
+        deadline: Duration,
+        started: std::time::Instant,
+    ) -> Result<RawVaultReply, VaultError> {
         // The caller's deadline, and never more than the broker's own.
         let timeout = deadline.min(VAULT_DEADLINE);
         if timeout.is_zero() {
@@ -412,7 +468,7 @@ impl ExternalVaultPort for HashiCorpVault {
         let (reply, answer) = mpsc::sync_channel(1);
         self.hand_over(
             Job::Read {
-                secret: Arc::clone(&secret),
+                secret: Arc::clone(secret),
                 deadline: until,
                 reply,
             },
@@ -756,18 +812,12 @@ struct Worker {
     pending: Option<Pending>,
     /// When the last login failed, and how. Cleared by one that succeeds.
     failed: Option<(Instant, LoginFailure)>,
-    /// Whether Vault refused a login and none has succeeded since. A later
-    /// login that met an outage does not clear it: Vault has not admitted
-    /// the workload again. Shared with the adapter, for when the worker
-    /// cannot answer.
-    refused: Arc<AtomicBool>,
+    /// Standing login and path refusals. An outage clears neither; a
+    /// successful login clears only the login refusal, and a successful
+    /// read clears only its path. Shared with the adapter's final handoff.
+    refusals: Arc<Refusals>,
     /// When a `403` on each path last started a login.
     forced: BTreeMap<String, Instant>,
-    /// Vault paths whose last answer from Vault was a refusal (`403` or
-    /// `404`), and no read of them has succeeded since. An outage on such a
-    /// path is not found: Vault's refusal stands until Vault answers the
-    /// path again, for every reference that names it.
-    denied: BTreeSet<String>,
 }
 
 /// The outcome of the login under way, when it ends. Never ends if there
@@ -801,22 +851,21 @@ async fn until(at: Option<Instant>) {
 }
 
 impl Worker {
-    fn new(link: Link, refused: Arc<AtomicBool>) -> Self {
+    fn new(link: Link, refusals: Arc<Refusals>) -> Self {
         Self {
             link: Arc::new(link),
             session: None,
             generation: 0,
             pending: None,
             failed: None,
-            refused,
+            refusals,
             forced: BTreeMap::new(),
-            denied: BTreeSet::new(),
         }
     }
 
     /// Whether Vault refused a login and none has succeeded since.
     fn refused(&self) -> bool {
-        self.refused.load(Ordering::Acquire)
+        self.refusals.login.load(Ordering::Acquire)
     }
 
     async fn run(&mut self, job: Job) {
@@ -874,7 +923,7 @@ impl Worker {
                     self.session = Some(session);
                     self.generation = self.generation.wrapping_add(1);
                     self.failed = None;
-                    self.refused.store(false, Ordering::Release);
+                    self.refusals.login.store(false, Ordering::Release);
                     return;
                 }
                 None => LoginFailure::Refused,
@@ -887,7 +936,7 @@ impl Worker {
             // would read, it should no longer get.
             LoginFailure::Refused => {
                 self.session = None;
-                self.refused.store(true, Ordering::Release);
+                self.refusals.login.store(true, Ordering::Release);
             }
             // The token in hand stays in use while it is usable, and the
             // next replacement is a few seconds away. A refusal before it
@@ -995,11 +1044,11 @@ impl Worker {
         let outcome = self.read_vault(secret, deadline).await;
         match outcome {
             Ok(lease) => {
-                self.denied.remove(&secret.request_path);
+                self.refusals.set_path(&secret.request_path, false);
                 Ok(lease)
             }
             Err(VaultError::Timeout | VaultError::Unavailable)
-                if self.denied.contains(&secret.request_path) =>
+                if self.refusals.path_refused(&secret.request_path) =>
             {
                 Err(VaultError::SecretNotFound)
             }
@@ -1050,7 +1099,7 @@ impl Worker {
         };
         if matches!(outcome, Err(VaultError::SecretNotFound)) && !self.refused() {
             // Vault's answer for the path, not a refused login's.
-            self.denied.insert(secret.request_path.clone());
+            self.refusals.set_path(&secret.request_path, true);
         }
         outcome
     }
@@ -1187,6 +1236,215 @@ async fn body_of(
 mod tests {
     use super::*;
 
+    /// Keep the worker out of the receive loop, so queue saturation and an
+    /// unanswered read are deterministic rather than dependent on CPU load.
+    #[allow(clippy::unwrap_used)]
+    fn paused_worker(
+        world: &crate::common::World,
+        address: std::net::SocketAddr,
+    ) -> (HashiCorpVault, Worker, tokio::sync::mpsc::Receiver<Job>) {
+        use crate::common::{T0, VAULT_PATH, billing, config, gateway, globex, spec};
+
+        let config = config(
+            address,
+            vec![billing(), spec("billing/alias", VAULT_PATH), globex()],
+        );
+        let (login, table) = validate(&config).unwrap();
+        let refusals = Arc::new(Refusals::new(&table));
+        let worker = Worker::new(
+            Link {
+                client: world.client(&gateway()),
+                server: config.server.clone(),
+                login,
+            },
+            Arc::clone(&refusals),
+        );
+        let (jobs, queue) = tokio::sync::mpsc::channel(1);
+        let vault = HashiCorpVault {
+            jobs,
+            table,
+            clock: Arc::new(tatarus_core::ManualClock::new(T0)),
+            server: config.server,
+            refusals,
+        };
+        (vault, worker, queue)
+    }
+
+    #[test]
+    fn a_confirmed_login_refusal_survives_queue_and_response_timeouts() {
+        use crate::common::{World, reference};
+
+        let world = World::new();
+        let (mut vault, mut worker, mut queue) =
+            paused_worker(&world, std::net::SocketAddr::from(([127, 0, 0, 1], 1)));
+        let read = |vault: &mut HashiCorpVault| {
+            vault
+                .fetch_short_lived_credential(&reference(), Duration::from_millis(1))
+                .err()
+        };
+
+        // The same transition that handles a refused Vault login publishes it.
+        worker.settle(Instant::now(), Err(LoginFailure::Refused));
+        assert_eq!(read(&mut vault), Some(VaultError::SecretNotFound));
+        assert_eq!(queue.len(), 1, "the first read was queued but not answered");
+        assert_eq!(read(&mut vault), Some(VaultError::SecretNotFound));
+        assert_eq!(
+            queue.len(),
+            1,
+            "the second read could not enter the full queue"
+        );
+        assert!(queue.try_recv().is_ok());
+
+        worker.settle(Instant::now(), Err(LoginFailure::Unavailable));
+        assert_eq!(read(&mut vault), Some(VaultError::SecretNotFound));
+        assert!(queue.try_recv().is_ok());
+        assert_eq!(
+            vault
+                .fetch_short_lived_credential(&reference(), Duration::ZERO)
+                .err(),
+            Some(VaultError::SecretNotFound)
+        );
+
+        // A successful login clears the refusal; an unanswered read is again
+        // a genuine timeout, without changing the caller's time budget.
+        worker.settle(
+            Instant::now(),
+            Ok(Login {
+                token: Zeroizing::new("hvs.CAESIrecovered".to_owned()),
+                duration: Duration::from_secs(300),
+            }),
+        );
+        assert_eq!(read(&mut vault), Some(VaultError::Timeout));
+        assert!(queue.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_confirmed_path_refusal_survives_handoff_until_that_path_succeeds() {
+        use crate::common::{FakeVault, Script, World, globex_reference, reference};
+
+        let world = World::new();
+        let fake = FakeVault::start(&world);
+        let (mut vault, mut worker, mut queue) = paused_worker(&world, fake.address);
+        let secret = Arc::clone(vault.table.get(&reference()).unwrap());
+        let alias = VaultSecretRef::new(
+            tatarus_vault::ExternalVaultKind::HashiCorpVault,
+            crate::common::TENANT,
+            "billing/alias",
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let setup_deadline = || Instant::now() + Duration::from_secs(10);
+        runtime.block_on(worker.probe(setup_deadline())).unwrap();
+        fake.hold(Script::Answer {
+            status: 404,
+            body: Vec::new(),
+        });
+        assert_eq!(
+            runtime
+                .block_on(worker.read(&secret, setup_deadline()))
+                .err(),
+            Some(VaultError::SecretNotFound)
+        );
+
+        // Login recovery does not clear a path denial. Both configured aliases
+        // retain it at the boundary even while the worker cannot answer.
+        runtime.block_on(worker.probe(setup_deadline())).unwrap();
+        for secret_ref in [&reference(), &alias] {
+            assert_eq!(
+                vault
+                    .fetch_short_lived_credential(secret_ref, Duration::from_millis(1))
+                    .err(),
+                Some(VaultError::SecretNotFound)
+            );
+        }
+        assert_eq!(queue.len(), 1);
+        assert!(queue.try_recv().is_ok());
+        assert_eq!(
+            vault
+                .fetch_short_lived_credential(&globex_reference(), Duration::from_millis(1))
+                .err(),
+            Some(VaultError::Timeout),
+            "another configured path has no standing refusal"
+        );
+        assert!(queue.try_recv().is_ok());
+
+        // Only a successful read of the path releases its aliases.
+        fake.release();
+        assert!(
+            runtime
+                .block_on(worker.read(&secret, setup_deadline()))
+                .is_ok()
+        );
+        for secret_ref in [&reference(), &alias] {
+            assert_eq!(
+                vault
+                    .fetch_short_lived_credential(secret_ref, Duration::from_millis(1))
+                    .err(),
+                Some(VaultError::Timeout)
+            );
+            assert!(queue.try_recv().is_ok());
+        }
+    }
+
+    #[test]
+    fn a_ready_reply_cannot_override_a_newer_refusal_at_handoff() {
+        use crate::common::{World, reference};
+
+        let world = World::new();
+        let (vault, mut worker, _queue) =
+            paused_worker(&world, std::net::SocketAddr::from(([127, 0, 0, 1], 1)));
+        let secret = vault.table.get(&reference()).unwrap();
+        for login_refusal in [true, false] {
+            let (sender, receiver) = mpsc::channel();
+            assert!(sender.send(Ok(())).is_ok());
+            // A success was already queued when the worker learned a refusal.
+            if login_refusal {
+                worker.settle(Instant::now(), Err(LoginFailure::Refused));
+            } else {
+                worker.settle(
+                    Instant::now(),
+                    Ok(Login {
+                        token: Zeroizing::new("hvs.CAESIrecovered".to_owned()),
+                        duration: Duration::from_secs(300),
+                    }),
+                );
+                worker.refusals.set_path(&secret.request_path, true);
+            }
+            let ready = wait_for(
+                &receiver,
+                Instant::now() + Duration::from_secs(10),
+                VaultError::Unavailable,
+            );
+            assert_eq!(ready, Ok(()));
+            assert_eq!(
+                vault.refusals.at_handoff(&secret.request_path, ready),
+                Err(VaultError::SecretNotFound)
+            );
+            for transient in [VaultError::Timeout, VaultError::Unavailable] {
+                assert_eq!(
+                    vault
+                        .refusals
+                        .at_handoff::<()>(&secret.request_path, Err(transient)),
+                    Err(VaultError::SecretNotFound)
+                );
+            }
+            let specific = VaultError::NonCompliantCredential(CredentialError::AlreadyExpired);
+            assert_eq!(
+                vault
+                    .refusals
+                    .at_handoff::<()>(&secret.request_path, Err(specific.clone())),
+                Err(specific)
+            );
+        }
+        assert_eq!(
+            vault.refusals.at_handoff("/not/configured", Ok(())),
+            Err(VaultError::SecretNotFound)
+        );
+    }
+
     #[test]
     #[allow(clippy::unwrap_used)]
     fn refresh_during_discovery_keeps_the_read_and_mount_bound_to_the_original_token() {
@@ -1202,7 +1460,7 @@ mod tests {
             server: config.server,
             login,
         };
-        let mut worker = Worker::new(link, Arc::new(AtomicBool::new(false)));
+        let mut worker = Worker::new(link, Arc::new(Refusals::new(&table)));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

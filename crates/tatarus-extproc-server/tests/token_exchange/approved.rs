@@ -2,14 +2,16 @@
 //! A test authenticator supplies the owner's assertions. The optional stock Envoy
 //! test also exercises the proxy and live connector inventory over mutual TLS.
 
+use super::store::SocketStore;
 use super::*;
 use common::deployment::{CONNECTOR_NAME, root_request};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use std::os::unix::fs::PermissionsExt;
 use tatarus_approval::{
-    ApprovalSubject, AssertionResponse, Ceremony, CodeMode, ExclusionContext, OwnerGrantTicket,
-    PreviewBinding, RelyingParty, SINGLE_APPROVER_TTL, Ticket, TicketProgress, TicketSpec,
-    verify_assertion,
+    ApprovalSubject, AssertionResponse, CodeMode, DisplayInput, ExclusionContext, OwnerGrantTicket,
+    PreviewBinding, RelyingParty, SINGLE_APPROVER_TTL, TicketProgress, TicketSpec,
+    verifier::Counters,
 };
 use tatarus_canon::{Value, canonical_bytes_of, from_serde_json, to_canonical_string};
 use tatarus_connector::tools::Tool;
@@ -20,16 +22,30 @@ use tatarus_core::{
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, b64url_encode, random::random_array, sha256};
 use tatarus_dispatch_record::{DispatchRecorder, RecorderConfig};
 use tatarus_exchange_proof::{ExchangeRequest, sign};
+use tatarus_extproc_server::approval_host::{ApprovalHost, DurableCounters};
 use tatarus_registry::{ApproverEntry, Credential, CredentialId, Registry, RegistryFile};
 use tatarus_trust::VersionGuard;
 use tatarus_wal::StatementKind;
 use tatarus_wal::outbox::OutcomeJournal;
 
+#[path = "approved/recovery.rs"]
+mod recovery;
+
 #[path = "../../../tatarus-approval/tests/common/mod.rs"]
 mod webauthn;
 
+#[path = "approval_adapters.rs"]
+mod network_adapters;
+
 const RECORD: &str = "inv-2026-001";
 const WRITE: Tool = Tool::AnnotateRecord;
+
+fn private_dir() -> TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
 
 fn user() -> UserHandle {
     UserHandle::from_bytes([0x12; 8])
@@ -100,13 +116,21 @@ fn registry_file(world: &World, key: &SigningKey) -> RegistryFile {
 
 // The signed grant and the individual approval are distinct ceremonies. Both
 // must bind the same user, agent, transaction and exact argument values.
-fn authorize(
-    deployment: &Deployment<TokenServiceExchange>,
+#[allow(clippy::too_many_arguments)]
+async fn authorize(
+    deployment: Arc<Deployment<TokenServiceExchange>>,
+    endpoint: Arc<TokenEndpoint>,
+    clock: Arc<tatarus_core::ManualClock>,
+    ca: &DevCa,
+    source: Arc<IdentitySource>,
     root: &MintedToken,
     key: &SigningKey,
     arguments: Value,
     preview: Sha256Digest,
-) -> (Ticket, Sha256Digest) {
+    preview_summary: String,
+    body: Vec<u8>,
+    proof: String,
+) -> (Sha256Digest, Sha256Digest) {
     let loaded = deployment.trust();
     let registry = &loaded.registry;
     let entry = registry
@@ -156,7 +180,6 @@ fn authorize(
         )
         .unwrap();
     let grant_digest = grant.digest();
-    assert!(deployment.install_task_grant(grant));
 
     let hold = webauthn::self_hold("finance::approve-note", CodeMode::Compare);
     let rule = hold.rule.clone();
@@ -200,42 +223,174 @@ fn authorize(
         min_read_duration: Duration::ZERO,
         distinct_person_across_rules: true,
     };
+    // Both independent ceremonies use the same durable authenticator store.
+    let dir = private_dir();
+    let mut counters = DurableCounters::create(dir.path()).unwrap();
+    counters.enroll(&credential.credential_id).unwrap();
+    assert!(counters.advance(&credential.credential_id, 0, counter));
+    let mut adapters = network_adapters::Adapters::start(ca, source, clock.clone()).await;
+    let mut host = ApprovalHost::new(deployment, endpoint, rp.clone(), clock, counters);
     let exclusions = ExclusionContext::default();
-    let mut ticket = Ticket::register(spec, registry, &exclusions).unwrap();
-    let (challenge_id, _) = ticket.issue_challenge(&rule, NOW).unwrap();
+    let original_nonce = spec.subject.ticket_nonce;
+    let display = DisplayInput {
+        preview_summary: Some(preview_summary),
+        ..DisplayInput::default()
+    };
+    let mut changed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    changed["params"]["arguments"]["note"] = serde_json::json!("another note");
+    assert!(
+        host.register(
+            spec.clone(),
+            display.clone(),
+            grant.record().clone(),
+            canonical_bytes_of(&changed).unwrap(),
+            proof.clone(),
+            &exclusions,
+        )
+        .is_err(),
+        "a changed canonical call cannot enter the ceremony"
+    );
+    let mut weakened = spec.clone();
+    weakened.distinct_person_across_rules = false;
+    assert!(
+        host.register(
+            weakened,
+            display.clone(),
+            grant.record().clone(),
+            body.clone(),
+            proof.clone(),
+            &exclusions,
+        )
+        .is_err(),
+        "an adapter cannot relax separation of duties"
+    );
+    let registered = host
+        .register(
+            spec,
+            display,
+            grant.record().clone(),
+            body,
+            proof,
+            &exclusions,
+        )
+        .unwrap();
+    assert_ne!(registered.subject.ticket_nonce, original_nonce);
+    let authenticated = adapters
+        .authenticator
+        .authenticate(webauthn::ORIGIN, "opaque-browser-session")
+        .await
+        .unwrap();
+    let login = || authenticated.login();
+    let id = &registered.ticket_id;
+    let mut wrong_origin = login();
+    wrong_origin.origin = "https://agent.example";
+    assert!(
+        host.open(
+            id,
+            wrong_origin,
+            &exclusions,
+            &rule,
+            None,
+            &mut adapters.notifier
+        )
+        .is_err()
+    );
+    assert!(
+        host.open(
+            id,
+            login(),
+            &exclusions,
+            &rule,
+            None,
+            &mut adapters.notifier
+        )
+        .is_err()
+    );
+    adapters.confirm_delivery();
+    let open_login = adapters
+        .authenticator
+        .authenticate(webauthn::ORIGIN, "opaque-browser-session")
+        .await
+        .unwrap();
+    let page = host
+        .open(
+            id,
+            open_login.login(),
+            &exclusions,
+            &rule,
+            None,
+            &mut adapters.notifier,
+        )
+        .unwrap();
+    let h = registered.subject.digest().unwrap();
     let assertion = webauthn::build_es256_assertion(
         &rp,
         key,
-        &challenge_id,
-        ticket.h(),
+        &page.challenge_id,
+        &h,
         0x05,
         counter.checked_add(1).unwrap(),
     );
-    let verified = verify_assertion(
-        &rp,
-        entry,
-        credential,
-        counter,
-        &Ceremony {
-            challenge_id,
-            h: ticket.h(),
-            rule_id: &rule,
-        },
-        &AssertionResponse {
-            credential_id: credential.credential_id.as_str(),
-            authenticator_data: &assertion.auth_data,
-            client_data_json: &assertion.client_data_json,
-            signature: &assertion.signature_der,
-        },
-    )
-    .unwrap();
+    let response = AssertionResponse {
+        credential_id: credential.credential_id.as_str(),
+        authenticator_data: &assertion.auth_data,
+        client_data_json: &assertion.client_data_json,
+        signature: &assertion.signature_der,
+    };
+    let mut other_session = login();
+    other_session.session = sha256(b"another authenticated session");
+    assert!(
+        host.submit(
+            id,
+            other_session,
+            &exclusions,
+            page.challenge_id,
+            &response,
+            None,
+            None
+        )
+        .is_err()
+    );
+    let submit_login = adapters
+        .authenticator
+        .authenticate(webauthn::ORIGIN, "opaque-browser-session")
+        .await
+        .unwrap();
     assert_eq!(
-        ticket
-            .record_assertion(verified, None, None, registry, &exclusions, NOW)
-            .unwrap(),
+        host.submit(
+            id,
+            submit_login.login(),
+            &exclusions,
+            page.challenge_id,
+            &response,
+            None,
+            None
+        )
+        .unwrap(),
         TicketProgress::AllRulesApproved
     );
-    (ticket, grant_digest)
+    assert!(
+        host.submit(
+            id,
+            login(),
+            &exclusions,
+            page.challenge_id,
+            &response,
+            None,
+            None
+        )
+        .is_err(),
+        "a completed challenge cannot stage twice"
+    );
+    drop(host);
+    assert_eq!(
+        DurableCounters::open(dir.path())
+            .unwrap()
+            .current(&credential.credential_id),
+        counter.checked_add(1)
+    );
+    adapters.stop().await;
+    (h, grant_digest)
 }
 
 struct Pilot {
@@ -244,28 +399,26 @@ struct Pilot {
     source: Arc<IdentitySource>,
     workload: Arc<IdentitySource>,
     deployment: Arc<Deployment<TokenServiceExchange>>,
-    _tokens: TokenServiceProcess,
+    tokens: TokenServiceProcess,
     root: MintedToken,
     connector: Connector,
-    data: Arc<MemoryBackend>,
+    store: SocketStore,
+    recovery: Option<recovery::Trial>,
     body: Vec<u8>,
     grant: Sha256Digest,
     approval: Sha256Digest,
-    state: TempDir,
-    writer: tatarus_wal::Writer,
+    _state: TempDir,
+    _grant_state: TempDir,
 }
 
 impl Pilot {
     async fn new() -> Self {
-        Self::over(None).await
-    }
-
-    async fn over(live_backend: Option<(&std::path::Path, u16)>) -> Self {
-        Self::configured(live_backend, |_| {}).await
+        Self::configured(None, false, |_| {}).await
     }
 
     async fn configured(
         live_backend: Option<(&std::path::Path, u16)>,
+        recover: bool,
         configure: impl FnOnce(&mut RegistryFile),
     ) -> Self {
         let mut world = World::new();
@@ -315,7 +468,7 @@ impl Pilot {
         let user_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
         let mut file = registry_file(&world, &user_key);
         configure(&mut file);
-        let dir = TempDir::new().unwrap();
+        let dir = private_dir();
         let guard = VersionGuard::open(&dir.path().join("versions.json")).unwrap();
         let registry =
             Registry::load(&world.signed_registry(&file), &world.roots, &guard, NOW).unwrap();
@@ -341,15 +494,9 @@ impl Pilot {
             notes: Vec::new(),
         };
         let preview = record.preview_digest().unwrap();
-        let data = Arc::new(
-            MemoryBackend::open_durable(
-                &dir.path().join("records"),
-                rustix::process::geteuid().as_raw(),
-                Some(vec![record]),
-                world.clock.clone(),
-            )
-            .unwrap(),
-        );
+        let preview_summary = String::from_utf8(canonical_bytes_of(&record).unwrap()).unwrap();
+        let grant_state = private_dir();
+        let (store, port) = SocketStore::start(world.clock.clone(), record);
         let args = serde_json::json!({"record_id":RECORD, "note":"paid","idempotency_key":"k1"});
         let body = canonical_bytes_of(&serde_json::json!({
             "id":1, "jsonrpc":"2.0", "method":"tools/call",
@@ -359,7 +506,7 @@ impl Pilot {
         let annotation = live::task(&root, &body, *source.current().certificate_thumbprint());
         let connector = Connector::new(
             Authorizer::new(backend(), trust),
-            data.clone(),
+            Arc::new(port),
             world.clock.clone(),
         )
         .unwrap()
@@ -374,36 +521,38 @@ impl Pilot {
             world.clock.clone(),
         )
         .with_annotation(annotation);
-        let signer = world.pki.signer(&world.pki.node(&engine()));
-        let writer = signer.writer().clone();
-        let journal = OutcomeJournal::open(
-            &dir.path().join("dispatch-outcomes"),
-            writer.clone(),
-            world.pki.roots.as_ref().clone(),
-        )
-        .unwrap();
-        let recorder = DispatchRecorder::new(
-            world.replicas.client(2, GENEROUS),
-            signer,
-            world.clock.clone(),
-            RecorderConfig::default(),
-        )
-        .with_outcome_journal(journal);
-        let deployment =
-            Arc::new(world.deployment_using_recorder(Some(600), exchange, working, recorder));
+        let (deployment, recovery) = if recover {
+            let (gateway, trial) = recovery::Trial::new(&world, exchange, working);
+            (Arc::new(gateway), Some(trial))
+        } else {
+            let signer = world.pki.signer(&world.pki.node(&engine()));
+            let journal = OutcomeJournal::open(
+                &dir.path().join("dispatch-outcomes"),
+                signer.writer().clone(),
+                world.pki.roots.as_ref().clone(),
+            )
+            .unwrap();
+            let recorder = DispatchRecorder::new(
+                world.replicas.client(2, GENEROUS),
+                signer,
+                world.clock.clone(),
+                RecorderConfig::default(),
+            )
+            .with_outcome_journal(journal);
+            (
+                Arc::new(world.build_with_recorder(Some(600), exchange, working, recorder)),
+                None,
+            )
+        };
         world.reload_registry(&deployment, &file);
         deployment.replace_engine(
-            World::engine(&deployment.trust().registry).with_record_check(Arc::new(Related)),
+            World::engine(&deployment.trust().registry)
+                .with_record_check(Arc::new(Related))
+                .with_grant_counter(Arc::new(tatarus_engine::GrantJournal::new(
+                    grant_state.path(),
+                ))),
         );
 
-        let (mut ticket, grant) = authorize(
-            &deployment,
-            &root,
-            &user_key,
-            from_serde_json(&args).unwrap(),
-            preview,
-        );
-        let approval = *ticket.h();
         let pkcs8 =
             PrivatePkcs8KeyDer::from_pem_slice(issued.private_key_pem().as_bytes()).unwrap();
         let key =
@@ -413,31 +562,43 @@ impl Pilot {
         let request =
             ExchangeRequest::new(&target, &http::Method::POST, &body, &root.compact_jws).unwrap();
         let proof = sign(&key, &leaf, &request, NOW).unwrap();
-        deployment
-            .stage_approved_write(&mut ticket, &ExclusionContext::default(), &body, proof)
-            .unwrap();
-        tokens.endpoint.hold_approval_ticket(ticket).unwrap();
+        let (approval, grant) = Box::pin(authorize(
+            deployment.clone(),
+            tokens.endpoint.clone(),
+            world.clock.clone(),
+            &ca,
+            source.clone(),
+            &root,
+            &user_key,
+            from_serde_json(&args).unwrap(),
+            preview,
+            preview_summary,
+            body.clone(),
+            proof,
+        ))
+        .await;
         Self {
             world,
             ca,
             source,
             workload,
             deployment,
-            _tokens: tokens,
+            tokens,
             root,
             connector,
-            data,
+            store,
+            recovery,
             body,
             grant,
             approval,
-            state: dir,
-            writer,
+            _state: dir,
+            _grant_state: grant_state,
         }
     }
 }
 
 pub(super) async fn check_reversal_evidence(version: u64) {
-    let pilot = Pilot::configured(None, |file| {
+    let pilot = Pilot::configured(None, false, |file| {
         let tool = file.backends[0]
             .tools
             .iter_mut()
@@ -477,8 +638,9 @@ pub(super) async fn check_reversal_evidence(version: u64) {
     assert_eq!(records.outcomes[0].statement().outcome, Outcome::NotSent);
     assert!(records.mints.is_empty());
     assert!(records.approval_uses.is_empty());
-    assert!(pilot.data.journal().is_empty());
+    assert!(pilot.store.data.journal().is_empty());
     harness.stop().await;
+    assert!(pilot.store.stop().await.reopen().journal().is_empty());
 }
 
 pub(super) async fn run(unreadable: bool) {
@@ -568,15 +730,26 @@ pub(super) async fn run(unreadable: bool) {
     let outcome = sorted.outcomes[0].statement();
     assert_eq!(outcome.operation_id, intent.operation_id);
     assert_eq!(outcome.outcome, expected);
-    let commit = pilot.data.commit(&intent.operation_id).unwrap();
+    let commit = pilot.store.data.commit(&intent.operation_id).unwrap();
     assert_eq!(commit.evidence.approval_h, pilot.approval);
     assert_eq!(commit.evidence.request_digest, intent.request_digest);
     let replay = pilot.connector.handle(request(&body, &token), &peer).await;
     let replay: serde_json::Value =
         serde_json::from_slice(&replay.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(replay["result"]["structuredContent"]["replayed"], true);
-    assert_eq!(pilot.data.journal().len(), 1);
+    assert_eq!(pilot.store.data.journal().len(), 1);
     harness.stop().await;
+    // After a success or an ambiguous reply, reopen the actual resource
+    // without its live handler and check the operation and its single effect.
+    drop(pilot.connector);
+    pilot.tokens.stop().await;
+    let files = pilot.store.stop().await;
+    let reopened = files.reopen();
+    assert_eq!(
+        reopened.commit(&intent.operation_id).as_ref(),
+        Some(&commit)
+    );
+    assert_eq!(reopened.journal(), vec![commit]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -587,6 +760,41 @@ async fn an_approved_write_joins_the_signed_grant_intent_mint_and_resource_commi
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreadable_write_reply_is_unknown_even_when_the_resource_committed() {
     Box::pin(run(true)).await;
+}
+
+/// The default suite uses the gRPC client in place of the proxy. The live
+/// test below additionally requires the caller to see the operation headers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unrecorded_write_is_recovered_without_a_second_effect() {
+    let pilot = Box::pin(Pilot::configured(None, true, |_| {})).await;
+    let world = &pilot.world;
+    let peer = gateway_peer(&pilot.ca, world, pilot.source.clone()).await;
+    let harness = Harness::start_gateway_as(
+        pilot.deployment,
+        pilot.ca,
+        world.clock.clone(),
+        pilot.source,
+        |settings| settings,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+    let (stream, reply) =
+        submit_body(&mut envoy, world, &pilot.root.compact_jws, &pilot.body).await;
+    let (body, token) = forwarded(reply);
+    let response = pilot.connector.handle(request(&body, &token), &peer).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let result = response.into_body().collect().await.unwrap().to_bytes();
+    let commits = pilot.store.data.journal();
+    assert_eq!(commits.len(), 1);
+    let before = world.replicas.begin_disk_outage().await;
+    answer_with(stream, &result).await;
+    drop(envoy);
+    harness.stop().await;
+    drop(pilot.connector);
+    pilot.tokens.stop().await;
+    let files = pilot.store.stop().await;
+    pilot.recovery.unwrap().recover(world, before).await;
+    assert_eq!(files.reopen().journal(), commits);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -639,8 +847,9 @@ async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
     assert!(parts.ports.route_audience(&call.route).is_none());
     assert!(redirected.is_none());
     gateway.settle(cleared.abandon());
-    assert!(pilot.data.journal().is_empty());
+    assert!(pilot.store.data.journal().is_empty());
     assert_eq!(world.replicas.appends_attempted(), 0);
+    assert!(pilot.store.stop().await.reopen().journal().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -648,8 +857,10 @@ async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
 async fn an_approved_write_through_stock_envoy_commits_once() {
     for scenario in [
         WriteCase::WalUnavailable,
+        WriteCase::IntentUnavailable,
         WriteCase::OtherTask,
         WriteCase::Commit,
+        WriteCase::OutcomeUnavailable { retry: true },
     ] {
         Box::pin(run_write_pilot(scenario)).await;
     }
@@ -658,22 +869,27 @@ async fn an_approved_write_through_stock_envoy_commits_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned Envoy executable in TATARUS_ENVOY_BIN"]
 async fn an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome() {
-    Box::pin(run_write_pilot(WriteCase::Recovery)).await;
+    Box::pin(run_write_pilot(WriteCase::OutcomeUnavailable {
+        retry: false,
+    }))
+    .await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WriteCase {
     WalUnavailable,
+    IntentUnavailable,
     OtherTask,
     Commit,
-    Recovery,
+    OutcomeUnavailable { retry: bool },
 }
 
 async fn run_write_pilot(scenario: WriteCase) {
-    let dir = TempDir::new().unwrap();
+    let dir = private_dir();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let pilot = Box::pin(Pilot::over(Some((dir.path(), port)))).await;
+    let outage = matches!(scenario, WriteCase::OutcomeUnavailable { .. });
+    let pilot = Box::pin(Pilot::configured(Some((dir.path(), port)), outage, |_| {})).await;
     let world = &pilot.world;
     fs::write(dir.path().join("ca.pem"), pilot.ca.bundle_pem()).unwrap();
     let _proxy = live::identity(
@@ -709,18 +925,26 @@ async fn run_write_pilot(scenario: WriteCase) {
     } else {
         pilot.connector
     });
-    let data = pilot.data.clone();
-    let replicas = world.replicas.clone();
+    // Switch off the replicas after the resource has committed, before
+    // Envoy can forward the connector response to the processing server.
+    let outage_start = Arc::new(std::sync::OnceLock::new());
+    let fail = outage.then(|| {
+        (
+            pilot.store.data.clone(),
+            world.replicas.clone(),
+            outage_start.clone(),
+        )
+    });
     let handler = move |request, peer: Arc<tatarus_net::PeerIdentity>| {
         let app = app.clone();
-        let data = data.clone();
-        let replicas = replicas.clone();
+        let fail = fail.clone();
         async move {
             let response = app.handle(request, &peer).await;
-            if scenario == WriteCase::Recovery && !data.journal().is_empty() {
-                // The authorized write is committed, but the gateway has not
-                // received its answer and cannot yet have recorded its outcome.
-                replicas.begin_disk_outage().await;
+            if let Some((store, replicas, before)) = fail
+                && before.get().is_none()
+                && !store.journal().is_empty()
+            {
+                before.set(replicas.begin_disk_outage().await).unwrap();
             }
             response
         }
@@ -742,33 +966,49 @@ async fn run_write_pilot(scenario: WriteCase) {
         |settings| settings,
     )
     .await;
-    let (envoy, destination) = live::start(dir.path(), harness.addr.port(), port).await;
+    let (envoy, destination) = live::start(
+        dir.path(),
+        harness.addr.port(),
+        port,
+        pilot.workload.clone(),
+    )
+    .await;
     let client = tatarus_net::Client::new(pilot.workload);
     let call = || request(&pilot.body, &pilot.root.compact_jws);
     if scenario == WriteCase::WalUnavailable {
         // The first append for a write is the signed task grant.
         world.replicas.set_all(common::Mode::Refuse);
+    } else if scenario == WriteCase::IntentUnavailable {
+        // A durable grant alone must never release a credential.
+        world.replicas.refuse_intents();
     }
     let result = client.send(&destination, call(), GENEROUS).await.unwrap();
     let status = result.status();
-    let reported_operation = if scenario == WriteCase::Recovery {
-        assert_eq!(result.headers()["x-tatarus-outcome-record"], "unrecorded");
-        Some(
-            result.headers()["x-tatarus-operation"]
-                .to_str()
-                .unwrap()
-                .to_owned(),
-        )
-    } else {
-        None
-    };
-    let payload = result.into_body().collect().await.unwrap().to_bytes();
-    if matches!(scenario, WriteCase::WalUnavailable | WriteCase::OtherTask) {
+    if outage {
         let records = world.replicas.sorted(&world.pki.roots);
-        assert!(pilot.data.journal().is_empty());
-        if scenario == WriteCase::WalUnavailable {
+        let operation = records.intents[0].statement().operation_id.to_string();
+        for (name, expected) in [
+            ("x-tatarus-outcome-record", "unrecorded"),
+            ("x-tatarus-operation", operation.as_str()),
+        ] {
+            let mut values = result.headers().get_all(name).iter();
+            assert_eq!(values.next().expect("missing recovery header"), expected);
+            assert!(values.next().is_none(), "duplicate {name}");
+        }
+    } else {
+        assert!(!result.headers().contains_key("x-tatarus-outcome-record"));
+        assert!(!result.headers().contains_key("x-tatarus-operation"));
+    }
+    let payload = result.into_body().collect().await.unwrap().to_bytes();
+    if scenario != WriteCase::Commit && !outage {
+        let records = world.replicas.sorted(&world.pki.roots);
+        assert!(pilot.store.data.journal().is_empty());
+        if scenario != WriteCase::OtherTask {
             assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
-            assert!(records.task_grants.is_empty());
+            assert_eq!(
+                records.task_grants.len(),
+                usize::from(scenario == WriteCase::IntentUnavailable)
+            );
             assert!(records.intents.is_empty());
             assert!(records.mints.is_empty());
             assert!(records.approval_uses.is_empty());
@@ -781,10 +1021,13 @@ async fn run_write_pilot(scenario: WriteCase) {
             assert_eq!(records.outcomes.len(), 1);
             assert_eq!(records.outcomes[0].statement().outcome, Outcome::Unknown);
         }
+        drop(envoy);
         harness.stop().await;
         stop.send(()).unwrap();
         serving.await.unwrap();
-        if scenario == WriteCase::OtherTask {
+        pilot.tokens.stop().await;
+        assert!(pilot.store.stop().await.reopen().journal().is_empty());
+        if scenario != WriteCase::WalUnavailable {
             world.replicas.verify_recovery(2).await;
         }
         return;
@@ -792,7 +1035,10 @@ async fn run_write_pilot(scenario: WriteCase) {
     let json: serde_json::Value = serde_json::from_slice(&payload).unwrap();
     assert_eq!(status, http::StatusCode::OK, "unexpected refusal {json}");
     assert_eq!(json["result"]["structuredContent"]["replayed"], false);
-    if scenario == WriteCase::Commit {
+    if matches!(
+        scenario,
+        WriteCase::Commit | WriteCase::OutcomeUnavailable { retry: true }
+    ) {
         let retry = client.send(&destination, call(), GENEROUS).await.unwrap();
         assert!(
             retry.status().is_client_error(),
@@ -800,12 +1046,14 @@ async fn run_write_pilot(scenario: WriteCase) {
             retry.status()
         );
     }
+    drop(client);
     drop(envoy);
     harness.stop().await;
     stop.send(()).unwrap();
     serving.await.unwrap();
-    if let Some(operation) = reported_operation {
-        recover_after_restart(world, pilot.state.path(), pilot.writer, &operation).await;
+    pilot.tokens.stop().await;
+    if let Some(trial) = pilot.recovery {
+        trial.recover(world, *outage_start.get().unwrap()).await;
     }
     let sorted = world.replicas.sorted(&world.pki.roots);
     assert_eq!(sorted.intents.len(), 1);
@@ -818,73 +1066,39 @@ async fn run_write_pilot(scenario: WriteCase) {
     assert_eq!(intent.approval_h, Some(pilot.approval));
     assert_eq!(intent.request_digest, sha256(&pilot.body));
     assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
-    assert_eq!(pilot.data.journal().len(), 1);
-    let commit = pilot.data.commit(&intent.operation_id).unwrap();
+    assert_eq!(pilot.store.data.journal().len(), 1);
+    let commit = pilot.store.data.commit(&intent.operation_id).unwrap();
     assert_eq!(commit.evidence.approval_h, pilot.approval);
     assert_eq!(commit.evidence.request_digest, intent.request_digest);
     assert_eq!(commit.record.as_str(), RECORD);
     assert_eq!(commit.note.text.as_str(), "paid");
     assert_eq!(commit.note.key.as_str(), "k1");
-    drop(pilot.data);
+    let before = pilot.store.data.read(&commit.record).await.unwrap();
+    assert_eq!(before.notes.as_slice(), std::slice::from_ref(&commit.note));
+    let files = pilot.store.stop().await;
+    world.replicas.verify_recovery(2).await;
 
-    // Read back the resource from its persisted state after the connector
-    // stops. The signed gateway outcome alone cannot establish what changed.
-    let reopened = MemoryBackend::open_durable(
-        &pilot.state.path().join("records"),
-        rustix::process::geteuid().as_raw(),
-        None,
-        world.clock.clone(),
-    )
-    .unwrap();
-    assert_eq!(reopened.journal().as_slice(), std::slice::from_ref(&commit));
-    let record = reopened.read(&commit.record).await.unwrap();
-    assert_eq!(record.notes.as_slice(), std::slice::from_ref(&commit.note));
-    reopened.retract(&commit.record, commit.note.id).unwrap();
+    // Reconcile the recovered transaction with the gateway's evidence.
+    // The operator retracts the note only after this first restart.
+    let restored = files.reopen();
+    assert_eq!(restored.journal(), vec![commit.clone()]);
+    assert_eq!(restored.read(&commit.record).await.unwrap(), before);
+    restored.retract(&commit.record, commit.note.id).unwrap();
+    drop(restored);
+
+    // A second restart must preserve both the retraction and the original
+    // operation. The journal is still the authority for an uncertain reply.
+    let restored = files.reopen();
     assert!(
-        reopened
+        restored
             .read(&commit.record)
             .await
             .unwrap()
             .notes
             .is_empty()
     );
-    assert!(reopened.commit(&intent.operation_id).unwrap().retracted);
-    world.replicas.verify_recovery(2).await;
-}
-
-async fn recover_after_restart(
-    world: &World,
-    state: &std::path::Path,
-    writer: tatarus_wal::Writer,
-    operation: &str,
-) {
-    let before = world.replicas.sorted(&world.pki.roots);
-    assert_eq!(before.intents.len(), 1);
-    assert_eq!(before.intents[0].writer(), &writer);
-    assert_eq!(
-        before.intents[0].statement().operation_id.to_string(),
-        operation
-    );
-    assert!(before.outcomes.is_empty());
-
-    let pending = world.replicas.refused_outcome().await;
-    assert_eq!(world.replicas.holders(&pending), 0);
-
-    let journal = OutcomeJournal::open(
-        &state.join("dispatch-outcomes"),
-        writer,
-        world.pki.roots.as_ref().clone(),
-    )
-    .unwrap();
-    world.replicas.set_all(common::Mode::Ack);
-    let wal = world.replicas.client(2, GENEROUS);
-    assert_eq!(journal.recover(&wal, NOW).await.unwrap(), 0);
-    assert!(world.replicas.holders(&pending) >= 2);
-    let records = world.replicas.sorted(&world.pki.roots);
-    assert_eq!(records.outcomes.len(), 1);
-    assert_eq!(records.outcomes[0].digest(), pending);
-    assert_eq!(
-        records.outcomes[0].statement().operation_id.to_string(),
-        operation
-    );
+    assert!(restored.commit(&intent.operation_id).unwrap().retracted);
+    let mut expected = commit;
+    expected.retracted = true;
+    assert_eq!(restored.journal(), vec![expected]);
 }

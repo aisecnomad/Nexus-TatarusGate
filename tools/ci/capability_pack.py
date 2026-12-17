@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -59,6 +59,16 @@ ADAPTER_DIGESTS = {
     "TATARUS_OTELCOL_BIN": "c729697d220edd302d4be1465092a5c8f6a4e72a9f7c42f1cf020a079f97feb1",
     "TATARUS_VAULT_BIN": "3bc86bbae4adaa1c79bb84670a09d4add3a4a4533d8f7eae95e23127a64a6ff8",
 }
+# The stock Envoy qualification needs three network namespaces. The
+# isolated-envoy workflow runs it. This pack only classifies the ignore.
+SEPARATE_HARNESS = (
+    (
+        "tatarus-extproc-server",
+        "isolated_qualification",
+        "isolated_envoy_qualification",
+    ),
+)
+
 # These require release optimizations and an isolated host.
 MEASUREMENTS = (
     ("tatarus-tokend", "forwarded_proof", "local_paired_exchange_cost"),
@@ -87,6 +97,8 @@ ENVOY_LIVE = (
 )
 
 MEDIA_CASE = ("tatarus-inspection", "media", "inspected_media_uses_the_real_conversion_executable")
+BACKEND_CASE = ("tatarus-connector", "engineering_backend", "approved_read_over_private_socket")
+LOOPBACK_CASE = ("tatarus-extproc-server", "token_exchange", "live::timing::measure_loopback_reads")
 MEDIA_FILES = tuple(
     f"{kind}.{extension}"
     for extension in ("png", "jpg", "wav", "mp4")
@@ -148,6 +160,8 @@ REQUIRED = (
         "watch_store_requires_two_people_audits_reads_and_fences_expiry",
     ),
     MEDIA_CASE,
+    BACKEND_CASE,
+    LOOPBACK_CASE,
     ("tatarus-postgres-replay", "postgres", "native_postgres_exchange"),
     ("tatarus-exchange-proof", "exchange", "postgres::durable_nonce_consumption"),
     ("tatarus-exchange-proof", "exchange", "postgres::caller_expiry_cannot_steer_the_collection_cutoff"),
@@ -298,6 +312,18 @@ def select(messages: list[dict], source: Path, required=REQUIRED) -> dict:
     return selected
 
 
+def connector_server(messages: list[dict], source: Path) -> Path:
+    """Select the staged service binary, excluding its unit test harness."""
+    manifest = source / "crates" / "tatarus-connector" / "Cargo.toml"
+    matches = [m["executable"] for m in messages
+               if m.get("reason") == "compiler-artifact" and Path(m["manifest_path"]) == manifest
+               and m["target"]["kind"] == ["bin"] and m["target"]["name"] == "tatarus-connector"
+               and m["profile"]["test"] is False]
+    if len(matches) != 1 or not matches[0]:
+        raise ValueError("expected one staged connector executable")
+    return Path(matches[0])
+
+
 def panic_location(output: str, package: str) -> str:
     """Only report a crate-relative Rust location. Captured fixture output stays private."""
     match = re.search(
@@ -320,7 +346,11 @@ def require_one(output: str, name: str, *, execute: bool) -> None:
 
 
 def check_ignored(target: tuple, output: str) -> None:
-    expected = sorted(case[2] for case in (*REQUIRED, *MEASUREMENTS) if case[:2] == target)
+    expected = sorted(
+        case[2]
+        for case in (*REQUIRED, *MEASUREMENTS, *SEPARATE_HARNESS)
+        if case[:2] == target
+    )
     actual = sorted(line[:-6] for line in output.splitlines() if line.endswith(": test"))
     if expected != actual:
         raise ValueError(f"unclassified or missing ignored tests for {target}: {actual}")
@@ -485,7 +515,7 @@ def inspect_pack(
         run = case in rows or (measurements if timing else execute)
         if case not in rows:
             argv.append("--ignored")
-            if not run or case in SPIRE:
+            if not run or case in SPIRE or case == BACKEND_CASE:
                 argv.append("--list")
             elif timing:
                 argv.append("--show-output")
@@ -494,17 +524,34 @@ def inspect_pack(
                 argv.append("--test-threads=1")
         checksum = digest(binary)
         print(f"[{row}] {package}/{target or 'lib'} {name}", flush=True)
-        with case_environment(case, environment, run=run, measurements=measurements) as env:
+        pilot = tempfile.TemporaryDirectory() if run and case == LOOPBACK_CASE else nullcontext()
+        with case_environment(case, environment, run=run, measurements=measurements) as env, pilot as directory:
+            if directory:
+                report = Path(directory).resolve() / "reads.json"
+                env = dict(env, TATARUS_PILOT_REPORT=str(report))
             completed = subprocess.run(
                 argv, text=True, stdout=subprocess.PIPE, env=env,
                 cwd=source / "crates" / package, timeout=300, check=False,
             )
+            if directory and not completed.returncode:
+                if not report.is_file() or report.is_symlink() or not report.stat().st_size:
+                    raise ValueError("loopback fixture produced no timing report")
         if completed.returncode:
             raise RuntimeError(
                 f"{package}/{target or 'lib'} {name} exited {completed.returncode}"
                 f"{panic_location(completed.stdout, package)}"
             )
-        require_one(completed.stdout, name, execute=run and case not in SPIRE)
+        require_one(completed.stdout, name, execute=run and case not in SPIRE and case != BACKEND_CASE)
+        if run and case == BACKEND_CASE:
+            if __package__:
+                from . import engineering_backend
+            else:
+                import engineering_backend
+            server = connector_server(messages, source)
+            server_digest = digest(server)
+            engineering_backend.run_staged(server, binary)
+            if digest(server) != server_digest:
+                raise ValueError("connector changed during the backend rehearsal")
         if run and case in SPIRE:
             if spire_hash is None:
                 report = subprocess.check_output(

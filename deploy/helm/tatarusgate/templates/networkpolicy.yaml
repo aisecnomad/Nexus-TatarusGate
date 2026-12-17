@@ -1,0 +1,111 @@
+{{- $prefix := include "gate.prefix" . -}}
+{{- $app := include "gate.labels" . -}}
+{{- $ports := dict "envoy" 8443 "processor" 9443 "token" 8443 "connector" 8443 -}}
+{{- $wal := list "wal-0" "wal-1" "wal-2" -}}
+{{- $routes := dict "envoy" (list "processor" "connector") "processor" (concat (list "connector" "token") $wal) "token" $wal -}}
+{{- $peers := dict "envoy" (list .Values.agent) "token" (list .Values.edge .Values.agent) -}}
+{{- $roles := concat (list "token") $wal -}}
+{{- if .Values.gateway.enabled -}}
+  {{- $roles = concat $roles (list "envoy" "processor" "connector") -}}
+{{- else -}}
+  {{- $routes = dict "token" $wal -}}
+  {{- $peers = dict "token" (list .Values.edge) -}}
+{{- end -}}
+{{- with .Values.auditor }}
+  {{- range $role := $wal }}
+    {{- $_ := set $peers $role (list $.Values.auditor) }}
+  {{- end }}
+{{- end }}
+# Applies to every Job and Pod in this release, including bootstrap.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $prefix }}-deny
+  labels:
+    {{- $app | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- $app | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []
+{{- if not .Values.bootstrap }}
+{{- range $role := $roles }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $prefix }}-{{ $role }}
+  labels:
+    {{- $app | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- $app | nindent 6 }}
+      app.kubernetes.io/component: {{ $role }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: {{ get $ports $role | default 7000 }}}
+      from:
+        {{- range $source, $targets := $routes }}
+        {{- if has $role $targets }}
+        - podSelector:
+            matchLabels:
+              {{- $app | nindent 14 }}
+              app.kubernetes.io/component: {{ $source }}
+        {{- end }}
+        {{- end }}
+        {{- range $peer := get $peers $role | default list }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $peer.namespace | quote }}
+          podSelector:
+            matchLabels:
+              tatarusgate.io/peer: {{ $peer.serviceAccount | quote }}
+        {{- end }}
+  {{- if hasKey $routes $role }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    {{- range $target := get $routes $role }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- $app | nindent 14 }}
+              app.kubernetes.io/component: {{ $target }}
+      ports:
+        - {protocol: TCP, port: {{ get $ports $target | default 7000 }}}
+    {{- end }}
+    {{- if or (eq $role "processor") (eq $role "token") }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $.Values.revocation.namespace | quote }}
+          podSelector:
+            matchLabels:
+              tatarusgate.io/peer: {{ $.Values.revocation.serviceAccount | quote }}
+      ports:
+        - {protocol: TCP, port: {{ $.Values.revocation.port }}}
+    {{- end }}
+    {{- if and (eq $role "token") $.Values.replay }}
+    - to:
+        - ipBlock:
+            cidr: {{ printf "%s/32" $.Values.replay.ip | quote }}
+      ports:
+        - {protocol: TCP, port: {{ $.Values.replay.port }}}
+    {{- end }}
+  {{- else }}
+  egress: []
+  {{- end }}
+{{- end }}
+{{- end }}

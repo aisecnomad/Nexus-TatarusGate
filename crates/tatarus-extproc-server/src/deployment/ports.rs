@@ -44,6 +44,15 @@ use super::{Shared, TrustState};
 use crate::gateway::RequestSink;
 use crate::peer::PresentedPeer;
 
+/// Only the authenticated root session start can satisfy a session cutoff.
+/// The current JWT profile does not carry that timestamp. Keep it unknown
+/// in that case so a renewed token's issue time cannot lift a cutoff.
+fn session_start(token: Option<&TokenFacts>) -> Option<u64> {
+    token
+        .and_then(|facts| facts.session_started_at)
+        .and_then(|at| u64::try_from(at.0).ok())
+}
+
 /// The route and its backend, as the Registry had them when the call began.
 #[derive(Debug, Clone)]
 struct Resolved {
@@ -207,9 +216,7 @@ impl RoutePorts {
 
     fn view(&self, token: Option<&TokenFacts>, tool: Option<&ToolName>) -> Port<RevocationView> {
         let selectors = self.selectors(token, tool);
-        let tree_started = token
-            .and_then(|facts| facts.session_started_at)
-            .and_then(|at| u64::try_from(at.0).ok());
+        let tree_started = session_start(token);
         self.shared
             .with_replica(|replica| replica.view(&selectors, tree_started, Instant::now()))
             .map_err(|_| PortFailure::Unavailable)?
@@ -436,7 +443,7 @@ impl RoutePorts {
                     .shared
                     .with_engine(|engine| engine.policy_store().floor_version().0)
                     .unwrap_or(0);
-                spool.record(&SpoolRecordInput {
+                if let Err(fault) = spool.record(&SpoolRecordInput {
                     timestamp: now,
                     trace_id: &call.trace_id,
                     txn: &verified.claims.txn,
@@ -451,13 +458,14 @@ impl RoutePorts {
                     refusal_reason: Some(refusal.reason),
                     operation_id: None,
                     dispatch_outcome: None,
-                });
+                }) {
+                    tracing::error!(%fault, "relationship denial was not recorded");
+                }
             }
             return Self::refuse_with(admitted, refusal);
         }
         if let Some(spool) = &receipt_spool
-            && tool.action_classes().is_high_impact()
-            && let Admission::Refuse { retry_after_secs } = spool.admit_high_impact()
+            && let Admission::Refuse { retry_after_secs } = spool.admit_for_dispatch()
         {
             return Self::refuse_with(
                 admitted,
@@ -579,8 +587,8 @@ impl RoutePorts {
         let allowed: Allowed<EngineAllowed> = match reply.answer {
             EngineAnswer::Allow(allowed) => allowed,
             EngineAnswer::Refuse(refusal) => {
-                if let Some(spool) = &receipt_spool {
-                    spool.record(&SpoolRecordInput {
+                if let Some(spool) = &receipt_spool
+                    && let Err(fault) = spool.record(&SpoolRecordInput {
                         timestamp: self.shared.now(),
                         trace_id: &call.trace_id,
                         txn: &verified.claims.txn,
@@ -595,13 +603,15 @@ impl RoutePorts {
                         refusal_reason: Some(refusal.reason),
                         operation_id: None,
                         dispatch_outcome: None,
-                    });
+                    })
+                {
+                    tracing::error!(%fault, "policy denial was not recorded");
                 }
                 return Self::refuse_with(admitted, refusal);
             }
             EngineAnswer::Pause(pending) => {
-                if let Some(spool) = &receipt_spool {
-                    spool.record(&SpoolRecordInput {
+                if let Some(spool) = &receipt_spool
+                    && let Err(fault) = spool.record(&SpoolRecordInput {
                         timestamp: self.shared.now(),
                         trace_id: &call.trace_id,
                         txn: &verified.claims.txn,
@@ -616,7 +626,9 @@ impl RoutePorts {
                         refusal_reason: None,
                         operation_id: None,
                         dispatch_outcome: None,
-                    });
+                    })
+                {
+                    tracing::error!(%fault, "approval hold was not recorded");
                 }
                 return EngineReply {
                     tag: reply.tag,
@@ -739,8 +751,8 @@ impl RoutePorts {
         if deposit.is_err() {
             return rejected(self, Reason::PolicyError);
         }
-        if let Some(spool) = &receipt_spool {
-            spool.track_pending(
+        if let Some(spool) = &receipt_spool
+            && let Err(fault) = spool.track_pending(
                 operation.clone(),
                 SpoolReceiptContext {
                     trace_id: call.trace_id.clone(),
@@ -753,7 +765,31 @@ impl RoutePorts {
                     raw_arguments,
                     policy_bundle_version,
                 },
-            );
+            )
+        {
+            tracing::error!(%fault, %operation, "allowed call was not tracked for settlement");
+            return rejected(self, Reason::DependencyUnavailable);
+        }
+        if let Some(authority) = &self.shared.releases
+            && authority.covers(&resolved.backend.name)
+            && let Err(fault) = authority.authorize_call(
+                super::release::ReleaseGrant {
+                    operation: operation.clone(),
+                    subject: verified.claims.sub.clone(),
+                    backend: resolved.backend.name.clone(),
+                    request_digest: allowed.request_digest,
+                },
+                super::release::ReleaseScope {
+                    selectors: self.selectors(admitted.token(), Some(&tool.name)),
+                    tree_started: session_start(admitted.token()),
+                },
+            )
+        {
+            if let Some(spool) = &receipt_spool {
+                spool.discard_pending(&operation);
+            }
+            tracing::error!(%fault, %operation, "vault release grant was not issued");
+            return rejected(self, super::release::admission_reason(fault));
         }
         let context = ResponseContext {
             write: tool.effect().is_write(),

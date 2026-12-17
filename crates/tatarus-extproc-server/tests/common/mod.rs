@@ -317,7 +317,7 @@ pub struct Replicas {
     pub timeline: Arc<Mutex<Vec<Event>>>,
     sent: Mutex<usize>,
     disk: std::sync::OnceLock<DiskReplicas>,
-    refuse_mints: std::sync::atomic::AtomicBool,
+    refused_kind: std::sync::OnceLock<StatementKind>,
     refused_outcomes: Mutex<Vec<BTreeSet<Sha256Digest>>>,
 }
 
@@ -403,8 +403,13 @@ impl Replicas {
     }
 
     pub fn refuse_mints(&self) {
-        self.refuse_mints
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.refused_kind.set(StatementKind::MintRecord).unwrap();
+    }
+
+    pub fn refuse_intents(&self) {
+        self.refused_kind
+            .set(StatementKind::DispatchIntent)
+            .unwrap();
     }
 
     /// Close each writer before reconstructing its index. Read from the
@@ -436,7 +441,7 @@ impl Replicas {
             timeline: Arc::new(Mutex::new(Vec::new())),
             sent: Mutex::new(0),
             disk: std::sync::OnceLock::new(),
-            refuse_mints: std::sync::atomic::AtomicBool::new(false),
+            refused_kind: std::sync::OnceLock::new(),
             refused_outcomes: Mutex::new(vec![BTreeSet::new(); count]),
         })
     }
@@ -678,9 +683,7 @@ impl Transport for Replicas {
             }
             match mode {
                 Mode::Ack | Mode::Slow(_) => {
-                    if record.kind() == StatementKind::MintRecord
-                        && self.refuse_mints.load(std::sync::atomic::Ordering::SeqCst)
-                    {
+                    if self.refused_kind.get() == Some(&record.kind()) {
                         return Err(TransportError::Refused(
                             tatarus_core::Reason::RecordUnavailable,
                         ));
@@ -700,6 +703,8 @@ impl Transport for Replicas {
                         replica: replica_id(slot),
                         digest,
                         position,
+                        access_version: 1,
+                        access_digest: tatarus_core::Sha256Digest::from_bytes([9; 32]),
                     })
                 }
                 Mode::Refuse => {

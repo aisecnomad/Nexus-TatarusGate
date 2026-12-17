@@ -8,6 +8,7 @@
 
 mod network;
 mod policy;
+mod reconcile;
 mod transport;
 mod watch;
 
@@ -40,6 +41,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Read every authenticated WAL replica and reconcile signed receipt chains.
+    ReconcileWal(reconcile::Args),
     /// Print the verified AWS-LC module version and startup self-test status.
     #[cfg(feature = "fips")]
     FipsStatus,
@@ -482,6 +485,7 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&head)?);
         }
         Command::Policy { action } => policy::run(action)?,
+        Command::ReconcileWal(args) => reconcile::run(args).await?,
     }
     Ok(())
 }

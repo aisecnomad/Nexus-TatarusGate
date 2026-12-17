@@ -18,18 +18,44 @@
 //! calls that hold them, so a replaced engine is told about operations it did
 //! not open and ignores them.
 //!
+//! # Vault credential release
+//!
+//! The gateway checks the caller workload and Pod, transaction, subject,
+//! logical agent, backend and tool when issuing a grant. It checks the
+//! same selectors against the local signed replica again after WAL quorum,
+//! once it holds the broker and adapter locks. The second check consumes
+//! the proof. A new credential requires a fresh or warning-state heartbeat,
+//! even for reads on an existing delegation tree. An unavailable replica
+//! or elapsed release deadline produces a retryable failure.
+//!
+//! A user session cutoff is evaluated against the authenticated root
+//! session start. The current delegation JWT carries no such timestamp,
+//! so a matching cutoff conservatively refuses the call, including a user
+//! who reauthenticated after the cutoff. A renewed token's issue time cannot
+//! establish when its delegation tree began.
+//!
+//! This check sees the revocation state applied locally at release time.
+//! It cannot observe kills still in transit or retract a credential already
+//! released by the adapter. The read-only Vault route needs separate
+//! end-to-end qualification.
+//!
 //! # Release 1a limits, stated
 //!
 //! - Taint: no taint evidence reaches the gateway, so every call is
 //!   evaluated with [`tatarus_core::TaintView::Unknown`], which the Engine treats as fully
 //!   tainted. Policies that require an untainted tree deny.
-//! - Approvals: there is no Approval Verifier, so no call carries approved
-//!   rules and a policy hold is refused rather than paused.
+//! - Approvals: a trusted embedding host can use
+//!   [`Deployment::install_task_grant`] and [`Deployment::stage_approved_write`]
+//!   for the exact approved additive request. The Token Service must hold
+//!   the matching redeemable ticket. The standalone executable exposes no
+//!   staging API; an unstaged policy hold is refused rather than paused.
 //! - Zones: argument zones are derived against an empty literal index, so
 //!   `arg_zones` carries no entries and policies that need one deny.
-//! - Token exchange: a call to a tool on a plain backend that is not
-//!   high-impact is exchanged at the Token Service; every other call is
-//!   refused at gate 7. See [`TokenServiceExchange`].
+//! - Token exchange: [`TokenServiceExchange`] supports plain-backend reads
+//!   and the approved additive profile; it refuses high-impact classes,
+//!   agent delegations and tools without a registered scope. An embedding
+//!   host can select another [`ExchangeSource`], such as [`VaultBrokerExchange`];
+//!   its behavior requires separate qualification.
 
 mod authority;
 mod exchange;
@@ -37,7 +63,9 @@ mod inventory;
 mod limiter;
 mod ports;
 mod relationship;
+mod release;
 mod response;
+mod security;
 mod spool;
 mod vault;
 
@@ -62,7 +90,7 @@ use tatarus_node_state::NodeStateVerifier;
 use tatarus_pep::{Budget, Orphan, Reservation, Target, TargetKind};
 use tatarus_receipt_spool::Recorder as SpoolRecorder;
 use tatarus_registry::Registry;
-use tatarus_revocation_state::revocation::Replica;
+use tatarus_revocation_state::revocation::{Block, Kind, Operation, Replica};
 use tatarus_trace::SpanSink;
 use tatarus_trust::TrustRoots;
 use tokio::runtime::Handle;
@@ -74,7 +102,9 @@ pub use inventory::{InventoryUnavailable, MtlsInventory, ToolInventory};
 pub use limiter::{Limited, RouteLimiter};
 pub use ports::RoutePorts;
 pub use relationship::{RelationshipGate, RelationshipRouteRule};
+pub use release::{GatewayReleaseAuthority, ReleaseFault, ReleaseGrant};
 pub use response::RouteResponse;
+pub use security::{SecurityAdapterError, SecurityAdapters, attach_gates};
 use spool::ReceiptSpoolGate;
 pub use vault::{VaultBrokerExchange, VaultExchangePort, VaultRouteBinding};
 
@@ -126,6 +156,9 @@ pub enum DeploymentError {
     /// The process has no randomness for the argument-zone key.
     #[error("no randomness for the argument-zone key: {0}")]
     Randomness(#[from] tatarus_crypto::RandomError),
+    /// The vault release authority could not install its revocation check.
+    #[error("the vault release authority could not be armed")]
+    ReleaseAuthority,
 }
 
 /// What every call shares. Private: calls reach it through [`RoutePorts`].
@@ -149,6 +182,7 @@ pub(crate) struct Shared {
     span_sink: RwLock<Option<SpanSink>>,
     relationship: RwLock<Option<Arc<RelationshipGate>>>,
     receipt_spool: RwLock<Option<Arc<ReceiptSpoolGate>>>,
+    releases: Option<Arc<release::GatewayReleaseAuthority>>,
 }
 
 impl Shared {
@@ -256,6 +290,10 @@ impl<X: ExchangeSource> Deployment<X> {
         let trust_domain = trust.roots.trust_domain().clone();
         let tenant = trust_domain.as_str().to_owned();
         let zone_key = HmacKey::from_secret(&Secret::<32>::random()?);
+        let releases = exchange.release_authority();
+        if let Some(authority) = &releases {
+            arm_release_oracle(authority, &replica, &tenant)?;
+        }
         Ok(Self {
             shared: Arc::new(Shared {
                 config,
@@ -277,6 +315,7 @@ impl<X: ExchangeSource> Deployment<X> {
                 span_sink: RwLock::new(None),
                 relationship: RwLock::new(None),
                 receipt_spool: RwLock::new(None),
+                releases,
             }),
             exchange,
         })
@@ -370,6 +409,35 @@ impl<X: ExchangeSource> Deployment<X> {
             Ok(mut guard) => *guard = next,
             Err(poisoned) => *poisoned.into_inner() = next,
         }
+        Ok(())
+    }
+
+    /// Refreshes only the token keys, verified against the roots held under the
+    /// same lock. A concurrent signed Registry reload cannot be rolled back by
+    /// a delayed key response. The Engine and all replay/budget state survive.
+    ///
+    /// # Errors
+    /// Refuses a set without a current certificate for this Token Service.
+    pub fn refresh_working_certificates(
+        &self,
+        certificates: Vec<Envelope>,
+    ) -> Result<(), tatarus_token_api::WorkingKeysError> {
+        let mut current = self
+            .shared
+            .trust
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let certificates = tatarus_token_api::verified_working_certificates(
+            certificates,
+            &current.roots,
+            &self.shared.config.token_service,
+            self.shared.clock.now(),
+        )?;
+        *current = Arc::new(TrustState {
+            registry: current.registry.clone(),
+            roots: current.roots.clone(),
+            working_certificates: certificates,
+        });
         Ok(())
     }
 
@@ -507,6 +575,12 @@ impl<X: ExchangeSource> Gateway for Deployment<X> {
     }
 
     fn settle(&self, orphan: Orphan) {
+        // There is no caller left to signal on a disconnected stream.
+        // The settlement path still logs every recording failure.
+        self.settle_with_receipt(orphan);
+    }
+
+    fn settle_with_receipt(&self, orphan: Orphan) -> bool {
         match orphan.budget() {
             Budget::Untouched => {}
             Budget::Release(reservation) => {
@@ -537,10 +611,24 @@ impl<X: ExchangeSource> Gateway for Deployment<X> {
                     "decision engine lock poisoned while closing orphaned operation"
                 );
             }
-            if let Ok(Some(spool)) = self.shared.receipt_spool() {
-                spool.record_settled(operation, outcome, self.shared.now());
+            if let Some(authority) = &self.shared.releases {
+                authority.cancel_live(operation);
+            }
+            let Ok(spool) = self.shared.receipt_spool() else {
+                tracing::error!(
+                    %operation,
+                    "receipt spool lock poisoned while settling an orphaned call"
+                );
+                return false;
+            };
+            if let Some(spool) = spool
+                && let Err(fault) = spool.record_settled(operation, outcome, self.shared.now())
+            {
+                tracing::error!(%fault, %operation, "orphaned receipt unrecorded, reconcile the operation");
+                return false;
             }
         }
+        true
     }
 
     fn delivered(&self, _operation: &OperationId, settled: Reservation) {
@@ -566,4 +654,51 @@ impl<X: ExchangeSource> Gateway for Deployment<X> {
             }
         }
     }
+}
+
+fn arm_release_oracle(
+    authority: &release::GatewayReleaseAuthority,
+    replica: &Arc<Mutex<Replica>>,
+    tenant: &str,
+) -> Result<(), DeploymentError> {
+    let replica = Arc::clone(replica);
+    let tenant = tenant.to_owned();
+    authority
+        .set_call_oracle(move |scope| {
+            // Use the issuing call's complete set again after WAL quorum.
+            // A new credential requires a fresh replica even for a read on
+            // an existing tree. The replica evaluates cutoffs and freshness
+            // against the same locked snapshot.
+            const REQUIRED: [Kind; 7] = [
+                Kind::Workload,
+                Kind::Instance,
+                Kind::Transaction,
+                Kind::User,
+                Kind::LogicalAgent,
+                Kind::Backend,
+                Kind::Tool,
+            ];
+            if scope.selectors.len() != REQUIRED.len()
+                || !REQUIRED.iter().all(|kind| {
+                    scope
+                        .selectors
+                        .iter()
+                        .any(|s| s.tenant == tenant && s.kind == *kind)
+                })
+            {
+                return Err(());
+            }
+            let guard = replica.lock().map_err(|_| ())?;
+            match guard.check_with_tree_start(
+                &scope.selectors,
+                scope.tree_started,
+                Operation::NewDelegation,
+                std::time::Instant::now(),
+            ) {
+                Ok(()) => Ok(false),
+                Err(Block::Revoked) => Ok(true),
+                Err(Block::Unavailable) => Err(()),
+            }
+        })
+        .map_err(|_| DeploymentError::ReleaseAuthority)
 }

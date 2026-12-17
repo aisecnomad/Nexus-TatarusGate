@@ -1,0 +1,7 @@
+apiVersion: v2
+name: tatarusgate
+description: Engineering deployment of the stock Envoy Release 1a topology
+type: application
+version: 0.1.0-pre.1a.1
+appVersion: 0.1.0-pre.1a.1
+kubeVersion: ">=1.28.0-0"

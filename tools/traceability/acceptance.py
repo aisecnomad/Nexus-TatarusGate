@@ -83,6 +83,11 @@ def verify_results(matrix: dict, gates: set[str]) -> set[str]:
     results = matrix["results"]
     if not isinstance(results, dict) or results.keys() - gates:
         raise ValueError("unknown gate or malformed results")
+    if "tree" in matrix and (
+        candidate is None or not isinstance(matrix["tree"], str)
+        or not re.fullmatch("[0-9a-f]{40}", matrix["tree"])
+    ):
+        raise ValueError("invalid candidate tree pin")
     if candidate is None and not results:
         return set()
     if (
@@ -209,6 +214,7 @@ def report(
     counts = Counter(item["covers"] for item in entries)
     return {
         "candidate": matrix["candidate"],
+        **({"tree": matrix["tree"]} if "tree" in matrix else {}),
         "claims": {"deployed": len(shown & claims.keys()), "total": len(claims)},
         "phase_gates": {
             phase: {

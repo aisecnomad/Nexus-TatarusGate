@@ -1,6 +1,14 @@
 # Deployment, Operations & Availability
 
-> **Scope: Pre-Release 1a.** No Helm chart or production runbook bundle has been published yet. The [Release 1a contract](release-contract.md) qualifies **one path only**: stock Envoy on a single cluster handling buffered MCP `tools/call`. The `agentgateway` fork, sidecar, middleware, hooks, and global revocation tier are experimental; see [Kernel Status](kernel/status.md) and [Deviations](kernel/deviations.md).
+> **Pre-Release 1a** targets stock Envoy on one cluster handling buffered MCP `tools/call` requests. The [release contract](release-contract.md) defines the deployment criteria. All three engineering builds are unsigned and unqualified. The `agentgateway` fork, sidecar, middleware, hooks and global revocation tier remain experimental. See [Kernel Status](kernel/status.md) and [Deviations](kernel/deviations.md).
+
+| Build | Installation and operating guide |
+| --- | --- |
+| [Single-image reference build](how-to/build-pre-release-1a.md) | The [three-stage chart](../deploy/helm/tatarusgate/README.md) requires an external revocation authority. See the [original build comparison](engineering-results/fb040fe.md) for the exact files at `fb040fe`. |
+| [Per-service images](how-to/install-pre-release-1a.md) | The [service chart](../charts/tatarusgate/README.md) includes a revocation authority and retained volumes. The installation guide covers bootstrap, state recovery and the disposable cluster rehearsal. |
+| [Commissioned build](../deploy/distribution/README.md) | The [commissioned chart](../deploy/helm/commissioned-tatarusgate/README.md) runs Envoy and the processor in one Pod. The processor uses a separate server key. It shares the Envoy client certificate and key for token exchange so the token binds to the certificate the connector sees. The [three-node read exercise](../deploy/rehearsal/commission/README.md) issues test identities in `drill.example`. |
+
+All three standalone charts support reads. Use the matching chart, configuration and image digests from a single build. Supply identities, signed inputs and trust roots separately. The [commissioned workflow](../.github/workflows/commissioned-distribution.yml) also bundles a [floor verification example](../deploy/distribution/policy/engineering/README.md) for the separate `floor-verification.invalid` domain. Its public roots apply only to that offline check.
 
 This guide is for platform engineers and SREs who deploy, size, and get paged for TatarusGate. For component design, see [Architecture](architecture.md); for compromise analysis, see [Security Model](security-model.md).
 

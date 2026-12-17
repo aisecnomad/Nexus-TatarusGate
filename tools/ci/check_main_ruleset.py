@@ -87,15 +87,19 @@ def _reject_constant(_):
 
 
 def check_export(text):
-    ruleset = json.loads(text, object_pairs_hook=unique_object, parse_constant=_reject_constant)
-    require(isinstance(ruleset, dict), "export")
-    require(
-        ruleset.get("source_type") == "Repository"
-        and ruleset.get("source") == "aisecnomad/Nexus-TatarusGate"
-        and type(ruleset.get("id")) is int and ruleset["id"] == 28669761,
-        "repository and ruleset ID",
-    )
-    check_policy(ruleset)
+    """Refuse malformed exports and policy mismatches with ValueError."""
+    try:
+        ruleset = json.loads(text, object_pairs_hook=unique_object, parse_constant=_reject_constant)
+        require(isinstance(ruleset, dict), "export")
+        require(
+            ruleset.get("source_type") == "Repository"
+            and ruleset.get("source") == "aisecnomad/Nexus-TatarusGate"
+            and type(ruleset.get("id")) is int and ruleset["id"] == 28669761,
+            "repository and ruleset ID",
+        )
+        check_policy(ruleset)
+    except (KeyError, TypeError, RecursionError) as error:
+        raise ValueError("malformed main ruleset export") from error
 
 
 if __name__ == "__main__":
@@ -104,6 +108,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         check_export(args.export.read_text(encoding="utf-8"))
-    except (KeyError, TypeError, ValueError, OSError) as error:
+    except (ValueError, OSError) as error:
         parser.exit(1, f"main ruleset check failed: {error}\n")
     print("Supplied ruleset 28669761 meets the main review policy.")

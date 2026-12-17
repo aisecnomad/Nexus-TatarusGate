@@ -78,6 +78,11 @@ async fn scan(
                 shutdown_grace: Duration::from_millis(200),
                 ..ReplicaConfig::default_limits()
             },
+            access_version: 1,
+            access_digest: tatarus_core::Sha256Digest::from_bytes([9; 32]),
+            access_not_before: None,
+            access_not_after: None,
+            publication: None,
         };
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(tatarus_wal::serve(

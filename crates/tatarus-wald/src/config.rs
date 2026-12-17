@@ -16,9 +16,9 @@
 //!   replicas, is refused.
 //! - **Which version**: a document older than the newest this replica accepted is refused,
 //!   across restarts ([`VersionGuard`], under `state_dir`). An administrator removes a writer by
-//!   signing a higher version and restarting the replica with it: until the restart the replica
-//!   keeps applying the grants it started with (see "What changes need a restart" below). The
-//!   document that still named the writer cannot be put back.
+//!   signing a higher version and sending `SIGHUP` (or restarting). Until that reload the replica
+//!   keeps applying the grants it started with. The document that still named the writer cannot
+//!   be put back.
 //! - **The Workload API**: the process takes its identity, and the trust bundle it verifies
 //!   every peer against, from whoever listens on the agent's socket. `spire_agent_uid` is
 //!   required with it, so that the listener's account is checked.
@@ -38,15 +38,16 @@
 //!
 //! # What changes need a restart
 //!
-//! The access document is read once, at start. A new version takes effect when the replica is
-//! restarted with it. A replica that is not restarted keeps applying the grants it started
-//! with, including one that a newer document withdrew.
+//! The access document is read at start and again on `SIGHUP`. A reload uses the same
+//! signature, deployment, replica and version-guard checks. A failed reload keeps the grants
+//! already in force. A document that names `not_before` / `not_after` is refused outside that
+//! window, including while the replica is running.
 
 use std::io::Read;
 use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -60,7 +61,7 @@ use tatarus_net::{
 use tatarus_revocation_state::local_file;
 use tatarus_trust::{TrustRoots, VersionGuard};
 use tatarus_wal::store::{StoreOpenReport, default_log_options};
-use tatarus_wal::{ReplicaConfig, SignedAccess, WalStore};
+use tatarus_wal::{PublishedAccess, ReplicaConfig, SignedAccess, WalStore};
 use tokio::net::TcpListener;
 
 /// The largest configuration file. A file this large is not a configuration.
@@ -235,13 +236,25 @@ impl Checked {
 /// its log and bound its listener.
 pub struct Running {
     // Held for as long as the replica serves: it is the lock on the version state.
-    _versions: VersionGuard,
+    reloader: AccessReloader,
     listener: TcpListener,
     tls: ServerTls,
     store: WalStore,
     opened: StoreOpenReport,
     replica: ReplicaConfig,
     access_version: u64,
+}
+
+/// Re-reads the signed access document and swaps it into the running replica.
+#[derive(Clone)]
+pub struct AccessReloader {
+    access: PathBuf,
+    trust_roots: PathBuf,
+    trust_roots_sha256: Sha256Digest,
+    deployment: String,
+    replica: SpiffeId,
+    versions: Arc<VersionGuard>,
+    publication: Arc<RwLock<PublishedAccess>>,
 }
 
 impl std::fmt::Debug for Running {
@@ -272,6 +285,12 @@ impl Running {
     #[must_use]
     pub const fn access_version(&self) -> u64 {
         self.access_version
+    }
+
+    /// A handle that reloads the access document while this replica serves.
+    #[must_use]
+    pub fn access_reloader(&self) -> AccessReloader {
+        self.reloader.clone()
     }
 
     /// What opening the log found.
@@ -306,6 +325,49 @@ fn read_bounded(path: &Path, what: &str, max: u64) -> Result<Vec<u8>> {
         "the {what} exceeds {max} bytes"
     );
     Ok(bytes)
+}
+
+impl AccessReloader {
+    /// Verifies the access document again and swaps it in if it passes.
+    ///
+    /// A failure leaves the previous grants in place.
+    ///
+    /// # Errors
+    /// The file is missing, the signature or version guard refuses it, the
+    /// document is outside its validity window, or the publication lock is
+    /// poisoned.
+    pub fn reload(&self) -> Result<u64> {
+        let now = SystemClock.now();
+        let roots = TrustRoots::load(
+            &read_bounded(&self.trust_roots, "trust roots", MAX_POLICY_FILE_BYTES)?,
+            &self.trust_roots_sha256,
+        )
+        .context("load the pinned trust roots")?;
+        let access = SignedAccess::load(
+            &read_bounded(&self.access, "access document", MAX_POLICY_FILE_BYTES)?,
+            &roots,
+            now,
+        )
+        .context("verify the signed access document")?;
+        // Keep durable acceptance and publication in order across reloads.
+        let mut guard = self
+            .publication
+            .write()
+            .map_err(|_| anyhow::anyhow!("the access publication lock is poisoned"))?;
+        access.check_valid_at(SystemClock.now())?;
+        let version = access.version();
+        let next = PublishedAccess {
+            version,
+            digest: *access.digest(),
+            not_before: access.not_before(),
+            not_after: access.not_after(),
+            grants: access
+                .accept_for(&self.deployment, &self.replica, &self.versions)
+                .context("the access document is not one this replica may run on")?,
+        };
+        *guard = next;
+        Ok(version)
+    }
 }
 
 /// The transport's limits for a replica: [`ReplicaConfig::default_limits`], with the time a
@@ -389,12 +451,14 @@ impl Config {
     /// # Errors
     /// A file is missing or has the wrong owner or mode, the trust roots do not match their
     /// pinned digest, or the access document is not signed by a platform administrator, is for
-    /// another deployment, does not name this replica, or is older than one it accepted.
+    /// another deployment, is outside its validity window, does not name this replica,
+    /// or is older than one it accepted.
     pub fn check(&self) -> Result<Checked> {
         let (_, access) = self.signed_inputs(SystemClock.now())?;
         let replica = self.identity.expected_id()?;
         let observed = VersionGuard::observe(&self.version_state())
             .context("read the durable version state")?;
+        access.check_valid_at(SystemClock.now())?;
         access
             .check_for(&self.deployment, &replica, &observed)
             .context("the access document is not one this replica may run on")?;
@@ -433,6 +497,7 @@ impl Config {
         let replica = identity.current().spiffe_id().clone();
         let observed = VersionGuard::observe(&self.version_state())
             .context("read the durable version state")?;
+        access.check_valid_at(clock.now())?;
         access
             .check_for(&self.deployment, &replica, &observed)
             .context("the access document is not one this replica may run on")?;
@@ -460,21 +525,48 @@ impl Config {
 
         // Under the guard's lock, so against the state as it is now and not as it was read.
         let access_version = access.version();
-        let access = access
+        let access_digest = *access.digest();
+        let access_not_before = access.not_before();
+        let access_not_after = access.not_after();
+        let versions = Arc::new(versions);
+        // Identity acquisition and opening the log can outlast the signed window.
+        access.check_valid_at(clock.now())?;
+        let grants = access
             .accept_for(&self.deployment, &replica, &versions)
             .context("the access document is not one this replica may run on")?;
+        let publication = Arc::new(RwLock::new(PublishedAccess {
+            grants: grants.clone(),
+            version: access_version,
+            digest: access_digest,
+            not_before: access_not_before,
+            not_after: access_not_after,
+        }));
+        let reloader = AccessReloader {
+            access: self.access.clone(),
+            trust_roots: self.trust_roots.clone(),
+            trust_roots_sha256: self.trust_roots_sha256,
+            deployment: self.deployment.clone(),
+            replica: replica.clone(),
+            versions,
+            publication: Arc::clone(&publication),
+        };
         Ok(Running {
-            _versions: versions,
+            reloader,
             listener,
             tls,
             store,
             opened,
             replica: ReplicaConfig {
                 identity: replica,
-                access,
+                access: grants,
                 roots: Arc::new(roots),
                 clock,
                 limits: limits(),
+                access_version,
+                access_digest,
+                access_not_before,
+                access_not_after,
+                publication: Some(publication),
             },
             access_version,
         })

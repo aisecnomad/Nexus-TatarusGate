@@ -1,0 +1,100 @@
+name: Pre-release 1a engineering build
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/pre-release-1a.yml'
+      - 'deploy/helm/tatarusgate/**'
+      - 'examples/envoy-baseline/main.go'
+      - 'tools/ci/requirements-traceability.txt'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/pre-release-1a.yml'
+      - 'deploy/helm/tatarusgate/**'
+      - 'examples/envoy-baseline/main.go'
+      - 'tools/ci/requirements-traceability.txt'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Validate the single-image chart and build artifacts on manual dispatch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUSTFLAGS: -D warnings
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare pinned inputs outside the checkout
+        run: |
+          set -euo pipefail
+          mkdir -m 0700 "$RUNNER_TEMP/engineering-tools" "$RUNNER_TEMP/reports"
+          helm="$RUNNER_TEMP/engineering-tools/helm"
+          docker run --rm --network none --read-only --user=65532 --cap-drop ALL \
+            --security-opt=no-new-privileges --entrypoint /bin/cat \
+            docker.io/alpine/helm@sha256:aef9b56f64e866207d9591d0abd8f6d767b36aadd12edf68f8a719716d9d29c9 \
+            /usr/bin/helm > "$helm"
+          echo "e4722a77de9df824214aaf19d43687c49f7cbcf3b107905acea002173777d486  $helm" | sha256sum --check --strict
+          chmod 0500 "$helm"
+          echo "$RUNNER_TEMP/engineering-tools" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/trace"
+          "$RUNNER_TEMP/trace/bin/python" -m pip install --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
+          echo "$RUNNER_TEMP/trace/bin" >> "$GITHUB_PATH"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+          envoy="$RUNNER_TEMP/envoy"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            --output "$envoy" https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+          chmod 0500 "$envoy"
+          echo "TATARUS_ENVOY_BIN=$envoy" >> "$GITHUB_ENV"
+      - name: Render the single-image chart and validate it with pinned stock Envoy
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -I -B deploy/helm/tatarusgate/tests/test_chart.py
+      - name: Build binaries, package, OCI archive and Helm chart
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          umask 077
+          rustup show active-toolchain
+          cargo fetch --locked
+          python3 -I -B tools/ci/engineering_distribution.py build "$RUNNER_TEMP/dist" \
+            --revision "$GITHUB_SHA" > "$RUNNER_TEMP/dist.sha256"
+          cat "$RUNNER_TEMP/dist.sha256" >> "$GITHUB_STEP_SUMMARY"
+      - name: Test the actual private package and container
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          docker load --input "$RUNNER_TEMP/dist/tatarusgate-0.1.0-1a.1-linux-amd64.oci.tar"
+          tools/ci/smoke_engineering.sh "$RUNNER_TEMP/dist" "$GITHUB_SHA" \
+            "$(cat "$RUNNER_TEMP/dist.sha256")" "$RUNNER_TEMP/reports/backend.json"
+      - name: Exercise RC-1 through RC-10
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          # The checker verifies the same binary digest as the isolated pilot.
+          python3 -I -B tools/ci/engineering_claims.py "$RUNNER_TEMP/reports/claims.json" \
+            --revision "$GITHUB_SHA" --envoy "$TATARUS_ENVOY_BIN"
+      - name: Retain the engineering build without creating a release
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pre-release-1a-linux-amd64
+          path: |
+            ${{ runner.temp }}/dist
+            ${{ runner.temp }}/reports
+            ${{ runner.temp }}/dist.sha256
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,65 @@
+# Supply the Linux amd64 pre-release image by repository and manifest digest.
+image:
+  repository: ""
+  digest: ""
+  pullSecret: ""
+
+# Stock Envoy v1.40.2 linux/amd64. The Python init image uses the same
+# index digest as the repository's isolated pilot. Mirror by digest only.
+envoyRepository: docker.io/envoyproxy/envoy
+initRepository: docker.io/library/python
+
+# References only. The signed inputs and private keys are provisioned
+# separately. Rotate the signed inputs, token and WAL identities by changing this suffix.
+inputsRevision: v1
+gateway:
+  # Disable while bootstrapping the WAL and obtaining current working keys.
+  enabled: true
+  # Opt in to this isolated evaluation profile before enabling the gateway.
+  evaluationAdapters: false
+  # Rotate independently of the Token Service and signed inputs.
+  workingRevision: w1
+  # New gateway identities may be necessary when replacing Pods. Rotate
+  # the shared egress certificate at both processor and Envoy together.
+  identityRevision: v1
+trustRootsSha256: ""
+trustDomain: ""
+cluster: ""
+issuer: ""
+resource: ""
+route: records-v1
+clusterDomain: cluster.local
+
+# Each external peer must use this ServiceAccount and carry the matching
+# tatarusgate.io/peer Pod label in its own trusted namespace.
+agent:
+  namespace: ""
+  serviceAccount: ""
+# Optional external reconciliation reader. Grant its identity in wal-access.json.
+auditor: {}
+edge:
+  namespace: ""
+  serviceAccount: ""
+revocation:
+  namespace: ""
+  serviceAccount: ""
+  service: ""
+  port: 7100
+# Optional TLS PostgreSQL primary for proof replay. With no writer configured
+# proof-required calls are refused. See README for exact network constraints.
+replay: {}
+
+# Explicit install-only initialization. Never enable this for recovery.
+bootstrap: false
+storage:
+  # Uses existing claims if create is false. Names are listed in README.
+  create: true
+  storageClass: ""
+  size: 4Gi
+  accessMode: ReadWriteOncePod
+wal:
+  requireDistinctNodes: true
+  # Pin the signed WAL access payload reported by tatarus-wald check-config.
+  # Quote the decimal version to preserve the entire uint64 range.
+  accessVersion: ""
+  accessSha256: ""

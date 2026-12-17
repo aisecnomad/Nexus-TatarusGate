@@ -379,6 +379,66 @@ impl Authorizer {
         *guard = loaded;
     }
 
+    /// Installs the new catalog, roots and decision versions immediately when
+    /// the Token Service supplies the signing keys. Only previously loaded
+    /// certificates that still verify under the new roots survive. The key
+    /// list supplied in `trust` is ignored. If none survive, all credentials
+    /// are refused until a verified refresh succeeds.
+    ///
+    /// Returns the number of retained keys. Revalidation and replacement
+    /// share the refresh lock so an older catalog cannot be reinstalled by
+    /// a concurrent key update. The replay cache is independent of both.
+    #[must_use]
+    pub fn replace_trust_retaining_verified_keys(
+        &self,
+        mut trust: TokenTrust,
+        service: &SpiffeId,
+        now: UnixMillis,
+    ) -> usize {
+        let mut current = self
+            .loaded
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        trust.working_certificates = tatarus_token_api::verified_working_certificates(
+            current.trust.working_certificates.clone(),
+            &trust.roots,
+            service,
+            now,
+        )
+        .unwrap_or_default();
+        let retained = trust.working_certificates.len();
+        *current = Arc::new(Loaded::new(&self.resource, trust));
+        retained
+    }
+
+    /// Verifies a refreshed key list against the current roots and replaces only
+    /// those keys. Catalog, decision versions, gateway allowlist and the spent
+    /// credential cache are retained even during a concurrent trust reload.
+    ///
+    /// # Errors
+    /// Refuses a set without a current certificate for `service`.
+    pub fn refresh_working_certificates(
+        &self,
+        certificates: Vec<Envelope>,
+        service: &SpiffeId,
+        now: UnixMillis,
+    ) -> Result<(), tatarus_token_api::WorkingKeysError> {
+        let mut current = self
+            .loaded
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let certificates = tatarus_token_api::verified_working_certificates(
+            certificates,
+            &current.trust.roots,
+            service,
+            now,
+        )?;
+        let mut trust = current.trust.clone();
+        trust.working_certificates = certificates;
+        *current = Arc::new(Loaded::new(&self.resource, trust));
+        Ok(())
+    }
+
     /// The resource server as constructed, before any gateway set.
     #[must_use]
     pub const fn resource(&self) -> &OAuthResourceServer {

@@ -42,6 +42,7 @@ The replica refuses a document that:
 | Check | Why |
 | --- | --- |
 | Is not signed by a person the pinned trust roots list as a platform administrator | Another role's signature, or a key the roots do not hold, grants nothing. |
+| Has an empty validity window, starts in the future, or has expired | Only grants valid at the time of acceptance can advance the stored version. |
 | Is for another `deployment` | A document signed for one log is not authority over another. |
 | Does not name this replica's own SPIFFE ID among `replicas` | The same. The ID comes from the replica's certificate and is not configured in PEM mode. |
 | Names a workload outside the trust domain of the pinned roots | Such a workload could never present a certificate the replica accepts, so the entry is an error. |
@@ -94,8 +95,10 @@ The binary is `target/release/tatarus-wald`.
 
 ## Write the access document
 
-The signed payload has this shape. Every member is required, and a list may be
-empty except `replicas`.
+The example shows all required members. A list may be empty except
+`replicas`. Optional `not_before` and `not_after` are UTC milliseconds since
+the Unix epoch. The start is inclusive and the end exclusive. When both
+are present, the start must precede the end.
 
 ```json
 {
@@ -136,12 +139,14 @@ choose for the log: 1 to 128 bytes of letters, digits and `. _ : / -`. A name
 outside that is reported as `version was refused`, because the name is the key
 the version is remembered under.
 
-A document does not expire, and the signer's entry in the trust roots can. A
-running replica keeps the grants it started with after that entry expires. A
-replica that restarts afterwards refuses the document and does not start
-([WD12](../kernel/known-limits.md#tatarus-wald)): have a document signed by a
-current administrator in place before the entry of the one who signed the
-last expires.
+The helper above omits both bounds. To set them, include them in the
+canonical payload before signing. Without `not_after` the grants have no
+automatic expiry. A running replica refuses new reads, writes and health
+requests outside the signed interval. The administrator's own entry in the
+trust roots is checked on verification at startup and reload. Its expiry
+alone does not revoke grants already loaded
+([WD12](../kernel/known-limits.md#tatarus-wald)). Schedule rotation before
+either deadline.
 
 ## Write the configuration
 
@@ -188,8 +193,8 @@ ok: replica spiffe://prod.tatarus.internal/ns/tatarus-system/sa/wal-0, access do
 ```
 
 The command verifies the trust roots against the pinned digest and the access
-document against the roots, checks that the document is for this deployment
-and this replica, and checks its version against `state_dir`. In PEM mode it
+document against the roots, checks the signed validity window, deployment
+and replica, and checks the version against `state_dir`. In PEM mode it
 checks the certificate's validity window just as `serve` does. In Workload API
 mode it checks the configured SPIFFE ID without contacting the agent. It opens
 no socket and no log, writes nothing and takes no lock, so it is safe to run
@@ -212,8 +217,8 @@ A start runs in this order, and stops at the first step that fails:
    older than one accepted before. Nothing has been written up to here.
 4. Take the lock on `state_dir`, open the log and read all of it, and bind the
    address.
-5. Record the document's version as the lowest this replica accepts from now
-   on, and serve.
+5. Recheck the validity window. Record the document's version as the lowest
+   this replica accepts from now on, and serve.
 
 A start that fails at step 4, on an address in use for example, has recorded
 nothing, so the document it carried is not yet the floor. `SIGTERM` or
@@ -238,18 +243,44 @@ workload that tried to write a kind it is not granted.
 
 ## Change the grants
 
-1. Sign a document with a higher `version`.
-2. Run `check-config` with it on every replica.
-3. Replace the file and restart the replicas one at a time. Wait for the
-   `listening` line and check `access_version` before you restart the next.
+Plan a maintenance window. Each multi-replica gateway pins one version and
+SHA-256 digest at startup. Gateway `SIGHUP` leaves those arguments unchanged.
+When two of three replicas switch documents, the old gateway can no longer
+count two matching acknowledgements and fails closed with
+`record_unavailable` (503). An unsuccessful append may still have reached
+disk. A writer without this pin can accept mixed acknowledgements
+([WD2](../kernel/known-limits.md#tatarus-wald)).
 
-A replica reads the document once, at start
-([WD1](../kernel/known-limits.md#tatarus-wald)). Until all three have
-restarted, a grant that the new version withdraws is still applied by the
-replicas that have not, and two of them are a quorum
-([WD2](../kernel/known-limits.md#tatarus-wald)). To withdraw a grant in a
-hurry, stop the replicas that still run the old version: the log then refuses
-writes until a quorum is back, which fails closed.
+1. Sign a higher version for the same deployment and replica membership.
+   Stage the file separately. Run `tatarus-wald check-config` on each replica
+   with a candidate configuration pointing at it and the existing `state_dir`.
+   Check the version and signed **payload** digest against the reviewed
+   document on all three hosts. A future start time blocks this check.
+2. Close ingress, drain in-flight operations, reconcile outstanding records
+   and stop all gateways and other writers, including the Token Service.
+   Keep automatic restarts and background retries paused. Preserve every
+   replica's log and version state. If access must be withdrawn immediately,
+   isolate replicas still applying the old grants before proceeding.
+3. Atomically replace the access file on each replica and send the replica
+   `SIGHUP`. Confirm `access document reloaded` and the expected
+   `access_version`. Where an init container copies inputs, restart the
+   replica with the new source and retained storage. Verify
+   `access_version` and `access_digest` through authenticated `/v1/wal/health`
+   on every replica. A refused reload retains the previous grants subject
+   to their original expiry.
+4. Start all gateways with the new `--wal-access-version` and
+   `--wal-access-sha256` (64 lowercase hex digits, without the `sha256:`
+   prefix). The engineering charts use `wal.accessVersion` and
+   `wal.accessSha256`. Check the rendered arguments and ensure no gateway
+   with the prior pin is serving. Update other writers and readers from the
+   same reviewed grants. Verify quorum with a fresh operation before opening
+   ingress.
+
+If any check fails, keep traffic paused. Repair the rollout using the
+reviewed document or sign a higher version if its contents need to change.
+Never clear the version state or relax a gateway pin. Reconcile uncertain
+operations against the original records before retrying. Do not reissue
+them under a new grant merely to make a quorum.
 
 ## When it refuses to start
 
@@ -269,6 +300,7 @@ as far as listening.
 | `log_dir and state_dir must be different directories` | Check whether both paths resolve to the same directory, including through a mount or a parent directory link. |
 | `not a signed envelope in canonical JSON` | The file was reformatted, or holds more than the envelope. Use the bytes the signing step produced. |
 | `signature or payload is invalid` | Not signed by a platform administrator of the pinned roots, signed under another payload type, the signer's entry has expired, or the payload has an unknown member. |
+| `not yet valid`, `has expired`, `validity interval is empty` | Check the replica clock and the signed time bounds. An invalid document cannot advance the recorded version. |
 | `for another deployment` | `deployment` in the configuration and in the document differ. |
 | `does not name this replica` | The replica's SPIFFE ID is not in `replicas`. |
 | `version was refused` | The document is older than one this replica accepted, or has that version with other content. Deploy the newest signed document. If the newer one was a mistake, sign a still higher version: there is no way back to an older one. A `deployment` name the version state cannot hold says this too. |
@@ -285,9 +317,8 @@ cargo test --locked -p tatarus-wald
 cargo test --locked -p tatarus-wal access_document
 ```
 
-The first starts the binary as separate processes on loopback: three replicas
-taking a quorum write, one stopped, two stopped, restarted and killed; the
-grants of the signed document applied to a writer, a writer of another kind, a
-stranger and a reader; a writer whose audit key or certificate comes from
-another authority; a start that fails after the checks, and a signal during
-one; and the refusals of a document in the first table.
+The process tests run replicas on loopback, exercise quorum through stops
+and restarts, and check the grants for readers and writers. They also test
+refused time windows at check, start and `SIGHUP`, and demonstrate the
+quorum handover between two separately pinned clients. The library tests
+cover the exact interval boundaries and document verification.

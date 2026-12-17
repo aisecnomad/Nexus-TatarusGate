@@ -27,7 +27,7 @@ use tatarus_devpki::DevCa;
 use tatarus_extproc_server::feed::{FeedEvent, follow};
 use tatarus_extproc_server::files::{
     FileError, InputPaths, Inputs, LoadError, POLICY_VERSION_FILE, REGISTRY_VERSION_FILE,
-    check_node_identity, load_node_signer, read_file, read_public_key, read_seed,
+    check_node_identity, load_node_signer, read_file, read_private, read_public_key, read_seed,
 };
 use tatarus_net::{
     Address, Client, IdentitySource, ServerTlsPolicy, WorkloadIdentity, server_config,
@@ -363,6 +363,105 @@ fn key_files_of_any_other_length_or_kind_are_refused() {
     let key = signing_key_from_seed(&[9; 32]).unwrap().public_key();
     let path = write_mode(dir.path(), "public", key.as_bytes(), 0o644);
     assert_eq!(read_public_key(&path).unwrap(), key);
+}
+
+#[test]
+fn projected_signed_documents_load_and_reload_after_a_generation_switch() {
+    use std::os::unix::fs::symlink;
+
+    let world = World::new();
+    let file = world.registry_file_at(1);
+    let bundle = world.policy_bundle(&world.schema_of(&file), 1);
+    let disk = Disk::new(&world, &world.signed_registry(&file), &bundle);
+    let root = disk.paths.registry.parent().unwrap();
+    let first = root.join("..first");
+    let next = root.join("..next");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&next).unwrap();
+    for path in [
+        &disk.paths.trust_roots,
+        &disk.paths.registry,
+        &disk.paths.working_certificates,
+        &disk.paths.policy_bundle,
+    ] {
+        let name = path.file_name().unwrap();
+        fs::copy(path, next.join(name)).unwrap();
+        fs::rename(path, first.join(name)).unwrap();
+        symlink(Path::new("..data").join(name), path).unwrap();
+    }
+    symlink("..first", root.join("..data")).unwrap();
+    let (inputs, loaded) = disk.open().unwrap();
+    assert_eq!(loaded.trust.registry.version(), 1);
+    fs::write(
+        next.join("registry.json"),
+        world.signed_registry(&world.registry_file_at(2)),
+    )
+    .unwrap();
+    symlink("..next", root.join("..data_tmp")).unwrap();
+    fs::rename(root.join("..data_tmp"), root.join("..data")).unwrap();
+    assert_eq!(inputs.reload_trust(NOW).unwrap().registry.version(), 2);
+}
+
+#[test]
+fn only_bounded_documents_can_use_in_volume_projected_links() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("projected");
+    let generation = root.join("..first");
+    fs::create_dir_all(&generation).unwrap();
+    let target = write_mode(&generation, "input", &[7; 32], 0o600);
+    let link = root.join("input");
+    symlink("..data/input", &link).unwrap();
+    symlink("..first", root.join("..data")).unwrap();
+    assert_eq!(read_file(&link, 32).unwrap(), [7; 32]);
+    assert!(matches!(
+        read_file(&link, 31),
+        Err(FileError::TooLarge { .. })
+    ));
+    assert!(matches!(read_seed(&link), Err(FileError::Io { .. })));
+    assert!(matches!(read_private(&link, 32), Err(FileError::Io { .. })));
+
+    let outside = write_mode(dir.path(), "input", b"external", 0o600);
+    fs::remove_file(target).unwrap();
+    symlink(outside, generation.join("input")).unwrap();
+    assert!(matches!(read_file(&link, 32), Err(FileError::Io { .. })));
+    fs::remove_file(root.join("..data")).unwrap();
+    symlink("..", root.join("..data")).unwrap();
+    assert!(matches!(read_file(&link, 32), Err(FileError::Io { .. })));
+}
+
+#[test]
+fn a_symlink_is_not_followed_when_a_secret_or_config_file_is_opened() {
+    let dir = TempDir::new().unwrap();
+    let target = write_mode(dir.path(), "target", &[7; 32], 0o600);
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let seed = read_seed(&link).unwrap_err();
+    let config = read_private(&link, 64).unwrap_err();
+    assert!(
+        matches!(seed, FileError::Io { .. }),
+        "a symlink must not be opened as the seed: {seed}"
+    );
+    assert!(
+        matches!(config, FileError::Io { .. }),
+        "a symlink must not be opened as configuration: {config}"
+    );
+}
+
+#[test]
+fn a_config_file_group_can_read_is_refused_with_that_reason() {
+    let dir = TempDir::new().unwrap();
+    let path = write_mode(dir.path(), "adapters.json", b"{}", 0o640);
+    let error = read_private(&path, 1024).unwrap_err();
+    let text = error.to_string();
+    assert!(matches!(error, FileError::Exposed { .. }), "{error}");
+    assert!(
+        text.contains("readable"),
+        "group read is not only a write bit: {text}"
+    );
+    let path = write_mode(dir.path(), "private.json", b"{}", 0o600);
+    assert_eq!(read_private(&path, 1024).unwrap(), b"{}");
 }
 
 #[test]

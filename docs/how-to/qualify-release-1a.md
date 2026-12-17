@@ -1,16 +1,30 @@
 # Check Release 1a observations
 
 Collect observations for the [one-cluster path](../release-contract.md#the-path)
-from the named candidate deployment. Keep the manifest, five binary hashes, backend
+from the named candidate deployment you are authorized to test. Keep the
+manifest, five binary hashes, backend
 journal, floor, service inventory, time source, collection plan and independent
 receipts under change control. Do not put credentials, real customer data or
 private evidence in Git. Retain failed runs as well as the selected run.
 
-A newly provisioned test cluster can be the named environment. Record what was
-actually installed there and submit observations for individual claims as they
-become available. A different cluster, manifest or commit needs its own record.
-The [retained test cluster](../../deploy/rehearsal/host/README.md) can run on an
+The [engineering installation guide](install-pre-release-1a.md) maps each
+claim to its required observation and describes the artifact, configuration
+and state boundaries to retain. Installing its chart or passing its build
+checks does not create a deployment result.
+
+A newly provisioned isolated test cluster can be the named environment.
+Record what was actually installed there and submit observations for
+individual claims as they become available. A different cluster, manifest
+or commit needs its own record. The
+[retained test cluster](../../deploy/rehearsal/host/README.md) can run on an
 always-on Linux Docker host. The setup verifies the cluster identity on each use.
+
+The same path, candidate identity, manifest and observation requirements
+apply to a disposable environment. The separate
+[Phase 0 reference benchmark](../ci-gates.md#paired-phase-0-reference-measurements)
+requires eight effective CPUs; [RC-10](measure-route-latency.md) records the
+hardware profile of the deployed route. RC-6 still requires the full rolling
+30-day drill series. Short local rehearsals remain integration evidence.
 
 Use a separate, reviewed checkout for `POLICY`. Use the pinned traceability
 dependencies and Python 3.12. Set `COMMIT` to the full candidate revision and

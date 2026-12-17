@@ -112,6 +112,26 @@ class CheckActionPins(unittest.TestCase):
         errors, warnings = self.check("permissions: {}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/local\n")
         self.assertEqual((errors, warnings), ([], []))
 
+    def test_self_repository_references_use_the_workflows_revision(self):
+        for body in (
+            "permissions: {}\njobs:\n  a:\n    uses: $/.github/workflows/fuzz.yml\n",
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: $/.github/actions/local\n",
+            "permissions: {}\njobs:\n  a: {uses: $/.github/workflows/fuzz.yml}\n",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self.check(body), ([], []))
+
+    def test_self_repository_exception_does_not_admit_refs_or_noncanonical_paths(self):
+        for ref in ("$/", "$//action", "$/../action", "$/some/./action", "$/some/../action",
+                    "$/.github/workflows/fuzz.yml@main", "$/action/", "$/action?ref=main"):
+            with self.subTest(ref=ref):
+                errors, _ = self.check(f"permissions: {{}}\njobs:\n  a:\n    uses: {ref}\n")
+                self.assertTrue(any("canonical self-repository path" in error for error in errors), errors)
+        # A third-party reference still needs a full SHA; this is not a new
+        # exception for actions that use a tag or name an arbitrary repository.
+        errors, _ = self.check("permissions: {}\njobs:\n  a:\n    uses: owner/repo/.github/workflows/fuzz.yml@main\n")
+        self.assertTrue(any("not a 40-hex commit SHA" in error for error in errors), errors)
+
     def test_main_reports_nonzero_on_error(self):
         write_workflow(self.root, "jobs:\n  a:\n    steps:\n      - uses: a/b@main\n")
         self.assertEqual(cap.main(["check", str(self.root)]), 1)

@@ -57,6 +57,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       has_cargo: ${{ steps.lanes.outputs.has_cargo }}
+      has_fuzz: ${{ steps.lanes.outputs.has_fuzz }}
       has_controller: ${{ steps.lanes.outputs.has_controller }}
       has_reference: ${{ steps.lanes.outputs.has_reference }}
       has_contracts: ${{ steps.lanes.outputs.has_contracts }}
@@ -64,6 +65,7 @@ jobs:
       has_traceability: ${{ steps.lanes.outputs.has_traceability }}
       has_sidecar: ${{ steps.lanes.outputs.has_sidecar }}
       fork_mode: ${{ steps.fork.outputs.mode }}
+      distribution_mode: ${{ steps.distribution.outputs.mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,6 +90,12 @@ jobs:
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         run: python3 tools/ci/lanes_guard.py --base .ci/base --head .
 
+      - name: Select the engineering distribution build
+        id: distribution
+        env:
+          BEFORE: ${{ github.event_name == 'push' && github.event.before || '' }}
+        run: python3 -B tools/ci/distribution_changes.py --base .ci/base --before "$BEFORE" >> "$GITHUB_OUTPUT"
+
       # fetch-depth 2 keeps the tagged commit's first parent. A tag push has no
       # base SHA (github.event.before is forty zeros); fork_rehearsal_mode.sh
       # diffs that parent and skips an unchanged rehearsal. Pull requests and
@@ -105,6 +113,20 @@ jobs:
             *) echo "::error::unexpected fork rehearsal mode"; exit 1 ;;
           esac
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+  engineering-distribution:
+    name: Pre-Release 1a engineering artifacts
+    needs: inventory
+    if: needs.inventory.outputs.distribution_mode != 'skip'
+    uses: $/.github/workflows/engineering-distribution.yml
+
+  fuzz-smoke:
+    name: Fuzz smoke (six parser targets)
+    needs: inventory
+    if: needs.inventory.outputs.has_fuzz == 'true'
+    uses: $/.github/workflows/fuzz.yml
+    with:
+      seconds: 10
 
   fork:
     name: Upstream rebase, patch budget and compatibility
@@ -647,7 +669,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6.2.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -741,7 +763,7 @@ jobs:
   verified-ci:
     name: Verified CI
     if: always()
-    needs: [inventory, workflows, secrets, reference, rust, deny, msrv, controller, contracts, conformance, traceability, fork, sidecar, middleware]
+    needs: [inventory, workflows, secrets, reference, rust, fuzz-smoke, deny, msrv, controller, contracts, conformance, traceability, fork, sidecar, middleware, engineering-distribution]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

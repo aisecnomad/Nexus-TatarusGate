@@ -1,0 +1,178 @@
+{{- if not .Values.bootstrap }}
+{{- $prefix := include "gate.prefix" . -}}
+{{- $ports := dict "envoy" 8443 "processor" 9443 "token" 8443 "connector" 8443 -}}
+{{- $binaries := dict "envoy" "envoy" "processor" "tatarus-extproc-server" "token" "tatarus-tokend" "connector" "tatarus-connector" -}}
+{{- $roles := list "token" "wal-0" "wal-1" "wal-2" -}}
+{{- if .Values.gateway.enabled -}}
+  {{- $roles = concat $roles (list "envoy" "processor" "connector") -}}
+{{- end -}}
+{{- $config := (include (print $.Template.BasePath "/config.yaml") . | fromYaml).data -}}
+{{- range $role := $roles }}
+{{- $name := printf "%s-%s" $prefix $role }}
+{{- $wal := hasPrefix "wal-" $role }}
+{{- $port := get $ports $role | default 7000 }}
+{{- $binary := get $binaries $role | default "tatarus-wald" }}
+{{- $containers := ternary (list "connector" "backend") (list $role) (eq $role "connector") }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "gate.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $role }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "gate.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $role }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "gate.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $role }}
+  ports:
+    - {name: tls, protocol: TCP, port: {{ $port }}, targetPort: tls}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "gate.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $role }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      {{- include "gate.labels" $ | nindent 6 }}
+      app.kubernetes.io/component: {{ $role }}
+  template:
+    metadata:
+      {{- if hasKey $config $role }}
+      annotations:
+        checksum/config: {{ get $config $role | sha256sum | quote }}
+      {{- end }}
+      labels:
+        {{- include "gate.labels" $ | nindent 8 }}
+        app.kubernetes.io/component: {{ $role }}
+        {{- if $wal }}
+        tatarusgate.io/wal: "true"
+        {{- end }}
+    spec:
+      {{- include "gate.pod" $ | nindent 6 }}
+      serviceAccountName: {{ $name }}
+      terminationGracePeriodSeconds: 60
+      {{- if and $wal $.Values.wal.requireDistinctNodes }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  {{- include "gate.labels" $ | nindent 18 }}
+                  tatarusgate.io/wal: "true"
+      {{- end }}
+      initContainers:
+        {{- range $container := $containers }}
+        {{- include "gate.stage" (dict "root" $ "role" $container) | nindent 8 }}
+        {{- end }}
+        {{- if or $wal (eq $role "token") }}
+        - name: check-config
+          image: {{ include "gate.image" $ }}
+          {{- include "gate.security" 65532 | nindent 10 }}
+          command: ["/usr/local/bin/{{ $binary }}"]
+          args: ["check-config", "--config", "/etc/gate/config"]
+          volumeMounts:
+            - {name: runtime-{{ $role }}, mountPath: /etc/gate, subPath: live, readOnly: true}
+            - {name: data, mountPath: /data, subPath: private}
+        {{- end }}
+      containers:
+        - name: {{ $role }}
+          image: {{ ternary (include "gate.envoyImage" $) (include "gate.image" $) (eq $role "envoy") }}
+          {{- include "gate.security" 65532 | nindent 10 }}
+          command: ["/usr/local/bin/{{ $binary }}"]
+          args:
+            {{- include "gate.args" (dict "role" $role "root" $ "port" $port) | nindent 12 }}
+          ports:
+            - {name: tls, containerPort: {{ $port }}, protocol: TCP}
+          startupProbe:
+            tcpSocket: {port: tls}
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            tcpSocket: {port: tls}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 1Gi}
+          volumeMounts:
+            - {name: runtime-{{ $role }}, mountPath: /etc/gate, subPath: live, readOnly: true}
+            {{- if eq $role "connector" }}
+            - {name: socket, mountPath: /socket, readOnly: true}
+            {{- else if ne $role "envoy" }}
+            - {name: data, mountPath: /data, subPath: private}
+            {{- end }}
+        {{- if eq $role "connector" }}
+        - name: backend
+          image: {{ include "gate.image" $ }}
+          {{- include "gate.security" 65531 | nindent 10 }}
+          command: ["/usr/local/bin/tatarus-connector"]
+          args:
+            - backend
+            - "--socket=/socket/private/records.sock"
+            - "--credential=/etc/gate/credential"
+            - "--state-dir=/data/records"
+            - "--connector-uid=65532"
+            - "--socket-group=65532"
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: runtime-backend, mountPath: /etc/gate, subPath: live, readOnly: true}
+            - {name: socket, mountPath: /socket}
+            - {name: data, mountPath: /data, subPath: private}
+        {{- end }}
+      volumes:
+        {{- range $container := $containers }}
+        - name: runtime-{{ $container }}
+          emptyDir: {medium: Memory, sizeLimit: 8Mi}
+        - name: inputs-{{ $container }}
+          {{- include "gate.projected" (dict "root" $ "role" $container) | nindent 10 }}
+        {{- end }}
+        {{- if eq $role "token" }}
+        - name: keys
+          secret:
+            secretName: {{ $prefix }}-token-keys-{{ $.Values.inputsRevision }}
+            defaultMode: 292
+        {{- end }}
+        {{- if eq $role "connector" }}
+        - name: socket
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        {{- end }}
+        {{- if ne $role "envoy" }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ $name }}
+        {{- end }}
+{{- end }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $prefix }}-wal
+  labels:
+    {{- include "gate.labels" . | nindent 4 }}
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      {{- include "gate.labels" . | nindent 6 }}
+      tatarusgate.io/wal: "true"
+{{- end }}

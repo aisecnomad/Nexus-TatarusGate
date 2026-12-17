@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "definitions": {
+    "digestImage": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$"},
+    "name": {"type": "string", "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"},
+    "roleNames": {
+      "type": "object",
+      "propertyNames": {"enum": ["gateway", "processor", "connector", "tokend", "revocation", "wal-0", "wal-1", "wal-2"]},
+      "additionalProperties": {"$ref": "#/definitions/name"}
+    },
+    "statefulRoleNames": {
+      "allOf": [
+        {"$ref": "#/definitions/roleNames"},
+        {"not": {"required": ["gateway"]}}
+      ]
+    },
+    "spiffeId": {"type": "string", "pattern": "^spiffe://[a-z0-9.-]+/.+$"},
+    "httpsUri": {"type": "string", "pattern": "^https://[a-z0-9].+$"},
+    "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+    "callerSelectors": {
+      "type": "object", "additionalProperties": false, "required": ["namespaceLabels", "podLabels"],
+      "properties": {"namespaceLabels": {"$ref": "#/definitions/labels"}, "podLabels": {"$ref": "#/definitions/labels"}},
+      "oneOf": [
+        {"properties": {"namespaceLabels": {"maxProperties": 0}, "podLabels": {"maxProperties": 0}}},
+        {"properties": {"namespaceLabels": {"minProperties": 1}, "podLabels": {"minProperties": 1}}}
+      ]
+    }
+  },
+  "required": ["images", "trustRootsSha256", "trustDomain", "identities", "issuer", "resource", "route", "revocationCluster", "imagePullPolicy", "bootstrap", "storage", "adapterMode", "wal", "client", "tokenEntry"],
+  "properties": {
+    "images": {
+      "type": "object", "additionalProperties": false, "required": ["services", "envoy"],
+      "properties": {"services": {"$ref": "#/definitions/digestImage"}, "envoy": {"$ref": "#/definitions/digestImage"}}
+    },
+    "imagePullPolicy": {"enum": ["Always", "IfNotPresent", "Never"]},
+    "trustRootsSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "trustDomain": {"type": "string", "pattern": "^[a-z0-9.-]+$"},
+    "issuer": {"$ref": "#/definitions/httpsUri"},
+    "resource": {"$ref": "#/definitions/httpsUri"},
+    "route": {"type": "string", "minLength": 1},
+    "revocationCluster": {"type": "string", "minLength": 1},
+    "identities": {
+      "type": "object", "additionalProperties": false,
+      "required": ["agent", "gateway", "processor", "envoyClient", "connector", "tokenService", "revocation", "wal"],
+      "properties": {
+        "agent": {"$ref": "#/definitions/spiffeId"},
+        "gateway": {"$ref": "#/definitions/spiffeId"},
+        "processor": {"$ref": "#/definitions/spiffeId"},
+        "envoyClient": {"$ref": "#/definitions/spiffeId"},
+        "connector": {"$ref": "#/definitions/spiffeId"},
+        "tokenService": {"$ref": "#/definitions/spiffeId"},
+        "revocation": {"$ref": "#/definitions/spiffeId"},
+        "wal": {"type": "array", "minItems": 3, "maxItems": 3, "uniqueItems": true, "items": {"$ref": "#/definitions/spiffeId"}}
+      }
+    },
+    "identitySecrets": {"$ref": "#/definitions/roleNames"},
+    "configMaps": {"$ref": "#/definitions/statefulRoleNames"},
+    "existingClaims": {"$ref": "#/definitions/statefulRoleNames"},
+    "backendCredentialSecret": {"$ref": "#/definitions/name"},
+    "backendSeedConfigMap": {"$ref": "#/definitions/name"},
+    "tokenKeyStoreSecret": {"$ref": "#/definitions/name"},
+    "envoyClientSecret": {"$ref": "#/definitions/name"},
+    "bootstrap": {
+      "type": "object", "additionalProperties": false, "required": ["backend", "revocation"],
+      "properties": {"backend": {"type": "boolean"}, "revocation": {"type": "boolean"}}
+    },
+    "storage": {
+      "type": "object", "additionalProperties": false, "required": ["size", "className"],
+      "properties": {"size": {"type": "string", "minLength": 1}, "className": {"$ref": "#/definitions/name"}}
+    },
+    "adapterMode": {"enum": ["security", "evaluation"]},
+    "wal": {
+      "type": "object", "additionalProperties": false, "required": ["tolerations", "accessVersion", "accessSha256"],
+      "properties": {
+        "accessVersion": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+        "accessSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "tolerations": {"type": "array", "items": {"type": "object"}}
+      }
+    },
+    "resources": {"type": "object"},
+    "client": {"$ref": "#/definitions/callerSelectors"},
+    "tokenEntry": {"$ref": "#/definitions/callerSelectors"},
+    "inputRevision": {"type": "string"}
+  }
+}

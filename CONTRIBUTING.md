@@ -1,18 +1,22 @@
 # Contributing
 
-[ADR 0001](docs/adr/0001-language-follows-the-plane.md) assigns a language per plane:
+Start with the [local checks](docs/getting-started.md) for the component you plan to change. If you update a [Release 1a claim](docs/release-contract.md), link the test that exercises it and describe what still requires a deployment.
+
+[ADR 0001](docs/adr/0001-language-follows-the-plane.md) explains the language choices.
 
 | Component | Language | Build / Test |
 |-----------|----------|--------------|
 | Data plane, Engine, Token Service, Revocation Service, Approval, Inspection core, Audit/WAL, Vault/Federation adapters, CLI (`tatarusctl`) | Rust `1.100.0` (MSRV `1.97`, pinned in `rust-toolchain.toml`) | `cargo test --workspace --locked` |
-| Off-path control plane reconciler (`controller/`) | Go `1.26.12+` (stdlib-only, zero third-party deps) | `go -C controller test -race ./...` |
+| [Verification and reconciliation libraries](controller/README.md) | Go `1.26.12+` (standard library) | `go -C controller test -race -count=1 ./...` |
 | Decision conformance suite (`conformance/`) | TypeScript (`Node 22.6+`; `Node 24` in CI) | `(cd conformance && npm test --ignore-scripts)` |
-| Contract oracles (`contracts/`) | Go `1.26.12+` + Python | `(cd contracts/jcs/go && go test ./...)` |
-| Reference gateway (`reference/`), local drills (`examples/`), and traceability tooling (`tools/traceability/`) | Python `3.12+` | `python3 examples/local_drill.py` |
+| Canonical JSON oracles (`contracts/jcs/`) | Go `1.26.12+` and Python | `go -C contracts/jcs/go test -count=1 ./...` and `(cd contracts/jcs/python && python3 test_canon.py)` |
+| [Reference gateway](reference/README.md) | Python 3.12 with `venv`, SQLite and OpenSSL | `python3.12 -I reference/demo.py` |
+| [Local revocation drill](docs/getting-started.md#rust-cli-and-local-drill) | Python 3.12+ and a built `tatarusctl` | See [Running tests](#running-tests) |
+| [Traceability and release evidence](docs/traceability/README.md) | Python and [pinned PyYAML](tools/ci/requirements-traceability.txt) | See [Running tests](#running-tests) |
 | Parse-surface fuzz targets (`fuzz/`) | Rust nightly (`nightly-2026-12-06`) + `cargo-fuzz` | `(cd fuzz && cargo +nightly-2026-12-06 fuzz run fuzz_canon_parse -- -max_total_time=60)` |
 | Admin console *(planned — Phase 5)* | TypeScript | *Not yet built* |
 
-### Prerequisites
+## Prerequisites
 
 ```bash
 # Rust — rustup automatically installs the pinned 1.100.0 toolchain from rust-toolchain.toml
@@ -24,14 +28,16 @@ go version  # 1.26.12+
 # Node.js (for decision conformance suite under conformance/; `--experimental-strip-types` requires 22.6+, CI runs 24)
 node --version  # 22.6+
 
-# Python 3.12+ (for local drills, reference gateway, contract checks, and traceability tooling)
-python3 --version
+# Python 3.12 for the reference gateway and the pinned traceability wheels
+python3.12 --version
 
 # Optional: local Kubernetes cluster for kind baseline rehearsals
 kind --version
 ```
 
-### Running Tests
+## Running tests
+
+Run these commands from the repository root on Unix. The Go module under `controller/` verifies shared contracts and tests reconciliation logic off the request path. It contains no runnable controller command.
 
 ```bash
 # Rust workspace (format, clippy, tests, docs)
@@ -40,26 +46,36 @@ RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --locked -- -D wa
 RUSTFLAGS="-D warnings" cargo test --workspace --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
-# Go off-path controller & JCS oracle
+# Go verification and reconciliation, then both canonical JSON oracles
 go -C controller vet ./... && go -C controller test -race -count=1 ./...
-(cd contracts/jcs/go && go test ./...)
+go -C contracts/jcs/go vet ./... && go -C contracts/jcs/go test -count=1 ./...
+(cd contracts/jcs/python && python3 test_canon.py)
 
 # Decision conformance vectors (TypeScript; zero dependencies, no package-lock.json)
 (cd conformance && npm test --ignore-scripts)
 
-# Reference gateway (see reference/README.md for venv setup)
+# Reference gateway and executable documentation examples
+python3.12 -m venv reference/.venv
+reference/.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r reference/requirements.txt
 (cd reference && .venv/bin/python -m unittest discover -s tests -v)
 
 # Local Phase 0 revocation drill & contract fixtures
 cargo build --locked -p tatarusctl
 python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl"
-python3 tests/check_contracts.py
+python3 -I tests/check_contracts.py
 
-# Traceability register, component coverage, and evidence checks (requires PyYAML)
-python3 tools/traceability/validate.py
-python3 tools/traceability/coverage.py --check
-python3 tools/traceability/evidence.py --check
+# Traceability checks with the pinned Linux x86-64 wheels
+python3.12 -m venv tools/traceability/.venv
+py=tools/traceability/.venv/bin/python
+"$py" -m pip install --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
+"$py" tools/traceability/validate.py
+"$py" tools/traceability/coverage.py --check
+"$py" tools/traceability/evidence.py --check
+"$py" tools/traceability/acceptance.py
+"$py" -m unittest discover -s tools/traceability
 ```
+
+The default Rust test run skips cases that require external binaries or services. For gateway changes, [run the stock Envoy pilot](docs/getting-started.md#stock-envoy-pilot) and check that both named tests pass. See [the full rehearsal](docs/how-to/qualify-the-read-pilot.md) for additional cases. To rerun the tests listed in the register, follow the [evidence reproduction guide](docs/traceability/README.md#reproduce-the-named-rust-cases).
 
 ## ADRs
 
@@ -74,9 +90,15 @@ Design decisions go in `docs/adr/` as Context → Decision → Consequences. Ope
 
 ### CI gates
 
-`Verified CI` covers Rust (build, test, clippy, fmt, doc), `cargo-deny`, MSRV (`1.97`), Go, contract fixtures, TypeScript conformance, Python reference, traceability, fork, sidecar, middleware, workflow hygiene, and secret scan. `dependency-review.yml` and CodeQL run on every PR.
+`Verified CI` covers Rust (build, test, clippy, fmt, doc), `cargo-deny`, MSRV (`1.97`), Go, contract fixtures, TypeScript conformance, Python reference, traceability, fork, sidecar, middleware, a required 10-second smoke run for each parse-surface fuzz target, workflow hygiene, and secret scan. The [fuzz guide](fuzz/README.md) covers the longer PR and weekly campaigns. `dependency-review.yml` and CodeQL run on every PR.
 
 `main` requires `Verified CI` (strict up-to-date) and CodeQL. See [`branch-protection.md`](docs/governance/branch-protection.md).
+
+Follow the [workflow pin policy](tools/ci/README.md#adding-or-changing-a-lane): remote actions use full commit SHAs, container actions use full image digests, and the reviewed SLSA reusable builders use release tags whose builder identities the release gate verifies. Run `python3 tools/ci/check_action_pins.py` after changing a workflow.
+
+### Documenting capabilities
+
+State whether a capability is a library API, an embedded integration, or available through a standalone executable. Link its implementation and the tests that exercise the claimed path. Keep the [README entry points](README.md#what-runs-today) consistent with that distinction. Record deployment qualification only in the [release contract](docs/release-contract.md) and [acceptance matrix](docs/traceability/acceptance.md), with the required deployment evidence.
 
 ### Review
 

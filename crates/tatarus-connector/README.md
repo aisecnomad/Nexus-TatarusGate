@@ -10,12 +10,33 @@ Provision the socket directory under a trusted parent, owned by the backend UID.
 
 For the first start, provide an existing JSON array of records as the seed. A record looks like `{"id":"inv-1","body":"Invoice one","notes":[]}`. The state directory must be new.
 
+For container deployments, run these commands as the backend user before
+starting the listener.
+
+```sh
+tatarus-connector backend-init --state-dir /var/lib/tatarus/records --seed /etc/tatarus/records.json
+tatarus-connector backend-init --state-dir /var/lib/tatarus/records
+```
+
+The first command creates a private snapshot once, closes it and verifies that
+it reopens. It refuses an existing directory. The compatibility command
+`init-store` performs the same bootstrap and always requires `--seed`.
+Neither command needs a backend credential.
+
+The second command verifies the existing store, including its exclusive lock,
+ownership and checksum. Run this check in an initialization container before
+the backend starts. It refuses missing, corrupt, partial or active storage.
+If verification fails, stop and reconcile against a trusted recovery point.
+Never retry with a seed or schedule bootstrap on restart. Reseeding after
+volume loss would discard spent approvals.
+
+Keep the seed out of the running workload. Start the provisioned backend with
+
 ```sh
 tatarus-connector backend \
   --socket /run/tatarus/records.sock \
   --credential /run/secrets/records-credential \
-  --state-dir /var/lib/tatarus/records \
-  --seed /etc/tatarus/records.json
+  --state-dir /var/lib/tatarus/records
 ```
 
 On every restart, omit `--seed` and use the same `--state-dir`. The backend refuses to reseed an existing directory, start without its snapshot, or share an active store with another writer. For separate connector and backend users, also specify `--connector-uid` and `--socket-group` as described by `backend --help`.
@@ -33,6 +54,16 @@ Pass `--decision-versions /etc/tatarus/versions.json` to `tatarus-connector serv
 ```
 
 The signed operation must match every version. A missing or additional bundle also fails verification. Reload these pins with the trust files using `SIGHUP`. Use `--backend-socket /run/tatarus/records.sock` for the deployment above, along with the connector's private copy of the credential under `--backend-credential`. Specify `--backend-uid` when the backend runs as a different user.
+
+With `--token-service-address`, startup requires a verified key fetch.
+On `SIGHUP` the connector applies the locally verified roots, entry catalog,
+gateway set and decision versions before contacting the Token Service.
+It retains only current signing certificates that pass verification under
+the new roots and requests an immediate refresh. If no keys survive, the
+connector refuses credentials until a verified refresh succeeds. An
+unreachable Token Service cannot delay gateway removal. Invalid local
+policy files leave the last verified generation in place. Without live key
+refresh, deploy `--working-certificates` with the other trust files.
 
 ## Enable one approved annotation
 

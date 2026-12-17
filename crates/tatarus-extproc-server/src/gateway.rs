@@ -84,6 +84,14 @@ pub trait ResponseHooks: Send + Sync {
         operation: &OperationId,
         response: BackendResponse,
     ) -> Port<ResponseReply<Vec<u8>>>;
+
+    /// The response was released, and its receipt could not be spooled.
+    ///
+    /// The caller still receives the response. The server marks it unrecorded
+    /// so a retry is not invited for an effect that may already have committed.
+    fn receipt_unrecorded(&self) -> bool {
+        false
+    }
 }
 
 /// The backend's response as Envoy buffered it.
@@ -187,6 +195,14 @@ pub trait Gateway: Send + Sync + 'static {
     /// abandoned because Envoy never opened its stream, or a refusal's
     /// debt. The gateway releases it on its ledger. Must not block.
     fn settle(&self, orphan: Orphan);
+
+    /// Settle a refusal whose reply can still tell the caller about missing
+    /// receipt evidence. Return false when the receipt could not be recorded.
+    /// Gateways without a receipt spool have no extra recording duty.
+    fn settle_with_receipt(&self, orphan: Orphan) -> bool {
+        self.settle(orphan);
+        true
+    }
 
     /// Takes the outcome record of a sent call. A record that is
     /// [`OutcomeRecord::Unrecorded`] needs operator visibility even if a

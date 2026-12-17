@@ -23,11 +23,13 @@ use common::{
     DEPLOYMENT, PATIENCE, Process, ReplicaFiles, World, auditor, engine, grants, pod, replica_id,
     replicas, spiffe, token_service,
 };
+use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{Clock, Reason, SpiffeId, SystemClock};
+use tatarus_trust::sign_statement;
 use tatarus_wal::client::NoQuorumCause;
 use tatarus_wal::{
-    Durable, MtlsTransport, ReplicaSpec, Replication, StatementKind, Transport, TransportError,
-    WalAccess, WalClient, WalError, WalRecord,
+    ACCESS_PAYLOAD_TYPE, Durable, MtlsTransport, ReplicaSpec, Replication, SignedAccess,
+    StatementKind, Transport, TransportError, WalAccess, WalClient, WalError, WalRecord,
 };
 use tokio::time::Instant;
 
@@ -431,6 +433,101 @@ fn a_document_the_replica_must_not_run_on_stops_the_start() {
     let said = files.serve_refused();
     assert!(said.contains("open the access document"), "{said}");
     assert!(!files.log_was_opened());
+}
+
+#[tokio::test]
+async fn outside_the_window_check_start_and_sighup_leave_the_version_floor_alone() {
+    let world = World::new();
+    let original = world.access(1, &replicas(1), &grants());
+    let files = ReplicaFiles::new(&world, 0, &original);
+    let reader = MtlsTransport::new(world.client(&auditor(), Some(&pod(1))));
+    let now = SystemClock.now();
+    let margin = Duration::from_secs(3600);
+    for (field, time, reason) in [
+        ("not_before", now.plus(margin), "not yet valid"),
+        ("not_after", now.minus(margin), "has expired"),
+    ] {
+        let payload = canonical_bytes_of(&serde_json::json!({
+            "version": 9, "deployment": DEPLOYMENT, "replicas": replicas(1),
+            "writers": [], "readers": [], "resolvers": [], (field): time,
+        }))
+        .unwrap();
+        let signed = sign_statement(ACCESS_PAYLOAD_TYPE, &payload, &[&world.admin]).unwrap();
+        let invalid = canonical_bytes_of(&signed).unwrap();
+        let mut process = files.serve();
+        let spec = process.spec(&replica_id(0));
+
+        files.write("access.json", &invalid);
+        let (ok, _, err) = files.check();
+        assert!(!ok && err.contains(reason), "{err}");
+        let message = process.reload();
+        assert!(
+            message.contains("access document not reloaded"),
+            "{message}"
+        );
+        let health = reader.health(&spec, soon()).await.unwrap();
+        assert_eq!(health.access_version, 1);
+        process.stop();
+        let err = files.serve_refused();
+        assert!(err.contains(reason), "{err}");
+
+        // Restoring the current file must still be allowed after both refusals.
+        files.write("access.json", &original);
+        let (ok, _, err) = files.check();
+        assert!(ok, "{err}");
+    }
+    files.write("access.json", &world.access(2, &replicas(1), &grants()));
+    files.serve().stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_writer_never_combines_grants_during_a_replica_rotation() {
+    let world = World::new();
+    let old = world.access(1, &replicas(3), &grants());
+    let next = world.access(2, &replicas(3), &grants());
+    let old_pin = SignedAccess::load(&old, &world.roots, SystemClock.now()).unwrap();
+    let next_pin = SignedAccess::load(&next, &world.roots, SystemClock.now()).unwrap();
+    let mut cluster = Cluster::start(world, &old);
+    let tokens = cluster.world.node(&token_service());
+    let original = cluster
+        .writer(&token_service())
+        .require_access_document(old_pin.version(), *old_pin.digest());
+    let replacement = cluster
+        .writer(&token_service())
+        .require_access_document(next_pin.version(), *next_pin.digest());
+
+    // These probes deliberately exercise each side of the handover using
+    // distinct records. A refused call may still have reached a replica.
+    for n in 0..2 {
+        cluster.files[n].write("access.json", &next);
+        let message = cluster.running[n].as_mut().unwrap().reload();
+        assert!(message.contains("access document reloaded"), "{message}");
+        assert!(message.contains("access_version=2"), "{message}");
+        let (current, other, accepted_id, refused_id) = if n == 0 {
+            (&original, &replacement, 1, 2)
+        } else {
+            (&replacement, &original, 3, 4)
+        };
+        current
+            .append(&cluster.world.mint(&tokens, accepted_id))
+            .await
+            .unwrap();
+        let refused = other
+            .append(&cluster.world.mint(&tokens, refused_id))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.reason(), Reason::RecordUnavailable);
+    }
+
+    // Neither half of the pin suffices when the two documents coexist.
+    let mixed = cluster
+        .writer(&token_service())
+        .require_access_document(next_pin.version(), *old_pin.digest());
+    let refused = mixed
+        .append(&cluster.world.mint(&tokens, 5))
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, WalError::NoQuorum { acked: 0, .. }));
 }
 
 #[test]

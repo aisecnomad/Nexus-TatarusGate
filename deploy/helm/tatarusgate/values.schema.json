@@ -1,0 +1,94 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["gateway", "image", "envoyRepository", "initRepository", "inputsRevision", "trustRootsSha256", "trustDomain", "cluster", "issuer", "resource", "route", "clusterDomain", "agent", "edge", "revocation", "storage", "wal", "bootstrap", "replay"],
+  "definitions": {
+    "dns": { "type": "string", "maxLength": 63, "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$" },
+    "host": { "type": "string", "maxLength": 253, "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$" },
+    "repo": { "type": "string", "pattern": "^([a-z0-9][a-z0-9.-]*(:[0-9]{1,5})?/[a-z0-9]+([._/-][a-z0-9]+)*)?$" },
+    "uri": { "type": "string", "pattern": "^(https://[a-z0-9.-]+(:[0-9]{1,5})?(/[a-zA-Z0-9._~/-]*)?)?$" },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "peer": {
+      "type": "object", "additionalProperties": false, "required": ["namespace", "serviceAccount"],
+      "properties": {
+        "namespace": { "$ref": "#/definitions/dns" },
+        "serviceAccount": { "$ref": "#/definitions/dns" }
+      }
+    }
+  },
+  "properties": {
+    "image": {
+      "type": "object", "additionalProperties": false, "required": ["repository", "digest", "pullSecret"],
+      "properties": {
+        "repository": { "$ref": "#/definitions/repo" },
+        "digest": { "type": "string", "pattern": "^(sha256:[0-9a-f]{64})?$" },
+        "pullSecret": { "$ref": "#/definitions/dns" }
+      }
+    },
+    "gateway": {
+      "type": "object", "additionalProperties": false, "required": ["enabled", "evaluationAdapters", "workingRevision", "identityRevision"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "evaluationAdapters": { "type": "boolean" },
+        "identityRevision": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,10}[a-z0-9]$" },
+        "workingRevision": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,10}[a-z0-9]$" }
+      }
+    },
+    "envoyRepository": { "$ref": "#/definitions/repo" },
+    "initRepository": { "$ref": "#/definitions/repo" },
+    "inputsRevision": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,10}[a-z0-9]$" },
+    "trustDomain": { "$ref": "#/definitions/host" },
+    "trustRootsSha256": { "type": "string", "pattern": "^([0-9a-f]{64})?$" },
+    "cluster": { "type": "string", "pattern": "^[a-zA-Z0-9._:/-]{0,128}$" },
+    "issuer": { "$ref": "#/definitions/uri" },
+    "resource": { "$ref": "#/definitions/uri" },
+    "route": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,128}$" },
+    "clusterDomain": { "$ref": "#/definitions/host" },
+    "agent": { "$ref": "#/definitions/peer" },
+    "auditor": { "oneOf": [{ "type": "object", "maxProperties": 0 }, { "$ref": "#/definitions/peer" }] },
+    "edge": { "$ref": "#/definitions/peer" },
+    "revocation": {
+      "type": "object", "additionalProperties": false, "required": ["namespace", "serviceAccount", "service", "port"],
+      "properties": {
+        "namespace": { "$ref": "#/definitions/dns" },
+        "serviceAccount": { "$ref": "#/definitions/dns" },
+        "service": { "$ref": "#/definitions/dns" },
+        "port": { "$ref": "#/definitions/port" }
+      }
+    },
+    "replay": {
+      "type": "object", "additionalProperties": false,
+      "oneOf": [
+        { "maxProperties": 0 },
+        { "required": ["ip", "port", "namespace", "serviceAccount", "database", "writer"] }
+      ],
+      "properties": {
+        "ip": { "type": "string", "format": "ipv4", "pattern": "^[0-9.]+$" },
+        "port": { "$ref": "#/definitions/port" },
+        "namespace": { "$ref": "#/definitions/dns" },
+        "serviceAccount": { "$ref": "#/definitions/dns" },
+        "database": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,63}$" },
+        "writer": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,63}$" }
+      }
+    },
+    "bootstrap": { "type": "boolean" },
+    "storage": {
+      "type": "object", "additionalProperties": false, "required": ["create", "storageClass", "size", "accessMode"],
+      "properties": {
+        "create": { "type": "boolean" },
+        "storageClass": { "$ref": "#/definitions/host" },
+        "size": { "type": "string", "pattern": "^[1-9][0-9]*(Gi|Ti)$" },
+        "accessMode": { "enum": ["ReadWriteOncePod", "ReadWriteOnce"] }
+      }
+    },
+    "wal": {
+      "type": "object", "additionalProperties": false, "required": ["requireDistinctNodes", "accessVersion", "accessSha256"],
+      "properties": {
+        "requireDistinctNodes": { "type": "boolean" },
+        "accessVersion": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})?$" },
+        "accessSha256": { "type": "string", "pattern": "^([0-9a-f]{64})?$" }
+      }
+    }
+  }
+}

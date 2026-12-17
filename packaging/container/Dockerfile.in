@@ -1,0 +1,18 @@
+# Materialized only from verified candidate bytes by package_candidate.py.
+FROM @BASE@
+ARG SOURCE_DATE_EPOCH
+LABEL org.opencontainers.image.title="@SERVICE@" \
+      org.opencontainers.image.description="Unsigned, unqualified Pre-Release 1a engineering candidate" \
+      org.opencontainers.image.source="https://github.com/aisecnomad/Nexus-TatarusGate" \
+      org.opencontainers.image.revision="@COMMIT@" \
+      org.opencontainers.image.version="@VERSION@" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.base.name="@BASE@"
+COPY --chown=0:0 --chmod=0555 binary /usr/local/bin/@SERVICE@
+# Establish traversable parents before setting metadata file permissions.
+COPY --chown=0:0 --chmod=0555 metadata/LICENSE /usr/share/tatarusgate/LICENSE
+COPY --chown=0:0 --chmod=0444 metadata/* /usr/share/tatarusgate/
+USER 65532:65532
+WORKDIR /
+ENTRYPOINT ["/usr/local/bin/@SERVICE@"]
+CMD []

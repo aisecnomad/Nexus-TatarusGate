@@ -3499,7 +3499,7 @@ evidence:
     JSON under `tatarusgate/policy-advisor-request/v1`. On a Unix socket, `tatarus-advisor-opa` sends `POST <decision path>` with the body `{"input":<document>}` where the document is `DecisionInput::canonical_document()` byte for byte; through the real `DecisionEngine`, the SHA-256 of the document a scripted advisor received equals the `input_digest` of the decision record, and the document of an input hashes to the digest its permit carries.
 
     '
-  not_shown: 'mTLS wire framing to a remote OPA service. No shipped binary consults an advisor (`OA1`), and CI does not run a real OPA (`OA8`).
+  not_shown: 'mTLS wire framing to a remote OPA service. The shipped binary arms an advisor only when `--security-adapters` is set and still has no live sidecar in CI (`OA1`, `OA8`).
 
     '
 - requirement: POL-030
@@ -3515,7 +3515,7 @@ evidence:
 
     '
   not_shown: 'A real OPA in CI: the three decisions were read from OPA 1.4.2 by hand with the ignored
-    `live_opa` tests (`OA8`). No shipped binary consults an advisor (`OA1`).
+    `live_opa` tests (`OA8`). The shipped binary consults an advisor only when `--security-adapters` is set (`OA1`).
 
     '
 - requirement: POL-031
@@ -3529,7 +3529,7 @@ evidence:
     never lifts a Cedar `RequireApproval` hold. With the OPA adapter on the port of the real `DecisionEngine`, an advisor that answers `allow` is not asked about a call the floor forbids, which stays denied, and does not lift a Cedar hold; only the exact answer `{"decision":"allow"}` is read as no objection.
 
     '
-  not_shown: 'Full gateway end-to-end request lifecycle: no shipped binary consults an advisor (`OA1`).
+  not_shown: 'Full gateway end-to-end request lifecycle against a live OPA sidecar. The shipped binary consults an advisor only when `--security-adapters` is set (`OA1`).
 
     '
 - requirement: POL-033
@@ -7642,7 +7642,7 @@ evidence:
     document whose SHA-256 is the input digest of the permit, and through the real `DecisionEngine` a
     deny denies, a hold holds for the approvers named, an allow permits nothing Cedar forbids, an
     unusable answer denies with `policy_error`, and a silent or absent advisor is an outage.'
-  not_shown: No shipped binary consults the advisor (`OA1`), so the full deployed Engine service with
+  not_shown: The shipped binary consults the advisor only when `--security-adapters` is set (`OA1`), so the full deployed Engine service with
     a Rego advisor is not shown. CI runs the adapter against a scripted server, and a real OPA 1.4.2
     only by hand (`OA8`). The remote mTLS advisor is not built (`OA3`).
 - requirement: RMP-049

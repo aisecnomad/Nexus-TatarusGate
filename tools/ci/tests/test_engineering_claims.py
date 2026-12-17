@@ -1,0 +1,116 @@
+"""Guard the separation between local test results and deployment observations."""
+
+import argparse
+import contextlib
+from io import StringIO
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import engineering_claims as checks
+
+
+class EngineeringClaims(unittest.TestCase):
+    def test_contract_cannot_gain_or_lose_a_claim_silently(self):
+        claims = re.findall(r"^### (RC-[0-9]+)\.", checks.CONTRACT.read_text(), re.M)
+        self.assertEqual(list(checks.CASES), claims)
+        self.assertEqual(list(checks.DEPLOYMENT), claims)
+        for names in checks.CASES.values():
+            self.assertTrue(names)
+            self.assertEqual(len(set(names)), len(names))
+            for name in names:
+                self.assertRegex(name, r"^tatarus-[a-z0-9-]+::\w+::[\w:]+$")
+        self.assertIn(checks.READ, checks.CASES["RC-1"])
+        self.assertIn(checks.WRITE, checks.CASES["RC-7"])
+        self.assertIn(checks.TIMING, checks.CASES["RC-10"])
+
+    @patch.object(checks, "command")
+    def test_revision_and_clean_checkout_are_mandatory(self, command):
+        revision = "a" * 40
+        for values in (["b" * 40], [revision, "?? extra"]):
+            command.side_effect = values
+            with self.assertRaises(ValueError):
+                checks.checkout(revision)
+
+    def test_shared_target_names_are_bound_to_the_exact_package(self):
+        key = ("tatarus-connector", "service_binary")
+        manifest = checks.ROOT / "crates" / key[0] / "Cargo.toml"
+        target = {"kind": ["test"], "name": key[1]}
+        correct = {"reason": "compiler-artifact", "manifest_path": str(manifest),
+                   "target": target, "executable": "/tmp/connector"}
+        other = dict(correct, manifest_path=str(manifest.parents[1] / "other" / "Cargo.toml"))
+        groups = {key: ["a_case"]}
+        self.assertEqual(checks.harnesses([other, correct], groups), {key: Path("/tmp/connector")})
+        for messages in ([], [other], [correct, correct], [dict(correct, executable=None)],
+                         [dict(correct, target=dict(target, kind=["bin"]))]):
+            with self.subTest(messages=messages), self.assertRaises(ValueError):
+                checks.harnesses(messages, groups)
+
+    @patch.object(checks, "digest", return_value="1" * 64)
+    @patch.object(checks.subprocess, "run")
+    def test_nonzero_exit_and_missing_pass_both_block_measurements(self, run, _digest):
+        key = ("tatarus-extproc-server", "token_exchange")
+        names = list(checks.isolated_pilot.CASES)
+        for rc, exact in ((1, True), (0, False)):
+            run.return_value = subprocess.CompletedProcess([], rc, "")
+            with self.assertRaisesRegex(ValueError, "requested passes"):
+                checks.run_cases({key: names}, {key: Path("/test")}, Path("/envoy"),
+                                 Path("/output"), Mock(return_value=exact))
+            args = run.call_args.args[0]
+            self.assertIn("--exact", args)
+            self.assertIn("--include-ignored", args)
+            self.assertEqual(args[-len(names):], names)
+
+    @patch.object(checks.subprocess, "run")
+    def test_fixture_suite_must_run_and_cannot_skip(self, run):
+        for summary in ("Ran 0 tests in 0.000s\n\nOK", "Ran 2 tests in 0.1s\n\nOK (skipped=1)",
+                        "Ran 1 test in 0.1s\n\nFAILED"):
+            run.return_value = subprocess.CompletedProcess([], 0, "", summary)
+            with contextlib.redirect_stderr(StringIO()), self.assertRaises(ValueError):
+                checks.fixtures(checks.FIXTURES[0])
+        run.return_value = subprocess.CompletedProcess([], 0, "", ".\nRan 1 test in 0.1s\n\nOK\n")
+        self.assertEqual(checks.fixtures(checks.FIXTURES[0]), 1)
+
+    def test_optional_observation_set_is_checked_in_full_or_absent(self):
+        qualifier = Mock()
+        args = argparse.Namespace(revision="a" * 40, proofs=None, deployment=None, environment=None)
+        self.assertIsNone(checks.observations(args, qualifier))
+        args.proofs = Path("/proofs")
+        with self.assertRaises(ValueError):
+            checks.observations(args, qualifier)
+        qualifier.collect.assert_not_called()
+        args.deployment, args.environment = Path("/manifest"), "cluster"
+        qualifier.read.return_value = (b"manifest", "b" * 64)
+        qualifier.collect.side_effect = ValueError("RC-9 differs from the reviewed operations")
+        with self.assertRaisesRegex(ValueError, "RC-9"):
+            checks.observations(args, qualifier)
+        candidate = {"deployment_sha256": "b" * 64, "commit": args.revision, "environment": "cluster"}
+        qualifier.collect.assert_called_once_with(args.proofs, candidate)
+        qualifier.collect.side_effect = None
+        qualifier.collect.return_value = {"reports_sha256": {"RC-1": "c" * 64}, "measurements": "private"}
+        with self.assertRaisesRegex(ValueError, "all ten"):
+            checks.observations(args, qualifier)
+        pins = {claim: f"{i:064x}" for i, claim in enumerate(checks.CASES, 1)}
+        qualifier.collect.return_value["reports_sha256"] = pins
+        self.assertEqual(checks.observations(args, qualifier), {"candidate": candidate, "reports_sha256": pins})
+
+    @patch.object(checks, "capture", side_effect=ValueError("missing pass"))
+    def test_failed_run_never_installs_or_overwrites_a_report(self, capture):
+        with TemporaryDirectory() as tmp, contextlib.redirect_stderr(StringIO()):
+            output = Path(tmp) / "report"
+            args = [str(output), "--revision", "a" * 40, "--envoy", "/envoy"]
+            self.assertEqual(checks.main(args), 1)
+            self.assertFalse(output.exists())
+            output.write_text("retained")
+            self.assertEqual(checks.main(args), 1)
+            self.assertEqual(output.read_text(), "retained")
+            self.assertEqual(capture.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

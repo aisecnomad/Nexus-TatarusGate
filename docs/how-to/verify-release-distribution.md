@@ -14,6 +14,12 @@ describe source trees. Neither an archive attestation nor a source inventory
 satisfies this procedure. No command here signs a tag, grants deployment
 approval, updates the acceptance matrix or publishes files.
 
+For unsigned archives, Debian packages, runtime images and the engineering
+Helm chart, use [Install an engineering candidate](install-pre-release-1a.md).
+Their checksum manifests and build records are deliberately separate from
+the signed release record described here. An engineering artifact cannot
+satisfy this procedure merely by being renamed or uploaded.
+
 ## Establish trust independently
 
 Follow the [candidate guide](review-release-candidate.md) for the clean clone,
@@ -48,34 +54,28 @@ reviews](review-release-candidate.md#rebuild-and-review). Never substitute
 a fresh build for a previously qualified service.
 
 Start in a clean Linux amd64 checkout of the protected tag. The target
-must be the native host. Use a preloaded dependency cache and an empty
-private `OUT` outside the checkout. These steps require no signing identity.
+must be the native host. Set `CARGO_HOME` to the absolute path of a preloaded,
+reviewed dependency cache. Choose a nonexistent directory outside the
+checkout as `BUILDER_OUT`. These steps require no signing identity.
 
 ```sh
-set -eu
-umask 077
-test "$(git rev-parse HEAD)" = "$COMMIT"
-test -z "$(git status --porcelain --untracked-files=all)"
-export SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$COMMIT")"
-mkdir "$OUT/binaries" "$OUT/attachments" "$OUT/captures"
-for service in tatarus-connector tatarus-extproc-server tatarus-tokend tatarus-wald tatarusctl
-do
-  export CARGO_TARGET_DIR="$OUT/target-$service"
-  mkdir "$CARGO_TARGET_DIR"
-  prefix="$OUT/captures/$service"
-  cargo metadata --format-version 1 --frozen --filter-platform x86_64-unknown-linux-gnu \
-    > "$prefix.metadata.json"
-  cargo build --frozen --release -p "$service" --bin "$service" \
-    --message-format=json-render-diagnostics > "$prefix.messages.jsonl"
-  python3 -I "$POLICY/tools/traceability/release_sbom.py" \
-    --tag "$TAG" --commit "$COMMIT" --service "$service" \
-    --target-dir "$CARGO_TARGET_DIR" --metadata "$prefix.metadata.json" \
-    --messages "$prefix.messages.jsonl" > "$OUT/attachments/$service.cdx.json"
-  install -m 0755 "$CARGO_TARGET_DIR/release/$service" "$OUT/binaries/$service"
-done
+python3 -I -B "$POLICY/tools/traceability/build_candidate.py" \
+  --tag "$TAG" --commit "$COMMIT" --output "$BUILDER_OUT"
+BINARIES="$BUILDER_OUT/candidate/binaries"
+UNSIGNED_INVENTORIES="$BUILDER_OUT/candidate/attachments"
 ```
 
-Retain the captures privately with the build logs. They include local paths.
+The checked [candidate builder](../../tools/traceability/build_candidate.py)
+uses a fresh target directory for each service and the shared frozen recipe.
+It checks the installed compiler, requires clean source before and
+after the build, binds each inventory to the staged executable, and exposes
+a completed candidate only after all five builds pass. It does not install,
+sign, publish or approve anything. `build.json` explicitly records
+`unsigned-unqualified`; the optional untagged engineering mode cannot pass
+the release verifiers. See the [candidate guide](review-release-candidate.md)
+for isolation and failure handling.
+
+Retain `BUILDER_OUT/captures` privately with the build logs. They include local paths.
 The producer joins [Cargo compiler messages](https://doc.rust-lang.org/cargo/reference/external-tools.html#artifact-messages)
 to package metadata and the tagged lock. It includes build-time crates and
 uses the crate archive checksums for registry packages. It binds the
@@ -117,6 +117,9 @@ cannot establish these properties.
 
 Each maintainer starts with the original private `PROOFS`, including the
 builder signature, both candidate reviews and the ten deployment reports.
+Private review also requires the [independently checked branch policy](review-release-candidate.md#check-the-branch-policy)
+in `TRUST/main-ruleset.json`. Keep the export private. Public verification
+uses the approved candidate review digest.
 Run this after the private review on the same retained bytes.
 
 ```sh

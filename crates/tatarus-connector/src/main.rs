@@ -18,7 +18,9 @@
 //! presented without a restart. `SIGHUP` also makes `serve` reload the trust
 //! roots, the entry catalog (and with it the set of gateways that may
 //! present a credential) and the Token Service's working certificates, as
-//! one unit. A reload that fails keeps what is in use and says so on stderr.
+//! one unit. A rejected local policy retains the previous generation. With
+//! live key refresh the signed policy takes effect before any network I/O.
+//! A key outage cannot delay removing a forwarding gateway.
 
 #![expect(
     clippy::print_stderr,
@@ -43,9 +45,10 @@ use tatarus_connector::{
 use tatarus_core::{Clock, ResourceUri, Sha256Digest, SpiffeId, SystemClock, TrustDomain};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_net::{
-    IdentityPaths, IdentitySource, PeerCredPolicy, ServerLimits, ServerTlsPolicy, SocketMode,
-    UdsListener, serve, server_config,
+    Address, Client, IdentityPaths, IdentitySource, PeerCredPolicy, ServerLimits, ServerTlsPolicy,
+    SocketMode, UdsListener, serve, server_config,
 };
+use tatarus_token_api::{TokenServiceClient, verified_working_certificates};
 use tatarus_token_service::entry_file::SignedEntryCatalog;
 use tatarus_token_service::{MIN_ENTRY_REVIEWERS, OAuthResourceServer};
 use tatarus_trust::TrustRoots;
@@ -73,6 +76,18 @@ enum Command {
     Serve(Box<ServeArgs>),
     /// Run the record store behind its Unix socket.
     Backend(BackendArgs),
+    /// Create a new durable store and exit without opening a socket.
+    InitStore {
+        /// New directory under an existing private parent on persistent storage.
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// JSON array of records. An existing store is never replaced.
+        #[arg(long)]
+        seed: PathBuf,
+    },
+    /// Initialize a new durable record store, or verify an existing store,
+    /// without opening a listener. Never reseeds an existing store.
+    BackendInit(BackendInitArgs),
 }
 
 #[derive(clap::Args)]
@@ -106,6 +121,10 @@ struct ServeArgs {
     /// The Token Service's SPIFFE ID, which signs the working certificates.
     #[arg(long)]
     token_service: String,
+    /// Optionally fetch current signing certificates from host:port over pinned
+    /// mTLS before listening and every five seconds afterwards.
+    #[arg(long)]
+    token_service_address: Option<String>,
     /// The signed trust-roots document.
     #[arg(long)]
     trust_roots: PathBuf,
@@ -167,12 +186,38 @@ struct BackendArgs {
     seed: Option<PathBuf>,
 }
 
+#[derive(clap::Args)]
+struct BackendInitArgs {
+    /// Private state directory for the records and their commit journal.
+    #[arg(long)]
+    state_dir: PathBuf,
+    /// Explicitly initialize a NEW state directory from a JSON array of
+    /// records. Omit to verify an existing store. Never use an automatic
+    /// seed-on-missing fallback: a lost volume must not reset spent approvals.
+    #[arg(long)]
+    seed: Option<PathBuf>,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     match Args::parse().command {
         Command::Serve(args) => run_connector(*args).await,
         Command::Backend(args) => run_backend(args).await,
+        Command::InitStore { state_dir, seed } => init_backend(&state_dir, Some(&seed)),
+        Command::BackendInit(args) => init_backend(&args.state_dir, args.seed.as_deref()),
     }
+}
+
+fn init_backend(directory: &Path, seed: Option<&Path>) -> Result<()> {
+    let owner = PeerCredPolicy::current_process()?.uid;
+    if let Some(file) = seed {
+        // Release the bootstrap lock before checking the persisted snapshot.
+        drop(open_backend(directory, Some(file), owner)?);
+    }
+    // A verification-only invocation must never recreate a lost volume.
+    drop(open_backend(directory, None, owner)?);
+    eprintln!("tatarus-connector: durable record store verified");
+    Ok(())
 }
 
 /// The files `serve` can reload while it runs.
@@ -191,6 +236,26 @@ impl TrustFiles {
     /// run at start and at every reload, so a catalog that would leave the
     /// connector unreachable is refused and the loaded one stays.
     fn load(&self, resource: &ResourceUri, now: tatarus_core::UnixMillis) -> Result<TokenTrust> {
+        let mut trust = self.load_policy(resource, now)?;
+        let certificates_bytes = read_bounded(&self.working_certificates)?;
+        let working_certificates: Vec<Envelope> =
+            serde_json::from_slice(&certificates_bytes).context("working certificates")?;
+        ensure!(
+            !working_certificates.is_empty(),
+            "the working-certificate set is empty: no credential could verify"
+        );
+        trust.working_certificates = working_certificates;
+        Ok(trust)
+    }
+
+    /// Load just the local policy. A live-key reload installs this generation
+    /// with the still-valid subset of the current keys, even when the Token
+    /// Service is unavailable. An empty set cannot verify any credential.
+    fn load_policy(
+        &self,
+        resource: &ResourceUri,
+        now: tatarus_core::UnixMillis,
+    ) -> Result<TokenTrust> {
         let roots_bytes = read_bounded(&self.trust_roots)?;
         let roots =
             TrustRoots::load(&roots_bytes, &self.trust_roots_sha256).context("trust roots")?;
@@ -204,13 +269,6 @@ impl TrustFiles {
         )
         .context("decision versions")?;
         ensure!(versions.is_valid(), "missing or invalid decision versions");
-        let certificates_bytes = read_bounded(&self.working_certificates)?;
-        let working_certificates: Vec<Envelope> =
-            serde_json::from_slice(&certificates_bytes).context("working certificates")?;
-        ensure!(
-            !working_certificates.is_empty(),
-            "the working-certificate set is empty: no credential could verify"
-        );
         ensure!(
             catalog.spiffe_by_uri(resource).is_some(),
             "the entry catalog has no backend at {resource}"
@@ -219,12 +277,7 @@ impl TrustFiles {
             !catalog.forwarding_gateways().is_empty(),
             "the entry catalog names no forwarding gateway: no credential could reach this connector"
         );
-        Ok(TokenTrust::new(
-            roots,
-            working_certificates,
-            &catalog,
-            versions,
-        ))
+        Ok(TokenTrust::new(roots, Vec::new(), &catalog, versions))
     }
 }
 
@@ -242,7 +295,7 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
         decision_versions: args.decision_versions,
         working_certificates: args.working_certificates,
     };
-    let trust = files.load(&resource, clock.now())?;
+    let mut trust = files.load(&resource, clock.now())?;
 
     let identity = IdentitySource::from_files(
         IdentityPaths {
@@ -253,6 +306,38 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
         clock.clone(),
     )
     .context("workload identity")?;
+    let key_client = args
+        .token_service_address
+        .as_deref()
+        .map(|address| {
+            ensure!(
+                !address.contains('@'),
+                "token service address must not contain user information"
+            );
+            let authority: http::uri::Authority =
+                address.parse().context("--token-service-address")?;
+            let port = authority
+                .port_u16()
+                .context("token service address requires a port")?;
+            let host = authority.host();
+            let host = host
+                .strip_prefix('[')
+                .and_then(|host| host.strip_suffix(']'))
+                .unwrap_or(host);
+            let address = Address::new(host, port).context("token service address")?;
+            Ok::<_, anyhow::Error>(TokenServiceClient::new(
+                Client::new(identity.clone()),
+                address,
+                token_service.clone(),
+            ))
+        })
+        .transpose()?;
+    if let Some(client) = &key_client {
+        trust.working_certificates =
+            fetch_working_certificates(client, &trust.roots, &token_service, clock.as_ref())
+                .await
+                .context("initial working-certificate refresh")?;
+    }
     // Without this the identity would be read once and served until it
     // expired, whatever was renewed on disk.
     let identity_reloader = identity.spawn_reloader(IDENTITY_RELOAD_INTERVAL);
@@ -279,7 +364,7 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
     // The gateways that may present a credential come from `trust`, which a
     // reload replaces as one unit with the roots and working certificates.
     let authorizer = Authorizer::new(
-        OAuthResourceServer::new(resource.clone(), issuer, token_service),
+        OAuthResourceServer::new(resource.clone(), issuer, token_service.clone()),
         trust,
     )
     .with_replay_capacity(args.replay_capacity);
@@ -312,7 +397,51 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
             async move { connector.handle(request, &peer).await }
         }
     };
+    let refresh_requested = tokio::sync::Notify::new();
+    let key_refresh = {
+        let refresh_requested = &refresh_requested;
+        let connector = connector.clone();
+        let clock = clock.clone();
+        let client = key_client.clone();
+        let service = token_service.clone();
+        async move {
+            let Some(client) = client else {
+                std::future::pending::<()>().await;
+                return;
+            };
+            let mut failed = false;
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    () = refresh_requested.notified() => {}
+                }
+                let Some(deadline) =
+                    tokio::time::Instant::now().checked_add(Duration::from_millis(250))
+                else {
+                    eprintln!("tatarus-connector: key refresh deadline overflowed");
+                    failed = true;
+                    continue;
+                };
+                let result = match client.keys(deadline).await {
+                    Ok(keys) => connector
+                        .authorizer()
+                        .refresh_working_certificates(keys.certificates, &service, clock.now())
+                        .map_err(anyhow::Error::from),
+                    Err(error) => Err(error.into()),
+                };
+                if result.is_err() && !failed {
+                    eprintln!(
+                        "tatarus-connector: key refresh failed; existing key expiry remains enforced"
+                    );
+                } else if result.is_ok() && failed {
+                    eprintln!("tatarus-connector: key refresh recovered");
+                }
+                failed = result.is_err();
+            }
+        }
+    };
     let reloads = {
+        let refresh_requested = &refresh_requested;
         let connector = connector.clone();
         let clock = clock.clone();
         async move {
@@ -325,10 +454,31 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
                 }
             };
             while hangup.recv().await.is_some() {
-                match files.load(&resource, clock.now()) {
+                let result = if key_client.is_some() {
+                    files.load_policy(&resource, clock.now())
+                } else {
+                    files.load(&resource, clock.now())
+                };
+                match result {
                     Ok(trust) => {
                         let gateways = trust.forwarding_gateways.len();
-                        connector.authorizer().replace_trust(trust);
+                        if key_client.is_some() {
+                            let retained = connector
+                                .authorizer()
+                                .replace_trust_retaining_verified_keys(
+                                    trust,
+                                    &token_service,
+                                    clock.now(),
+                                );
+                            if retained == 0 {
+                                eprintln!(
+                                    "tatarus-connector: no signing keys survived trust reload, refusing credentials until refresh"
+                                );
+                            }
+                            refresh_requested.notify_one();
+                        } else {
+                            connector.authorizer().replace_trust(trust);
+                        }
                         eprintln!(
                             "tatarus-connector: trust reloaded, {gateways} forwarding gateway(s)"
                         );
@@ -349,6 +499,7 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
     let report = tokio::select! {
         report = serve(listener, tls, ServerLimits::default(), handler, terminate()) => report,
         () = reloads => bail!("the reload task ended"),
+        () = key_refresh => bail!("working-certificate refresh ended"),
     };
     identity_reloader.abort();
     eprintln!(
@@ -356,6 +507,24 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
         report.connections_cut_off
     );
     Ok(())
+}
+
+async fn fetch_working_certificates(
+    client: &TokenServiceClient,
+    roots: &TrustRoots,
+    service: &SpiffeId,
+    clock: &dyn Clock,
+) -> Result<Vec<Envelope>> {
+    let deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_millis(250))
+        .context("working-certificate refresh deadline")?;
+    let response = client.keys(deadline).await?;
+    Ok(verified_working_certificates(
+        response.certificates,
+        roots,
+        service,
+        clock.now(),
+    )?)
 }
 
 async fn run_backend(args: BackendArgs) -> Result<()> {
@@ -379,17 +548,11 @@ async fn run_backend(args: BackendArgs) -> Result<()> {
     };
     // Validate the socket directory before a first start initializes the store.
     check_socket_directory(&args.socket, own_uid)?;
-    let seed = args
-        .seed
-        .as_ref()
-        .map(|file| {
-            serde_json::from_slice::<Vec<Record>>(&read_bounded(file)?).context("seed records")
-        })
-        .transpose()?;
-    let store = Arc::new(
-        MemoryBackend::open_durable(&args.state_dir, own_uid, seed, Arc::new(SystemClock))
-            .with_context(|| format!("open record store {}", args.state_dir.display()))?,
-    );
+    let store = Arc::new(open_backend(
+        &args.state_dir,
+        args.seed.as_deref(),
+        own_uid,
+    )?);
     let listener = UdsListener::bind(&args.socket, mode)
         .with_context(|| format!("bind {}", args.socket.display()))?;
     if let Some(group) = args.socket_group {
@@ -417,6 +580,19 @@ async fn run_backend(args: BackendArgs) -> Result<()> {
         report.connections_cut_off
     );
     Ok(())
+}
+
+/// One implementation for bootstrap, verification and serving. In particular,
+/// the verifier takes the same exclusive directory lock and checks the same
+/// checksum and ownership rules as the running backend.
+fn open_backend(state_dir: &Path, seed_file: Option<&Path>, owner: u32) -> Result<MemoryBackend> {
+    let seed = seed_file
+        .map(|file| {
+            serde_json::from_slice::<Vec<Record>>(&read_bounded(file)?).context("seed records")
+        })
+        .transpose()?;
+    MemoryBackend::open_durable(state_dir, owner, seed, Arc::new(SystemClock))
+        .with_context(|| format!("open record store {}", state_dir.display()))
 }
 
 /// The backend creates, changes the group of and removes its socket by path.

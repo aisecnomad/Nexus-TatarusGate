@@ -1,6 +1,7 @@
 //! Optional stock Envoy rehearsal. Every listener binds to loopback and
 //! every hop uses a certificate issued for this test alone.
 
+use super::store::SocketStore;
 use super::*;
 use common::deployment::connector;
 use std::path::Path;
@@ -9,6 +10,9 @@ use tatarus_core::{SpiffeId, SystemClock};
 use tatarus_net::{
     ClientError, Destination, ExpectedServer, PeerCredPolicy, UdsClient, WorkloadIdentity,
 };
+
+#[path = "timing.rs"]
+mod timing;
 
 #[derive(Clone, Copy, Debug)]
 enum Inventory {
@@ -19,6 +23,11 @@ enum Inventory {
     Duplicate,
     Partial,
     WrongId,
+}
+
+struct InventoryProbe {
+    scenario: Inventory,
+    outages: usize,
 }
 
 pub(super) struct Envoy(Child);
@@ -96,7 +105,12 @@ fn cluster(name: &str, port: u16, key: &str, service: &SpiffeId) -> String {
     )
 }
 
-pub(super) async fn start(dir: &Path, gate: u16, backend: u16) -> (Envoy, Destination) {
+pub(super) async fn start(
+    dir: &Path,
+    gate: u16,
+    backend: u16,
+    workload: Arc<IdentitySource>,
+) -> (Envoy, Destination) {
     let path = std::env::var_os("TATARUS_ENVOY_BIN").expect("set TATARUS_ENVOY_BIN");
     let bytes = fs::read(path).unwrap();
     let source = include_str!("../../../../examples/envoy-baseline/main.go");
@@ -135,6 +149,7 @@ pub(super) async fn start(dir: &Path, gate: u16, backend: u16) -> (Envoy, Destin
             .unwrap(),
     );
     let port = listener_port(&mut child.0, dir).await;
+    listener_tls_ready(&mut child.0, port, workload).await;
     (
         child,
         Destination {
@@ -201,6 +216,40 @@ async fn listener_port(child: &mut Child, dir: &Path) -> u16 {
     port
 }
 
+// Confirm the governed listener's pinned peer without making a business call.
+// Admin readiness establishes which child owns the port; the handshake proves
+// that the discovered port is serving the configured workload identity.
+async fn listener_tls_ready(child: &mut Child, port: u16, workload: Arc<IdentitySource>) {
+    let deadline = tokio::time::Instant::now().checked_add(GENEROUS).unwrap();
+    let tls = tatarus_net::client_config(workload, ExpectedServer::Exact(common::envoy::envoy()))
+        .unwrap();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("Envoy exited before TLS readiness: {status}");
+        }
+        let ready = tokio::time::timeout_at(deadline, async {
+            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .map_err(|error| error.to_string())?;
+            tls.connect(tcp)
+                .await
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+        let error = match ready {
+            Ok(Ok(())) => break,
+            Ok(Err(error)) => error,
+            Err(error) => panic!("Envoy TLS startup timed out: {error}"),
+        };
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Envoy TLS startup timed out: {error}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 const ANNOTATION: &[u8] = br#"{"id":2,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"idempotency_key":"note-2026-001","note":"Checked","record_id":"inv-2026-001"},"name":"annotate_record"}}"#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -233,9 +282,17 @@ async fn concurrent_envoys_report_their_own_governed_listener() {
     // entirely local to each Envoy's workers and its own bound listener.
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = upstream.local_addr().unwrap().port();
+    let workload = identity(
+        &world,
+        &ca,
+        first.path(),
+        "agent",
+        &agent(),
+        Some(&pod(AGENT_POD)),
+    );
     let ((a, destination_a), (mut b, destination_b)) = tokio::join!(
-        start(first.path(), port, port),
-        start(second.path(), port, port)
+        start(first.path(), port, port, workload.clone()),
+        start(second.path(), port, port, workload)
     );
     assert_ne!(destination_a.address.port(), destination_b.address.port());
     drop(a);
@@ -279,7 +336,7 @@ async fn devcontainer_relay_through_stock_envoy_with_mint_quorum_outage() {
 #[ignore = "measures the loopback read pilot with the pinned Envoy executable"]
 async fn measure_buffered_read_response_times() {
     for trial in 1..=20 {
-        run_read_pilot(Pilot::Timing(trial)).await;
+        run_read_pilot(Pilot::Buffered(trial)).await;
     }
 }
 
@@ -287,7 +344,8 @@ enum Pilot {
     Refusals,
     Recovery,
     Relay,
-    Timing(usize),
+    Timing,
+    Buffered(usize),
 }
 
 async fn run_read_pilot(pilot: Pilot) {
@@ -330,17 +388,20 @@ async fn run_read_pilot(pilot: Pilot) {
         },
     )
     .unwrap();
-    let (service, working, minted) = service_and_credential(&world);
+    let (mut service, working, minted) = service_and_credential(&world);
+    let transactions =
+        matches!(pilot, Pilot::Timing).then(|| timing::transactions(&mut service, &world, &minted));
     let write = ANNOTATION;
     let grant = task(&minted, write, *egress.current().certificate_thumbprint());
     let tokens = TokenServiceProcess::start(service, &world, &ca).await;
-    let data = MemoryBackend::new();
-    data.seed(Record {
-        id: RecordId::parse("inv-2026-001").unwrap(),
-        body: "Invoice 2026-001".to_owned(),
-        notes: Vec::new(),
-    })
-    .unwrap();
+    let (store, data) = SocketStore::start(
+        world.clock.clone(),
+        Record {
+            id: RecordId::parse("inv-2026-001").unwrap(),
+            body: "Invoice 2026-001".to_owned(),
+            notes: Vec::new(),
+        },
+    );
     let observed = Arc::new(ObservedBackend {
         data,
         reads: AtomicUsize::new(0),
@@ -360,7 +421,10 @@ async fn run_read_pilot(pilot: Pilot) {
     let (stop, stopped) = oneshot::channel::<()>();
     // Keep the caller, credential and tool call fixed. Only the descriptor
     // returned by the authenticated MCP server changes between calls.
-    let mode = Arc::new(Mutex::new(Inventory::Approved));
+    let mode = Arc::new(Mutex::new(InventoryProbe {
+        scenario: Inventory::Approved,
+        outages: 0,
+    }));
     let serving = mode.clone();
     let handler = move |request: http::Request<hyper::body::Incoming>,
                         peer: Arc<tatarus_net::PeerIdentity>| {
@@ -376,7 +440,7 @@ async fn run_read_pilot(pilot: Pilot) {
                 assert!(!request.headers().contains_key("mcp-session-id"));
             }
             let response = app.handle(request, &peer).await;
-            let scenario = *mode.lock().unwrap();
+            let scenario = mode.lock().unwrap().scenario;
             if !list || matches!(scenario, Inventory::Approved) {
                 return response;
             }
@@ -390,7 +454,11 @@ async fn run_read_pilot(pilot: Pilot) {
                     let approved = tools.iter_mut().find(|v| v["name"] == READ_TOOL).unwrap();
                     approved["description"] = "A new unapproved description".into();
                 }
-                Inventory::Unavailable => parts.status = http::StatusCode::SERVICE_UNAVAILABLE,
+                Inventory::Unavailable => {
+                    let mut probe = mode.lock().unwrap();
+                    probe.outages = probe.outages.checked_add(1).unwrap();
+                    parts.status = http::StatusCode::SERVICE_UNAVAILABLE;
+                }
                 Inventory::Missing => tools.retain(|t| t["name"] != READ_TOOL),
                 Inventory::Duplicate => {
                     let item = tools
@@ -440,7 +508,7 @@ async fn run_read_pilot(pilot: Pilot) {
             settings
         })
         .await;
-    let (_envoy, destination) = start(dir.path(), harness.addr.port(), port).await;
+    let (envoy, destination) = start(dir.path(), harness.addr.port(), port, workload.clone()).await;
     if matches!(pilot, Pilot::Relay) {
         check_relay(
             dir.path(),
@@ -451,18 +519,46 @@ async fn run_read_pilot(pilot: Pilot) {
             &tokens,
         )
         .await;
+        drop(envoy);
         harness.stop().await;
         stop.send(()).unwrap();
         task.await.unwrap();
+        tokens.stop().await;
+        assert!(store.stop().await.reopen().journal().is_empty());
         world.replicas.verify_recovery(2).await;
         return;
     }
     let client = tatarus_net::Client::new(workload);
-    if let Pilot::Timing(trial) = pilot {
-        let report = measure_reads(&client, &destination, &minted, &mode, &observed).await;
+    if let Some(transactions) = transactions {
+        let report = timing::measure(
+            &client,
+            &destination,
+            &transactions,
+            &mode,
+            &observed.reads,
+            &tokens,
+            &world,
+        )
+        .await;
+        drop(envoy);
         harness.stop().await;
         stop.send(()).unwrap();
         task.await.unwrap();
+        tokens.stop().await;
+        assert!(store.stop().await.reopen().journal().is_empty());
+        world.replicas.verify_recovery(2).await;
+        timing::write_report(&report);
+        return;
+    }
+    if let Pilot::Buffered(trial) = pilot {
+        let report = measure_reads(&client, &destination, &minted, &mode, &observed.reads).await;
+        drop(envoy);
+        harness.stop().await;
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        tokens.stop().await;
+        assert!(store.stop().await.reopen().journal().is_empty());
+        world.replicas.verify_recovery(2).await;
         // The retained log has one result per complete trial and the final test status.
         #[allow(clippy::print_stdout)]
         {
@@ -487,7 +583,7 @@ async fn run_read_pilot(pilot: Pilot) {
             .unwrap();
         assert_eq!(denied.status(), http::StatusCode::FORBIDDEN);
         assert!(tokens.records().is_empty());
-        assert!(observed.data.journal().is_empty());
+        assert!(store.data.journal().is_empty());
         // Even the exact annotation grant cannot stand in for the task grant,
         // ticket and preview. The write must stop before an intent or mint.
         let denied = client
@@ -497,14 +593,17 @@ async fn run_read_pilot(pilot: Pilot) {
         assert!(denied.status().is_client_error());
         assert_eq!(world.replicas.appends_attempted(), 0);
         assert!(tokens.records().is_empty());
-        assert!(observed.data.journal().is_empty());
+        assert!(store.data.journal().is_empty());
         let refused = world.replicas.sorted(&world.pki.roots);
         assert!(refused.intents.is_empty());
         assert!(refused.outcomes.is_empty());
         assert!(refused.mints.is_empty());
+        drop(envoy);
         harness.stop().await;
         stop.send(()).unwrap();
         task.await.unwrap();
+        tokens.stop().await;
+        assert!(store.stop().await.reopen().journal().is_empty());
         // The task hold preceded the first append. Reopen every disk to
         // verify there is no partial record of a dispatch.
         for replica in world.replicas.recovered().await {
@@ -556,14 +655,14 @@ async fn run_read_pilot(pilot: Pilot) {
             http::StatusCode::SERVICE_UNAVAILABLE,
         ),
     ] {
-        *mode.lock().unwrap() = scenario;
+        mode.lock().unwrap().scenario = scenario;
         let denied = client.send(&destination, call(), GENEROUS).await.unwrap();
         assert_eq!(denied.status(), expected, "inventory scenario {scenario:?}");
         assert_eq!(world.replicas.sorted(&world.pki.roots).intents.len(), 1);
         assert_eq!(tokens.records().len(), 1);
         assert_eq!(observed.reads.load(Ordering::SeqCst), 1);
     }
-    *mode.lock().unwrap() = Inventory::Approved;
+    mode.lock().unwrap().scenario = Inventory::Approved;
 
     let recorded = world.replicas.sorted(&world.pki.roots);
     let before = world.replicas.begin_disk_outage().await;
@@ -588,7 +687,7 @@ async fn run_read_pilot(pilot: Pilot) {
         .replicas
         .end_disk_outage_after_one_request(before)
         .await;
-    drop(tokens);
+    tokens.stop().await;
     let result = client.send(&destination, call(), GENEROUS).await.unwrap();
     assert_eq!(result.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(observed.reads.load(Ordering::SeqCst), 1);
@@ -611,9 +710,11 @@ async fn run_read_pilot(pilot: Pilot) {
             .any(|o| o.statement().outcome == Outcome::NotSent
                 && o.statement().operation_id == refused.statement().operation_id)
     );
+    drop(envoy);
     harness.stop().await;
     stop.send(()).unwrap();
     task.await.unwrap();
+    assert!(store.stop().await.reopen().journal().is_empty());
     world.replicas.verify_recovery(2).await;
 }
 
@@ -621,8 +722,8 @@ async fn measure_reads(
     client: &tatarus_net::Client,
     destination: &Destination,
     minted: &MintedToken,
-    mode: &Mutex<Inventory>,
-    observed: &ObservedBackend,
+    mode: &Mutex<InventoryProbe>,
+    reads: &AtomicUsize,
 ) -> serde_json::Map<String, serde_json::Value> {
     let body = tools_call(READ_TOOL, "inv-2026-001", 1);
     let mut runs = serde_json::Map::new();
@@ -634,7 +735,7 @@ async fn measure_reads(
             http::StatusCode::SERVICE_UNAVAILABLE,
         ),
     ] {
-        *mode.lock().unwrap() = scenario;
+        mode.lock().unwrap().scenario = scenario;
         for attempt in 1..=2 {
             let call = request(&body, &minted.compact_jws);
             let start = tokio::time::Instant::now();
@@ -663,7 +764,7 @@ async fn measure_reads(
                 );
             }
         }
-        assert_eq!(observed.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
     }
     runs
 }
@@ -768,7 +869,7 @@ async fn check_relay(
     dest: &Destination,
     token: &MintedToken,
     world: &World,
-    observed: &ObservedBackend,
+    observed: &ObservedBackend<tatarus_connector::uds::UdsBackend>,
     tokens: &TokenServiceProcess,
 ) {
     use clap::Parser;

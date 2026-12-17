@@ -2,9 +2,10 @@
 
 Run this preflight alongside [source verification](verify-independent-source-rebuild.md).
 It checks a second builder's signature over the service digests, the ten
-[deployment observations](../traceability/acceptance.md) and two detached
-maintainer signatures over the same review record. It has no publication
-credentials, performs no deployment and never updates the dashboard.
+[deployment observations](../traceability/acceptance.md), the exported
+branch policy and two detached maintainer signatures over the same review
+record. The preflight runs without publication credentials and leaves the
+deployment and dashboard unchanged.
 
 ## Prepare the inputs
 
@@ -23,33 +24,57 @@ Python 3.12 and the [pinned dependencies](../../tools/ci/requirements-traceabili
 Use a fresh private directory outside the clone for `OUT` at every step.
 The Linux verifier also needs Git and OpenSSH with SSH signature support.
 
-Each builder builds from its own clean checkout of the requested commit.
-Use the reviewed toolchain and dependency cache, the same absolute paths,
-target, OS and linker, and a fresh target directory. Record the build
-environment and check out the source before entering the isolated builder.
-No signing service should execute candidate code.
+Use the per-service recipe below for both builders. The [single-image
+engineering build](build-pre-release-1a.md) compiles the five binaries together
+and can select different Cargo features. Each build needs its own evidence.
+
+Each builder builds from its own clean checkout of the requested commit,
+including no untracked or ignored files. Use the reviewed toolchain and
+dependency cache, the same absolute paths, target, OS and linker. Set
+`CARGO_HOME` to an absolute path containing the preloaded, reviewed cache;
+keep its configuration under the builder operator's control. The builder
+locates rustup in the operator's `$HOME/.rustup` before setting a private
+`HOME`. For a custom location, export an absolute `RUSTUP_HOME`.
+Choose a nonexistent directory outside the checkout as `BUILDER_OUT`. Record the
+build environment and check out the source before entering the isolated
+builder. No signing service should execute candidate code.
 
 ```sh
-set -eu
-umask 077
-test "$(git rev-parse HEAD)" = "$COMMIT"
-test -z "$(git status --porcelain --untracked-files=all)"
-export CARGO_TARGET_DIR="$OUT/target"
-export SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$COMMIT")"
-cargo build --release --frozen -p tatarus-connector -p tatarus-extproc-server \
-  -p tatarus-tokend -p tatarus-wald -p tatarusctl
-mkdir "$OUT/binaries"
-for service in tatarus-connector tatarus-extproc-server tatarus-tokend tatarus-wald tatarusctl
-do
-  install -m 0755 "$CARGO_TARGET_DIR/release/$service" "$OUT/binaries/$service"
-done
+python3 -I -B "$POLICY/tools/traceability/build_candidate.py" \
+  --tag "$TAG" --commit "$COMMIT" --output "$BUILDER_OUT"
+BINARIES="$BUILDER_OUT/candidate/binaries"
 ```
 
-Stage only these five outputs, including `tatarusctl` for the revocation
-feed. The verifier reads regular files of at most 1 GiB each. Preserve
-outputs in immutable storage. Reproducibility is an observation on an
-actual build pair. Different build IDs or a one-byte difference stop the
+This is the same per-service recipe used for the [distribution inventories](verify-release-distribution.md#prepare-unsigned-inventories-in-the-builder).
+It requires the installed pinned native Linux amd64 toolchain, performs
+only frozen offline Cargo builds, and records the source timestamp, compiler
+versions, five executable digests and unsigned inventory digests. It never
+installs a toolchain or dependencies. Cargo's offline mode does not sandbox
+build scripts: the isolated builder must separately deny network access and
+hold no signing credentials.
+
+The completed `candidate` directory appears only after all five services,
+their inventory subjects and the unchanged checkout pass. A failed attempt
+retains private captures and target directories for diagnosis, removes the
+partial candidate and refuses to reuse the output directory. Keep captures
+private because they include local paths. The `build.json` status is always
+`unsigned-unqualified`; the inventories still need completion and review.
+No acceptance claim changes.
+
+Stage only the five outputs in `BINARIES`, including `tatarusctl` for the
+revocation feed. The verifier reads regular files of at most 1 GiB each.
+Preserve outputs in immutable storage. Reproducibility is an observation on
+an actual build pair. Different build IDs or a one-byte difference stop the
 comparison. Retain both builds and investigate mismatches.
+
+For an engineering build of a committed branch, omit `--tag`. That mode
+still requires clean exact source and the canonical origin, but deliberately
+does not require a commit on `main`. It creates no tag and emits a distinct
+engineering inventory without a release tag. It cannot satisfy the tagged
+release, independent-review or distribution verifiers. Use it for testing
+the recipe before starting release qualification. The
+[engineering installation guide](install-pre-release-1a.md) describes packaging,
+deployment inputs and the observations to collect from those builds.
 
 ## Rebuild and review
 
@@ -69,6 +94,37 @@ with `builder.pub`, `maintainer-1.pub` and `maintainer-2.pub`, each a dedicated
 OpenSSH Ed25519 key. Never read these pins from the artifact bundle. Check
 that the two reviewers are different people and the independent builder
 has separate administrators. Key inequality alone cannot establish either.
+
+### Check the branch policy
+
+Before each review and verification, obtain a fresh GitHub export using
+an identity that can see the bypass list. Use a trusted workstation outside
+the builder. Follow the [independent review procedure](../governance/branch-protection.md#enabling-independent-review)
+if the policy check fails. The December 13 snapshot with zero required
+approvals fails this check.
+
+```sh
+set -eu
+umask 077
+gh api --hostname github.com repos/aisecnomad/Nexus-TatarusGate/rulesets/28669761 \
+  > "$OUT/main-ruleset.json"
+python3 -I "$POLICY/tools/ci/check_main_ruleset.py" "$OUT/main-ruleset.json"
+sha256sum "$OUT/main-ruleset.json"
+```
+
+Record the retrieval time and digest with the protected release request.
+Provision those exact bytes in `TRUST/main-ruleset.json` alongside the public
+keys, independently of the release inputs. Use a regular file of at most
+1 MiB. Compare the protected digest with the fresh export before signing
+or verifying. Stop on any difference and repeat both reviews against the
+new export. Both signatures cover `main_ruleset_sha256`, including changes
+to whitespace. Earlier v1 signatures cannot approve a v2 review.
+
+The offline verifier checks policy and binds the supplied bytes. It cannot
+authenticate the export, establish its freshness, or prove who approved
+the candidate's changes. Verify those facts independently in GitHub.
+
+### Check the deployment and sign
 
 For each dashboard link, authenticate the [observation index and its
 captures](qualify-release-1a.md). Stage them under `PROOFS`. The preflight
@@ -100,7 +156,7 @@ review_candidate review > "$OUT/review.json"
 After review, each maintainer signs the exact file independently.
 
 ```sh
-ssh-keygen -Y sign -n candidate-review-v1@tatarusgate -f "$REVIEWER_SIGNER" "$OUT/review.json"
+ssh-keygen -Y sign -n candidate-review-v2@tatarusgate -f "$REVIEWER_SIGNER" "$OUT/review.json"
 ```
 
 Store the signatures as `maintainer-1.sig` and `maintainer-2.sig` under
