@@ -16,7 +16,7 @@
 pub mod deployment;
 pub mod envoy;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -318,23 +318,60 @@ pub struct Replicas {
     sent: Mutex<usize>,
     disk: std::sync::OnceLock<DiskReplicas>,
     refuse_mints: std::sync::atomic::AtomicBool,
+    refused_outcomes: Mutex<Vec<BTreeSet<Sha256Digest>>>,
 }
 
 // The exchange pilot uses the real store and its sync-before-acknowledge
 // rule. Transport failure injection stays outside the persistence boundary.
-struct DiskReplicas {
+pub(super) struct DiskReplicas {
     roots: Arc<TrustRoots>,
-    stores: Vec<tokio::sync::Mutex<Option<WalStore>>>,
+    stores: Vec<Arc<tokio::sync::Mutex<Option<WalStore>>>>,
     dir: TempDir,
 }
 
 impl DiskReplicas {
-    fn open(dir: &TempDir, slot: usize) -> WalStore {
+    fn open(dir: &TempDir, slot: usize) -> Result<WalStore, StoreError> {
         let (store, report) =
-            WalStore::open(&dir.path().join(slot.to_string()), default_log_options()).unwrap();
+            WalStore::open(&dir.path().join(slot.to_string()), default_log_options())?;
         assert_eq!(report.repeated_entries, 0);
         assert_eq!(report.conflicting_entries, 0);
-        store
+        Ok(store)
+    }
+
+    pub(super) async fn reopen(dir: &TempDir, slot: usize) -> WalStore {
+        // A surviving file description (including one briefly inherited by a
+        // concurrently starting child before exec) still owns the writer lock.
+        // Reopen only after the kernel releases it. All other errors are final.
+        tokio::time::timeout(envoy::GENEROUS, async {
+            loop {
+                match Self::open(dir, slot) {
+                    Err(StoreError::Log(tatarus_wal::LogError::InUse)) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    result => return result.unwrap(),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("replica {slot} still holds its writer lock after shutdown"))
+    }
+
+    async fn append(&self, slot: usize, verified: VerifiedRecord) -> u64 {
+        let guard = self.stores[slot].clone().lock_owned().await;
+        // WalStore completes an in-flight append even after cancellation.
+        // Keep the slot guard until that work finishes, including when the
+        // quorum client stops waiting for this replica.
+        tokio::spawn(async move {
+            guard
+                .as_ref()
+                .unwrap()
+                .append(&verified)
+                .await
+                .unwrap()
+                .position
+        })
+        .await
+        .unwrap()
     }
     fn verify(&self, record: &WalRecord) -> VerifiedRecord {
         let verified = record
@@ -351,7 +388,11 @@ impl Replicas {
             assert_eq!(self.appends_attempted(), 0);
             let dir = TempDir::new().unwrap();
             let stores = (0..self.identities.len())
-                .map(|i| tokio::sync::Mutex::new(Some(DiskReplicas::open(&dir, i))))
+                .map(|i| {
+                    Arc::new(tokio::sync::Mutex::new(Some(
+                        DiskReplicas::open(&dir, i).unwrap(),
+                    )))
+                })
                 .collect();
             DiskReplicas {
                 roots: roots.clone(),
@@ -374,7 +415,7 @@ impl Replicas {
         for (slot, mutex) in disk.stores.iter().enumerate() {
             let mut guard = mutex.lock().await;
             drop(guard.take());
-            let store = DiskReplicas::open(&disk.dir, slot);
+            let store = DiskReplicas::reopen(&disk.dir, slot).await;
             let mut records = Vec::new();
             for position in 1..=store.last_position() {
                 let stored = store.get(position).await.unwrap().unwrap();
@@ -396,6 +437,7 @@ impl Replicas {
             sent: Mutex::new(0),
             disk: std::sync::OnceLock::new(),
             refuse_mints: std::sync::atomic::AtomicBool::new(false),
+            refused_outcomes: Mutex::new(vec![BTreeSet::new(); count]),
         })
     }
 
@@ -480,6 +522,26 @@ impl Replicas {
             .iter()
             .filter(|held| held.contains_key(digest))
             .count()
+    }
+
+    /// Wait until each unavailable replica has seen the signed outcome.
+    /// Repeated attempts must carry the same digest on every replica.
+    pub async fn refused_outcome(&self) -> Sha256Digest {
+        assert!(
+            envoy::eventually(|| {
+                self.refused_outcomes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|seen| !seen.is_empty())
+            })
+            .await
+        );
+        let seen = self.refused_outcomes.lock().unwrap();
+        let mut digests = seen.iter().flatten();
+        let first = *digests.next().unwrap();
+        assert!(digests.all(|digest| *digest == first));
+        first
     }
 
     /// Every record any replica holds, once, verified under `roots`.
@@ -624,15 +686,7 @@ impl Transport for Replicas {
                         ));
                     }
                     let position = if let Some(disk) = self.disk.get() {
-                        let verified = disk.verify(record);
-                        let guard = disk.stores[slot].lock().await;
-                        guard
-                            .as_ref()
-                            .unwrap()
-                            .append(&verified)
-                            .await
-                            .unwrap()
-                            .position
+                        disk.append(slot, disk.verify(record)).await
                     } else {
                         1
                     };
@@ -650,9 +704,14 @@ impl Transport for Replicas {
                         access_digest: tatarus_core::Sha256Digest::from_bytes([9; 32]),
                     })
                 }
-                Mode::Refuse => Err(TransportError::Refused(
-                    tatarus_core::Reason::RecordUnavailable,
-                )),
+                Mode::Refuse => {
+                    if record.kind() == StatementKind::DispatchOutcome {
+                        self.refused_outcomes.lock().unwrap()[slot].insert(record.digest());
+                    }
+                    Err(TransportError::Refused(
+                        tatarus_core::Reason::RecordUnavailable,
+                    ))
+                }
                 Mode::Silent => {
                     std::future::pending::<()>().await;
                     Err(TransportError::Deadline)

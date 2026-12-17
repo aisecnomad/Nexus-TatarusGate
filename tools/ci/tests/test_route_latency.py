@@ -61,6 +61,7 @@ class RouteLatencyTests(unittest.TestCase):
         self.assertEqual(run["gateway"]["p95_ns"], 8_000_000)
         self.assertEqual(run["p99_difference_ns"], 2_000_000)
         self.assertEqual(run["paired_delta"]["p99_ns"], 6_000_000)
+        self.assertEqual(run["paired_successes"], 3)
         self.assertEqual(report["runs"]["wal"]["p99_difference_ns"], -5_000_000)
         self.assertEqual(run["gateway"]["successes_per_second"], 300)
 
@@ -68,6 +69,7 @@ class RouteLatencyTests(unittest.TestCase):
         plan, capture = fixture()
         run = route_latency.compare(plan, capture, capture["plan_sha256"])["runs"]["mint"]
         arm = run["gateway"]
+        self.assertEqual(run["paired_successes"], 0)
         self.assertEqual(arm["p99_ns"], 14_000_000)
         self.assertEqual(arm["duration_ns"], 20_000_000)
         self.assertEqual(arm["attempts_per_second"], 150)

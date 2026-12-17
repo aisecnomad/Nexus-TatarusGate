@@ -17,6 +17,7 @@ cargo test --locked -p tatarus-extproc-server --test deployment_path --test toke
 cargo test --locked -p tatarus-extproc --test wal_intent -p tatarus-tokend --test extproc_exchange
 cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange
 cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact approved::an_approved_write_through_stock_envoy_commits_once
+cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome
 cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact live::devcontainer_relay_through_stock_envoy_with_mint_quorum_outage
 ```
 
@@ -39,6 +40,7 @@ Require a pass from each stock Envoy case. Check each observation separately.
 | Team-permitted write with no task grant or staged approval | Refusal before the intent or mint. |
 | Same team-permitted write with the signed backend commitment removed | HTTP 403. No further log append or mint. An ordinary read still succeeds. |
 | Approved additive write | One signed grant, matching intent, approval use and mint. The resource commits one note. An identical second call receives a client error and cannot add another note. |
+| Outcome log unavailable after the resource commits | Stock Envoy returns the operation ID and `x-tatarus-outcome-record: unrecorded`. Reopening the writer's journal delivers the original signed outcome to a restored quorum. The reopened resource still holds the single committed note. |
 | Unreadable reply after a write in the gRPC suite | The gateway records `Unknown`. The resource retains its original commit. |
 | Quarantined backend or `tools/list` | HTTP 403. No intent or exchange. |
 
@@ -56,6 +58,29 @@ compares them to the authenticated call. Only a quorum acknowledgement
 makes the matching exchange available. A second consumer, a changed
 subject or digest, or an attempt before that acknowledgement must leave
 the mint count unchanged.
+
+## Measure the loopback read pilot
+
+Set `TATARUS_ENVOY_BIN` as above and run this opt-in measurement on Linux.
+
+```sh
+cargo test --locked -p tatarus-extproc-server --test token_exchange -- \
+  --ignored --exact --nocapture live::measure_buffered_read_response_times
+```
+
+Each of 20 independent trials starts a fresh Envoy and pilot. The caller
+issues one warm-up and one timed read per condition, one at a time.
+First it checks the returned record on each HTTP 200. Then the inventory
+fixture returns HTTP 503 to the gateway, and the caller checks for HTTP 503 and
+zero additional backend reads. Each trial emits a JSON line with its HTTP
+statuses and elapsed nanoseconds from sending each prepared request through
+receiving its complete body. Retain the complete test log, executable digests,
+build profile, source revision and hardware details with each run.
+
+The test uses ephemeral identities, in-process replica transport and an
+in-memory backend. Its timings cover the entire governed loopback round trip.
+Measuring added latency on a deployment requires the [matched baseline and
+outage runs](measure-route-latency.md).
 
 ## Connector inventory
 
@@ -146,11 +171,12 @@ to provision the trusted decision versions and persistent resource journal.
 The stock Envoy test signs mint, intent and outcome records and requires
 disk append before acknowledgement. It waits for outstanding replicas to
 finish before closing and reopening the local WAL stores, then checks every
-acknowledged digest against a quorum. Replica
-transport and failure injection are in process. The backend journal is in
-memory. Keep traffic stopped if its state is lost. The rehearsal does not
-establish cross-restart business idempotency, live task issuance, budget
-recovery, a multi-zone quorum or independent deployment qualification.
+acknowledged digest against a quorum. Replica transport and failure injection
+are in process. The read uses an in-memory backend. In the write pilot, the
+connector closes its disk-backed store after the approved annotation. The test
+reopens that store without a seed, checks the original journal entry and its
+single visible note, and retracts the note. Live task issuance, recovery of
+the deployed gateway and independent reconciliation still need deployment runs.
 
 The Token Service signs the operation ID, final request digest and
 verified intent digest for each read and write. Compare the mint and
