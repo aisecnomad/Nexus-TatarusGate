@@ -99,6 +99,17 @@ class CrateStatus(unittest.TestCase):
         crates = cs.survey(self.root)
         self.assertEqual(crates["multi"]["binaries"], ["declared", "folder", "single"])
 
+    def test_a_declared_binary_at_src_main_is_counted_once_under_its_own_name(self):
+        _crate(self.root, "pkg", extra='[[bin]]\nname = "tool"\npath = "src/main.rs"', main=True)
+        self.assertEqual(cs.survey(self.root)["pkg"]["binaries"], ["tool"])
+
+    def test_a_library_built_to_be_loaded_elsewhere_ships(self):
+        _crate(self.root, "plugin", 'core = { workspace = true }', extra='[lib]\ncrate-type = ["cdylib"]')
+        _crate(self.root, "core")
+        crates = cs.survey(self.root)
+        self.assertEqual(crates["plugin"]["binaries"], ["libplugin (cdylib)"])
+        self.assertEqual(crates["core"]["linked_by"], ["libplugin (cdylib)"])
+
     def test_a_stale_page_fails_the_check_and_a_written_page_passes(self):
         _crate(self.root, "app", main=True)
         _write(self.root / cs.PAGE, "stale\n")

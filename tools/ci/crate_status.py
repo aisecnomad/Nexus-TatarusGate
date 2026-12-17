@@ -87,14 +87,22 @@ def _package_of(key: str, spec: Any, workspace_deps: dict[str, Any]) -> str:
 
 
 def _binaries(member: Path, doc: dict[str, Any], name: str) -> list[str]:
-    """The binaries cargo builds for a package: declared, `src/main.rs`, and `src/bin/*`."""
+    """What a package builds that ships: declared binaries, `src/main.rs`, `src/bin/*`, and a loadable library."""
     names: set[str] = set()
+    declared_paths: set[str] = set()
     for entry in doc.get("bin", []):
         if isinstance(entry, dict) and isinstance(entry.get("name"), str):
             names.add(entry["name"])
+            if isinstance(entry.get("path"), str):
+                declared_paths.add(Path(entry["path"]).as_posix())
+    # A library built to be loaded by another program ships as much as a binary does.
+    crate_types = doc.get("lib", {}).get("crate-type", [])
+    if any(kind in ("cdylib", "staticlib") for kind in crate_types):
+        names.add(f"lib{name} ({'/'.join(k for k in crate_types if k in ('cdylib', 'staticlib'))})")
     package = doc.get("package", {})
     if package.get("autobins", True) is not False:
-        if (member / "src" / "main.rs").is_file():
+        # `src/main.rs` named by a `[[bin]]` is that binary, not a second one.
+        if (member / "src" / "main.rs").is_file() and "src/main.rs" not in declared_paths:
             names.add(name)
         bin_dir = member / "src" / "bin"
         if bin_dir.is_dir():
