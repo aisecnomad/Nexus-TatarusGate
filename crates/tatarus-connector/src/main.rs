@@ -383,10 +383,14 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
             let mut failed = false;
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                let result = match client
-                    .keys(tokio::time::Instant::now() + Duration::from_millis(250))
-                    .await
-                {
+                let Some(deadline) =
+                    tokio::time::Instant::now().checked_add(Duration::from_millis(250))
+                else {
+                    eprintln!("tatarus-connector: key refresh deadline overflowed");
+                    failed = true;
+                    continue;
+                };
+                let result = match client.keys(deadline).await {
                     Ok(keys) => connector
                         .authorizer()
                         .refresh_working_certificates(keys.certificates, &service, clock.now())
@@ -471,9 +475,10 @@ async fn fetch_working_certificates(
     service: &SpiffeId,
     clock: &dyn Clock,
 ) -> Result<Vec<Envelope>> {
-    let response = client
-        .keys(tokio::time::Instant::now() + Duration::from_millis(250))
-        .await?;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_millis(250))
+        .context("working-certificate refresh deadline")?;
+    let response = client.keys(deadline).await?;
     Ok(verified_working_certificates(
         response.certificates,
         roots,
