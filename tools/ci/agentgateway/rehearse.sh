@@ -44,13 +44,14 @@ upstream=https://github.com/agentgateway/agentgateway.git
 fork=https://github.com/aisecnomad/agentgateway.git
 
 # Anonymous HTTPS fetch from a GitHub-hosted runner asks for a username when
-# checkout has persist-credentials: false. The workflow may set a read-only
-# token for this command only. It is not written into the candidate checkout,
-# and the steps that compile and test that tree do not receive it.
+# checkout has persist-credentials: false. Use an explicit read-only token
+# when a workflow sets one, otherwise the job's own GITHUB_TOKEN. The header
+# exists only for this command and is not written into the candidate checkout.
 git_fetch() {
-  if [[ -n ${FORK_FETCH_TOKEN:-} ]]; then
+  local token=${FORK_FETCH_TOKEN:-${GITHUB_TOKEN:-}}
+  if [[ -n $token ]]; then
     local basic
-    basic=$(printf 'x-access-token:%s' "$FORK_FETCH_TOKEN" | base64 -w0)
+    basic=$(printf 'x-access-token:%s' "$token" | base64 -w0)
     git -c "http.extraheader=AUTHORIZATION: basic ${basic}" "$@"
   else
     git "$@"

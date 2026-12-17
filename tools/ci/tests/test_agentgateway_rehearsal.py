@@ -28,6 +28,9 @@ class ForkRehearsal(unittest.TestCase):
             "GIT_COMMITTER_NAME": "Test",
             "GIT_COMMITTER_EMAIL": "test@example.invalid",
         }
+        # A developer or Actions token must not change the offline rehearsal.
+        self.env.pop("FORK_FETCH_TOKEN", None)
+        self.env.pop("GITHUB_TOKEN", None)
         self.upstream = self.root / "upstream"
         self.fork = self.root / "fork"
         self.git(self.root, "init", "-q", str(self.upstream))
@@ -80,15 +83,20 @@ class ForkRehearsal(unittest.TestCase):
                                str(self.root / "result"), mode], env=self.env, text=True, capture_output=True)
 
     def test_a_fetch_token_is_not_written_into_the_candidate_checkout(self):
-        token = "not-a-real-token"
-        self.env["FORK_FETCH_TOKEN"] = token
-        result = self.rehearse()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn(token, result.stdout)
-        self.assertNotIn(token, result.stderr)
-        config = (self.root / "result" / ".git" / "config").read_text(encoding="utf-8")
-        self.assertNotIn(token, config)
-        self.assertNotIn("extraheader", config)
+        for name in ("FORK_FETCH_TOKEN", "GITHUB_TOKEN"):
+            with self.subTest(name=name):
+                shutil.rmtree(self.root / "result", ignore_errors=True)
+                token = "not-a-real-token"
+                self.env.pop("FORK_FETCH_TOKEN", None)
+                self.env.pop("GITHUB_TOKEN", None)
+                self.env[name] = token
+                result = self.rehearse()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(token, result.stdout)
+                self.assertNotIn(token, result.stderr)
+                config = (self.root / "result" / ".git" / "config").read_text(encoding="utf-8")
+                self.assertNotIn(token, config)
+                self.assertNotIn("extraheader", config)
 
     def test_source_tree_is_replayed_and_both_remote_heads_are_preserved(self):
         fork_head = self.git(self.fork, "rev-parse", "HEAD")
