@@ -20,8 +20,8 @@ access and renewal of a token issued before payment protection was enabled.
   race detector and checks ten exact rollout, admission, discovery and route
   publication tests. The Go test binary has its own digest and makes
   no FIPS claim. Install the workflow's Go toolchain and a C compiler.
-  It inventories the 64 external tests and four
-  release measurements and emits no report.
+  It inventories the external tests and release measurements in the manifest.
+  Use the report option below to record their results.
 - Adding `--capability-report` requires the external cases to run in the
   same staged workspace and target directory. A missing target, fixture,
   failed or skipped case, changed executable or wrong ancestry prevents
@@ -66,7 +66,7 @@ python3 -B tools/ci/build_fips.py --target-dir "$out/build" \
 The Linux FIPS workflow provisions [pinned disposable fixtures](../../tools/ci/phase5-fixtures.sh)
 and saves a version 2 report after all checks pass. Inspect the result against
 the manifest. Require every row from 1 through 13, the separate governance
-group and exactly 64 external passes. Each named case must run once in
+group and one external pass for every required case in the manifest. Each named case must run once in
 the targeted pass. The runner rejects zero matches, duplicate or skipped tests,
 an ordinary library in place of a test binary and changed executable hashes.
 
@@ -75,7 +75,8 @@ discovery replay and budget, admission through the API server, watch-store
 authorisation and restore, and real recorded media conversion. Check
 the five durable exchange-proof cases, native PostgreSQL replay, SPIRE
 rotation and withdrawal, and SPIRE outage and recovery. Require all 15 stock
-Envoy wire cases, the signed read, annotation and outage case, grpc-go
+Envoy wire cases, concurrent listener discovery, the signed read, annotation,
+outage and post-commit outcome recovery, grpc-go
 interoperability, the relay read and mint outage, a network-isolated Docker
 workspace read, ten live taint checks and the token service nonce restart
 and session-loss check. Six of the live taint checks cover [protected recordings](protected-recordings.md).
@@ -88,7 +89,7 @@ supply an independent audit or establish a deployment result.
 
 ## Release measurements
 
-Hosted CI lists the four release-only measurements in
+Hosted CI lists the pending measurements in
 `release_measurements_pending`. It cannot establish timing on the reference
 hardware. On a dedicated, quiet reference worker, use the same fixtures
 and commit with a fresh target and report path.
@@ -101,9 +102,10 @@ python3 -B tools/ci/build_fips.py --target-dir "$out/build" --regression \
   --release-measurements --capability-report "$out/release-results.json"
 ```
 
-This uses the release test profile throughout. It requires the signing,
-paired exchange, hook-cost and Cedar latency tests to run, prints their measurements, and
-will only publish a report with an empty pending list after all four pass.
+This uses the release test profile throughout. It measures signing, paired exchange,
+hook cost, Cedar latency and buffered reads through stock Envoy with healthy and
+unavailable inventory. The runner prints the measurements and publishes a report
+with an empty pending list once every measurement passes.
 Keep the raw timings and reference worker configuration with the result.
 
 ## Interpreting a candidate
