@@ -1,0 +1,52 @@
+{
+  "candidate": null,
+  "claims": {
+    "deployed": 0,
+    "total": 10
+  },
+  "phase_gates": {
+    "0": {
+      "observed": 0,
+      "total": 5
+    },
+    "1": {
+      "observed": 0,
+      "total": 3
+    },
+    "2": {
+      "observed": 0,
+      "total": 6
+    },
+    "3a": {
+      "observed": 0,
+      "total": 4
+    },
+    "3b": {
+      "observed": 0,
+      "total": 5
+    },
+    "4": {
+      "observed": 0,
+      "total": 4
+    },
+    "5": {
+      "observed": 0,
+      "total": 6
+    }
+  },
+  "requirements": {
+    "total": 3889,
+    "full": 6,
+    "partial": 478,
+    "critical": 2757,
+    "critical_linked": 426,
+    "tests": 1058
+  },
+  "deferred_qualification": {
+    "decision": "https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7592365448",
+    "requirements": {
+      "RMP-112": "The Phase 4 exit record contains a regional failover whose measured recovery time and data loss are within the documented targets.",
+      "RMP-120": "The Phase 5 exit record contains a soak report covering four consecutive weeks, the records of the game days and the report of an outside red team."
+    }
+  }
+}
