@@ -130,6 +130,7 @@ fn baseline() -> StreamSettings {
 /// What the assembly saw, in the order it saw it.
 #[derive(Default)]
 struct Record {
+    binding_withdrawn: bool,
     order: Vec<&'static str>,
     engine_bodies: Vec<Vec<u8>>,
     intents: usize,
@@ -384,6 +385,9 @@ impl Assembly for Scenario {
     }
 
     fn binding(&self, _route: &RouteId) -> Option<ExchangeBinding> {
+        if self.log.lock().unwrap().binding_withdrawn {
+            return None;
+        }
         self.binding.clone()
     }
 
@@ -1162,6 +1166,14 @@ async fn refused_stream(
 ) -> (ProcessingResponse, Log) {
     let mut rig = Rig::start(scenario);
     let (claim, _) = rig.allowed().await;
+    refused_after_check(rig, claim, first).await
+}
+
+async fn refused_after_check(
+    rig: Rig,
+    claim: ClaimId,
+    first: &ProcessingRequest,
+) -> (ProcessingResponse, Log) {
     let mut wire = rig.connect(claim, first, Duration::from_secs(5));
     let answer = wire.answer().await.unwrap();
     // The first answer lets the body come, unless the headers alone refuse.
@@ -1298,9 +1310,12 @@ async fn observability_mode_turned_on_part_way_ends_the_stream() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_route_with_no_binding_is_refused_before_the_engine() {
-    let mut scenario = Scenario::new();
-    scenario.binding = None;
-    let (answer, log) = refused_stream(scenario, &first()).await;
+    // This case exercises a withdrawal after reservation. An initially
+    // missing binding is already refused by the Check, with no reservation.
+    let mut rig = Rig::start(Scenario::new());
+    let (claim, _) = rig.allowed().await;
+    rig.log.lock().unwrap().binding_withdrawn = true;
+    let (answer, log) = refused_after_check(rig, claim, &first()).await;
     assert_eq!(reason_of(&answer), "policy_error");
     asked_nobody(&log);
     assert_eq!(settled_once(&log).budget, Budget::Release(Reservation(7)));

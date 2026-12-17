@@ -69,8 +69,8 @@ use tatarus_net::{
 use tatarus_token_service::{
     AuthFlow, Confirmation, EdgeSession, ExchangeCaller, ExchangeRequest, Expectation,
     FederatedRootMintRequest, FeedError, FeedReport, ForwardedProof, IntentFeed, IssuerName,
-    MintError, MintedToken, PodBindingChange, PodBindingRecord, ProviderKind, RenewalRequest,
-    RevocationSet, RootMintRequest, SessionKey, TokenService, Withdrawn,
+    MintError, MintedToken, PodBindingChange, ProviderKind, RenewalRequest, RevocationSet,
+    RootMintRequest, SessionKey, TokenService, Withdrawn,
 };
 use tatarus_trust::TrustRoots;
 use tatarus_wal::wire::ReadResponse;
@@ -246,61 +246,55 @@ impl TokenEndpoint {
     /// Runs `f` on the service. A lock that a panic poisoned means the tree state may be torn:
     /// the endpoint refuses everything from then on, and the operator restarts the process.
     ///
-    /// A pod binding `f` changed is written after the service lock is dropped. The wait is
-    /// [`block_off_worker`], so it does not park a tokio worker and does not hold this mutex.
+    /// This helper never drains the journal. Only the writer that holds the gate can
+    /// change a binding and take its records, including on a refused exchange.
     fn with_service<T>(
         &self,
         f: impl FnOnce(&mut TokenService) -> T,
     ) -> Result<T, ServiceUnavailable> {
-        let mut guard: MutexGuard<'_, TokenService> =
-            self.service.lock().map_err(|_| ServiceUnavailable)?;
-        let done = f(&mut guard);
-        // A mint writes its own binding and withdraws on failure ([`TokenEndpoint::mint`]).
-        // What is left is a withdrawal that freed a pod. It is durable before this returns,
-        // but the service lock is not held while the disk is waited on.
-        let changes = guard.take_pod_binding_changes();
-        let live = if changes.is_empty() {
-            Vec::new()
-        } else {
-            guard.pod_binding_snapshot()
-        };
-        drop(guard);
-        if !changes.is_empty() {
-            self.sync_bindings(changes, &live);
-        }
-        Ok(done)
+        let mut guard = self.service.lock().map_err(|_| ServiceUnavailable)?;
+        Ok(f(&mut guard))
     }
 
-    /// Makes `changes` durable, then compacts when the log is past its bound.
-    ///
-    /// The service lock is not held. The journal gate is. On a timeout the release stays
-    /// deferred and recovery finishes it when the disk answers.
-    fn sync_bindings(&self, changes: Vec<PodBindingChange>, live: &[PodBindingRecord]) {
+    /// Both a mint and a withdrawal acquire the journal gate before mutating the
+    /// service. Hold it through the append and any replacement. Otherwise a delayed
+    /// release could overwrite the journal with a snapshot missing a newer mint.
+    fn persist_bindings(
+        &self,
+        _gate: &MutexGuard<'_, ()>,
+        changes: Vec<PodBindingChange>,
+    ) -> Result<(), WriteStop> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.bindings.commit(changes)?;
+        let live = self
+            .with_service(|service| service.pod_binding_snapshot())
+            .map_err(|_| WriteStop::Poisoned)?;
+        self.bindings.maybe_compact(&live)
+    }
+
+    fn withdraw(&self, token: &MintedToken) -> Result<Withdrawn, ServiceUnavailable> {
         block_off_worker(|| {
             let gate = self.bindings.lock_gate();
-            match self.bindings.commit(changes) {
-                Ok(()) => {
-                    if let Err(stop) = self.bindings.maybe_compact(live) {
-                        tracing::error!(
-                            ?stop,
-                            "pod binding journal compaction failed; mints are refused until restart"
-                        );
-                    }
-                }
+            let (done, changes) = self.with_service(|service| {
+                let done = service.withdraw(token, self.clock.now());
+                (done, service.take_pod_binding_changes())
+            })?;
+            match self.persist_bindings(&gate, changes) {
+                Ok(()) => {}
                 Err(WriteStop::TimedOut) => {
+                    // The release is in flight or deferred behind an earlier append.
                     drop(gate);
                     self.bindings.spawn_recovery();
-                    tracing::error!(
-                        "a pod binding change is still on its way to disk; mints are refused until it lands"
-                    );
+                    tracing::error!("pod binding release deferred until journal recovery");
                 }
                 Err(WriteStop::Poisoned) => {
-                    tracing::error!(
-                        "a pod binding change could not be made durable; mints are refused until restart"
-                    );
+                    tracing::error!("pod binding release failed; mints are refused until restart");
                 }
             }
-        });
+            Ok(done)
+        })
     }
 
     /// Hand a ticket from the host's approval verifier to the running
@@ -679,7 +673,7 @@ impl TokenEndpoint {
         trace: Option<TraceId>,
     ) -> Response<Full<Bytes>> {
         let done = self
-            .with_service(|service| service.withdraw(&minted.token, self.clock.now()))
+            .withdraw(&minted.token)
             .map_or("the service lock is poisoned", Withdrawn::describe);
         with_detail(
             refuse(reason, Stage::Dispatch, trace),
@@ -1107,64 +1101,45 @@ impl TokenEndpoint {
             self.bindings.spawn_recovery();
             return Err(Failure::Unrecorded);
         }
-        let (token, at, revocations, changes) = {
+        let (attempt, changes) = {
             let mut service = self.service.lock().map_err(|_| Failure::Unavailable)?;
             if self.bindings.has_failed() {
                 return Err(Failure::Unrecorded);
             }
-            let (token, at, revocations) = start_mint(
+            // An exchange or renewal can establish pod isolation before a later
+            // check refuses it. Drain those changes under the same gate too.
+            let attempt = start_mint(
                 &mut *service,
                 deadline,
                 self.revocation.as_ref(),
                 self.clock.as_ref(),
                 mint,
-            )?;
-            let changes = service.take_pod_binding_changes();
-            (token, at, revocations, changes)
+            );
+            (attempt, service.take_pod_binding_changes())
         };
-        if changes.is_empty() {
-            return Ok(Minted {
-                token,
-                at,
-                revocations,
-            });
-        }
-        match self.bindings.commit(changes) {
-            Ok(()) => {
-                let live = self
-                    .service
-                    .lock()
-                    .map_err(|_| Failure::Unavailable)?
-                    .pod_binding_snapshot();
-                if let Err(stop) = self.bindings.maybe_compact(&live) {
-                    tracing::error!(
-                        ?stop,
-                        "pod binding journal compaction failed; mints are refused until restart"
-                    );
+        if let Err(stop) = self.persist_bindings(&gate, changes) {
+            if let Ok((token, at, _)) = attempt {
+                let release = self
+                    .with_service(|service| {
+                        let _ = service.withdraw(&token, at);
+                        service.take_pod_binding_changes()
+                    })
+                    .map_err(|_| Failure::Unavailable)?;
+                if stop == WriteStop::TimedOut {
+                    self.bindings.defer(release);
                 }
-                Ok(Minted {
-                    token,
-                    at,
-                    revocations,
-                })
             }
-            Err(WriteStop::Poisoned) => {
-                let mut service = self.service.lock().map_err(|_| Failure::Unavailable)?;
-                let _ = service.withdraw(&token, at);
-                Err(Failure::Unrecorded)
-            }
-            Err(WriteStop::TimedOut) => {
-                let release = {
-                    let mut service = self.service.lock().map_err(|_| Failure::Unavailable)?;
-                    let _ = service.withdraw(&token, at);
-                    service.take_pod_binding_changes()
-                };
-                self.bindings.defer(release);
+            if stop == WriteStop::TimedOut {
                 drop(gate);
                 self.bindings.spawn_recovery();
-                Err(Failure::Unrecorded)
             }
+            return Err(Failure::Unrecorded);
         }
+        attempt.map(|(token, at, revocations)| Minted {
+            token,
+            at,
+            revocations,
+        })
     }
 }
 

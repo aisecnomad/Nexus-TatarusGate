@@ -126,6 +126,61 @@ async fn a_binding_released_by_a_withdrawal_is_released_after_a_restart() {
     assert_eq!(root_status(&second, 1).await, StatusCode::OK);
 }
 
+/// Withhold one root while the next mint holds the journal gate. The withdrawal
+/// compacts immediately, so a stale live set would be visible after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawing_a_root_during_another_mint_preserves_the_durable_binding() {
+    let world = start_with(|mut parts| {
+        parts.bindings = parts.bindings.with_compact_after(0);
+        TokenEndpoint::new(parts)
+    })
+    .await;
+    let log = &world.harness.log;
+    let (first_record, refuse_first) = log.hold_next();
+    let (withdrawn, withdrawal_done) = tokio::sync::oneshot::channel();
+    let first = async {
+        let status = root_status(&world, 1).await;
+        withdrawn.send(()).unwrap();
+        status
+    };
+    let second = async {
+        // The first bind is durable. Stop the second mint inside its revocation
+        // read, with the journal gate and the service mutex held.
+        first_record.await.unwrap();
+        let common::GateHandle { entered, release } = world.harness.revocation.hold_next();
+        let (second_record, accept_second) = log.hold_next();
+        let sequence = async {
+            tokio::task::spawn_blocking(move || entered.recv_timeout(common::PATIENCE))
+                .await
+                .unwrap()
+                .unwrap();
+            log.refuse.store(true, Ordering::SeqCst);
+            refuse_first.send(()).unwrap();
+            release.send(()).unwrap();
+
+            // Keep the second acknowledgement pending until the first release
+            // has been written and compacted. Only the first request is refused.
+            second_record.await.unwrap();
+            withdrawal_done.await.unwrap();
+            log.refuse.store(false, Ordering::SeqCst);
+            accept_second.send(()).unwrap();
+        };
+        tokio::join!(root_status(&world, 2), sequence).0
+    };
+    let (refused, admitted) =
+        tokio::time::timeout(common::PATIENCE, async { tokio::join!(first, second) })
+            .await
+            .unwrap();
+    assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(admitted, StatusCode::OK);
+
+    let disk = journal_as_on_disk(&world.harness);
+    let (restarted, records) = restarted_over(disk.path().join(POD_BINDINGS_DIR)).await;
+    assert_eq!(records, 1);
+    assert!(root_status(&restarted, 2).await.is_client_error());
+    assert_eq!(root_status(&restarted, 1).await, StatusCode::OK);
+}
+
 // ---- A disk that can be made to fail --------------------------------------------------------
 
 /// A disk whose sync fails while the first flag is set, and does not return while the second is.
@@ -215,11 +270,8 @@ async fn a_binding_that_cannot_be_written_withholds_the_token_and_every_later_on
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
-/// The disk stops answering while a binding is written: no error, no return. The wait is made
-/// with the service's lock held, so without a limit this one request would hold every other
-/// request, and the health check with them, for as long as the disk stayed silent. With the
-/// limit the token is withheld, the journal fails as it does on an error, and the health
-/// check answers that it has.
+/// Health checks stay responsive while a binding is written. A timeout withholds
+/// the mint and stops further mints until recovery finishes the pending records.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disk_that_stops_answering_fails_the_journal_and_does_not_hold_the_service() {
     let dir = TempDir::new().unwrap();

@@ -790,6 +790,19 @@ impl TokenService {
             .collect()
     }
 
+    /// Whether [`TokenService::take_pod_binding_changes`] would return anything.
+    ///
+    /// A host that writes the changes under a lock of its own asks this with the service
+    /// locked, and takes them only once it holds that lock too: changes taken first and
+    /// written later can be overtaken by a later change to the same pod, and a journal that
+    /// holds the two out of order contradicts itself.
+    #[must_use]
+    pub fn has_pod_binding_changes(&self) -> bool {
+        self.pod_binding_changes
+            .as_ref()
+            .is_some_and(|changes| !changes.is_empty())
+    }
+
     /// The changes to the pod bindings since the last call, oldest first. Empty unless
     /// [`TokenService::keep_pod_binding_changes`] was called.
     pub fn take_pod_binding_changes(&mut self) -> Vec<PodBindingChange> {
