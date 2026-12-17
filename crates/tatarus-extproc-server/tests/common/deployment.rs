@@ -289,11 +289,11 @@ fn entry(
     entry
 }
 
-/// The Token Service's entry catalog, signed by both reviewers.
-fn signed_catalog(roots: &TrustRoots, reviewers: [&SigningKey; 2]) -> SignedEntryCatalog {
+/// The Token Service entry catalog before its two-reviewer signature envelope.
+pub fn catalog_document() -> MinimalEntryCatalogDoc {
     let finance = Namespace::parse("finance").unwrap();
     let scopes = BTreeSet::from([scope("records:read"), scope("records:write")]);
-    let doc = MinimalEntryCatalogDoc {
+    MinimalEntryCatalogDoc {
         federation: Vec::new(),
         schema: MINIMAL_ENTRY_SCHEMA.to_owned(),
         version: 1,
@@ -338,11 +338,18 @@ fn signed_catalog(roots: &TrustRoots, reviewers: [&SigningKey; 2]) -> SignedEntr
             // additive write), so no scope covers a destructive tool and none
             // needs an approval at mint.
         }],
-    };
+    }
+}
+
+fn signed_catalog(
+    roots: &TrustRoots,
+    reviewers: [&SigningKey; 2],
+    now: UnixMillis,
+) -> SignedEntryCatalog {
     let [first, second] = reviewers;
     let signers: [&dyn Signer; 2] = [first, second];
-    let bytes = sign_minimal_entry_catalog(&doc, roots, &signers, 2, NOW).unwrap();
-    SignedEntryCatalog::load_from_bytes(&bytes, roots, 2, NOW).unwrap()
+    let bytes = sign_minimal_entry_catalog(&catalog_document(), roots, &signers, 2, now).unwrap();
+    SignedEntryCatalog::load_from_bytes(&bytes, roots, 2, now).unwrap()
 }
 
 /// A Token Service over the deployment's keys and catalog. Each one makes
@@ -352,14 +359,15 @@ fn token_service(
     km: &SoftwareKeyStore,
     roots: &TrustRoots,
     reviewers: [&SigningKey; 2],
+    now: UnixMillis,
 ) -> TokenService {
     TokenService::new(
         token_service_id(),
         issuer(),
         SignatureAlgorithm::Es256,
         km,
-        signed_catalog(roots, reviewers),
-        NOW,
+        signed_catalog(roots, reviewers, now),
+        now,
     )
     .unwrap()
 }
@@ -410,6 +418,7 @@ pub fn mint_credential(
 /// can mint credentials, revoke, and read the log back.
 pub struct World {
     _dir: TempDir,
+    pub now: UnixMillis,
     pub roots: TrustRoots,
     /// The trust-roots document the roots were loaded from.
     pub roots_bytes: Vec<u8>,
@@ -446,8 +455,15 @@ impl ToolInventory for FixtureInventory {
 
 impl World {
     pub fn new() -> Self {
+        Self::new_at(NOW)
+    }
+
+    /// Generate Registry, catalog and policy inputs at an explicit time.
+    /// The scripted WAL transport retains its fixed test clock; exporters create
+    /// their own current transport identities instead of using that harness.
+    pub fn new_at(now: UnixMillis) -> Self {
         let dir = TempDir::new().unwrap();
-        let clock = Arc::new(ManualClock::new(NOW));
+        let clock = Arc::new(ManualClock::new(now));
 
         // Trust roots: the platform's root keys and two Registry reviewers.
         let policy = AccessPolicy {
@@ -469,8 +485,8 @@ impl World {
             .map(|class| TrustRoot {
                 class,
                 key: km.root_public_key(class).unwrap(),
-                not_before: NOW,
-                not_after: NOW.plus(days_100),
+                not_before: now,
+                not_after: now.plus(days_100),
             })
             .collect();
         let reviewer_a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
@@ -480,7 +496,7 @@ impl World {
             key: key.public_key(),
             // The reviewers sign the Registry and the policy bundle.
             roles: BTreeSet::from([Role::RegistryReviewer, Role::PolicySigner]),
-            not_after: NOW.plus(days_100),
+            not_after: now.plus(days_100),
         };
         let doc = TrustRootsDocument {
             schema: TRUST_ROOTS_SCHEMA.to_owned(),
@@ -497,7 +513,7 @@ impl World {
         let roots = TrustRoots::load(&roots_bytes, &sha256(&roots_bytes)).unwrap();
 
         // The Token Service with its signed entry catalog.
-        let token_service = token_service(&km, &roots, [&reviewer_a, &reviewer_b]);
+        let token_service = token_service(&km, &roots, [&reviewer_a, &reviewer_b], now);
 
         // The revocation authority and a fresh replica of it.
         let journal = dir.path().join("kills");
@@ -515,7 +531,7 @@ impl World {
             signing_key_from_seed(&FRESHNESS_SEED).unwrap().public_key(),
         )
         .unwrap();
-        let now_ms = u64::try_from(NOW.0).unwrap();
+        let now_ms = u64::try_from(now.0).unwrap();
         replica
             .apply_heartbeat(
                 &authority.heartbeat(now_ms).unwrap(),
@@ -535,7 +551,7 @@ impl World {
                 &agent(),
                 Some(&pod(AGENT_POD)),
                 Duration::from_secs(3_600),
-                NOW,
+                now,
             )
             .unwrap();
         let agent_thumbprint = sha256(issued.certificate_der());
@@ -544,6 +560,7 @@ impl World {
 
         Self {
             _dir: dir,
+            now,
             connector_address: "records-connector.finance.svc.cluster.local:8443".to_owned(),
             inventory: Arc::new(FixtureInventory),
             roots,
@@ -572,7 +589,7 @@ impl World {
     pub fn registry_file(&self, rate: Option<u32>) -> RegistryFile {
         let finance = Namespace::parse("finance").unwrap();
         let image_digest = sha256(b"reviewed records connector");
-        let review_due_at = NOW.plus(super::HOUR);
+        let review_due_at = self.now.plus(super::HOUR);
         let mut backend = BackendEntry::new(
             BackendName::parse(CONNECTOR_NAME).unwrap(),
             finance.clone(),
@@ -699,12 +716,12 @@ impl World {
         }))
         .unwrap();
         route.rate_per_minute = rate;
-        let mut file = RegistryFile::new(self.registry_version, domain(), NOW)
+        let mut file = RegistryFile::new(self.registry_version, domain(), self.now)
             .with_backend(backend)
             .with_agent(agent_entry)
             .with_edge(edge_entry)
             .with_route(route);
-        file.generated_at = NOW;
+        file.generated_at = self.now;
         file
     }
 
@@ -716,7 +733,7 @@ impl World {
     fn load_registry(&self, file: &RegistryFile) -> Registry {
         let bytes = self.signed_registry(file);
         let guard = VersionGuard::open(&self._dir.path().join("registry-versions.json")).unwrap();
-        Registry::load(&bytes, &self.roots, &guard, NOW).unwrap()
+        Registry::load(&bytes, &self.roots, &guard, self.now).unwrap()
     }
 
     /// Re-sign and reload only the Registry while retaining the same
@@ -788,7 +805,7 @@ impl World {
         let dir = TempDir::new().unwrap();
         let guard = VersionGuard::open(&dir.path().join("versions.json")).unwrap();
         let registry =
-            Registry::load(&self.signed_registry(file), &self.roots, &guard, NOW).unwrap();
+            Registry::load(&self.signed_registry(file), &self.roots, &guard, self.now).unwrap();
         generate_policy_schema(&registry).unwrap()
     }
 
@@ -822,7 +839,7 @@ impl World {
             recorded_corpus: &[],
             roots: &self.roots,
             signers: &signers,
-            as_of: NOW,
+            as_of: self.now,
         })
         .unwrap();
         envelope
@@ -963,7 +980,12 @@ impl World {
     /// A second Token Service from the same keys and catalog, with a
     /// working key of its own: the one a test serves over mutual TLS.
     pub fn another_token_service(&self) -> TokenService {
-        token_service(&self.km, &self.roots, [&self.reviewer_a, &self.reviewer_b])
+        token_service(
+            &self.km,
+            &self.roots,
+            [&self.reviewer_a, &self.reviewer_b],
+            self.now,
+        )
     }
 
     /// The agent's own credential, as it presents it to the gateway.
@@ -991,7 +1013,7 @@ impl World {
         let record = authority.kill(kill).unwrap();
         let mut replica = self.replica.lock().unwrap();
         replica.apply_entry(&record).unwrap();
-        let now_ms = u64::try_from(NOW.0).unwrap().saturating_add(1_000);
+        let now_ms = u64::try_from(self.now.0).unwrap().saturating_add(1_000);
         replica
             .apply_heartbeat(
                 &authority.heartbeat(now_ms).unwrap(),

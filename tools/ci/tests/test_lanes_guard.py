@@ -40,6 +40,7 @@ class LaneMarkers(unittest.TestCase):
         # change to this mapping has to change this test too, where a reviewer sees it.
         self.assertEqual(lanes.LANES, {
             "cargo": ["Cargo.toml"],
+            "fuzz": ["fuzz/Cargo.toml"],
             "controller": ["controller/go.mod"],
             "reference": ["reference/tests", "tests/fixtures/contracts/symbiote-tool-pins"],
             "contracts": ["tests/fixtures/contracts", "tests/check_contracts.py"],
@@ -100,6 +101,15 @@ class LanesGuard(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertEqual(len(notices), 1)
         self.assertEqual(self.run_guard(base, head), 0)
+
+    def test_removing_the_fuzz_manifest_cannot_silently_skip_the_smoke_gate(self):
+        base = tree(self.root / "base", ["Cargo.toml", "fuzz/Cargo.toml"])
+        head = tree(self.root / "head", ["Cargo.toml"])
+        problems, notices = lanes_guard.compare(lanes_guard.inventory(base), lanes_guard.inventory(head))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("'fuzz'", problems[0])
+        self.assertEqual(notices, [])
+        self.assertEqual(self.run_guard(base, head), 1)
 
     def test_a_base_without_the_script_is_skipped_and_a_head_without_it_fails(self):
         base = self.root / "base"

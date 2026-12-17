@@ -7,10 +7,11 @@ use super::*;
 use common::deployment::{CONNECTOR_NAME, root_request};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use std::os::unix::fs::PermissionsExt;
 use tatarus_approval::{
-    ApprovalSubject, AssertionResponse, Ceremony, CodeMode, ExclusionContext, OwnerGrantTicket,
-    PreviewBinding, RelyingParty, SINGLE_APPROVER_TTL, Ticket, TicketProgress, TicketSpec,
-    verify_assertion,
+    ApprovalSubject, AssertionResponse, CodeMode, DisplayInput, ExclusionContext, OwnerGrantTicket,
+    PreviewBinding, RelyingParty, SINGLE_APPROVER_TTL, TicketProgress, TicketSpec,
+    verifier::Counters,
 };
 use tatarus_canon::{Value, canonical_bytes_of, from_serde_json, to_canonical_string};
 use tatarus_connector::tools::Tool;
@@ -21,6 +22,7 @@ use tatarus_core::{
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, b64url_encode, random::random_array, sha256};
 use tatarus_dispatch_record::{DispatchRecorder, RecorderConfig};
 use tatarus_exchange_proof::{ExchangeRequest, sign};
+use tatarus_extproc_server::approval_host::{ApprovalHost, DurableCounters};
 use tatarus_registry::{ApproverEntry, Credential, CredentialId, Registry, RegistryFile};
 use tatarus_trust::VersionGuard;
 use tatarus_wal::StatementKind;
@@ -32,8 +34,18 @@ mod recovery;
 #[path = "../../../tatarus-approval/tests/common/mod.rs"]
 mod webauthn;
 
+#[path = "approval_adapters.rs"]
+mod network_adapters;
+
 const RECORD: &str = "inv-2026-001";
 const WRITE: Tool = Tool::AnnotateRecord;
+
+fn private_dir() -> TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
 
 fn user() -> UserHandle {
     UserHandle::from_bytes([0x12; 8])
@@ -104,13 +116,21 @@ fn registry_file(world: &World, key: &SigningKey) -> RegistryFile {
 
 // The signed grant and the individual approval are distinct ceremonies. Both
 // must bind the same user, agent, transaction and exact argument values.
-fn authorize(
-    deployment: &Deployment<TokenServiceExchange>,
+#[allow(clippy::too_many_arguments)]
+async fn authorize(
+    deployment: Arc<Deployment<TokenServiceExchange>>,
+    endpoint: Arc<TokenEndpoint>,
+    clock: Arc<tatarus_core::ManualClock>,
+    ca: &DevCa,
+    source: Arc<IdentitySource>,
     root: &MintedToken,
     key: &SigningKey,
     arguments: Value,
     preview: Sha256Digest,
-) -> (Ticket, Sha256Digest) {
+    preview_summary: String,
+    body: Vec<u8>,
+    proof: String,
+) -> (Sha256Digest, Sha256Digest) {
     let loaded = deployment.trust();
     let registry = &loaded.registry;
     let entry = registry
@@ -160,7 +180,6 @@ fn authorize(
         )
         .unwrap();
     let grant_digest = grant.digest();
-    assert!(deployment.install_task_grant(grant));
 
     let hold = webauthn::self_hold("finance::approve-note", CodeMode::Compare);
     let rule = hold.rule.clone();
@@ -204,42 +223,174 @@ fn authorize(
         min_read_duration: Duration::ZERO,
         distinct_person_across_rules: true,
     };
+    // Both independent ceremonies use the same durable authenticator store.
+    let dir = private_dir();
+    let mut counters = DurableCounters::create(dir.path()).unwrap();
+    counters.enroll(&credential.credential_id).unwrap();
+    assert!(counters.advance(&credential.credential_id, 0, counter));
+    let mut adapters = network_adapters::Adapters::start(ca, source, clock.clone()).await;
+    let mut host = ApprovalHost::new(deployment, endpoint, rp.clone(), clock, counters);
     let exclusions = ExclusionContext::default();
-    let mut ticket = Ticket::register(spec, registry, &exclusions).unwrap();
-    let (challenge_id, _) = ticket.issue_challenge(&rule, NOW).unwrap();
+    let original_nonce = spec.subject.ticket_nonce;
+    let display = DisplayInput {
+        preview_summary: Some(preview_summary),
+        ..DisplayInput::default()
+    };
+    let mut changed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    changed["params"]["arguments"]["note"] = serde_json::json!("another note");
+    assert!(
+        host.register(
+            spec.clone(),
+            display.clone(),
+            grant.record().clone(),
+            canonical_bytes_of(&changed).unwrap(),
+            proof.clone(),
+            &exclusions,
+        )
+        .is_err(),
+        "a changed canonical call cannot enter the ceremony"
+    );
+    let mut weakened = spec.clone();
+    weakened.distinct_person_across_rules = false;
+    assert!(
+        host.register(
+            weakened,
+            display.clone(),
+            grant.record().clone(),
+            body.clone(),
+            proof.clone(),
+            &exclusions,
+        )
+        .is_err(),
+        "an adapter cannot relax separation of duties"
+    );
+    let registered = host
+        .register(
+            spec,
+            display,
+            grant.record().clone(),
+            body,
+            proof,
+            &exclusions,
+        )
+        .unwrap();
+    assert_ne!(registered.subject.ticket_nonce, original_nonce);
+    let authenticated = adapters
+        .authenticator
+        .authenticate(webauthn::ORIGIN, "opaque-browser-session")
+        .await
+        .unwrap();
+    let login = || authenticated.login();
+    let id = &registered.ticket_id;
+    let mut wrong_origin = login();
+    wrong_origin.origin = "https://agent.example";
+    assert!(
+        host.open(
+            id,
+            wrong_origin,
+            &exclusions,
+            &rule,
+            None,
+            &mut adapters.notifier
+        )
+        .is_err()
+    );
+    assert!(
+        host.open(
+            id,
+            login(),
+            &exclusions,
+            &rule,
+            None,
+            &mut adapters.notifier
+        )
+        .is_err()
+    );
+    adapters.confirm_delivery();
+    let open_login = adapters
+        .authenticator
+        .authenticate(webauthn::ORIGIN, "opaque-browser-session")
+        .await
+        .unwrap();
+    let page = host
+        .open(
+            id,
+            open_login.login(),
+            &exclusions,
+            &rule,
+            None,
+            &mut adapters.notifier,
+        )
+        .unwrap();
+    let h = registered.subject.digest().unwrap();
     let assertion = webauthn::build_es256_assertion(
         &rp,
         key,
-        &challenge_id,
-        ticket.h(),
+        &page.challenge_id,
+        &h,
         0x05,
         counter.checked_add(1).unwrap(),
     );
-    let verified = verify_assertion(
-        &rp,
-        entry,
-        credential,
-        counter,
-        &Ceremony {
-            challenge_id,
-            h: ticket.h(),
-            rule_id: &rule,
-        },
-        &AssertionResponse {
-            credential_id: credential.credential_id.as_str(),
-            authenticator_data: &assertion.auth_data,
-            client_data_json: &assertion.client_data_json,
-            signature: &assertion.signature_der,
-        },
-    )
-    .unwrap();
+    let response = AssertionResponse {
+        credential_id: credential.credential_id.as_str(),
+        authenticator_data: &assertion.auth_data,
+        client_data_json: &assertion.client_data_json,
+        signature: &assertion.signature_der,
+    };
+    let mut other_session = login();
+    other_session.session = sha256(b"another authenticated session");
+    assert!(
+        host.submit(
+            id,
+            other_session,
+            &exclusions,
+            page.challenge_id,
+            &response,
+            None,
+            None
+        )
+        .is_err()
+    );
+    let submit_login = adapters
+        .authenticator
+        .authenticate(webauthn::ORIGIN, "opaque-browser-session")
+        .await
+        .unwrap();
     assert_eq!(
-        ticket
-            .record_assertion(verified, None, None, registry, &exclusions, NOW)
-            .unwrap(),
+        host.submit(
+            id,
+            submit_login.login(),
+            &exclusions,
+            page.challenge_id,
+            &response,
+            None,
+            None
+        )
+        .unwrap(),
         TicketProgress::AllRulesApproved
     );
-    (ticket, grant_digest)
+    assert!(
+        host.submit(
+            id,
+            login(),
+            &exclusions,
+            page.challenge_id,
+            &response,
+            None,
+            None
+        )
+        .is_err(),
+        "a completed challenge cannot stage twice"
+    );
+    drop(host);
+    assert_eq!(
+        DurableCounters::open(dir.path())
+            .unwrap()
+            .current(&credential.credential_id),
+        counter.checked_add(1)
+    );
+    adapters.stop().await;
+    (h, grant_digest)
 }
 
 struct Pilot {
@@ -248,7 +399,7 @@ struct Pilot {
     source: Arc<IdentitySource>,
     workload: Arc<IdentitySource>,
     deployment: Arc<Deployment<TokenServiceExchange>>,
-    _tokens: TokenServiceProcess,
+    tokens: TokenServiceProcess,
     root: MintedToken,
     connector: Connector,
     store: SocketStore,
@@ -257,6 +408,7 @@ struct Pilot {
     grant: Sha256Digest,
     approval: Sha256Digest,
     _state: TempDir,
+    _grant_state: TempDir,
 }
 
 impl Pilot {
@@ -316,7 +468,7 @@ impl Pilot {
         let user_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
         let mut file = registry_file(&world, &user_key);
         configure(&mut file);
-        let dir = TempDir::new().unwrap();
+        let dir = private_dir();
         let guard = VersionGuard::open(&dir.path().join("versions.json")).unwrap();
         let registry =
             Registry::load(&world.signed_registry(&file), &world.roots, &guard, NOW).unwrap();
@@ -342,6 +494,8 @@ impl Pilot {
             notes: Vec::new(),
         };
         let preview = record.preview_digest().unwrap();
+        let preview_summary = String::from_utf8(canonical_bytes_of(&record).unwrap()).unwrap();
+        let grant_state = private_dir();
         let (store, port) = SocketStore::start(world.clock.clone(), record);
         let args = serde_json::json!({"record_id":RECORD, "note":"paid","idempotency_key":"k1"});
         let body = canonical_bytes_of(&serde_json::json!({
@@ -392,17 +546,13 @@ impl Pilot {
         };
         world.reload_registry(&deployment, &file);
         deployment.replace_engine(
-            World::engine(&deployment.trust().registry).with_record_check(Arc::new(Related)),
+            World::engine(&deployment.trust().registry)
+                .with_record_check(Arc::new(Related))
+                .with_grant_counter(Arc::new(tatarus_engine::GrantJournal::new(
+                    grant_state.path(),
+                ))),
         );
 
-        let (mut ticket, grant) = authorize(
-            &deployment,
-            &root,
-            &user_key,
-            from_serde_json(&args).unwrap(),
-            preview,
-        );
-        let approval = *ticket.h();
         let pkcs8 =
             PrivatePkcs8KeyDer::from_pem_slice(issued.private_key_pem().as_bytes()).unwrap();
         let key =
@@ -412,17 +562,28 @@ impl Pilot {
         let request =
             ExchangeRequest::new(&target, &http::Method::POST, &body, &root.compact_jws).unwrap();
         let proof = sign(&key, &leaf, &request, NOW).unwrap();
-        deployment
-            .stage_approved_write(&mut ticket, &ExclusionContext::default(), &body, proof)
-            .unwrap();
-        tokens.endpoint.hold_approval_ticket(ticket).unwrap();
+        let (approval, grant) = Box::pin(authorize(
+            deployment.clone(),
+            tokens.endpoint.clone(),
+            world.clock.clone(),
+            &ca,
+            source.clone(),
+            &root,
+            &user_key,
+            from_serde_json(&args).unwrap(),
+            preview,
+            preview_summary,
+            body.clone(),
+            proof,
+        ))
+        .await;
         Self {
             world,
             ca,
             source,
             workload,
             deployment,
-            _tokens: tokens,
+            tokens,
             root,
             connector,
             store,
@@ -431,6 +592,7 @@ impl Pilot {
             grant,
             approval,
             _state: dir,
+            _grant_state: grant_state,
         }
     }
 }
@@ -577,8 +739,17 @@ pub(super) async fn run(unreadable: bool) {
     assert_eq!(replay["result"]["structuredContent"]["replayed"], true);
     assert_eq!(pilot.store.data.journal().len(), 1);
     harness.stop().await;
+    // After a success or an ambiguous reply, reopen the actual resource
+    // without its live handler and check the operation and its single effect.
+    drop(pilot.connector);
+    pilot.tokens.stop().await;
     let files = pilot.store.stop().await;
-    assert_eq!(files.reopen().journal(), vec![commit]);
+    let reopened = files.reopen();
+    assert_eq!(
+        reopened.commit(&intent.operation_id).as_ref(),
+        Some(&commit)
+    );
+    assert_eq!(reopened.journal(), vec![commit]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -620,6 +791,7 @@ async fn an_unrecorded_write_is_recovered_without_a_second_effect() {
     drop(envoy);
     harness.stop().await;
     drop(pilot.connector);
+    pilot.tokens.stop().await;
     let files = pilot.store.stop().await;
     pilot.recovery.unwrap().recover(world, before).await;
     assert_eq!(files.reopen().journal(), commits);
@@ -713,7 +885,7 @@ enum WriteCase {
 }
 
 async fn run_write_pilot(scenario: WriteCase) {
-    let dir = TempDir::new().unwrap();
+    let dir = private_dir();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let outage = matches!(scenario, WriteCase::OutcomeUnavailable { .. });
@@ -794,7 +966,13 @@ async fn run_write_pilot(scenario: WriteCase) {
         |settings| settings,
     )
     .await;
-    let (envoy, destination) = live::start(dir.path(), harness.addr.port(), port).await;
+    let (envoy, destination) = live::start(
+        dir.path(),
+        harness.addr.port(),
+        port,
+        pilot.workload.clone(),
+    )
+    .await;
     let client = tatarus_net::Client::new(pilot.workload);
     let call = || request(&pilot.body, &pilot.root.compact_jws);
     if scenario == WriteCase::WalUnavailable {
@@ -843,9 +1021,11 @@ async fn run_write_pilot(scenario: WriteCase) {
             assert_eq!(records.outcomes.len(), 1);
             assert_eq!(records.outcomes[0].statement().outcome, Outcome::Unknown);
         }
+        drop(envoy);
         harness.stop().await;
         stop.send(()).unwrap();
         serving.await.unwrap();
+        pilot.tokens.stop().await;
         assert!(pilot.store.stop().await.reopen().journal().is_empty());
         if scenario != WriteCase::WalUnavailable {
             world.replicas.verify_recovery(2).await;
@@ -871,6 +1051,7 @@ async fn run_write_pilot(scenario: WriteCase) {
     harness.stop().await;
     stop.send(()).unwrap();
     serving.await.unwrap();
+    pilot.tokens.stop().await;
     if let Some(trial) = pilot.recovery {
         trial.recover(world, *outage_start.get().unwrap()).await;
     }

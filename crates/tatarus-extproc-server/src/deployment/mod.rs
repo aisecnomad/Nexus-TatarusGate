@@ -23,13 +23,18 @@
 //! - Taint: no taint evidence reaches the gateway, so every call is
 //!   evaluated with [`tatarus_core::TaintView::Unknown`], which the Engine treats as fully
 //!   tainted. Policies that require an untainted tree deny.
-//! - Approvals: there is no Approval Verifier, so no call carries approved
-//!   rules and a policy hold is refused rather than paused.
+//! - Approvals: a trusted embedding host can use
+//!   [`Deployment::install_task_grant`] and [`Deployment::stage_approved_write`]
+//!   for the exact approved additive request. The Token Service must hold
+//!   the matching redeemable ticket. The standalone executable exposes no
+//!   staging API; an unstaged policy hold is refused rather than paused.
 //! - Zones: argument zones are derived against an empty literal index, so
 //!   `arg_zones` carries no entries and policies that need one deny.
-//! - Token exchange: a call to a tool on a plain backend that is not
-//!   high-impact is exchanged at the Token Service; every other call is
-//!   refused at gate 7. See [`TokenServiceExchange`].
+//! - Token exchange: [`TokenServiceExchange`] supports plain-backend reads
+//!   and the approved additive profile; it refuses high-impact classes,
+//!   agent delegations and tools without a registered scope. An embedding
+//!   host can select another [`ExchangeSource`], such as [`VaultBrokerExchange`];
+//!   its behavior requires separate qualification.
 
 mod authority;
 mod exchange;
@@ -370,6 +375,35 @@ impl<X: ExchangeSource> Deployment<X> {
             Ok(mut guard) => *guard = next,
             Err(poisoned) => *poisoned.into_inner() = next,
         }
+        Ok(())
+    }
+
+    /// Refreshes only the token keys, verified against the roots held under the
+    /// same lock. A concurrent signed Registry reload cannot be rolled back by
+    /// a delayed key response. The Engine and all replay/budget state survive.
+    ///
+    /// # Errors
+    /// Refuses a set without a current certificate for this Token Service.
+    pub fn refresh_working_certificates(
+        &self,
+        certificates: Vec<Envelope>,
+    ) -> Result<(), tatarus_token_api::WorkingKeysError> {
+        let mut current = self
+            .shared
+            .trust
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let certificates = tatarus_token_api::verified_working_certificates(
+            certificates,
+            &current.roots,
+            &self.shared.config.token_service,
+            self.shared.clock.now(),
+        )?;
+        *current = Arc::new(TrustState {
+            registry: current.registry.clone(),
+            roots: current.roots.clone(),
+            working_certificates: certificates,
+        });
         Ok(())
     }
 

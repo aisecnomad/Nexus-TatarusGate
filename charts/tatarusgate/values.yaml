@@ -1,0 +1,99 @@
+# No credentials, generated identities, mutable image tags, or implicit bootstrap.
+# Supply independently enrolled, signed inputs and image digests before rendering.
+suspend: true
+bootstrap:
+  enabled: false
+images:
+  # Alpine 3.25.0; helper only. Runtime service images contain no shell.
+  init: {repository: docker.io/library/alpine, digest: 'sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc'}
+  extproc: {repository: '', digest: ''}
+  connector: {repository: '', digest: ''}
+  tokend: {repository: '', digest: ''}
+  wald: {repository: '', digest: ''}
+  ctl: {repository: '', digest: ''}
+  envoy: {repository: '', digest: ''}
+imagePullSecrets: []
+trust:
+  domain: ''
+  rootsSha256: ''
+  issuer: ''
+  tokenService: ''
+  gateway: ''
+  envoy: ''
+  connector: ''
+  revocation: ''
+  cluster: ''
+gateway:
+  # Only disposable test deployments may explicitly disable the service adapters.
+  evaluationAdapters: false
+  existingSecret: ''
+  envoyIdentitySecret: ''
+  route: ''
+  agentIdentities: []
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: '1', memory: 512Mi}
+  envoyResources:
+    requests: {cpu: 100m, memory: 64Mi}
+    limits: {cpu: '1', memory: 256Mi}
+connector:
+  existingSecret: ''
+  backendCredentialSecret: ''
+  backendSeedSecret: ''
+  resource: ''
+  resources:
+    requests: {cpu: 100m, memory: 64Mi}
+    limits: {cpu: '1', memory: 256Mi}
+  backendResources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: '1', memory: 256Mi}
+tokend:
+  existingSecret: ''
+  keyStoreSecret: ''
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: '1', memory: 512Mi}
+revocation:
+  existingSecret: ''
+  resources:
+    requests: {cpu: 100m, memory: 64Mi}
+    limits: {cpu: '1', memory: 256Mi}
+wal:
+  # Use the version and SHA-256 of the signed access payload, not its envelope.
+  accessVersion: ''
+  accessSha256: ''
+  replicas:
+    - {name: wal-0, existingSecret: '', identity: ''}
+    - {name: wal-1, existingSecret: '', identity: ''}
+    - {name: wal-2, existingSecret: '', identity: ''}
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: '1', memory: 256Mi}
+persistence:
+  storageClass: ''
+  size: 2Gi
+  accessMode: ReadWriteOncePod
+network:
+  # Dedicated agent namespace, selected by immutable namespace name. The chart
+  # installs a default-deny egress policy there for these agent labels.
+  agentNamespace: ''
+  agentPodLabels: {app.kubernetes.io/name: tatarus-agent}
+  dnsNamespace: kube-system
+  dnsPodLabels: {k8s-app: kube-dns}
+  # Optional external PostgreSQL proof-replay writer. No broad CIDR egress.
+  postgres:
+    enabled: false
+    namespace: ''
+    podLabels: {}
+    port: 5432
+  # Trusted edge root-mint caller; never select the model-agent namespace.
+  tokenInitiator:
+    enabled: false
+    namespace: ''
+    podLabels: {}
+  # Independent audit reader in a separately administered namespace.
+  auditReader:
+    enabled: false
+    namespace: ''
+    podLabels: {}
+terminationGracePeriodSeconds: 30

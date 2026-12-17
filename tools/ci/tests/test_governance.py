@@ -941,6 +941,7 @@ CONTROLLER = (
 # The lane each job runs for. The aggregate accepts a skipped job, so a lane job runs exactly
 # when inventory reports its lane, and the three repository-wide jobs always run.
 LANE_OF_JOB = {
+    "fuzz-smoke": "fuzz",
     "reference": "reference", "rust": "cargo", "deny": "cargo", "msrv": "cargo", "controller": "controller",
     "contracts": "contracts", "conformance": "conformance", "traceability": "traceability", "sidecar": "sidecar",
 }
@@ -966,6 +967,7 @@ class TheGatesRunWhole(unittest.TestCase):
         expected = {name: [f"if: needs.inventory.outputs.has_{lane} == 'true'"] for name, lane in LANE_OF_JOB.items()}
         expected.update({"inventory": [], "workflows": [], "secrets": [], "middleware": [], "verified-ci": ["if: always()"]})
         expected["fork"] = ["if: needs.inventory.outputs.fork_mode != 'skip'"]
+        expected["engineering-distribution"] = ["if: needs.inventory.outputs.distribution_mode != 'skip'"]
         self.assertEqual(conditions, expected)
 
     def test_sidecar_lane_calls_the_api_and_packet_rehearsal(self):

@@ -3,6 +3,8 @@
 This in-process adapter joins [ADR 0012](../adr/0012-human-approval.md) to exchange.
 It does not start a signing origin or authenticate HTTP requests.
 
+## Let the Token Service own the ceremony
+
 1. Load the signed catalog, Registry and live exclusion facts into the Token
    Service. Configure protected payment routes, then call
    `with_approval_origin` once with the dedicated HTTPS origin and exact
@@ -44,3 +46,193 @@ cargo test --locked -p tatarus-token-service --test approval_redemption
 These tests use real signed registries, WebAuthn assertions and token mints.
 The notifier and counter store are test fixtures. Qualify origin isolation,
 independent delivery, counter durability and recovery separately.
+
+## Embed the trusted processor approval host
+
+[`ApprovalHost`](../../crates/tatarus-extproc-server/src/approval_host/mod.rs)
+is a reusable adapter for an application that embeds the processor and
+Token Service together. It performs the human ceremony with the existing
+WebAuthn verifier, installs the verified task grant, stages the exact
+request and hands the same opaque approved ticket to the Token Service.
+It supports the pilot's additive, low-impact, preview-bound operation.
+It exposes no HTTP endpoint, browser login, independent notification
+service or serialized approved-ticket format.
+
+Choose the owner of the ceremony explicitly. This adapter hands an
+in-process ticket to `TokenEndpoint::hold_approval_ticket`; a Token
+Service configured with `with_approval_origin` owns its own ceremony and
+refuses that import. Do not combine the two flows or relax the refusal.
+The independently configured Token Service must still hold the current
+signed approver Registry and live exclusion facts.
+
+Provision the host's two different counter authorities before admitting
+work. The WebAuthn authenticator counter detects reuse or a cloned
+credential. The Engine's task-grant counter charges calls and cumulative
+amounts. One does not substitute for the other.
+
+- `approval_host::DurableCounters` stores authenticator counters on a
+  private local filesystem with working exclusive locks and `fsync`.
+  Explicitly `create` its new store and `enroll` each reviewed credential
+  once. Normal startup uses `open`, which refuses missing, corrupt,
+  unsafe, busy or oversized state; exhausted capacity refuses further
+  updates. Never fall back to `create` after an open
+  failure. Retain the store and backups against rollback.
+- Configure the Engine with a real `RecordCheck` and durable
+  `GrantCounter`. A single-host application can use
+  `tatarus_engine::GrantJournal`; multiple hosts require a shared
+  transactional authority. The authenticator counter store also supports
+  processes sharing one local filesystem, not independent hosts or a
+  network filesystem.
+
+An embedding's startup and registration flow has this shape. The named
+inputs below are trusted application objects; they are not deserialized
+from the browser or MCP request as authority.
+
+```rust
+use tatarus_extproc_server::approval_host::{ApprovalHost, DurableCounters};
+
+let counters = DurableCounters::open(counter_directory)?;
+let mut host = ApprovalHost::new(deployment, endpoint, relying_party, clock, counters);
+let registered = host.register(
+    ticket_spec,
+    display_metadata,
+    signed_task_grant,
+    canonical_request_body,
+    agent_proof,
+    &live_exclusions,
+)?;
+```
+
+Keep the returned subject and its newly generated nonce private to the
+trusted application. `register` checks the signed grant, current
+Registry, exact canonical body, tool and destination, preview enforcement,
+expiry and tenant. It bounds pending ceremonies to 128, bodies to 64 KiB
+and agent proofs to 16 KiB. It accepts neither an approved-rule boolean
+nor an imported serialized ticket.
+
+For this synchronous buffered path, registration refuses an asynchronous
+ticket lifetime, a request to let one person approve multiple rules, or
+more than the kernel's three wrong-code attempts. It retains at least a
+three-second reading threshold for the verifier's fast-decision flag;
+this is not an artificial delay before dispatch.
+
+For every signing-page action, the application independently authenticates
+the human and derives a fresh `Login` with the exact origin and session.
+Refresh exclusion facts as well. Invoke `host.open` with those facts,
+the requested rule, applicable entry-code key and a separately authenticated
+`Notifier`. Only confirmed delivery opens the page. `host.submit` checks
+the real assertion, session and challenge, advances the durable
+authenticator counter, and transfers authority only after every required
+rule is approved. `host.deny` drops the pending ceremony. None of these
+operations retries the business effect.
+
+Pending ceremonies are process-local and become unavailable after restart
+or a Registry change. Start them again through policy and fresh human
+signatures. Retain authenticator counters, task-grant counters, backend
+spent approvals and journal state. Do not restore an old counter journal
+to make an assertion succeed. A failed storage operation fences that
+counter-store instance; investigate and reopen verified state.
+
+The [approved-write integration tests](../../crates/tatarus-extproc-server/tests/token_exchange/approved.rs)
+exercise this host with real WebAuthn assertions, wrong-origin and
+wrong-session refusals, failed notification and durable counter recovery.
+The network adapters contact separately authenticated loopback TLS peer
+fixtures; those fixtures do not establish real IdP authentication or delivery.
+A deployment must supply and qualify the peer services, origin isolation,
+relationship lookup and counter recovery. The standalone processor and Helm chart do
+not expose this host as a network approval service.
+
+Reproduce the engineering exercise from the repository root with the pinned
+Rust toolchain and native build prerequisites:
+
+```sh
+cargo test --locked -p tatarus-extproc-server \
+  --test approval_adapters --test approval_counters --test token_exchange
+```
+
+Then obtain and verify the pinned stock Envoy executable using the
+[read and approved-write rehearsal guide](qualify-the-read-pilot.md), set
+`TATARUS_ENVOY_BIN` to its absolute path, and run the exact ignored case:
+
+```sh
+cargo test --locked -p tatarus-extproc-server --test token_exchange -- \
+  --ignored --exact approved::an_approved_write_through_stock_envoy_commits_once
+```
+
+Stock Envoy is an actual separate process. The approval host, Token Service
+endpoint and IdP/delivery fixture servers are embedded in the test program;
+their separate generated mTLS identities do not establish independent
+process or administrative custody. The backend snapshot and authenticator
+counters use real private local files. Qualify external providers, durable
+deployment storage and a standalone signing application separately.
+
+## Connect independent session and notification services
+
+The [mTLS adapters](../../crates/tatarus-extproc-server/src/approval_host/adapters.rs)
+provide concrete network clients for the embedding. They do not implement
+an identity provider, browser session login or message delivery service.
+Configure `ApprovalAdaptersConfig` with a `session` and a `notifier`.
+The paired builder refuses the same SPIFFE identity for both roles;
+different identities alone do not establish administrative independence.
+
+Each peer has an operator-pinned `host`, `port`, exact `identity` and
+`timeout_ms` between 1 and 1,000. The session configuration also carries
+the sole `tenant`, isolated HTTPS `origin`, exact `rp_id` host, and
+`max_session_ttl_ms` between 1 and 86,400,000. Keep the client workload
+identity and trust bundle under the host's custody. The adapters verify
+the exact peer over mutual TLS, use fixed request paths and never follow
+redirects.
+
+The application should use `SessionAuthenticator::authenticate_headers`
+on each signing-page action. It requires one actual `Origin` header;
+missing, duplicate, non-UTF-8 or foreign origins fail before any IdP
+request. Supply the opaque session from the authenticated application's
+session boundary, never a browser-provided `Login` object. For example:
+
+```rust
+let (sessions, mut notifier) = adapters_config.build(client, clock)?;
+let authenticated = sessions
+    .authenticate_headers(request.headers(), opaque_session)
+    .await?;
+// Use authenticated.login() for this action's host.open/submit/deny call.
+// Pass notifier to host.open; authenticate again for the next action.
+```
+
+The session bridge receives `POST /v1/approval/session/introspect` with
+schema `tatarus.approval.session-request.v1`, a fresh `nonce`, the exact
+`origin` and opaque `session`. Its strict JSON reply has schema
+`tatarus.approval.session.v1`, the same nonce, `active`, `origin`, `tenant`,
+`person`, `session_sha256` and `expires_at`. The bridge must validate the
+session against the real provider. The adapter refuses an inactive,
+expired, overlong or mismatched response; only its private
+`AuthenticatedLogin` object exposes the verified facts to the host.
+
+`RemoteNotifier` sends `POST /v1/approval/notices/deliver` with schema
+`tatarus.approval.notice-request.v1`, the sanitized `notice`, and exact
+`delivery` fields: `tenant`, `recipient`, `ticket`, `h`, `rule` and a
+base64url `nonce`. The separate service resolves the directory recipient
+and confirms actual delivery. Its strict reply has schema
+`tatarus.approval.delivery.v1`, status `delivered`, the identical delivery
+object and `delivered_at`. A queue acknowledgement is not delivery.
+The approval kernel separately checks that the delivery time is valid
+for the ceremony.
+
+Both protocols require HTTP 200 with one `application/json` content type
+and no content encoding. They reject unknown reply fields and responses
+over 32 KiB. The notifier has a bounded worker queue and one deadline
+covering queueing, TLS and response consumption. An unavailable peer,
+timeout, mismatched delivery or full queue returns no confirmation; there
+is no retry, permissive fallback or cached authorization. Keep sessions,
+assertions, entry codes and response bodies out of logs.
+
+`RemoteNotifier` implements a synchronous port and can block its caller
+for that configured deadline, up to one second. An async HTTP embedding
+must run the mutable ceremony on a bounded blocking worker or dedicated
+service thread instead of the Tokio reactor. The notifier's internal
+runtime prevents nested-runtime panics; it does not make `host.open`
+nonblocking. Limit host concurrency and queueing explicitly.
+
+The [adapter tests](../../crates/tatarus-extproc-server/tests/approval_adapters.rs)
+use actual loopback mutual TLS to exercise these boundaries. Deploying
+the trusted peer services, authenticating their real provider/delivery
+backends and qualifying their independence remain operator responsibilities.

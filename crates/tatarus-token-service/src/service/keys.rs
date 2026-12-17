@@ -33,7 +33,8 @@ impl TokenService {
     /// # Errors
     /// Returns [`MintError`] if `alg != Es256`, if key generation or Key-Manager certification
     /// fails, or if verifiers would be handed more certificates than they pin
-    /// ([`MAX_PINNED_KEYS`]). A refused rotation changes nothing.
+    /// ([`MAX_PINNED_KEYS`]). A refused rotation never replaces the active key.
+    /// Expired superseded certificates may still be pruned first.
     pub fn rotate_working_key(
         &mut self,
         alg: SignatureAlgorithm,

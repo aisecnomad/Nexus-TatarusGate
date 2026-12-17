@@ -51,6 +51,7 @@
 //! [`Ports`]: tatarus_pep::Ports
 //! [`Gateway`]: crate::gateway::Gateway
 
+pub mod approval_host;
 pub mod deployment;
 pub mod feed;
 pub mod files;

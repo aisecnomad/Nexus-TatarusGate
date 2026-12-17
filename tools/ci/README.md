@@ -7,7 +7,7 @@ Branch protection for `main` requires the **Verified CI** aggregate job in [`ver
 | Job | Runs | What it proves |
 | --- | --- | --- |
 | `inventory` | always | no tracked Cargo output anywhere (`check_tracked_output.py`); which lanes have code in this tree (`lanes.py`); on a pull request, no lane that exists on the base commit is switched off by the change (`lanes_guard.py`, run against a checkout of the base) |
-| `workflows` | always | every action pinned by commit SHA, read-only token, `persist-credentials: false` (`check_action_pins.py`); zizmor audit of every workflow; the checkers' own tests, which include that `docs/kernel/crate-status.md` (which crates a binary links) is current (`crate_status.py`) |
+| `workflows` | always | Action pins with the SLSA builder release-tag exception described under [Release gate](#release-gate), a read-only default token and `persist-credentials: false` (`check_action_pins.py`). Zizmor audits the workflows. The checker tests include verifying the binary linkage table in `docs/kernel/crate-status.md` with `crate_status.py`. |
 | `secrets` | always | gitleaks over every commit reachable from the checked-out ref (the PR merge commit, or `main`), binary fetched at a pinned version and SHA-256 |
 | `reference` | when `reference/tests` exists | the Python reference gateway tests; OAuth discovery on the pinned agentgateway release (binary fetched by `fetch_agentgateway.sh` at a pinned version and SHA-256); the local drill, and its exported receipt chain authenticated by Nexus-Symbiote at a pinned commit, and the shared tool-pin contract replayed through it, when those scripts exist |
 | `rust` | when a root `Cargo.toml` exists | fmt, clippy `-D warnings`, tests, build, rustdoc with warnings denied, licence review, cargo-deny when `deny.toml` exists |
@@ -18,9 +18,12 @@ Branch protection for `main` requires the **Verified CI** aggregate job in [`ver
 | `msrv` | when a root `Cargo.toml` exists | the workspace checks (`cargo check --workspace --all-targets --locked`) on the `rust-version` the root `Cargo.toml` declares, which must be present |
 | `traceability` | when `docs/traceability/requirements` or `tools/traceability` exists | the requirements register validates; `coverage.md` is current; the tools' own tests. PyYAML from `requirements-traceability.txt` (hash-locked). The evidence check, which asks cargo to list each named test, runs in the `rust` lane after the test build |
 | `fork` | when `tools/ci/agentgateway` exists | replays `tools/ci/agentgateway/compatibility.patch` cleanly onto the pinned `agentgateway` base (`rehearse.sh`) and verifies the patched workspace |
+| `fuzz-smoke` | when `fuzz/Cargo.toml` exists | invokes the reusable [fuzz workflow](../../.github/workflows/fuzz.yml) for 10 seconds per target across six parse targets, using its pinned nightly toolchain, cargo-fuzz version and resource limits; the aggregate requires success |
 | `verified-ci` | always | the three repository-wide jobs succeeded and no lane failed (a lane may only be skipped because its directory is absent) |
 
 Also runs weekly (Monday 05:23 UTC) for cargo-deny advisories.
+
+The separate fuzz workflow retains its 60-second PR and 300-second weekly budgets per target. See the [fuzz guide](../../fuzz/README.md) for running or extending a campaign.
 
 `rust-workspace.yml` and `supply-chain.yml` are retired — every gate they held now runs here:
 
@@ -42,7 +45,7 @@ The `deny` job replaces `EmbarkStudios/cargo-deny-action` — that action's Dock
 
 ## Adding or changing a lane
 
-Each lane belongs to the workstream that owns its directory. Pin every action by full commit SHA with a trailing tag comment; `check_action_pins.py` enforces this. Add required jobs here so a workflow path filter cannot leave the check pending. Retire a lane by deleting its `lanes.py` entry in the same PR that removes its directory. Removing only its marker fails `lanes_guard.py`.
+Each lane belongs to the workstream that owns its directory. Pin remote actions by full commit SHA and add a trailing release-tag comment for reviewers; `check_action_pins.py` enforces the SHA and warns when the comment is absent. Container actions require a full `sha256` digest, and repository-local actions use their checked-out source. The reviewed SLSA reusable builders require a `vX.Y.Z` release tag for their verified builder identity; see [Release gate](#release-gate). Add required jobs here so a workflow path filter cannot leave the check pending. Retire a lane by deleting its `lanes.py` entry in the same PR that removes its directory. Removing only its marker fails `lanes_guard.py`.
 
 Runs on `main` have their own concurrency group (never cancelled by the next merge). Branch runs are superseded by the next push.
 

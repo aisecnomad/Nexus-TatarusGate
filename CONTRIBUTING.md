@@ -90,9 +90,15 @@ Design decisions go in `docs/adr/` as Context → Decision → Consequences. Ope
 
 ### CI gates
 
-`Verified CI` covers Rust (build, test, clippy, fmt, doc), `cargo-deny`, MSRV (`1.97`), Go, contract fixtures, TypeScript conformance, Python reference, traceability, fork, sidecar, middleware, workflow hygiene, and secret scan. `dependency-review.yml` and CodeQL run on every PR.
+`Verified CI` covers Rust (build, test, clippy, fmt, doc), `cargo-deny`, MSRV (`1.97`), Go, contract fixtures, TypeScript conformance, Python reference, traceability, fork, sidecar, middleware, a required 10-second smoke run for each parse-surface fuzz target, workflow hygiene, and secret scan. The [fuzz guide](fuzz/README.md) covers the longer PR and weekly campaigns. `dependency-review.yml` and CodeQL run on every PR.
 
 `main` requires `Verified CI` (strict up-to-date) and CodeQL. See [`branch-protection.md`](docs/governance/branch-protection.md).
+
+Follow the [workflow pin policy](tools/ci/README.md#adding-or-changing-a-lane): remote actions use full commit SHAs, container actions use full image digests, and the reviewed SLSA reusable builders use release tags whose builder identities the release gate verifies. Run `python3 tools/ci/check_action_pins.py` after changing a workflow.
+
+### Documenting capabilities
+
+State whether a capability is a library API, an embedded integration, or available through a standalone executable. Link its implementation and the tests that exercise the claimed path. Keep the [README entry points](README.md#what-runs-today) consistent with that distinction. Record deployment qualification only in the [release contract](docs/release-contract.md) and [acceptance matrix](docs/traceability/acceptance.md), with the required deployment evidence.
 
 ### Review
 

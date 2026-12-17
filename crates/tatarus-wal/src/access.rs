@@ -450,6 +450,13 @@ impl SignedAccess {
         &self.digest
     }
 
+    /// Complete replica membership signed by the administrator. An auditor must
+    /// read every member, not merely a write quorum or a subset of this set.
+    #[must_use]
+    pub fn replicas(&self) -> &BTreeSet<SpiffeId> {
+        &self.replicas
+    }
+
     fn scope(&self, deployment: &str, replica: &SpiffeId) -> Result<(), AccessDocumentError> {
         if self.deployment != deployment {
             return Err(AccessDocumentError::OtherDeployment);

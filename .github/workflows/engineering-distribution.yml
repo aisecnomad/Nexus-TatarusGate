@@ -1,0 +1,132 @@
+name: Pre-Release 1a engineering distribution
+
+# These are unsigned engineering artifacts, never a protected release. The
+# qualified distribution and SLSA workflows retain their independent gates.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  distribution:
+    name: Build and verify Linux amd64 distribution
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install hash-locked build and manifest tooling
+        run: |
+          python3 -m venv "$RUNNER_TEMP/distribution-python"
+          "$RUNNER_TEMP/distribution-python/bin/python" -m pip install --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
+      - name: Prepare the isolated Cargo cache
+        run: |
+          cargo_cache="$RUNNER_TEMP/distribution-cargo"
+          mkdir -m 700 "$cargo_cache"
+          printf 'CARGO_HOME=%s\n' "$cargo_cache" >> "$GITHUB_ENV"
+      - name: Preload the locked build inputs
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          # The frozen builder uses a private HOME. Keep the reviewed toolchain
+          # location explicit so rustup does not look in that empty directory.
+          rustup_home=$(rustup show home)
+          case "$rustup_home" in
+            /*) ;;
+            *) echo 'Rustup home must be an absolute path' >&2; exit 1 ;;
+          esac
+          test -d "$rustup_home"
+          printf 'RUSTUP_HOME=%s\n' "$rustup_home" >> "$GITHUB_ENV"
+          cargo +1.100.0 fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Build each service from the exact clean source with frozen offline Cargo
+        run: |
+          "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/traceability/build_candidate.py \
+            --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/candidate-build" \
+            > "$RUNNER_TEMP/candidate-build-record.json"
+      - name: Package binaries, Debian package and OCI images and exercise each image
+        run: |
+          "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/traceability/package_candidate.py \
+            --candidate "$RUNNER_TEMP/candidate-build/candidate" \
+            --output "$RUNNER_TEMP/distribution" --images
+          "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/traceability/package_candidate.py --verify "$RUNNER_TEMP/distribution"
+      - name: Unpack the Debian package into an isolated root and exercise installed binaries
+        run: |
+          "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/ci/smoke_debian_package.py \
+            --distribution "$RUNNER_TEMP/distribution" --root "$RUNNER_TEMP/package-root" \
+            --output "$RUNNER_TEMP/package-smoke" --sudo
+      - name: Scan exact images with a current vulnerability database
+        run: |
+          bash tools/ci/fetch_trivy.sh "$RUNNER_TEMP/trivy"
+          mkdir "$RUNNER_TEMP/image-scans"
+          "$RUNNER_TEMP/trivy/trivy" image --download-db-only \
+            --db-repository ghcr.io/aquasecurity/trivy-db:2 --cache-dir "$RUNNER_TEMP/trivy-cache"
+          cp "$RUNNER_TEMP/trivy-cache/db/metadata.json" "$RUNNER_TEMP/image-scans/database.json"
+          for service in tatarus-connector tatarus-extproc-server tatarus-tokend tatarus-wald tatarusctl; do
+            "$RUNNER_TEMP/trivy/trivy" image --skip-db-update --cache-dir "$RUNNER_TEMP/trivy-cache" \
+              --scanners vuln --format json --timeout 5m \
+              --input "$RUNNER_TEMP/distribution/images/$service.docker.tar.gz" \
+              --output "$RUNNER_TEMP/image-scans/$service.json"
+          done
+          "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/ci/check_image_scan.py --distribution "$RUNNER_TEMP/distribution" \
+            --scans "$RUNNER_TEMP/image-scans" --database-metadata "$RUNNER_TEMP/image-scans/database.json" \
+            --output "$RUNNER_TEMP/image-scans/summary.json"
+      - name: Validate and package the Helm chart
+        run: |
+          bash tools/helm/fetch_helm.sh "$RUNNER_TEMP/helm"
+          "$RUNNER_TEMP/distribution-python/bin/python" -B tools/helm/test_chart.py --helm "$RUNNER_TEMP/helm/helm"
+          mkdir "$RUNNER_TEMP/chart"
+          "$RUNNER_TEMP/helm/helm" package charts/tatarusgate \
+            --destination "$RUNNER_TEMP/chart" \
+            --version "0.1.0-pre.1a.${GITHUB_SHA:0:12}" --app-version "$GITHUB_SHA"
+          (cd "$RUNNER_TEMP/chart" && sha256sum -- *.tgz > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
+      - name: Record the build context and its qualification boundary
+        env:
+          ARTIFACT_ROOT: ${{ runner.temp }}
+        run: '"$RUNNER_TEMP/distribution-python/bin/python" -B tools/ci/engineering_build_record.py'
+      - name: Retain the complete engineering distribution
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pre-release-1a-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/distribution
+            ${{ runner.temp }}/candidate-build/candidate/build.json
+            ${{ runner.temp }}/candidate-build/candidate/inventory.json
+            ${{ runner.temp }}/candidate-build/candidate/attachments
+            ${{ runner.temp }}/chart
+            ${{ runner.temp }}/engineering-build.json
+            ${{ runner.temp }}/image-scans
+            ${{ runner.temp }}/package-smoke
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+      - name: Retain diagnostics from an unsuccessful build
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pre-release-1a-diagnostics-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/candidate-build/captures
+            ${{ runner.temp }}/image-scans
+            ${{ runner.temp }}/package-smoke
+          if-no-files-found: ignore
+          retention-days: 7
+
+  deployment-rehearsal:
+    name: Rehearse the verified packages on disposable Kubernetes
+    needs: distribution
+    uses: $/.github/workflows/deployment-rehearsal.yml

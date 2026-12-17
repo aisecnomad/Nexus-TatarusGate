@@ -10,15 +10,34 @@ Provision the socket directory under a trusted parent, owned by the backend UID.
 
 For the first start, provide an existing JSON array of records as the seed. A record looks like `{"id":"inv-1","body":"Invoice one","notes":[]}`. The state directory must be new.
 
+For container deployments, run these commands as the backend user before
+starting the listener.
+
+```sh
+tatarus-connector backend-init --state-dir /var/lib/tatarus/records --seed /etc/tatarus/records.json
+tatarus-connector backend-init --state-dir /var/lib/tatarus/records
+```
+
+The first command creates a private snapshot once, closes it and verifies that
+it reopens. It refuses an existing directory. The compatibility command
+`init-store` performs the same bootstrap and always requires `--seed`.
+Neither command needs a backend credential.
+
+The second command verifies the existing store, including its exclusive lock,
+ownership and checksum. Run this check in an initialization container before
+the backend starts. It refuses missing, corrupt, partial or active storage.
+If verification fails, stop and reconcile against a trusted recovery point.
+Never retry with a seed or schedule bootstrap on restart. Reseeding after
+volume loss would discard spent approvals.
+
+Keep the seed out of the running workload. Start the provisioned backend with
+
 ```sh
 tatarus-connector backend \
   --socket /run/tatarus/records.sock \
   --credential /run/secrets/records-credential \
-  --state-dir /var/lib/tatarus/records \
-  --seed /etc/tatarus/records.json
+  --state-dir /var/lib/tatarus/records
 ```
-
-For a one-time provisioning job, run `tatarus-connector init-store --state-dir /var/lib/tatarus/records --seed /etc/tatarus/records.json` as the backend user instead of starting the listener with a seed. This command creates a private snapshot, closes it, checks that it reopens and exits. It needs no backend credential. Keep the seed out of the running workload. If the volume is lost, stop and reconcile against a trusted recovery point before restoring service. Never schedule the initializer on restart.
 
 On every restart, omit `--seed` and use the same `--state-dir`. The backend refuses to reseed an existing directory, start without its snapshot, or share an active store with another writer. For separate connector and backend users, also specify `--connector-uid` and `--socket-group` as described by `backend --help`.
 

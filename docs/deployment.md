@@ -1,6 +1,13 @@
 # Deployment, Operations & Availability
 
-> **Scope: Pre-Release 1a.** The [engineering distribution](how-to/build-pre-release-1a.md) includes a [Helm chart](../deploy/helm/tatarusgate/README.md) for the standalone read path. Its installation guide describes the required inputs and limits. The [Release 1a contract](release-contract.md) qualifies **one path only**: stock Envoy on a single cluster handling buffered MCP `tools/call`. The `agentgateway` fork, sidecar, middleware, hooks, and global revocation tier are experimental; see [Kernel Status](kernel/status.md) and [Deviations](kernel/deviations.md).
+> **Pre-Release 1a** targets stock Envoy on one cluster handling buffered MCP `tools/call` requests. The [release contract](release-contract.md) defines the deployment criteria. Both engineering builds are unsigned and unqualified. The `agentgateway` fork, sidecar, middleware, hooks and global revocation tier remain experimental. See [Kernel Status](kernel/status.md) and [Deviations](kernel/deviations.md).
+
+| Build | Installation and operating guide |
+| --- | --- |
+| [Single application image](how-to/build-pre-release-1a.md) | The [three-stage chart](../deploy/helm/tatarusgate/README.md) requires an external revocation authority. See the [original build comparison](engineering-results/fb040fe.md) for the exact files at `fb040fe`. |
+| [Per-service images](how-to/install-pre-release-1a.md) | The [service chart](../charts/tatarusgate/README.md) includes a revocation authority and retained volumes. The installation guide covers bootstrap, state recovery and the disposable cluster rehearsal. |
+
+Both standalone charts support reads. Use the matching chart, configuration and image digests from a single build. Supply identities, signed inputs and trust roots separately.
 
 This guide is for platform engineers and SREs who deploy, size, and get paged for TatarusGate. For component design, see [Architecture](architecture.md); for compromise analysis, see [Security Model](security-model.md).
 

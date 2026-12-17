@@ -1,6 +1,6 @@
 # Getting started
 
-**Pre-release 1a** supports local source builds and a private [engineering distribution](how-to/build-pre-release-1a.md). Choose one of the checks below. Each runs independently from the repository root. The [release contract](release-contract.md) describes what still needs to be demonstrated on a cluster.
+**Pre-Release 1a** supports local source builds and two unsigned Linux amd64 distributions. Choose one of the checks below. Each runs independently from the repository root. The [release contract](release-contract.md) describes what still needs to be demonstrated on a deployment.
 
 | Goal | What you need |
 | --- | --- |
@@ -8,7 +8,8 @@
 | [Exercise the Rust CLI](#rust-cli-and-local-drill) | Unix, Python 3.12+, a C compiler and [Rust 1.100.0](../rust-toolchain.toml) via rustup |
 | [Run the isolated pilot](#isolated-docker-pilot) | Linux x86-64, Docker, Python 3.12, curl and Rust build tools |
 | [Test a read and a reversible write](#stock-envoy-pilot) | Linux x86-64, Rust build tools and the pinned stock Envoy binary |
-| [Build binaries, OCI, Debian and Helm artifacts](how-to/build-pre-release-1a.md) | Linux amd64, Docker, Helm 3, Debian packaging tools and pinned Rust |
+| [Build the binary archive, Debian package, single OCI image and chart](how-to/build-pre-release-1a.md) | Linux amd64, Docker, Helm 3, Debian packaging tools and pinned Rust. [Reference hashes](engineering-results/fb040fe.md) apply to `fb040fe` only. |
+| [Install the per-service images and chart](how-to/install-pre-release-1a.md) | A matching set of service images and Helm values. For the disposable rehearsal, use a dedicated Linux amd64 machine with Docker, Python 3.12 and the documented tools. |
 | [Check all ten contract claims locally](how-to/check-engineering-claims.md) | Pinned Envoy, Rust, Python and traceability dependencies |
 | [Run the Go checks](#go-verification-and-reconciliation) | Go 1.26.12+ with cgo and a C compiler for the race detector |
 
@@ -104,6 +105,7 @@ Run `cargo run --locked -p tatarusctl -- --help` for the full list of commands.
 |---------|---------|
 | `init-key`, `init-journal`, `repair-journal` | Generate Ed25519 keys; initialize or repair a checksummed revocation journal |
 | `serve`, `kill`, `watch`, `revocation-checkpoint` | Run a local revocation authority, submit tenant-scoped kills, watch push/pull feeds, export signed checkpoints |
+| [`reconcile-wal`](how-to/reconcile-replicas.md) | Reconcile a bounded WAL interval and verify checkpoints |
 | `receipt-append`, `receipt-verify` | Append decision receipts to a local spool and verify signatures/chain heads against pinned keys |
 | `policy verify`, `policy rollback-propose`, `policy rollback-cosign`, `policy rollback` | Verify DSSE-signed Cedar policy bundles against pinned trust roots and `VersionGuard` state; re-sign two-signer rollbacks, each signer on their own host with their own key (`rollback` needs both keys on one host and is for rehearsal) |
 
@@ -111,7 +113,7 @@ Run `cargo run --locked -p tatarusctl -- --help` for the full list of commands.
 
 ## Planned Kubernetes workflow **[future]**
 
-The Helm chart and cluster commands have yet to ship. The example model route is outside the scope of Release 1a, which targets buffered MCP `tools/call` on stock Envoy. Local policy verification is available for existing signed bundles.
+The proposed chart repository, CRDs and commands below remain design targets. Use the [engineering installation guide](how-to/install-pre-release-1a.md) for the current per-service chart. The example model route is outside the scope of Release 1a, which targets buffered MCP `tools/call` on stock Envoy. Local policy verification is available for existing signed bundles.
 
 <details>
 <summary>Explore the proposed cluster configuration, policy example and rollout plan</summary>

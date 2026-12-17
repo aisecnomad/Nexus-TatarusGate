@@ -20,6 +20,7 @@ tatarus-canon.workspace = true
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
 tatarus-net.workspace = true
+tatarus-trust.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 zeroize.workspace = true

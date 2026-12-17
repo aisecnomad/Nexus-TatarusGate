@@ -24,5 +24,7 @@
 
 mod client;
 pub mod wire;
+mod working_keys;
 
 pub use client::{AnswerFault, CallError, Issued, TokenServiceClient};
+pub use working_keys::{WorkingKeysError, verified_working_certificates};

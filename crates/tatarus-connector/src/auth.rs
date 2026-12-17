@@ -379,6 +379,34 @@ impl Authorizer {
         *guard = loaded;
     }
 
+    /// Verifies a refreshed key list against the current roots and replaces only
+    /// those keys. Catalog, decision versions, gateway allowlist and the spent
+    /// credential cache are retained even during a concurrent trust reload.
+    ///
+    /// # Errors
+    /// Refuses a set without a current certificate for `service`.
+    pub fn refresh_working_certificates(
+        &self,
+        certificates: Vec<Envelope>,
+        service: &SpiffeId,
+        now: UnixMillis,
+    ) -> Result<(), tatarus_token_api::WorkingKeysError> {
+        let mut current = self
+            .loaded
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let certificates = tatarus_token_api::verified_working_certificates(
+            certificates,
+            &current.trust.roots,
+            service,
+            now,
+        )?;
+        let mut trust = current.trust.clone();
+        trust.working_certificates = certificates;
+        *current = Arc::new(Loaded::new(&self.resource, trust));
+        Ok(())
+    }
+
     /// The resource server as constructed, before any gateway set.
     #[must_use]
     pub const fn resource(&self) -> &OAuthResourceServer {
