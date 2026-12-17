@@ -12,7 +12,7 @@ the rest of the page is the target.
 
 | Subject | Today | Where it is recorded |
 |---------|-------|----------------------|
-| **FIPS build** | There is none. The build links `aws-lc-rs` without its FIPS module, and the `fips` feature of `tatarus-crypto` is an empty placeholder. A FIPS build is planned for Release 2. | [Independent Assurance](#independent-assurance) |
+| **FIPS build** | A candidate, not a qualified build. The default build links `aws-lc-rs` without its FIPS module. The **Linux FIPS candidate** CI lane builds `tatarusctl` against the AWS-LC FIPS module (CMVP certificate 5596), checks module mode, version and self-test at start, and runs the Rust workspace tests with that provider. Release 2 qualification still needs the deployment's operating environment and approved-mode evidence recorded against the module's security policy. | [CI gates](ci-gates.md#linux-fips-candidate) |
 | **Root key custody** | Keys are in a software key store, which the trust roots mark as evaluation custody. No key manager validated to FIPS 140-3 Level 3 is integrated. The node signer refuses approval-bearing mint records under evaluation custody. | [Known limits, TD4](kernel/known-limits.md#tatarus-tokend) |
 | **Independent assurance** | No penetration test, cryptographic design review, SOC 2 report or ISO 27001 certificate exists. All review so far is self-review by AI sessions under the maintainer's account. | [Code provenance](governance/code-provenance.md) |
 | **Deployment qualification** | No deployment has been qualified. The CI suites test the code and do not qualify a deployment. | [Release contract](release-contract.md), [status](kernel/status.md) |
@@ -23,7 +23,7 @@ the rest of the page is the target.
 | Subject | Claimed | Not Claimed |
 |---------|---------|-------------|
 | **Build integrity** | Provenance at the SLSA Build level each release proves (target: L3), a signed bill of materials, and a reproducible second build — all verifiable by the customer | Freedom from vulnerabilities |
-| **Cryptography** | Target, not yet built ([status](#status-today)): a FIPS build that links a validated module, and root keys in a key manager validated to FIPS 140-3 Level 3. Today: `aws-lc-rs` without its FIPS module, and a software key store | A validated product. Cryptography done outside the module is not covered |
+| **Cryptography** | Target ([status](#status-today)): a FIPS build that links a validated module, and root keys in a key manager validated to FIPS 140-3 Level 3. Today: a FIPS candidate build that is tested in CI and not qualified for a deployment, and a software key store | A validated product. Cryptography done outside the module is not covered |
 | **OWASP agentic risks** | A control, a piece of evidence, and at least one acceptance test for each of ASI01 through ASI10 | That any risk is eliminated. Residual risks are stated per risk |
 | **NIST SP 800-53** | A mapping of controls to mechanisms | An assessment, or a FedRAMP authorization. The mapping helps an assessor and does not replace one |
 | **SOC 2 / ISO 27001** | A mapping, a shared-responsibility table, and an evidence pack | A report or a certificate for the product |
@@ -68,7 +68,7 @@ TatarusGate is software the organization runs. Its auditors see three parties.
 | **5.33–5.34** Records and personal data | Signed receipts, opaque sub, retention, erasure by key destruction |
 | **8.10–8.12** Deletion, masking, leakage prevention | Reversible tokens, PII redaction, egress enforcement, taint tracking |
 | **8.15–8.17** Logging, monitoring, clocks | Receipt chain, OpenTelemetry, authenticated time (NTS) |
-| **8.24** Cryptography | Key ceremony, rotation, derived per-node keys; FIPS module planned for Release 2 ([status](#status-today)) |
+| **8.24** Cryptography | Key ceremony, rotation, derived per-node keys; FIPS module as a CI-tested candidate, qualified in Release 2 ([status](#status-today)) |
 | **8.25–8.32** Secure development and change | Signed bundles, security regression pack, thin fork rule, CI gates |
 
 ### EU AI Act (Regulation 2024/1689)
