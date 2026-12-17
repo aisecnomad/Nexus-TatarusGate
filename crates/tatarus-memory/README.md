@@ -113,13 +113,14 @@ screening or taint checks — so the facade, which owns it and exposes only
 guard operations, is the only entry point. Expiry is also enforced inside
 the store with the guard's own validity predicate, so an expired,
 not-yet-valid or overlong-scratchpad record is indistinguishable from an
-absent one on every path. Apply `sql/memory.sql`, `sql/erasure.sql`, `sql/promotion.sql` and
-`sql/holds.sql` in that order through the migration owner. On an existing
-database apply only outstanding migrations. Apply each file atomically and
-budget for exclusive table locks. Grant the writer `USAGE` on the schema,
-`SELECT` on `entry` and `tombstone`, and `EXECUTE` on `tatarus_memory.put`.
-Grant `EXECUTE` on `tatarus_memory.promote` only to the identity serving the
-signed promotion route. Release that route after all readers and erasers
+absent one on every path. Apply `sql/memory.sql`, `sql/erasure.sql`, `sql/promotion.sql`,
+`sql/holds.sql` and `sql/derived.sql` in that order through the migration
+owner. On an existing database apply only outstanding migrations. Apply each
+file atomically and budget for exclusive table locks. Grant the writer
+`USAGE` on the schema, `SELECT` on `entry`, `tombstone` and `derived`, and
+`EXECUTE` on `tatarus_memory.put` and `tatarus_memory.put_with_lineage`.
+Grant `EXECUTE` on `tatarus_memory.promote_with_lineage` only to the identity
+serving the signed promotion route. Release that route after all readers and erasers
 understand promotion lineage. For rollback, disable the promotion route and
 retain the upgraded reader and eraser while any promoted copies are present.
 Supply a `MemoryKeys` adapter backed by the tenant's key manager. The encrypted
@@ -129,6 +130,21 @@ The native erasure journal records the operator-authorized plan and partition
 tombstones before it deletes bytes. A scratchpad tombstone immediately hides
 its promoted copies. Erasure deletes and reads back both the original and its
 copies within the native store.
+
+Derived records carry their transitive lineage in sealed provenance and in
+the `derived` table, recorded atomically with the entry. Write them through
+`write_derived`, naming the entries they were derived from: every origin must
+be present, in scope and not tombstoned, and the closure is bounded at 32
+entries. The guard consults the erasure journal before releasing any read or
+search result and before accepting a derived write, with no cache; an
+unavailable journal fails closed. Erasing an origin therefore hides and
+deletes derived copies in any partition of the same store. Cross-store and
+cross-tenant derivation is refused rather than recorded, because one store's
+journal cannot speak for another's tombstones. Records sealed before lineage
+existed decode with empty lineage and rely on the tombstone and
+promotion-lineage checks only; inventory them before claiming derived-record
+coverage for a pre-existing database. The erasure role also needs `SELECT`
+on `derived`.
 The hold procedure shares a subject lock with the eraser. A hold that
 commits first suspends deletion until the last matching case closes. The dedicated
 mTLS erasure role needs `USAGE` on the schema, `SELECT` on `entry`, `erasure`

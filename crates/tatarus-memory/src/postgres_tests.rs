@@ -24,10 +24,10 @@ use crate::erasure::{
 };
 use crate::postgres::PostgresStore;
 use crate::{
-    Action, Enforcement, EntryKey, Error, Guard, GuardConfig, GuardedMemory, GuardedMemoryConfig,
-    Insert, MemoryConnection, MemoryKeys, MemoryPath, MemoryRoute, Owner, Partition,
-    PartitionTrust, PersonalPromotion, PromotionBinding, Provenance, Record, Session, Source,
-    Store, Unavailable,
+    Action, Enforcement, EntryKey, ErasureCheck, Error, Guard, GuardConfig, GuardedMemory,
+    GuardedMemoryConfig, Insert, MemoryConnection, MemoryKeys, MemoryPath, MemoryRoute, Owner,
+    Partition, PartitionTrust, PersonalPromotion, PromotionBinding, Provenance, Record, Session,
+    Source, Store, Unavailable,
 };
 use tatarus_approval::{
     ApprovalSubject, AssertionError, AssertionResponse, Ceremony, CodeMode, ExclusionContext,
@@ -111,7 +111,7 @@ async fn erasure_session(
 ) -> PostgresErasure {
     db.sql(DATABASE, "CREATE ROLE tatarus_eraser LOGIN;
         GRANT USAGE ON SCHEMA tatarus_memory TO tatarus_eraser;
-        GRANT SELECT ON tatarus_memory.entry, tatarus_memory.erasure, tatarus_memory.legal_hold TO tatarus_eraser;
+        GRANT SELECT ON tatarus_memory.entry, tatarus_memory.erasure, tatarus_memory.legal_hold, tatarus_memory.derived TO tatarus_eraser;
         GRANT UPDATE (ciphertext) ON tatarus_memory.entry TO tatarus_eraser;
         GRANT INSERT, UPDATE (completed) ON tatarus_memory.erasure TO tatarus_eraser;
         GRANT INSERT ON tatarus_memory.tombstone TO tatarus_eraser;
@@ -161,11 +161,14 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     db.sql(DATABASE, include_str!("../sql/memory.sql"));
     db.sql(DATABASE, include_str!("../sql/erasure.sql"));
     holds::migrate_and_check(&db);
+    db.sql(DATABASE, include_str!("../sql/promotion.sql"));
+    db.sql(DATABASE, include_str!("../sql/derived.sql"));
     db.sql(
         DATABASE,
         "GRANT USAGE ON SCHEMA tatarus_memory TO tatarus_writer;
-        GRANT SELECT ON tatarus_memory.entry, tatarus_memory.tombstone TO tatarus_writer;
-        GRANT EXECUTE ON FUNCTION tatarus_memory.put(bytea, bytea, text, bytea) TO tatarus_writer",
+        GRANT SELECT ON tatarus_memory.entry, tatarus_memory.tombstone, tatarus_memory.derived TO tatarus_writer;
+        GRANT EXECUTE ON FUNCTION tatarus_memory.put(bytea, bytea, text, bytea),
+            tatarus_memory.put_with_lineage(bytea, bytea, text, bytea, bytea[], bytea[]) TO tatarus_writer",
     );
     let identity = WorkloadIdentity::from_pem(
         client_cert.cert_chain_pem().as_bytes(),
@@ -268,6 +271,7 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
             zone: DataZone::Zone2,
             digest: sha256(bytes.as_bytes()),
             promotion: None,
+            derived_from: Vec::new(),
         },
         text: Zeroizing::new(bytes.to_owned()),
     };
@@ -286,7 +290,6 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         writer.insert(&intact_record).await.unwrap(),
         Insert::Written
     ));
-    db.sql(DATABASE, include_str!("../sql/promotion.sql"));
     assert_eq!(
         writer
             .get(&intact_key)
@@ -310,7 +313,8 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     db.sql(
         DATABASE,
         "GRANT EXECUTE ON FUNCTION
-        tatarus_memory.promote(text, text, bytea, bytea, text, bytea, bytea, bytea, text, bytea, bigint)
+        tatarus_memory.promote(text, text, bytea, bytea, text, bytea, bytea, bytea, text, bytea, bigint),
+        tatarus_memory.promote_with_lineage(text, text, bytea, bytea, text, bytea, bytea, bytea, text, bytea, bigint, bytea[], bytea[])
         TO tatarus_writer",
     );
     let (first, second) = tokio::join!(writer.insert(&record), another.insert(&record));
@@ -485,6 +489,7 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     let guard = Guard::new(
         &writer,
         &policy,
+        &writer,
         &SystemClock,
         GuardConfig {
             detector: &detector,
@@ -637,6 +642,96 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     );
     record.provenance.key.id = OperationId::from_random([10; 16]);
     assert!(writer.insert(&record).await.is_err());
+
+    // Derived lineage: erasing an origin hides and deletes its derived
+    // copy in the same store, the journal answers the guard's check from
+    // committed tombstones, and a new write derived from the tombstoned
+    // origin is refused by the database function itself.
+    let derived_owner = UserHandle::from_bytes([21; 8]);
+    let mut origin_key = record.provenance.key.clone();
+    origin_key.partition.owner = Owner::Personal(derived_owner.clone());
+    origin_key.id = OperationId::from_random([22; 16]);
+    let mut derived_key = origin_key.clone();
+    derived_key.id = OperationId::from_random([23; 16]);
+    let origin_record = Record {
+        provenance: Provenance {
+            key: origin_key.clone(),
+            writer: Subject::User(derived_owner.clone()),
+            written_at: SystemClock.now(),
+            expires_at: SystemClock.now().plus(ttl),
+            derived_from: Vec::new(),
+            ..record.provenance.clone()
+        },
+        text: record.text.clone(),
+    };
+    let derived_record = Record {
+        provenance: Provenance {
+            key: derived_key.clone(),
+            derived_from: vec![origin_key.clone()],
+            ..origin_record.provenance.clone()
+        },
+        text: record.text.clone(),
+    };
+    assert!(matches!(
+        writer.insert(&origin_record).await.unwrap(),
+        Insert::Written
+    ));
+    assert!(matches!(
+        writer.insert(&derived_record).await.unwrap(),
+        Insert::Written
+    ));
+    assert!(writer.get(&derived_key).await.unwrap().is_some());
+    assert!(
+        !writer
+            .blocks(&derived_key, &derived_record.provenance.derived_from)
+            .await
+            .unwrap()
+    );
+    let derived_plan = Plan::new(
+        OperationId::from_random([24; 16]),
+        origin_key.partition.tenant.clone(),
+        derived_owner,
+        vec![Target {
+            partition: origin_key.partition.clone(),
+            selector: Selector::Writes(BTreeSet::from([origin_key.id.clone()])),
+            backups_expire_at: SystemClock.now().plus(ttl),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        erase(&derived_plan, &Approved, &eraser, &eraser).await,
+        Ok(Outcome::Complete)
+    );
+    assert!(writer.get(&origin_key).await.unwrap().is_none());
+    assert!(
+        writer.get(&derived_key).await.unwrap().is_none(),
+        "derived copy must be hidden once its origin is erased"
+    );
+    assert!(
+        writer
+            .blocks(&derived_key, &derived_record.provenance.derived_from)
+            .await
+            .unwrap()
+    );
+    assert!(
+        Journal::blocks(
+            &eraser,
+            &derived_key,
+            &derived_record.provenance.derived_from
+        )
+        .await
+        .unwrap()
+    );
+    let mut resurrect_key = derived_key.clone();
+    resurrect_key.id = OperationId::from_random([25; 16]);
+    let resurrect = Record {
+        provenance: Provenance {
+            key: resurrect_key,
+            ..derived_record.provenance.clone()
+        },
+        text: record.text.clone(),
+    };
+    assert!(writer.insert(&resurrect).await.is_err());
 
     assert_eq!(
         db.sql(
@@ -874,6 +969,7 @@ async fn check_personal_promotion(
     let guard = Guard::new(
         writer,
         &policy,
+        writer,
         &SystemClock,
         GuardConfig {
             detector: &detector,
@@ -999,6 +1095,7 @@ async fn check_personal_promotion(
     let fenced = Guard::new(
         writer,
         &stale,
+        writer,
         &SystemClock,
         GuardConfig {
             detector: &detector,
@@ -1283,6 +1380,7 @@ async fn check_personal_promotion(
     let reader = Guard::new(
         writer,
         &fresh,
+        writer,
         &SystemClock,
         GuardConfig {
             detector: &detector,
@@ -1313,6 +1411,7 @@ async fn check_personal_promotion(
     let interrupted = Guard::new(
         &interrupted_store,
         &fresh,
+        writer,
         &SystemClock,
         GuardConfig {
             detector: &detector,
@@ -1486,6 +1585,7 @@ async fn check_team_promotion(
     let guard = Guard::new(
         writer,
         &policy,
+        writer,
         &SystemClock,
         GuardConfig {
             detector: &detector,

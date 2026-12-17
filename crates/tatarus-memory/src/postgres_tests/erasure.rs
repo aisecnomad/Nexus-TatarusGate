@@ -111,7 +111,7 @@ pub(super) async fn exercise(
     db.sql(DATABASE, CUSTODY_SCHEMA);
     db.sql(
         DATABASE,
-        "GRANT SELECT ON tatarus_memory.tombstone TO tatarus_eraser;
+        "GRANT SELECT ON tatarus_memory.tombstone, tatarus_memory.derived TO tatarus_eraser;
         GRANT INSERT, SELECT ON tatarus_memory.retirement TO tatarus_eraser",
     );
     let native_version = KeyId::parse("dedicated-v1").unwrap();
