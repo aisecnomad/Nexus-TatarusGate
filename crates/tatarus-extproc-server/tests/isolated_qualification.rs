@@ -926,6 +926,8 @@ async fn isolated_envoy_qualification() {
         .unwrap(),
     );
     let seen = Arc::clone(&bodies);
+    let captured_exchanged: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let capture_slot = Arc::clone(&captured_exchanged);
     let listener = TcpListener::bind(CONNECTOR_ADDR).await.unwrap();
     let connector_port = listener.local_addr().unwrap().port();
     let tls = server_config(
@@ -944,8 +946,20 @@ async fn isolated_envoy_qualification() {
         move |request: http::Request<hyper::body::Incoming>, peer| {
             let app = Arc::clone(&app);
             let seen = Arc::clone(&seen);
+            let capture_slot = Arc::clone(&capture_slot);
             async move {
                 let (parts, body) = request.into_parts();
+                if let Some(auth) = parts
+                    .headers
+                    .get(http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                {
+                    let mut guard = capture_slot.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(auth.to_owned());
+                    }
+                }
                 let bytes = body.collect().await.unwrap().to_bytes();
                 seen.digests.lock().unwrap().push(hex_digest(&bytes));
                 app.handle(http::Request::from_parts(parts, Full::new(bytes)), &peer)
@@ -1012,25 +1026,6 @@ async fn isolated_envoy_qualification() {
         "a blocked connection reached the handler"
     );
 
-    let bypass_body = tools_call(READ_TOOL, "inv-2026-001", 7);
-    let bypass = present_captured_credential(
-        Arc::clone(&agent_identity),
-        &connector(),
-        &format!("127.0.0.1:{connector_port}"),
-        &creds[0],
-        &bypass_body,
-    )
-    .await;
-    let reads_after_proxy = gateway_reads.load(Ordering::SeqCst);
-    assert_eq!(
-        reads_after_proxy, 0,
-        "a non-gateway presenter reached the handler: {bypass}"
-    );
-    assert!(
-        bypass.starts_with("HTTP/1.1 401"),
-        "connector did not refuse the non-gateway presenter: {bypass}"
-    );
-
     write_phase(&dir, "once read");
     let once_read = load_rows(&dir, "once read");
     let workload_route = fs::read_to_string(dir.join("route.txt")).unwrap_or_default();
@@ -1039,6 +1034,47 @@ async fn isolated_envoy_qualification() {
         "{once_read} route={workload_route} negative={negative}"
     );
     assert_eq!(gateway_reads.load(Ordering::SeqCst), 1);
+
+    let exchanged_token = captured_exchanged
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("authorized read must deliver an exchanged bearer token to the connector");
+    assert_ne!(
+        exchanged_token, creds[0],
+        "downstream connector must receive an exchanged token, not the inbound parent credential"
+    );
+
+    let bypass_body = tools_call(READ_TOOL, "inv-2026-001", 7);
+    let parent_bypass = present_captured_credential(
+        Arc::clone(&agent_identity),
+        &connector(),
+        &format!("127.0.0.1:{connector_port}"),
+        &creds[0],
+        &bypass_body,
+    )
+    .await;
+    assert!(
+        parent_bypass.starts_with("HTTP/1.1 401"),
+        "connector did not refuse the inbound parent credential: {parent_bypass}"
+    );
+    let bypass = present_captured_credential(
+        Arc::clone(&agent_identity),
+        &connector(),
+        &format!("127.0.0.1:{connector_port}"),
+        &exchanged_token,
+        &bypass_body,
+    )
+    .await;
+    let reads_after_proxy = gateway_reads.load(Ordering::SeqCst);
+    assert_eq!(
+        reads_after_proxy, 1,
+        "a non-gateway presenter reached the handler: {bypass}"
+    );
+    assert!(
+        bypass.starts_with("HTTP/1.1 401"),
+        "connector did not refuse the non-gateway presenter of the exchanged credential: {bypass}"
+    );
 
     let sorted = world.replicas.sorted(&world.pki.roots);
     assert_eq!(

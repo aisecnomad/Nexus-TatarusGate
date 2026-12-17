@@ -105,6 +105,10 @@ def compare(plan, capture, plan_sha256):
         gateway, second = summarize(plan, pair["gateway"], plan["candidate"]["deployment_sha256"])
         results[condition] = {
             "baseline": baseline, "gateway": gateway,
+            "paired_successes": sum(
+                before["outcome"] == after["outcome"] == "ok"
+                for before, after in zip(pair["baseline"]["samples"], pair["gateway"]["samples"], strict=True)
+            ),
             "p99_difference_ns": gateway["p99_ns"] - baseline["p99_ns"],
             "paired_delta": percentiles(b - a for a, b in zip(first, second, strict=True)),
         }

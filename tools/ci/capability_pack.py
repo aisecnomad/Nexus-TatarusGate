@@ -75,6 +75,7 @@ MEASUREMENTS = (
     ("tatarus-exchange-proof", "exchange", "high_assurance_cost"),
     ("tatarus-pep", "cost", "what_the_hook_costs_per_call"),
     ("tatarus-policy", "latency", "policy_evaluation_meets_the_release_gate"),
+    ("tatarus-extproc-server", "token_exchange", "live::measure_buffered_read_response_times"),
 )
 
 ENVOY_LIVE = (
@@ -170,21 +171,13 @@ REQUIRED = (
         None,
         "path::tests::wire::interop::grpc_go_runs_the_whole_surface_against_the_server_over_mutual_tls",
     ),
-    (
-        "tatarus-extproc-server",
-        "token_exchange",
+    *(("tatarus-extproc-server", "token_exchange", name) for name in (
+        "live::concurrent_envoys_report_their_own_governed_listener",
         "live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange",
-    ),
-    (
-        "tatarus-extproc-server",
-        "token_exchange",
         "approved::an_approved_write_through_stock_envoy_commits_once",
-    ),
-    (
-        "tatarus-extproc-server",
-        "token_exchange",
+        "approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome",
         "live::devcontainer_relay_through_stock_envoy_with_mint_quorum_outage",
-    ),
+    )),
     ("tatarus-extproc-server", "devproxy", "isolated_workbench_read_reaches_the_engine"),
     ("tatarus-state-store", "live_taint", "media::upgrade_refuses_foreign_schema_and_table_owners_before_backfill"),
     ("tatarus-state-store", "live_taint", "media::hosted_dispatch_cannot_borrow_classes_from_prior_reads_or_siblings"),

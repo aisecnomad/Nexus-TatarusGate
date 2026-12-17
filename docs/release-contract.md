@@ -55,8 +55,9 @@ Token Service and first-party connector over loopback. The default route reads a
 verified task grant, three-party annotation, agent proof and separate approval the embedded
 processor can add a note that an operator can retract. The
 [wire workflow](../.github/workflows/envoy-wire-server.yml) explicitly selects the tests that need
-the pinned Envoy binary. They use test identities, local WAL replicas with in-process transport and
-an in-memory backend. The service binary startup and Unix socket tests run separately. These checks leave
+the pinned Envoy binary. They use test identities and local WAL replicas with in-process transport.
+The read uses an in-memory backend. The approved write reopens a disk-backed store and checks
+the original commit and its single note. The service binary startup and Unix socket tests run separately. These checks leave
 deployment isolation, recovery and independent reconciliation open.
 
 ## The claims
@@ -209,7 +210,15 @@ the record is written.
   calls and recovery of a missing outcome by retrying the signed record. The
   [stock Envoy pilot](../crates/tatarus-extproc-server/tests/token_exchange.rs) covers a
   low-impact read and a reversible annotation. It exercises loss of quorum before dispatch and
-  reopens local WAL stores to check acknowledged records. High-impact calls are outside this pilot.
+  reopens local WAL stores to check acknowledged records. For the annotation it also verifies
+  the original commit and the exact note after reopening the backend store. High-impact calls are outside this pilot.
+- A [stock Envoy recovery test](../crates/tatarus-extproc-server/tests/token_exchange/approved.rs)
+  withholds WAL acknowledgement after a committed note. The caller receives the operation ID
+  and an unrecorded outcome signal. The test reopens the writer's journal and verifies the
+  identical signed outcome at quorum and the single effect in the reopened backend.
+- The [backend replacement rehearsal](../deploy/rehearsal/README.md) exercises the record
+  service on a retained volume. It checks the original note and commit before replaying the
+  operation against the replacement. It covers the resource side of recovery in isolation.
 - When quorum is lost after an effect, the [library](../crates/tatarus-extproc/tests/wal_intent.rs)
   can return `OutcomeRecord::Unrecorded` to its adapter. The service binary
   [journals signed outcomes](how-to/recover-dispatch-outcomes.md) before the WAL attempt
@@ -217,7 +226,7 @@ the record is written.
   check that delivered and withheld replies signal an unrecorded outcome.
   A crash before staging or a signing or storage failure can leave an intent open.
   Reconcile an unknown result with the backend before retrying an action.
-- State: **Shown on the path.** Partial scope: in-process replica refusal only. While the WAL replicas refused, all 12 gateway samples were errors and the handler read count did not increase. The replicas were then set back to acknowledging. This run does not kill the process, restart it, or exercise a high-impact dispatch.
+- State: **Shown on the path** (partial scope: in-process replica refusal only in the isolated netns run, alongside the stock Envoy loopback and backend replacement rehearsals). While the WAL replicas refused, all 12 gateway samples were errors and the handler read count did not increase before the replicas were restored. The full deployed route must still demonstrate process kill/restart recovery with the same writer identity and persistent volume, high-impact dispatch, and one independently observed backend effect.
 
 ### RC-8. The floor check is probes and structural subsumption
 
