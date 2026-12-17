@@ -318,7 +318,7 @@ FIRST_CHECK_STEP = [
 ]
 
 SECOND_CHECK_STEP = [
-    "        if: github.ref_type == 'tag'",
+    "        if: \"${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') && !contains(github.ref_name, '+') }}\"",
     '        env:',
     '          TAG: ${{ github.ref_name }}',
     '        run: |',
@@ -327,6 +327,19 @@ SECOND_CHECK_STEP = [
     '            --provenance "$RUNNER_TEMP/attestation/$PROVENANCE" \\',
     '            --artifact "$RUNNER_TEMP/subject/$ARTIFACT" \\',
     '            --tag "$TAG" --commit "$GITHUB_SHA"',
+]
+
+# A prerelease still enters on workflow_dispatch. This step records that it is
+# not a release. It does not replace the second check: a final tag has no
+# hyphen or plus, so this step is skipped and release_gate.py still runs.
+PRERELEASE_STEP = [
+    "      - name: A prerelease tag is not a final release",
+    "        if: \"${{ github.ref_type == 'tag' && (contains(github.ref_name, '-') || contains(github.ref_name, '+')) }}\"",
+    "        env:",
+    "          TAG: ${{ github.ref_name }}",
+    "        run: |",
+    "          set -euo pipefail",
+    '          python3 -I tools/ci/release_tag_class.py "$TAG"',
 ]
 
 # The two steps that give the first check its verifier and its pins. Another
@@ -382,6 +395,7 @@ GATE_STEPS = [
     "      - name: Read the pins",
     "      - name: Gate, first check — slsa-verifier (signature, Rekor, source, tag, builder)",
     "      - name: Gate, second check — every value in tools/ci/release.lock",
+    "      - name: A prerelease tag is not a final release",
     "      - name: Drill — a dispatched build is not a release",
     "      - name: Drill — the wrong source is refused",
     "      - name: Drill — a tampered archive is refused",
@@ -395,7 +409,7 @@ WORKFLOW_HEADER = [
     "on:",
     "  workflow_dispatch:",
     "  push:",
-    "    tags: ['v*']",
+    "    tags: ['v[0-9]+.[0-9]+.[0-9]+']",
     "permissions: {}",
     "concurrency:",
     "  group: slsa-provenance-${{ github.ref }}",
@@ -486,6 +500,7 @@ GATE_UNTIL_SECOND_CHECK = (
     + ["      - name: Read the pins"] + PINS_STEP
     + ["      - name: Gate, first check — slsa-verifier (signature, Rekor, source, tag, builder)"] + FIRST_CHECK_STEP
     + ["      - name: Gate, second check — every value in tools/ci/release.lock"] + SECOND_CHECK_STEP
+    + PRERELEASE_STEP
 )
 
 # The drills after the checks. They decide nothing, but each is the evidence
@@ -709,7 +724,12 @@ class TheReleaseStepsAreExactlyThese(unittest.TestCase):
         self.assertEqual([line for line in job if "continue-on-error" in line], [])
         self.assertEqual(
             [line.strip() for line in job if line.strip().startswith("if:")],
-            ["if: github.ref_type == 'tag'", "if: github.ref_type == 'tag'", "if: github.ref_type != 'tag'"],
+            [
+                "if: github.ref_type == 'tag'",
+                "if: \"${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') && !contains(github.ref_name, '+') }}\"",
+                "if: \"${{ github.ref_type == 'tag' && (contains(github.ref_name, '-') || contains(github.ref_name, '+')) }}\"",
+                "if: github.ref_type != 'tag'",
+            ],
         )
         self.assertEqual([line for line in job if "|| true" in line or "|| :" in line], [])
 
@@ -776,6 +796,7 @@ class NothingBeforeTheConditionCanChangeWhatItRuns(unittest.TestCase):
         SCRIPT.parent / "fetch_slsa_verifier.sh",
         SCRIPT.parent / "read_lock.sh",
         SCRIPT.parent / "release_gate.py",
+        SCRIPT.parent / "release_tag_class.py",
         # Both locks are read by read_lock.sh and never sourced; they are held
         # to the same rules, so that a reader of the diff reads them as it does.
         SCRIPT.parent / "release.lock",

@@ -88,26 +88,22 @@ jobs:
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         run: python3 tools/ci/lanes_guard.py --base .ci/base --head .
 
+      # fetch-depth 2 keeps the tagged commit's first parent. A tag push has no
+      # base SHA (github.event.before is forty zeros); fork_rehearsal_mode.sh
+      # diffs that parent and skips an unchanged rehearsal. Pull requests and
+      # pushes to main still rehearse when these inputs change.
       - name: Select the fork source rehearsal
         id: fork
         env:
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           BEFORE: ${{ github.event.before }}
         run: |
-          paths=(.github/workflows/verified-ci.yml tools/ci/agentgateway tools/ci/agentgateway.lock tools/ci/read_lock.sh deny.toml)
-          # The weekly schedule re-runs the reviewed lock. It does not build
-          # the moving upstream tag: that tag's scripts are unreviewed
-          # third-party code. This job has no secrets (TG-AUD-095).
-          mode=pinned
-          if [[ -d .ci/base/.git ]]; then
-            before_tree=$(git -C .ci/base ls-tree -r HEAD -- "${paths[@]}")
-          elif [[ "$EVENT" == push && "$GITHUB_REF" == refs/heads/main && "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BEFORE^{commit}"; then
-            before_tree=$(git ls-tree -r "$BEFORE" -- "${paths[@]}")
-          fi
-          if [[ -v before_tree ]]; then
-            head_tree=$(git ls-tree -r HEAD -- "${paths[@]}")
-            if [[ "$before_tree" == "$head_tree" ]]; then mode=skip; fi
-          fi
+          mode=$(bash tools/ci/fork_rehearsal_mode.sh "$EVENT" "$REF" "$BEFORE")
+          case "$mode" in
+            pinned|skip) ;;
+            *) echo "::error::unexpected fork rehearsal mode"; exit 1 ;;
+          esac
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
   fork:

@@ -66,16 +66,43 @@ Before the first release publishes, every requirement below must be closed and v
 
 | Requirement | Status today | Evidence / open gap |
 |-------------|-------------|---------------------|
-| **SLSA source-archive provenance** | **Implemented in CI** (non-publishing) | [`.github/workflows/slsa-provenance.yml`](.github/workflows/slsa-provenance.yml) emits signed source-archive attestations on `v*` tag pushes and manual runs; ancestry guard requires the commit on `main`; SHA-256-pinned `slsa-verifier` checks Sigstore signature, Rekor log entry, repo, tag, builder, and `tools/ci/release.lock` policy. Verified in [hosted rehearsal run `47598281061`](https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/47598281061) (accepted genuine branch archive; rejected wrong tag, wrong repo, altered archive, off-main commit, and substituted ref). |
+| **SLSA source-archive provenance** | **Implemented in CI** (non-publishing) | [`.github/workflows/slsa-provenance.yml`](.github/workflows/slsa-provenance.yml) emits signed source-archive attestations on final `vMAJOR.MINOR.PATCH` tag pushes and manual runs. A prerelease or build tag such as `v0.1.0-rc.1` does not start that push run, and a manual run on one records the skip instead of failing the release gate. The gate still accepts only `vMAJOR.MINOR.PATCH`. The ancestry guard requires the commit on `main`. SHA-256-pinned `slsa-verifier` checks the Sigstore signature, Rekor log entry, repo, tag, builder, and `tools/ci/release.lock`. Verified in [hosted rehearsal run `47598281061`](https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/47598281061) (accepted a genuine branch archive; rejected the wrong tag, the wrong repo, an altered archive, an off-main commit, and a substituted ref). |
 | **Binary rebuild & review preflight** | **Implemented offline** (non-publishing) | [`docs/how-to/review-release-candidate.md`](docs/how-to/review-release-candidate.md) compares five Release 1a services and verifies two detached reviews of the tag object, artifact hashes, and deployed claim records. |
 | **Binary distribution verifier** | **Implemented offline** (non-publishing) | [`docs/how-to/verify-release-distribution.md`](docs/how-to/verify-release-distribution.md) checks per-service provenance, keyless signatures on each binary and its CycloneDX inventory, the builder signature, and two distribution endorsements (private review requires the candidate preflight). The source workflow does not yet produce these binary proofs; a complete signed distribution and customer verification rehearsal remain open. |
 | **Keyless Sigstore image & binary signing** | **Open** | No release binary or container image is published yet. |
 | **Independent second builder** | **Open** | Rebuild under a second administrative domain and publish only on digest match. |
 | **Two-maintainer release publication** | **Open** | Short-lived publishing credentials with two-maintainer approval and separate publishing identity. |
 | **Signed CycloneDX SBOM** | **Partial** | [`.github/workflows/sbom.yml`](.github/workflows/sbom.yml) generates a reference-gateway CycloneDX SBOM, and the [builder procedure](docs/how-to/verify-release-distribution.md#prepare-unsigned-inventories-in-the-builder) prepares unsigned Cargo service inventories for review and completion; signed release SBOMs remain open. |
-| **Protected-tag ruleset & customer verification** | **Open** | Requires repository ruleset blocking tag updates/deletions and a completed customer verification rehearsal against a signed distribution. |
+| **Protected release tags** | **Active** | Ruleset `release tags` (`28939859`) is enforced. It targets `refs/tags/v*`, allows creating a tag, and blocks deletion, update, and non-fast-forward moves. There are no bypass actors. Confirmed from the live ruleset on 17 December 2026. |
+| **Customer verification of a signed distribution** | **Open** | The tag ruleset does not by itself complete a customer rehearsal against a signed binary distribution. |
 
-> **Warning: Known trust boundary in current provenance workflow.** The commit under release currently supplies `tools/ci/release.lock`, gate code, and the verifier pin. The reusable SLSA generator requests `contents: write` for an optional upload job; TatarusGate sets `upload-assets: false` and relies on repository rulesets to constrain that permission until a separate publishing identity and protected-tag ruleset are enforced.
+> **Warning: Known trust boundary in current provenance workflow.** The commit under release currently supplies `tools/ci/release.lock`, the gate code, and the verifier pin. The reusable SLSA generator requests `contents: write` for an optional upload job; TatarusGate sets `upload-assets: false`. Ruleset `28939859` now blocks moving or deleting a `v*` tag. A separate publishing identity is still not in place, so that `contents: write` grant is not a publisher.
+
+## Release tags and signing
+
+Live repository rulesets, read from GitHub on 17 December 2026. Files in this repository do not change them.
+
+| Ruleset | ID | What it enforces now |
+|---------|----|----------------------|
+| `main` | `28669761` | Active. Deletion and force-push are blocked. A pull request is required, with **zero** approving reviews and without approval of the latest push. CodeQL, code quality, and Copilot code review are on. `Verified CI` is a strict required check. The maintainer decision of 17 December 2026 keeps `required_approving_review_count` and `require_last_push_approval` at those pre-activation values until a second trusted maintainer with write access is confirmed. |
+| `release tags` | `28939859` | Active since 2026-12-07. Targets `refs/tags/v*`. A new tag may be created. An existing tag cannot be deleted, updated, or moved. No bypass actors. |
+
+Tag signing, as of the tags cut on 17 December 2026:
+
+- `v0.1.0` and `v0.1.0-rc.1` are annotated tags. `git verify-tag` reports no signature on either. They are not signed releases.
+- Maintainer signing keys are not published. An unsigned tag is not a signature control. Immutability comes from ruleset `28939859`, not from a signature.
+- When signing keys are published, a release tag has to be an annotated tag signed by a published maintainer key. Until then, do not describe a tag as signed, and do not treat creating a tag as publishing a release.
+
+## What publication still requires
+
+These gates stay open. None of them is closed by the tag ruleset or by the source-archive attestation:
+
+- An independent second builder, and publication only when the digests match.
+- Two-maintainer approval with short-lived publishing credentials and a publishing identity separate from the tag creator.
+- Keyless Sigstore signatures on release binaries and container images. None are published.
+- A signed CycloneDX SBOM for the release. The reference-gateway workflow and the unsigned Cargo inventory procedure are not that SBOM.
+- A completed customer verification rehearsal against a signed distribution.
+- The two `main` review settings named above, which the maintainer has deferred.
 
 ---
 
@@ -85,7 +112,7 @@ Controls enforced in repository configuration today ([`.github/workflows/verifie
 
 | Control | Enforcement |
 |---------|-------------|
-| **GitHub Actions pinning** | Every third-party action is pinned to a full commit SHA (verified by `tools/ci/check_action_pins.py` and `zizmor`) |
+| **GitHub Actions pinning** | Every third-party action is pinned to a full commit SHA (verified by `tools/ci/check_action_pins.py` and `zizmor`), except the SLSA reusable builder. Generator v2.1.0 must be called as `@v2.1.0`. A 40-character SHA, including `f7dd8c54c2067bafc12ca7a55595d5ee9b75204a` (the commit of tag v2.1.0), fails the generator with `Expected ref of the form refs/tags/vX.Y.Z`. Scorecard's Pinned-Dependencies alert on that one `uses:` line is this constraint, documented in the workflow and in [tools/ci/README.md](tools/ci/README.md). |
 | **Least-privilege tokens** | **Verified CI** grants `contents: read` at the workflow level; jobs requiring extra scopes (Scorecard, provenance) grant them on that job only |
 | **Reference Python hashes** | Reference gateway wheels are hash-pinned in `reference/requirements.txt` (`--require-hashes --only-binary=:all:`) |
 | **Rust dependency locks** | Exact `=` pins in `Cargo.toml`, locked builds (`--locked`), `cargo-deny` advisory/licence/source checks |
@@ -96,4 +123,4 @@ Controls enforced in repository configuration today ([`.github/workflows/verifie
 
 ## Repository settings outside Git
 
-Branch protection, tag rulesets, secret scanning, and push protection are GitHub repository settings not modified by files in this repository. The active `main` ruleset and recommended governance controls — including enabling secret scanning and push protection as owner actions — are documented in [docs/governance/branch-protection.md](docs/governance/branch-protection.md).
+Branch protection, tag rulesets, secret scanning, and push protection are GitHub repository settings. Files in this repository do not change them. The live `main` and `release tags` rulesets are summarized above. Secret scanning is on: it opened alert #1. Push protection and the other settings outside rulesets are recorded in [docs/governance/branch-protection.md](docs/governance/branch-protection.md).
