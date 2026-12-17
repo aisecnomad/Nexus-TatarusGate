@@ -153,6 +153,11 @@ impl RevocationSet {
     /// Refuses an edge initiator that is revoked as a workload, as a tenant, or as the one pod
     /// instance its certificate names (`REV-017`). A kill of a compromised edge replica has to
     /// stop that replica opening trees while its healthy siblings go on.
+    ///
+    /// `pod` is `None` when the certificate names no pod instance. A pod-instance kill does not
+    /// match that edge: there is no instance id to compare, and the kill is not applied to every
+    /// replica of the workload. A workload kill and a tenant kill still match, so an edge that
+    /// cannot be named as an instance is stopped by those. See TS6.
     pub(super) fn check_edge(
         &self,
         edge: &SpiffeId,

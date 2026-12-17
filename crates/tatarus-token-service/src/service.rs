@@ -778,6 +778,18 @@ impl TokenService {
         self.pod_binding_changes.get_or_insert_with(Vec::new);
     }
 
+    /// The bindings held now, one record each, in the map's order.
+    ///
+    /// A host compacts its journal to this set. The records are the live state, not the
+    /// append-only history.
+    #[must_use]
+    pub fn pod_binding_snapshot(&self) -> Vec<PodBindingRecord> {
+        self.pod_isolation
+            .iter()
+            .map(|(key, state)| PodBindingRecord::of(key, state))
+            .collect()
+    }
+
     /// The changes to the pod bindings since the last call, oldest first. Empty unless
     /// [`TokenService::keep_pod_binding_changes`] was called.
     pub fn take_pod_binding_changes(&mut self) -> Vec<PodBindingChange> {

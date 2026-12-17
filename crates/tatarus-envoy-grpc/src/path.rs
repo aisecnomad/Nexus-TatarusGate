@@ -226,6 +226,30 @@ pub trait Assembly: Send + Sync + 'static {
     fn settle(&self, orphan: Orphan) -> Result<(), Orphan>;
 }
 
+/// How the path check ends when the forwarding binding may be absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResourcePath {
+    /// A `POST` to the bound resource path.
+    Accept,
+    /// A binding exists and this request is not a `POST` to its path.
+    Mismatch,
+    /// No binding. The check fails closed; it is not skipped.
+    Missing,
+}
+
+/// The path check for one Check.
+///
+/// `resource` is [`ExchangeBinding::audience`]'s path. `None` refuses the
+/// call here, rather than letting it through to be refused on the stream
+/// after a reservation.
+pub(crate) fn resource_path(method: &str, path: &str, resource: Option<&str>) -> ResourcePath {
+    match resource {
+        None => ResourcePath::Missing,
+        Some(resource) if method == "POST" && path == resource => ResourcePath::Accept,
+        Some(_) => ResourcePath::Mismatch,
+    }
+}
+
 /// The token of an `Authorization: Bearer <token>` header, if that is
 /// exactly what the request carries.
 ///
@@ -413,15 +437,30 @@ impl<A: Assembly> EnvoyPath<A> {
         // `ResourceUri` has one spelling, so the comparison is exact. The
         // resource is read from the binding the forward is made on, not from
         // the target of admission: the two come from different methods of the
-        // assembly, and a target with no audience must not skip the check. A
-        // route with no binding forwards nothing and is refused on the stream.
-        if let Some(binding) = self.assembly.binding(&route)
-            && (request.method() != "POST" || request.path() != binding.audience.path())
-        {
-            lane.deny(EnvoyImmediateResponse::from_refusal(
-                Refusal::new(Reason::RouteForbidden, Stage::Validate).with_trace(trace_id),
-            ));
-            return;
+        // assembly, and a target with no audience must not skip the check.
+        // A route with no binding forwards nothing. That is refused here,
+        // before a reservation, and not left to the stream.
+        match resource_path(
+            request.method(),
+            request.path(),
+            self.assembly
+                .binding(&route)
+                .as_ref()
+                .map(|binding| binding.audience.path()),
+        ) {
+            ResourcePath::Accept => {}
+            ResourcePath::Mismatch => {
+                lane.deny(EnvoyImmediateResponse::from_refusal(
+                    Refusal::new(Reason::RouteForbidden, Stage::Validate).with_trace(trace_id),
+                ));
+                return;
+            }
+            ResourcePath::Missing => {
+                lane.deny(EnvoyImmediateResponse::from_refusal(
+                    Refusal::new(Reason::PolicyError, Stage::Validate).with_trace(trace_id),
+                ));
+                return;
+            }
         }
         // The token is borrowed by the call for as long as the call lives,
         // and the call by the admission that gates 1 to 3 give back.

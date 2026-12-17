@@ -12,31 +12,40 @@
 //!
 //! # Order
 //!
-//! A change is appended while the service's lock is still held by the mint that made it, and
-//! the mint is withdrawn if the append fails. No other request can therefore be admitted by a
-//! binding that is not on disk. The wait is one disk synchronisation, for the first mint of a
-//! pod and for no later one.
+//! The mint applies the binding in memory, drops the service lock, and only then waits for
+//! the disk. The wait runs through [`block_off_worker`], so a tokio worker is not parked, and
+//! the service mutex is not held across it: health and any other call that only needs the
+//! service proceed. A separate gate serialises binding writes. No mint is admitted against a
+//! binding whose write has not finished, because the gate is held until that write returns
+//! or is handed to recovery, and a journal that is still uncertain refuses mints.
 //!
 //! # Failure
 //!
-//! A failed write poisons the log (see `tatarus_wal::framed`), and from then on this process
-//! refuses every mint, the same as for a revocation checkpoint it cannot write: memory may
-//! hold a binding the disk does not, and a token must not rest on it. A restart reads what is
-//! really on disk. A journal that cannot be read, or whose records contradict each other,
-//! stops the process from starting; the operator must not delete it to get past that, since
-//! an empty journal is every pod unbound.
+//! A failed sync poisons the framed log, and from then on this process refuses every mint
+//! until it is restarted over the disk. A sync that does not finish within [`WRITE_LIMIT`]
+//! does not: the mint is withheld, the journal is marked uncertain, and a recovery thread
+//! waits for that sync without the service lock. When the sync lands, recovery writes the
+//! release of the withheld mint and minting resumes. A journal that cannot be read at start,
+//! or whose records contradict each other, stops the process from starting.
+//!
+//! # Bound
+//!
+//! The log is append-only until it holds [`COMPACT_AFTER_RECORDS`] more records than the
+//! live bindings. It is then replaced with one record per live binding (`FramedLog::replace_with`).
+//! After that, the directory holds the live set and not the history of releases.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::path::Path;
-use std::pin::pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tatarus_token_service::{PodBindingChange, TokenService};
+use tatarus_token_service::{PodBindingChange, PodBindingRecord, TokenService};
 use tatarus_wal::framed::{OsSegments, SegmentOpener};
 use tatarus_wal::{FramedLog, FramedLogOptions, LogError};
 
@@ -47,10 +56,22 @@ pub const POD_BINDINGS_DIR: &str = "pod-bindings";
 const MAX_RECORD_BYTES: usize = 8 * 1024;
 const MAX_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 const FORMAT: u8 = 1;
-/// How long one change may wait for the disk. The wait is made with the service's lock held,
-/// so it is also how long a disk that has stopped answering, without failing, can hold every
-/// other request. Past it the change counts as not written and the journal as failed.
+/// How long one change may wait for the disk on the mint that made it.
+///
+/// Past this the mint is withheld and recovery keeps waiting. The service lock is not held,
+/// so the limit is not how long every other request is stuck.
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
+/// How long one wait in the recovery thread parks before it looks again.
+///
+/// The thread keeps waiting until the sync returns or the log is poisoned. This is only
+/// how often that wait is sliced, so a stuck disk does not need a restart to become a
+/// refusal, and a disk that answers does not leave minting refused.
+const RECOVERY_SLICE: Duration = Duration::from_secs(60);
+/// Compact once the log has this many records more than the live bindings.
+///
+/// The compacted log is one `Bound` record per binding still held. Releases, and binds
+/// that were withdrawn, are not kept.
+pub const COMPACT_AFTER_RECORDS: u64 = 64;
 
 /// One record of the journal.
 #[derive(Serialize, Deserialize)]
@@ -81,23 +102,47 @@ pub enum PodBindingJournalError {
     },
 }
 
-/// A change could not be made durable. The journal accepts nothing more until the process
-/// restarts.
+/// A change could not be made durable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("a pod binding could not be made durable")]
 pub struct PodBindingUnwritable;
 
-/// The journal of one Token Service process.
-pub struct PodBindingJournal {
+/// Why a write stopped. A poison lasts until restart. A timeout is recovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteStop {
+    /// The framed log failed a sync and will not take another record.
+    Poisoned,
+    /// The sync did not finish within the write limit. Recovery owns it.
+    TimedOut,
+}
+
+type AppendFuture = Pin<Box<dyn Future<Output = Result<u64, LogError>> + Send>>;
+
+struct State {
     log: FramedLog,
     failed: AtomicBool,
-    write_limit: Duration,
+    /// A sync is still in flight, or its release has not been written. Mints are refused.
+    uncertain: AtomicBool,
+    recovering: AtomicBool,
+    inflight: Mutex<Option<AppendFuture>>,
+    /// Records to append after the in-flight sync, oldest first. The release of a withheld
+    /// mint is one of them.
+    deferred: Mutex<Vec<Vec<u8>>>,
+    write_limit: Mutex<Duration>,
+    compact_after: AtomicU64,
+    /// Serialises binding writes. Not the service mutex.
+    gate: Mutex<()>,
+}
+
+/// The journal of one Token Service process.
+pub struct PodBindingJournal {
+    state: Arc<State>,
 }
 
 impl std::fmt::Debug for PodBindingJournal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PodBindingJournal")
-            .field("records", &self.log.last_seq())
+            .field("records", &self.state.log.last_seq())
             .field("failed", &self.has_failed())
             .finish()
     }
@@ -106,7 +151,7 @@ impl std::fmt::Debug for PodBindingJournal {
 impl PodBindingJournal {
     /// Opens the journal in `dir`, creating it if it does not exist, applies every stored
     /// change to `service` in order, and has the service keep its later changes for
-    /// [`PodBindingJournal::persist`]. Returns the journal and how many records it held.
+    /// [`PodBindingJournal::commit`]. Returns the journal and how many records it held.
     ///
     /// Call it once, before the service serves anything. It reads the disk and blocks.
     ///
@@ -157,62 +202,347 @@ impl PodBindingJournal {
         service.keep_pod_binding_changes();
         Ok((
             Self {
-                log,
-                failed: AtomicBool::new(false),
-                write_limit: WRITE_LIMIT,
+                state: Arc::new(State {
+                    log,
+                    failed: AtomicBool::new(false),
+                    uncertain: AtomicBool::new(false),
+                    recovering: AtomicBool::new(false),
+                    inflight: Mutex::new(None),
+                    deferred: Mutex::new(Vec::new()),
+                    write_limit: Mutex::new(WRITE_LIMIT),
+                    compact_after: AtomicU64::new(COMPACT_AFTER_RECORDS),
+                    gate: Mutex::new(()),
+                }),
             },
             report.records,
         ))
     }
 
-    /// Sets how long one change may wait for the disk, in place of five seconds. A test of a
-    /// disk that stops answering sets it short.
+    /// Sets how long one change may wait for the disk on the mint that made it, in place of
+    /// five seconds. A test of a disk that stops answering sets it short.
     #[must_use]
-    pub fn with_write_limit(mut self, limit: Duration) -> Self {
-        self.write_limit = limit;
+    pub fn with_write_limit(self, limit: Duration) -> Self {
+        *self
+            .state
+            .write_limit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = limit;
         self
     }
 
-    /// Whether a change could not be made durable since the journal was opened. While it is
-    /// so, nothing may be minted.
+    /// Compacts after this many records beyond the live bindings, in place of
+    /// [`COMPACT_AFTER_RECORDS`]. A test of compaction sets it to zero.
     #[must_use]
-    pub fn has_failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire) || self.log.is_poisoned()
+    pub fn with_compact_after(self, extra: u64) -> Self {
+        self.state.compact_after.store(extra, Ordering::Release);
+        self
     }
 
-    /// Makes durable every change `service` made to its pod bindings since the last call.
-    /// Call it with the service's lock held, before the lock is given up and before anything
-    /// the change admitted is released. It waits for the disk when there is a change, and
-    /// returns `Ok` at once when there is none, whatever happened before: a caller that mints
-    /// asks [`PodBindingJournal::has_failed`] first.
+    /// Whether a mint must be refused: the log is poisoned, or a sync has not been reconciled.
+    #[must_use]
+    pub fn has_failed(&self) -> bool {
+        self.state.failed.load(Ordering::Acquire)
+            || self.state.log.is_poisoned()
+            || self.state.uncertain.load(Ordering::Acquire)
+    }
+
+    /// The gate that serialises binding writes. Hold it across [`Self::commit`], and not
+    /// across a call that needs the service lock first: the service lock is taken, the
+    /// changes copied out, and only then is this gate taken.
+    pub(crate) fn lock_gate(&self) -> MutexGuard<'_, ()> {
+        self.state
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Appends `changes` and waits up to the write limit for each sync.
+    ///
+    /// Call it while holding [`Self::lock_gate`], and not while holding the service mutex.
+    /// The calling thread blocks. On a tokio runtime, call it from [`block_off_worker`].
     ///
     /// # Errors
-    /// Returns [`PodBindingUnwritable`] when a change is not known to be on disk, because this
-    /// write failed, did not finish within the write limit, or an earlier one did either. The changes are dropped: the caller withdraws what
-    /// it minted, and the journal stays failed.
-    pub fn persist(&self, service: &mut TokenService) -> Result<(), PodBindingUnwritable> {
-        let changes = service.take_pod_binding_changes();
+    /// [`WriteStop::Poisoned`] when the log failed. [`WriteStop::TimedOut`] when a sync did
+    /// not finish in time: the journal is uncertain, the unfinished sync is kept, and any
+    /// change not yet submitted is deferred. Call [`Self::defer`] with the release, drop the
+    /// gate, then [`Self::spawn_recovery`].
+    pub(crate) fn commit(&self, changes: Vec<PodBindingChange>) -> Result<(), WriteStop> {
         if changes.is_empty() {
             return Ok(());
         }
-        if self.has_failed() {
-            return Err(PodBindingUnwritable);
+        if self.hard_failed() {
+            return Err(WriteStop::Poisoned);
         }
-        for change in changes {
-            let written = serde_json::to_vec(&Stored { v: FORMAT, change })
-                .map_err(|_| LogError::Closed)
-                .and_then(|record| {
-                    // A write still in flight when the limit passes may yet reach the disk.
-                    // It is counted as lost: the token is withheld and the journal fails, so
-                    // the worst a late write does is leave a pod bound after a restart.
-                    wait(self.log.append(record), self.write_limit).unwrap_or(Err(LogError::Closed))
-                });
-            if written.is_err() {
-                self.failed.store(true, Ordering::Release);
-                return Err(PodBindingUnwritable);
+        if self.state.uncertain.load(Ordering::Acquire) {
+            self.defer(changes);
+            return Err(WriteStop::TimedOut);
+        }
+        for (index, change) in changes.iter().enumerate() {
+            let record = match encode(change) {
+                Ok(record) => record,
+                Err(()) => return Err(WriteStop::Poisoned),
+            };
+            if let Some(pending) = self.wait_append(record) {
+                self.store_inflight(pending);
+                self.defer_slice(changes.split_at(index.saturating_add(1)).1);
+                return Err(WriteStop::TimedOut);
+            }
+            if self.hard_failed() {
+                self.defer_slice(changes.split_at(index.saturating_add(1)).1);
+                return Err(WriteStop::Poisoned);
             }
         }
         Ok(())
+    }
+
+    /// Keeps `changes` to be appended after the in-flight sync. Call it while holding the gate.
+    pub(crate) fn defer(&self, changes: Vec<PodBindingChange>) {
+        self.defer_slice(&changes);
+    }
+
+    /// Replaces the log with one record per live binding when the history is past the bound.
+    ///
+    /// Call it while holding the gate, after a commit that succeeded. A sync that does not
+    /// finish in the write limit is left with the writer; the bind already committed stands.
+    /// A failed replacement poisons the log, as every failed sync does.
+    ///
+    /// # Errors
+    /// [`WriteStop::Poisoned`] when the replacement failed.
+    pub(crate) fn maybe_compact(&self, live: &[PodBindingRecord]) -> Result<(), WriteStop> {
+        let live_count = u64::try_from(live.len()).unwrap_or(u64::MAX);
+        let extra = self.state.compact_after.load(Ordering::Acquire);
+        if self.state.log.last_seq() <= live_count.saturating_add(extra) {
+            return Ok(());
+        }
+        let mut records = Vec::with_capacity(live.len());
+        for record in live {
+            let encoded = encode(&PodBindingChange::Bound(record.clone()))
+                .map_err(|()| WriteStop::Poisoned)?;
+            records.push(encoded);
+        }
+        let mut fut: Pin<Box<dyn Future<Output = Result<(), LogError>> + Send>> =
+            Box::pin(self.state.log.replace_with(records));
+        match wait(fut.as_mut(), self.write_limit()) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(_)) => {
+                self.state.failed.store(true, Ordering::Release);
+                Err(WriteStop::Poisoned)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Starts the thread that finishes an uncertain sync. It does not hold the service lock.
+    /// One thread runs at a time; a second call while it runs does nothing. A poisoned log
+    /// is not recovered: the process has to restart.
+    pub(crate) fn spawn_recovery(&self) {
+        if self.hard_failed() {
+            return;
+        }
+        if self
+            .state
+            .recovering
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let spawned = thread::Builder::new()
+            .name("pod-binding-recover".to_owned())
+            .spawn(move || recover(state));
+        if spawned.is_err() {
+            self.state.recovering.store(false, Ordering::Release);
+            tracing::error!("could not start pod binding recovery; the next mint will try again");
+        }
+    }
+
+    fn hard_failed(&self) -> bool {
+        self.state.failed.load(Ordering::Acquire) || self.state.log.is_poisoned()
+    }
+
+    fn write_limit(&self) -> Duration {
+        *self
+            .state
+            .write_limit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for one append. `Some` is a sync that did not finish; the future must be kept.
+    /// `None` is a finished append, successful or poisoned (`hard_failed` says which).
+    fn wait_append(&self, record: Vec<u8>) -> Option<AppendFuture> {
+        // Own a log handle so the future can move to the recovery thread.
+        let log = self.state.log.clone();
+        let mut fut: AppendFuture = Box::pin(async move { log.append(record).await });
+        match wait(fut.as_mut(), self.write_limit()) {
+            Some(Ok(_)) => None,
+            Some(Err(_)) => {
+                self.state.failed.store(true, Ordering::Release);
+                None
+            }
+            None => Some(fut),
+        }
+    }
+
+    fn store_inflight(&self, fut: AppendFuture) {
+        let mut slot = self
+            .state
+            .inflight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(fut);
+        self.state.uncertain.store(true, Ordering::Release);
+    }
+
+    fn defer_slice(&self, changes: &[PodBindingChange]) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut deferred = self
+            .state
+            .deferred
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for change in changes {
+            if let Ok(record) = encode(change) {
+                deferred.push(record);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static OFF_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ClearOffWorker;
+
+impl Drop for ClearOffWorker {
+    fn drop(&mut self) {
+        OFF_WORKER.with(|flag| flag.set(false));
+    }
+}
+
+/// Runs `work` where a blocking wait is allowed.
+///
+/// On a multi-thread tokio runtime the call is [`tokio::task::block_in_place`], so the
+/// runtime replaces the worker for the duration and the wait does not park one. A
+/// current-thread runtime refuses `block_in_place`; the wait needs no runtime, so it
+/// runs on a thread of its own. Off a runtime, and when already inside this call,
+/// `work` runs on this thread.
+pub(crate) fn block_off_worker<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    if tokio::runtime::Handle::try_current().is_err() || OFF_WORKER.with(Cell::get) {
+        return work();
+    }
+    if tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::CurrentThread
+    {
+        return std::thread::scope(|scope| {
+            let handle = scope.spawn(work);
+            match handle.join() {
+                Ok(value) => value,
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        });
+    }
+    tokio::task::block_in_place(|| {
+        OFF_WORKER.with(|flag| flag.set(true));
+        let _clear = ClearOffWorker;
+        work()
+    })
+}
+
+fn encode(change: &PodBindingChange) -> Result<Vec<u8>, ()> {
+    serde_json::to_vec(&Stored {
+        v: FORMAT,
+        change: change.clone(),
+    })
+    .map_err(|_| ())
+}
+
+fn recover(state: Arc<State>) {
+    loop {
+        if state.failed.load(Ordering::Acquire) || state.log.is_poisoned() {
+            state.failed.store(true, Ordering::Release);
+            state.uncertain.store(false, Ordering::Release);
+            state.recovering.store(false, Ordering::Release);
+            return;
+        }
+        let pending = {
+            let _gate = state.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            state
+                .inflight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        };
+        if let Some(mut fut) = pending {
+            let limit = *state
+                .write_limit
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // The slice is the recovery wait, at least the mint's limit, so a test that
+            // shortens the mint limit still observes the sync once the disk answers.
+            let limit = limit.max(RECOVERY_SLICE);
+            match wait(fut.as_mut(), limit) {
+                Some(Ok(_)) => {}
+                Some(Err(_)) => {
+                    state.failed.store(true, Ordering::Release);
+                    state.uncertain.store(false, Ordering::Release);
+                    state.recovering.store(false, Ordering::Release);
+                    return;
+                }
+                None => {
+                    let _gate = state.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut slot = state
+                        .inflight
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if slot.is_none() {
+                        *slot = Some(fut);
+                    }
+                    continue;
+                }
+            }
+            continue;
+        }
+        let next = {
+            let _gate = state.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut deferred = state
+                .deferred
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if deferred.is_empty() {
+                state.uncertain.store(false, Ordering::Release);
+                state.recovering.store(false, Ordering::Release);
+                return;
+            }
+            deferred.remove(0)
+        };
+        let log = state.log.clone();
+        let mut fut: AppendFuture = Box::pin(async move { log.append(next).await });
+        let limit = *state
+            .write_limit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match wait(fut.as_mut(), limit) {
+            Some(Ok(_)) => {}
+            Some(Err(_)) => {
+                state.failed.store(true, Ordering::Release);
+                state.uncertain.store(false, Ordering::Release);
+                state.recovering.store(false, Ordering::Release);
+                return;
+            }
+            None => {
+                let _gate = state.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                *state
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(fut);
+                state.uncertain.store(true, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -224,21 +554,19 @@ impl Wake for Unpark {
     }
 }
 
-/// Runs `future` to its end on this thread.
+/// Polls `future` until it is ready or `limit` has passed.
 ///
-/// The log's writer is a thread of its own and answers through a channel, so the future needs
-/// no runtime to make progress, and this may be called from inside one: the service's lock is
-/// a blocking lock already, and the wait is one `fdatasync`.
-fn wait<F: Future>(future: F, limit: Duration) -> Option<F::Output> {
+/// The log's writer is a thread of its own and answers through a channel, so the future
+/// needs no runtime. Call it from [`block_off_worker`] or from the recovery thread, never
+/// from a tokio worker that holds the service mutex.
+fn wait<T>(mut future: Pin<&mut (dyn Future<Output = T> + Send)>, limit: Duration) -> Option<T> {
     let deadline = Instant::now().checked_add(limit);
-    let mut future = pin!(future);
     let waker = Waker::from(Arc::new(Unpark(thread::current())));
     let mut context = Context::from_waker(&waker);
     loop {
         if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
             return Some(output);
         }
-        // A spurious wake polls again; an `unpark` before this `park` is not lost.
         match deadline.and_then(|deadline| deadline.checked_duration_since(Instant::now())) {
             Some(left) if !left.is_zero() => thread::park_timeout(left),
             _ => return None,
