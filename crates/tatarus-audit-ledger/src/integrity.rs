@@ -6,30 +6,37 @@
 //!
 //! This module provides:
 //!
-//! - [`verify_append_only`]: checks a sequence of log entries for hash-chain
-//!   integrity, sequence gaps, timestamp regressions, and duplicate sequence
-//!   numbers.
-//! - [`AirGappedVerifier`]: a stateful verifier that can process entries
-//!   incrementally, verifying each against the running chain state.
-//! - [`AppendOnlyProof`]: a certificate that a contiguous range of entries
-//!   passed all integrity checks.
+//! - [`verify_append_only`]: checks a sequence of [`VerifiedEntry`] values
+//!   for hash-chain integrity, sequence gaps, timestamp regressions, and
+//!   duplicate sequence numbers.
+//! - [`AirGappedVerifier`]: a stateful verifier that can process
+//!   [`VerifiedEntry`] values incrementally, verifying each against the
+//!   running chain state.
+//! - [`AppendOnlyProof`]: a certificate that a contiguous range of verified
+//!   entries passed all integrity checks. Its fields are private and it
+//!   does not deserialise, so it cannot be typed by hand.
+//! - [`verify_hash_linkage`]: the structural check over untrusted
+//!   [`AuditEntry`] projections. It can report violations but can never
+//!   produce an [`AppendOnlyProof`].
 //!
 //! # What a clean result means, and what it does not
 //!
-//! These checks are structural. They read the `entry_hash` and `prev_hash`
-//! that the caller supplies and never see a receipt: nothing here recomputes
-//! a hash from content or checks a signature. A clean result therefore says
-//! that the supplied hashes link up, in order, with no gap, repeat or time
-//! regression. It says nothing about whether each hash is the hash of the
-//! receipt it stands for.
+//! A [`VerifiedEntry`] can only be constructed inside this crate, by
+//! [`crate::AuditLedger::verify_receipt_entry`] or
+//! [`crate::AuditLedger::verified_entries_for_instance`], after the
+//! receipt's DSSE signature has been checked against the replica's enrolled
+//! audit key, the payload has been shown to be byte-for-byte canonical, and
+//! `receipt_hash` has been recomputed from the receipt body and matched.
+//! There is no public path from caller-stated hashes to a
+//! [`VerifiedEntry`] or an [`AppendOnlyProof`]: an altered receipt carrying
+//! its stale stored hash, and a chain rewritten end to end under an
+//! unenrolled key, are both refused at construction.
 //!
-//! So the entries must come from a verified chain: build each [`AuditEntry`]
-//! from a receipt whose signature and canonical hash `chain.rs` has already
-//! checked against trusted keys. Fed hashes straight from an untrusted store,
-//! this module accepts a log in which a receipt was altered and its stored
-//! hash left alone, and one that was rewritten end to end.
+//! A clean [`verify_append_only`] result therefore says that entries whose
+//! content hashes and signatures were checked at construction link up, in
+//! order, with no gap, repeat or time regression.
 //!
-//! Three more things a clean result does not show:
+//! Three things a clean result still does not show:
 //!
 //! - **The end of the log.** Entries removed from the tail leave a shorter
 //!   chain that is still consistent. Only a head recorded somewhere else (a
@@ -37,10 +44,9 @@
 //! - **The start of the log.** A range may begin anywhere. Compare
 //!   [`TamperEvidence::first_sequence`] with 1, or start from
 //!   [`AirGappedVerifier::from_checkpoint`].
-//! - **Who made the proof.** [`AppendOnlyProof`] is a plain record with
-//!   public fields that also deserialises. It records that this code ran on
-//!   some entries; it is not a credential, and a party that is handed one
-//!   cannot tell it from one typed by hand.
+//! - **Completeness against other records.** Receipts that were never
+//!   presented to the ledger are invisible here; reconciliation against the
+//!   mint log and WAL is [`crate::reconcile_bridge`]'s job.
 //!
 //! # Security invariants
 //!
@@ -52,11 +58,12 @@
 
 use serde::{Deserialize, Serialize};
 
-/// A log entry as the verifier sees it.
+/// An untrusted projection of a log entry: only the fields needed for
+/// structural linkage checks.
 ///
-/// This is a projection of the full receipt: only the fields needed for
-/// integrity verification.  The caller extracts these from whatever
-/// envelope format the entries are stored in.
+/// Anyone can construct one with any hashes, so it is accepted only by
+/// [`verify_hash_linkage`], which reports violations and cannot mint an
+/// [`AppendOnlyProof`]. The proof path takes [`VerifiedEntry`] instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
     /// 1-based sequence number within a node's chain.
@@ -64,11 +71,99 @@ pub struct AuditEntry {
     /// Entry timestamp in milliseconds since the Unix epoch.
     pub timestamp_ms: i64,
     /// SHA-256 hash of this entry's canonical content, as the caller states
-    /// it. This module trusts the value and cannot check it: see the module
-    /// documentation.
+    /// it. Unchecked: see the module documentation.
     pub entry_hash: [u8; 32],
     /// Hash of the preceding entry (`None` iff `sequence == 1`).
     pub prev_hash: Option<[u8; 32]>,
+}
+
+/// A log entry whose receipt was verified before projection.
+///
+/// Construction is sealed: the only constructors are inside this crate and
+/// run only after [`crate::AuditLedger`] has checked the receipt's DSSE
+/// signature against the replica's enrolled audit key, shown the payload
+/// to be byte-for-byte canonical, and recomputed `receipt_hash` from the
+/// receipt body. `entry_hash` is the recomputed chain link hash
+/// (`SHA-256` of the canonical envelope payload), never a caller-stated
+/// value. There is no `Deserialize` impl and no public constructor:
+///
+/// ```compile_fail
+/// use tatarus_audit_ledger::integrity::VerifiedEntry;
+/// let _entry = VerifiedEntry {
+///     sequence: 1,
+///     timestamp_ms: 0,
+///     entry_hash: [0u8; 32],
+///     prev_hash: None,
+/// };
+/// ```
+///
+/// Raw projections cannot enter the proof path either:
+///
+/// ```compile_fail
+/// use tatarus_audit_ledger::integrity::{verify_append_only, AuditEntry};
+/// let entries = [AuditEntry {
+///     sequence: 1,
+///     timestamp_ms: 0,
+///     entry_hash: [0u8; 32],
+///     prev_hash: None,
+/// }];
+/// let _evidence = verify_append_only(&entries);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedEntry {
+    entry: AuditEntry,
+}
+
+impl VerifiedEntry {
+    /// Sealed constructor: callers in this crate must have verified the
+    /// receipt's signature and recomputed its hashes first (see
+    /// `AuditLedger::verify_receipt_entry`).
+    pub(crate) const fn from_verified_parts(
+        sequence: u64,
+        timestamp_ms: i64,
+        entry_hash: [u8; 32],
+        prev_hash: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            entry: AuditEntry {
+                sequence,
+                timestamp_ms,
+                entry_hash,
+                prev_hash,
+            },
+        }
+    }
+
+    /// 1-based sequence number within the replica's chain.
+    #[must_use]
+    pub const fn sequence(&self) -> u64 {
+        self.entry.sequence
+    }
+
+    /// Entry timestamp in milliseconds since the Unix epoch.
+    #[must_use]
+    pub const fn timestamp_ms(&self) -> i64 {
+        self.entry.timestamp_ms
+    }
+
+    /// Recomputed chain link hash of this entry.
+    #[must_use]
+    pub const fn entry_hash(&self) -> [u8; 32] {
+        self.entry.entry_hash
+    }
+
+    /// Hash of the preceding entry (`None` iff `sequence == 1`).
+    #[must_use]
+    pub const fn prev_hash(&self) -> Option<[u8; 32]> {
+        self.entry.prev_hash
+    }
+
+    /// The untrusted projection of this verified entry, for structural
+    /// checks and reporting. The reverse direction does not exist.
+    #[must_use]
+    pub const fn as_audit_entry(&self) -> &AuditEntry {
+        &self.entry
+    }
 }
 
 /// A violation of the append-only property.
@@ -128,22 +223,72 @@ impl TamperEvidence {
     }
 }
 
-/// A certificate that a contiguous range passed all integrity checks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A certificate that a contiguous range of [`VerifiedEntry`] values passed
+/// all integrity checks.
+///
+/// Fields are private, there is no public constructor, and the type does
+/// not deserialise: the only way to obtain one is [`proof_from_evidence`]
+/// over entries that verify cleanly. Serialisation is for reporting only;
+/// a serialised proof read back from storage is a claim, not a proof, and
+/// must be re-derived from the receipts.
+///
+/// ```compile_fail
+/// use tatarus_audit_ledger::integrity::AppendOnlyProof;
+/// let _proof = AppendOnlyProof {
+///     first_sequence: 1,
+///     last_sequence: 1,
+///     first_hash: [0u8; 32],
+///     last_hash: [0u8; 32],
+///     entries_verified: 1,
+/// };
+/// ```
+///
+/// ```compile_fail
+/// use tatarus_audit_ledger::integrity::AppendOnlyProof;
+/// let _proof: AppendOnlyProof = serde_json::from_str("{}").unwrap();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AppendOnlyProof {
-    /// Sequence number of the first verified entry.
-    pub first_sequence: u64,
-    /// Sequence number of the last verified entry.
-    pub last_sequence: u64,
-    /// Hash of the first verified entry.
-    pub first_hash: [u8; 32],
-    /// Hash of the last verified entry.
-    pub last_hash: [u8; 32],
-    /// Total number of entries in the verified range.
-    pub entries_verified: u64,
+    first_sequence: u64,
+    last_sequence: u64,
+    first_hash: [u8; 32],
+    last_hash: [u8; 32],
+    entries_verified: u64,
 }
 
-/// Verifies the append-only property of a slice of audit entries.
+impl AppendOnlyProof {
+    /// Sequence number of the first verified entry.
+    #[must_use]
+    pub const fn first_sequence(&self) -> u64 {
+        self.first_sequence
+    }
+
+    /// Sequence number of the last verified entry.
+    #[must_use]
+    pub const fn last_sequence(&self) -> u64 {
+        self.last_sequence
+    }
+
+    /// Hash of the first verified entry.
+    #[must_use]
+    pub const fn first_hash(&self) -> [u8; 32] {
+        self.first_hash
+    }
+
+    /// Hash of the last verified entry.
+    #[must_use]
+    pub const fn last_hash(&self) -> [u8; 32] {
+        self.last_hash
+    }
+
+    /// Total number of entries in the verified range.
+    #[must_use]
+    pub const fn entries_verified(&self) -> u64 {
+        self.entries_verified
+    }
+}
+
+/// Verifies the append-only property of a slice of verified entries.
 ///
 /// Entries must be in sequence order.  The function checks:
 /// 1. Each entry's `prev_hash` matches the preceding entry's `entry_hash`.
@@ -151,9 +296,25 @@ pub struct AppendOnlyProof {
 /// 3. Timestamps never regress.
 /// 4. No duplicate sequence numbers.
 ///
-/// Returns [`TamperEvidence`] with all violations found (empty if clean),
-/// or an [`AppendOnlyProof`] if the entire range is valid.
-pub fn verify_append_only(entries: &[AuditEntry]) -> TamperEvidence {
+/// Returns [`TamperEvidence`] with all violations found (empty if clean).
+/// Use [`proof_from_evidence`] to turn clean evidence over the same
+/// entries into an [`AppendOnlyProof`].
+pub fn verify_append_only(entries: &[VerifiedEntry]) -> TamperEvidence {
+    check_linkage(entries, VerifiedEntry::as_audit_entry)
+}
+
+/// Structural linkage check over untrusted entry projections.
+///
+/// Same checks as [`verify_append_only`], but over caller-stated hashes:
+/// linkage only, says nothing about whether any hash is the hash of the
+/// receipt it stands for. The result is evidence for investigation; it
+/// cannot be turned into an [`AppendOnlyProof`] — [`proof_from_evidence`]
+/// accepts only [`VerifiedEntry`] values.
+pub fn verify_hash_linkage(entries: &[AuditEntry]) -> TamperEvidence {
+    check_linkage(entries, |entry| entry)
+}
+
+fn check_linkage<T>(entries: &[T], project: impl Fn(&T) -> &AuditEntry) -> TamperEvidence {
     let mut violations = Vec::new();
 
     if entries.is_empty() {
@@ -169,6 +330,7 @@ pub fn verify_append_only(entries: &[AuditEntry]) -> TamperEvidence {
         let (Some(prev), Some(curr)) = (window.first(), window.get(1)) else {
             continue;
         };
+        let (prev, curr) = (project(prev), project(curr));
 
         // Hash chain: curr.prev_hash must equal prev.entry_hash
         match &curr.prev_hash {
@@ -216,8 +378,8 @@ pub fn verify_append_only(entries: &[AuditEntry]) -> TamperEvidence {
     // (but we don't enforce what the "correct" first prev_hash is —
     //  the caller supplies the genesis hash if needed via AirGappedVerifier)
 
-    let first_seq = entries.first().map(|e| e.sequence);
-    let last_seq = entries.last().map(|e| e.sequence);
+    let first_seq = entries.first().map(|e| project(e).sequence);
+    let last_seq = entries.last().map(|e| project(e).sequence);
 
     TamperEvidence {
         violations,
@@ -240,7 +402,7 @@ pub fn verify_append_only(entries: &[AuditEntry]) -> TamperEvidence {
 #[must_use]
 pub fn proof_from_evidence(
     evidence: &TamperEvidence,
-    entries: &[AuditEntry],
+    entries: &[VerifiedEntry],
 ) -> Option<AppendOnlyProof> {
     if entries.is_empty() {
         return None;
@@ -252,16 +414,16 @@ pub fn proof_from_evidence(
     let first = entries.first()?;
     let last = entries.last()?;
     Some(AppendOnlyProof {
-        first_sequence: first.sequence,
-        last_sequence: last.sequence,
-        first_hash: first.entry_hash,
-        last_hash: last.entry_hash,
+        first_sequence: first.sequence(),
+        last_sequence: last.sequence(),
+        first_hash: first.entry_hash(),
+        last_hash: last.entry_hash(),
         entries_verified: verified.entries_checked,
     })
 }
 
-/// A stateful verifier that processes entries incrementally without network
-/// access.
+/// A stateful verifier that processes verified entries incrementally
+/// without network access.
 ///
 /// Feed it entries one at a time or in batches; it accumulates violations
 /// and tracks the chain head.
@@ -308,8 +470,9 @@ impl AirGappedVerifier {
         }
     }
 
-    /// Verifies one entry against the running chain state.
-    pub fn verify_entry(&mut self, entry: &AuditEntry) {
+    /// Verifies one verified entry against the running chain state.
+    pub fn verify_entry(&mut self, entry: &VerifiedEntry) {
+        let entry = entry.as_audit_entry();
         // Hash chain
         if let Some(expected) = &self.last_hash {
             match &entry.prev_hash {
@@ -366,8 +529,8 @@ impl AirGappedVerifier {
         self.entries_verified = self.entries_verified.saturating_add(1);
     }
 
-    /// Verifies a batch of entries in order.
-    pub fn verify_batch(&mut self, entries: &[AuditEntry]) {
+    /// Verifies a batch of verified entries in order.
+    pub fn verify_batch(&mut self, entries: &[VerifiedEntry]) {
         for entry in entries {
             self.verify_entry(entry);
         }
@@ -414,7 +577,7 @@ mod tests {
     use super::*;
 
     #[allow(clippy::cast_possible_truncation)]
-    fn chain(start_seq: u64, count: u64) -> Vec<AuditEntry> {
+    fn chain(start_seq: u64, count: u64) -> Vec<VerifiedEntry> {
         let mut entries = Vec::with_capacity(count as usize);
         let mut prev: Option<[u8; 32]> = None;
         for i in 0..count {
@@ -426,12 +589,7 @@ mod tests {
                 .unwrap_or(i64::MAX)
                 .saturating_add(1)
                 .saturating_mul(1000);
-            entries.push(AuditEntry {
-                sequence: seq,
-                timestamp_ms: ts,
-                entry_hash: hash,
-                prev_hash: prev,
-            });
+            entries.push(VerifiedEntry::from_verified_parts(seq, ts, hash, prev));
             prev = Some(hash);
         }
         entries
@@ -466,7 +624,7 @@ mod tests {
     #[test]
     fn broken_hash_chain_detected() {
         let mut entries = chain(1, 5);
-        entries[2].prev_hash = Some([0xFF; 32]); // wrong prev_hash
+        entries[2].entry.prev_hash = Some([0xFF; 32]); // wrong prev_hash
         let evidence = verify_append_only(&entries);
         assert!(!evidence.is_clean());
         assert_eq!(evidence.violations.len(), 1);
@@ -479,7 +637,7 @@ mod tests {
     #[test]
     fn sequence_gap_detected() {
         let mut entries = chain(1, 5);
-        entries[3].sequence = 10; // gap from 3 to 10
+        entries[3].entry.sequence = 10; // gap from 3 to 10
         let evidence = verify_append_only(&entries);
         assert!(!evidence.is_clean());
         assert!(evidence.violations.iter().any(|v| matches!(
@@ -494,7 +652,7 @@ mod tests {
     #[test]
     fn duplicate_sequence_detected() {
         let mut entries = chain(1, 5);
-        entries[2].sequence = entries[1].sequence; // duplicate
+        entries[2].entry.sequence = entries[1].entry.sequence; // duplicate
         let evidence = verify_append_only(&entries);
         assert!(!evidence.is_clean());
         assert!(
@@ -508,7 +666,7 @@ mod tests {
     #[test]
     fn timestamp_regression_detected() {
         let mut entries = chain(1, 5);
-        entries[3].timestamp_ms = 1; // regression
+        entries[3].entry.timestamp_ms = 1; // regression
         let evidence = verify_append_only(&entries);
         assert!(!evidence.is_clean());
         assert!(
@@ -522,9 +680,9 @@ mod tests {
     #[test]
     fn multiple_violations_all_reported() {
         let mut entries = chain(1, 5);
-        entries[1].prev_hash = Some([0xBB; 32]); // broken chain
-        entries[2].sequence = entries[1].sequence; // duplicate
-        entries[3].timestamp_ms = 0; // regression
+        entries[1].entry.prev_hash = Some([0xBB; 32]); // broken chain
+        entries[2].entry.sequence = entries[1].entry.sequence; // duplicate
+        entries[3].entry.timestamp_ms = 0; // regression
         let evidence = verify_append_only(&entries);
         assert!(evidence.violations.len() >= 3);
     }
@@ -536,17 +694,17 @@ mod tests {
         let proof = proof_from_evidence(&evidence, &entries);
         assert!(proof.is_some());
         let proof = proof.unwrap();
-        assert_eq!(proof.first_sequence, 1);
-        assert_eq!(proof.last_sequence, 5);
-        assert_eq!(proof.entries_verified, 5);
-        assert_eq!(proof.first_hash, entries[0].entry_hash);
-        assert_eq!(proof.last_hash, entries[4].entry_hash);
+        assert_eq!(proof.first_sequence(), 1);
+        assert_eq!(proof.last_sequence(), 5);
+        assert_eq!(proof.entries_verified(), 5);
+        assert_eq!(proof.first_hash(), entries[0].entry_hash());
+        assert_eq!(proof.last_hash(), entries[4].entry_hash());
     }
 
     #[test]
     fn proof_from_dirty_evidence_is_none() {
         let mut entries = chain(1, 5);
-        entries[2].prev_hash = Some([0xFF; 32]);
+        entries[2].entry.prev_hash = Some([0xFF; 32]);
         let evidence = verify_append_only(&entries);
         assert!(proof_from_evidence(&evidence, &entries).is_none());
     }
@@ -582,9 +740,9 @@ mod tests {
     fn air_gapped_verifier_from_checkpoint() {
         let full = chain(1, 10);
         // Verify first 5, then continue from checkpoint
-        let checkpoint_hash = full[4].entry_hash;
-        let checkpoint_seq = full[4].sequence;
-        let checkpoint_ts = full[4].timestamp_ms;
+        let checkpoint_hash = full[4].entry_hash();
+        let checkpoint_seq = full[4].sequence();
+        let checkpoint_ts = full[4].timestamp_ms();
 
         let mut verifier =
             AirGappedVerifier::from_checkpoint(checkpoint_hash, checkpoint_seq, checkpoint_ts);
@@ -596,7 +754,7 @@ mod tests {
     #[test]
     fn air_gapped_verifier_detects_broken_chain() {
         let mut entries = chain(1, 5);
-        entries[3].prev_hash = Some([0xCC; 32]);
+        entries[3].entry.prev_hash = Some([0xCC; 32]);
 
         let mut verifier = AirGappedVerifier::new();
         verifier.verify_batch(&entries);
@@ -607,7 +765,7 @@ mod tests {
     #[test]
     fn missing_prev_hash_on_non_first_entry() {
         let mut entries = chain(1, 3);
-        entries[2].prev_hash = None;
+        entries[2].entry.prev_hash = None;
         let evidence = verify_append_only(&entries);
         assert!(!evidence.is_clean());
         assert!(matches!(
@@ -618,9 +776,9 @@ mod tests {
     // ----- PR #233 review findings -----
 
     /// A chain whose third entry does not link to its second.
-    fn broken_chain() -> Vec<AuditEntry> {
+    fn broken_chain() -> Vec<VerifiedEntry> {
         let mut entries = chain(1, 5);
-        entries[2].prev_hash = Some([0xEE; 32]);
+        entries[2].entry.prev_hash = Some([0xEE; 32]);
         entries
     }
 
@@ -654,10 +812,10 @@ mod tests {
         );
         // The evidence of these entries gives the proof of these entries.
         let proof = proof_from_evidence(&verify_append_only(&entries), &entries).unwrap();
-        assert_eq!(proof.entries_verified, 5);
-        assert_eq!((proof.first_sequence, proof.last_sequence), (1, 5));
-        assert_eq!(proof.first_hash, entries[0].entry_hash);
-        assert_eq!(proof.last_hash, entries[4].entry_hash);
+        assert_eq!(proof.entries_verified(), 5);
+        assert_eq!((proof.first_sequence(), proof.last_sequence()), (1, 5));
+        assert_eq!(proof.first_hash(), entries[0].entry_hash());
+        assert_eq!(proof.last_hash(), entries[4].entry_hash());
     }
 
     // The streaming verifier worked the first sequence number back from the
@@ -667,7 +825,7 @@ mod tests {
     fn the_streaming_verifier_reports_the_first_sequence_it_saw() {
         let mut first = chain(1, 1);
         let mut later = chain(10, 1);
-        later[0].prev_hash = Some(first[0].entry_hash);
+        later[0].entry.prev_hash = Some(first[0].entry_hash());
         first.append(&mut later);
 
         let mut verifier = AirGappedVerifier::new();
@@ -701,5 +859,36 @@ mod tests {
                 streamed.is_clean()
             );
         }
+    }
+
+    #[test]
+    fn linkage_check_still_reports_gaps_on_untrusted_entries() {
+        // The structural path keeps its old behaviour on raw projections:
+        // gaps and broken links are reported, but the evidence it returns
+        // cannot certify anything (proof_from_evidence takes only
+        // VerifiedEntry values; see the compile_fail doctests).
+        let mut entries: Vec<AuditEntry> = chain(1, 5)
+            .iter()
+            .map(|entry| entry.as_audit_entry().clone())
+            .collect();
+        entries.remove(2);
+        let evidence = verify_hash_linkage(&entries);
+        assert!(!evidence.is_clean());
+        assert!(evidence.violations.iter().any(|v| matches!(
+            v,
+            IntegrityViolation::SequenceGap {
+                expected: 3,
+                found: 4,
+            }
+        )));
+        assert!(
+            verify_hash_linkage(
+                &chain(1, 5)
+                    .iter()
+                    .map(|entry| entry.as_audit_entry().clone())
+                    .collect::<Vec<_>>()
+            )
+            .is_clean()
+        );
     }
 }
