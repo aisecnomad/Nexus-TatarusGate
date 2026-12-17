@@ -621,6 +621,108 @@ func writeSafeUint(buf *bytes.Buffer, v uint64) error {
 	return nil
 }
 
+// parseFloatMantissaLimit is the mantissa length, in decimal digits, up to
+// which strconv.ParseFloat is trusted. Go 1.26's ParseFloat misreads
+// integer-form mantissas longer than 800 digits (every digit past 800
+// divides the value by 10: an 801-digit "1" followed by 800 zeros with
+// e-800 parses as 0.1 instead of 1), so longer mantissas take an exact
+// math/big.Rat parse instead. Both spellings of the same value must
+// canonicalise identically, whatever their length.
+const parseFloatMantissaLimit = 800
+
+// mantissaDigitCount counts the decimal digits of a JSON number's mantissa
+// (integer and fraction digits, zeros included), stopping at the exponent
+// marker.
+func mantissaDigitCount(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == 'e' || c == 'E':
+			return n
+		case c >= '0' && c <= '9':
+			n++
+		}
+	}
+	return n
+}
+
+// parseFiniteDouble parses a JSON number spelling to its nearest float64,
+// ties to even. Mantissas up to parseFloatMantissaLimit digits go to
+// strconv.ParseFloat; longer ones are parsed exactly with math/big.Rat,
+// whose Float64 conversion rounds to the same nearest-even double as the
+// Python and Rust oracles. Overflow and underflow are answered from
+// magnitude bounds before the exact parse, so a hostile spelling under the
+// 4096-byte literal cap with an astronomically large exponent cannot make
+// it compute an astronomically large power.
+func parseFiniteDouble(s string) (float64, error) {
+	if mantissaDigitCount(s) <= parseFloatMantissaLimit {
+		return strconv.ParseFloat(s, 64)
+	}
+	neg := s[0] == '-'
+	body := s
+	if neg {
+		body = s[1:]
+	}
+	mant, expText := body, ""
+	if e := strings.IndexAny(body, "eE"); e >= 0 {
+		mant, expText = body[:e], body[e+1:]
+	}
+	intDigits, fracDigits := len(mant), 0
+	if dot := strings.IndexByte(mant, '.'); dot >= 0 {
+		intDigits, fracDigits = dot, len(mant)-dot-1
+	}
+	sign := 1.0
+	if neg {
+		sign = -1.0
+	}
+	// A zero mantissa is zero whatever the exponent says; the digit scan
+	// below would otherwise divide by the fraction length of a nonzero
+	// mantissa it does not have.
+	if strings.Trim(mant, "0.") == "" {
+		return math.Copysign(0, sign), nil
+	}
+	if expText != "" {
+		exp, err := strconv.Atoi(expText)
+		if err != nil {
+			// The exponent is out of int range; no mantissa this side
+			// of the literal cap survives that magnitude.
+			if exp < 0 || strings.HasPrefix(expText, "-") {
+				return math.Copysign(0, sign), nil
+			}
+			return math.Copysign(math.Inf(1), sign), nil
+		}
+		// The value v satisfies 10^(intDigits+exp-fracDigits-1) <= v
+		// < 10^(intDigits+exp) when the mantissa is nonzero, because a
+		// leading digit is at least 1 and trailing fraction digits only
+		// weaken the lower bound. An exponent past these bounds keeps
+		// them decisive for any mantissa length the cap admits.
+		if exp > 10000 {
+			return math.Copysign(math.Inf(1), sign), nil
+		}
+		if exp < -10000 {
+			return math.Copysign(0, sign), nil
+		}
+		hi := int64(intDigits) + int64(exp)
+		lo := hi - int64(fracDigits) - 1
+		if hi <= -400 {
+			// v < 10^-400 rounds to zero, as every double parser reads it.
+			return math.Copysign(0, sign), nil
+		}
+		if lo >= 311 {
+			// v >= 10^310 exceeds the finite double range.
+			return math.Copysign(math.Inf(1), sign), nil
+		}
+	}
+	r, ok := new(big.Rat).SetString(s)
+	if !ok {
+		// Not a spelling the exact parser accepts; ParseFloat keeps the
+		// refusal semantics.
+		return strconv.ParseFloat(s, 64)
+	}
+	f, _ := r.Float64()
+	return f, nil
+}
+
 // parseSafeNumber applies the V9 Range profile before a token loses its
 // spelling. Number literals exceeding MaxNumberSpelling (4096 bytes) are
 // refused. Values below 2^53 use binary64. The interval [2^53, 1e21)
@@ -630,7 +732,7 @@ func parseSafeNumber(s string) (float64, error) {
 	if len(s) > MaxNumberSpelling {
 		return 0, fmt.Errorf("%w: number literal exceeds %d bytes", ErrUnsafeInteger, MaxNumberSpelling)
 	}
-	f, err := strconv.ParseFloat(s, 64)
+	f, err := parseFiniteDouble(s)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		// The decoder has already accepted the token's grammar, so a
 		// failure here is magnitude, not syntax: the number is not a

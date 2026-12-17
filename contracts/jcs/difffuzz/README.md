@@ -22,6 +22,9 @@ structured, odd mutated):
 
 - **Structured** — biased to the profile edges: number band boundaries
   and spellings (`2^53`, `1e21`, `1E30`, 64-char cap, subnormals),
+  mantissas past the 800 digits Go's `strconv.ParseFloat` reads
+  correctly (integer and fraction forms, dense digits and trailing-zero
+  runs, sweeping accept/band/overflow/underflow),
   duplicate/escaped/astral/reserved keys, lone surrogates, depth near
   the 64 cap, wide arrays, whitespace/BOM/invalid-UTF-8 prefixes.
 - **Mutated** — byte-level mutation (flip/insert/delete/truncate/splice)
@@ -52,14 +55,13 @@ confirm which side is right against the profile, add the case to
 verbatim — the generator is the corpus authority), regenerate, and fix
 the wrong implementation in the same PR.
 
-## CI wiring (exact patch, not yet applied)
+## CI wiring (applied)
 
-No workflow file is edited by the harness PR. Apply this to make the
-seeded 10,000-case run required on every PR: it rides the existing
+The seeded 10,000-case run is required on every PR: it rides the
 `contracts` job in `.github/workflows/verified-ci.yml` (already in the
 `verified-ci` aggregate `needs:`, already has setup-python and
 setup-go), so no new lane, no `lanes.py` change, and the aggregate
-fails on any mismatch. Insert after the
+fails on any mismatch. It runs directly after the
 `Canonical-JSON oracle (Go, standard library)` step:
 
 ```yaml
@@ -78,14 +80,12 @@ inside the contracts job's 10-minute timeout. The seed is fixed so a
 red run reproduces exactly; rotate it deliberately in a reviewed
 change, not per run.
 
-## Release gate (exact patch, not yet applied)
+## Release gate (applied)
 
 Differential fuzzing as a release gate rides
-`.github/workflows/slsa-provenance.yml` (triggers on `v*` tags): add a
-`difffuzz` job and make `provenance` need it, so no attestation is
-signed for a tag that has not survived the campaign. Insert before
-`provenance:` and change its `needs: [build]` to
-`needs: [build, difffuzz]`:
+`.github/workflows/slsa-provenance.yml` (triggers on `v*` tags): the
+`difffuzz` job runs before `provenance` needs it, so no attestation is
+signed for a tag that has not survived the campaign:
 
 ```yaml
   difffuzz:

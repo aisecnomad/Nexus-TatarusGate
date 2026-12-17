@@ -10,8 +10,10 @@ and compares verdict, error class and canonical bytes:
 
 Cases come from two seeded generators, alternating deterministically:
 structure-aware generation biased to the profile edges (number band
-boundaries and spellings, duplicate/escaped/astral keys, depth and node
-counts near the caps), and byte-level mutation of shared-corpus seeds.
+boundaries and spellings, mantissas past the 800 digits Go's
+strconv.ParseFloat reads correctly, duplicate/escaped/astral keys,
+depth and node counts near the caps), and byte-level mutation of
+shared-corpus seeds.
 
 Deterministic mode (CI):  --seed N --cases 10000   (default)
 Campaign mode (release):  --seconds 3600           (batches until the
@@ -187,7 +189,7 @@ SCALARS = ["true", "false", "null", "True", "nul", "nulll"]
 def gen_number(rng: random.Random) -> str:
     if rng.random() < 0.6:
         return rng.choice(NUMBER_EDGES)
-    kind = rng.randrange(4)
+    kind = rng.randrange(5)
     if kind == 0:  # integer near the safe boundary
         base = (1 << 53) + rng.randint(-4, 4)
         return str(rng.choice([base, -base]))
@@ -199,6 +201,19 @@ def gen_number(rng: random.Random) -> str:
         return rng.choice(["", "-"]) + digits + frac + exp
     if kind == 2:  # magnitude sweeping the band
         return f"{rng.randint(1, 999)}e{rng.randint(13, 24)}"
+    if kind == 3:  # long mantissa past the 800 digits ParseFloat reads
+        # correctly: dense digits, trailing-zero runs, and both forms,
+        # with the exponent sweeping accept, band-refuse and overflow
+        digits = rng.randint(780, 1200)
+        body = "".join(rng.choice("0123456789") for _ in range(digits))
+        if rng.random() < 0.15:
+            body = body[:rng.randint(1, 16)].ljust(digits, "0")  # trailing-zero run
+        shift = rng.choice([rng.randint(-2, 12), rng.randint(-400, -300),
+                            rng.randint(200, 330), rng.randint(-1200, -1100)])
+        exp = -digits + shift
+        if rng.random() < 0.5:
+            return f"{body}e{exp}"  # integer form
+        return f"0.{body[1:]}e{exp + digits}"  # fraction form
     return str(rng.randint(-(1 << 53), 1 << 53))
 
 

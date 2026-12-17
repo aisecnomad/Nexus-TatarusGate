@@ -439,6 +439,47 @@ def seed_hand():
         error_class="unsafe-number",
         repeat=repeat_spec(b"[1.", b"0", 4095, b"]"),
         note="number literal 4097 chars")
+    # Long mantissas via repeat specs: Go 1.26's strconv.ParseFloat
+    # misreads integer-form mantissas past 800 digits (a digit run past
+    # the 800th divides the value by 10 per digit), so these pin the
+    # exact big.Rat parse in the Go verifier and the Go oracle.
+    add("num-long-800-boundary", None, "accept",
+        repeat=repeat_spec(b"[1", b"0", 799, b"e-799]"),
+        canonical=b"[1]",
+        note="800-digit integer-form mantissa: the last length ParseFloat reads correctly")
+    add("num-long-int-801", None, "accept",
+        repeat=repeat_spec(b"[1", b"0", 800, b"e-800]"),
+        canonical=b"[1]",
+        note="801-digit integer-form mantissa denoting 1 (ParseFloat defect zone)")
+    add("num-long-int-806-safe", None, "accept",
+        repeat=repeat_spec(b"[9007199254740991", b"0", 790, b"e-790]"),
+        canonical=b"[9007199254740991]",
+        note="806-digit mantissa denoting the largest safe integer")
+    add("num-long-int-806-band", None, "refuse", error_class="unsafe-number",
+        repeat=repeat_spec(b"[9007199254740992", b"0", 790, b"e-790]"),
+        note="806-digit mantissa denoting 2^53: band edge with a long spelling")
+    add("num-long-int-806-unsafe", None, "refuse", error_class="unsafe-number",
+        repeat=repeat_spec(b"[9007199254740993", b"0", 790, b"e-790]"),
+        note="806-digit mantissa denoting 9007199254740993: unsafe integer dressed small")
+    add("num-long-frac-802", None, "accept",
+        repeat=repeat_spec(b"[0.", b"0", 800, b"1e801]"),
+        canonical=b"[1]",
+        note="802-digit fraction-form mantissa denoting 1")
+    add("num-long-frac-802-1e6", None, "accept",
+        repeat=repeat_spec(b"[0.", b"0", 800, b"1e807]"),
+        canonical=b"[1000000]",
+        note="802-digit fraction-form mantissa denoting 1e6")
+    add("num-long-pattern-901", None, "accept",
+        repeat=repeat_spec(b"[", b"1234567890", 90, b"5e-901]"),
+        canonical=b"[0.12345678901234568]",
+        note="901-digit dense mantissa: nontrivial nearest-even rounding")
+    add("num-long-underflow", None, "accept",
+        repeat=repeat_spec(b"[1", b"0", 800, b"e-1200]"),
+        canonical=b"[0]",
+        note="long mantissa underflowing to zero")
+    add("num-long-overflow", None, "refuse", error_class="unsafe-number",
+        repeat=repeat_spec(b"[1", b"0", 800, b"e200]"),
+        note="long mantissa overflowing the double range")
 
 
 # --- 5. Generated structured cases (seeded, deterministic) -----------------
