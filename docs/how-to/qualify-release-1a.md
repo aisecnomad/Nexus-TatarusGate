@@ -1,10 +1,17 @@
 # Check Release 1a observations
 
 Collect observations for the [one-cluster path](../release-contract.md#the-path)
-from an approved deployment. Keep the manifest, five binary hashes, backend
+from a deployment you are authorized to test. Keep the manifest, five binary hashes, backend
 journal, floor, service inventory, time source, collection plan and independent
 receipts under change control. Do not put credentials, real customer data or
 private evidence in Git. Retain failed runs as well as the selected run.
+
+A disposable isolated environment follows the same path, candidate identity,
+manifest and observation requirements. The separate
+[Phase 0 reference benchmark](../ci-gates.md#paired-phase-0-reference-measurements)
+requires eight effective CPUs; [RC-10](measure-route-latency.md) records the
+hardware profile of the deployed route. RC-6 still requires the full rolling
+30-day drill series. Short local rehearsals remain integration evidence.
 
 Use a separate, reviewed checkout for `POLICY`. Use the pinned traceability
 dependencies and Python 3.12. Set `COMMIT` to the full candidate revision and
