@@ -14,6 +14,9 @@ on:
       - 'crates/tatarus-net/**'
       - 'Cargo.lock'
       - 'examples/envoy-baseline/main.go'
+      - 'tools/ci/isolated_pilot.py'
+      - 'tools/ci/tests/test_isolated_pilot.py'
+      - 'tools/ci/capability_pack.py'
       - 'deploy/devcontainer/**'
   push:
     branches: [main]
@@ -29,6 +32,9 @@ on:
       - 'crates/tatarus-net/**'
       - 'Cargo.lock'
       - 'examples/envoy-baseline/main.go'
+      - 'tools/ci/isolated_pilot.py'
+      - 'tools/ci/tests/test_isolated_pilot.py'
+      - 'tools/ci/capability_pack.py'
       - 'deploy/devcontainer/**'
 
 permissions:
@@ -144,6 +150,11 @@ jobs:
             | tee "$RUNNER_TEMP/envoy-relay.log"
           grep -Fx "test $name ... ok" "$RUNNER_TEMP/envoy-relay.log"
           grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-relay.log"
+      - name: Repeat the pilot with only loopback available and measure the read path
+        run: |
+          python3 -I -B tools/ci/isolated_pilot.py "$RUNNER_TEMP/isolated-pilot.json" \
+            --envoy "$RUNNER_TEMP/envoy-linux-amd64"
+          sha256sum "$RUNNER_TEMP/isolated-pilot.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Require a network-isolated workspace read through the host socket
         env:
           TATARUS_DEVCONTAINER_IMAGE: docker.io/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
@@ -171,6 +182,7 @@ jobs:
           path: |
             ${{ runner.temp }}/envoy-live.log
             ${{ runner.temp }}/envoy-pilot.log
+            ${{ runner.temp }}/isolated-pilot.json
             ${{ runner.temp }}/envoy-relay.log
             ${{ runner.temp }}/devproxy.log
             ${{ runner.temp }}/grpc-go-interop.log
