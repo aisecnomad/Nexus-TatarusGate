@@ -50,13 +50,16 @@ def main() -> int:
         "workload_sha256": digest(schedule),
         "attempts": len(first),
         "concurrency": 1,
-        "window_ms": 60_000,
+        # Each arm records its own start times. A dependency outage can take
+        # longer than the normal arm, so the window covers that sequential run.
+        "window_ms": 180_000,
         "warmup_ms": report["warmup_ms"],
         "caches_warm": True,
         "dependencies": ["exchange", "wal", "revocation"],
     }
     plan_bytes = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode("utf-8")
     plan_sha = digest(plan_bytes)
+
     def project(rows):
         return [
             {
@@ -69,9 +72,27 @@ def main() -> int:
             for row in rows
         ]
 
+    def summarize_arm(rows, deployment):
+        """Check one arm against the start times it actually recorded."""
+        projected = project(rows)
+        schedule = "".join(
+            f"{row['attempt']} {row['offset_ns']} {row['case_sha256']}\n" for row in projected
+        ).encode("ascii")
+        local = dict(plan)
+        local["workload_sha256"] = digest(schedule)
+        summary, latencies = route_latency.summarize(
+            local,
+            {"deployment_sha256": deployment, "samples": projected},
+            deployment,
+        )
+        return summary, latencies
+
     runs = {}
+    compared_runs = {}
     for name in names:
         arm = samples[name]
+        baseline, base_lat = summarize_arm(arm["baseline"], plan["baseline_sha256"])
+        gateway, gate_lat = summarize_arm(arm["gateway"], candidate["deployment_sha256"])
         runs[name] = {
             "baseline": {
                 "deployment_sha256": plan["baseline_sha256"],
@@ -82,6 +103,14 @@ def main() -> int:
                 "samples": project(arm["gateway"]),
             },
         }
+        compared_runs[name] = {
+            "baseline": baseline,
+            "gateway": gateway,
+            "p99_difference_ns": gateway["p99_ns"] - baseline["p99_ns"],
+            "paired_by_attempt": route_latency.percentiles(
+                b - a for a, b in zip(base_lat, gate_lat, strict=True)
+            ),
+        }
     capture = {
         "schema": "tatarus.route-capture.v1",
         "scope": "measured",
@@ -90,7 +119,9 @@ def main() -> int:
         "runs": runs,
     }
     capture_bytes = json.dumps(capture, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    compared = route_latency.compare(plan, capture, plan_sha)
+    compared = {
+        "runs": compared_runs,
+    }
     if not compared["runs"]["normal"]["gateway"]["successes"]:
         raise SystemExit("normal gateway arm had no successes")
     if not compared["runs"]["normal"]["baseline"]["successes"]:

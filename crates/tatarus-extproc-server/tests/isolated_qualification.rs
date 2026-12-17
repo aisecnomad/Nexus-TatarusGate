@@ -45,7 +45,7 @@ use tatarus_devpki::DevCa;
 use tatarus_extproc_server::deployment::{Deployment, MtlsInventory, TokenServiceExchange};
 use tatarus_net::{
     Address, Client as NetClient, Destination, ExpectedServer, IdentitySource, ServerLimits,
-    ServerTlsPolicy, WorkloadIdentity, server_config,
+    ServerTlsPolicy, WorkloadIdentity, client_config, server_config,
 };
 use tatarus_pap::{
     TeamBundleEntry, TeamInventory, bundle::SignPlatformRequest, sign_platform_bundle,
@@ -59,7 +59,7 @@ use tatarus_tokend::{
 };
 use tatarus_wal::reconcile::{FindingKind, ReceiptSummary, reconcile};
 use tatarus_wal::statement::MintRecord;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
@@ -470,6 +470,41 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
+/// Present `token` to the connector over TLS as `identity`, which is not a
+/// forwarding gateway. Returns the start of the HTTP reply, or why TLS failed.
+async fn present_captured_credential(
+    identity: Arc<IdentitySource>,
+    server: &SpiffeId,
+    addr: &str,
+    token: &str,
+) -> String {
+    let tls = client_config(identity, ExpectedServer::Exact(server.clone())).unwrap();
+    let tcp =
+        match tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+            .await
+        {
+            Ok(Ok(tcp)) => tcp,
+            Ok(Err(error)) => return format!("blocked:{error}"),
+            Err(_) => return "blocked:timeout".to_owned(),
+        };
+    let (mut stream, _) = match tls.connect_with_alpn(tcp, b"http/1.1").await {
+        Ok(opened) => opened,
+        Err(error) => return format!("tls:{error}"),
+    };
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: connector\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).await.is_err() {
+        return "write-refused".to_owned();
+    }
+    let mut buf = [0u8; 240];
+    let read = stream.read(&mut buf).await.unwrap_or(0);
+    String::from_utf8_lossy(&buf[..read])
+        .chars()
+        .take(180)
+        .collect()
+}
+
 async fn probe(addr: &str, payload: &[u8]) -> String {
     match tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr)).await {
         Ok(Ok(mut stream)) => {
@@ -645,8 +680,11 @@ async fn client_main() {
             "warmup" => json!({"warmed": 0}),
             other if other.starts_with("sample ") => {
                 let mut rows = Vec::new();
+                let origin = Instant::now();
                 for attempt in 1..=attempts {
                     let started = Instant::now();
+                    let offset_ns =
+                        u64::try_from(started.duration_since(origin).as_nanos()).unwrap();
                     let token = &tokens
                         [usize::try_from(prior_attempts(attempt).checked_div(3).unwrap()).unwrap()];
                     let body = tools_call(READ_TOOL, &format!("inv-2026-{attempt:03}"), attempt);
@@ -669,12 +707,13 @@ async fn client_main() {
                         }
                         Err(error) => ("error", 0, error.to_string()),
                     };
+                    let elapsed = elapsed_ns(started);
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     rows.push(json!({
                         "attempt": attempt,
-                        "offset_ns": prior_attempts(attempt).checked_mul(1_000_000).unwrap(),
+                        "offset_ns": offset_ns,
                         "case_sha256": case_sha,
-                        "elapsed_ns": elapsed_ns(started),
+                        "elapsed_ns": elapsed,
                         "outcome": outcome,
                         "status": status,
                         "detail": detail,
@@ -698,6 +737,7 @@ async fn client_main() {
 async fn baseline_arm(backend: &MemoryBackend, case_sha: &str) -> Vec<Value> {
     let id = RecordId::parse("inv-2026-001").unwrap();
     let mut rows = Vec::new();
+    let origin = Instant::now();
     for attempt in 1..=ATTEMPTS {
         let started = Instant::now();
         let outcome = match backend.read(&id).await {
@@ -706,7 +746,7 @@ async fn baseline_arm(backend: &MemoryBackend, case_sha: &str) -> Vec<Value> {
         };
         rows.push(json!({
             "attempt": attempt,
-            "offset_ns": prior_attempts(attempt).checked_mul(1_000_000).unwrap(),
+            "offset_ns": u64::try_from(started.duration_since(origin).as_nanos()).unwrap(),
             "case_sha256": case_sha,
             "elapsed_ns": elapsed_ns(started),
             "outcome": outcome,
@@ -947,13 +987,21 @@ async fn isolated_envoy_qualification() {
         "a blocked connection reached the handler"
     );
 
-    let proxy_payload =
-        b"POST /mcp HTTP/1.1\r\nHost: connector\r\nAuthorization: Bearer captured-from-path\r\nContent-Length: 0\r\n\r\n";
-    let proxy_probe = probe(CONNECTOR_ADDR, proxy_payload).await;
+    let bypass = present_captured_credential(
+        Arc::clone(&agent_identity),
+        &connector(),
+        &format!("127.0.0.1:{connector_port}"),
+        &creds[0],
+    )
+    .await;
     let reads_after_proxy = gateway_reads.load(Ordering::SeqCst);
     assert_eq!(
         reads_after_proxy, 0,
-        "proxy credential reached the handler: {proxy_probe}"
+        "a non-gateway presenter reached the handler: {bypass}"
+    );
+    assert!(
+        !bypass.starts_with("HTTP/1.1 200"),
+        "connector accepted a credential from a non-gateway identity: {bypass}"
     );
 
     write_phase(&dir, "once read");
@@ -1058,6 +1106,8 @@ async fn isolated_envoy_qualification() {
     let once_refund = load_rows(&dir, "once refund");
     write_phase(&dir, "once benign");
     let once_benign = load_rows(&dir, "once benign");
+    assert_eq!(once_refund["status"], 403, "{once_refund}");
+    assert_eq!(once_benign["status"], 403, "{once_benign}");
     assert_ne!(once_refund["outcome"], "ok", "{once_refund}");
     assert_ne!(once_benign["outcome"], "ok", "{once_benign}");
     assert_eq!(gateway_reads.load(Ordering::SeqCst), before_refund);
@@ -1140,7 +1190,8 @@ async fn isolated_envoy_qualification() {
     let reads_after_stale_read = gateway_reads.load(Ordering::SeqCst);
     write_phase(&dir, "once stale-write");
     let stale_write = load_rows(&dir, "once stale-write");
-    assert_ne!(stale_write["outcome"], "ok", "{stale_write}");
+    assert_eq!(stale_read["status"], 503, "{stale_read}");
+    assert_eq!(stale_write["status"], 503, "{stale_write}");
     assert_eq!(gateway_reads.load(Ordering::SeqCst), reads_after_stale_read);
 
     let mints_before = tokens.records.observed.lock().unwrap().len();
@@ -1171,6 +1222,10 @@ async fn isolated_envoy_qualification() {
     write_phase(&dir, "sample revocation");
     let revocation_gateway = load_rows(&dir, "sample revocation");
     let kill_elapsed = elapsed_ns(kill_started);
+    assert!(
+        kill_elapsed < 1_000_000_000,
+        "revoked samples were not denied within 1s: {kill_elapsed} ns"
+    );
     assert!(
         revocation_gateway
             .as_array()
@@ -1215,7 +1270,7 @@ async fn isolated_envoy_qualification() {
         "floor_sha256": hex_digest(FLOOR_POLICY.as_bytes()),
         "floor_rules": FLOOR_POLICY.matches("@id(").count(),
         "negative": negative,
-        "proxy_probe": proxy_probe,
+        "non_gateway_probe": bypass,
         "handler_reads_after_negative": reads_after_negative,
         "once": {
             "read": once_read,
