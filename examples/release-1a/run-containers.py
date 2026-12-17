@@ -34,6 +34,27 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def journal_snapshot(data: bytes) -> dict:
+    """Summarize current-generation segment sizes without reading record payloads."""
+    rows = data.decode("ascii").splitlines()
+    if not rows or len(rows) > 128:
+        raise ValueError("outcome journal segment inventory is absent or exceeds its bound")
+    segments = []
+    names = set()
+    for row in rows:
+        match = re.fullmatch(r"([0-9]{10})-([0-9]{20})\.log ([0-9]{1,20})", row)
+        if match is None or row.split()[0] in names:
+            raise ValueError("invalid outcome journal segment inventory")
+        names.add(row.split()[0])
+        segments.append(tuple(map(int, match.groups())))
+    generation = max(row[0] for row in segments)
+    current = [row for row in segments if row[0] == generation]
+    if min(row[1] for row in current) != 1:
+        raise ValueError("outcome journal current generation has no first segment")
+    return {"generation": generation, "segments": len(current),
+            "bytes": sum(row[2] for row in current)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", type=Path, required=True)
@@ -107,6 +128,20 @@ def main():
                 "release_qualification":False,
                 "resources":{"containers":containers,"volumes":volumes,"network":network,"image_tags":image_tags}}
     try:
+        evidence["probe_executable_sha256"] = digest(args.probe)
+        evidence["helm_executable_sha256"] = digest(args.helm)
+        chart_root = ROOT / "charts/tatarusgate"
+        chart_files = {}
+        for path in sorted(chart_root.rglob("*")):
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise ValueError("chart source contains a non-regular entry")
+            if path.is_file():
+                chart_files[str(path.relative_to(chart_root))] = digest(path)
+        revision = run(["git", "-C", str(ROOT), "rev-parse", "HEAD", "HEAD^{tree}"]).decode().splitlines()
+        if len(revision) != 2 or any(not re.fullmatch(r"[0-9a-f]{40}", item) for item in revision):
+            raise ValueError("cannot bind the local chart source revision")
+        evidence["chart_source"] = {"commit": revision[0], "tree": revision[1], "sha256": chart_files,
+            "tracked_changes": bool(run(["git", "-C", str(ROOT), "status", "--porcelain", "--", "charts/tatarusgate"]))}
         if args.distribution:
             package = args.distribution.resolve(strict=True)
             manifest = json.loads(run([sys.executable, "-I", "-B", str(ROOT / "tools/traceability/package_candidate.py"),
@@ -164,9 +199,11 @@ def main():
         values["suspend"] = False
         render_values = output / "render-values.json"
         render_values.write_text(json.dumps(values))
-        rendered = list(yaml.safe_load_all(run([str(args.helm), "template", release,
-            str(ROOT / "charts/tatarusgate"), "--namespace", namespace,
-            "--kube-version", "1.35.0", "-f", str(render_values)])))
+        rendered_bytes = run([str(args.helm), "template", release,
+            str(chart_root), "--namespace", namespace,
+            "--kube-version", "1.35.0", "-f", str(render_values)])
+        evidence["rendered_chart_sha256"] = hashlib.sha256(rendered_bytes).hexdigest()
+        rendered = list(yaml.safe_load_all(rendered_bytes))
         workloads = {item["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/component"]:
                      item["spec"]["template"]["spec"] for item in rendered
                      if item and item["kind"] in {"Deployment","StatefulSet"}}
@@ -282,6 +319,38 @@ done
                         raise ValueError("listeners did not become available")
                     time.sleep(0.2)
 
+        def observe_outcome_journal(label):
+            deadline = time.monotonic() + 20
+            samples, empty_samples = [], 0
+            observation = {"observed_empty": False, "samples": samples,
+                "method": "two consecutive current-generation segment-size snapshots; no record payload exported"}
+            evidence[label] = observation
+            script = """set -eu
+for file in /data/gateway/state/dispatch-outcomes/*.log; do
+  size=$(stat -c '%s' "$file" 2>/dev/null) || { printf 'CHANGED\n'; exit 0; }
+  printf '%s %s\n' "${file##*/}" "$size"
+done
+"""
+            while True:
+                data = d("run", "--rm", "--network=none", "--user=65532:2000",
+                    "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                    *mount("data-gateway", "/data", True), helper, "/bin/sh", "-ec", script)
+                if b"CHANGED" in data.splitlines():
+                    if time.monotonic() >= deadline:
+                        raise ValueError("outcome journal inventory never stabilized")
+                    empty_samples = 0
+                    time.sleep(1)
+                    continue
+                sample = journal_snapshot(data)
+                samples.append(sample)
+                empty_samples = empty_samples + 1 if sample["bytes"] == 0 else 0
+                if empty_samples >= 2:
+                    observation["observed_empty"] = True
+                    return observation
+                if time.monotonic() >= deadline:
+                    raise ValueError("signed outcome journal did not drain within the observation window")
+                time.sleep(1)
+
         # Explicit one-time initialization on new, private volumes.
         d("run", "--rm", "--network=none", "--user=65533:2000", "--read-only", "--cap-drop=ALL",
           "--security-opt=no-new-privileges", *mount("data-connector", "/var/lib/tatarusgate"),
@@ -315,6 +384,7 @@ done
                      "TATARUS_RELEASE_1A_GATEWAY_ADDRESS":f"127.0.0.1:{args.gateway_port}"}
         run([str(args.probe), "--exact", "probe_disposable_chart_route", "--ignored"], env=probe_env, timeout=120)
         evidence["probe"] = json.loads((fixture / "probe.json").read_text())
+        evidence["outcome_journal_before_restart"] = observe_outcome_journal("outcome_journal_before_restart")
         # Keep the same enrolled identities and durable volumes. A new token
         # signing key is discovered by both consumers after Token Service restart.
         for component in ("wal-0", "backend", "tokend"):
@@ -322,12 +392,15 @@ done
         restarted_env = {**probe_env, "TATARUS_RELEASE_1A_PROBE_RESULT":"probe-after-restart.json"}
         run([str(args.probe), "--exact", "probe_disposable_chart_route", "--ignored"], env=restarted_env, timeout=120)
         evidence["after_restart"] = json.loads((fixture / "probe-after-restart.json").read_text())
+        evidence["outcome_journal_after_restart"] = observe_outcome_journal("outcome_journal_after_restart")
         evidence["restarted_components"] = ["wal-0", "backend", "tokend"]
-        evidence["probe_executable_sha256"] = digest(args.probe)
         evidence["completed"] = True
         (output / "rehearsal.json").write_text(json.dumps(evidence, sort_keys=True, indent=2)+"\n")
         print("Disposable service container rehearsal passed; result is unqualified test evidence.")
     finally:
+        if not evidence.get("completed"):
+            evidence["completed"] = False
+            (output / "rehearsal-failed.json").write_text(json.dumps(evidence, sort_keys=True, indent=2)+"\n")
         for name in containers:
             (logs / (name+".log")).write_bytes(d("logs", "--tail", "100", name, check=False, combined=True))
         if not args.keep:

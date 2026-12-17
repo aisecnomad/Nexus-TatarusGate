@@ -93,7 +93,10 @@ engineering; that mode records binary hashes and explicitly does not claim
 package installation evidence. The runner repeats the read/refusal probe after
 restarting a WAL replica, the backend and the Token Service on their existing
 volumes. The second probe also exercises discovery of the restarted Token
-Service's fresh working key. It removes its containers, volumes and network on
+Service's fresh working key. Before and after the restart it separately observes
+the gateway outcome journal draining to two consecutive empty segment snapshots;
+a successful read alone is not receipt-durability evidence. Failed runs retain a
+partial inventory with `completed: false`. It removes its containers, volumes and network on
 exit; `--keep` retains them with a private resource inventory for debugging.
 `rehearsal.json` and `probe.json` remain explicitly unqualified. Container logs
 are private diagnostics and should be reviewed before sharing.

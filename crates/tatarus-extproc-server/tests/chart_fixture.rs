@@ -603,6 +603,7 @@ async fn probe_disposable_chart_route() {
         .checked_add(Duration::from_secs(15))
         .unwrap();
     let mut read_attempts = 0_u32;
+    let mut read_readiness_refusals = Vec::new();
     let response = loop {
         read_attempts = read_attempts.saturating_add(1);
         let response = agent
@@ -616,12 +617,16 @@ async fn probe_disposable_chart_route() {
         if response.status() == http::StatusCode::OK {
             break response;
         }
+        read_readiness_refusals.push(response.status().as_u16());
         assert!(
             matches!(
                 response.status(),
-                http::StatusCode::FORBIDDEN | http::StatusCode::SERVICE_UNAVAILABLE
+                http::StatusCode::UNAUTHORIZED
+                    | http::StatusCode::FORBIDDEN
+                    | http::StatusCode::SERVICE_UNAVAILABLE
             ) && tokio::time::Instant::now() < read_deadline,
-            "read did not become ready; inspect service refusal logs"
+            "read did not become ready (HTTP {}); inspect service refusal logs",
+            response.status().as_u16()
         );
         // Repeating an idempotent read observes consumer key refresh after a
         // restart. The root mint and unapproved write are each sent once.
@@ -672,10 +677,11 @@ async fn probe_disposable_chart_route() {
         &json!({
             "schema":"tatarusgate/disposable-chart-probe/v1", "status":"test-trust-unqualified",
             "observed_at":SystemClock.now(), "read_status":200, "read_attempts_until_ready":read_attempts,
+            "read_readiness_refusals":read_readiness_refusals,
             "missing_authorization_status":missing_authority_status,
             "unapproved_write_status":unapproved_write_status,
             "read_response_sha256":sha256(&returned), "seeded_record_matched":true, "record_unchanged_after_refusal":true,
-            "scope":"packaged service deployment using chart inputs through authenticated loopback forwards",
+            "scope":"service deployment using chart inputs through authenticated loopback forwards",
         "qualified":false, "network_policy_isolation_measured":false, "approved_write_measured":false, "latency_measured":false, "sustained_revocation_measured":false
         }),
     );
