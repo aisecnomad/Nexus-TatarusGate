@@ -2,6 +2,8 @@
 
 Use this offline calculator for [RC-10](../release-contract.md#rc-10-latency-is-gated-on-the-deployed-route).
 It reads paired measurements from the caller, with and without the gateway.
+The [bounded HTTPS collector](../../tools/ci/collect_route_latency.py) can
+produce those measurements for an authorized engineering deployment.
 The [Phase 0 reference rig](../ci-gates.md#paired-phase-0-reference-measurements)
 measures a separate in-process path.
 
@@ -53,6 +55,97 @@ with decimal integers, one space between fields and a final LF on every line.
 ```python
 schedule.update(f"{attempt} {offset_ns} {case_sha256}\n".encode("ascii"))
 ```
+
+## Collect actual HTTPS observations
+
+Use `collect_route_latency.py` only with a reviewed synthetic workload and
+the two deployments you operate. It sends each scheduled MCP `tools/call`
+body unchanged over mutually authenticated HTTPS with TLS 1.3 or newer. Each attempt opens a
+new HTTP/1.1 connection. Its timing includes executor queueing, connection
+setup, TLS and the complete response; DNS resolves before sampling and is
+excluded. This is the workload profile to record in the plan, not a claim
+about a persistent HTTP/2 client.
+
+The collector permits at most 10,000 attempts, 32 concurrent calls, a
+60-second offered window and a warm-up setting of at most 10 seconds per
+invocation. A call already in flight can extend the warm-up. A call
+deadline is between 1 and 10,000 ms. The scheduled work drains after the
+offered window; queueing and timeouts remain in the observations. If the
+representative workload needs different bounds or transport behavior,
+review a suitable collector and pin its code instead of extrapolating
+these results.
+
+Set the plan's `collector_sha256` to the independently reviewed collector
+file. Create `schedule.json` with schema `tatarus.route-schedule.v1` and a
+`samples` array containing only `attempt`, `offset_ns` and `case_sha256`
+for every offered call. The rows must match the plan's workload digest.
+Place each complete JSON-RPC request in `CASES/<case_sha256>.json` and
+verify its digest. The collector checks duplicate JSON keys and preserves
+the exact request bytes. Use no private customer data.
+
+Warm-up repeats the same cases. Use read-only cases for this mode. For
+an annotation workload set `warmup_ms` to zero and prepare equivalent
+backend state for both arms explicitly: replaying a warm-up write can
+consume its approval or idempotency key before the measured call. Record
+that preparation with the plan.
+
+Obtain the server's DER leaf-certificate SHA-256 independently, alongside
+its CA and the client's certificate and private key. SPIFFE certificates
+need not carry DNS SANs; the collector verifies the chain and the exact
+leaf pin. It never follows redirects. An optional bearer token comes
+from an owner-only file, never a command argument. Private inputs must
+belong to the collector's user and have mode `0600` or stricter.
+
+Collect one arm at a time using the same reviewed plan and schedule.
+`DEPLOYMENT` must be the exact manifest for that arm. Set `ARM` to
+`baseline` or `gateway`, and start with `CONDITION=normal`.
+
+```sh
+python3 -I -B tools/ci/collect_route_latency.py \
+  --plan "$PLAN" --plan-sha256 "$PLAN_SHA256" --output "$ARM_OUT" \
+  collect --schedule "$SCHEDULE" --schedule-sha256 "$SCHEDULE_SHA256" \
+  --case-dir "$CASES" --arm "$ARM" --condition "$CONDITION" \
+  --deployment-manifest "$DEPLOYMENT" --endpoint "$ENDPOINT" \
+  --ca "$CA" --certificate "$CERTIFICATE" --key "$KEY" \
+  --server-leaf-sha256 "$SERVER_LEAF_SHA256" --timeout-ms "$DEADLINE_MS"
+```
+
+Add `--authorization-file "$TOKEN_FILE"` when the route requires it.
+Keep credentials valid for the complete collection window and retain any
+expiry-induced refusals. Do not remove errors to make an expired run look
+healthy. A successful HTTP status counts as `ok` only for a matching
+JSON-RPC result without a protocol or MCP tool error.
+
+For each dependency in the plan, the operator establishes the reviewed
+failure condition separately and collects both arms again. Set
+`CONDITION` to that dependency and add
+`--fault-evidence "$FAULT_RECORD" --fault-evidence-sha256 "$FAULT_SHA256"`.
+The file must independently establish which dependency failed and when.
+The collector records its hash; it neither induces the outage nor proves
+that the evidence is accurate. The normal condition refuses fault evidence.
+
+Every output is a new owner-only file with schema `tatarus.route-arm.v1`.
+It records both the endpoint hash and the authenticated server leaf
+certificate digest. Preserve its digest, collection times and raw failure evidence. A second
+invocation never overwrites it. Build a reviewed sibling manifest with
+schema `tatarus.route-arms.v1` and an `arms` array of `file` and `sha256`
+pairs. Include exactly one baseline and one gateway result for normal and
+every declared dependency. Then assemble the original comparator format:
+
+```sh
+python3 -I -B tools/ci/collect_route_latency.py \
+  --plan "$PLAN" --plan-sha256 "$PLAN_SHA256" --output "$CAPTURE" \
+  assemble --arms "$ARMS" --arms-sha256 "$ARMS_SHA256"
+```
+
+The assembly step checks the complete condition/arm set, schedule and
+deployment bindings, and requires the same endpoint and server leaf for
+each arm across conditions. A certificate rotation during a comparison
+requires a newly reviewed collection. Run the calculator above on the resulting capture,
+then use the [Release 1a observation checker](qualify-release-1a.md).
+Preserve the individual arm files and fault evidence for independent
+review; their collection metadata is not copied into the comparator's
+compact capture. All collection metadata keeps `release_authorized=false`.
 
 ## Collect and read the results
 

@@ -20,7 +20,7 @@
 
 ---
 
-> **Status: Pre-Release 1a (in engineering).** No container image, Helm chart, package, or prebuilt binary has been published. Today, **0 of 10** [Release 1a contract](docs/release-contract.md) claims are qualified on a deployed cluster; library tests, `tatarusctl`, the Go controller, and a loopback Python reference gateway run from source. Controls, latency targets, and editions below are **design targets** unless linked to verified code.
+> **Status: Pre-Release 1a (in engineering).** [Engineering distribution builds](docs/how-to/install-pre-release-1a.md) prepare Linux amd64 binaries, a Debian package, OCI runtime images and a Helm chart. They are unsigned and unqualified; no protected Release 1a has been published. Today, **0 of 10** [Release 1a contract](docs/release-contract.md) claims are qualified on a deployed cluster. Controls, latency targets, and editions below are **design targets** unless linked to verified code.
 
 ## What runs today
 
@@ -28,9 +28,10 @@ Choose the entry point for the behavior you want to evaluate. The [release contr
 
 | Entry point | Available behavior | Implementation and evidence |
 |-------------|--------------------|-----------------------------|
+| **Engineering distribution** | Five service executables, binary and Debian archives, runtime images and a chart with explicit state bootstrap. Deployment still requires independently provisioned signed inputs, identities and authority. | [Install and operate a candidate](docs/how-to/install-pre-release-1a.md) · [artifact workflow](.github/workflows/engineering-distribution.yml) |
 | **Local reference demo** | A disposable Python gateway demonstrates a governed read, revocation denial, and signed receipt verification. | [Run the demo](#quick-start) · [`reference/demo.py`](reference/demo.py) |
 | **Standalone Rust processing server** | The stock Envoy pilot reads through the Engine, Token Service, and first-party connector. The executable cannot stage the task grant, ticket, and agent proof needed for an approved write. | [Pilot guide and limits](docs/how-to/qualify-the-read-pilot.md) · [binary startup tests](crates/tatarus-extproc-server/tests/service_binary.rs) |
-| **Embedded Rust processing server** | A trusted host can install a verified task grant and stage approval for one exact additive request. The pilot exercises a reversible annotation with separate Token Service and connector checks. | [Authority API](crates/tatarus-extproc-server/src/deployment/authority.rs) · [approved-write tests](crates/tatarus-extproc-server/tests/token_exchange/approved.rs) |
+| **Embedded Rust processing server** | The trusted approval host verifies a WebAuthn ceremony with durable authenticator counters, then stages one exact additive request. The embedding supplies authenticated login, independent delivery, relationship lookup and task counters. | [Approval host integration](docs/how-to/service-approval-ceremony.md#embed-the-trusted-processor-approval-host) · [approved-write tests](crates/tatarus-extproc-server/tests/token_exchange/approved.rs) |
 
 For other components, start with the [component map](docs/traceability/coverage.md), then follow its source links and the [named test evidence](docs/traceability/evidence.md). A library entry alone does not establish that a standalone service invokes it.
 
@@ -190,7 +191,7 @@ cargo run --locked -p tatarusctl -- --help
 python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl"
 ```
 
-`tatarusctl` currently implements local key and journal management, revocation authority/watcher/kill operations, receipt spool append/verify, and two-signer policy verification and rollback. See [Getting Started](docs/getting-started.md) for the full local workflow and planned (`[future]`) Kubernetes deployment steps.
+`tatarusctl` implements local key and journal management, revocation authority/watcher/kill operations, receipt spool append/verify, bounded WAL reconciliation, and two-signer policy verification and rollback. See [Getting Started](docs/getting-started.md) for the local workflow and the [engineering installation guide](docs/how-to/install-pre-release-1a.md) for the current Helm chart. Broader production onboarding steps remain marked `[future]`.
 
 ---
 

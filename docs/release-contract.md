@@ -35,13 +35,21 @@ The [acceptance matrix](traceability/acceptance.json) has no deployment candidat
 results. [Check the measured observations](how-to/qualify-release-1a.md) before
 [registering a run](traceability/acceptance.md).
 
+The [engineering distribution](how-to/install-pre-release-1a.md) supplies
+candidate binaries, Debian packages, OCI runtime images and a Helm chart.
+Its build and installation checks do not change any claim's state. The
+same guide maps the ten claims to the observations still required from
+the selected deployment.
+
 The [stock Envoy pilot](how-to/qualify-the-read-pilot.md) exercises the processing server, Engine,
 Token Service and first-party connector over loopback. The default route reads a record. With a
 verified task grant, three-party annotation, agent proof and separate approval the embedded
 processor can add a note that an operator can retract. The
 [wire workflow](../.github/workflows/envoy-wire-server.yml) explicitly selects the tests that need
-the pinned Envoy binary. They use test identities, local WAL replicas with in-process transport and
-an in-memory backend. The service binary startup and Unix socket tests run separately. These checks leave
+the pinned Envoy binary. They use test identities and local WAL replicas with in-process transport.
+The read fixture uses an in-memory backend; the approved-write fixture uses a local durable
+snapshot and checks its original commitment after reopening. The service binary startup and Unix
+socket tests run separately. These checks leave
 deployment isolation, recovery and independent reconciliation open.
 
 ## The claims
@@ -103,8 +111,10 @@ widens it.
   such action is dispatched, or if a verdict turns a deny into an allow.
 - The [advisor interface](../crates/tatarus-engine/src/advisor.rs) can add a restriction or leave a
   decision unchanged. The [gateway](../crates/tatarus-extproc-server/src/deployment/ports.rs)
-  supplies unknown taint. A trusted host stages approved rules for the exact request with the
-  [gateway](../crates/tatarus-extproc-server/src/deployment/authority.rs). The standalone processor
+  supplies unknown taint. The reusable [trusted approval host](how-to/service-approval-ceremony.md#embed-the-trusted-processor-approval-host)
+  verifies a WebAuthn ceremony with durable authenticator counters and stages approved rules
+  for the exact request with the [gateway](../crates/tatarus-extproc-server/src/deployment/authority.rs).
+  The application supplies authenticated logins and independent notification. The standalone processor
   cannot stage approvals. A service that runs its own [approval ceremony](how-to/service-approval-ceremony.md)
   refuses imported tickets.
 - The [annotation grant](../crates/tatarus-token-service/src/annotation.rs) requires three distinct
@@ -145,7 +155,8 @@ made on.
   check that the approved version, operation and approval are consumed together with the effect at
   the [resource](../crates/tatarus-connector/src/backend.rs). A mismatched task leaves the backend
   unchanged. A repeated call cannot add another note. A lost reply leaves an unknown outcome
-  until the matching resource commitment is confirmed. See the
+  until the matching resource commitment is confirmed. Reopening the fixture's durable
+  backend after a committed or ambiguous response preserves that commitment and one journal entry. See the
   [pilot limits](how-to/qualify-the-read-pilot.md#upgrade-and-recovery).
 - State: **Shown in a library.** The deployed route still needs the end-to-end comparison.
 
@@ -244,7 +255,11 @@ or acts differently from what it reports, is not found by it.
   looks up the original operation in the backend journal. The journal can confirm a committed
   effect even when the gateway recorded an unreadable reply. An absent match remains unresolved.
 - The [reconciliation procedure](how-to/reconcile-replicas.md) requires an independent checkpoint
-  store and an operator-scheduled scan. A local WAL recovery check cannot establish a complete join
+  store and an operator-scheduled scan. The packaged `tatarusctl reconcile-wal` command
+  reads the complete signed replica membership, joins supplied signed execution receipts,
+  and retains a signed checkpoint against an independent filesystem witness. Its file-backed
+  checkpoint key is evaluation custody; receipt production and scheduling remain deployment inputs.
+  A local WAL recovery check cannot establish a complete join
   with deployed receipts or confirm what changed at the backend.
 - State: **Shown in a library.**
 

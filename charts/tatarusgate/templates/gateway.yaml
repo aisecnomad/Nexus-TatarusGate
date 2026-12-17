@@ -1,0 +1,219 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "tg.name" . }}-gateway
+  labels:
+    {{- include "tg.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "tg.selector" (dict "root" . "component" "gateway") | nindent 4 }}
+  ports:
+    - {name: https, port: 8443, targetPort: https, protocol: TCP}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "tg.name" . }}-gateway
+  labels:
+    {{- include "tg.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "tg.name" . }}-gateway
+  replicas: {{ ternary 0 1 .Values.suspend }}
+  selector:
+    matchLabels:
+      {{- include "tg.selector" (dict "root" . "component" "gateway") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "tg.selector" (dict "root" . "component" "gateway") | nindent 8 }}
+      annotations:
+        checksum/envoy-config: {{ include (print $.Template.BasePath "/envoy-config.yaml") . | sha256sum }}
+    spec:
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      serviceAccountName: {{ include "tg.name" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "tg.podSecurity" . | nindent 8 }}
+      initContainers:
+        - name: prepare-processor
+          image: {{ include "tg.image" .Values.images.init | quote }}
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              {{- include "tg.copy" . | nindent 14 }}
+              mkdir -p /data/gateway/state
+              chmod 0700 /data/gateway /data/gateway/state
+          securityContext:
+            {{- include "tg.security" . | nindent 12 }}
+          resources:
+            {{- include "tg.initResources" . | nindent 12 }}
+          volumeMounts:
+            - {name: processor-source, mountPath: /source, readOnly: true}
+            - {name: processor-private, mountPath: /private}
+            - {name: data, mountPath: /data}
+        - name: prepare-envoy
+          image: {{ include "tg.image" .Values.images.init | quote }}
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              {{- include "tg.copy" . | nindent 14 }}
+              mkdir -p /private/config/gateway
+              chmod 0700 /private/config/gateway
+              for path in /gateway-identity/*; do
+                test -f "$path"
+                cp -L -- "$path" "/private/config/gateway/${path##*/}"
+              done
+              chmod 0600 /private/config/gateway/*
+          securityContext:
+            {{- include "tg.security" . | nindent 12 }}
+          resources:
+            {{- include "tg.initResources" . | nindent 12 }}
+          volumeMounts:
+            - {name: envoy-source, mountPath: /source, readOnly: true}
+            - {name: gateway-identity-source, mountPath: /gateway-identity, readOnly: true}
+            - {name: envoy-private, mountPath: /private}
+      containers:
+        - name: processor
+          image: {{ include "tg.image" .Values.images.extproc | quote }}
+          command: [/usr/local/bin/tatarus-extproc-server]
+          args:
+            - serve
+            - --listen
+            - 0.0.0.0:9443
+            - --certificate-chain
+            - /etc/tatarusgate/gateway/certificate-chain.pem
+            - --private-key
+            - /etc/tatarusgate/gateway/private-key.pem
+            - --trust-bundle
+            - /etc/tatarusgate/gateway/trust-bundle.pem
+            - --trust-domain
+            - {{ .Values.trust.domain | quote }}
+            - --envoy
+            - {{ .Values.trust.envoy | quote }}
+            - --issuer
+            - {{ .Values.trust.issuer | quote }}
+            - --token-service
+            - {{ .Values.trust.tokenService | quote }}
+            - --refresh-working-certificates
+            - --token-service-address
+            - {{ include "tg.name" . }}-tokend:8443
+            - --trust-roots
+            - /etc/tatarusgate/gateway/trust-roots.json
+            - --trust-roots-sha256
+            - {{ .Values.trust.rootsSha256 | quote }}
+            - --registry
+            - /etc/tatarusgate/gateway/registry.dsse
+            - --working-certificates
+            - /etc/tatarusgate/gateway/working-certificates.json
+            - --policy-bundle
+            - /etc/tatarusgate/gateway/policy.dsse
+            - --state-dir
+            - /var/lib/tatarusgate/gateway/state
+            - --revocation-authority
+            - {{ include "tg.name" . }}-revocation:7100
+            - --revocation-authority-id
+            - {{ .Values.trust.revocation | quote }}
+            - --revocation-cluster
+            - {{ .Values.trust.cluster | quote }}
+            - --revocation-entry-key
+            - /etc/tatarusgate/gateway/revocation-entry.pub
+            - --revocation-freshness-key
+            - /etc/tatarusgate/gateway/revocation-freshness.pub
+            {{- range .Values.wal.replicas }}
+            - --wal-replica
+            - {{ printf "%s-%s:7000=%s" (include "tg.name" $) .name .identity | quote }}
+            {{- end }}
+            - --wal-quorum
+            - '2'
+            - --node-key
+            - /etc/tatarusgate/gateway/node.key
+            - --node-chain
+            - /etc/tatarusgate/gateway/node-chain.json
+            - --message-timeout-ms
+            - '5000'
+          ports:
+            - {name: processor, containerPort: 9443, protocol: TCP}
+          startupProbe:
+            tcpSocket: {port: processor}
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket: {port: processor}
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 2
+          securityContext:
+            {{- include "tg.security" . | nindent 12 }}
+          resources: {{ toYaml .Values.gateway.resources | nindent 12 }}
+          volumeMounts:
+            - {name: processor-private, mountPath: /etc/tatarusgate/gateway, subPath: config, readOnly: true}
+            - {name: data, mountPath: /var/lib/tatarusgate}
+        - name: envoy
+          image: {{ include "tg.image" .Values.images.envoy | quote }}
+          command: [/usr/local/bin/envoy]
+          args: [-c, /etc/envoy/envoy.yaml, --disable-hot-restart, --concurrency, '1', --log-level, warning]
+          ports:
+            - {name: https, containerPort: 8443, protocol: TCP}
+          startupProbe:
+            tcpSocket: {port: https}
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket: {port: https}
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 2
+          securityContext:
+            {{- include "tg.security" . | nindent 12 }}
+          resources: {{ toYaml .Values.gateway.envoyResources | nindent 12 }}
+          volumeMounts:
+            - {name: envoy-private, mountPath: /etc/tatarusgate/envoy, subPath: config, readOnly: true}
+            - {name: envoy-config, mountPath: /etc/envoy, readOnly: true}
+      volumes:
+        - name: processor-source
+          secret:
+            secretName: {{ .Values.gateway.existingSecret | quote }}
+            defaultMode: 0440
+            items:
+              - {key: certificate-chain.pem, path: certificate-chain.pem}
+              - {key: private-key.pem, path: private-key.pem}
+              - {key: trust-bundle.pem, path: trust-bundle.pem}
+              - {key: trust-roots.json, path: trust-roots.json}
+              - {key: registry.dsse, path: registry.dsse}
+              - {key: working-certificates.json, path: working-certificates.json}
+              - {key: policy.dsse, path: policy.dsse}
+              - {key: revocation-entry.pub, path: revocation-entry.pub}
+              - {key: revocation-freshness.pub, path: revocation-freshness.pub}
+              - {key: node.key, path: node.key}
+              - {key: node-chain.json, path: node-chain.json}
+        - name: envoy-source
+          secret:
+            secretName: {{ .Values.gateway.envoyIdentitySecret | quote }}
+            defaultMode: 0440
+            items:
+              - {key: certificate-chain.pem, path: certificate-chain.pem}
+              - {key: private-key.pem, path: private-key.pem}
+              - {key: trust-bundle.pem, path: trust-bundle.pem}
+        - name: gateway-identity-source
+          secret:
+            secretName: {{ .Values.gateway.existingSecret | quote }}
+            defaultMode: 0440
+            items:
+              - {key: certificate-chain.pem, path: certificate-chain.pem}
+              - {key: private-key.pem, path: private-key.pem}
+              - {key: trust-bundle.pem, path: trust-bundle.pem}
+        - {name: processor-private, emptyDir: {medium: Memory, sizeLimit: 8Mi}}
+        - {name: envoy-private, emptyDir: {medium: Memory, sizeLimit: 1Mi}}
+        - name: data
+          persistentVolumeClaim: {claimName: {{ include "tg.name" . }}-gateway}
+        - name: envoy-config
+          configMap: {name: {{ include "tg.name" . }}-envoy}

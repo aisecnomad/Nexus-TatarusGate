@@ -84,6 +84,7 @@ use tatarus_net::{
     server_config,
 };
 use tatarus_revocation_api::DistributionClient;
+use tatarus_token_api::{TokenServiceClient, verified_working_certificates};
 use tatarus_wal::outbox::OutcomeJournal;
 use tatarus_wal::{MtlsTransport, ReplicaSpec, Replication, WalClient};
 use tokio::net::TcpListener;
@@ -148,6 +149,11 @@ struct ServeArgs {
     /// the SPIFFE ID in `--token-service`.
     #[arg(long)]
     token_service_address: String,
+    /// Fetch current signing certificates over pinned mTLS before listening,
+    /// then refresh every five seconds. Failed refreshes retain only the old
+    /// certificates, whose original validity windows are still enforced.
+    #[arg(long)]
+    refresh_working_certificates: bool,
     /// How long one token exchange may take, in milliseconds. The
     /// architecture gives the Token Service 250 ms; after it the call is
     /// refused with 503.
@@ -336,8 +342,21 @@ async fn run(args: ServeArgs) -> Result<()> {
     .context("workload identity")?;
 
     // The signed state, every check of which runs before anything is served.
-    let (inputs, loaded) =
+    let (inputs, mut loaded) =
         Inputs::open(paths, trust_domain.clone(), clock.now()).context("signed state")?;
+    let key_client = args.refresh_working_certificates.then(|| {
+        TokenServiceClient::new(
+            Client::new(identity.clone()),
+            token_service_address.clone(),
+            token_service.clone(),
+        )
+    });
+    if let Some(client) = &key_client {
+        loaded.trust.working_certificates =
+            fetch_working_certificates(client, &loaded.trust.roots, &token_service, clock.as_ref())
+                .await
+                .context("initial working-certificate refresh")?;
+    }
     // The revocation replica starts unverified, so every call is refused
     // until the feed has verified a heartbeat for its head.
     let replica = Arc::new(Mutex::new(
@@ -410,7 +429,7 @@ async fn run(args: ServeArgs) -> Result<()> {
     let exchange = TokenServiceExchange::new(
         identity.clone(),
         token_service_address,
-        token_service,
+        token_service.clone(),
         tokio::runtime::Handle::current(),
         exchange_deadline,
         clock.clone(),
@@ -461,21 +480,61 @@ async fn run(args: ServeArgs) -> Result<()> {
             .map_or_else(|_| args.listen.to_string(), |addr| addr.to_string())
     );
 
+    let key_refresh = {
+        let deployment = deployment.clone();
+        let client = key_client.clone();
+        async move {
+            let Some(client) = client else {
+                std::future::pending::<()>().await;
+                return;
+            };
+            let mut failed = false;
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let result = match client
+                    .keys(tokio::time::Instant::now() + Duration::from_millis(250))
+                    .await
+                {
+                    Ok(keys) => deployment
+                        .refresh_working_certificates(keys.certificates)
+                        .map_err(anyhow::Error::from),
+                    Err(error) => Err(error.into()),
+                };
+                if result.is_err() && !failed {
+                    eprintln!(
+                        "tatarus-extproc-server: key refresh failed; existing key expiry remains enforced"
+                    );
+                } else if result.is_ok() && failed {
+                    eprintln!("tatarus-extproc-server: key refresh recovered");
+                }
+                failed = result.is_err();
+            }
+        }
+    };
     let reloads = {
         let clock = clock.clone();
         let reload_journal = journal.clone();
         async move {
             while hangup.recv().await.is_some() {
-                match inputs
-                    .reload_trust(clock.now())
-                    .map_err(anyhow::Error::from)
-                    .and_then(|trust| {
-                        let version = trust.registry.version();
-                        let next_roots = trust.roots.clone();
-                        deployment.replace_trust(trust)?;
-                        reload_journal.replace_roots(next_roots);
-                        Ok(version)
-                    }) {
+                let result = async {
+                    let mut trust = inputs.reload_trust(clock.now())?;
+                    if let Some(client) = &key_client {
+                        trust.working_certificates = fetch_working_certificates(
+                            client,
+                            &trust.roots,
+                            &token_service,
+                            clock.as_ref(),
+                        )
+                        .await?;
+                    }
+                    let version = trust.registry.version();
+                    let next_roots = trust.roots.clone();
+                    deployment.replace_trust(trust)?;
+                    reload_journal.replace_roots(next_roots);
+                    Ok::<_, anyhow::Error>(version)
+                }
+                .await;
+                match result {
                     Ok(version) => eprintln!(
                         "tatarus-extproc-server: trust reloaded, registry version {version}"
                     ),
@@ -539,6 +598,7 @@ async fn run(args: ServeArgs) -> Result<()> {
         ) => report,
         () = reloads => bail!("the SIGHUP stream ended"),
         () = recovery => bail!("outcome journal recovery ended"),
+        () = key_refresh => bail!("working-certificate refresh ended"),
     };
     feed.abort();
     identity_reloader.abort();
@@ -547,6 +607,23 @@ async fn run(args: ServeArgs) -> Result<()> {
         report.connections_cut_off
     );
     Ok(())
+}
+
+async fn fetch_working_certificates(
+    client: &TokenServiceClient,
+    roots: &tatarus_trust::TrustRoots,
+    service: &SpiffeId,
+    clock: &dyn Clock,
+) -> Result<Vec<tatarus_crypto::dsse::Envelope>> {
+    let response = client
+        .keys(tokio::time::Instant::now() + Duration::from_millis(250))
+        .await?;
+    Ok(verified_working_certificates(
+        response.certificates,
+        roots,
+        service,
+        clock.now(),
+    )?)
 }
 
 /// Prints what the revocation feed reports, once per change: a feed that

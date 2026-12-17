@@ -55,6 +55,8 @@ hyper.workspace = true
 prost.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+tatarus-tokend = { path = "../tatarus-tokend", version = "0.1.0" }
 tatarus-canon.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -67,7 +69,6 @@ tatarus-exchange-proof.workspace = true
 rustls-pki-types.workspace = true
 tatarus-connector = { path = "../tatarus-connector", version = "0.1.0" }
 tatarus-devpki.workspace = true
-tatarus-tokend = { path = "../tatarus-tokend", version = "0.1.0" }
 hyper-util.workspace = true
 tempfile.workspace = true
 

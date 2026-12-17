@@ -1,0 +1,798 @@
+//! Bounded operator-driven WAL audit with independently retained history pins.
+//!
+//! The witness directory must be protected independently of the WAL and scan
+//! output. A filesystem lock coordinates one filesystem, not multiple hosts.
+//! Receipt production, external fencing and durable scheduling remain operator
+//! responsibilities. No input may request a historical verification clock.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use tatarus_audit_ledger::{AuditLedger, SignedReceipt, reconcile_replica_union};
+use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
+use tatarus_core::{Clock, KeyCustody, Sha256Digest, SpiffeId, SystemClock};
+use tatarus_crypto::dsse::Envelope;
+use tatarus_crypto::{
+    DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, RootSigner, Secret,
+    SignatureAlgorithm, SigningKey, sha256,
+};
+use tatarus_net::{Address, Client, IdentityPaths, IdentitySource};
+use tatarus_revocation_state::local_file;
+use tatarus_trust::{NodeChain, TrustRoots, VersionGuard};
+use tatarus_wal::{
+    MtlsTransport, ReplicaCheckpoint, ReplicaSpec, Replication, SignedAccess, UnionReader,
+};
+use tokio::time::Instant;
+use zeroize::Zeroizing;
+
+const CONFIG_LIMIT: usize = 64 * 1024;
+const STREAM_LIMIT: usize = 16 * 1024 * 1024;
+const REPORT_LIMIT: usize = 16 * 1024 * 1024;
+
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    /// Strict JSON configuration, owned by the audit account.
+    #[arg(long)]
+    config: PathBuf,
+    /// New private directory for report.json and checkpoint.json; never overwritten.
+    #[arg(long)]
+    output: PathBuf,
+    /// Explicit supervised first scan. Refused if a witness already exists.
+    #[arg(long, conflicts_with_all = ["previous_checkpoint", "expected_checkpoint"])]
+    initialize: bool,
+    /// Previous signed checkpoint, retained outside the witness directory.
+    #[arg(
+        long,
+        required_unless_present = "initialize",
+        requires = "expected_checkpoint"
+    )]
+    previous_checkpoint: Option<PathBuf>,
+    /// Latest SHA-256 payload pin retained independently; never derived from the envelope.
+    #[arg(
+        long,
+        required_unless_present = "initialize",
+        requires = "previous_checkpoint"
+    )]
+    expected_checkpoint: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    certificate_chain: PathBuf,
+    private_key: PathBuf,
+    trust_bundle: PathBuf,
+    spiffe_id: SpiffeId,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Peer {
+    host: String,
+    port: u16,
+    identity: SpiffeId,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    identity: Identity,
+    trust_roots: PathBuf,
+    trust_roots_sha256: Sha256Digest,
+    access: PathBuf,
+    deployment: String,
+    replicas: Vec<Peer>,
+    /// Dedicated ES256 PKCS#8 LedgerCheckpoint key, never other root keys.
+    checkpoint_key: PathBuf,
+    witness_dir: PathBuf,
+    receipt_stream: PathBuf,
+    max_copies: u64,
+    deadline_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum ReceiptEvent {
+    Register(NodeChain),
+    Receipt(SignedReceipt),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Witness {
+    checkpoint: Sha256Digest,
+    at: tatarus_core::UnixMillis,
+}
+
+/// The lock is held from the independent pin comparison until the durable CAS.
+struct WitnessStore {
+    dir: PathBuf,
+    _lock: File,
+    previous: Option<Witness>,
+}
+
+fn private_directory(path: &Path) -> Result<()> {
+    let path: PathBuf = path.components().collect();
+    let meta = fs::symlink_metadata(&path)?;
+    ensure!(
+        meta.is_dir()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o077 == 0,
+        "directory must be owner-only, owned, and not a symlink"
+    );
+    Ok(())
+}
+
+fn read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
+    let file = local_file::open_trusted_read(path)?;
+    let mut bytes = Vec::new();
+    file.take(u64::try_from(maximum)?.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= maximum, "input exceeds its byte limit");
+    Ok(bytes)
+}
+
+fn json<T: serde::de::DeserializeOwned>(path: &Path, maximum: usize) -> Result<T> {
+    Ok(parse_as(
+        &read(path, maximum)?,
+        &Limits::new(maximum, 32, 1_000_000),
+    )?)
+}
+
+impl WitnessStore {
+    fn open(dir: &Path, expected: Option<Sha256Digest>, initialize: bool) -> Result<Self> {
+        private_directory(dir)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(i32::try_from(
+                rustix::fs::OFlags::NOFOLLOW.bits() | rustix::fs::OFlags::NONBLOCK.bits(),
+            )?)
+            .open(dir.join("audit.lock"))?;
+        let meta = lock.metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.uid() == rustix::process::geteuid().as_raw()
+                && meta.mode() & 0o077 == 0
+                && meta.nlink() == 1,
+            "unsafe witness lock"
+        );
+        lock.try_lock()
+            .context("another scan holds the independent witness")?;
+        let current = dir.join("current.json");
+        let previous = match fs::symlink_metadata(&current) {
+            Ok(_) => Some(json::<Witness>(&current, 4096)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            if initialize {
+                expected.is_none() && previous.is_none()
+            } else {
+                expected.is_some() && previous.as_ref().map(|p| p.checkpoint) == expected
+            },
+            "independent checkpoint differs, is missing, or was already initialized"
+        );
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            _lock: lock,
+            previous,
+        })
+    }
+
+    fn advance(&mut self, next: Witness) -> Result<()> {
+        let current = self.dir.join("current.json");
+        let observed = match fs::symlink_metadata(&current) {
+            Ok(_) => Some(json::<Witness>(&current, 4096)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            observed == self.previous,
+            "independent checkpoint changed during the scan"
+        );
+        ensure!(
+            self.previous.as_ref().is_none_or(|p| next.at >= p.at),
+            "scan clock moved backwards"
+        );
+        let pending = self.dir.join("current.pending");
+        crate::write_new(&pending, &canonical_bytes_of(&next)?)?;
+        fs::rename(&pending, &current)?;
+        File::open(&self.dir)?.sync_all()?;
+        self.previous = Some(next);
+        Ok(())
+    }
+}
+
+/// This evaluation-custody manager has only the dedicated checkpoint key.
+struct CheckpointKey {
+    key: SigningKey,
+    caller: SpiffeId,
+}
+
+impl KeyManager for CheckpointKey {
+    fn custody(&self) -> KeyCustody {
+        KeyCustody::Evaluation
+    }
+    fn root_public_key(&self, class: RootKeyClass) -> Result<PublicKey, KeyManagerError> {
+        if class != RootKeyClass::LedgerCheckpoint {
+            return Err(KeyManagerError::AccessDenied);
+        }
+        Ok(self.key.public_key())
+    }
+    fn sign_with_root(
+        &self,
+        class: RootKeyClass,
+        caller: &SpiffeId,
+        message: &[u8],
+    ) -> Result<Vec<u8>, KeyManagerError> {
+        if class != RootKeyClass::LedgerCheckpoint || caller != &self.caller {
+            return Err(KeyManagerError::AccessDenied);
+        }
+        self.key.sign(message).map_err(|_| KeyManagerError::Failed)
+    }
+    fn derive(
+        &self,
+        _: DerivationMaster,
+        _: &SpiffeId,
+        _: &[&[u8]],
+    ) -> Result<Secret<32>, KeyManagerError> {
+        Err(KeyManagerError::AccessDenied)
+    }
+}
+
+fn key(path: &Path, caller: SpiffeId) -> Result<CheckpointKey> {
+    let file = local_file::open_private_read(path)?;
+    ensure!(
+        file.metadata()?.nlink() == 1,
+        "checkpoint key must have one link"
+    );
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(4097).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 4096, "checkpoint key exceeds limit");
+    Ok(CheckpointKey {
+        key: SigningKey::from_pkcs8(SignatureAlgorithm::Es256, &bytes)?,
+        caller,
+    })
+}
+
+fn receipt_ledger(
+    path: &Path,
+    identity: SpiffeId,
+    roots: &TrustRoots,
+    now: tatarus_core::UnixMillis,
+) -> Result<AuditLedger> {
+    let events: Vec<ReceiptEvent> = json(path, STREAM_LIMIT)?;
+    ensure!(events.len() <= 10_000, "receipt stream exceeds event limit");
+    let mut ledger = AuditLedger::new(identity);
+    for event in events {
+        match event {
+            ReceiptEvent::Register(chain) => {
+                ledger.register_node_chain(chain, roots, now)?;
+            }
+            ReceiptEvent::Receipt(receipt) => {
+                ledger.append_receipt(&receipt, roots, now)?;
+            }
+        }
+    }
+    Ok(ledger)
+}
+
+pub(crate) async fn run(args: Args) -> Result<()> {
+    let config: Config = json(&args.config, CONFIG_LIMIT)?;
+    ensure!(args.output.is_absolute(), "output must be an absolute path");
+    let output_parent = args
+        .output
+        .parent()
+        .context("output needs a parent")?
+        .canonicalize()?;
+    let witness_path = config.witness_dir.canonicalize()?;
+    ensure!(
+        !output_parent.starts_with(&witness_path),
+        "scan artifacts must be outside the independent witness directory"
+    );
+    ensure!(
+        (1..=10_000).contains(&config.max_copies) && (1..=120_000).contains(&config.deadline_ms),
+        "invalid scan budget or deadline"
+    );
+    let expected = args
+        .expected_checkpoint
+        .as_deref()
+        .map(Sha256Digest::from_hex)
+        .transpose()?;
+    let mut witness = WitnessStore::open(&config.witness_dir, expected, args.initialize)?;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let now = clock.now();
+    ensure!(
+        witness.previous.as_ref().is_none_or(|p| now >= p.at),
+        "scan clock moved backwards"
+    );
+    let roots = TrustRoots::load(
+        &read(&config.trust_roots, 1024 * 1024)?,
+        &config.trust_roots_sha256,
+    )?;
+    ensure!(
+        roots.custody() == KeyCustody::Evaluation,
+        "a file-backed checkpoint key cannot satisfy hardware-custody trust roots"
+    );
+    let access = SignedAccess::load(&read(&config.access, 512 * 1024)?, &roots, now)?;
+    let membership: BTreeSet<_> = config.replicas.iter().map(|r| r.identity.clone()).collect();
+    ensure!(
+        membership == *access.replicas() && membership.len() == config.replicas.len(),
+        "configured replicas must equal the complete signed membership"
+    );
+    let replicas: Vec<_> = config
+        .replicas
+        .iter()
+        .map(|r| {
+            Ok(ReplicaSpec {
+                address: Address::new(&r.host, r.port)?,
+                identity: r.identity.clone(),
+            })
+        })
+        .collect::<Result<_>>()?;
+    let replication = match replicas.as_slice() {
+        [only] => Replication::single(only.clone()),
+        _ => Replication::quorum(
+            replicas.clone(),
+            replicas.len().saturating_div(2).saturating_add(1),
+        )?,
+    };
+    let versions = VersionGuard::open(&config.witness_dir.join("access-versions.json"))?;
+    let first = replicas.first().context("no replicas")?;
+    let grants = access.accept_for(&config.deployment, &first.identity, &versions)?;
+    let identity = IdentitySource::from_files_pinned(
+        IdentityPaths {
+            certificate_chain: config.identity.certificate_chain,
+            private_key: config.identity.private_key,
+            trust_bundle: config.identity.trust_bundle,
+        },
+        clock,
+    )?;
+    ensure!(
+        identity.current().spiffe_id() == &config.identity.spiffe_id
+            && grants.may_read(&config.identity.spiffe_id),
+        "audit identity is not the enrolled reader"
+    );
+    let manager = key(&config.checkpoint_key, config.identity.spiffe_id.clone())?;
+    let signer = RootSigner::new(
+        &manager,
+        RootKeyClass::LedgerCheckpoint,
+        &config.identity.spiffe_id,
+    )?;
+    ensure!(
+        roots
+            .roots_for(RootKeyClass::LedgerCheckpoint, now)
+            .any(|r| r.key == manager.key.public_key()),
+        "checkpoint key is not an active pinned ledger root"
+    );
+    let ledger = receipt_ledger(
+        &config.receipt_stream,
+        config.identity.spiffe_id.clone(),
+        &roots,
+        now,
+    )?;
+    let prior = match (&args.previous_checkpoint, expected) {
+        (Some(path), Some(pin)) => Some(ReplicaCheckpoint::verify(
+            &json::<Envelope>(path, 128 * 1024)?,
+            pin,
+            &roots,
+            now,
+        )?),
+        (None, None) if args.initialize => None,
+        _ => anyhow::bail!("previous checkpoint and independent pin are required"),
+    };
+    let transport = MtlsTransport::new(Client::new(identity));
+    let reader = UnionReader::new(replication, &roots, &grants, config.max_copies);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(config.deadline_ms))
+        .context("deadline overflow")?;
+    let union = match prior.as_ref() {
+        Some(checkpoint) => {
+            reader
+                .read_after(&transport, now, deadline, checkpoint)
+                .await?
+        }
+        None => reader.read(&transport, now, deadline).await?,
+    };
+    let report = reconcile_replica_union(&ledger, &union, now);
+    let health_clean = union
+        .heads()
+        .values()
+        .all(|head| head.dropped_bytes_at_open == 0 && head.conflicts_refused == 0);
+    let clean = report.is_clean() && health_clean;
+    let checkpoint = if union.unverified().is_empty() {
+        Some(union.sign_checkpoint(&signer)?)
+    } else {
+        None
+    };
+    let next_pin = checkpoint.as_ref().map(|c| sha256(&c.payload));
+    let findings: Vec<_> = report.wal_findings.iter().map(|f| serde_json::json!({
+        "kind": format!("{:?}", f.kind), "operation_id": f.operation_id, "records": f.records,
+    })).collect();
+    let alerts: Vec<_> = report
+        .alerts
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "kind": a.kind, "operation_id": a.operation_id, "jti": a.jti,
+                "records": a.wal_record_digests, "summary": a.summary,
+            })
+        })
+        .collect();
+    let encoded = canonical_bytes_of(&serde_json::json!({
+        "schema": "tatarusgate/wal-reconciliation/v1", "at": now, "deployment": config.deployment,
+        "clean": clean, "health_clean": health_clean, "heads": union.heads(), "unverified": union.unverified().len(),
+        "findings": findings, "alerts": alerts, "checkpoint_sha256": next_pin,
+        "previous_checkpoint_sha256": expected,
+    }))?;
+    ensure!(
+        encoded.len() <= REPORT_LIMIT,
+        "reconciliation report exceeds its byte limit"
+    );
+    // Artifacts become durable before any independent pin advances. An interrupted
+    // generation stays available for investigation and is never silently replaced.
+    fs::DirBuilder::new().mode(0o700).create(&args.output)?;
+    private_directory(&args.output)?;
+    crate::write_new(&args.output.join("report.json"), &encoded)?;
+    if let Some(checkpoint) = checkpoint {
+        crate::write_new(
+            &args.output.join("checkpoint.json"),
+            &canonical_bytes_of(&checkpoint)?,
+        )?;
+    }
+    File::open(&args.output)?.sync_all()?;
+    File::open(args.output.parent().context("output needs a parent")?)?.sync_all()?;
+    if let Some(checkpoint) = next_pin {
+        witness.advance(Witness {
+            checkpoint,
+            at: now,
+        })?;
+    }
+    ensure!(
+        clean,
+        "reconciliation found discrepancies; inspect report.json (no backend action was retried)"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use tatarus_core::UnixMillis;
+
+    fn witness(digest: u8, at: i64) -> Witness {
+        Witness {
+            checkpoint: sha256(&[digest]),
+            at: UnixMillis(at),
+        }
+    }
+
+    #[test]
+    fn command_requires_an_explicit_baseline_or_both_independent_checkpoint_inputs() {
+        let base = [
+            "tatarusctl",
+            "reconcile-wal",
+            "--config",
+            "/config",
+            "--output",
+            "/output",
+        ];
+        assert!(crate::Args::try_parse_from(base).is_err());
+        assert!(crate::Args::try_parse_from(base.into_iter().chain(["--initialize"])).is_ok());
+        assert!(
+            crate::Args::try_parse_from(base.into_iter().chain([
+                "--initialize",
+                "--previous-checkpoint",
+                "/previous"
+            ]))
+            .is_err()
+        );
+        assert!(
+            crate::Args::try_parse_from(
+                base.into_iter()
+                    .chain(["--previous-checkpoint", "/previous"])
+            )
+            .is_err()
+        );
+        assert!(
+            crate::Args::try_parse_from(base.into_iter().chain([
+                "--previous-checkpoint",
+                "/previous",
+                "--expected-checkpoint",
+                "pin"
+            ]))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn witnessed_history_never_silently_reinitializes_or_accepts_a_stale_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = witness(1, 100);
+        let mut store = WitnessStore::open(dir.path(), None, true).unwrap();
+        store.advance(first.clone()).unwrap();
+        assert!(WitnessStore::open(dir.path(), Some(first.checkpoint), false).is_err());
+        drop(store);
+        assert!(WitnessStore::open(dir.path(), None, true).is_err());
+        assert!(WitnessStore::open(dir.path(), Some(sha256(&[0])), false).is_err());
+        let mut store = WitnessStore::open(dir.path(), Some(first.checkpoint), false).unwrap();
+        assert!(store.advance(witness(2, 99)).is_err());
+        store.advance(witness(2, 101)).unwrap();
+        drop(store);
+        assert!(WitnessStore::open(dir.path(), Some(first.checkpoint), false).is_err());
+    }
+
+    #[test]
+    fn changed_witness_fails_compare_and_swap_without_overwriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WitnessStore::open(dir.path(), None, true).unwrap();
+        let external = witness(7, 12);
+        crate::write_new(
+            &dir.path().join("current.json"),
+            &canonical_bytes_of(&external).unwrap(),
+        )
+        .unwrap();
+        assert!(store.advance(witness(8, 13)).is_err());
+        assert_eq!(
+            json::<Witness>(&dir.path().join("current.json"), 4096).unwrap(),
+            external
+        );
+    }
+
+    #[test]
+    fn unsafe_paths_and_interrupted_witness_updates_refuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let alias = dir.path().join("alias");
+        symlink(dir.path(), &alias).unwrap();
+        assert!(WitnessStore::open(&alias, None, true).is_err());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(WitnessStore::open(dir.path(), None, true).is_err());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(dir.path().join("missing"), dir.path().join("audit.lock")).unwrap();
+        assert!(WitnessStore::open(dir.path(), None, true).is_err());
+        fs::remove_file(dir.path().join("audit.lock")).unwrap();
+        let mut store = WitnessStore::open(dir.path(), None, true).unwrap();
+        crate::write_new(&dir.path().join("current.pending"), b"incomplete").unwrap();
+        assert!(store.advance(witness(1, 1)).is_err());
+        assert!(!dir.path().join("current.json").exists());
+    }
+
+    #[test]
+    fn strict_receipt_input_rejects_duplicate_keys_and_excess_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input");
+        crate::write_new(&file, br#"{"checkpoint":"x","checkpoint":"y","at":1}"#).unwrap();
+        assert!(json::<Witness>(&file, 4096).is_err());
+        assert!(read(&file, 2).is_err());
+    }
+
+    #[test]
+    fn dedicated_checkpoint_key_cannot_sign_for_another_purpose_or_identity() {
+        let caller = SpiffeId::parse("spiffe://example.test/ns/audit/sa/reader").unwrap();
+        let manager = CheckpointKey {
+            key: SigningKey::generate(SignatureAlgorithm::Es256).unwrap(),
+            caller: caller.clone(),
+        };
+        assert!(manager.root_public_key(RootKeyClass::Issuer).is_err());
+        assert!(
+            manager
+                .sign_with_root(RootKeyClass::Issuer, &caller, b"test")
+                .is_err()
+        );
+        let other = SpiffeId::parse("spiffe://example.test/ns/gateway/sa/server").unwrap();
+        assert!(
+            manager
+                .sign_with_root(RootKeyClass::LedgerCheckpoint, &other, b"test")
+                .is_err()
+        );
+        assert!(
+            manager
+                .sign_with_root(RootKeyClass::LedgerCheckpoint, &caller, b"test")
+                .is_ok()
+        );
+        assert!(
+            manager
+                .derive(DerivationMaster::SessionSeal, &caller, &[b"test"])
+                .is_err()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_reads_all_tls_replicas_and_refuses_a_missing_replica_or_changed_membership() {
+        use tatarus_core::{PersonId, TrustDomain};
+        use tatarus_devpki::DevCa;
+        use tatarus_net::{ServerLimits, ServerTlsPolicy};
+        use tatarus_trust::{Role, TrustRoot, TrustRootsDocument, TrustSigner};
+        use tatarus_wal::{ReplicaConfig, WalAccess, WalStore, sign_access_document};
+        use tokio::sync::oneshot;
+
+        let dir = tempfile::tempdir().unwrap();
+        let witness_dir = dir.path().join("witness");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&witness_dir)
+            .unwrap();
+        let domain = TrustDomain::parse("audit.test").unwrap();
+        let caller = SpiffeId::parse("spiffe://audit.test/ns/audit/sa/reader").unwrap();
+        let now = SystemClock.now();
+        let hour = Duration::from_secs(3600);
+        let checkpoint_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+        let administrator = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let document = TrustRootsDocument::new(
+            domain.clone(),
+            1,
+            KeyCustody::Evaluation,
+            vec![TrustRoot {
+                class: RootKeyClass::LedgerCheckpoint,
+                key: checkpoint_key.public_key().clone(),
+                not_before: now.minus(hour),
+                not_after: now.plus(hour),
+            }],
+            vec![TrustSigner {
+                subject: PersonId::parse("person:auditor1").unwrap(),
+                key: administrator.public_key().clone(),
+                roles: BTreeSet::from([Role::PlatformAdmin]),
+                not_after: now.plus(hour),
+            }],
+        );
+        let root_bytes = document.to_canonical_bytes().unwrap();
+        let roots = Arc::new(TrustRoots::load(&root_bytes, &sha256(&root_bytes)).unwrap());
+        let ca = DevCa::generate(&domain).unwrap();
+        let client = ca.issue_workload(&caller, None, hour, now).unwrap();
+        let cert = dir.path().join("reader.pem");
+        let keyfile = dir.path().join("reader.key");
+        let bundle = dir.path().join("ca.pem");
+        crate::write_new(&cert, client.cert_chain_pem().as_bytes()).unwrap();
+        crate::write_new(&keyfile, client.private_key_pem().as_bytes()).unwrap();
+        crate::write_new(&bundle, ca.bundle_pem().as_bytes()).unwrap();
+        let root_file = dir.path().join("roots.json");
+        crate::write_new(&root_file, &root_bytes).unwrap();
+        let checkpoint_file = dir.path().join("checkpoint.key");
+        crate::write_new(&checkpoint_file, &checkpoint_key.to_pkcs8().unwrap()).unwrap();
+        let receipts = dir.path().join("receipts.json");
+        crate::write_new(&receipts, b"[]").unwrap();
+        let grants = WalAccess::new().allow_reader(caller.clone());
+        let mut peers = Vec::new();
+        let mut ids = BTreeSet::new();
+        let mut servers = Vec::new();
+        for n in 0..3 {
+            let id =
+                SpiffeId::parse(&format!("spiffe://audit.test/ns/wal/sa/replica-{n}")).unwrap();
+            let issued = ca.issue_workload(&id, None, hour, now).unwrap();
+            let identity = tatarus_net::WorkloadIdentity::from_pem(
+                issued.cert_chain_pem().as_bytes(),
+                issued.private_key_pem().as_bytes(),
+                ca.bundle_pem().as_bytes(),
+            )
+            .unwrap();
+            let source = IdentitySource::fixed(identity, Arc::new(SystemClock));
+            let tls = tatarus_net::server_config(
+                source,
+                ServerTlsPolicy {
+                    allowed_trust_domains: BTreeSet::from([domain.clone()]),
+                    require_pod_uid: false,
+                },
+            )
+            .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            peers.push(serde_json::json!({"host":"127.0.0.1", "port":listener.local_addr().unwrap().port(), "identity":id}));
+            ids.insert(id.clone());
+            let (store, opened) = WalStore::open(
+                &dir.path().join(format!("wal-{n}")),
+                tatarus_wal::store::default_log_options(),
+            )
+            .unwrap();
+            let config = ReplicaConfig {
+                identity: id,
+                access: grants.clone(),
+                roots: roots.clone(),
+                clock: Arc::new(SystemClock),
+                limits: ServerLimits {
+                    shutdown_grace: Duration::from_millis(100),
+                    ..ReplicaConfig::default_limits()
+                },
+            };
+            let (stop, stopped) = oneshot::channel::<()>();
+            let task = tokio::spawn(tatarus_wal::serve(
+                listener,
+                tls,
+                store,
+                opened,
+                config,
+                async move {
+                    stopped.await.ok();
+                },
+            ));
+            servers.push((stop, task));
+        }
+        let access_file = dir.path().join("access.json");
+        crate::write_new(
+            &access_file,
+            &sign_access_document(1, "audit-deployment", &ids, &grants, &[&administrator]).unwrap(),
+        )
+        .unwrap();
+        let config = serde_json::json!({
+            "identity":{"certificate_chain":cert,"private_key":keyfile,"trust_bundle":bundle,"spiffe_id":caller},
+            "trust_roots":root_file,"trust_roots_sha256":sha256(&root_bytes),"access":access_file,
+            "deployment":"audit-deployment","replicas":peers,"checkpoint_key":checkpoint_file,
+            "witness_dir":witness_dir,"receipt_stream":receipts,"max_copies":100,"deadline_ms":2000
+        });
+        let config_file = dir.path().join("config.json");
+        crate::write_new(&config_file, &canonical_bytes_of(&config).unwrap()).unwrap();
+        let first = dir.path().join("first");
+        run(Args {
+            config: config_file.clone(),
+            output: first.clone(),
+            initialize: true,
+            previous_checkpoint: None,
+            expected_checkpoint: None,
+        })
+        .await
+        .unwrap();
+        let saved: Witness = json(&witness_dir.join("current.json"), 4096).unwrap();
+        let report: serde_json::Value = json(&first.join("report.json"), REPORT_LIMIT).unwrap();
+        assert_eq!(report.get("clean"), Some(&serde_json::Value::Bool(true)));
+        assert_eq!(report.get("heads").unwrap().as_object().unwrap().len(), 3);
+        let next = || Args {
+            config: config_file.clone(),
+            output: dir.path().join("next"),
+            initialize: false,
+            previous_checkpoint: Some(first.join("checkpoint.json")),
+            expected_checkpoint: Some(saved.checkpoint.to_hex()),
+        };
+        let mut altered: Envelope = json(&first.join("checkpoint.json"), 128 * 1024).unwrap();
+        altered.payload.push(0);
+        let altered_path = dir.path().join("altered-checkpoint.json");
+        crate::write_new(&altered_path, &canonical_bytes_of(&altered).unwrap()).unwrap();
+        let mut invalid_checkpoint = next();
+        invalid_checkpoint.previous_checkpoint = Some(altered_path);
+        assert!(run(invalid_checkpoint).await.is_err());
+        assert_eq!(
+            json::<Witness>(&witness_dir.join("current.json"), 4096).unwrap(),
+            saved
+        );
+        // Omission of a signed member is refused before opening any network connection.
+        let mut incomplete = config.clone();
+        incomplete
+            .get_mut("replicas")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        fs::write(&config_file, canonical_bytes_of(&incomplete).unwrap()).unwrap();
+        assert!(run(next()).await.is_err());
+        fs::write(&config_file, canonical_bytes_of(&config).unwrap()).unwrap();
+        // A write quorum still available is insufficient for a complete audit.
+        let (stop, task) = servers.pop().unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        assert!(run(next()).await.is_err());
+        assert!(!dir.path().join("next").exists());
+        assert_eq!(
+            json::<Witness>(&witness_dir.join("current.json"), 4096).unwrap(),
+            saved
+        );
+        for (stop, task) in servers {
+            stop.send(()).unwrap();
+            task.await.unwrap();
+        }
+    }
+}

@@ -65,7 +65,9 @@ still requires clean exact source and the canonical origin, but deliberately
 does not require a commit on `main`. It creates no tag and emits a distinct
 engineering inventory without a release tag. It cannot satisfy the tagged
 release, independent-review or distribution verifiers. Use it for testing
-the recipe before starting release qualification.
+the recipe before starting release qualification. The
+[engineering installation guide](install-pre-release-1a.md) describes packaging,
+deployment inputs and the observations to collect from those builds.
 
 ## Rebuild and review
 

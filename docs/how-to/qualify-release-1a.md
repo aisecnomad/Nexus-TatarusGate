@@ -6,6 +6,11 @@ journal, floor, service inventory, time source, collection plan and independent
 receipts under change control. Do not put credentials, real customer data or
 private evidence in Git. Retain failed runs as well as the selected run.
 
+The [engineering installation guide](install-pre-release-1a.md) maps each
+claim to its required observation and describes the artifact, configuration
+and state boundaries to retain. Installing its chart or passing its build
+checks does not create a deployment result.
+
 A disposable isolated environment follows the same path, candidate identity,
 manifest and observation requirements. The separate
 [Phase 0 reference benchmark](../ci-gates.md#paired-phase-0-reference-measurements)

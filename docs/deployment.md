@@ -1,6 +1,6 @@
 # Deployment, Operations & Availability
 
-> **Scope: Pre-Release 1a.** No Helm chart or production runbook bundle has been published yet. The [Release 1a contract](release-contract.md) qualifies **one path only**: stock Envoy on a single cluster handling buffered MCP `tools/call`. The `agentgateway` fork, sidecar, middleware, hooks, and global revocation tier are experimental; see [Kernel Status](kernel/status.md) and [Deviations](kernel/deviations.md).
+> **Scope: Pre-Release 1a.** The [engineering installation guide](how-to/install-pre-release-1a.md) covers the binary archive, Debian package, OCI images, Helm chart and state recovery. These artifacts remain unsigned and unqualified. The [Release 1a contract](release-contract.md) qualifies **one path only**: stock Envoy on a single cluster handling buffered MCP `tools/call`. The `agentgateway` fork, sidecar, middleware, hooks, and global revocation tier are experimental; see [Kernel Status](kernel/status.md) and [Deviations](kernel/deviations.md).
 
 This guide is for platform engineers and SREs who deploy, size, and get paged for TatarusGate. For component design, see [Architecture](architecture.md); for compromise analysis, see [Security Model](security-model.md).
 

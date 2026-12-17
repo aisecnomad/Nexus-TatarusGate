@@ -378,6 +378,35 @@ impl<X: ExchangeSource> Deployment<X> {
         Ok(())
     }
 
+    /// Refreshes only the token keys, verified against the roots held under the
+    /// same lock. A concurrent signed Registry reload cannot be rolled back by
+    /// a delayed key response. The Engine and all replay/budget state survive.
+    ///
+    /// # Errors
+    /// Refuses a set without a current certificate for this Token Service.
+    pub fn refresh_working_certificates(
+        &self,
+        certificates: Vec<Envelope>,
+    ) -> Result<(), tatarus_token_api::WorkingKeysError> {
+        let mut current = self
+            .shared
+            .trust
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let certificates = tatarus_token_api::verified_working_certificates(
+            certificates,
+            &current.roots,
+            &self.shared.config.token_service,
+            self.shared.clock.now(),
+        )?;
+        *current = Arc::new(TrustState {
+            registry: current.registry.clone(),
+            roots: current.roots.clone(),
+            working_certificates: certificates,
+        });
+        Ok(())
+    }
+
     /// Replaces the Decision Engine, with the policy store it holds.
     pub fn replace_engine(&self, mut engine: DecisionEngine) {
         if let Ok(Some(_)) = self.shared.advisor() {

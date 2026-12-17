@@ -9,10 +9,27 @@ is needed.
 
 Use the executable and SHA-256 in `examples/envoy-baseline/main.go` on
 Linux, as in the Envoy wire workflow. The test checks the bytes before
-running the private copy. From the repository root run
+running the private copy. From the repository root, download into a new
+private directory and check the repository's pinned digest before execution:
 
 ```sh
-export TATARUS_ENVOY_BIN=/absolute/path/to/envoy-linux-amd64
+set -eu
+umask 077
+ENVOY_DIR="$(mktemp -d "$HOME/tatarus-envoy.XXXXXXXX")"
+curl --fail --silent --show-error --location --proto '=https' \
+  --proto-redir '=https' --max-time 120 \
+  --output "$ENVOY_DIR/envoy-linux-amd64" \
+  https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+envoy_digest="$(sed -n 's/^[[:space:]]*envoySHA[[:space:]]*=[[:space:]]*"\([0-9a-f]\{64\}\)"$/\1/p' examples/envoy-baseline/main.go)"
+test "${#envoy_digest}" -eq 64
+printf '%s  %s\n' "$envoy_digest" "$ENVOY_DIR/envoy-linux-amd64" | sha256sum --check --strict
+chmod 0500 "$ENVOY_DIR/envoy-linux-amd64"
+export TATARUS_ENVOY_BIN="$ENVOY_DIR/envoy-linux-amd64"
+```
+
+Run the selected integration cases with that verified executable:
+
+```sh
 cargo test --locked -p tatarus-extproc-server --test deployment_path --test token_exchange --test inputs
 cargo test --locked -p tatarus-extproc --test wal_intent -p tatarus-tokend --test extproc_exchange
 cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange
@@ -102,7 +119,12 @@ A standalone processor cannot stage the task grant, ticket and agent proof
 required to enable writes. The rehearsal embeds the processor, uses
 `TokenServiceExchange::with_annotation` and configures an independent
 connector with `Connector::with_annotation_task`. The three signatures
-bind the exact request to this task. Protect each directory from changes by workloads, service accounts
+bind the exact request to this task. Its
+[trusted approval host](service-approval-ceremony.md#embed-the-trusted-processor-approval-host)
+drives the separate WebAuthn ceremony with a durable local authenticator
+counter store. Its authenticated network adapters contact disposable
+session and delivery server fixtures; they do not provide real provider
+authentication or a standalone approval endpoint. Protect each directory from changes by workloads, service accounts
 and task submitters. Commission three independent public SPKI DER keys
 as `workflow.der`, `entitlement.der` and `sender.der`. Require a canonical
 DSSE envelope `task.dsse` signed by all three over the canonical
@@ -147,10 +169,13 @@ The stock Envoy test signs mint, intent and outcome records and requires
 disk append before acknowledgement. It waits for outstanding replicas to
 finish before closing and reopening the local WAL stores, then checks every
 acknowledged digest against a quorum. Replica
-transport and failure injection are in process. The backend journal is in
-memory. Keep traffic stopped if its state is lost. The rehearsal does not
-establish cross-restart business idempotency, live task issuance, budget
-recovery, a multi-zone quorum or independent deployment qualification.
+transport and failure injection are in process. The read fixture's backend
+is in memory. The approved-write fixture uses a private local durable
+snapshot; after a committed or ambiguous response it reopens that snapshot
+and checks the original commitment and one journal entry. Keep traffic
+stopped if its state is lost. These checks do not establish the deployed
+storage's durability, live task issuance, budget recovery, a multi-zone
+quorum or independent deployment qualification.
 
 The Token Service signs the operation ID, final request digest and
 verified intent digest for each read and write. Compare the mint and
@@ -158,7 +183,7 @@ outcome to the same operation. On the write path, also join the grant,
 approval-use record and exact resource commitment.
 
 The replica transport and backend are local fixtures. They do not test
-zone failure or independent backend durability. The relay case enters
+zone failure or independently operated backend durability. The relay case enters
 at the host handler. See the [workbench checks](../../deploy/devcontainer/README.md)
 for separate socket and Docker tests. The file loader’s floor check runs
 separately. The relay accepts reads only. The separate annotation exercise above

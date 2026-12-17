@@ -8,6 +8,23 @@ Use a persistent local filesystem that supports exclusive file locks, atomic ren
 
 For the first start, provide an existing JSON array of records as the seed. A record looks like `{"id":"inv-1","body":"Invoice one","notes":[]}`. The state directory must be new.
 
+For container deployments, initialize storage explicitly before starting the
+listener. Run both commands under the backend's service account:
+
+```sh
+tatarus-connector backend-init --state-dir /var/lib/tatarus/records --seed /etc/tatarus/records.json
+tatarus-connector backend-init --state-dir /var/lib/tatarus/records
+```
+
+The first command is a one-time bootstrap and refuses an existing directory.
+The second verifies the existing store, including its exclusive lock,
+ownership and checksum; use it in an initialization container before the
+backend starts. It refuses missing, corrupt, partial or active storage. Never
+automatically retry verification with `--seed`: losing a volume must stop
+traffic, because reseeding would discard spent approvals. Verification is not
+a liveness probe while the backend holds its lock. After bootstrap, omit
+`--seed` from the serving command below.
+
 ```sh
 tatarus-connector backend \
   --socket /run/tatarus/records.sock \

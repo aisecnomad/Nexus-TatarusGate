@@ -12,6 +12,12 @@ describe source trees. Neither an archive attestation nor a source inventory
 satisfies this procedure. No command here signs a tag, grants deployment
 approval, updates the acceptance matrix or publishes files.
 
+For unsigned archives, Debian packages, runtime images and the engineering
+Helm chart, use [Install an engineering candidate](install-pre-release-1a.md).
+Their checksum manifests and build records are deliberately separate from
+the signed release record described here. An engineering artifact cannot
+satisfy this procedure merely by being renamed or uploaded.
+
 ## Establish trust independently
 
 Follow the [candidate guide](review-release-candidate.md) for the clean clone,

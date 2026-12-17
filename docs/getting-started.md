@@ -1,6 +1,6 @@
 # Getting Started
 
-> **Status: Pre-Release 1a.** Part 1 runs locally from source **today** in under 5 minutes. Part 2 documents the planned Kubernetes deployment workflow; steps marked **[future]** describe charts, CRDs, and CLI commands that are not published yet.
+> **Status: Pre-Release 1a.** Part 1 runs locally from source **today** in under 5 minutes. The [engineering installation guide](how-to/install-pre-release-1a.md) covers the current binary packages, runtime images and read-only Helm chart. Part 2 below remains the broader planned production workflow; its **[future]** chart repository, CRDs and CLI commands are not supplied by that engineering chart.
 
 ---
 
