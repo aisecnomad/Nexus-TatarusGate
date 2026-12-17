@@ -191,24 +191,52 @@ fn open_undeliverable(dir: &Path) -> io::Result<usize> {
 /// Returns whether the file is new: a crash between this write and the
 /// compaction that follows it sets the same record aside again.
 fn write_undeliverable(dir: &Path, digest: &Sha256Digest, encoded: &[u8]) -> io::Result<bool> {
+    archive_record(dir, digest, encoded, |directory| {
+        File::open(directory)?.sync_all()
+    })
+}
+
+fn archive_record(
+    dir: &Path,
+    digest: &Sha256Digest,
+    encoded: &[u8],
+    sync_directory: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<bool> {
     let name = undeliverable_name(digest);
     let path = dir.join(&name);
-    if fs::symlink_metadata(&path).is_ok() {
-        return Ok(false);
-    }
-    let temporary = dir.join(format!("{name}.tmp"));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    file.write_all(encoded)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temporary, &path)?;
-    File::open(dir)?.sync_all()?;
-    Ok(true)
+    let new = match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if !metadata.is_file()
+                || metadata.len() != encoded.len() as u64
+                || fs::read(&path)? != encoded
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "existing outcome archive does not match the journal",
+                ));
+            }
+            false
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let temporary = dir.join(format!("{name}.tmp"));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&temporary)?;
+            file.write_all(encoded)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, &path)?;
+            true
+        }
+        Err(error) => return Err(error),
+    };
+    // A previous rename can be visible even when its directory sync failed.
+    // Never release the journal frame until the directory entry is durable.
+    sync_directory(dir)?;
+    Ok(new)
 }
 
 fn encode(record: &WalRecord) -> Result<Vec<u8>, JournalError> {
@@ -538,5 +566,38 @@ impl OutcomeSlot {
         let ack = wal.append(record).await?;
         journal.acknowledge(&ack).await;
         Ok(ack)
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+
+    #[test]
+    fn a_visible_archive_still_needs_a_successful_directory_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let digest = Sha256Digest::from_bytes([7; 32]);
+        for _ in 0..2 {
+            let error = archive_record(dir.path(), &digest, b"signed", |_| {
+                Err(io::Error::other("directory sync failed"))
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+        assert!(!write_undeliverable(dir.path(), &digest, b"signed").unwrap());
+    }
+
+    #[test]
+    fn a_mismatched_archive_cannot_replace_the_journal_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let digest = Sha256Digest::from_bytes([8; 32]);
+        assert!(write_undeliverable(dir.path(), &digest, b"first").unwrap());
+        let error = write_undeliverable(dir.path(), &digest, b"other").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            fs::read(dir.path().join(undeliverable_name(&digest))).unwrap(),
+            b"first"
+        );
     }
 }
