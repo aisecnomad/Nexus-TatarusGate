@@ -69,8 +69,8 @@ use tatarus_net::{
 use tatarus_token_service::{
     AuthFlow, Confirmation, EdgeSession, ExchangeCaller, ExchangeRequest, Expectation,
     FederatedRootMintRequest, FeedError, FeedReport, ForwardedProof, IntentFeed, IssuerName,
-    MintError, MintedToken, PodBindingChange, PodBindingRecord, ProviderKind, RenewalRequest,
-    RevocationSet, RootMintRequest, SessionKey, TokenService, Withdrawn,
+    MintError, MintedToken, ProviderKind, RenewalRequest, RevocationSet, RootMintRequest,
+    SessionKey, TokenService, Withdrawn,
 };
 use tatarus_trust::TrustRoots;
 use tatarus_wal::wire::ReadResponse;
@@ -257,30 +257,55 @@ impl TokenEndpoint {
         let done = f(&mut guard);
         // A mint writes its own binding and withdraws on failure ([`TokenEndpoint::mint`]).
         // What is left is a withdrawal that freed a pod. It is durable before this returns,
-        // but the service lock is not held while the disk is waited on.
-        let changes = guard.take_pod_binding_changes();
-        let live = if changes.is_empty() {
-            Vec::new()
-        } else {
-            guard.pod_binding_snapshot()
-        };
+        // but the service lock is not held while the disk is waited on. The changes stay in the service until the journal gate is held
+        // ([`TokenEndpoint::sync_bindings`]). Taken here and written later, a release could be
+        // overtaken by a mint that binds the freed pod and writes first, and the journal
+        // would then hold the new binding before the release of the old one: a contradiction
+        // that stops the next start.
+        let pending = guard.has_pod_binding_changes();
         drop(guard);
-        if !changes.is_empty() {
-            self.sync_bindings(changes, &live);
+        if pending {
+            self.sync_bindings();
         }
         Ok(done)
     }
 
-    /// Makes `changes` durable, then compacts when the log is past its bound.
+    /// Makes the service's pending binding changes durable, then compacts when the log is
+    /// past its bound.
     ///
-    /// The service lock is not held. The journal gate is. On a timeout the release stays
-    /// deferred and recovery finishes it when the disk answers.
-    fn sync_bindings(&self, changes: Vec<PodBindingChange>, live: &[PodBindingRecord]) {
+    /// The journal gate is taken first and the changes are taken under it, so they reach the
+    /// disk in the order the service made them, whichever request writes them: a mint that
+    /// holds the gate takes and writes whatever is pending with its own. The set the log is
+    /// compacted to is read under the gate as well, after the write. Every binding is made
+    /// by a mint that holds the gate until its write returns, so that set lacks no binding a
+    /// token rests on; a set read before the gate could lack one a mint made meanwhile, and
+    /// compacting to it would unbind that pod at the next start. On a timeout the release
+    /// stays deferred and recovery finishes it when the disk answers.
+    fn sync_bindings(&self) {
         block_off_worker(|| {
             let gate = self.bindings.lock_gate();
+            let Ok(changes) = self
+                .service
+                .lock()
+                .map(|mut service| service.take_pod_binding_changes())
+            else {
+                // A poisoned service lock refuses everything from here on.
+                return;
+            };
+            if changes.is_empty() {
+                // A mint that held the gate first wrote them with its own.
+                return;
+            }
             match self.bindings.commit(changes) {
                 Ok(()) => {
-                    if let Err(stop) = self.bindings.maybe_compact(live) {
+                    let Ok(live) = self
+                        .service
+                        .lock()
+                        .map(|service| service.pod_binding_snapshot())
+                    else {
+                        return;
+                    };
+                    if let Err(stop) = self.bindings.maybe_compact(&live) {
                         tracing::error!(
                             ?stop,
                             "pod binding journal compaction failed; mints are refused until restart"
