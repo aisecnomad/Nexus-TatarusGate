@@ -21,7 +21,7 @@ claim of issue
 ticket and the token carries `H`) and on the backend revocation check of issue
 [#241](https://github.com/aisecnomad/Nexus-TatarusGate/issues/241)
 ([PR #261](https://github.com/aisecnomad/Nexus-TatarusGate/pull/261)).
-Nothing in this record is built.
+Implementation status (2026-12-17): the Registry assurance profile, commit-authorization commitment, and fail-closed admission preflight are built (`crates/tatarus-registry/src/backend.rs`, `crates/tatarus-registry/src/assurance.rs`); backend-side commit verification in a deployed backend is not yet qualified. The record remains Proposed until the maintainer accepts it.
 
 ## Context
 
@@ -38,12 +38,17 @@ The design already reaches toward a commit-time check, and stops short of requir
   backend enforces that header at commit. Where it does not, the signing page says that a change made
   after dispatch is not caught." A warning on a signing page, not a refusal.
 - `ToolEntry::backend_enforces_preview_digest` is a mandatory member of the Registry
-  (`crates/tatarus-registry/src/backend.rs`) and is read by no code outside that file. The signing-page
-  note is not built either, so the declaration changes nothing at run time.
-- The Registry has no assurance-profile annotation. The nearest value is the `high_assurance` flag the
-  Token Service derives for an exchange from the tree and the operation binding
-  (`crates/tatarus-token-service/src/service.rs`), which governs proof of possession, not what a
-  backend checks.
+  (`crates/tatarus-registry/src/backend.rs`). The signing page does render the preview banner
+  (`PreviewBanner` in `crates/tatarus-approval/src/display.rs`, including the
+  unenforced-after-dispatch warning), and the declaration is now read at admission and approval
+  redemption (for example `crates/tatarus-registry/src/assurance.rs` and
+  `crates/tatarus-token-service/src/approvals.rs`). What remains missing is the backend-side
+  commit check itself: the declaration is the gateway's record of a backend commitment, not proof
+  the backend kept it. (Corrected 2026-12-17: an earlier draft said the signing-page note was not
+  built and the declaration changed nothing at run time; both were false.)
+- The Registry now carries the assurance-profile annotation this record proposed
+  (`AssuranceProfile` in `crates/tatarus-registry/src/backend.rs`, defaulting to `highest`), and
+  admission preflight enforces it (`crates/tatarus-registry/src/assurance.rs`).
 - The threat model already states the property for the enforcement point: "A destructive tool needs a
   token that carries an approval, which the Token Service verifies for itself and the backend can
   check" (`THR-125`, `THR-126`). `THR-126` is the hook this record uses. No backend-side verifier exists
