@@ -11,7 +11,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::{
-    ActionClass, DataZone, Effect, ResourceUri, RuleId, Sha256Digest, SpiffeId, Subject,
+    ActionClass, DataZone, Effect, ResourceUri, RuleId, ScopeName, Sha256Digest, SpiffeId, Subject,
     TaintFlags, UnixMillis,
 };
 
@@ -277,6 +277,9 @@ pub struct PageModel {
     pub tool: String,
     /// The target resource.
     pub target: String,
+    /// The exact scope set the approval authorises minting, sorted. The page
+    /// shows this set and nothing else may mint from the signature (ADR 0012).
+    pub scopes: Vec<String>,
     /// The arguments, in canonical order.
     pub arguments: Vec<ArgumentWire>,
     /// The delegation tree's taint flags.
@@ -353,6 +356,9 @@ pub struct SubjectWire {
     pub policy_version: String,
     /// The holding rules, as policy named them.
     pub holding_rules: Vec<RuleId>,
+    /// The exact scope set the approval authorises minting (schema v2).
+    /// Required: a v1 intake without it is refused, never dual-accepted.
+    pub scopes: Vec<ScopeName>,
     /// The ticket nonce, 64 hex characters.
     pub ticket_nonce: String,
     /// When the ticket expires; must equal `created_at` plus the effective TTL.
@@ -575,6 +581,10 @@ pub struct NoticeWire {
     pub tool: String,
     /// The target.
     pub target: String,
+    /// The exact scope set the approval authorises minting, sorted. The
+    /// independent notice shows this set, the same one the signing page shows
+    /// (ADR 0012).
+    pub scopes: Vec<String>,
     /// Key arguments, `name=value`.
     pub key_arguments: Vec<String>,
     /// The code mode.
@@ -592,6 +602,7 @@ impl fmt::Debug for NoticeWire {
             .field("h", &self.h)
             .field("tool", &self.tool)
             .field("target", &self.target)
+            .field("scopes", &self.scopes)
             .field("key_arguments", &self.key_arguments)
             .field("code_mode", &self.code_mode)
             .field("code", &"<redacted>")

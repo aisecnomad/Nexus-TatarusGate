@@ -206,6 +206,10 @@ async fn the_page_is_served_with_a_strict_policy_and_without_the_entry_code() {
     assert_eq!(page.header("referrer-policy"), Some("no-referrer"));
     assert!(page.header("strict-transport-security").is_some());
     assert!(page.body.contains("transfer_funds"));
+    assert!(
+        page.body
+            .contains("<dt>Scopes</dt><dd><code>ledger:transfer</code></dd>")
+    );
     assert!(page.body.contains(&format!("data-rp-id=\"{RP_ID}\"")));
     assert!(page.body.contains("id=\"entry-code\""));
     assert!(

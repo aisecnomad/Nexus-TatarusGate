@@ -2,7 +2,8 @@
 //! `APR-025`, `APR-065`).
 //!
 //! The notice is the approver's second account of the request: tool, target,
-//! key arguments and the eight-character code. The specification has the Token
+//! the exact scope set the approval authorises, key arguments and the
+//! eight-character code. The specification has the Token
 //! Service send it through a channel that neither the Broker nor the Verifier
 //! controls. The desk returns the notice to the authenticated intake caller for
 //! exactly that, and this port lets a deployment also hand it to a delivery

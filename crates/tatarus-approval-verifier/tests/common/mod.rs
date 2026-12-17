@@ -426,6 +426,7 @@ impl TestWorld {
             txn: Txn::from_random([0xab; 16]),
             policy_version: "floor:v1+finance:v4".to_owned(),
             holding_rules: rule_ids.iter().map(|r| RuleId::parse(r).unwrap()).collect(),
+            scopes: BTreeSet::from([ScopeName::parse("ledger:transfer").unwrap()]),
             ticket_nonce: [0x5a; 32],
             expires_at,
             preview: PreviewBinding::Digest {
@@ -650,6 +651,7 @@ impl TestWorld {
                     .iter()
                     .map(|h| RuleId::parse(&h.rule).unwrap())
                     .collect(),
+                scopes: vec![ScopeName::parse("ledger:transfer").unwrap()],
                 ticket_nonce: "5a".repeat(32),
                 expires_at: T0.plus(ttl),
                 preview: PreviewBindingWire::Digest {

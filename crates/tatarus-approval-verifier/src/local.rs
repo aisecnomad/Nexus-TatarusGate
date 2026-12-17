@@ -496,6 +496,11 @@ impl LocalDesk {
             h: notice.h_prefixed.clone(),
             tool: notice.tool.as_str().to_owned(),
             target: notice.target.as_str().to_owned(),
+            scopes: notice
+                .scopes
+                .iter()
+                .map(|scope| scope.as_str().to_owned())
+                .collect(),
             key_arguments: notice
                 .key_arguments
                 .iter()
@@ -890,6 +895,11 @@ fn page_model(
         backend: view.backend.as_str().to_owned(),
         tool: view.tool.as_str().to_owned(),
         target: view.target.as_str().to_owned(),
+        scopes: view
+            .scopes
+            .iter()
+            .map(|scope| scope.as_str().to_owned())
+            .collect(),
         arguments: view
             .arguments
             .into_iter()
@@ -1039,6 +1049,7 @@ fn parse_intake(
         txn: Txn::parse(&subject.txn).map_err(malformed("subject.txn"))?,
         policy_version: subject.policy_version,
         holding_rules: subject.holding_rules.into_iter().collect(),
+        scopes: subject.scopes.into_iter().collect(),
         ticket_nonce,
         expires_at: subject.expires_at,
         preview: match subject.preview {
