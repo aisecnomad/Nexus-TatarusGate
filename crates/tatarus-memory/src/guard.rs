@@ -145,7 +145,7 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
         // Freeze the exact bytes before checking the authoritative tree.
         let flags = self.write_taint(session).await?;
         if (zone == DataZone::Zone2 && flags.is_tainted())
-            || !current(&record.provenance, self.clock.now())
+            || !provenance_current(&record.provenance, self.clock.now())
         {
             return Err(Error::Denied);
         }
@@ -221,7 +221,7 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
             return Err(Error::Screened);
         }
         let now = self.clock.now();
-        if !current(&source.provenance, now) {
+        if !provenance_current(&source.provenance, now) {
             return Err(Error::Hidden);
         }
         let promotion = request.verify(session, &source, now)?;
@@ -282,7 +282,9 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
         match inserted {
             Insert::Written => Ok(provenance),
             Insert::Existing(original) => {
-                if !original.same_operation(&provenance) || !current(&original, self.clock.now()) {
+                if !original.same_operation(&provenance)
+                    || !provenance_current(&original, self.clock.now())
+                {
                     return Err(Error::Conflict);
                 }
                 Ok(*original)
@@ -324,7 +326,7 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
         let provenance = &record.provenance;
         let checked_at = self.clock.now();
         if &provenance.key != key
-            || !current(provenance, checked_at)
+            || !provenance_current(provenance, checked_at)
             || record.text.len() > MAX_ENTRY_BYTES
             || sha256(record.text.as_bytes()) != provenance.digest
             || (session.automatic_read
@@ -462,9 +464,105 @@ fn in_scope(session: &Session<'_>, key: &EntryKey) -> bool {
         }
 }
 
-fn current(provenance: &Provenance, now: UnixMillis) -> bool {
+/// The single validity predicate shared by the guard and the raw store, so
+/// the two layers cannot drift: a record is current only inside
+/// `[written_at, expires_at)`, and a scratchpad record never outlives
+/// [`SCRATCHPAD_LIFETIME`] from its write.
+pub(crate) fn provenance_current(provenance: &Provenance, now: UnixMillis) -> bool {
     provenance.written_at <= now
         && now < provenance.expires_at
         && (provenance.key.partition.trust == PartitionTrust::Curated
             || provenance.expires_at <= provenance.written_at.plus(SCRATCHPAD_LIFETIME))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::provenance_current;
+    use crate::{EntryKey, Owner, Partition, PartitionTrust, Provenance, Source};
+    use std::time::Duration;
+    use tatarus_core::{
+        BackendName, DataZone, Namespace, OperationId, SpiffeId, Subject, ToolName, Txn,
+        UnixMillis, UserHandle,
+    };
+    use tatarus_crypto::sha256;
+
+    fn provenance(
+        trust: PartitionTrust,
+        written_at: UnixMillis,
+        expires_at: UnixMillis,
+    ) -> Provenance {
+        Provenance {
+            key: EntryKey {
+                partition: Partition {
+                    tenant: Namespace::parse("finance").unwrap(),
+                    domain: BackendName::parse("eu-internal").unwrap(),
+                    store: BackendName::parse("memory").unwrap(),
+                    owner: Owner::Personal(UserHandle::from_bytes([7; 8])),
+                    trust,
+                },
+                id: OperationId::from_random([1; 16]),
+            },
+            writer: Subject::User(UserHandle::from_bytes([7; 8])),
+            actor: SpiffeId::parse("spiffe://example.org/ns/finance/sa/agent").unwrap(),
+            tree: Txn::from_random([2; 16]),
+            source: Source {
+                tool: ToolName::parse("remember").unwrap(),
+                model: None,
+                zone: DataZone::Zone2,
+                agent_output: false,
+            },
+            written_at,
+            expires_at,
+            zone: DataZone::Zone2,
+            digest: sha256(b"text"),
+            promotion: None,
+        }
+    }
+
+    #[test]
+    fn expiry_boundary_is_exclusive() {
+        let written = UnixMillis::from_secs(1_000);
+        let expires = UnixMillis::from_secs(2_000);
+        let record = provenance(PartitionTrust::Curated, written, expires);
+        assert!(provenance_current(&record, written));
+        assert!(provenance_current(&record, UnixMillis::from_secs(1_999)));
+        // expires_at == now is already hidden, at both layers.
+        assert!(!provenance_current(&record, expires));
+        assert!(!provenance_current(&record, UnixMillis::from_secs(2_001)));
+    }
+
+    #[test]
+    fn not_yet_valid_record_is_not_current() {
+        let record = provenance(
+            PartitionTrust::Curated,
+            UnixMillis::from_secs(2_000),
+            UnixMillis::from_secs(3_000),
+        );
+        assert!(!provenance_current(&record, UnixMillis::from_secs(1_999)));
+    }
+
+    #[test]
+    fn overlong_scratchpad_record_is_never_current() {
+        let written = UnixMillis::from_secs(1_000);
+        let overlong = provenance(
+            PartitionTrust::Scratchpad,
+            written,
+            written.plus(crate::SCRATCHPAD_LIFETIME + Duration::from_secs(1)),
+        );
+        assert!(!provenance_current(&overlong, written));
+        let at_cap = provenance(
+            PartitionTrust::Scratchpad,
+            written,
+            written.plus(crate::SCRATCHPAD_LIFETIME),
+        );
+        assert!(provenance_current(&at_cap, written));
+        // The cap is a scratchpad rule; curated retention is policy-chosen.
+        let curated = provenance(
+            PartitionTrust::Curated,
+            written,
+            written.plus(crate::SCRATCHPAD_LIFETIME + Duration::from_secs(1)),
+        );
+        assert!(provenance_current(&curated, written));
+    }
 }

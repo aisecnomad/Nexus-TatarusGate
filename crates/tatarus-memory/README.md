@@ -107,8 +107,13 @@ direct team curation and the guard hides team copies without promotion
 lineage. Re-submit legacy text for review through the scratchpad. This path
 uses the existing promotion schema.
 
-`PostgresStore::connect` opens direct TLS to a pinned PostgreSQL 17+ SPIFFE
-identity. Apply `sql/memory.sql`, `sql/erasure.sql`, `sql/promotion.sql` and
+`GuardedMemory::connect` opens direct TLS to a pinned PostgreSQL 17+ SPIFFE
+identity. The raw store is crate-private — it decrypts without scope,
+screening or taint checks — so the facade, which owns it and exposes only
+guard operations, is the only entry point. Expiry is also enforced inside
+the store with the guard's own validity predicate, so an expired,
+not-yet-valid or overlong-scratchpad record is indistinguishable from an
+absent one on every path. Apply `sql/memory.sql`, `sql/erasure.sql`, `sql/promotion.sql` and
 `sql/holds.sql` in that order through the migration owner. On an existing
 database apply only outstanding migrations. Apply each file atomically and
 budget for exclusive table locks. Grant the writer `USAGE` on the schema,

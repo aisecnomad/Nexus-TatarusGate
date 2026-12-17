@@ -14,6 +14,7 @@ use tokio::time::timeout;
 use tokio_postgres::{Client, Config, NoTls, Row, config::SslMode};
 use zeroize::Zeroizing;
 
+use crate::guard::provenance_current;
 use crate::{
     EntryKey, Insert, MAX_ENTRY_BYTES, Partition, PartitionTrust, PromotionCommit, Provenance,
     Record, Store, Unavailable,
@@ -56,7 +57,11 @@ pub trait MemoryKeys: Sync {
 }
 
 /// Encrypted, immutable records in a separate PostgreSQL database.
-pub struct PostgresStore<K> {
+///
+/// Crate-private on purpose: the raw store applies no scope, screening or
+/// taint checks, so it must never be reachable except through
+/// [`crate::GuardedMemory`], which owns it and exposes only guard operations.
+pub(crate) struct PostgresStore<K> {
     client: Client,
     driver: JoinHandle<()>,
     source: Arc<IdentitySource>,
@@ -74,7 +79,7 @@ impl<K: MemoryKeys> PostgresStore<K> {
     /// # Errors
     /// Refuses an unavailable database, a read-only connection or any session
     /// that does not meet the expected transport, durability and role checks.
-    pub async fn connect(
+    pub(crate) async fn connect(
         source: Arc<IdentitySource>,
         server: SpiffeId,
         address: SocketAddr,
@@ -208,6 +213,7 @@ impl<K: MemoryKeys> PostgresStore<K> {
         key: &EntryKey,
         digest: &Sha256Digest,
         row: &Row,
+        now: UnixMillis,
     ) -> Result<Option<Record>, Unavailable> {
         let Some(ciphertext) = row
             .try_get::<_, Option<&[u8]>>(1)
@@ -223,6 +229,12 @@ impl<K: MemoryKeys> PostgresStore<K> {
         let Some(record) = open_record(protector, &version, key, digest, ciphertext) else {
             return Ok(None);
         };
+        // Defence in depth, with the guard's own predicate: an expired,
+        // not-yet-valid or overlong-scratchpad record is indistinguishable
+        // from an absent or tombstoned one, even on this raw path.
+        if !provenance_current(&record.provenance, now) {
+            return Ok(None);
+        }
         let lineage_partition: Option<&[u8]> = row.try_get(2).map_err(|_| Unavailable)?;
         let lineage_entry: Option<&[u8]> = row.try_get(3).map_err(|_| Unavailable)?;
         if let Some(promotion) = &record.provenance.promotion {
@@ -264,11 +276,12 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
         let digest = entry_address(key)?;
         let partition = partition_address(&key.partition)?;
         let row = self.get_row(&digest, &partition).await?;
-        if self.session_time()? < before {
+        let now = self.session_time()?;
+        if now < before {
             return Err(Unavailable);
         }
         row.as_ref()
-            .map_or(Ok(None), |row| self.open_row(key, &digest, row))
+            .map_or(Ok(None), |row| self.open_row(key, &digest, row, now))
     }
 
     async fn insert(&self, record: &Record) -> Result<Insert, Unavailable> {
@@ -278,6 +291,12 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
             || (partition.trust == PartitionTrust::Curated
                 && matches!(partition.owner, crate::Owner::Team(_)))
         {
+            return Err(Unavailable);
+        }
+        // Never persist a record that is already expired, not yet valid or
+        // overlong for its partition: it would be hidden on every read yet
+        // still occupy (and block) its key.
+        if !provenance_current(&record.provenance, before) {
             return Err(Unavailable);
         }
         let key = &record.provenance.key;
@@ -312,7 +331,7 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
             .await?
             .ok_or(Unavailable)?;
         let previous = self
-            .open_row(&source.key, &source_address, &row)?
+            .open_row(&source.key, &source_address, &row, self.session_time()?)?
             .ok_or(Unavailable)?;
         if previous.provenance != *source || previous.text != destination.text {
             return Err(Unavailable);
