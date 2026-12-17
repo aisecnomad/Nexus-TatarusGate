@@ -7,7 +7,7 @@ identical bytes go to three implementations and verdict, error class
 | Implementation | Entry point |
 |---|---|
 | Rust | `crates/tatarus-canon`, via the feature-gated `canon-difffuzz` helper (`crates/tatarus-canon/difffuzz/main.rs`, non-default `difffuzz` feature — never in a product build) |
-| Go (shipping) | `controller/internal/jcs`, via `controller/internal/jcs/difffuzz` (under `internal/`, so `tools/ci/check_go_differential.py` keeps it out of shipped binaries; also checks `ParseStrict` vs `CanonicalizeJSON` agree) |
+| Go (shipping) | `controller/internal/jcs`, via the `controller/internal/jcs/difffuzz` test binary (under `internal/`, so `tools/ci/check_go_differential.py` keeps it out of shipped binaries; not `package main`, so the verifier module's command-package check stays clean; also checks `ParseStrict` vs `CanonicalizeJSON` agree). The driver sets `JCS_DIFFFUZZ_HELPER=1` so the test binary serves the line protocol instead of running its tests |
 | Python (oracle) | `contracts/jcs/python/canon.py`, imported in-process |
 
 The Go oracle (`contracts/jcs/go`) is not a fourth arm: the corpus
@@ -31,7 +31,7 @@ structured, odd mutated):
 
 ```sh
 cargo build -p tatarus-canon --features difffuzz --bin canon-difffuzz --locked
-(cd controller && go build -o ../target/difffuzz-go ./internal/jcs/difffuzz)
+(cd controller && go test -c -o ../target/difffuzz-go ./internal/jcs/difffuzz)
 python3 contracts/jcs/difffuzz/difffuzz.py                    # seed 20261217, 10,000 cases
 python3 contracts/jcs/difffuzz/difffuzz.py --seed 42 --cases 50000
 python3 contracts/jcs/difffuzz/difffuzz.py --seconds 3600     # campaign; seed advances per batch
@@ -39,8 +39,9 @@ python3 contracts/jcs/difffuzz/difffuzz.py --seconds 3600     # campaign; seed a
 
 Helper paths default to `target/debug/canon-difffuzz` and
 `target/difffuzz-go`; override with `--rust-bin`/`--go-bin` or
-`DIFFFUZZ_RUST_BIN`/`DIFFFUZZ_GO_BIN`. Exit status: 0 zero mismatches,
-1 mismatch, 2 harness error.
+`DIFFFUZZ_RUST_BIN`/`DIFFFUZZ_GO_BIN`. Each helper batch is killed if it
+runs longer than 60 seconds (`TimeoutExpired` is a harness error, not a
+mismatch). Exit status: 0 zero mismatches, 1 mismatch, 2 harness error.
 
 Every mismatch prints the seed, case index, mode, the input as base64,
 each implementation's verdict/class/canonical bytes, and a
@@ -68,7 +69,7 @@ fails on any mismatch. Insert after the
         run: |
           cargo +1.100.0 build -p tatarus-canon --features difffuzz \
             --bin canon-difffuzz --locked
-          (cd controller && go build -o ../target/difffuzz-go ./internal/jcs/difffuzz)
+          (cd controller && go test -c -o ../target/difffuzz-go ./internal/jcs/difffuzz)
           python3 contracts/jcs/difffuzz/difffuzz.py --seed 20261217 --cases 10000
 ```
 
@@ -110,7 +111,7 @@ signed for a tag that has not survived the campaign. Insert before
         run: |
           cargo +1.100.0 build -p tatarus-canon --features difffuzz \
             --bin canon-difffuzz --locked
-          (cd controller && go build -o ../target/difffuzz-go ./internal/jcs/difffuzz)
+          (cd controller && go test -c -o ../target/difffuzz-go ./internal/jcs/difffuzz)
           python3 contracts/jcs/difffuzz/difffuzz.py --seed 20261217 --seconds 3600
 ```
 

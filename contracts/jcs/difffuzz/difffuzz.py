@@ -5,7 +5,7 @@ Feeds identical bytes to three implementations of the V9 Range profile
 and compares verdict, error class and canonical bytes:
 
   rust    crates/tatarus-canon, via the feature-gated canon-difffuzz bin
-  go      controller/internal/jcs (shipping), via its difffuzz helper
+  go      controller/internal/jcs (shipping), via its difffuzz test binary
   python  contracts/jcs/python oracle, imported in-process
 
 Cases come from two seeded generators, alternating deterministically:
@@ -49,6 +49,10 @@ DEFAULT_SEED = 20261217
 DEFAULT_CASES = 10_000
 BATCH = 2_000
 MAX_SEED_BYTES = 4_096  # corpus seeds larger than this are cap shapes, not mutation fodder
+# One helper batch is ~2,000 cases and finishes in well under a second at the
+# measured rate. This bound stops a wedged helper; subprocess kills the child
+# before TimeoutExpired is raised.
+HELPER_TIMEOUT_SECONDS = 60
 
 
 # ---------------------------------------------------------------- oracle
@@ -91,9 +95,27 @@ def run_python(raw: bytes) -> tuple[str, str | None, bytes | None]:
 
 
 def run_helper(argv: list[str], cases: list[bytes]) -> list[tuple[str, str | None, bytes | None]]:
-    """One batch through a helper speaking the line protocol."""
+    """One batch through a helper speaking the line protocol.
+
+    JCS_DIFFFUZZ_HELPER selects the Go test-binary entry point. The Rust
+    helper ignores the variable.
+    """
     payload = "\n".join(base64.b64encode(c).decode() or "-" for c in cases) + "\n"
-    proc = subprocess.run(argv, input=payload, capture_output=True, text=True)
+    env = os.environ.copy()
+    env["JCS_DIFFFUZZ_HELPER"] = "1"
+    try:
+        proc = subprocess.run(
+            argv,
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=HELPER_TIMEOUT_SECONDS,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as err:
+        raise RuntimeError(
+            f"helper {argv} timed out after {HELPER_TIMEOUT_SECONDS}s and was stopped"
+        ) from err
     if proc.returncode != 0:
         raise RuntimeError(f"helper {argv} exited {proc.returncode}: {proc.stderr[:500]}")
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
@@ -350,23 +372,27 @@ def main(argv: list[str] | None = None) -> int:
         if not Path(path).is_file():
             print(f"difffuzz: {name} helper not built: {path}\n"
                   "build: cargo build -p tatarus-canon --features difffuzz "
-                  "--bin canon-difffuzz && (cd controller && go build "
+                  "--bin canon-difffuzz && (cd controller && go test -c "
                   "-o ../target/difffuzz-go ./internal/jcs/difffuzz)",
                   file=sys.stderr)
             return 2
 
-    seeds = load_seeds(args.corpus)
-    started = time.monotonic()
-    total = mismatches = 0
-    seed = args.seed
-    while True:
-        count = BATCH if args.seconds else args.cases
-        cases = generate(seed, count, seeds)
-        mismatches += run_batch(seed, cases, args.rust_bin, args.go_bin)
-        total += count
-        if not args.seconds or time.monotonic() - started >= args.seconds:
-            break
-        seed += 1
+    try:
+        seeds = load_seeds(args.corpus)
+        started = time.monotonic()
+        total = mismatches = 0
+        seed = args.seed
+        while True:
+            count = BATCH if args.seconds else args.cases
+            cases = generate(seed, count, seeds)
+            mismatches += run_batch(seed, cases, args.rust_bin, args.go_bin)
+            total += count
+            if not args.seconds or time.monotonic() - started >= args.seconds:
+                break
+            seed += 1
+    except RuntimeError as err:
+        print(f"difffuzz: {err}", file=sys.stderr)
+        return 2
     elapsed = time.monotonic() - started
     print(f"difffuzz: {total} cases, seeds {args.seed}..{seed}, "
           f"{mismatches} mismatches, {elapsed:.1f}s")

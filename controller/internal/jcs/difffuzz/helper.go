@@ -1,24 +1,11 @@
-// Command difffuzz is the shipping-Go half of the JCS differential fuzz
-// harness (plan slice 4). It lives under controller/internal/ so the
-// production dependency-graph check (tools/ci/check_go_differential.py)
-// treats it as differential code: no shipped binary imports it.
-//
-// Protocol, one case per line in each direction: stdin lines are base64
-// of the raw input bytes; stdout lines are
-// "accept <base64 canonical bytes>" or "refuse <error-class>", where the
-// class is the shared corpus taxonomy (contracts/jcs/corpus/README.md).
-// ParseStrict and CanonicalizeJSON verdicts are both checked: if the
-// parse-only entry point disagrees with canonicalisation, the reply is
-// "internal-mismatch ..." and the driver records a mismatch. The driver
-// is contracts/jcs/difffuzz/difffuzz.py.
-package main
+package difffuzz
 
 import (
 	"bufio"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"os"
+	"io"
 	"strings"
 
 	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/jcs"
@@ -49,12 +36,12 @@ func errorClass(err error) string {
 	}
 }
 
-func main() {
-	scanner := bufio.NewScanner(os.Stdin)
+// serve speaks the differential-fuzz line protocol on r and w.
+func serve(r io.Reader, w io.Writer) error {
+	scanner := bufio.NewScanner(r)
 	// Inputs may approach the 1 MiB profile cap; base64 inflates by 4/3.
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	out := bufio.NewWriter(os.Stdout)
-	defer out.Flush()
+	out := bufio.NewWriter(w)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "-" { // the empty input, whose base64 is ""
@@ -62,8 +49,8 @@ func main() {
 		}
 		raw, err := base64.StdEncoding.DecodeString(line)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "bad base64 input:", err)
-			os.Exit(2)
+			_ = out.Flush()
+			return fmt.Errorf("bad base64 input: %w", err)
 		}
 		_, parseErr := jcs.ParseStrict(raw, jcs.ParseOptions{})
 		canonical, canonErr := jcs.CanonicalizeJSON(raw, jcs.ParseOptions{})
@@ -77,7 +64,8 @@ func main() {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		fmt.Fprintln(os.Stderr, "read stdin:", err)
-		os.Exit(2)
+		_ = out.Flush()
+		return fmt.Errorf("read stdin: %w", err)
 	}
+	return out.Flush()
 }

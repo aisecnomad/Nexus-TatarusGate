@@ -99,6 +99,61 @@ class CrateStatus(unittest.TestCase):
         crates = cs.survey(self.root)
         self.assertEqual(crates["multi"]["binaries"], ["declared", "folder", "single"])
 
+    def test_a_binary_whose_required_feature_is_off_by_default_does_not_ship(self):
+        _crate(
+            self.root,
+            "canon",
+            deps="core = { workspace = true }\n",
+            extra=(
+                "[features]\n"
+                "difffuzz = []\n\n"
+                "[[bin]]\n"
+                'name = "canon-difffuzz"\n'
+                'path = "difffuzz/main.rs"\n'
+                'required-features = ["difffuzz"]\n'
+            ),
+        )
+        _crate(self.root, "core")
+        crates = cs.survey(self.root)
+        self.assertEqual(crates["canon"]["binaries"], [])
+        self.assertEqual(crates["canon"]["linked_by"], [])
+        self.assertEqual(crates["core"]["linked_by"], [])
+
+    def test_a_binary_whose_required_feature_the_default_set_enables_ships(self):
+        _crate(
+            self.root,
+            "app",
+            extra=(
+                "[features]\n"
+                'default = ["bundle"]\n'
+                'bundle = ["cli"]\n'
+                "cli = []\n\n"
+                "[[bin]]\n"
+                'name = "tool"\n'
+                'path = "src/main.rs"\n'
+                'required-features = ["cli"]\n'
+            ),
+            main=True,
+        )
+        self.assertEqual(cs.survey(self.root)["app"]["binaries"], ["tool"])
+
+    def test_a_withheld_binary_does_not_leave_its_autodiscovered_file_behind(self):
+        _crate(
+            self.root,
+            "app",
+            extra=(
+                "[features]\n"
+                "extra = []\n\n"
+                "[[bin]]\n"
+                'name = "helper"\n'
+                'path = "src/bin/helper.rs"\n'
+                'required-features = ["extra"]\n'
+            ),
+        )
+        _write(self.root / "crates" / "app" / "src" / "bin" / "helper.rs", "")
+        _write(self.root / "crates" / "app" / "src" / "bin" / "real.rs", "")
+        self.assertEqual(cs.survey(self.root)["app"]["binaries"], ["real"])
+
     def test_a_declared_binary_at_src_main_is_counted_once_under_its_own_name(self):
         _crate(self.root, "pkg", extra='[[bin]]\nname = "tool"\npath = "src/main.rs"', main=True)
         self.assertEqual(cs.survey(self.root)["pkg"]["binaries"], ["tool"])
