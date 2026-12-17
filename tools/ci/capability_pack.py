@@ -59,6 +59,16 @@ ADAPTER_DIGESTS = {
     "TATARUS_OTELCOL_BIN": "c729697d220edd302d4be1465092a5c8f6a4e72a9f7c42f1cf020a079f97feb1",
     "TATARUS_VAULT_BIN": "3bc86bbae4adaa1c79bb84670a09d4add3a4a4533d8f7eae95e23127a64a6ff8",
 }
+# The stock Envoy qualification needs three network namespaces. The
+# isolated-envoy workflow runs it. This pack only classifies the ignore.
+SEPARATE_HARNESS = (
+    (
+        "tatarus-extproc-server",
+        "isolated_qualification",
+        "isolated_envoy_qualification",
+    ),
+)
+
 # These require release optimizations and an isolated host.
 MEASUREMENTS = (
     ("tatarus-tokend", "forwarded_proof", "local_paired_exchange_cost"),
@@ -336,7 +346,11 @@ def require_one(output: str, name: str, *, execute: bool) -> None:
 
 
 def check_ignored(target: tuple, output: str) -> None:
-    expected = sorted(case[2] for case in (*REQUIRED, *MEASUREMENTS) if case[:2] == target)
+    expected = sorted(
+        case[2]
+        for case in (*REQUIRED, *MEASUREMENTS, *SEPARATE_HARNESS)
+        if case[:2] == target
+    )
     actual = sorted(line[:-6] for line in output.splitlines() if line.endswith(": test"))
     if expected != actual:
         raise ValueError(f"unclassified or missing ignored tests for {target}: {actual}")

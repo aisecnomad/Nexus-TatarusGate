@@ -66,6 +66,13 @@ paths = ['''(^|/)crates/tatarus-tokend/tests/loopback\.rs$''']
 regexTarget = "secret"
 regexes = ['''^eyJhbGciOiJFUzI1NiJ9\.e30\.c2ln$''']
 
+[[rules.allowlists]]
+description = "Exact tokend digest in the recorded isolated Envoy deployment manifest."
+condition = "AND"
+paths = ['''(^|/)docs/traceability/envoy-isolated/deployment\.json$''']
+regexTarget = "secret"
+regexes = ['''^c1ff89dfd41675fae5986b67167241020ac22a3fb6db42d79d879d4be80796d9$''']
+
 [[rules]]
 id = "jwt"
 

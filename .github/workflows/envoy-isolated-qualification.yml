@@ -1,0 +1,91 @@
+name: Envoy isolated qualification
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/envoy-isolated-qualification.yml'
+      - 'crates/tatarus-extproc-server/**'
+      - 'crates/tatarus-connector/**'
+      - 'crates/tatarus-extproc/**'
+      - 'crates/tatarus-token*/**'
+      - 'crates/tatarus-policy/**'
+      - 'crates/tatarus-pap/**'
+      - 'crates/tatarus-wal/**'
+      - 'crates/tatarus-net/**'
+      - 'Cargo.lock'
+      - 'examples/envoy-baseline/main.go'
+      - 'tools/qualification/isolated-envoy/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/envoy-isolated-qualification.yml'
+      - 'crates/tatarus-extproc-server/**'
+      - 'crates/tatarus-connector/**'
+      - 'crates/tatarus-extproc/**'
+      - 'crates/tatarus-token*/**'
+      - 'crates/tatarus-policy/**'
+      - 'crates/tatarus-pap/**'
+      - 'crates/tatarus-wal/**'
+      - 'crates/tatarus-net/**'
+      - 'Cargo.lock'
+      - 'examples/envoy-baseline/main.go'
+      - 'tools/qualification/isolated-envoy/**'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: envoy-isolated-qualification-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: -D warnings
+
+jobs:
+  qualify:
+    name: Exercise Release 1a fixtures on isolated network namespaces
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain && cargo --version
+      - name: Install network-namespace tools
+        run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iptables
+      - name: Download the pinned Envoy release
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            --output "$RUNNER_TEMP/envoy-linux-amd64" \
+            https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+          envoy_digest=$(sed -n 's/^[[:space:]]*envoySHA[[:space:]]*=[[:space:]]*"\([0-9a-f]\{64\}\)"$/\1/p' examples/envoy-baseline/main.go)
+          [[ "$envoy_digest" =~ ^[0-9a-f]{64}$ ]] || { echo "main.go pins no Envoy digest" >&2; exit 1; }
+          printf '%s  %s\n' "$envoy_digest" "$RUNNER_TEMP/envoy-linux-amd64" | sha256sum --check --strict
+          chmod 0500 "$RUNNER_TEMP/envoy-linux-amd64"
+      - name: Run the isolated qualification
+        id: qual
+        env:
+          TATARUS_ENVOY_BIN: ${{ runner.temp }}/envoy-linux-amd64
+        run: bash tools/qualification/isolated-envoy/run.sh
+      - name: Retain the engineering report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: envoy-isolated-qualification
+          path: |
+            ${{ steps.qual.outputs.qual_dir }}/report.json
+            ${{ steps.qual.outputs.qual_dir }}/route-latency.json
+            ${{ steps.qual.outputs.qual_dir }}/deployment.json
+            ${{ steps.qual.outputs.qual_dir }}/baseline.json
+            ${{ steps.qual.outputs.qual_dir }}/RC-10.plan
+            ${{ steps.qual.outputs.qual_dir }}/RC-10.capture
+          if-no-files-found: error
+          retention-days: 14
