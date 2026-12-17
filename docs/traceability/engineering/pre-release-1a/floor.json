@@ -1,7 +1,7 @@
 {
   "schema": "tatarus.engineering-floor-verification.v1",
-  "measured_at_utc": "2026-12-17T14:15:19.447568+00:00",
-  "scope": "Local preflight on final operator-provided engineering inputs. No mounted configuration claimed without an independent live comparison.",
+  "measured_at_utc": "2026-12-17T14:33:39.358402+00:00",
+  "scope": "Packaged CLI positive verification on the retained engineering pod and an isolated unchanged-floor signing rehearsal on byte-matching policy/Registry inputs. The publication rehearsal ran off cluster.",
   "binary_source_commit": "f935081e28c9c4a11650d9e62d6899223fa6d33e",
   "verifier": {
     "file": "tatarusctl",
@@ -72,5 +72,16 @@
     },
     "uses": "Repository test fixtures. The unchanged-floor regression compares the shipped Cedar against itself with two synthetic corpus entries. The suites also exercise refusals, separately from any deployed publisher."
   },
-  "distribution_packaging_commit": "478dec9a5aec37bb781ae3b5cc601a5853275d17"
+  "distribution_packaging_commit": "478dec9a5aec37bb781ae3b5cc601a5853275d17",
+  "deployed_verifier_observation": {
+    "exit_code": 0,
+    "pod_uid": "f32cf834-7118-4819-afa6-bad60b9c0a12",
+    "image_id": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9",
+    "verifier_sha256": "534510cb8e32f094b6b875f15efe0290f687ffb2f244c1cbd923461c8d993621",
+    "roots_sha256": "880d43d13f7786e7335deef48341be341c2e89e81e797acc8fc975a664c18ad6",
+    "dsse_envelope_sha256": "5346c09de8d51e27886cfdf2ba67fc153d391ba6507e771530cd8487e1263a76",
+    "registry_sha256": "c8195e4a6b489439071f27ad130128890a3f492a97001120b14ec5e531942c91",
+    "observed_platform_version": 1,
+    "verified_distinct_fixture_signers": 2
+  }
 }

@@ -1,10 +1,11 @@
-"""Mint one engineering root and request one seeded record over mutually authenticated TLS."""
+"""Check the engineering Token Service or read one seeded record over mutually authenticated TLS."""
 
 import argparse
 import hashlib
 import http.client
 import json
 from pathlib import Path
+import re
 import ssl
 import time
 
@@ -50,9 +51,28 @@ def main():
     parser.add_argument("--gateway-port", type=int, default=8443)
     parser.add_argument("--pod-uid", help="Pod UID in the agent SVID")
     parser.add_argument("--record", default="sample-1")
-    parser.add_argument("--keys", action="store_true", help="Return only the public working certificates")
+    parser.add_argument("--record-body-sha256", help="Require this SHA-256 of the seeded UTF-8 body and zero notes")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--keys", action="store_true", help="Return only the public working certificates")
+    operation.add_argument("--health", action="store_true", help="Verify the engineering Token Service's health")
     args = parser.parse_args()
+    if args.record_body_sha256 is not None:
+        if args.keys or args.health:
+            parser.error("--record-body-sha256 applies only to a record read")
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", args.record_body_sha256):
+            parser.error("--record-body-sha256 requires exactly 64 hexadecimal characters")
     edge, agent = args.secrets / "edge", args.secrets / "agent"
+    if args.health:
+        status, response = request(args.token_host, args.token_port, edge, TOKEN_SERVICE, "/v1/token/health")
+        if status != 200 or not isinstance(response, dict):
+            raise ValueError(f"Token Service health check failed (HTTP {status})")
+        version = response.get("catalog_version")
+        seconds = response.get("working_key_valid_secs")
+        if (type(version) is not int or version != 1 or response.get("revocation_current") is not True
+                or type(seconds) is not int or seconds < 3600):
+            raise ValueError("Token Service health does not meet the engineering fixture requirements")
+        print(json.dumps({"catalog_version": version, "revocation_current": True, "working_key_valid_secs": seconds}))
+        return
     if args.keys:
         status, response = request(args.token_host, args.token_port, edge, TOKEN_SERVICE, "/v1/token/keys")
         if status != 200 or not response.get("certificates"):
@@ -91,9 +111,17 @@ def main():
         "host": "records.internal",
     }
     status, response = request(args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp", call, headers)
-    matched = response.get("result", {}).get("structuredContent", {}).get("id") == args.record
-    print(json.dumps({"root_status": 200, "gateway_status": status, "record_id_matched": matched,
-                      "reason": response.get("reason"), "stage": response.get("stage")}))
+    result = response.get("result", {})
+    record = result.get("structuredContent") if isinstance(result, dict) else None
+    matched = isinstance(record, dict) and record.get("id") == args.record
+    report = {"root_status": 200, "gateway_status": status, "record_id_matched": matched,
+              "reason": response.get("reason"), "stage": response.get("stage")}
+    if args.record_body_sha256:
+        matched = (matched and result.get("isError", False) is False and record.get("notes") == []
+                   and isinstance(record.get("body"), str)
+                   and hashlib.sha256(record["body"].encode("utf-8")).hexdigest() == args.record_body_sha256.lower())
+        report["record_content_matched"] = matched
+    print(json.dumps(report))
     if status != 200 or not matched:
         raise SystemExit(1)
 

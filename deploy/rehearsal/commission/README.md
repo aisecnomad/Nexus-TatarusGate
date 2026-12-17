@@ -1,5 +1,20 @@
 # Commission an engineering read fixture
 
+## Run the three-node kind check
+
+On a native Linux amd64 machine with Docker and buildx, install the repository's pinned Rust toolchain, kind v0.33.0, kubectl v1.37.0, Helm v4.3.3 and Python 3.11 or later. Use matching source and engineering distribution files. Run from the checkout root with a new path for the report.
+
+```bash
+python3 -I -B deploy/rehearsal/commission/kind_read.py /path/to/engineering-distribution \
+  --report "$PWD/commissioned-read.json"
+```
+
+The runner creates a disposable cluster with a control plane and two workers. It verifies the package hashes, imports the service image into each node and selects the Linux amd64 manifests from the pinned Envoy and Python image indexes. It obtains eight real Pod UIDs from Kubernetes before issuing SVIDs, stages the signed inputs, and queries the running Token Service over mTLS. The gateway and connector start with its published working certificates. The smoke client checks authenticated revocation health before minting one root for its agent and reading one randomly seeded record.
+
+A successful check requires HTTP 200 from both root mint and gateway, the exact record ID and body hash, an empty notes list, the expected ready containers and image IDs, and three distinct WAL nodes. The receipt records the actual read attempt. A refusal fails the check. The private working directory and cluster are removed when the runner exits. Only the sanitized JSON receipt is intended for upload. A single kind host supplies all three nodes. The test measures application behavior under the installed CNI. Independent fault domains and NetworkPolicy enforcement require separate evidence.
+
+## Generate inputs manually
+
 From the matching repository checkout on Linux, the Cargo example below generates a fresh evaluation keystore, two synthetic reviewer identities, one platform-admin identity, signed read-only Registry and catalog, proved Cedar platform floor and team policy, WAL grants for three replicas, revocation reader policy and role configurations. It uses the workspace lockfile and the repository's signing and certificate APIs. The private trust roots, SVIDs and authority keys belong to that single exercise. Each new run uses an empty, owner-only output directory.
 
 Set the packaged service image and the caller image to the actual OCI manifest digests imported on the nodes. The caller image digest is 64 lowercase hexadecimal characters. Use the Helm release name and namespace for this run. The fixed workload trust domain is `drill.example`.
@@ -52,13 +67,13 @@ python3 -I -B read_smoke.py --secrets "$IDENTITIES" --token-host "$FIXTURE_RELEA
 
 An authorized edge can mint a short-lived root for the actual agent SVID and Pod UID. The agent presents it for `get_record` on a seeded record through the gateway. A successful application check compares the returned record ID with the seed. Keep bearer tokens in memory. Record concrete response statuses, replica acknowledgements, identities and content digests separately from the generated inputs. Independent custody, production operator approval and release qualification require their own evidence.
 
-To rebuild the source-only handoff from the repository root, package only the three listed source files.
+To rebuild the source-only handoff, run the distribution builder or archive the four listed paths from the clean source checkout.
 
 ```bash
-tar -czf engineering-fixture-source.tar.gz \
-  crates/tatarus-extproc-server/examples/commission_fixture.rs \
-  deploy/rehearsal/commission/read_smoke.py \
-  deploy/rehearsal/commission/README.md
+tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --format=%ct HEAD)" --mode=0644 \
+  -cf - crates/tatarus-extproc-server/examples/commission_fixture.rs \
+  deploy/rehearsal/commission/README.md deploy/rehearsal/commission/read_smoke.py \
+  deploy/rehearsal/commission/kind_read.py | gzip -n > engineering-fixture-source.tar.gz
 tar -tzf engineering-fixture-source.tar.gz
 ```
 

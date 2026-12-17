@@ -14,6 +14,7 @@ on:
       - 'deploy/helm/tatarusgate/**'
       - 'deploy/rehearsal/Dockerfile'
       - 'deploy/rehearsal/backend*'
+      - 'deploy/rehearsal/commission/**'
       - 'tests/fixtures/contracts/tatarus-registry/trust-roots.json'
   push:
     branches: [main]
@@ -29,6 +30,7 @@ on:
       - 'deploy/helm/tatarusgate/**'
       - 'deploy/rehearsal/Dockerfile'
       - 'deploy/rehearsal/backend*'
+      - 'deploy/rehearsal/commission/**'
       - 'tests/fixtures/contracts/tatarus-registry/trust-roots.json'
 
 permissions:
@@ -42,7 +44,7 @@ jobs:
   build:
     name: Build the unsigned Linux amd64 distribution
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 115
     defaults:
       run:
         shell: bash
@@ -93,11 +95,8 @@ jobs:
         run: |
           tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --format=%ct HEAD)" \
             -cf "$RUNNER_TEMP/engineering-distribution.tar" -C "$RUNNER_TEMP" engineering-distribution
-      - name: Exercise the packaged image, connector recovery and uncommissioned chart on kind
-        id: integration
-        timeout-minutes: 25
-        env:
-          HELM: ${{ runner.temp }}/helm-4.3.3/linux-amd64/helm
+      - name: Install the pinned kind and kubectl clients for both cluster checks
+        id: clients
         run: |
           set -euo pipefail
           clients=$(mktemp -d "$RUNNER_TEMP/chart-tools.XXXXXXXX")
@@ -108,7 +107,13 @@ jobs:
           printf '%s  %s\n' aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "$clients/kind" \
             6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f "$clients/kubectl" | sha256sum --check --strict
           chmod 0500 "$clients/kind" "$clients/kubectl"
-          PATH="$clients:$PATH" bash deploy/distribution/ci/check-chart.sh "$RUNNER_TEMP/engineering-distribution"
+          printf '%s\n' "$clients" >> "$GITHUB_PATH"
+      - name: Exercise the packaged image, connector recovery and uncommissioned chart on kind
+        id: integration
+        timeout-minutes: 25
+        env:
+          HELM: ${{ runner.temp }}/helm-4.3.3/linux-amd64/helm
+        run: bash deploy/distribution/ci/check-chart.sh "$RUNNER_TEMP/engineering-distribution"
       - name: Upload the engineering distribution
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -125,4 +130,24 @@ jobs:
           name: engineering-recovery-${{ github.sha }}
           path: ${{ runner.temp }}/backend-recovery.json
           if-no-files-found: error
+          retention-days: 14
+      - name: Verify an authenticated read through the commissioned three-node cluster
+        id: commissioned
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' && steps.clients.outcome == 'success' }}
+        timeout-minutes: 40
+        env:
+          HELM: ${{ runner.temp }}/helm-4.3.3/linux-amd64/helm
+          CARGO_TARGET_DIR: ${{ runner.temp }}/commission-cargo-target
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          python3 -I -B deploy/rehearsal/commission/kind_read.py "$RUNNER_TEMP/engineering-distribution" \
+            --report "$RUNNER_TEMP/commissioned-read.json"
+      - name: Upload the public commissioned read receipt when available
+        if: ${{ !cancelled() && (steps.commissioned.outcome == 'success' || steps.commissioned.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: commissioned-read-${{ github.sha }}
+          path: ${{ runner.temp }}/commissioned-read.json
+          if-no-files-found: ignore
           retention-days: 14
