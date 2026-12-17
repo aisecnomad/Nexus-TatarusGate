@@ -68,56 +68,12 @@ def canonicalize(raw: bytes | str) -> bytes:
         text = data.decode("utf-8")
     except UnicodeDecodeError as err:
         raise CanonError("input is not UTF-8") from err
-    _reject_lone_surrogates(text)
     parser = _Parser(text)
     value = parser.parse_value(0)
     parser.skip_ws()
     if not parser.eof():
         raise CanonError("trailing data after the JSON value")
     return _emit(value)
-
-
-def _reject_lone_surrogates(text: str) -> None:
-    """Refuse a \\u surrogate that is not one half of a pair.
-
-    A backslash that is itself escaped is not the start of a \\u escape.
-    A malformed \\u is left for the parser, which refuses it.
-    """
-    in_string = False
-    i = 0
-    n = len(text)
-    while i < n:
-        char = text[i]
-        if not in_string:
-            if char == '"':
-                in_string = True
-            i += 1
-            continue
-        if char == '"':
-            in_string = False
-            i += 1
-            continue
-        if char != "\\":
-            i += 1
-            continue
-        if i + 1 >= n:
-            return
-        if text[i + 1] != "u":
-            i += 2
-            continue
-        unit = _hex4(text, i + 2)
-        if unit is None:
-            return
-        if 0xD800 <= unit <= 0xDBFF:
-            if i + 11 < n and text[i + 6] == "\\" and text[i + 7] == "u":
-                low = _hex4(text, i + 8)
-                if low is not None and 0xDC00 <= low <= 0xDFFF:
-                    i += 12
-                    continue
-            raise CanonError("high surrogate without its low pair")
-        if 0xDC00 <= unit <= 0xDFFF:
-            raise CanonError("low surrogate without its high pair")
-        i += 6
 
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
@@ -211,6 +167,12 @@ class _Parser:
             if self.peek() != '"':
                 raise CanonError("object key must be a string")
             key = self.parse_string()
+            if key == "$serde_json::private::Number":
+                # The Rust canonicaliser refuses this member name so a
+                # serde_json arbitrary_precision build cannot read a
+                # number as an object; refuse it everywhere so the
+                # profile has one verdict (difffuzz, 2026-12-17).
+                raise CanonError("reserved member name")
             if key in seen:
                 raise CanonError("duplicate object key")
             seen.add(key)
@@ -315,6 +277,8 @@ class _Parser:
             raise CanonError("invalid number")
         if self.peek() == "0":
             self.i += 1
+            if not self.eof() and _is_ascii_digit(self.peek()):
+                raise CanonError("leading zero in number")
         else:
             while not self.eof() and _is_ascii_digit(self.peek()):
                 self.i += 1
@@ -333,6 +297,11 @@ class _Parser:
             while not self.eof() and _is_ascii_digit(self.peek()):
                 self.i += 1
         token = self.text[start : self.i]
+        if not self.eof() and self.peek() in "+-.eE0123456789":
+            # A number-continuation character hard against the token is a
+            # grammar error, judged before the profile's number rules:
+            # 1e17. and 9007199254740992-1 are syntax, not unsafe-number.
+            raise CanonError("malformed number")
         if len(token) > MAX_NUMBER_SPELLING:
             raise CanonError("number literal is too long")
         return canonical_number(token)

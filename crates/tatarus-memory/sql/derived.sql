@@ -21,7 +21,7 @@ CREATE INDEX memory_by_derived_origin
 CREATE OR REPLACE FUNCTION tatarus_memory.valid_lineage_addresses(
     partitions bytea[], entries bytea[]
 ) RETURNS boolean
-LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT CASE WHEN array_ndims(partitions) = 1 AND array_ndims(entries) = 1
                 AND cardinality(partitions) BETWEEN 1 AND 32
                 AND cardinality(entries) = cardinality(partitions)
@@ -34,6 +34,16 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
 $$;
 REVOKE ALL ON FUNCTION tatarus_memory.valid_lineage_addresses(bytea[], bytea[]) FROM PUBLIC;
 
+-- Unless the path lists pg_temp, PostgreSQL searches it first for type
+-- names. A session could then define pg_temp.bytea as a domain whose CHECK
+-- runs its own code inside a definer function, as the function's owner.
+-- List pg_temp last on the functions of the earlier migrations too.
+ALTER FUNCTION tatarus_memory.lock_subject(text, text) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION tatarus_memory.lock_partition(bytea) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION tatarus_memory.put(bytea, bytea, text, bytea) SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION tatarus_memory.promote(text, text, bytea, bytea, text, bytea, bytea, bytea, text, bytea, bigint)
+    SET search_path = pg_catalog, pg_temp;
+
 -- Like put, plus lineage: locks every involved partition in sorted order
 -- (the same locks erasure preparation takes per target partition), refuses
 -- when the entry or any origin is tombstoned, and commits the entry and
@@ -43,7 +53,7 @@ CREATE OR REPLACE FUNCTION tatarus_memory.put_with_lineage(
     p_address bytea, p_partition bytea, p_key_id text, p_ciphertext bytea,
     p_origin_partitions bytea[], p_origin_entries bytea[]
 ) RETURNS integer
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     inserted integer;
     part bytea;
@@ -61,11 +71,15 @@ BEGIN
     LOOP
         PERFORM tatarus_memory.lock_partition(part);
     END LOOP;
+    -- One EXISTS for the entry and one for its origins. A single EXISTS over
+    -- tombstone with the origin test OR-ed in has no index condition and
+    -- reads every tombstone of the store on each write.
     IF EXISTS (SELECT FROM tatarus_memory.tombstone AS t
-        WHERE (t.partition_address = p_partition AND t.entry_address IN (p_address, '\x'::bytea))
-           OR EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
-                      WHERE t.partition_address = origin.partition_address
-                        AND t.entry_address IN (origin.entry_address, '\x'::bytea))) THEN
+        WHERE t.partition_address = p_partition AND t.entry_address IN (p_address, '\x'::bytea))
+       OR EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
+           JOIN tatarus_memory.tombstone AS t
+             ON t.partition_address = origin.partition_address
+            AND t.entry_address IN (origin.entry_address, '\x'::bytea)) THEN
         RETURN -1;
     END IF;
     INSERT INTO tatarus_memory.entry (address, partition_address, key_id, ciphertext)
@@ -90,7 +104,7 @@ CREATE OR REPLACE FUNCTION tatarus_memory.promote_with_lineage(
     p_destination_ciphertext bytea, p_valid_until bigint,
     p_origin_partitions bytea[], p_origin_entries bytea[]
 ) RETURNS integer
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     inserted integer;
     part bytea;
@@ -125,10 +139,12 @@ BEGIN
            WHERE ((t.partition_address = p_source_partition
                    AND t.entry_address IN (p_source, '\x'::bytea))
                OR (t.partition_address = p_destination_partition
-                   AND t.entry_address IN (p_destination, '\x'::bytea))
-               OR EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
-                          WHERE t.partition_address = origin.partition_address
-                            AND t.entry_address IN (origin.entry_address, '\x'::bytea)))) THEN
+                   AND t.entry_address IN (p_destination, '\x'::bytea)))) OR
+       -- Kept apart from the test above so that both can use the index.
+       EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
+           JOIN tatarus_memory.tombstone AS t
+             ON t.partition_address = origin.partition_address
+            AND t.entry_address IN (origin.entry_address, '\x'::bytea)) THEN
         RETURN -1;
     END IF;
 

@@ -683,6 +683,18 @@ CONTRACTS_GATES = [
         "          go test -count=1 ./...",
     ],
     [
+        "      - name: Install the reviewed toolchain",
+        "        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update",
+    ],
+    [
+        "      - name: JCS differential fuzz (seeded, 10,000 cases)",
+        "        run: |",
+        "          cargo +1.100.0 build -p tatarus-canon --features difffuzz \\",
+        "            --bin canon-difffuzz --locked",
+        "          (cd controller && go test -c -o ../target/difffuzz-go ./internal/jcs/difffuzz)",
+        "          python3 contracts/jcs/difffuzz/difffuzz.py --seed 20261217 --cases 10000",
+    ],
+    [
         "      - name: Check out the producer of the signed inventory fixtures",
         "        uses: actions/checkout@<pinned>",
         "        with:",

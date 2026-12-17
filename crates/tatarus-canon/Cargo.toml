@@ -17,6 +17,16 @@ serde_json.workspace = true
 ryu-js.workspace = true
 thiserror.workspace = true
 
+[features]
+# Test-only differential-fuzz helper (contracts/jcs/difffuzz). Off by
+# default so the binary never ships in a product build.
+difffuzz = []
+
+[[bin]]
+name = "canon-difffuzz"
+path = "difffuzz/main.rs"
+required-features = ["difffuzz"]
+
 [dev-dependencies]
 proptest.workspace = true
 
