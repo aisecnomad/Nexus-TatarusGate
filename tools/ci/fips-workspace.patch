@@ -1,9 +1,12 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 1cb79eff..ae01d3a5 100644
+index 9e1bd3e..6860ef4 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -180,2 +180,17 @@
- [[package]]
+@@ -177,12 +177,28 @@ version = "1.5.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+ 
++[[package]]
 +name = "aws-lc-fips-sys"
 +version = "0.14.4"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -18,14 +21,21 @@ index 1cb79eff..ae01d3a5 100644
 + "regex",
 +]
 +
-+[[package]]
+ [[package]]
  name = "aws-lc-rs"
-@@ -185,2 +200,3 @@
+ version = "1.19.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
  dependencies = [
 + "aws-lc-fips-sys",
   "aws-lc-sys",
-@@ -210,2 +226,21 @@
- [[package]]
+  "untrusted 0.7.1",
+  "zeroize",
+@@ -207,6 +223,25 @@ version = "0.23.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+ 
++[[package]]
 +name = "bindgen"
 +version = "0.73.2"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -44,10 +54,14 @@ index 1cb79eff..ae01d3a5 100644
 + "syn 2.0.119",
 +]
 +
-+[[package]]
- name = "bit-set"
-@@ -377,2 +412,11 @@
  [[package]]
+ name = "bit-set"
+ version = "0.8.0"
+@@ -374,6 +409,15 @@ dependencies = [
+  "smol_str",
+ ]
+ 
++[[package]]
 +name = "cexpr"
 +version = "0.6.0"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -56,10 +70,14 @@ index 1cb79eff..ae01d3a5 100644
 + "nom",
 +]
 +
-+[[package]]
- name = "cfg-if"
-@@ -439,2 +483,13 @@
  [[package]]
+ name = "cfg-if"
+ version = "1.0.5"
+@@ -436,6 +480,17 @@ dependencies = [
+  "half",
+ ]
+ 
++[[package]]
 +name = "clang-sys"
 +version = "1.9.1"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -70,10 +88,14 @@ index 1cb79eff..ae01d3a5 100644
 + "libloading",
 +]
 +
-+[[package]]
- name = "clap"
-@@ -1327,2 +1382,12 @@
  [[package]]
+ name = "clap"
+ version = "4.6.10"
+@@ -1324,6 +1379,16 @@ version = "0.2.191"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+ 
++[[package]]
 +name = "libloading"
 +version = "0.8.9"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -83,10 +105,14 @@ index 1cb79eff..ae01d3a5 100644
 + "windows-link",
 +]
 +
-+[[package]]
- name = "libredox"
-@@ -1748,2 +1813,12 @@
  [[package]]
+ name = "libredox"
+ version = "0.1.25"
+@@ -1745,6 +1810,16 @@ dependencies = [
+  "unicode-width 0.2.3",
+ ]
+ 
++[[package]]
 +name = "prettyplease"
 +version = "0.2.37"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -96,22 +122,27 @@ index 1cb79eff..ae01d3a5 100644
 + "syn 2.0.119",
 +]
 +
-+[[package]]
- name = "proc-macro2"
-@@ -1933,2 +2008,8 @@
  [[package]]
+ name = "proc-macro2"
+ version = "1.0.107"
+@@ -1930,6 +2005,12 @@ dependencies = [
+  "windows-sys 0.52.0",
+ ]
+ 
++[[package]]
 +name = "rustc-hash"
 +version = "2.1.4"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
 +checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
 +
-+[[package]]
+ [[package]]
  name = "rustc-literal-escaper"
+ version = "0.0.8"
 diff --git a/Cargo.toml b/Cargo.toml
-index 1b0f6f9d..b47ff4eb 100644
+index 77f5b25..cea8149 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -49,10 +49,10 @@
+@@ -50,10 +50,10 @@ thiserror = { version = "=2.0.21", default-features = false, features = ["std"]
  # Third-party crates: cryptography and TLS. All cryptography goes through
  # tatarus-crypto, which is the only crate that names aws-lc-rs. A FIPS build
  # swaps the `aws-lc-sys` feature for `fips` on this one line.
@@ -119,8 +150,8 @@ index 1b0f6f9d..b47ff4eb 100644
 +aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["fips"] }
  zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
  # No `tls12` feature: TLS 1.2 is not compiled in.
--rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
-+rustls = { version = "=0.23.48", default-features = false, features = ["fips", "std", "prefer-post-quantum"] }
+-rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
++rustls = { version = "=0.23.49", default-features = false, features = ["fips", "std", "prefer-post-quantum"] }
  tokio-rustls = { version = "=0.26.6", default-features = false }
  rustls-webpki = { version = "=0.103.17", default-features = false, features = ["std"] }
  rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["std"] }
