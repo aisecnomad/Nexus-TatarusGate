@@ -166,6 +166,12 @@ impl Files {
     /// The command that serves from these files on an ephemeral loopback
     /// port, following the revocation authority at `authority`.
     fn serve(&self, authority: &str) -> Command {
+        let mut command = self.serve_without_adapters(authority);
+        command.arg("--evaluation-adapters");
+        command
+    }
+
+    fn serve_without_adapters(&self, authority: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tatarus-extproc-server"));
         command
             .arg("serve")
@@ -211,7 +217,6 @@ impl Files {
             .arg("--node-chain")
             .arg(self.path("audit-chain.json"))
             .args(["--message-timeout-ms", "2000"])
-            .arg("--evaluation-adapters")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -506,24 +511,68 @@ async fn the_binary_logs_why_it_refused_a_check_but_not_its_credential() {
 #[test]
 fn the_binary_refuses_to_start_without_security_adapters_or_the_evaluation_escape() {
     let files = Files::new();
-    let mut command = files.serve(NOWHERE);
-    command.arg("--evaluation-adapters");
-    // `serve` adds the escape. Remove it so the default is fail-closed.
-    let program = command.get_program().to_owned();
-    let args: Vec<_> = command
-        .get_args()
-        .filter(|arg| *arg != "--evaluation-adapters")
-        .map(|arg| arg.to_owned())
-        .collect();
-    let mut bare = Command::new(program);
-    bare.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let (succeeded, said) = Running::start(bare).exit();
+    let (succeeded, said) = Running::start(files.serve_without_adapters(NOWHERE)).exit();
     assert!(!succeeded, "{said}");
     assert!(said.contains("security adapters are required"), "{said}");
     assert!(!said.contains("serving on"), "{said}");
+}
+
+#[test]
+fn adapter_names_must_resolve_before_any_adapter_starts() {
+    use common::deployment::{AGENT_NAME, CONNECTOR_NAME, ROUTE};
+    use serde_json::json;
+
+    // A second registered route is deliberately outside the relationship
+    // rules. The valid subset must advance to the next configuration check.
+    let files = Files::new();
+    let mut registry = files.world.registry_file_at(1);
+    let mut other = registry.routes.first().unwrap().clone();
+    other.id = tatarus_core::RouteId::parse("unselected-route").unwrap();
+    registry.routes.push(other);
+    files.write_registry(&registry);
+    for (route, backend, expected) in [
+        (
+            "records-typo",
+            CONNECTOR_NAME,
+            "relationship route records-typo is absent",
+        ),
+        (
+            ROUTE,
+            "records-typo",
+            "vault backend records-typo is absent",
+        ),
+        (ROUTE, AGENT_NAME, "vault backend refund-agent is absent"),
+        (ROUTE, CONNECTOR_NAME, "OPA decision path"),
+    ] {
+        // The deliberately invalid OPA path stops the control case before
+        // it needs any external service or spool key.
+        let config = json!({
+            "opa": {"socket":"/unused", "uid":1, "decision_path":"invalid", "rule_owner":"finance"},
+            "relationship": {
+                "host":"localhost", "port":443, "server_spiffe_id":"unused",
+                "store_id":"unused", "model_id":"unused", "tenant":"finance",
+                "routes":[{"route":route, "relation":"reader", "record_arg":"id",
+                           "record_type":"invoice", "require_record":true}]
+            },
+            "receipt_spool":{"directory":files.path("unused-spool"), "capacity":1024, "sealing_key":"unused", "ledger_socket":"/unused", "ledger_uid":2},
+            "vault":{
+                "host":"localhost", "port":443, "server_spiffe_id":"unused", "login_role":"unused",
+                "tenant":"finance", "routes":[{"backend":backend, "reference":"unused",
+                    "vault_path":"unused", "engine":"unused", "field":"unused"}]
+            }
+        });
+        files.write_private("security.json", &serde_json::to_vec(&config).unwrap());
+        let mut command = files.serve_without_adapters(NOWHERE);
+        command
+            .arg("--security-adapters")
+            .arg(files.path("security.json"));
+        let (succeeded, said) = Running::start(command).exit();
+        assert!(!succeeded, "{said}");
+        assert!(said.contains(expected), "{said}");
+        assert!(!said.contains("security adapters armed"), "{said}");
+        assert!(!said.contains("serving on"), "{said}");
+        assert!(!files.path("unused-spool").exists());
+    }
 }
 
 #[test]

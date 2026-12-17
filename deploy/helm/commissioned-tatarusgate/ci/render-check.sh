@@ -10,6 +10,7 @@ rendered=$(mktemp)
 trap 'rm -f "$rendered"' EXIT
 "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" > "$rendered"
 
+"${CHART_PYTHON:-python3}" -I -B "$chart/ci/check_mounts.py" "$rendered"
 python3 -I - "$rendered" <<'PY'
 import sys
 from pathlib import Path
@@ -34,9 +35,6 @@ require('"--wal-access-sha256","' + '3' * 64 + '"' in text, "processor WAL diges
 require('"--security-adapters","/run/tatarus/identity/security-adapters.json"' in text, "security adapters missing")
 require("--evaluation-adapters" not in text, "evaluation adapters enabled by default")
 require("envoy-client-identity" in text, "envoy client secret is not projected")
-# The gateway container must not receive the processor identity secret.
-gateway = text.split("name: gateway\n", 1)[-1].split("name: processor\n", 1)[0]
-require("processor-identity" not in gateway, "gateway container spec references the processor identity")
 require("/run/tatarus/envoy-client/" in text, "envoy upstream does not use the envoy client certificate")
 
 if failures:
@@ -45,8 +43,16 @@ if failures:
 print("chart render checks passed")
 PY
 
-# The envoy client SPIFFE ID is not printed into the manifest. It is still
-# required, and it must not reuse the processor's ID.
+# Both the signed identities and the mounted Secret references must differ.
+for override in envoyClientSecret=review-processor-identity identitySecrets.gateway=review-processor-identity envoyClientSecret=review-gateway-identity; do
+  if "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
+    --set-string "$override" >/dev/null 2>"$rendered"; then
+    echo "duplicate identity Secrets were accepted" >&2
+    exit 1
+  fi
+  grep -q "distinct identity Secrets" "$rendered"
+done
+
 if "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
   --set identities.envoyClient=spiffe://tatarus.example/ns/gateway/sa/processor >/dev/null 2>"$rendered"; then
   echo "duplicate processor and envoy client SPIFFE IDs were accepted" >&2
@@ -55,6 +61,7 @@ fi
 grep -q "distinct SPIFFE IDs" "$rendered"
 
 "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" --set adapterMode=evaluation > "$rendered"
+"${CHART_PYTHON:-python3}" -I -B "$chart/ci/check_mounts.py" "$rendered"
 grep -q -- '--evaluation-adapters' "$rendered"
 if grep -q -- '--security-adapters' "$rendered"; then
   echo "both adapter modes were enabled" >&2

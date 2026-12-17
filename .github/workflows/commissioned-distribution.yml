@@ -10,6 +10,7 @@ on:
       - 'rust-toolchain.toml'
       - 'LICENSE'
       - 'crates/**'
+      - 'tools/ci/requirements-traceability.txt'
       - 'deploy/distribution/**'
       - 'deploy/helm/commissioned-tatarusgate/**'
       - 'deploy/rehearsal/Dockerfile'
@@ -26,6 +27,7 @@ on:
       - 'rust-toolchain.toml'
       - 'LICENSE'
       - 'crates/**'
+      - 'tools/ci/requirements-traceability.txt'
       - 'deploy/distribution/**'
       - 'deploy/helm/commissioned-tatarusgate/**'
       - 'deploy/rehearsal/Dockerfile'
@@ -60,6 +62,13 @@ jobs:
           rustc -vV
           cargo -V
           test -s "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install the hash-pinned YAML parser for chart validation
+        run: |
+          python3 -m venv "$RUNNER_TEMP/chart-validation"
+          "$RUNNER_TEMP/chart-validation/bin/python" -I -m pip install --isolated --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
       - name: Install Helm v4.3.3
         run: |
           set -euo pipefail
@@ -89,6 +98,7 @@ jobs:
       - name: Build and verify all distribution formats
         env:
           HELM: ${{ runner.temp }}/helm-4.3.3/linux-amd64/helm
+          CHART_PYTHON: ${{ runner.temp }}/chart-validation/bin/python
         run: bash deploy/distribution/build.sh "$RUNNER_TEMP/engineering-distribution"
       - name: Preserve executable modes in the downloadable artifact
         id: bundle

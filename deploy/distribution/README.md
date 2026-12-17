@@ -16,9 +16,12 @@ Version `0.1.0-pre.1a.1` builds for Linux amd64. The Actions job produces an eng
 
 ## Build from a clean checkout
 
-Use Linux amd64 with a Debian-family packaging environment, GNU coreutils, Bash, Git, Python 3.11 or newer, a C/C++ toolchain with CMake and Perl, binutils, dpkg-dev, rustup, Docker Engine 25 or newer with Buildx and the classic image store used for the tested OCI export, and Helm 4.3.3. Use the repository's pinned Rust toolchain and its standard-library notices. The initial build downloads locked Cargo dependencies, toolchain components and the pinned Debian base. Choose a new output directory outside the checkout. The build verifies the exported files before making them available.
+Use Linux amd64 with a Debian-family packaging environment, GNU coreutils, Bash, Git, Python 3.12 or 3.13 with venv, a C/C++ toolchain with CMake and Perl, binutils, dpkg-dev, rustup, Docker Engine 25 or newer with Buildx and the classic image store used for the tested OCI export, and Helm 4.3.3. Use the repository's pinned Rust toolchain and its standard-library notices. The initial build downloads locked Cargo dependencies, toolchain components and the pinned Debian base. Choose a new output directory outside the checkout. The build verifies the exported files before making them available.
 
 ```sh
+python3 -m venv ../tatarusgate-chart-validation
+export CHART_PYTHON="$(realpath ../tatarusgate-chart-validation)/bin/python"
+"$CHART_PYTHON" -I -m pip install --isolated --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
 rustup show active-toolchain
 rustup component add rust-docs
 bash deploy/distribution/build.sh ../tatarusgate-engineering-1a

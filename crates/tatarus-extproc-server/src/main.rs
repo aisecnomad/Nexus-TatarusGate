@@ -555,6 +555,7 @@ async fn run(args: ServeArgs) -> Result<()> {
         let pod = parts.identity.current().pod_uid().cloned();
         let adapters = SecurityAdapters::load(
             &path,
+            &loaded.trust.registry,
             parts.identity.clone(),
             tatarus_audit_ledger::NodeInstanceId::new(node_id, pod),
             audit_key,

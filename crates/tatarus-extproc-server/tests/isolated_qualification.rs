@@ -34,9 +34,10 @@ use common::envoy::{GENEROUS, Harness, identity_of};
 use common::{DOMAIN, NOW, engine};
 use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
+use tatarus_connector::tools::Tool;
 use tatarus_connector::{
-    Annotation, Authorizer, BackendFuture, BackendPort, Connector, IdempotencyKey, MemoryBackend,
-    NoteText, Record, RecordId, TokenTrust, WriteContext,
+    Annotation, AuthFailure, Authorizer, BackendFuture, BackendPort, Connector, IdempotencyKey,
+    MemoryBackend, NoteText, Record, RecordId, TokenTrust, WriteContext,
 };
 use tatarus_core::{Clock, PodUid, ResourceUri, SpiffeId, SystemClock, TrustDomain};
 use tatarus_crypto::Signer;
@@ -45,15 +46,17 @@ use tatarus_crypto::sha256;
 use tatarus_devpki::DevCa;
 use tatarus_extproc_server::deployment::{Deployment, MtlsInventory, TokenServiceExchange};
 use tatarus_net::{
-    Address, Client as NetClient, Destination, ExpectedServer, IdentitySource, ServerLimits,
-    ServerTlsPolicy, WorkloadIdentity, client_config, server_config,
+    Address, Client as NetClient, Destination, ExpectedServer, IdentitySource, PeerIdentity,
+    ServerLimits, ServerTlsPolicy, WorkloadIdentity, client_config, server_config,
 };
 use tatarus_pap::{
     TeamBundleEntry, TeamInventory, bundle::SignPlatformRequest, sign_platform_bundle,
 };
 use tatarus_policy::{BundleVersion, PolicySchema};
 use tatarus_revocation_state::revocation::{Kind, Selector};
-use tatarus_token_service::{OAuthResourceServer, RevocationSet, TokenService};
+use tatarus_token_service::{
+    OAuthResourceServer, ResourceVerifyError, RevocationSet, TokenService,
+};
 use tatarus_tokend::mintlog::BoxFuture;
 use tatarus_tokend::{
     EndpointParts, MintLog, MintLogUnavailable, RevocationSource, StaleRevocation, TokenEndpoint,
@@ -485,6 +488,64 @@ fn write_phase(dir: &Path, phase: &str) {
 
 fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+/// Authenticate a second certificate for the same enrolled gateway and pod
+/// against the connector's TLS policy, entirely within this test process.
+async fn alternate_gateway_peer(
+    ca: &DevCa,
+    world: &World,
+    server: &tatarus_net::ServerTls,
+) -> PeerIdentity {
+    let alternate = identity_of(ca, &engine(), Some(&pod(GATEWAY_POD)), &world.clock);
+    let client = client_config(alternate, ExpectedServer::Exact(connector())).unwrap();
+    let (outbound, inbound) = tokio::io::duplex(65_536);
+    let (accepted, connected) = tokio::join!(server.accept(inbound), client.connect(outbound));
+    connected.unwrap();
+    accepted.unwrap().1
+}
+
+/// Only the certificate thumbprint changes. Exercise both the precise resource
+/// verifier and the connector before the normal request can spend its token.
+fn check_sender_constraint(
+    app: &Connector,
+    trust: &TokenTrust,
+    peer: &PeerIdentity,
+    alternate: &PeerIdentity,
+    headers: &http::HeaderMap,
+    body: &[u8],
+    token: &str,
+) {
+    assert_eq!(peer.spiffe_id(), alternate.spiffe_id());
+    assert_eq!(peer.pod_uid(), alternate.pod_uid());
+    assert_eq!(alternate.pod_uid(), Some(&pod(GATEWAY_POD)));
+    assert_ne!(
+        peer.certificate_thumbprint(),
+        alternate.certificate_thumbprint()
+    );
+    assert!(alternate.not_before() <= NOW && !alternate.is_expired_at(NOW));
+    assert!(
+        app.authorizer()
+            .forwarding_gateways()
+            .contains(alternate.spiffe_id())
+    );
+    let scope = Tool::GetRecord.scope().unwrap();
+    assert!(matches!(
+        resource_server().verify_mtls_access_token(
+            Some(token),
+            &trust.working_certificates,
+            &trust.roots,
+            alternate,
+            Some(&scope),
+            NOW,
+        ),
+        Err(ResourceVerifyError::SenderConstraintMismatch)
+    ));
+    assert!(matches!(
+        app.authorizer()
+            .authorize(headers, alternate, Tool::GetRecord, body, NOW),
+        Err(AuthFailure::InvalidToken)
+    ));
 }
 
 /// Present `token` to the connector over TLS as `identity`, which is not a
@@ -993,9 +1054,10 @@ async fn isolated_envoy_qualification() {
     }
     fs::write(dir.join("token"), &creds[0]).unwrap();
     fs::write(dir.join("tokens.json"), serde_json::to_vec(&creds).unwrap()).unwrap();
+    let probe_trust = Arc::new(token_trust(&world, working.clone()));
     let app = Arc::new(
         Connector::new(
-            Authorizer::new(resource_server(), token_trust(&world, working.clone())),
+            Authorizer::new(resource_server(), (*probe_trust).clone()),
             Arc::new(CountedBackend {
                 inner: Arc::clone(&store),
                 reads: Arc::clone(&gateway_reads),
@@ -1017,6 +1079,7 @@ async fn isolated_envoy_qualification() {
         },
     )
     .unwrap();
+    let alternate = Arc::new(alternate_gateway_peer(&ca, &world, &tls).await);
     let (stop_connector, stopped) = oneshot::channel::<()>();
     let connector_task = tokio::spawn(tatarus_net::serve(
         listener,
@@ -1026,8 +1089,11 @@ async fn isolated_envoy_qualification() {
             let app = Arc::clone(&app);
             let seen = Arc::clone(&seen);
             let capture_slot = Arc::clone(&capture_slot);
+            let alternate = Arc::clone(&alternate);
+            let probe_trust = Arc::clone(&probe_trust);
             async move {
                 let (parts, body) = request.into_parts();
+                let bytes = body.collect().await.unwrap().to_bytes();
                 if let Some(auth) = parts
                     .headers
                     .get(http::header::AUTHORIZATION)
@@ -1036,10 +1102,18 @@ async fn isolated_envoy_qualification() {
                 {
                     let mut guard = capture_slot.lock().unwrap();
                     if guard.is_none() {
+                        check_sender_constraint(
+                            &app,
+                            &probe_trust,
+                            &peer,
+                            &alternate,
+                            &parts.headers,
+                            &bytes,
+                            auth,
+                        );
                         *guard = Some(auth.to_owned());
                     }
                 }
-                let bytes = body.collect().await.unwrap().to_bytes();
                 seen.digests.lock().unwrap().push(hex_digest(&bytes));
                 app.handle(http::Request::from_parts(parts, Full::new(bytes)), &peer)
                     .await
@@ -1427,6 +1501,11 @@ async fn isolated_envoy_qualification() {
         "floor_sha256": hex_digest(FLOOR_POLICY.as_bytes()),
         "floor_rules": FLOOR_POLICY.matches("@id(").count(),
         "negative": negative,
+        "sender_binding_probe": {
+            "same_gateway_and_pod": true,
+            "different_leaf": "SenderConstraintMismatch",
+            "original_leaf_read": once_read["outcome"],
+        },
         "non_gateway_probe": bypass,
         "handler_reads_after_negative": reads_after_negative,
         "once": {

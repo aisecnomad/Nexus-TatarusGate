@@ -118,6 +118,7 @@ class Chart(unittest.TestCase):
         args = updated["processor"]["containers"][0]["args"]
         self.assertIn("--envoy-client-certificate-chain=/etc/gate/egress.crt", args)
         self.assertIn("--envoy-client-private-key=/etc/gate/egress.key", args)
+        self.assertTrue(any(a.startswith("--sender-identity=spiffe://") and a.endswith("/sa/" + PREFIX + "envoy-client") for a in args))
 
     def test_container_restrictions_and_references(self):
         self.assertEqual(set(self.pods), ROLES)

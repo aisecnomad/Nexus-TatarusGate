@@ -18,7 +18,9 @@
 //! presented without a restart. `SIGHUP` also makes `serve` reload the trust
 //! roots, the entry catalog (and with it the set of gateways that may
 //! present a credential) and the Token Service's working certificates, as
-//! one unit. A reload that fails keeps what is in use and says so on stderr.
+//! one unit. A rejected local policy retains the previous generation. With
+//! live key refresh the signed policy takes effect before any network I/O.
+//! A key outage cannot delay removing a forwarding gateway.
 
 #![expect(
     clippy::print_stderr,
@@ -234,6 +236,26 @@ impl TrustFiles {
     /// run at start and at every reload, so a catalog that would leave the
     /// connector unreachable is refused and the loaded one stays.
     fn load(&self, resource: &ResourceUri, now: tatarus_core::UnixMillis) -> Result<TokenTrust> {
+        let mut trust = self.load_policy(resource, now)?;
+        let certificates_bytes = read_bounded(&self.working_certificates)?;
+        let working_certificates: Vec<Envelope> =
+            serde_json::from_slice(&certificates_bytes).context("working certificates")?;
+        ensure!(
+            !working_certificates.is_empty(),
+            "the working-certificate set is empty: no credential could verify"
+        );
+        trust.working_certificates = working_certificates;
+        Ok(trust)
+    }
+
+    /// Load just the local policy. A live-key reload installs this generation
+    /// with the still-valid subset of the current keys, even when the Token
+    /// Service is unavailable. An empty set cannot verify any credential.
+    fn load_policy(
+        &self,
+        resource: &ResourceUri,
+        now: tatarus_core::UnixMillis,
+    ) -> Result<TokenTrust> {
         let roots_bytes = read_bounded(&self.trust_roots)?;
         let roots =
             TrustRoots::load(&roots_bytes, &self.trust_roots_sha256).context("trust roots")?;
@@ -247,13 +269,6 @@ impl TrustFiles {
         )
         .context("decision versions")?;
         ensure!(versions.is_valid(), "missing or invalid decision versions");
-        let certificates_bytes = read_bounded(&self.working_certificates)?;
-        let working_certificates: Vec<Envelope> =
-            serde_json::from_slice(&certificates_bytes).context("working certificates")?;
-        ensure!(
-            !working_certificates.is_empty(),
-            "the working-certificate set is empty: no credential could verify"
-        );
         ensure!(
             catalog.spiffe_by_uri(resource).is_some(),
             "the entry catalog has no backend at {resource}"
@@ -262,12 +277,7 @@ impl TrustFiles {
             !catalog.forwarding_gateways().is_empty(),
             "the entry catalog names no forwarding gateway: no credential could reach this connector"
         );
-        Ok(TokenTrust::new(
-            roots,
-            working_certificates,
-            &catalog,
-            versions,
-        ))
+        Ok(TokenTrust::new(roots, Vec::new(), &catalog, versions))
     }
 }
 
@@ -387,7 +397,9 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
             async move { connector.handle(request, &peer).await }
         }
     };
+    let refresh_requested = tokio::sync::Notify::new();
     let key_refresh = {
+        let refresh_requested = &refresh_requested;
         let connector = connector.clone();
         let clock = clock.clone();
         let client = key_client.clone();
@@ -399,11 +411,18 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
             };
             let mut failed = false;
             loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                let result = match client
-                    .keys(tokio::time::Instant::now() + Duration::from_millis(250))
-                    .await
-                {
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    () = refresh_requested.notified() => {}
+                }
+                let Some(deadline) =
+                    tokio::time::Instant::now().checked_add(Duration::from_millis(250))
+                else {
+                    eprintln!("tatarus-connector: key refresh deadline overflowed");
+                    failed = true;
+                    continue;
+                };
+                let result = match client.keys(deadline).await {
                     Ok(keys) => connector
                         .authorizer()
                         .refresh_working_certificates(keys.certificates, &service, clock.now())
@@ -422,6 +441,7 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
         }
     };
     let reloads = {
+        let refresh_requested = &refresh_requested;
         let connector = connector.clone();
         let clock = clock.clone();
         async move {
@@ -434,24 +454,31 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
                 }
             };
             while hangup.recv().await.is_some() {
-                let result = async {
-                    let mut trust = files.load(&resource, clock.now())?;
-                    if let Some(client) = &key_client {
-                        trust.working_certificates = fetch_working_certificates(
-                            client,
-                            &trust.roots,
-                            &token_service,
-                            clock.as_ref(),
-                        )
-                        .await?;
-                    }
-                    Ok::<_, anyhow::Error>(trust)
-                }
-                .await;
+                let result = if key_client.is_some() {
+                    files.load_policy(&resource, clock.now())
+                } else {
+                    files.load(&resource, clock.now())
+                };
                 match result {
                     Ok(trust) => {
                         let gateways = trust.forwarding_gateways.len();
-                        connector.authorizer().replace_trust(trust);
+                        if key_client.is_some() {
+                            let retained = connector
+                                .authorizer()
+                                .replace_trust_retaining_verified_keys(
+                                    trust,
+                                    &token_service,
+                                    clock.now(),
+                                );
+                            if retained == 0 {
+                                eprintln!(
+                                    "tatarus-connector: no signing keys survived trust reload, refusing credentials until refresh"
+                                );
+                            }
+                            refresh_requested.notify_one();
+                        } else {
+                            connector.authorizer().replace_trust(trust);
+                        }
                         eprintln!(
                             "tatarus-connector: trust reloaded, {gateways} forwarding gateway(s)"
                         );
@@ -488,9 +515,10 @@ async fn fetch_working_certificates(
     service: &SpiffeId,
     clock: &dyn Clock,
 ) -> Result<Vec<Envelope>> {
-    let response = client
-        .keys(tokio::time::Instant::now() + Duration::from_millis(250))
-        .await?;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_millis(250))
+        .context("working-certificate refresh deadline")?;
+    let response = client.keys(deadline).await?;
     Ok(verified_working_certificates(
         response.certificates,
         roots,

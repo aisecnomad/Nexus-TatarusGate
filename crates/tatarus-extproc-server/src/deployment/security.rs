@@ -5,6 +5,8 @@
 //! process before it listens. Nothing here substitutes a default that would
 //! let a call through.
 
+mod ledger;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,9 +19,8 @@ use tatarus_core::{BackendName, Clock, Namespace, RouteId, SpiffeId};
 use tatarus_crypto::aead::SealingKey;
 use tatarus_crypto::{Secret, Signer};
 use tatarus_net::{Address, Client, Destination, ExpectedServer, IdentitySource, PeerCredPolicy};
-use tatarus_receipt_spool::{
-    LedgerLink, LinkError, NoObserver, Position, Spool, SpoolConfig, Spooled,
-};
+use tatarus_receipt_spool::{NoObserver, Spool, SpoolConfig};
+use tatarus_registry::Registry;
 use tatarus_relationship::{
     MAX_CACHE_ENTRIES, MAX_CACHE_TTL, Relation, RelationshipAdapter, StoreId,
 };
@@ -96,7 +97,7 @@ struct RelationshipFile {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RelationshipRouteFile {
-    route: String,
+    route: RouteId,
     relation: String,
     record_arg: String,
     record_type: String,
@@ -109,6 +110,8 @@ struct SpoolFile {
     directory: PathBuf,
     capacity: u64,
     sealing_key: PathBuf,
+    ledger_socket: PathBuf,
+    ledger_uid: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,7 +128,7 @@ struct VaultFile {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VaultRouteFile {
-    backend: String,
+    backend: BackendName,
     reference: String,
     vault_path: String,
     engine: String,
@@ -138,38 +141,48 @@ fn default_kind() -> String {
     "short_lived_access_token".to_owned()
 }
 
-// This local-only link has no evidence of the remote ledger's position.
-// Even an empty position would acknowledge checkpoints during key rotation.
-struct HoldingLedger;
-
-impl LedgerLink for HoldingLedger {
-    fn position(&mut self) -> Result<Position, LinkError> {
-        Err(LinkError::Unavailable)
-    }
-
-    fn deliver(&mut self, _entries: &[Spooled]) -> Result<(), LinkError> {
-        Err(LinkError::Unavailable)
-    }
-
-    fn close_flushed(&mut self) -> Result<(), LinkError> {
-        Err(LinkError::Unavailable)
+impl File {
+    /// Bind only the rules the operator selected. An unrelated Registry
+    /// entry may use the ordinary path, but a misspelled rule must never
+    /// silently leave its intended route or backend on that path.
+    fn check_bindings(&self, registry: &Registry) -> Result<(), SecurityAdapterError> {
+        for rule in &self.relationship.routes {
+            if registry.route(&rule.route).is_none() {
+                return Err(SecurityAdapterError::Refused(format!(
+                    "relationship route {} is absent from the signed Registry",
+                    rule.route
+                )));
+            }
+        }
+        for route in &self.vault.routes {
+            if registry.backend_by_name(&route.backend).is_none() {
+                return Err(SecurityAdapterError::Refused(format!(
+                    "vault backend {} is absent from the signed Registry",
+                    route.backend
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
 impl SecurityAdapters {
-    /// Reads `path` and starts every adapter. A failure starts none of the
-    /// listeners the process would serve on.
+    /// Checks all configured relationship routes and vault backends against
+    /// the verified startup Registry before starting an adapter or opening
+    /// the receipt spool. Other Registry entries retain their ordinary path.
     ///
     /// # Errors
     /// [`SecurityAdapterError`] when the file or any adapter is refused.
     pub fn load(
         path: &Path,
+        registry: &Registry,
         identity: Arc<IdentitySource>,
         node: NodeInstanceId,
         signer: Arc<dyn Signer>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, SecurityAdapterError> {
         let file = read_file(path)?;
+        file.check_bindings(registry)?;
         let advisor = OpaAdvisor::start(OpaConfig::local(
             file.opa.socket,
             PeerCredPolicy {
@@ -187,9 +200,6 @@ impl SecurityAdapters {
 
         let mut routes = BTreeMap::new();
         for route in file.relationship.routes {
-            let id = RouteId::parse(&route.route).map_err(|error| {
-                SecurityAdapterError::Refused(format!("relationship route: {error}"))
-            })?;
             let rule = RelationshipRouteRule::new(
                 Relation::parse(&route.relation).map_err(|error| {
                     SecurityAdapterError::Refused(format!("relationship relation: {error}"))
@@ -201,7 +211,7 @@ impl SecurityAdapters {
             .map_err(|error| {
                 SecurityAdapterError::Refused(format!("relationship rule: {error}"))
             })?;
-            if routes.insert(id, rule).is_some() {
+            if routes.insert(route.route, rule).is_some() {
                 return Err(SecurityAdapterError::Refused(
                     "a relationship route is repeated".to_owned(),
                 ));
@@ -251,6 +261,11 @@ impl SecurityAdapters {
         ));
 
         let sealing = read_sealing_key(&file.receipt_spool.sealing_key)?;
+        let link = ledger::SocketLedger::new(
+            file.receipt_spool.ledger_socket,
+            file.receipt_spool.ledger_uid,
+            node.clone(),
+        )?;
         let spool = Spool::open(
             SpoolConfig::new(
                 file.receipt_spool.directory,
@@ -260,7 +275,7 @@ impl SecurityAdapters {
             sealing,
             signer,
             Arc::clone(&clock),
-            Box::new(HoldingLedger),
+            Box::new(link),
             Arc::new(NoObserver),
         )
         .map_err(|error| SecurityAdapterError::Refused(format!("receipt spool: {error}")))?;
@@ -268,9 +283,7 @@ impl SecurityAdapters {
         let mut vault_routes = BTreeMap::new();
         let mut secrets = Vec::new();
         for route in file.vault.routes {
-            let backend = BackendName::parse(&route.backend).map_err(|error| {
-                SecurityAdapterError::Refused(format!("vault backend: {error}"))
-            })?;
+            let backend = route.backend;
             let secret = VaultSecretRef::new(
                 ExternalVaultKind::HashiCorpVault,
                 &file.vault.tenant,
@@ -423,10 +436,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_holding_link_cannot_confirm_ledger_position_delivery_or_flush() {
-        let mut link = HoldingLedger;
-        assert!(matches!(link.position(), Err(LinkError::Unavailable)));
-        assert!(matches!(link.deliver(&[]), Err(LinkError::Unavailable)));
-        assert!(matches!(link.close_flushed(), Err(LinkError::Unavailable)));
+    fn standalone_spool_requires_a_named_ledger_and_peer_uid() {
+        let mut config = serde_json::json!({
+            "directory": "/data/spool",
+            "capacity": 1048576,
+            "sealing_key": "/data/seal"
+        });
+        assert!(serde_json::from_value::<SpoolFile>(config.clone()).is_err());
+        config["ledger_socket"] = "/run/audit/ledger.sock".into();
+        assert!(serde_json::from_value::<SpoolFile>(config.clone()).is_err());
+        config["ledger_uid"] = 10007.into();
+        assert!(serde_json::from_value::<SpoolFile>(config).is_ok());
     }
 }

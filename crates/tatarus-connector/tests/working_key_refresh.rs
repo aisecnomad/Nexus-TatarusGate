@@ -225,3 +225,128 @@ fn refresh_rejects_wrong_purpose_algorithm_future_certificates_and_foreign_roots
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn an_offline_key_service_cannot_postpone_gateway_removal_or_clear_replay_state() {
+    let mut world = World::new();
+    let mut service = world.token_service();
+    let connector = world.connector(&service, backend(world.clock.clone()));
+    let auth = connector.authorizer();
+    let gateway = world.gateway_peer().await;
+    let agent = world.agent_peer().await;
+    let read = get_record(1, "inv-2026-001");
+    let spent = world
+        .bound(&mut service, &gateway, &agent, &read, None)
+        .compact_jws;
+    assert_eq!(
+        connector
+            .handle(mcp(&read, Some(&spent)), &gateway)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // Sign and verify a replacement catalog under the same roots. No fetch
+    // runs between installing the new gateway set and enforcing it.
+    let original = world.gateway.clone();
+    world.gateway = common::spiffe("tatarus-system", "replacement");
+    let restricted = tatarus_connector::TokenTrust::new(
+        world.roots.clone(),
+        Vec::new(),
+        &world.catalog(),
+        world.trust(&service).versions,
+    );
+    world.gateway = original;
+    assert_eq!(
+        auth.replace_trust_retaining_verified_keys(restricted, &world.token_service, T0),
+        1
+    );
+    let next = get_record(2, "inv-2026-001");
+    let fresh = world
+        .bound(&mut service, &gateway, &agent, &next, None)
+        .compact_jws;
+    assert_eq!(
+        connector
+            .handle(mcp(&next, Some(&fresh)), &gateway)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(
+        auth.refresh_working_certificates(Vec::new(), &world.token_service, T0)
+            .is_err()
+    );
+    assert!(!auth.forwarding_gateways().contains(&world.gateway));
+
+    let mut restored = world.trust(&service);
+    restored.working_certificates.clear();
+    assert_eq!(
+        auth.replace_trust_retaining_verified_keys(restored, &world.token_service, T0),
+        1
+    );
+    assert_eq!(
+        connector
+            .handle(mcp(&next, Some(&fresh)), &gateway)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        connector
+            .handle(mcp(&read, Some(&spent)), &gateway)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn a_new_issuer_cannot_use_stale_or_file_keys_before_a_verified_refresh() {
+    let old = World::new();
+    let old_service = old.token_service();
+    let connector = old.connector(&old_service, backend(old.clock.clone()));
+    let world = World::new();
+    let mut service = world.token_service();
+    let gateway = world.gateway_peer().await;
+    let agent = world.agent_peer().await;
+    let request = get_record(3, "inv-2026-001");
+    let credential = world
+        .bound(&mut service, &gateway, &agent, &request, None)
+        .compact_jws;
+    let auth = connector.authorizer();
+
+    // Even a valid key in the file input cannot substitute for the live
+    // authority. Old keys cannot survive the change of trust roots either.
+    assert_eq!(
+        auth.replace_trust_retaining_verified_keys(world.trust(&service), &world.token_service, T0),
+        0
+    );
+    assert!(
+        auth.refresh_working_certificates(
+            old_service.published_working_certificates().to_vec(),
+            &world.token_service,
+            T0
+        )
+        .is_err()
+    );
+    assert_eq!(
+        connector
+            .handle(mcp(&request, Some(&credential)), &gateway)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    auth.refresh_working_certificates(
+        service.published_working_certificates().to_vec(),
+        &world.token_service,
+        T0,
+    )
+    .unwrap();
+    assert_eq!(
+        connector
+            .handle(mcp(&request, Some(&credential)), &gateway)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}

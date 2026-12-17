@@ -55,6 +55,16 @@ Pass `--decision-versions /etc/tatarus/versions.json` to `tatarus-connector serv
 
 The signed operation must match every version. A missing or additional bundle also fails verification. Reload these pins with the trust files using `SIGHUP`. Use `--backend-socket /run/tatarus/records.sock` for the deployment above, along with the connector's private copy of the credential under `--backend-credential`. Specify `--backend-uid` when the backend runs as a different user.
 
+With `--token-service-address`, startup requires a verified key fetch.
+On `SIGHUP` the connector applies the locally verified roots, entry catalog,
+gateway set and decision versions before contacting the Token Service.
+It retains only current signing certificates that pass verification under
+the new roots and requests an immediate refresh. If no keys survive, the
+connector refuses credentials until a verified refresh succeeds. An
+unreachable Token Service cannot delay gateway removal. Invalid local
+policy files leave the last verified generation in place. Without live key
+refresh, deploy `--working-certificates` with the other trust files.
+
 ## Enable one approved annotation
 
 The deployed connector serves reads only unless `serve` receives `--annotation-task DIR`. Supply the same task to the gateway. The trusted directory contains `task.dsse` and three independently pinned public keys named `workflow.der`, `entitlement.der` and `sender.der`. See [task enrollment](../../docs/how-to/qualify-the-read-pilot.md#enroll-the-optional-annotation-task). The connector loads the task at startup. A trust reload does not replace or renew it.

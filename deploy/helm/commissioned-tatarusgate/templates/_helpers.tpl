@@ -16,6 +16,10 @@ tatarusgate.io/replica: {{ .ordinal | quote }}
 {{- if or (hasSuffix (repeat 64 "0") .Values.images.services) (eq .Values.trustRootsSha256 (repeat 64 "0")) }}{{ fail "set the actual images.services digest and independently pinned trustRootsSha256; use ci/render-values.yaml only for offline rendering" }}{{ end -}}
 {{- if or (not (regexMatch "^[0-9a-f]{64}$" .Values.wal.accessSha256)) (eq .Values.wal.accessSha256 (repeat 64 "0")) }}{{ fail "set wal.accessSha256 to the verified WAL access payload digest" }}{{ end -}}
 {{- if not (regexMatch "^[1-9][0-9]{0,19}$" .Values.wal.accessVersion) }}{{ fail "set wal.accessVersion to a positive decimal string" }}{{ end -}}
+{{- $processor := get .Values.identitySecrets "processor" | default (printf "%s-processor-identity" .Release.Name) -}}
+{{- $gateway := get .Values.identitySecrets "gateway" | default (printf "%s-gateway-identity" .Release.Name) -}}
+{{- $client := .Values.envoyClientSecret | default (printf "%s-envoy-client-identity" .Release.Name) -}}
+{{- if ne (len (uniq (list $processor $gateway $client))) 3 }}{{ fail "set distinct identity Secrets for the processor, gateway and Envoy client" }}{{ end -}}
 {{- $ids := concat (list .Values.identities.agent .Values.identities.gateway .Values.identities.processor .Values.identities.envoyClient .Values.identities.connector .Values.identities.tokenService .Values.identities.revocation) .Values.identities.wal -}}
 {{- if or (ne (len .Values.identities.wal) 3) (ne (len (uniq $ids)) 10) }}{{ fail "set distinct SPIFFE IDs for all roles, including the envoy client and three WAL replicas" }}{{ end -}}
 {{- range $ids }}{{ if not (hasPrefix (printf "spiffe://%s/" $.Values.trustDomain) .) }}{{ fail "identity is outside trustDomain" }}{{ end }}{{ end -}}
@@ -42,6 +46,7 @@ capabilities: {drop: ["ALL"]}
     "--private-key" (printf "%s/tls.key" $i)
     "--envoy-client-certificate-chain" "/run/tatarus/envoy-client/tls.crt"
     "--envoy-client-private-key" "/run/tatarus/envoy-client/tls.key"
+    "--sender-identity" $v.identities.envoyClient
     "--trust-bundle" (printf "%s/ca.crt" $i)
     "--trust-domain" $v.trustDomain
     "--envoy" $v.identities.gateway

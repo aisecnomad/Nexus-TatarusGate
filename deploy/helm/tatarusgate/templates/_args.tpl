@@ -26,6 +26,7 @@
 {{- if eq .role "processor" }}
 - "--envoy-client-certificate-chain=/etc/gate/egress.crt"
 - "--envoy-client-private-key=/etc/gate/egress.key"
+- "--sender-identity={{ include "gate.identity" (dict "root" .root "role" "envoy-client") }}"
 - "--envoy={{ include "gate.identity" (dict "root" .root "role" "envoy") }}"
 - "--token-service-address={{ include "gate.host" (dict "root" .root "role" "token") }}:8443"
 - "--registry=/etc/gate/registry.json"

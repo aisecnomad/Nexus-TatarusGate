@@ -8,7 +8,6 @@ id = "generic-api-key"
 [[rules.allowlists]]
 description = "Verified SHA-256 of the tatarus-tokend ELF in both engineering packages"
 condition = "AND"
-commits = ["73c3f31e941f8ff838054dc304a4876e0440e918"]
 paths = ['''^docs/traceability/engineering/pre-release-1a/native-packages\.json$''']
 regexTarget = "secret"
 regexes = ['''^c510918987da55a132d14230d3ff8182834bbca2a2ff09a3f6c09e2818877960$''']

@@ -10,11 +10,15 @@ and the ledger can be down without losing them (`OBS-058..064`, `DEP-162..164`).
 how a node opens it, what the node must give it, what each alert means, what
 to do after a restart, a crash or a new audit key, and what the tests show.
 
-It is evaluation grade, and **no shipped binary records a receipt through it
-yet**: nothing outside the crate's tests calls `Recorder::record`, and the only
-`LedgerLink` is the in-process one the tests build around `AuditLedger`
-([RS1](../kernel/known-limits.md#tatarus-receipt-spool)). What follows is for a
-service you build yourself from the crates. Read `RS1` to `RS11` first.
+The processor opens this spool when started with `--security-adapters`.
+Its `receipt_spool` configuration requires `directory`, `capacity`, `sealing_key`,
+`ledger_socket` (an absolute Unix socket path) and `ledger_uid` (the receiver's
+numeric UID). Provision a [trusted ledger receiver](receipt-ledger-socket.md)
+and its protected socket separately. Verify delivery at the Audit Ledger before
+admitting traffic. The receiver must acknowledge only durable records. A
+missing or unresponsive receiver keeps receipts on the node until the spool
+reaches its admission limit. The evaluation-only startup flag disables the
+adapter. See [RS1](../kernel/known-limits.md#tatarus-receipt-spool).
 
 ## What it does
 

@@ -37,8 +37,10 @@ deployment configuration. Signed inputs are required in both modes.
 The default processor requires `security-adapters.json` in the gateway Secret.
 Supply a private file with the OPA, relationship, receipt spool and Vault
 settings. The chart does not deploy these dependencies. Provision the OPA
-socket and separately reviewed network policies for those services before
-activation. Only the disposable fixture explicitly sets
+socket, the [ledger receiver socket](../../docs/how-to/receipt-ledger-socket.md)
+and separately reviewed network policies before activation. Supply both sockets
+in the processor container through a deployment-specific volume overlay.
+Keep them out of Envoy and verify the peer UIDs. Only the disposable fixture explicitly sets
 `gateway.evaluationAdapters: true` to run without those adapters. That rehearsal
 cannot establish adapter coverage or production readiness.
 
