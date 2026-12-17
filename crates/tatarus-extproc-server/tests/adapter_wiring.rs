@@ -803,7 +803,11 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
         "external vault port must never be called for write effects"
     );
 
-    // Control check: the identical request with ReadOnly succeeds through VaultBroker.
+    // A read with the same binding is refused too while the slot holds no
+    // acknowledged intent for the operation: the proof the broker is shown
+    // is the call's own intent, never a value the port makes up (`VH1`).
+    // `vault_broker_exchange_injects_short_lived_secret_outbound_only_and_fails_closed`
+    // is the positive path, through the real Gate 5 deposit and WAL.
     let read_target = Target {
         audience: Some(audience.clone()),
         kind: TargetKind::Tool,
@@ -825,8 +829,12 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
         trace_id: &trace_id,
     };
     assert!(
-        port.exchange(&read_req).is_ok(),
-        "read-only request with the same binding should succeed"
+        matches!(port.exchange(&read_req), Err(PortFailure::Malformed)),
+        "a read without an acknowledged intent must fail closed"
     );
-    assert_eq!(vault_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        vault_calls.load(Ordering::SeqCst),
+        0,
+        "no release proof, no vault call"
+    );
 }

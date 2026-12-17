@@ -161,7 +161,7 @@ impl DeskApi {
                     return error(StatusCode::BAD_REQUEST, "malformed");
                 };
                 desk_result(
-                    self.desk.challenge(&ticket, &rule).await,
+                    self.desk.challenge(&ticket, &rule, request.decision).await,
                     StatusCode::CREATED,
                 )
             }

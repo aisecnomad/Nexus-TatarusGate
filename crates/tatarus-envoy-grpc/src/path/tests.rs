@@ -85,6 +85,16 @@ fn target(high_impact: bool) -> Target {
     }
 }
 
+impl Scenario {
+    fn target(&self) -> Target {
+        let mut target = target(self.high_impact);
+        if self.target_without_audience {
+            target.audience = None;
+        }
+        target
+    }
+}
+
 fn binding() -> ExchangeBinding {
     ExchangeBinding {
         audience: payments_audience(),
@@ -120,6 +130,7 @@ fn baseline() -> StreamSettings {
 /// What the assembly saw, in the order it saw it.
 #[derive(Default)]
 struct Record {
+    binding_withdrawn: bool,
     order: Vec<&'static str>,
     engine_bodies: Vec<Vec<u8>>,
     intents: usize,
@@ -162,6 +173,8 @@ struct Scenario {
     log: Log,
     identity: Result<(), Reason>,
     high_impact: bool,
+    /// Admission names no audience for the route; the binding still does.
+    target_without_audience: bool,
     token: Port<TokenAnswer>,
     admit: Port<AdmissionAnswer>,
     route_rules: RouteRules,
@@ -184,6 +197,7 @@ impl Scenario {
             log: Log::default(),
             identity: Ok(()),
             high_impact: false,
+            target_without_audience: false,
             token: Ok(TokenAnswer::Valid(TokenFacts::new(
                 Txn::from_random([0x22; 16]),
                 Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
@@ -254,7 +268,7 @@ impl Ports<Vec<u8>> for Gates {
                 policy_version: tatarus_crypto::sha256(b"policy"),
                 registry_version: 7,
                 operation: OperationId::from_random([0x33; 16]),
-                target: target(self.scenario.high_impact),
+                target: self.scenario.target(),
                 payload: self.scenario.payload.clone(),
             }),
             EngineScript::Deny(refusal) => EngineAnswer::Refuse(refusal.clone()),
@@ -346,7 +360,7 @@ impl Assembly for Scenario {
                 instance: None,
             }),
             token: bearer_token(request.headers()),
-            target: target(self.high_impact),
+            target: self.target(),
         })
     }
 
@@ -371,6 +385,9 @@ impl Assembly for Scenario {
     }
 
     fn binding(&self, _route: &RouteId) -> Option<ExchangeBinding> {
+        if self.log.lock().unwrap().binding_withdrawn {
+            return None;
+        }
         self.binding.clone()
     }
 
@@ -868,6 +885,93 @@ async fn a_request_the_assembly_cannot_place_is_refused_at_the_check() {
     assert!(log.lock().unwrap().settled.is_empty());
 }
 
+#[test]
+fn a_missing_binding_fails_the_path_check_closed() {
+    let resource = payments_audience().path().to_owned();
+    assert_eq!(
+        resource_path("POST", &resource, Some(&resource)),
+        ResourcePath::Accept
+    );
+    // No binding is a refusal for every method and path, including the one
+    // a binding would have allowed. The check must not fall through.
+    assert_eq!(
+        resource_path("POST", &resource, None),
+        ResourcePath::Missing
+    );
+    assert_eq!(resource_path("GET", "/mcp", None), ResourcePath::Missing);
+    assert_eq!(
+        resource_path("GET", &resource, Some(&resource)),
+        ResourcePath::Mismatch
+    );
+    assert_eq!(
+        resource_path("POST", "/admin", Some(&resource)),
+        ResourcePath::Mismatch
+    );
+}
+
+/// The gates govern the body. A valid caller with an allowed body must not
+/// reach another path of the backend, add a query, or use another method:
+/// Envoy forwards those as the caller sent them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_is_not_a_post_to_the_resource_path_is_refused_at_the_check() {
+    for (method, path) in [
+        ("POST", "/admin"),
+        ("POST", "/mcp/admin"),
+        ("POST", "/mcp?force=true"),
+        ("POST", "/mcp/"),
+        ("POST", "/MCP"),
+        ("GET", "/mcp"),
+        ("DELETE", "/mcp"),
+    ] {
+        let mut wire = check_wire_with(&[]);
+        let http = wire
+            .attributes
+            .as_mut()
+            .and_then(|a| a.request.as_mut())
+            .and_then(|r| r.http.as_mut())
+            .unwrap();
+        method.clone_into(&mut http.method);
+        path.clone_into(&mut http.path);
+        // The check reads the resource the forward is bound to, so it holds
+        // whether or not admission named an audience for the route.
+        for target_without_audience in [false, true] {
+            let request = AuthzRequest::from_wire(wire.clone()).unwrap();
+            let mut scenario = Scenario::new();
+            scenario.target_without_audience = target_without_audience;
+            let mut rig = Rig::start_with(scenario, request, Duration::from_secs(5), true);
+            let Verdict::Deny(response) = rig.verdict().await else {
+                panic!("{method} {path} was allowed");
+            };
+            assert_eq!(response.refusal.reason, Reason::RouteForbidden);
+            assert_eq!(response.refusal.stage, Stage::Validate);
+            assert_eq!(response.http_status, 403);
+            let log = rig.finish().await;
+            // Refused before gate 1: nothing was reserved, so nothing is owed.
+            assert!(log.lock().unwrap().settled.is_empty(), "{method} {path}");
+        }
+    }
+}
+
+/// A route with no forwarding binding used to skip the path check and rely on
+/// the stream to refuse, after gates 1 to 3 had reserved. It is refused at
+/// the check, with nothing reserved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_with_no_binding_is_refused_at_the_path_check() {
+    let mut scenario = Scenario::new();
+    scenario.binding = None;
+    let mut rig = Rig::start(scenario);
+    let Verdict::Deny(response) = rig.verdict().await else {
+        panic!("a route with no binding was allowed at the check");
+    };
+    assert_eq!(response.refusal.reason, Reason::PolicyError);
+    assert_eq!(response.refusal.stage, Stage::Validate);
+    assert_eq!(response.http_status, 403);
+    let log = rig.finish().await;
+    let record = log.lock().unwrap();
+    assert!(record.settled.is_empty());
+    assert!(record.order.is_empty(), "the gates did not run");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_check_refused_before_gate_3_owes_nothing() {
     let mut scenario = Scenario::new();
@@ -1062,6 +1166,14 @@ async fn refused_stream(
 ) -> (ProcessingResponse, Log) {
     let mut rig = Rig::start(scenario);
     let (claim, _) = rig.allowed().await;
+    refused_after_check(rig, claim, first).await
+}
+
+async fn refused_after_check(
+    rig: Rig,
+    claim: ClaimId,
+    first: &ProcessingRequest,
+) -> (ProcessingResponse, Log) {
     let mut wire = rig.connect(claim, first, Duration::from_secs(5));
     let answer = wire.answer().await.unwrap();
     // The first answer lets the body come, unless the headers alone refuse.
@@ -1198,9 +1310,12 @@ async fn observability_mode_turned_on_part_way_ends_the_stream() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_route_with_no_binding_is_refused_before_the_engine() {
-    let mut scenario = Scenario::new();
-    scenario.binding = None;
-    let (answer, log) = refused_stream(scenario, &first()).await;
+    // This case exercises a withdrawal after reservation. An initially
+    // missing binding is already refused by the Check, with no reservation.
+    let mut rig = Rig::start(Scenario::new());
+    let (claim, _) = rig.allowed().await;
+    rig.log.lock().unwrap().binding_withdrawn = true;
+    let (answer, log) = refused_after_check(rig, claim, &first()).await;
     assert_eq!(reason_of(&answer), "policy_error");
     asked_nobody(&log);
     assert_eq!(settled_once(&log).budget, Budget::Release(Reservation(7)));

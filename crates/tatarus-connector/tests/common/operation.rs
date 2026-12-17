@@ -215,6 +215,7 @@ impl World {
             policy_version: sha256(&canonical_bytes_of(&intent.policy_bundle_versions).unwrap())
                 .to_prefixed(),
             holding_rules: BTreeSet::from([rule.clone()]),
+            scopes: BTreeSet::from([Tool::AnnotateRecord.scope().unwrap()]),
             ticket_nonce: random_array().unwrap(),
             expires_at: T0.plus(SINGLE_APPROVER_TTL),
             preview: PreviewBinding::Digest {

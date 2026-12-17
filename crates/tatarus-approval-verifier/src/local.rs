@@ -37,7 +37,8 @@ use tatarus_approval::{
     CumulativeSpendSummary, DEFAULT_DISTINCT_PERSON_ACROSS_RULES, DEFAULT_MIN_READ_DURATION,
     DisplayInput, EntryCodeKey, ExclusionContext, HoldingRule, MAX_WRONG_CODE_ATTEMPTS, NoticeCode,
     PreviewBanner, PreviewBinding, RelyingParty, SigningPageCode, SigningPageView, Ticket,
-    TicketProgress, TicketSpec, TicketState, VoidReason, render_views, verify_assertion,
+    TicketProgress, TicketSpec, TicketState, VerifiedAssertion, VerifiedDenial, VoidReason,
+    render_views, verify_assertion, verify_denial,
 };
 use tatarus_canon::{Value, from_serde_json};
 use tatarus_core::{
@@ -55,6 +56,29 @@ use crate::wire::{
     NoticeWire, OutcomeKind, PageModel, PaymentIntake, PaymentWire, PreviewBindingWire,
     PreviewWire, SpendWire, StateWire, TicketIntake, TicketStatus,
 };
+
+/// A verified signature and the decision it was made for. Which variant it is
+/// follows from the challenge the signature covers, never from the request.
+enum Signed {
+    Approval(VerifiedAssertion),
+    Denial(VerifiedDenial),
+}
+
+impl Signed {
+    fn person(&self) -> &PersonId {
+        match self {
+            Self::Approval(verified) => verified.person(),
+            Self::Denial(verified) => verified.person(),
+        }
+    }
+
+    fn sign_count(&self) -> u32 {
+        match self {
+            Self::Approval(verified) => verified.sign_count(),
+            Self::Denial(verified) => verified.sign_count(),
+        }
+    }
+}
 
 /// The path on the origin where the instrument icon of the browser's payment
 /// dialog is served; the library binds `<origin>/spc-instrument.png` into the
@@ -496,6 +520,11 @@ impl LocalDesk {
             h: notice.h_prefixed.clone(),
             tool: notice.tool.as_str().to_owned(),
             target: notice.target.as_str().to_owned(),
+            scopes: notice
+                .scopes
+                .iter()
+                .map(|scope| scope.as_str().to_owned())
+                .collect(),
             key_arguments: notice
                 .key_arguments
                 .iter()
@@ -590,6 +619,7 @@ impl LocalDesk {
         &self,
         ticket: &TicketId,
         rule: &RuleId,
+        decision: Decision,
     ) -> Result<IssuedChallenge, DeskError> {
         let mut inner = self.lock();
         let now = self.clock.now();
@@ -597,15 +627,19 @@ impl LocalDesk {
             .tickets
             .get_mut(ticket)
             .ok_or(DeskError::UnknownTicket)?;
-        let (id, encoded) = held
-            .ticket
-            .issue_challenge(rule, now)
-            .map_err(DeskError::Ticket)?;
+        // The decision picks the challenge. The two differ in their signed
+        // bytes, so what the approver chose is fixed before they sign.
+        let (id, encoded) = match decision {
+            Decision::Approve => held.ticket.issue_challenge(rule, now),
+            Decision::Deny => held.ticket.issue_denial_challenge(rule, now),
+        }
+        .map_err(DeskError::Ticket)?;
         Ok(IssuedChallenge {
             challenge_id: b64url_encode(id.as_bytes()),
             challenge: encoded,
             rp_id: self.rp.rp_id().to_owned(),
             rule: rule.as_str().to_owned(),
+            decision,
             expires_in_ms: millis(CHALLENGE_TTL),
         })
     }
@@ -681,16 +715,35 @@ impl LocalDesk {
             client_data_json: &client_data_json,
             signature: &signature,
         };
-        let outcome = match held.ticket.payment() {
-            Some(payment) => payment.verify(registry, stored_sign_count, &ceremony, &response),
-            None => verify_assertion(
+        // The submitted decision only selects the challenge the signature is
+        // checked against. A signature made for the other decision covers
+        // other bytes and is refused here, so the decision that takes effect
+        // below is the one the approver's authenticator signed.
+        let outcome = match (submission.decision, held.ticket.payment()) {
+            (Decision::Approve, Some(payment)) => payment
+                .verify(registry, stored_sign_count, &ceremony, &response)
+                .map(Signed::Approval),
+            (Decision::Approve, None) => verify_assertion(
                 &self.rp,
                 approver,
                 credential,
                 stored_sign_count,
                 &ceremony,
                 &response,
-            ),
+            )
+            .map(Signed::Approval),
+            (Decision::Deny, Some(payment)) => payment
+                .verify_denial(registry, stored_sign_count, &ceremony, &response)
+                .map(Signed::Denial),
+            (Decision::Deny, None) => verify_denial(
+                &self.rp,
+                approver,
+                credential,
+                stored_sign_count,
+                &ceremony,
+                &response,
+            )
+            .map(Signed::Denial),
         };
         let verified = match outcome {
             Ok(verified) => verified,
@@ -699,10 +752,13 @@ impl LocalDesk {
             }
         };
         let now = self.clock.now();
-        let issued = held
-            .ticket
-            .challenge_issued_at(challenge_id, &rule, now)
-            .map_err(DeskError::Ticket)?;
+        let issued = match &verified {
+            Signed::Approval(_) => held.ticket.challenge_issued_at(challenge_id, &rule, now),
+            Signed::Denial(_) => held
+                .ticket
+                .denial_challenge_issued_at(challenge_id, &rule, now),
+        }
+        .map_err(DeskError::Ticket)?;
         // The signing page expires at its exclusive deadline. Both decisions
         // require the original challenge, a notified approver and a live rota.
         if now >= issued.plus(CHALLENGE_TTL) || credential.enrolled_at > issued {
@@ -724,8 +780,8 @@ impl LocalDesk {
         }
         sign_counts.insert(credential.credential_id.clone(), verified.sign_count());
 
-        match submission.decision {
-            Decision::Approve => {
+        match verified {
+            Signed::Approval(verified) => {
                 let key = EntryCodeKey::derive(
                     &self.code_master,
                     held.ticket.tenant(),
@@ -756,9 +812,9 @@ impl LocalDesk {
                     spc_used,
                 })
             }
-            Decision::Deny => {
+            Signed::Denial(verified) => {
                 held.ticket
-                    .deny(verified.person(), &rule, registry, &held.exclusions, now)
+                    .deny_signed(&verified, registry, &held.exclusions, now)
                     .map_err(DeskError::Ticket)?;
                 Ok(AssertionOutcome {
                     outcome: OutcomeKind::Denied,
@@ -781,10 +837,11 @@ impl TicketDesk for LocalDesk {
         &self,
         ticket: &TicketId,
         rule: &RuleId,
+        decision: Decision,
     ) -> BoxFuture<'_, Result<IssuedChallenge, DeskError>> {
         let ticket = ticket.clone();
         let rule = rule.clone();
-        Box::pin(async move { self.challenge_now(&ticket, &rule) })
+        Box::pin(async move { self.challenge_now(&ticket, &rule, decision) })
     }
 
     fn submit(
@@ -890,6 +947,11 @@ fn page_model(
         backend: view.backend.as_str().to_owned(),
         tool: view.tool.as_str().to_owned(),
         target: view.target.as_str().to_owned(),
+        scopes: view
+            .scopes
+            .iter()
+            .map(|scope| scope.as_str().to_owned())
+            .collect(),
         arguments: view
             .arguments
             .into_iter()
@@ -1039,6 +1101,7 @@ fn parse_intake(
         txn: Txn::parse(&subject.txn).map_err(malformed("subject.txn"))?,
         policy_version: subject.policy_version,
         holding_rules: subject.holding_rules.into_iter().collect(),
+        scopes: subject.scopes.into_iter().collect(),
         ticket_nonce,
         expires_at: subject.expires_at,
         preview: match subject.preview {

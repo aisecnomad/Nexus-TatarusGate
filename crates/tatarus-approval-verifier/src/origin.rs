@@ -273,11 +273,21 @@ impl OriginApp {
                 let Ok(rule) = RuleId::parse(&request.rule) else {
                     return self.finish(error(StatusCode::BAD_REQUEST, "malformed"));
                 };
-                match self.desk.challenge(&ticket, &rule).await {
-                    Ok(challenge) if challenge.rp_id == self.rp.rp_id() => {
+                match self.desk.challenge(&ticket, &rule, request.decision).await {
+                    Ok(challenge)
+                        if challenge.rp_id == self.rp.rp_id()
+                            && challenge.decision == request.decision =>
+                    {
                         json(StatusCode::CREATED, &challenge)
                     }
-                    Ok(_) => error(StatusCode::SERVICE_UNAVAILABLE, "rp_mismatch"),
+                    // A desk that answers for another relying party, or with a
+                    // challenge for a decision the page did not ask for, is
+                    // not handed on: the approver would sign for something
+                    // other than what they chose.
+                    Ok(challenge) if challenge.rp_id != self.rp.rp_id() => {
+                        error(StatusCode::SERVICE_UNAVAILABLE, "rp_mismatch")
+                    }
+                    Ok(_) => error(StatusCode::SERVICE_UNAVAILABLE, "decision_mismatch"),
                     Err(refusal) => {
                         tracing::info!(code = refusal.code(), %refusal, "challenge refused");
                         error(refusal.status(), refusal.code())

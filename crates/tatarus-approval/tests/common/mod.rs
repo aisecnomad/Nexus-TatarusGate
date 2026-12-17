@@ -10,7 +10,7 @@ use std::time::Duration;
 use tatarus_approval::{
     ApprovalSubject, ApproverCount, Approvers, ChallengeId, CodeMode,
     DEFAULT_DISTINCT_PERSON_ACROSS_RULES, HoldingRule, PreviewBinding, RelyingParty,
-    SINGLE_APPROVER_TTL, TicketSpec, encoded_webauthn_challenge,
+    SINGLE_APPROVER_TTL, SignedDecision, TicketSpec, encoded_challenge_for,
 };
 use tatarus_canon::{Limits, Object, Value, canonical_bytes_of, parse};
 use tatarus_core::{
@@ -428,6 +428,7 @@ impl TestWorld {
             txn: Txn::from_random([0xab; 16]),
             policy_version: "floor:v1+finance:v4".to_owned(),
             holding_rules: rule_ids.iter().map(|r| RuleId::parse(r).unwrap()).collect(),
+            scopes: BTreeSet::from([ScopeName::parse("ledger:transfer").unwrap()]),
             ticket_nonce: [0x5a; 32],
             expires_at,
             preview: PreviewBinding::Digest {
@@ -520,7 +521,8 @@ pub(crate) struct BuiltAssertion {
     pub(crate) signature_der: Vec<u8>,
 }
 
-/// Builds a valid WebAuthn Level 2 ES256 assertion for `(rp, challenge_id, h)`.
+/// Builds a valid WebAuthn Level 2 ES256 assertion for `(rp, challenge_id, h)`,
+/// signed to approve.
 pub(crate) fn build_es256_assertion(
     rp: &RelyingParty,
     signing_key: &SigningKey,
@@ -529,7 +531,29 @@ pub(crate) fn build_es256_assertion(
     flags: u8,
     sign_count: u32,
 ) -> BuiltAssertion {
-    let challenge_b64 = encoded_webauthn_challenge(challenge_id, h);
+    build_es256_assertion_for(
+        SignedDecision::Approve,
+        rp,
+        signing_key,
+        challenge_id,
+        h,
+        flags,
+        sign_count,
+    )
+}
+
+/// Builds a valid WebAuthn Level 2 ES256 assertion over the challenge of
+/// `decision`, as an authenticator does for the challenge the page hands it.
+pub(crate) fn build_es256_assertion_for(
+    decision: SignedDecision,
+    rp: &RelyingParty,
+    signing_key: &SigningKey,
+    challenge_id: &ChallengeId,
+    h: &Sha256Digest,
+    flags: u8,
+    sign_count: u32,
+) -> BuiltAssertion {
+    let challenge_b64 = encoded_challenge_for(decision, challenge_id, h);
     let client_data_json = format!(
         r#"{{"type":"webauthn.get","challenge":"{}","origin":"{}","crossOrigin":false}}"#,
         challenge_b64,

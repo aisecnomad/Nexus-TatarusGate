@@ -11,7 +11,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::{
-    ActionClass, DataZone, Effect, ResourceUri, RuleId, Sha256Digest, SpiffeId, Subject,
+    ActionClass, DataZone, Effect, ResourceUri, RuleId, ScopeName, Sha256Digest, SpiffeId, Subject,
     TaintFlags, UnixMillis,
 };
 
@@ -21,6 +21,11 @@ use tatarus_core::{
 pub struct ChallengeRequest {
     /// The policy rule the approver signs for.
     pub rule: String,
+    /// What the approver is about to sign for. The desk derives a different
+    /// challenge for each decision, so the choice is made before the
+    /// authenticator signs and is covered by the signature. It is required:
+    /// a request that does not say gets no challenge.
+    pub decision: Decision,
 }
 
 /// A fresh challenge the browser hands to the authenticator (`APR-032`).
@@ -37,6 +42,9 @@ pub struct IssuedChallenge {
     /// The rule the challenge was issued for; an assertion for another rule is
     /// refused.
     pub rule: String,
+    /// The decision the challenge was issued for; an assertion submitted with
+    /// the other decision does not verify.
+    pub decision: Decision,
     /// How long the challenge may be used, in milliseconds.
     pub expires_in_ms: u64,
 }
@@ -51,13 +59,25 @@ pub enum Decision {
     Deny,
 }
 
+impl From<Decision> for tatarus_approval::SignedDecision {
+    fn from(decision: Decision) -> Self {
+        match decision {
+            Decision::Approve => Self::Approve,
+            Decision::Deny => Self::Deny,
+        }
+    }
+}
+
 /// A WebAuthn assertion as the signing page submits it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssertionSubmission {
     /// The rule the assertion is for.
     pub rule: String,
-    /// Approve or deny.
+    /// Approve or deny. This field only selects which challenge the desk
+    /// verifies the signature against: the decision that takes effect is the
+    /// one the signed challenge was derived for, and a submission whose
+    /// decision differs from it is refused as a challenge mismatch.
     pub decision: Decision,
     /// The `challenge_id` of the [`IssuedChallenge`] that was signed.
     pub challenge_id: String,
@@ -277,6 +297,9 @@ pub struct PageModel {
     pub tool: String,
     /// The target resource.
     pub target: String,
+    /// The exact scope set the approval authorises minting, sorted. The page
+    /// shows this set and nothing else may mint from the signature (ADR 0012).
+    pub scopes: Vec<String>,
     /// The arguments, in canonical order.
     pub arguments: Vec<ArgumentWire>,
     /// The delegation tree's taint flags.
@@ -353,6 +376,9 @@ pub struct SubjectWire {
     pub policy_version: String,
     /// The holding rules, as policy named them.
     pub holding_rules: Vec<RuleId>,
+    /// The exact scope set the approval authorises minting (schema v2).
+    /// Required: a v1 intake without it is refused, never dual-accepted.
+    pub scopes: Vec<ScopeName>,
     /// The ticket nonce, 64 hex characters.
     pub ticket_nonce: String,
     /// When the ticket expires; must equal `created_at` plus the effective TTL.
@@ -575,6 +601,10 @@ pub struct NoticeWire {
     pub tool: String,
     /// The target.
     pub target: String,
+    /// The exact scope set the approval authorises minting, sorted. The
+    /// independent notice shows this set, the same one the signing page shows
+    /// (ADR 0012).
+    pub scopes: Vec<String>,
     /// Key arguments, `name=value`.
     pub key_arguments: Vec<String>,
     /// The code mode.
@@ -592,6 +622,7 @@ impl fmt::Debug for NoticeWire {
             .field("h", &self.h)
             .field("tool", &self.tool)
             .field("target", &self.target)
+            .field("scopes", &self.scopes)
             .field("key_arguments", &self.key_arguments)
             .field("code_mode", &self.code_mode)
             .field("code", &"<redacted>")

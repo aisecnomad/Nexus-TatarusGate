@@ -15,7 +15,8 @@ use zeroize::{Zeroize, Zeroizing};
 /// Client-supplied headers that are always stripped at the Envoy edge so a
 /// caller cannot spoof identity, forwarding, client-certificate metadata,
 /// Modern MCP header-bound parameters (`NTG-SWARM-006`), tracing baggage
-/// (`OBS-126`), or internal TatarusGate headers (`TG-AUD-002`, `AG-AUD-019`).
+/// (`OBS-126`), the method a framework would run in place of the `POST` the
+/// gates decided (`X-HTTP-Method-Override` and its two other spellings), or internal TatarusGate headers (`TG-AUD-002`, `AG-AUD-019`).
 pub const STRIPPED_UNTRUSTED_HEADERS: &[&str] = &[
     "authorization",
     "proxy-authorization",
@@ -41,6 +42,9 @@ pub const STRIPPED_UNTRUSTED_HEADERS: &[&str] = &[
     "ssl-client-cert",
     "x-original-url",
     "x-rewrite-url",
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
     "x-tatarus-subject",
     "x-tatarus-spiffe-id",
     "x-tatarus-actor",

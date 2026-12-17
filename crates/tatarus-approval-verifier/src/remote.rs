@@ -13,7 +13,8 @@ use tatarus_net::{Client, Destination, read_limited};
 
 use crate::desk::{BoxFuture, DeskError, TicketDesk};
 use crate::wire::{
-    AssertionOutcome, AssertionSubmission, ChallengeRequest, ErrorWire, IssuedChallenge, PageModel,
+    AssertionOutcome, AssertionSubmission, ChallengeRequest, Decision, ErrorWire, IssuedChallenge,
+    PageModel,
 };
 
 /// The largest answer the desk may give: a page model with 64 arguments of
@@ -111,10 +112,12 @@ impl TicketDesk for RemoteDesk {
         &self,
         ticket: &TicketId,
         rule: &RuleId,
+        decision: Decision,
     ) -> BoxFuture<'_, Result<IssuedChallenge, DeskError>> {
         let path = format!("/v1/tickets/{}/challenge", ticket.as_str());
         let body = serde_json::to_vec(&ChallengeRequest {
             rule: rule.as_str().to_owned(),
+            decision,
         });
         Box::pin(async move {
             let body = body.map_err(|_| DeskError::Malformed("rule"))?;

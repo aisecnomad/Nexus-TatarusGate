@@ -6,7 +6,7 @@ repository, so two parsers cannot drift while CI stays green:
 | Tag | Implementation | Harness |
 |---|---|---|
 | `rust` | `crates/tatarus-canon` | `crates/tatarus-canon/tests/corpus.rs` |
-| `go` | `controller/internal/jcs` (shipping) | `controller/internal/jcs/corpus_test.go` |
+| `go` | `controller/internal/jcs` (differential verifier) | `controller/internal/jcs/corpus_test.go` |
 | `go-oracle` | `contracts/jcs/go` | `contracts/jcs/go/corpus_test.go` |
 | `python` | `contracts/jcs/python` | `contracts/jcs/python/test_corpus.py` |
 | `ts` | `conformance/src/canonical.ts` (safe-integer subset) | `conformance/test/corpus.test.ts` |

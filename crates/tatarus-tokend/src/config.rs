@@ -54,6 +54,7 @@ use tatarus_wal::{
 use tokio::net::TcpListener;
 
 use crate::admission::{AdmissionLimits, Allowance};
+use crate::bindings::{POD_BINDINGS_DIR, PodBindingJournal};
 use crate::feed::{IntentPump, RevocationFollower};
 use crate::mintlog::WalMintLog;
 use crate::replay::{Database, MemoryReplayStore};
@@ -670,7 +671,7 @@ impl Config {
         let keys: Arc<dyn KeyManager> = Arc::new(verified.keys);
 
         let issuer_algorithm = SignatureAlgorithm::Es256;
-        let service = TokenService::new(
+        let mut service = TokenService::new(
             own,
             self.issuer.clone(),
             issuer_algorithm,
@@ -681,6 +682,14 @@ impl Config {
         .context(
             "start the token service: the key store may not assign the issuer key to this identity",
         )?;
+        // Before anything is served: a pod that held one tree's or one user's state before
+        // the restart is still held for it. A journal that cannot be read stops the start.
+        let (bindings, restored) =
+            PodBindingJournal::open(&self.state_dir.join(POD_BINDINGS_DIR), &mut service).context(
+                "open the pod binding journal under state_dir; do not delete it to get past \
+                 this, an empty journal is every pod unbound",
+            )?;
+        tracing::info!(records = restored, "pod bindings restored");
 
         let node = Arc::new(verified.node);
         let client = Client::new(identity.clone());
@@ -752,6 +761,7 @@ impl Config {
             replay,
             request_timeout: timeout,
             admission: self.admission.limits()?,
+            bindings,
         };
         let endpoint = match checks {
             Some(checks) => TokenEndpoint::new_with_session_checks(parts, checks),

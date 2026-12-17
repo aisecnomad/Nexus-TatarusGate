@@ -88,26 +88,22 @@ jobs:
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         run: python3 tools/ci/lanes_guard.py --base .ci/base --head .
 
+      # fetch-depth 2 keeps the tagged commit's first parent. A tag push has no
+      # base SHA (github.event.before is forty zeros); fork_rehearsal_mode.sh
+      # diffs that parent and skips an unchanged rehearsal. Pull requests and
+      # pushes to main still rehearse when these inputs change.
       - name: Select the fork source rehearsal
         id: fork
         env:
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           BEFORE: ${{ github.event.before }}
         run: |
-          paths=(.github/workflows/verified-ci.yml tools/ci/agentgateway tools/ci/agentgateway.lock tools/ci/read_lock.sh deny.toml)
-          # The weekly schedule re-runs the reviewed lock. It does not build
-          # the moving upstream tag: that tag's scripts are unreviewed
-          # third-party code. This job has no secrets (TG-AUD-095).
-          mode=pinned
-          if [[ -d .ci/base/.git ]]; then
-            before_tree=$(git -C .ci/base ls-tree -r HEAD -- "${paths[@]}")
-          elif [[ "$EVENT" == push && "$GITHUB_REF" == refs/heads/main && "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BEFORE^{commit}"; then
-            before_tree=$(git ls-tree -r "$BEFORE" -- "${paths[@]}")
-          fi
-          if [[ -v before_tree ]]; then
-            head_tree=$(git ls-tree -r HEAD -- "${paths[@]}")
-            if [[ "$before_tree" == "$head_tree" ]]; then mode=skip; fi
-          fi
+          mode=$(bash tools/ci/fork_rehearsal_mode.sh "$EVENT" "$REF" "$BEFORE")
+          case "$mode" in
+            pinned|skip) ;;
+            *) echo "::error::unexpected fork rehearsal mode"; exit 1 ;;
+          esac
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
   fork:
@@ -127,6 +123,10 @@ jobs:
       - name: Replay the reviewed fork onto the upstream release
         env:
           MODE: ${{ needs.inventory.outputs.fork_mode }}
+          # Read-only token for the fetch only. The test and lint steps below
+          # do not set it, so the unreviewed upstream tree never sees it
+          # (TG-AUD-095). It is not written into that checkout.
+          FORK_FETCH_TOKEN: ${{ github.token }}
         run: bash tools/ci/agentgateway/rehearse.sh "$RUNNER_TEMP/fork-source" "$MODE"
       - name: Install the reviewed toolchain
         run: rustup toolchain install 1.100.0 --profile minimal --component clippy --no-self-update
@@ -400,7 +400,13 @@ jobs:
               --entrypoint /usr/local/bin/acceptance "$image" --exact --ignored "$case_name" | tee "$RUNNER_TEMP/$package-$target.log"
             grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/$package-$target.log"
           }
-          run_case tatarus-memory postgres tls_store_persists_encrypted_records_and_preserves_tombstones
+          case_name=postgres_tests::tls_store_persists_encrypted_records_and_preserves_tombstones
+          executable="$(cargo test --locked -p tatarus-memory --lib --no-run --message-format=json |
+            jq -ers '[.[] | select(.reason == "compiler-artifact" and .target.kind == ["lib"] and .target.name == "tatarus_memory" and .profile.test) | .executable]
+                     | select(length == 1) | .[0]')"
+          "${runtime[@]}" --mount "type=bind,source=$executable,target=/usr/local/bin/acceptance,readonly" \
+            --entrypoint /usr/local/bin/acceptance "$image" --exact --ignored "$case_name" | tee "$RUNNER_TEMP/tatarus-memory-lib.log"
+          grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/tatarus-memory-lib.log"
           run_case tatarus-governance postgres scope_budget_and_replay_state_survive_new_sessions
           run_case tatarus-governance admission signed_discovery_changes_admission_over_mtls_without_holding_incomplete_findings
           run_case tatarus-watch-store postgres watch_store_requires_two_people_audits_reads_and_fences_expiry
@@ -488,6 +494,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Verify the shared JCS corpus checksum and regeneration
+        working-directory: contracts/jcs/corpus
+        run: |
+          sha256sum --check --strict corpus.sha256
+          python3 -I gen.py --check
       - name: Check out the producer of the ShadowScan fixtures
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

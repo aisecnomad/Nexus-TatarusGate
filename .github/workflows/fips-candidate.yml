@@ -46,6 +46,9 @@ jobs:
           nm --version
           cargo install --locked --version 0.73.2 bindgen-cli
       - name: Verify the FIPS candidate and run Rust regressions
+        env:
+          # Match the disposable PostgreSQL tmpfs used by verified CI.
+          TATARUS_FIPS_PG_TMPDIR: /dev/shm
         run: python3 -B tools/ci/build_fips.py --target-dir "$RUNNER_TEMP/tatarus-fips" --regression --capability-report "$RUNNER_TEMP/capability-report.json"
       - name: Record the tested source and binary
         run: |

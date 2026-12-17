@@ -1,0 +1,153 @@
+-- Derived-record lineage: the addresses a record was derived from, recorded
+-- atomically with the entry so erasure can hide and delete derived copies
+-- in any partition of the store, not only promotion copies. The sealed
+-- provenance carries the same lineage; the guard refuses a record whose
+-- two copies disagree. Apply after promotion.sql.
+CREATE TABLE tatarus_memory.derived (
+    address bytea NOT NULL CHECK (octet_length(address) = 32),
+    partition_address bytea NOT NULL CHECK (octet_length(partition_address) = 32),
+    origin_partition bytea NOT NULL CHECK (octet_length(origin_partition) = 32),
+    origin_address bytea NOT NULL CHECK (octet_length(origin_address) = 32),
+    PRIMARY KEY (address, origin_partition, origin_address)
+);
+
+CREATE INDEX memory_by_derived_origin
+    ON tatarus_memory.derived (origin_partition, origin_address);
+
+-- For an existing derived table, apply from here through the final REVOKE
+-- in one migration-owner transaction. Check the shape before unnesting:
+-- multidimensional arrays expand across every dimension and NULL addresses
+-- cannot acquire the partition lock or match a tombstone.
+CREATE OR REPLACE FUNCTION tatarus_memory.valid_lineage_addresses(
+    partitions bytea[], entries bytea[]
+) RETURNS boolean
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
+    SELECT CASE WHEN array_ndims(partitions) = 1 AND array_ndims(entries) = 1
+                AND cardinality(partitions) BETWEEN 1 AND 32
+                AND cardinality(entries) = cardinality(partitions)
+        THEN NOT EXISTS (
+            SELECT FROM unnest(partitions, entries) AS origin(partition_address, entry_address)
+            WHERE octet_length(origin.partition_address) IS DISTINCT FROM 32
+               OR octet_length(origin.entry_address) IS DISTINCT FROM 32
+        )
+        ELSE false END
+$$;
+REVOKE ALL ON FUNCTION tatarus_memory.valid_lineage_addresses(bytea[], bytea[]) FROM PUBLIC;
+
+-- Like put, plus lineage: locks every involved partition in sorted order
+-- (the same locks erasure preparation takes per target partition), refuses
+-- when the entry or any origin is tombstoned, and commits the entry and
+-- its lineage rows in one transaction. Returns 1 written, 0 already
+-- present, -1 refused.
+CREATE OR REPLACE FUNCTION tatarus_memory.put_with_lineage(
+    p_address bytea, p_partition bytea, p_key_id text, p_ciphertext bytea,
+    p_origin_partitions bytea[], p_origin_entries bytea[]
+) RETURNS integer
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE
+    inserted integer;
+    part bytea;
+BEGIN
+    IF p_ciphertext IS NULL OR octet_length(p_address) IS DISTINCT FROM 32
+       OR octet_length(p_partition) IS DISTINCT FROM 32
+       OR NOT tatarus_memory.valid_lineage_addresses(p_origin_partitions, p_origin_entries) THEN
+        RAISE EXCEPTION 'a derived write requires bounded lineage' USING ERRCODE = '22023';
+    END IF;
+    FOR part IN
+        SELECT DISTINCT locked FROM (
+            SELECT p_partition AS locked
+            UNION ALL SELECT unnest(p_origin_partitions)
+        ) AS partitions ORDER BY locked
+    LOOP
+        PERFORM tatarus_memory.lock_partition(part);
+    END LOOP;
+    IF EXISTS (SELECT FROM tatarus_memory.tombstone AS t
+        WHERE (t.partition_address = p_partition AND t.entry_address IN (p_address, '\x'::bytea))
+           OR EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
+                      WHERE t.partition_address = origin.partition_address
+                        AND t.entry_address IN (origin.entry_address, '\x'::bytea))) THEN
+        RETURN -1;
+    END IF;
+    INSERT INTO tatarus_memory.entry (address, partition_address, key_id, ciphertext)
+        VALUES (p_address, p_partition, p_key_id, p_ciphertext) ON CONFLICT DO NOTHING;
+    GET DIAGNOSTICS inserted = ROW_COUNT;
+    IF inserted = 1 THEN
+        INSERT INTO tatarus_memory.derived (address, partition_address, origin_partition, origin_address)
+            SELECT p_address, p_partition, origin.partition_address, origin.entry_address
+            FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
+            ON CONFLICT DO NOTHING;
+    END IF;
+    RETURN inserted;
+END;
+$$;
+
+-- Like promote, plus the destination's full lineage (the source and its
+-- own origins), checked against tombstones and committed atomically.
+CREATE OR REPLACE FUNCTION tatarus_memory.promote_with_lineage(
+    p_tenant text, p_owner text,
+    p_source_partition bytea, p_source bytea, p_source_key text, p_source_ciphertext bytea,
+    p_destination_partition bytea, p_destination bytea, p_destination_key text,
+    p_destination_ciphertext bytea, p_valid_until bigint,
+    p_origin_partitions bytea[], p_origin_entries bytea[]
+) RETURNS integer
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE
+    inserted integer;
+    part bytea;
+BEGIN
+    IF octet_length(p_source_partition) IS DISTINCT FROM 32 OR
+       octet_length(p_destination_partition) IS DISTINCT FROM 32 OR
+       octet_length(p_source) IS DISTINCT FROM 32 OR octet_length(p_destination) IS DISTINCT FROM 32 OR
+       p_source_partition = p_destination_partition OR p_source = p_destination OR
+       p_source_ciphertext IS NULL OR p_destination_ciphertext IS NULL OR
+       p_tenant IS NULL OR p_owner IS NULL OR p_valid_until IS NULL OR
+       NOT tatarus_memory.valid_lineage_addresses(p_origin_partitions, p_origin_entries) THEN
+        RETURN -1;
+    END IF;
+
+    PERFORM tatarus_memory.lock_subject(p_tenant, p_owner);
+    FOR part IN
+        SELECT DISTINCT locked FROM (
+            SELECT p_source_partition AS locked
+            UNION ALL SELECT p_destination_partition
+            UNION ALL SELECT unnest(p_origin_partitions)
+        ) AS partitions ORDER BY locked
+    LOOP
+        PERFORM tatarus_memory.lock_partition(part);
+    END LOOP;
+
+    IF p_valid_until <= floor(extract(epoch FROM clock_timestamp()) * 1000) OR
+       NOT EXISTS (SELECT FROM tatarus_memory.entry
+           WHERE address = p_source AND partition_address = p_source_partition
+             AND key_id = p_source_key AND ciphertext = p_source_ciphertext
+             AND promoted_from_entry IS NULL) OR
+       EXISTS (SELECT FROM tatarus_memory.tombstone AS t
+           WHERE ((t.partition_address = p_source_partition
+                   AND t.entry_address IN (p_source, '\x'::bytea))
+               OR (t.partition_address = p_destination_partition
+                   AND t.entry_address IN (p_destination, '\x'::bytea))
+               OR EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
+                          WHERE t.partition_address = origin.partition_address
+                            AND t.entry_address IN (origin.entry_address, '\x'::bytea)))) THEN
+        RETURN -1;
+    END IF;
+
+    INSERT INTO tatarus_memory.entry
+        (address, partition_address, key_id, ciphertext, promoted_from_partition, promoted_from_entry)
+    VALUES (p_destination, p_destination_partition, p_destination_key, p_destination_ciphertext,
+            p_source_partition, p_source)
+    ON CONFLICT DO NOTHING;
+    GET DIAGNOSTICS inserted = ROW_COUNT;
+    IF inserted = 1 THEN
+        INSERT INTO tatarus_memory.derived (address, partition_address, origin_partition, origin_address)
+            SELECT p_destination, p_destination_partition, origin.partition_address, origin.entry_address
+            FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
+            ON CONFLICT DO NOTHING;
+    END IF;
+    RETURN inserted;
+END;
+$$;
+
+REVOKE ALL ON TABLE tatarus_memory.derived FROM PUBLIC;
+REVOKE ALL ON FUNCTION tatarus_memory.put_with_lineage(bytea, bytea, text, bytea, bytea[], bytea[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION tatarus_memory.promote_with_lineage(text, text, bytea, bytea, text, bytea, bytea, bytea, text, bytea, bigint, bytea[], bytea[]) FROM PUBLIC;

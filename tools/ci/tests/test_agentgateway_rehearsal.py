@@ -28,6 +28,9 @@ class ForkRehearsal(unittest.TestCase):
             "GIT_COMMITTER_NAME": "Test",
             "GIT_COMMITTER_EMAIL": "test@example.invalid",
         }
+        # A developer or Actions token must not change the offline rehearsal.
+        self.env.pop("FORK_FETCH_TOKEN", None)
+        self.env.pop("GITHUB_TOKEN", None)
         self.upstream = self.root / "upstream"
         self.fork = self.root / "fork"
         self.git(self.root, "init", "-q", str(self.upstream))
@@ -78,6 +81,36 @@ class ForkRehearsal(unittest.TestCase):
         )
         return subprocess.run(["bash", str(self.tools / "agentgateway" / "rehearse.sh"),
                                str(self.root / "result"), mode], env=self.env, text=True, capture_output=True)
+
+    def test_a_fetch_token_is_not_written_into_the_candidate_checkout(self):
+        for name in ("FORK_FETCH_TOKEN", "GITHUB_TOKEN"):
+            with self.subTest(name=name):
+                shutil.rmtree(self.root / "result", ignore_errors=True)
+                token = "not-a-real-token"
+                self.env.pop("FORK_FETCH_TOKEN", None)
+                self.env.pop("GITHUB_TOKEN", None)
+                self.env[name] = token
+                result = self.rehearse()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(token, result.stdout)
+                self.assertNotIn(token, result.stderr)
+                config = (self.root / "result" / ".git" / "config").read_text(encoding="utf-8")
+                self.assertNotIn(token, config)
+                self.assertNotIn("extraheader", config)
+
+    def test_an_unreadable_fork_remote_falls_back_to_the_upstream_repository(self):
+        fork_head = self.git(self.fork, "rev-parse", "HEAD")
+        self.git(self.upstream, "fetch", "--no-tags", str(self.fork), fork_head)
+        config = Path(self.env["GIT_CONFIG_GLOBAL"])
+        kept = [
+            line for line in config.read_text(encoding="utf-8").splitlines(keepends=True)
+            if "aisecnomad/agentgateway" not in line
+        ]
+        config.write_text("".join(kept), encoding="utf-8")
+        result = self.rehearse()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("fetching it from https://github.com/agentgateway/agentgateway.git", result.stderr)
+        self.assertEqual((self.root / "result" / "control").read_text(), "corrected\n")
 
     def test_source_tree_is_replayed_and_both_remote_heads_are_preserved(self):
         fork_head = self.git(self.fork, "rev-parse", "HEAD")

@@ -19,7 +19,7 @@
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
-use tatarus_core::{Reason, Refusal, RouteId, Stage, TraceId};
+use tatarus_core::{Reason, Refusal, ResourceUri, RouteId, Stage, TraceId};
 use tatarus_crypto::random::random_array;
 use tatarus_envoy::config::{ExtProcBodyMode, StreamSettings};
 use tatarus_envoy::{
@@ -188,6 +188,31 @@ pub(crate) fn run_call<G: Gateway>(
     };
 
     let mut parts: CallParts<G> = gateway.begin(&route, input.peer.as_ref());
+    // The resource is the one the forward is bound to, not the audience admission
+    // was given. [`Target::unknown`] has no audience, and a gateway can leave it
+    // unset while still holding a binding: skipping the check then would forward
+    // a GET, or a different path, as the call the gates are about to admit.
+    // No binding forwards nothing, and is refused here, before a reservation.
+    match forward_gate(
+        &input.headers,
+        parts.binding.as_ref().map(|binding| &binding.audience),
+    ) {
+        ForwardGate::Proceed => {}
+        ForwardGate::WrongPath => {
+            deny(
+                check_reply,
+                refusal(Reason::RouteForbidden, Stage::Validate, Some(trace_id)),
+            );
+            return;
+        }
+        ForwardGate::NoBinding => {
+            deny(
+                check_reply,
+                refusal(Reason::PolicyError, Stage::Validate, Some(trace_id)),
+            );
+            return;
+        }
+    }
     let call = Call {
         trace_id: trace_id.clone(),
         route,
@@ -631,6 +656,55 @@ pub(crate) fn header_value(headers: &[(String, Vec<u8>)], name: &str) -> Option<
         .map(|(_, v)| v.clone())
 }
 
+/// How the path check ends when the forwarding resource may be absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForwardGate {
+    /// A `POST` to the bound resource path.
+    Proceed,
+    /// A binding exists and this request is not a `POST` to its path.
+    WrongPath,
+    /// Nothing to forward to. The check fails closed instead of being skipped.
+    NoBinding,
+}
+
+/// The path check for one `Check`.
+///
+/// `resource` is the forwarding binding's audience. `None` — including when
+/// admission's [`tatarus_pep::Target`] has no audience — refuses the call.
+/// It is not treated as "no path to compare, so allow".
+pub(crate) fn forward_gate(
+    headers: &[(String, Vec<u8>)],
+    resource: Option<&ResourceUri>,
+) -> ForwardGate {
+    match resource {
+        None => ForwardGate::NoBinding,
+        Some(resource) if addresses(headers, resource) => ForwardGate::Proceed,
+        Some(_) => ForwardGate::WrongPath,
+    }
+}
+
+/// Whether the request is the one kind a governed route forwards: a `POST`
+/// to the path of the backend's resource, with no query.
+///
+/// Gates 4 to 6 govern the body and nothing else, and Envoy forwards the
+/// method and path as the caller sent them. Without this check a caller
+/// allowed one tool could send that tool's body to any other path the Envoy
+/// route matches, or with a query the backend acts on, and the decision,
+/// the token and the receipt would all describe a call that was not the one
+/// made. The comparison is on bytes: [`ResourceUri`] has one spelling, so a
+/// percent-encoded, differently cased or slash-terminated path is another
+/// path and is refused, not normalised.
+fn addresses(headers: &[(String, Vec<u8>)], resource: &ResourceUri) -> bool {
+    let only = |name: &str| {
+        let mut values = headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v);
+        match (values.next(), values.next()) {
+            (Some(value), None) => Some(value.as_slice()),
+            _ => None,
+        }
+    };
+    only(":method") == Some(b"POST".as_slice()) && only(":path") == Some(resource.path().as_bytes())
+}
+
 /// The bearer token in `authorization`, if the header is present and well
 /// formed. `Ok(None)` when there is no header; `Err` when there is one
 /// that is not `Bearer <token>`, which gate 2 would read as no token and
@@ -661,6 +735,85 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), v.as_bytes().to_vec()))
             .collect()
+    }
+
+    #[test]
+    fn a_missing_forwarding_audience_fails_closed() {
+        let resource = ResourceUri::parse("https://payments.tools.corp.example/mcp").unwrap();
+        let post = headers(&[(":method", "POST"), (":path", "/mcp")]);
+        // Admission can name no audience (`Target::unknown`) while the route
+        // still has a forwarding binding. The check uses the binding.
+        assert!(tatarus_pep::Target::unknown().audience.is_none());
+        assert_eq!(
+            forward_gate(&post, Some(&resource)),
+            ForwardGate::Proceed,
+            "a binding is checked even when admission named no audience"
+        );
+        // No binding at all is a refusal, not a skipped check. A POST to a
+        // plausible path does not get through.
+        assert_eq!(forward_gate(&post, None), ForwardGate::NoBinding);
+        assert_eq!(
+            forward_gate(&headers(&[(":method", "GET"), (":path", "/mcp")]), None),
+            ForwardGate::NoBinding
+        );
+        assert_eq!(
+            forward_gate(
+                &headers(&[(":method", "POST"), (":path", "/admin")]),
+                Some(&resource)
+            ),
+            ForwardGate::WrongPath
+        );
+        assert_eq!(
+            forward_gate(
+                &headers(&[(":method", "GET"), (":path", "/mcp")]),
+                Some(&resource)
+            ),
+            ForwardGate::WrongPath
+        );
+    }
+
+    #[test]
+    fn a_governed_request_is_a_post_to_the_resource_path_and_nothing_else() {
+        let resource = ResourceUri::parse("https://payments.tools.corp.example/mcp").unwrap();
+        let to = |method: &str, path: &str| headers(&[(":method", method), (":path", path)]);
+        assert!(addresses(&to("POST", "/mcp"), &resource));
+        for (method, path) in [
+            ("GET", "/mcp"),
+            ("DELETE", "/mcp"),
+            ("post", "/mcp"),
+            ("POST", "/admin"),
+            ("POST", "/mcp/"),
+            ("POST", "/mcp/admin"),
+            ("POST", "/MCP"),
+            ("POST", "/%6dcp"),
+            ("POST", "/mcp?force=true"),
+            ("POST", "/mcp?"),
+            ("POST", "/mcp#x"),
+            ("POST", "/mcp;v=1"),
+            ("POST", "//mcp"),
+            ("POST", "/./mcp"),
+            ("POST", "mcp"),
+            ("POST", ""),
+            ("POST", "https://payments.tools.corp.example/mcp"),
+        ] {
+            assert!(!addresses(&to(method, path), &resource), "{method} {path}");
+        }
+        // A pseudo-header that is absent or repeated names no single request.
+        assert!(!addresses(&headers(&[(":method", "POST")]), &resource));
+        assert!(!addresses(&headers(&[(":path", "/mcp")]), &resource));
+        assert!(!addresses(
+            &headers(&[(":method", "POST"), (":path", "/mcp"), (":path", "/admin")]),
+            &resource
+        ));
+        assert!(!addresses(
+            &headers(&[(":method", "GET"), (":method", "POST"), (":path", "/mcp")]),
+            &resource
+        ));
+        // A resource with no path is addressed at the root.
+        let root = ResourceUri::parse("https://tokens.dev.example").unwrap();
+        assert!(addresses(&to("POST", "/"), &root));
+        assert!(!addresses(&to("POST", "/mcp"), &root));
+        assert!(!addresses(&to("POST", ""), &root));
     }
 
     #[test]
