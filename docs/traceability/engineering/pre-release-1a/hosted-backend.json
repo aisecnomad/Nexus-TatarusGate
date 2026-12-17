@@ -1,0 +1,35 @@
+{
+  "exercise": "acknowledged-note-backend-replacement",
+  "release_authorized": false,
+  "binary_sha256": "aae45c115424f88350c7a72eb38a4a5b32e27dbb10354bae07751c381a5f33ce",
+  "environment": "kubernetes",
+  "context": "kind-tatarus-review-50074030771-1",
+  "namespace_uid": "531289f6-27cd-425d-a324-e289f67c42fc",
+  "claim_uid": "cde88de1-29d6-414d-aa99-d0a2e6bce2db",
+  "reads": [
+    {
+      "instance_uid": "28a6c4ef-d982-4fba-8f8e-d3f7205428a5",
+      "image_id": "docker.io/library/import-2026-12-17@sha256:632a96d5a9ba00e3b80c0ae7314ef3d77fbe7016c0500008d3fae509349d1a2a",
+      "volume_name": "pvc-cde88de1-29d6-414d-aa99-d0a2e6bce2db",
+      "http_status": 200,
+      "backend_uid": 10001,
+      "note_count": 1,
+      "note_id": 1,
+      "replayed": false,
+      "record_sha256": "d26d010fa943c73161d6159ecef74dd02e8099ad331036871e77014ffbcd353f",
+      "commit_sha256": "30bad8e1d27233c6b794a277bd44322b691754df9757a88fa2b22509e043dc29"
+    },
+    {
+      "instance_uid": "349d8300-b4df-415a-b734-3dc2215c6984",
+      "image_id": "docker.io/library/import-2026-12-17@sha256:632a96d5a9ba00e3b80c0ae7314ef3d77fbe7016c0500008d3fae509349d1a2a",
+      "volume_name": "pvc-cde88de1-29d6-414d-aa99-d0a2e6bce2db",
+      "http_status": 200,
+      "backend_uid": 10001,
+      "note_count": 1,
+      "note_id": 1,
+      "replayed": true,
+      "record_sha256": "d26d010fa943c73161d6159ecef74dd02e8099ad331036871e77014ffbcd353f",
+      "commit_sha256": "30bad8e1d27233c6b794a277bd44322b691754df9757a88fa2b22509e043dc29"
+    }
+  ]
+}

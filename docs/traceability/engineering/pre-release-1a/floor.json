@@ -1,0 +1,76 @@
+{
+  "schema": "tatarus.engineering-floor-verification.v1",
+  "measured_at_utc": "2026-12-17T14:15:19.447568+00:00",
+  "scope": "Local preflight on final operator-provided engineering inputs. No mounted configuration claimed without an independent live comparison.",
+  "binary_source_commit": "f935081e28c9c4a11650d9e62d6899223fa6d33e",
+  "verifier": {
+    "file": "tatarusctl",
+    "sha256": "534510cb8e32f094b6b875f15efe0290f687ffb2f244c1cbd923461c8d993621",
+    "exit_code": 0,
+    "platform_bundle_version": 1,
+    "is_rollback": false,
+    "verified_distinct_signers": 2,
+    "command": "tatarusctl policy verify --trust-roots \"$CONFIG/trust-roots.json\" --trust-roots-digest \"$PIN\" --bundle \"$CONFIG/policy-bundle.json\""
+  },
+  "inputs": {
+    "roots_sha256": "880d43d13f7786e7335deef48341be341c2e89e81e797acc8fc975a664c18ad6",
+    "dsse_envelope_sha256": "5346c09de8d51e27886cfdf2ba67fc153d391ba6507e771530cd8487e1263a76",
+    "signed_payload_sha256": "91f03a394ca56aa18e3113533cc039064ba22828cc99a2e550f27d484b35c96d",
+    "cedar_source": "crates/tatarus-policy/floor/release-1a.cedar",
+    "cedar_bytes": 4641,
+    "cedar_sha256": "c5eb7366d750844d19b2d18d22ccdd179cb33c1c3b57aeaf7f3061ee4ad72e7a",
+    "signed_floor_matches_source_byte_for_byte": true
+  },
+  "fixture_signing": {
+    "entry_point": "tatarus_pap::sign_platform_bundle",
+    "previous_floor": null,
+    "recorded_corpus_count": 0,
+    "kind": "initial signing using engineering identities"
+  },
+  "qualification": {
+    "RC-8": "unqualified",
+    "release_authorized": false,
+    "limits": [
+      "The native CLI verifies bundle signatures and loads Cedar. It has no publication command.",
+      "The initial fixture signature used no previous floor or recorded corpus.",
+      "Verifier success alone supplies no observed deployed publication counts for unchanged, weaker_probe, weaker_corpus, or weaker_structure.",
+      "The test identities and this evidence do not grant release authority."
+    ]
+  },
+  "publication_rehearsal": {
+    "boundary": "Fresh, in-memory evaluation keys outside the cluster. No representative recorded production corpus, publication endpoint, cluster rollout or real signers.",
+    "production_entry_point": "tatarus_pap::sign_platform_bundle",
+    "harness_source_sha256": "37848ec4a379727f2da0afafb781ee28ed6099cbced889418ba0a01a9dee0bd6",
+    "observation": {
+      "source_envelope_sha256": "5346c09de8d51e27886cfdf2ba67fc153d391ba6507e771530cd8487e1263a76",
+      "verified_source_signers": 2,
+      "verified_source_registry_sha256": "c8195e4a6b489439071f27ad130128890a3f492a97001120b14ec5e531942c91",
+      "source_registry_schema_matches_signed_policy": true,
+      "floor_sha256": "c5eb7366d750844d19b2d18d22ccdd179cb33c1c3b57aeaf7f3061ee4ad72e7a",
+      "source_version": 1,
+      "test_version": 2,
+      "unchanged_over_previous_publication": true,
+      "published_to_deployment": false,
+      "test_signer_custody": "isolated ephemeral evaluation keys",
+      "test_signers": 2,
+      "recorded_corpus_count": 0,
+      "verified_team_count": 1,
+      "floor_monotonicity_proved": true,
+      "team_confinement_proved": true,
+      "non_skippable_forbids_proved": true
+    }
+  },
+  "existing_regressions": {
+    "command": "cargo test --offline --locked -p tatarus-pap --test shipped_floor_proofs --test proofs_and_lint",
+    "shipped_floor_proofs": {
+      "passed": 3,
+      "failed": 0
+    },
+    "proofs_and_lint": {
+      "passed": 11,
+      "failed": 0
+    },
+    "uses": "Repository test fixtures. The unchanged-floor regression compares the shipped Cedar against itself with two synthetic corpus entries. The suites also exercise refusals, separately from any deployed publisher."
+  },
+  "distribution_packaging_commit": "478dec9a5aec37bb781ae3b5cc601a5853275d17"
+}

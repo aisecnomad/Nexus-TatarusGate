@@ -1,0 +1,16 @@
+{
+  "schema": "tatarus.engineering-floor-publication.v1",
+  "scope": "floor-only offline engineering verification",
+  "roots_sha256": "e1b30728306c5137854f085dc012842ce68febf292fd3c50714bb5ae74ffa004",
+  "bundle_sha256": "1705c771f06da4a3527149bec894284f13e8d55571e76f279d019b2970ac2fe7",
+  "as_of_ms": 1797517624805,
+  "expires_at_ms": 1800109624805,
+  "floor_sha256": "c5eb7366d750844d19b2d18d22ccdd179cb33c1c3b57aeaf7f3061ee4ad72e7a",
+  "floor_bytes": 4641,
+  "trust_domain": "floor-verification.invalid",
+  "custody": "evaluation",
+  "team_bundle_count": 0,
+  "floor_exception_count": 0,
+  "signature_count": 2,
+  "release_authorized": false
+}

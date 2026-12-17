@@ -1,0 +1,29 @@
+{
+  "artifact_sha256": {
+    "nexus-tatarusgate-0.1.0-pre.1a.1-linux-amd64.tar.gz": "bf7c2f35edc5c1312078f84111718ee33446be2f9351d29a7bc992aa5e431121",
+    "nexus-tatarusgate_0.1.0~pre.1a.1_amd64.deb": "0468a37fad44711e992eefa66b320727fc6d5ff89ecd3ac60b6f648fc7fd045c"
+  },
+  "assets_equal_in_both_packages": {
+    "LICENSE": "89ecb20cdd5112873525389774b3df78d46025828ca6608e5e52ab9438285f02",
+    "THIRD-PARTY-NOTICES.txt": "b0239aab1adbbd36ab721eeab0d1ae8b6fd1229919beeed1d1d077b3983380f4",
+    "share/tatarusgate/policy/release-1a.cedar": "c5eb7366d750844d19b2d18d22ccdd179cb33c1c3b57aeaf7f3061ee4ad72e7a"
+  },
+  "base": "docker.io/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+  "dpkg_path_include": "/usr/share/doc/nexus-tatarusgate/*",
+  "help_passes": 10,
+  "inputs_equal_in_both_packages": {
+    "tatarus-connector": "5246fe1bcad997a0c90bf78af2739c666a6036462919fed0cd3b6987944ef8be",
+    "tatarus-extproc-server": "06031315a71ef8c39c27e89484ee6a2800f76c33e8666f01691c3499e6a8771c",
+    "tatarus-tokend": "c510918987da55a132d14230d3ff8182834bbca2a2ff09a3f6c09e2818877960",
+    "tatarus-wald": "79bba07ae0f62436995c4aaf0c1ad05a90d9ad9f85dbb302a1eec9f3196b76cc",
+    "tatarusctl": "534510cb8e32f094b6b875f15efe0290f687ffb2f244c1cbd923461c8d993621"
+  },
+  "libc": [
+    "glibc",
+    "2.41"
+  ],
+  "network": "none",
+  "package_state": "install ok installed 0.1.0~pre.1a.1 amd64",
+  "rebuild_byte_identical": true,
+  "runtime_dependencies": "libc6 (>= 2.38), libgcc-s1 (>= 4.2)"
+}

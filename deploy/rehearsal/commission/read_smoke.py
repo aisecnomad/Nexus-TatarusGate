@@ -1,0 +1,102 @@
+"""Mint one engineering root and request one seeded record over mutually authenticated TLS."""
+
+import argparse
+import hashlib
+import http.client
+import json
+from pathlib import Path
+import ssl
+import time
+
+
+TOKEN_SERVICE = "spiffe://drill.example/ns/tatarus-system/sa/token-service"
+GATEWAY = "spiffe://drill.example/ns/gateway/sa/envoy"
+MAX_RESPONSE_BYTES = 262_144
+
+
+def request(host, port, identity, peer, path, body=None, headers=None):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(str(identity / "ca.crt"))
+    context.load_cert_chain(str(identity / "tls.crt"), str(identity / "tls.key"))
+    # The workload SVID names the server by URI. Verify its CA chain during
+    # TLS, then check its exact URI before sending any HTTP data.
+    context.check_hostname = False
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.set_alpn_protocols(["http/1.1"])
+    connection = http.client.HTTPSConnection(host, port, context=context, timeout=10)
+    try:
+        connection.connect()
+        names = connection.sock.getpeercert().get("subjectAltName", ())
+        if [value for kind, value in names if kind == "URI"] != [peer]:
+            raise ValueError("unexpected workload identity")
+        content = None if body is None else json.dumps(body, separators=(",", ":")).encode()
+        method = "GET" if body is None else "POST"
+        connection.request(method, path, content, {"content-type": "application/json", **(headers or {})})
+        response = connection.getresponse()
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError("response size limit")
+        return response.status, json.loads(raw)
+    finally:
+        connection.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--secrets", type=Path, required=True, help="Directory with edge/ and agent/ SVIDs")
+    parser.add_argument("--token-host", required=True)
+    parser.add_argument("--gateway-host", help="Gateway listener for a read")
+    parser.add_argument("--token-port", type=int, default=8443)
+    parser.add_argument("--gateway-port", type=int, default=8443)
+    parser.add_argument("--pod-uid", help="Pod UID in the agent SVID")
+    parser.add_argument("--record", default="sample-1")
+    parser.add_argument("--keys", action="store_true", help="Return only the public working certificates")
+    args = parser.parse_args()
+    edge, agent = args.secrets / "edge", args.secrets / "agent"
+    if args.keys:
+        status, response = request(args.token_host, args.token_port, edge, TOKEN_SERVICE, "/v1/token/keys")
+        if status != 200 or not response.get("certificates"):
+            raise ValueError("working certificate retrieval failed")
+        print(json.dumps(response["certificates"], sort_keys=True, separators=(",", ":")))
+        return
+    if not args.pod_uid or not args.gateway_host:
+        parser.error("a read requires --pod-uid and --gateway-host")
+    thumbprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert((agent / "tls.crt").read_text())).hexdigest()
+    root = {
+        "client_id": "edge-web",
+        "sub": "spiffe://drill.example/ns/finance/sa/scheduler",
+        "session_ends_at": time.time_ns() // 1_000_000 + 900_000,
+        "entry_agent": "refund-agent",
+        "audience": "refund-agent",
+        "agent_pod_uid": args.pod_uid,
+        "agent_cnf": {"x5t_s256": thumbprint},
+        "scope": ["a2a:invoke"],
+        "requested_hops": 2,
+    }
+    status, response = request(args.token_host, args.token_port, edge, TOKEN_SERVICE, "/v1/token/root", root)
+    if status != 200:
+        print(json.dumps({"root_status": status, "reason": response.get("reason"), "stage": response.get("stage")}))
+        raise SystemExit(1)
+    call = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "get_record", "arguments": {"record_id": args.record}},
+    }
+    headers = {
+        "authorization": "Bearer " + response["access_token"],
+        "mcp-protocol-version": "2025-11-25",
+        "mcp-session-id": "sess-0001",
+        "accept": "application/json, text/event-stream",
+        "host": "records.internal",
+    }
+    status, response = request(args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp", call, headers)
+    matched = response.get("result", {}).get("structuredContent", {}).get("id") == args.record
+    print(json.dumps({"root_status": 200, "gateway_status": status, "record_id_matched": matched,
+                      "reason": response.get("reason"), "stage": response.get("stage")}))
+    if status != 200 or not matched:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

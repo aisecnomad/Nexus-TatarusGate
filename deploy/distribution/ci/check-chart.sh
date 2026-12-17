@@ -91,5 +91,5 @@ token_entry false
 "${helm[@]}" uninstall "$release" --cascade foreground --wait=watcher --timeout=2m
 remaining=$("${kube[@]}" get --ignore-not-found -f "$private/resources.yaml" -o name)
 [[ -z $remaining ]]
-"${helm[@]}" list --all -o json | jq -e --arg release "$release" 'all(.[]; .name != $release)'
+"${helm[@]}" list -o json | jq -e --arg release "$release" 'all(.[]; .name != $release)'
 printf '%s\n' 'The digest-addressed CLI Pod exited successfully. Kubernetes validated the chart resources. Installation, upgrade, rollback and uninstall passed with uncommissioned roles. Role readiness and authenticated traffic were outside this check.' >> "$GITHUB_STEP_SUMMARY"

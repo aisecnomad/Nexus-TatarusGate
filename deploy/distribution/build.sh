@@ -45,6 +45,12 @@ python3 -I deploy/distribution/notices.py --output "$stage/input/THIRD-PARTY-NOT
 python3 -I deploy/distribution/build-packages.py --bin-dir "$stage/input" \
     --output-dir "$stage/out" --source-commit "$SOURCE_COMMIT"
 bash deploy/distribution/build-image.sh "$stage/input" "$stage/out"
+python3 -I deploy/distribution/build-floor.py --verifier "$stage/out/bin/tatarusctl" \
+    --output "$stage/out/tatarusgate-0.1.0-pre.1a.1-engineering-floor.tar.gz"
+tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --mode=0644 \
+    -cf - crates/tatarus-extproc-server/examples/commission_fixture.rs \
+    deploy/rehearsal/commission/README.md deploy/rehearsal/commission/read_smoke.py \
+    | gzip -n > "$stage/out/engineering-fixture-source.tar.gz"
 chart=deploy/helm/tatarusgate
 "$helm" lint --strict "$chart" -f "$chart/ci/render-values.yaml"
 "$helm" package "$chart" --destination "$stage/out"
