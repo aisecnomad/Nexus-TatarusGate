@@ -214,6 +214,17 @@ pub struct Provenance {
 }
 
 impl Provenance {
+    // Older promoted records predate derived_from but still authenticate
+    // their exact scratchpad source. Preserve it on every later derivation.
+    fn origins(&self) -> Option<&[EntryKey]> {
+        let lineage = match (&self.promotion, self.derived_from.as_slice()) {
+            (Some(promotion), []) => std::slice::from_ref(&promotion.source),
+            (Some(promotion), origins) if !origins.contains(&promotion.source) => return None,
+            (_, origins) => origins,
+        };
+        lineage_valid(&self.key, lineage).then_some(lineage)
+    }
+
     fn same_operation(&self, other: &Self) -> bool {
         self.key == other.key
             && self.writer == other.writer

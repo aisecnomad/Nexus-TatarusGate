@@ -114,7 +114,7 @@ async fn erasure_session(
         GRANT SELECT ON tatarus_memory.entry, tatarus_memory.erasure, tatarus_memory.legal_hold, tatarus_memory.derived TO tatarus_eraser;
         GRANT UPDATE (ciphertext) ON tatarus_memory.entry TO tatarus_eraser;
         GRANT INSERT, UPDATE (completed) ON tatarus_memory.erasure TO tatarus_eraser;
-        GRANT INSERT ON tatarus_memory.tombstone TO tatarus_eraser;
+        GRANT SELECT, INSERT ON tatarus_memory.tombstone TO tatarus_eraser;
         GRANT EXECUTE ON FUNCTION tatarus_memory.lock_subject(text, text), tatarus_memory.lock_partition(bytea) TO tatarus_eraser");
     connect_eraser(source, server, db).await
 }
@@ -624,8 +624,8 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
             "SELECT count(*) FROM tatarus_memory.entry WHERE ciphertext IS NOT NULL"
         )
         .trim(),
-        "2",
-        "the late legal hold must preserve both intact ciphertexts"
+        "4",
+        "the late legal hold must preserve the intact, expiry, facade and later write ciphertexts"
     );
     holds::complete_lift(&db, &owner, 3);
     assert_eq!(
@@ -640,7 +640,8 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         .trim(),
         "0"
     );
-    record.provenance.key.id = OperationId::from_random([10; 16]);
+    // A fresh ID distinguishes partition erasure from a duplicate-key refusal.
+    record.provenance.key.id = OperationId::from_random([13; 16]);
     assert!(writer.insert(&record).await.is_err());
 
     // Derived lineage: erasing an origin hides and deletes its derived

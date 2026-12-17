@@ -762,6 +762,63 @@ fn erase_writes(rig: &Rig, partition: Partition, ids: &[EntryKey]) {
 }
 
 #[tokio::test]
+async fn pre_lineage_promotion_carries_the_scratchpad_source_into_later_copies() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let session = rig.session();
+    let mut scratchpad = derived_key(&rig, 13);
+    scratchpad.partition.trust = PartitionTrust::Scratchpad;
+    let promoted = rig.key.clone();
+    let copy = derived_key(&rig, 14);
+    guard
+        .write(&session, promoted.clone(), source(), "Reviewed note")
+        .await
+        .unwrap();
+    // Model the authenticated promotion metadata present before derived_from existed.
+    {
+        let mut records = rig.store.records.lock().unwrap();
+        let saved = &mut records.get_mut(&promoted).unwrap().provenance;
+        assert!(saved.derived_from.is_empty());
+        saved.promotion = Some(tatarus_memory::PromotionProvenance {
+            source: scratchpad.clone(),
+            source_revision: sha256(b"revision"),
+            ticket: tatarus_core::TicketId::from_random([1; 16]),
+            approval_digest: sha256(b"approval"),
+            approver: UserHandle::from_bytes([7; 8]),
+        });
+    }
+    let provenance = guard
+        .write_derived(
+            &session,
+            copy.clone(),
+            source(),
+            "Copy",
+            std::slice::from_ref(&promoted),
+        )
+        .await
+        .unwrap();
+    assert!(provenance.derived_from.contains(&scratchpad));
+    assert!(provenance.derived_from.contains(&promoted));
+    erase_writes(&rig, scratchpad.partition.clone(), &[scratchpad]);
+    assert!(matches!(
+        guard.read(&session, &promoted).await,
+        Err(Error::Hidden)
+    ));
+    assert!(matches!(
+        guard.read(&session, &copy).await,
+        Err(Error::Hidden)
+    ));
+    assert!(
+        guard
+            .read_search(&session, &[promoted, copy])
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn derived_record_of_erased_write_is_hidden_on_read_and_search() {
     let rig = Rig::new();
     let guard = rig.guard();

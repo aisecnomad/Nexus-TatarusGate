@@ -143,12 +143,12 @@ cross-tenant derivation is refused rather than recorded, because one store's
 journal cannot speak for another's tombstones. Records sealed before lineage
 existed decode with empty lineage and rely on the tombstone and
 promotion-lineage checks only; inventory them before claiming derived-record
-coverage for a pre-existing database. The erasure role also needs `SELECT`
-on `derived`.
+coverage for a pre-existing database.
+
 The hold procedure shares a subject lock with the eraser. A hold that
 commits first suspends deletion until the last matching case closes. The dedicated
-mTLS erasure role needs `USAGE` on the schema, `SELECT` on `entry`, `erasure`
-and `legal_hold`, `INSERT` on `erasure` and `tombstone`, and column-level
+mTLS erasure role needs `USAGE` on the schema, `SELECT` on `entry`, `erasure`,
+`legal_hold`, `tombstone` and `derived`, `INSERT` on `erasure` and `tombstone`, and column-level
 `UPDATE` on `entry.ciphertext` and `erasure.completed`. Grant `EXECUTE` on
 `lock_subject` and `lock_partition` to that role. Completion reads storage
 directly and retains the tombstones. Multi-provider deletion, key destruction

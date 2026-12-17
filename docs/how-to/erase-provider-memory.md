@@ -24,8 +24,9 @@ adapters operate on one reviewed plan. Native-only deletion using
    Apply [erasure-custody.sql](../../crates/tatarus-memory/sql/erasure-custody.sql)
    once as the migration owner during a write maintenance window. The
    migration indexes all native key IDs, including those on wiped rows.
-   Give the existing dedicated eraser role
-   `SELECT` on `tatarus_memory.tombstone` and `tatarus_memory.derived` (derived copies are deleted and read back with their origins) and `SELECT, INSERT` on
+   Verify that the native eraser already has `SELECT` on
+   `tatarus_memory.tombstone` and `tatarus_memory.derived` before connecting.
+   Give that role `SELECT, INSERT` on
    `tatarus_memory.retirement`. Keep hold administration separate. Deny the
    eraser permission to edit or remove retirement evidence.
 3. Build `CustodyPlan` from the trusted subject index and key inventory.

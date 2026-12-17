@@ -50,6 +50,8 @@ impl PostgresErasure {
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_reviewer', 'INSERT,UPDATE')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE')
+            AND has_table_privilege(current_user, 'tatarus_memory.tombstone', 'SELECT')
+            AND has_table_privilege(current_user, 'tatarus_memory.derived', 'SELECT')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.tombstone', 'UPDATE,DELETE,TRUNCATE')
             FROM pg_catalog.pg_stat_ssl JOIN pg_catalog.pg_roles ON rolname = current_user
             WHERE pid = pg_catalog.pg_backend_pid()";

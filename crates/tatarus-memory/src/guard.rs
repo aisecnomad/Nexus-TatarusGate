@@ -258,14 +258,11 @@ impl<'a, S: Store, E: Enforcement, J: ErasureCheck> Guard<'a, S, E, J> {
         if !provenance_current(&source.provenance, now) {
             return Err(Error::Hidden);
         }
-        if self
-            .erasure
-            .blocks(request.source, &source.provenance.derived_from)
-            .await?
-        {
+        let origins = source.provenance.origins().ok_or(Error::Hidden)?;
+        if self.erasure.blocks(request.source, origins).await? {
             return Err(Error::Hidden);
         }
-        let mut derived_from = source.provenance.derived_from.clone();
+        let mut derived_from = origins.to_vec();
         derived_from.push(request.source.clone());
         derived_from.sort();
         derived_from.dedup();
@@ -345,8 +342,8 @@ impl<'a, S: Store, E: Enforcement, J: ErasureCheck> Guard<'a, S, E, J> {
                 return Err(Error::Denied);
             }
             let record = self.store.get(origin).await?.ok_or(Error::Denied)?;
+            let origins = record.provenance.origins().ok_or(Error::Denied)?;
             if &record.provenance.key != origin
-                || !lineage_valid(origin, &record.provenance.derived_from)
                 || !provenance_current(&record.provenance, self.clock.now())
                 // A curated copy of scratchpad content is a promotion and
                 // needs its signed approval; derivation must not bypass it.
@@ -356,15 +353,11 @@ impl<'a, S: Store, E: Enforcement, J: ErasureCheck> Guard<'a, S, E, J> {
             {
                 return Err(Error::Denied);
             }
-            if self
-                .erasure
-                .blocks(origin, &record.provenance.derived_from)
-                .await?
-            {
+            if self.erasure.blocks(origin, origins).await? {
                 return Err(Error::Denied);
             }
             closure.insert(origin.clone());
-            closure.extend(record.provenance.derived_from.iter().cloned());
+            closure.extend(origins.iter().cloned());
             if closure.len() > MAX_DERIVED_FROM {
                 return Err(Error::Limit);
             }
@@ -439,8 +432,8 @@ impl<'a, S: Store, E: Enforcement, J: ErasureCheck> Guard<'a, S, E, J> {
         let record = self.store.get(key).await?.ok_or(Error::Hidden)?;
         let provenance = &record.provenance;
         let checked_at = self.clock.now();
+        let origins = provenance.origins().ok_or(Error::Hidden)?;
         if &provenance.key != key
-            || !lineage_valid(key, &provenance.derived_from)
             || !provenance_current(provenance, checked_at)
             || record.text.len() > MAX_ENTRY_BYTES
             || sha256(record.text.as_bytes()) != provenance.digest
@@ -453,7 +446,7 @@ impl<'a, S: Store, E: Enforcement, J: ErasureCheck> Guard<'a, S, E, J> {
         // Erasure is checked against the record and its whole recorded
         // lineage before screening releases anything; an unavailable
         // journal propagates as Unavailable, never as a release.
-        if self.erasure.blocks(key, &provenance.derived_from).await? {
+        if self.erasure.blocks(key, origins).await? {
             return Err(Error::Hidden);
         }
         let base_zone = match key.partition.trust {
