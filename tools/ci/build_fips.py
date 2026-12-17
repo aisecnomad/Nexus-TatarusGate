@@ -24,12 +24,12 @@ ROOT = Path(__file__).resolve().parents[2]
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 LOCK_PINS = {
     "aws-lc-rs": (
-        "1.19.0",
-        "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53",
+        "1.20.0",
+        "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8",
     ),
     "aws-lc-fips-sys": (
-        "0.14.4",
-        "b744eed18cd75d814effdf2aba2880f912abe0fe1c327b361341d31aba9a7005",
+        "0.14.5",
+        "dfa0ffe01f3c85198921a70db6b77a5f20ad33c7e39199b3e863ecc82f086765",
     ),
     "bindgen": (
         "0.73.2",
