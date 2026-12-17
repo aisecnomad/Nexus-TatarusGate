@@ -9,6 +9,8 @@ private evidence in Git. Retain failed runs as well as the selected run.
 A newly provisioned test cluster can be the named environment. Record what was
 actually installed there and submit observations for individual claims as they
 become available. A different cluster, manifest or commit needs its own record.
+The [retained test cluster](../../deploy/rehearsal/host/README.md) can run on an
+always-on Linux Docker host. The setup verifies the cluster identity on each use.
 
 Use a separate, reviewed checkout for `POLICY`. Use the pinned traceability
 dependencies and Python 3.12. Set `COMMIT` to the full candidate revision and

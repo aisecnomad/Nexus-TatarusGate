@@ -6,6 +6,10 @@ The probe runs as the backend UID with a new owner-only credential and socket on
 
 ## Run on disposable Kubernetes
 
+For a cluster that stays available on your own Linux host between exercises,
+use the [retained cluster setup](host/README.md). The rehearsal below removes
+only the namespace it creates. Keep the cluster running for subsequent exercises.
+
 Use a Linux binary built for the container architecture and a compatible glibc. The runner needs Python 3.11+, Docker, kind, kubectl, and a disposable local kind cluster with a default storage class. It accepts a loopback Kubernetes API endpoint and the context `kind-tatarus-review` or `kind-tatarus-review-<numeric run ID>-<attempt>`.
 
 ```sh

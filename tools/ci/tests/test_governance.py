@@ -202,7 +202,7 @@ class HostedRehearsalWorkflows(unittest.TestCase):
         build_inputs = {".cargo/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates/**"}
         rehearsal_inputs = {
             "envoy-wire-server": {"examples/envoy-baseline/main.go", "deploy/devcontainer/**"},
-            "backend-restart": {"deploy/rehearsal/**"},
+            "backend-restart": {"deploy/rehearsal/**", "examples/upstream-cluster/cluster.yaml"},
         }
         for workflow, inputs in rehearsal_inputs.items():
             path = f".github/workflows/{workflow}.yml"

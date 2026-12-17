@@ -10,6 +10,7 @@ on:
       - 'rust-toolchain.toml'
       - 'crates/**'
       - 'deploy/rehearsal/**'
+      - 'examples/upstream-cluster/cluster.yaml'
   push:
     branches: [main]
     paths:
@@ -20,6 +21,7 @@ on:
       - 'rust-toolchain.toml'
       - 'crates/**'
       - 'deploy/rehearsal/**'
+      - 'examples/upstream-cluster/cluster.yaml'
 
 permissions:
   contents: read
@@ -30,7 +32,7 @@ concurrency:
 
 jobs:
   restart:
-    name: Verify one acknowledged note and its commit after Kubernetes pod replacement
+    name: Resume the retained cluster and verify an acknowledged note after pod replacement
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -45,7 +47,7 @@ jobs:
           persist-credentials: false
       - name: Build the connector with the workspace toolchain and lockfile
         run: cargo build --locked -p tatarus-connector --bin tatarus-connector
-      - name: Replace the backend pod and verify that replay preserves the original note and commit
+      - name: Resume the same host and check backend replay on its retained volume
         run: |
           set -euo pipefail
           clients=$(mktemp -d "$RUNNER_TEMP/backend-clients.XXXXXXXX")
@@ -59,19 +61,47 @@ jobs:
           export PATH="$clients:$PATH"
           export KIND_EXPERIMENTAL_PROVIDER=docker
           name="tatarus-review-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          config="$RUNNER_TEMP/backend-kubeconfig"
-          trap 'kind delete cluster --name "$name" --kubeconfig "$config"' EXIT
-          kind create cluster --name "$name" --kubeconfig "$config" --wait 120s \
-            --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          private=$(mktemp -d "$RUNNER_TEMP/backend-host.XXXXXXXX")
+          state="$private/state"
+          config="$state/kubeconfig"
+          host=(python3 -I deploy/rehearsal/host/retained.py)
+          args=(--name "$name" --kind "$clients/kind" --kubectl "$clients/kubectl")
+          "${host[@]}" setup --state "$state" "${args[@]}" > "$private/created.json"
+          jq -e '.result == "created"' "$private/created.json" > /dev/null
+          trap 'rc=$?; "${host[@]}" delete --state "$state" "${args[@]}" || exit 1; exit "$rc"' EXIT
+          kube=(kubectl --kubeconfig "$config" --context "kind-$name" --request-timeout=30s)
+          cluster_uid=$("${kube[@]}" get namespace kube-system -o 'jsonpath={.metadata.uid}')
+          marker_uid=$("${kube[@]}" --namespace default create configmap resume-marker \
+            --from-literal=run="$name" -o 'jsonpath={.metadata.uid}')
+          test -n "$cluster_uid"
+          test -n "$marker_uid"
+          if "${host[@]}" setup --state "$private/unowned" "${args[@]}" 2> "$private/refusal.log"; then
+            echo "Setup adopted an existing cluster with an empty state directory" >&2
+            exit 1
+          fi
+          grep -Fq 'cluster name already exists without a matching state record' "$private/refusal.log"
+          "${host[@]}" setup --state "$state" "${args[@]}" > "$private/resumed.json"
+          "${kube[@]}" --namespace default get configmap resume-marker -o json > "$private/marker.json"
+          test "$cluster_uid" = "$("${kube[@]}" get namespace kube-system -o 'jsonpath={.metadata.uid}')"
+          jq -en --arg cluster "$name" --arg uid "$cluster_uid" --arg marker "$marker_uid" \
+            --slurpfile first "$private/created.json" --slurpfile second "$private/resumed.json" \
+            --slurpfile object "$private/marker.json" '
+            select($first[0].kube_system_uid == $uid and $second[0].kube_system_uid == $uid
+              and $second[0].result == "resumed" and $object[0].metadata.uid == $marker
+              and $object[0].data.run == $cluster)
+            | {cluster: $cluster, kube_system_uid: $uid, configmap_uid: $marker, retained_value: $object[0].data.run}
+            ' > "$RUNNER_TEMP/retained-host.json"
           python3 -I deploy/rehearsal/backend_restart.py \
             --binary "${CARGO_TARGET_DIR:-target}/debug/tatarus-connector" \
             --kind "$clients/kind" --kubeconfig "$config" --context "kind-$name" \
             > "$RUNNER_TEMP/backend-restart.json"
           python3 -I -m json.tool "$RUNNER_TEMP/backend-restart.json" > /dev/null
-      - name: Retain the measured restart result
+      - name: Retain the measured host and backend results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backend-restart
-          path: ${{ runner.temp }}/backend-restart.json
+          path: |
+            ${{ runner.temp }}/retained-host.json
+            ${{ runner.temp }}/backend-restart.json
           if-no-files-found: error
           retention-days: 14
