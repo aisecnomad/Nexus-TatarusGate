@@ -338,6 +338,7 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         TO tatarus_writer",
     );
     db.sql(DATABASE, include_str!("postgres_tests/lineage.sql"));
+    db.sql(DATABASE, include_str!("postgres_tests/shadowed_type.sql"));
     let (first, second) = tokio::join!(writer.insert(&record), another.insert(&record));
     assert!(matches!(
         (first.unwrap(), second.unwrap()),

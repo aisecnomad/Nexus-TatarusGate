@@ -18,7 +18,7 @@ CREATE FUNCTION tatarus_memory.promote(
     p_destination_partition bytea, p_destination bytea, p_destination_key text,
     p_destination_ciphertext bytea, p_valid_until bigint
 ) RETURNS integer
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     inserted integer;
 BEGIN
