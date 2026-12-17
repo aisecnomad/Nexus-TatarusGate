@@ -206,6 +206,14 @@ impl Table {
     pub(crate) fn len(&self) -> usize {
         self.0.values().map(BTreeMap::len).sum()
     }
+
+    /// Configured wire paths; different references may name the same path.
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .values()
+            .flat_map(|references| references.values())
+            .map(|secret| secret.request_path.as_str())
+    }
 }
 
 /// The login request: its path and its body.
