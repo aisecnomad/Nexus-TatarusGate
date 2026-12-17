@@ -47,20 +47,21 @@ def boundary():
 
 
 def route(root, candidate):
-    schedule = f"1 0 {'a' * 64}\n".encode()
+    schedule = f"1 0 {'a' * 64}\n2 10000 {'b' * 64}\n".encode()
     plan = {
         "schema": "tatarus.route-plan.v1", "scope": "measured", "candidate": candidate,
         "baseline_sha256": "c" * 64, "rig": "lab", "versions": {"proxy": "envoy"},
         "bundles": {"d" * 64: 4}, "collector_sha256": "e" * 64, "request_mix": "read-write",
         "workload_sha256": hashlib.sha256(schedule).hexdigest(), "caches_warm": True,
-        "concurrency": 1, "warmup_ms": 0, "window_ms": 50, "attempts": 1,
+        "concurrency": 1, "warmup_ms": 0, "window_ms": 50, "attempts": 2,
         "dependencies": ["mint", "wal"],
     }
     sample = {"attempt": 1, "offset_ns": 0, "case_sha256": "a" * 64,
               "elapsed_ns": 1500, "outcome": "ok"}
-    pair = {"baseline": {"deployment_sha256": "c" * 64, "samples": [sample]},
+    other = dict(sample, attempt=2, offset_ns=10_000, case_sha256="b" * 64, outcome="denied")
+    pair = {"baseline": {"deployment_sha256": "c" * 64, "samples": [sample, other]},
             "gateway": {"deployment_sha256": candidate["deployment_sha256"],
-                        "samples": [dict(sample, elapsed_ns=1511)]}}
+                        "samples": [dict(sample, elapsed_ns=1511), other]}}
     return {"schema": "tatarus.route-capture.v1", "scope": "measured",
             "plan_sha256": write(root / "RC-10.plan", plan), "candidate": candidate,
             "runs": {name: pair for name in ("normal", "mint", "wal")}}
@@ -183,6 +184,25 @@ class Review(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, key):
                     self.check()
 
+    def test_route_needs_a_shared_success_only_under_normal_load(self):
+        def mint_outage(capture):
+            capture["runs"]["mint"]["gateway"]["samples"][0]["outcome"] = "timeout"
+
+        self.change("RC-10", mint_outage)
+        report = self.check()["measurements"]["RC-10"]
+        self.assertEqual(report["normal"]["paired_successes"], 1)
+        self.assertEqual(report["mint"]["paired_successes"], 0)
+        self.assertEqual(report["mint"]["gateway"]["timeouts"], 1)
+
+        def disjoint_successes(capture):
+            baseline = capture["runs"]["normal"]["baseline"]["samples"]
+            baseline[0]["outcome"] = "error"
+            baseline[1]["outcome"] = "ok"
+
+        self.change("RC-10", disjoint_successes)
+        with self.assertRaisesRegex(ValueError, "RC-10"):
+            self.check()
+
     def test_parent_is_checked_separately_from_destination_policy(self):
         raw = read(self.root / "RC-3.capture")["observations"]
         first = raw["hops"][0]
@@ -270,6 +290,24 @@ class Review(unittest.TestCase):
     def test_evidence_must_join_across_exercises(self):
         self.change("RC-7", lambda x: x.update(operation="unrelated"))
         with self.assertRaisesRegex(ValueError, "RC-9"):
+            self.check()
+
+    def test_separate_recovery_write_requires_its_own_approval(self):
+        self.change("RC-9", lambda x: x["records"]["approval"].remove("retry"))
+        with self.assertRaisesRegex(ValueError, "RC-9 lacks approval"):
+            self.check()
+
+    def test_recovery_can_share_the_rc5_annotation_but_cannot_use_the_read(self):
+        def remove_separate_drill(data):
+            for operations in data["records"].values():
+                operations.remove("retry")
+
+        self.change("RC-9", remove_separate_drill)
+        self.change("RC-7", lambda x: x.update(operation="annotation"))
+        self.check()
+        self.change("RC-7", lambda x: x.update(operation="read"))
+        self.change("RC-9", lambda x: x["records"]["approval"].append("read"))
+        with self.assertRaisesRegex(ValueError, "RC-7 recovery must exercise an annotation"):
             self.check()
 
     def test_unrelated_records_are_outside_the_reviewed_cohort(self):

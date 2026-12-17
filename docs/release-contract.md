@@ -41,9 +41,9 @@ verified task grant, three-party annotation, agent proof and separate approval t
 processor can add a note that an operator can retract. The
 [wire workflow](../.github/workflows/envoy-wire-server.yml) explicitly selects the tests that need
 the pinned Envoy binary. They use test identities, local WAL replicas with in-process transport and
-a file-backed store on a peer-checked Unix socket. The write pilot reopens that store to verify both
-the commit and its retraction. The [isolated rehearsal](getting-started.md#isolated-docker-pilot)
-runs inside one container. The service binary startup tests run separately. Deployment isolation,
+a file-backed store on a peer-checked Unix socket. The write pilot reopens the store to verify the
+original commit, the single note and the subsequent retraction. The
+[isolated rehearsal](getting-started.md#isolated-docker-pilot) runs inside one container. The service binary startup tests run separately. Deployment isolation,
 host recovery and independent reconciliation remain open.
 
 The [engineering distribution](how-to/build-pre-release-1a.md) packages the five binaries,
@@ -202,16 +202,21 @@ the record is written.
   and that neither the caller nor reconciliation is told about.
 - [Recorder tests](../crates/tatarus-dispatch-record/tests/dispatch_record.rs) cover high-impact
   calls and recovery of a missing outcome by retrying the signed record. The
-  [stock Envoy pilot](../crates/tatarus-extproc-server/tests/token_exchange/approved.rs)
-  exercises a reversible annotation. Approval makes its intent subject to high-impact recording.
+  [stock Envoy pilot](../crates/tatarus-extproc-server/tests/token_exchange.rs)
+  exercises a low-impact read and a reversible annotation. The annotation requires approval,
+  so its intent uses the high-impact recording rules.
   The gateway refuses to dispatch when either the grant or the intent lacks quorum. When the
   replicas refuse the outcome after the note commits, the caller receives HTTP 200, a single
   `x-tatarus-outcome-record` header set to `unrecorded` and the original operation ID in
-  `x-tatarus-operation`. The resource journal retains one note after a repeat request.
+  `x-tatarus-operation`. The reopened backend retains the original commit
+  and a single note after a repeat request.
 - The [recovery check](../crates/tatarus-extproc-server/tests/token_exchange/approved/recovery.rs)
   stops the gateway, finds an open intent and approval use, then reopens the local journal with
   the original writer. Every reopened replica must contain the exact signed outcome that the
   replicas first refused. A second recovery pass sends nothing.
+- The [backend replacement rehearsal](../deploy/rehearsal/README.md) exercises the record
+  service on a retained volume. It checks the original note and commit before replaying the
+  operation against the replacement. It covers the resource side of recovery in isolation.
 - When quorum is lost after an effect, the [library](../crates/tatarus-extproc/tests/wal_intent.rs)
   can return `OutcomeRecord::Unrecorded` to its adapter. The service binary
   [journals signed outcomes](how-to/recover-dispatch-outcomes.md) before the WAL attempt
@@ -219,10 +224,9 @@ the record is written.
   check that delivered and withheld replies signal an unrecorded outcome.
   A crash before staging or a signing or storage failure can leave an intent open.
   Reconcile an unknown result with the backend before retrying an action.
-- State: **Shown in a library.** The loopback pilot exercises the caller signal and recovery
-  using local files and in-process replica transport. A deployment must demonstrate the same
-  behaviour through stock Envoy, durable identity and volume reuse after a workload restart,
-  and a single backend effect.
+- State: **Shown in a library** with a stock Envoy loopback rehearsal. The complete deployed
+  route must still demonstrate the caller signal, recovery with the same writer identity
+  and persistent volume after a service restart, and one independently observed backend effect.
 
 ### RC-8. The floor check is probes and structural subsumption
 

@@ -1,0 +1,118 @@
+{
+  "revision": "fb040feb9005b8b1c9dfe5bc96f4842d1ce52315",
+  "pr": "https://github.com/aisecnomad/Nexus-TatarusGate/pull/451",
+  "ledger": "https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7810818126",
+  "release_authorized": false,
+  "deployed_claims": 0,
+  "reference_evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/tree/27cec87e7673df33e6796a74aa2fd3afdda00541/engineering-review",
+  "debian_13_reference": {
+    "sha256sums_digest": "e62c68b5bcc66314330c8c48794808a4f3815be4a1a181a9b9de367872c066c1",
+    "file_sha256": {
+      "LICENSE": "89ecb20cdd5112873525389774b3df78d46025828ca6608e5e52ab9438285f02",
+      "bin/tatarus-connector": "9ac45f4c3e12915c5b0f7ddbc5452cd196bf269cf8574438f994da66838cb111",
+      "bin/tatarus-extproc-server": "cdb79049b4663d6e525c566a8905f15ac107687f624adb299142cc7a23e85287",
+      "bin/tatarus-tokend": "27e3141edb088525b152379cecaef209ee0926ebbd9277f46e02f60d38138128",
+      "bin/tatarus-wald": "cf22a68686a66c6c63fcadb8f44c5f201cd160e599eaaf2bdfabf1b60245ba40",
+      "bin/tatarusctl": "6dfb99a25616208486916431c4ddb76eefe78f2904ff46925caa251b4909d08b",
+      "engineering.json": "83bf479b61d3d125c1167c0f79dda66f221cbb443dc6fd3e8011bbb22c82aed2",
+      "evaluation.json": "13fa2dbef8cf8ceb7715cb8637b08ed6bf72d2c84716ff295909ca5de700623a",
+      "image-values.yaml": "320e5cfbf01366a2a4d78d23b602cdf84226a7f73d5b85489d9aa055d2568fab",
+      "release-1a.cedar": "c5eb7366d750844d19b2d18d22ccdd179cb33c1c3b57aeaf7f3061ee4ad72e7a",
+      "tatarus-linux-x86_64.tar": "cfea5f6e3206e1334ac0d5427c3a63e85134447a47d09699c84a156aed88f5ec",
+      "tatarusgate-0.1.0-1a.1-linux-amd64.oci.tar": "a5e8562e75d4cd6afa1aa9c8e7e357d5474a25254c6b966f3e263ffe7e5b38e2",
+      "tatarusgate-0.1.0-1a.1.tgz": "7fb2de3b647030acc8911701f2096b1f32fa3b5c456341457abf138796c885ba",
+      "tatarusgate_0.1.0~1a.1_amd64.deb": "06d3b5eb0a6d1c2d65bfb574b421f4def533846b7ef7a123f3a796da1704a656"
+    },
+    "source": {
+      "lock_sha256": "590a607cceb5d9ad55abb97e8634e26a10fe4aa8a0cafd17f899b282b1a0d231",
+      "revision": "fb040feb9005b8b1c9dfe5bc96f4842d1ce52315",
+      "tree": "92d8e77a76390df9755929fc1a41b973f6ed26e5"
+    },
+    "oci_manifest": "sha256:ce86d8596b3e58c73a41222ec5104aca3337113532d2f25a82a3fc8d677c2acd",
+    "claims_digest": "cca357252fa431f632cf34e78602565d81ccf985e1be0ea4a24d37270cacc80d",
+    "passed_cases": 48
+  },
+  "ubuntu_24_04_runner": {
+    "sha256sums_digest": "03367ae1fcecbb916bc9e480de62c14a3933af86482d5c9af438077fad3579c1",
+    "file_sha256": {
+      "LICENSE": "89ecb20cdd5112873525389774b3df78d46025828ca6608e5e52ab9438285f02",
+      "bin/tatarus-connector": "95b6f417fd340a4708cc83c1aaf93bd4cff5be3ae6a17ec9a58cfe75aa4eb921",
+      "bin/tatarus-extproc-server": "92a6e6aae7cb0a0eb72ce0aa64898f40f4cfc6ec4f813ed0ef4e30abb30fcf9c",
+      "bin/tatarus-tokend": "5575b896d24b99f1532266ee6df23c4b4feed6c525d34acbe49cf3aa75c578b8",
+      "bin/tatarus-wald": "a68a268ebda5caff1a6fa076eac9aff03dc2aa464869c8f726992b70e6b3fbc6",
+      "bin/tatarusctl": "4d75580347b69d497319aa4da705ae34dc5f6be3f0bd00cdf7b2cce501ecfd61",
+      "engineering.json": "74b4d21b7892cac0732a698187a1b122e92f89197ee69702ec0fc7d13785fe4d",
+      "evaluation.json": "e076d4bc5a9b8b7dc59126bc6a89bfff5bef2bd14e96fe28a77479e19d531d61",
+      "image-values.yaml": "383f6915166c023e8e9bd331d7023fbd8fec582b18931ceec84f56bf66261ef9",
+      "release-1a.cedar": "c5eb7366d750844d19b2d18d22ccdd179cb33c1c3b57aeaf7f3061ee4ad72e7a",
+      "tatarus-linux-x86_64.tar": "059af3643a10741de193c379b091b69625a62a41d2d47ae67fb26c41e772296b",
+      "tatarusgate-0.1.0-1a.1-linux-amd64.oci.tar": "a2339192293458fc9daf92816712eac9acf687a8e758ba48c3b4d5339d25d730",
+      "tatarusgate-0.1.0-1a.1.tgz": "7fb2de3b647030acc8911701f2096b1f32fa3b5c456341457abf138796c885ba",
+      "tatarusgate_0.1.0~1a.1_amd64.deb": "eca66008d5d3cc62438875c1d59a54e67632ce5bf85a3c2e5ec98e07897d81c5"
+    },
+    "source": {
+      "lock_sha256": "590a607cceb5d9ad55abb97e8634e26a10fe4aa8a0cafd17f899b282b1a0d231",
+      "revision": "fb040feb9005b8b1c9dfe5bc96f4842d1ce52315",
+      "tree": "92d8e77a76390df9755929fc1a41b973f6ed26e5"
+    },
+    "oci_manifest": "sha256:1cef6504c8bcac84d002a6298e5b8bbeebc2f54f1d616d84961d085c3e329096",
+    "claims_digest": "7cebda6c82f9afa89c75f62991a0ef1baf6d6dc291a45490d59dd0ac1d4ba8f0",
+    "passed_cases": 48
+  },
+  "ubuntu_actions_run": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50081748577",
+  "ubuntu_artifacts": [
+    {
+      "url": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50081748577/artifacts/17130501991",
+      "name": "pre-release-1a-fb040fe-linux-amd64",
+      "digest": "sha256:fc7422835b15771695832b2c23aff7c5aa3a0be03267071f15e2818ff9bc6724",
+      "expires_at": "2026-12-24T15:05:31Z"
+    },
+    {
+      "url": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50081748577/artifacts/17129423339",
+      "name": "pre-release-1a-fb040fe-reports",
+      "digest": "sha256:87ecf76851e65ed216c3ce67b8c6d7a89b9b3c9876aef069f45792951f47e11a",
+      "expires_at": "2026-12-24T15:08:33Z"
+    }
+  ],
+  "debian_13_actions_run": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50085402212",
+  "debian_13_artifacts": [
+    {
+      "url": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50085402212/artifacts/17131479077",
+      "name": "pre-release-1a-fb040fe-debian13-reports",
+      "digest": "sha256:3204fab7cffcdd20e8f4334482fb989d62379630eb083bf08310cdbfb1c8e915",
+      "expires_at": "2026-12-24T15:22:36Z"
+    },
+    {
+      "url": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50085402212/artifacts/17131363901",
+      "name": "pre-release-1a-fb040fe-debian13",
+      "digest": "sha256:b59d46d3fbf0af83682bff253f1c64c669dc52e1c612d2a8ae1af2cfd837adf6",
+      "expires_at": "2026-12-24T15:21:15Z"
+    }
+  ],
+  "debian_13_reference_matches_runner": true,
+  "verification_follow_up": "30b9fa06301057996314813ca63ca1e694987a85",
+  "ubuntu_comparison": {
+    "matching_files": [
+      "LICENSE",
+      "release-1a.cedar",
+      "tatarusgate-0.1.0-1a.1.tgz"
+    ],
+    "different_files": [
+      "bin/tatarus-connector",
+      "bin/tatarus-extproc-server",
+      "bin/tatarus-tokend",
+      "bin/tatarus-wald",
+      "bin/tatarusctl",
+      "engineering.json",
+      "evaluation.json",
+      "image-values.yaml",
+      "tatarus-linux-x86_64.tar",
+      "tatarusgate-0.1.0-1a.1-linux-amd64.oci.tar",
+      "tatarusgate_0.1.0~1a.1_amd64.deb"
+    ],
+    "claim_cases_match": true
+  },
+  "debian_13_distribution_file_hashes_matched": 14,
+  "reference_verification_zip_sha256": "f7809ce4213ad40bc15acdeaa0a792a85dd74f70ca47858e4297e644d74dadff",
+  "review_scope": "Results apply to fb040fe only. The PR includes subsequent changes."
+}

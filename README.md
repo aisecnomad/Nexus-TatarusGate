@@ -47,10 +47,12 @@ For the Rust gateway, [run the isolated Docker pilot](docs/getting-started.md#is
 | Scope | What you can verify |
 | --- | --- |
 | [Python demo](reference/README.md) | A catalogue lookup, refusal after revocation and seven signed records. This is a separate reference implementation. |
-| [Rust and stock Envoy pilot](docs/how-to/qualify-the-read-pilot.md) | A record read and one approved annotation. Repeating the write leaves a single note. The pilot uses test identities, local log replicas and a file-backed record store over a Unix socket. |
+| [Rust and stock Envoy pilot](docs/how-to/qualify-the-read-pilot.md) | A record read and one approved annotation. The backend retains a single committed note across a repeat request and a restart. The pilot uses test identities, local log replicas and a file-backed record store over a Unix socket. |
 | [Rust workspace and Go packages](CONTRIBUTING.md#running-tests) | Library and integration tests cover policy, delegation and audit records. Go tests exercise verification and reconciliation off the request path. |
 | [Engineering distribution](docs/how-to/build-pre-release-1a.md) | One verified binary set, reproducible packaging, a private store restart test and a [three-stage Helm deployment](deploy/helm/tatarusgate/README.md) for reads. The trusted embedded pilot also exercises a reversible write. |
 | [Deployment qualification](docs/traceability/acceptance.md) | The [acceptance matrix](docs/traceability/acceptance.json) has no candidate or results. Open checks include backend isolation, recovery, revocation timing and end-to-end p99 latency. |
+
+The [backend replacement rehearsal](deploy/rehearsal/README.md) checks the retained note and commit after the record service restarts. The full route still needs an independent recovery check.
 
 The [evidence register](docs/traceability/evidence.md) links individual requirements to named tests and records their limitations. Only the [release contract](docs/release-contract.md) defines the criteria for Release 1a. Streaming, third-party tools, content inspection, sidecars, middleware and hooks are outside that scope.
 
@@ -81,7 +83,7 @@ The [delegation model](docs/architecture.md#identity-and-delegation) allows two 
 
 ![Delegation and token exchange](docs/images/delegation-model.svg)
 
-The gateway can govern only traffic that passes through it. Operators must [isolate the backend](docs/deployment.md#network-security), enforce default-deny egress and keep backend credentials out of agent workloads. In-process middleware and local hooks offer advisory checks.
+The gateway can govern only traffic that passes through it. Operators must [isolate the backend](docs/deployment.md#network-security), enforce default-deny egress and keep backend credentials out of agent workloads. [RC-1](docs/release-contract.md#rc-1-there-is-no-way-round) requires deployment evidence that neither workloads nor the proxy can reach the backend directly. The thin `agentgateway` fork and the boundary sidecar remain experimental. In-process middleware and local hooks offer advisory checks.
 
 ## Build and dependency checks
 

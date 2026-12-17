@@ -140,13 +140,15 @@ impl Trial {
             "{flushed:?}"
         );
         let replicas = &world.replicas;
+        let failed = replicas.refused_outcome().await;
+        assert_eq!(replicas.holders(&failed), 0);
         replicas.end_disk_outage_after_one_request(before).await;
-        let failed = replicas.first_refused_outcome.get().unwrap();
         let records = replicas.sorted(&world.pki.roots);
         assert_eq!(records.intents.len(), 1);
         assert_eq!(records.mints.len(), 1);
         assert_eq!(records.approval_uses.len(), 1);
         assert!(records.outcomes.is_empty());
+        assert_eq!(records.intents[0].writer(), &self.writer);
         let intent = records.intents[0].statement();
         // Reversible writes requiring approval use high-impact recording.
         assert!(intent.high_impact && intent.approval_h.is_some());
@@ -178,6 +180,7 @@ impl Trial {
         };
         let wal = replicas.client(2, Duration::from_secs(1));
         assert_eq!(reopen().recover(&wal).await.unwrap(), 0);
+        assert!(replicas.holders(&failed) >= 2);
         replicas.verify_recovery(2).await;
         let attempts = replicas.appends_attempted();
         assert_eq!(reopen().recover(&wal).await.unwrap(), 0);
@@ -188,7 +191,11 @@ impl Trial {
         );
         for durable in replicas.recovered().await {
             assert_eq!(durable.outcomes.len(), 1);
-            assert_eq!(durable.outcomes[0].digest(), *failed);
+            assert_eq!(durable.outcomes[0].digest(), failed);
+            assert_eq!(
+                durable.outcomes[0].statement().operation_id,
+                intent.operation_id
+            );
             assert_eq!(durable.outcomes[0].writer(), &self.writer);
             check_reconciliation(
                 &self.ledger.lock().unwrap(),

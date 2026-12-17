@@ -2,6 +2,8 @@
 
 The Linux amd64 engineering build packages the same five executable files four ways. Use it for private evaluation. The output contains no deployment keys, token grants or signed approval tickets. The [release contract](../release-contract.md) and [candidate review](review-release-candidate.md) still apply before publication.
 
+See the [17 December 2026 build comparison](../engineering-results/fb040fe.md) for the pinned source, download links and checksums for that revision.
+
 | File in the output directory | Purpose |
 | --- | --- |
 | `bin/` | Prebuilt `tatarusctl`, `tatarus-connector`, `tatarus-extproc-server`, `tatarus-tokend` and `tatarus-wald` |

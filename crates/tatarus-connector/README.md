@@ -6,6 +6,8 @@ The `tatarus-connector backend` process owns the records, their commit journal a
 
 Use a persistent local filesystem that supports exclusive file locks, atomic rename and directory sync. The service user needs a private, trusted parent directory for storage. Keep the socket outside the state directory. The credential file must be readable by its owner alone.
 
+Provision the socket directory under a trusted parent, owned by the backend UID. Use mode `0700` for a single UID. With separate backend and connector UIDs, give their dedicated socket group search permission on the directory (for example `0710`), and pass that GID to `--socket-group`. The backend checks directory ownership and refuses a symlink or group- or other-writable socket directory at startup. Keep the socket mount, credential copies and backend state out of the proxy and agent containers. [Release 1a isolation evidence](../../docs/release-contract.md#rc-1-there-is-no-way-round)
+
 For the first start, provide an existing JSON array of records as the seed. A record looks like `{"id":"inv-1","body":"Invoice one","notes":[]}`. The state directory must be new.
 
 ```sh

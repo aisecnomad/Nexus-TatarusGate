@@ -4,11 +4,17 @@ overload_manager:
       typed_config:
         "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
         max_active_downstream_connections: 128
+admin:
+  address: {{pipe: {{path: admin.sock, mode: 384}}}}
+  allow_paths:
+    - exact: /ready
+    - exact: "/listeners?format=json"
 static_resources:
   listeners:
     - name: first_party
       address:
-        socket_address: {{address: 127.0.0.1, port_value: {listen}}}
+        socket_address: {{address: 127.0.0.1, port_value: 0}}
+      enable_reuse_port: false
       filter_chains:
         - transport_socket:
             name: envoy.transport_sockets.tls
