@@ -193,10 +193,19 @@ async fn devcontainer_relay_through_stock_envoy_with_mint_quorum_outage() {
     run_read_pilot(Pilot::Relay).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measures the loopback read pilot with the pinned Envoy executable"]
+async fn measure_buffered_read_response_times() {
+    for trial in 1..=20 {
+        run_read_pilot(Pilot::Timing(trial)).await;
+    }
+}
+
 enum Pilot {
     Refusals,
     Recovery,
     Relay,
+    Timing(usize),
 }
 
 async fn run_read_pilot(pilot: Pilot) {
@@ -367,6 +376,21 @@ async fn run_read_pilot(pilot: Pilot) {
         return;
     }
     let client = tatarus_net::Client::new(workload);
+    if let Pilot::Timing(trial) = pilot {
+        let report = measure_reads(&client, &destination, &minted, &mode, &observed).await;
+        harness.stop().await;
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        // The retained log has one result per complete trial and the final test status.
+        #[allow(clippy::print_stdout)]
+        {
+            println!(
+                "{}",
+                serde_json::json!({"scope": "loopback_read_pilot", "trial": trial, "runs": report})
+            );
+        }
+        return;
+    }
     if matches!(pilot, Pilot::Refusals) {
         let altered = std::str::from_utf8(write)
             .unwrap()
@@ -509,6 +533,57 @@ async fn run_read_pilot(pilot: Pilot) {
     stop.send(()).unwrap();
     task.await.unwrap();
     world.replicas.verify_recovery(2).await;
+}
+
+async fn measure_reads(
+    client: &tatarus_net::Client,
+    destination: &Destination,
+    minted: &MintedToken,
+    mode: &Mutex<Inventory>,
+    observed: &ObservedBackend,
+) -> serde_json::Map<String, serde_json::Value> {
+    let body = tools_call(READ_TOOL, "inv-2026-001", 1);
+    let mut runs = serde_json::Map::new();
+    for (name, scenario, status) in [
+        ("normal", Inventory::Approved, http::StatusCode::OK),
+        (
+            "inventory_unavailable",
+            Inventory::Unavailable,
+            http::StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        *mode.lock().unwrap() = scenario;
+        for attempt in 1..=2 {
+            let call = request(&body, &minted.compact_jws);
+            let start = tokio::time::Instant::now();
+            let deadline = start.checked_add(GENEROUS).unwrap();
+            let response = client
+                .send_until(destination, call, deadline)
+                .await
+                .unwrap();
+            let observed_status = response.status();
+            let payload =
+                tatarus_net::body::read_limited_within(response.into_body(), 64 * 1024, deadline)
+                    .await
+                    .unwrap();
+            let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap();
+            assert_eq!(observed_status, status, "{name} attempt {attempt}");
+            if status.is_success() {
+                let json: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                assert_eq!(json["result"]["structuredContent"]["id"], "inv-2026-001");
+            }
+            if attempt == 2 {
+                runs.insert(
+                    name.to_owned(),
+                    serde_json::json!({
+                        "http_status": observed_status.as_u16(), "elapsed_ns": elapsed_ns,
+                    }),
+                );
+            }
+        }
+        assert_eq!(observed.reads.load(Ordering::SeqCst), 2);
+    }
+    runs
 }
 
 pub(super) fn task(

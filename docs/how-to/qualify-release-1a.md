@@ -1,7 +1,7 @@
 # Check Release 1a observations
 
 Collect observations for the [one-cluster path](../release-contract.md#the-path)
-from an approved deployment. Keep the manifest, five binary hashes, backend
+from the named candidate deployment. Keep the manifest, five binary hashes, backend
 journal, floor, service inventory, time source, collection plan and independent
 receipts under change control. Do not put credentials, real customer data or
 private evidence in Git. Retain failed runs as well as the selected run.

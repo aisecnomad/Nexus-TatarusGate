@@ -72,8 +72,8 @@ First it checks the returned record on each HTTP 200. Then the inventory
 fixture returns HTTP 503 to the gateway, and the caller checks for HTTP 503 and
 zero additional backend reads. Each trial emits a JSON line with its HTTP
 statuses and elapsed nanoseconds from sending each prepared request through
-receiving its complete body. Retain the complete test log, executable digests, build profile,
-source revision and hardware details with each run.
+receiving its complete body. Retain the complete test log, executable digests,
+build profile, source revision and hardware details with each run.
 
 The test uses ephemeral identities, in-process replica transport and an
 in-memory backend. Its timings cover the entire governed loopback round trip.
