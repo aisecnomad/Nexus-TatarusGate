@@ -2,6 +2,7 @@
 //! A test authenticator supplies the owner's assertions. The optional stock Envoy
 //! test also exercises the proxy and live connector inventory over mutual TLS.
 
+use super::store::SocketStore;
 use super::*;
 use common::deployment::{CONNECTOR_NAME, root_request};
 use rustls_pki_types::pem::PemObject;
@@ -239,7 +240,7 @@ struct Pilot {
     _tokens: TokenServiceProcess,
     root: MintedToken,
     connector: Connector,
-    data: Arc<MemoryBackend>,
+    store: SocketStore,
     body: Vec<u8>,
     grant: Sha256Digest,
     approval: Sha256Digest,
@@ -325,14 +326,13 @@ impl Pilot {
             service.catalog(),
             decision_versions(file.version),
         );
-        let data = Arc::new(MemoryBackend::with_clock(world.clock.clone()));
         let record = Record {
             id: RecordId::parse(RECORD).unwrap(),
             body: "Invoice".to_owned(),
             notes: Vec::new(),
         };
         let preview = record.preview_digest().unwrap();
-        data.seed(record).unwrap();
+        let (store, port) = SocketStore::start(world.clock.clone(), record);
         let args = serde_json::json!({"record_id":RECORD, "note":"paid","idempotency_key":"k1"});
         let body = canonical_bytes_of(&serde_json::json!({
             "id":1, "jsonrpc":"2.0", "method":"tools/call",
@@ -342,7 +342,7 @@ impl Pilot {
         let annotation = live::task(&root, &body, *source.current().certificate_thumbprint());
         let connector = Connector::new(
             Authorizer::new(backend(), trust),
-            data.clone(),
+            Arc::new(port),
             world.clock.clone(),
         )
         .unwrap()
@@ -393,7 +393,7 @@ impl Pilot {
             _tokens: tokens,
             root,
             connector,
-            data,
+            store,
             body,
             grant,
             approval,
@@ -442,8 +442,9 @@ pub(super) async fn check_reversal_evidence(version: u64) {
     assert_eq!(records.outcomes[0].statement().outcome, Outcome::NotSent);
     assert!(records.mints.is_empty());
     assert!(records.approval_uses.is_empty());
-    assert!(pilot.data.journal().is_empty());
+    assert!(pilot.store.data.journal().is_empty());
     harness.stop().await;
+    assert!(pilot.store.stop().await.reopen().journal().is_empty());
 }
 
 pub(super) async fn run(unreadable: bool) {
@@ -533,15 +534,17 @@ pub(super) async fn run(unreadable: bool) {
     let outcome = sorted.outcomes[0].statement();
     assert_eq!(outcome.operation_id, intent.operation_id);
     assert_eq!(outcome.outcome, expected);
-    let commit = pilot.data.commit(&intent.operation_id).unwrap();
+    let commit = pilot.store.data.commit(&intent.operation_id).unwrap();
     assert_eq!(commit.evidence.approval_h, pilot.approval);
     assert_eq!(commit.evidence.request_digest, intent.request_digest);
     let replay = pilot.connector.handle(request(&body, &token), &peer).await;
     let replay: serde_json::Value =
         serde_json::from_slice(&replay.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(replay["result"]["structuredContent"]["replayed"], true);
-    assert_eq!(pilot.data.journal().len(), 1);
+    assert_eq!(pilot.store.data.journal().len(), 1);
     harness.stop().await;
+    let files = pilot.store.stop().await;
+    assert_eq!(files.reopen().journal(), vec![commit]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -604,8 +607,9 @@ async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
     assert!(parts.ports.route_audience(&call.route).is_none());
     assert!(redirected.is_none());
     gateway.settle(cleared.abandon());
-    assert!(pilot.data.journal().is_empty());
+    assert!(pilot.store.data.journal().is_empty());
     assert_eq!(world.replicas.appends_attempted(), 0);
+    assert!(pilot.store.stop().await.reopen().journal().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -700,7 +704,7 @@ async fn run_write_pilot(scenario: WriteCase) {
     let payload = result.into_body().collect().await.unwrap().to_bytes();
     if scenario != WriteCase::Commit {
         let records = world.replicas.sorted(&world.pki.roots);
-        assert!(pilot.data.journal().is_empty());
+        assert!(pilot.store.data.journal().is_empty());
         if scenario == WriteCase::WalUnavailable {
             assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
             assert!(records.task_grants.is_empty());
@@ -719,6 +723,7 @@ async fn run_write_pilot(scenario: WriteCase) {
         harness.stop().await;
         stop.send(()).unwrap();
         serving.await.unwrap();
+        assert!(pilot.store.stop().await.reopen().journal().is_empty());
         if scenario == WriteCase::OtherTask {
             world.replicas.verify_recovery(2).await;
         }
@@ -744,28 +749,41 @@ async fn run_write_pilot(scenario: WriteCase) {
     assert_eq!(intent.approval_h, Some(pilot.approval));
     assert_eq!(intent.request_digest, sha256(&pilot.body));
     assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
-    assert_eq!(pilot.data.journal().len(), 1);
-    let commit = pilot.data.commit(&intent.operation_id).unwrap();
+    assert_eq!(pilot.store.data.journal().len(), 1);
+    let commit = pilot.store.data.commit(&intent.operation_id).unwrap();
     assert_eq!(commit.evidence.approval_h, pilot.approval);
     assert_eq!(commit.evidence.request_digest, intent.request_digest);
     assert_eq!(commit.record.as_str(), RECORD);
     assert_eq!(commit.note.text.as_str(), "paid");
     assert_eq!(commit.note.key.as_str(), "k1");
-    let before = pilot.data.read(&commit.record).await.unwrap();
+    let before = pilot.store.data.read(&commit.record).await.unwrap();
     assert_eq!(before.notes.len(), 1);
-    pilot.data.retract(&commit.record, commit.note.id).unwrap();
+    harness.stop().await;
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+    let files = pilot.store.stop().await;
+    world.replicas.verify_recovery(2).await;
+
+    // Reconcile the recovered transaction with the gateway's evidence.
+    // The operator retracts the note only after this first restart.
+    let restored = files.reopen();
+    assert_eq!(restored.journal(), vec![commit.clone()]);
+    assert_eq!(restored.read(&commit.record).await.unwrap(), before);
+    restored.retract(&commit.record, commit.note.id).unwrap();
+    drop(restored);
+
+    // A second restart must preserve both the retraction and the original
+    // operation. The journal is still the authority for an uncertain reply.
+    let restored = files.reopen();
     assert!(
-        pilot
-            .data
+        restored
             .read(&commit.record)
             .await
             .unwrap()
             .notes
             .is_empty()
     );
-    assert!(pilot.data.commit(&intent.operation_id).unwrap().retracted);
-    harness.stop().await;
-    stop.send(()).unwrap();
-    serving.await.unwrap();
-    world.replicas.verify_recovery(2).await;
+    let mut expected = commit;
+    expected.retracted = true;
+    assert_eq!(restored.journal(), vec![expected]);
 }

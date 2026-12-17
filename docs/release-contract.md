@@ -41,8 +41,10 @@ verified task grant, three-party annotation, agent proof and separate approval t
 processor can add a note that an operator can retract. The
 [wire workflow](../.github/workflows/envoy-wire-server.yml) explicitly selects the tests that need
 the pinned Envoy binary. They use test identities, local WAL replicas with in-process transport and
-an in-memory backend. The service binary startup and Unix socket tests run separately. These checks leave
-deployment isolation, recovery and independent reconciliation open.
+a file-backed store on a peer-checked Unix socket. The write pilot reopens that store to verify both
+the commit and its retraction. The [isolated rehearsal](getting-started.md#isolated-docker-pilot)
+runs inside one container. The service binary startup tests run separately. Deployment isolation,
+host recovery and independent reconciliation remain open.
 
 ## The claims
 
@@ -57,8 +59,8 @@ dispatch the gateway authorised.
 - The [connector tests](../crates/tatarus-connector/tests/) cover audience and certificate checks
   (`connector_path.rs`, `mtls_path.rs`) and access to the backend through a peer-checked Unix
   socket (`uds_backend.rs`). The [loopback test](../crates/tatarus-extproc-server/tests/token_exchange/live.rs)
-  sends requests through stock Envoy to the connector with an in-memory backend. It cannot establish
-  isolation of the real backend from the workload and proxy in the target cluster.
+  sends requests through stock Envoy and the connector to the file-backed store. The test processes
+  share one user, so the run cannot establish workload isolation in the target cluster.
 - State: **Not met.**
 
 ### RC-2. Policy decides, outside the model, and the floor cannot be weakened

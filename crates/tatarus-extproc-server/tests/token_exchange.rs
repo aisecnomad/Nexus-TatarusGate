@@ -381,13 +381,13 @@ async fn answer_with(mut stream: Stream, result: &[u8]) {
     assert_eq!(stream.finish().await, 0);
 }
 
-struct ObservedBackend {
-    data: MemoryBackend,
+struct ObservedBackend<B> {
+    data: B,
     reads: AtomicUsize,
     allow_annotations: bool,
 }
 
-impl BackendPort for ObservedBackend {
+impl<B: BackendPort> BackendPort for ObservedBackend<B> {
     fn read(&self, id: &RecordId) -> BackendFuture<'_, Record> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.data.read(id)
@@ -874,6 +874,8 @@ fn all_first_party_connector_definitions_compile_without_regex_support() {
 
 #[path = "token_exchange/live.rs"]
 mod live;
+#[path = "token_exchange/store.rs"]
+mod store;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_durable_intent_does_not_replace_the_mint_quorum() {

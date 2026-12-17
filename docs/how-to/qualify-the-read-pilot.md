@@ -7,6 +7,14 @@ connector. Treat those two processes as one trust boundary. Keep the key
 unavailable to workloads. No live tenant, production key or external store
 is needed.
 
+The connector talks to a file-backed store through a peer-checked Unix
+socket. After the write the harness shuts down the listener and reopens
+the store. It checks the committed operation, retracts the note, then
+reopens the store again to verify the retraction and original evidence.
+The same user runs both sides on the test machine. For a disposable
+environment, use the [isolated Docker pilot](../getting-started.md#isolated-docker-pilot).
+See [read timings](measure-read-pilot.md) for the serial workload.
+
 Use the executable and SHA-256 in `examples/envoy-baseline/main.go` on
 Linux, as in the Envoy wire workflow. The test checks the bytes before
 running the private copy. From the repository root run

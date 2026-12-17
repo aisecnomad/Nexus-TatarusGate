@@ -1,12 +1,16 @@
 //! Optional stock Envoy rehearsal. Every listener binds to loopback and
 //! every hop uses a certificate issued for this test alone.
 
+use super::store::SocketStore;
 use super::*;
 use common::deployment::connector;
 use std::path::Path;
 use std::process::{Child, Command};
 use tatarus_core::{SpiffeId, SystemClock};
 use tatarus_net::{Destination, ExpectedServer, WorkloadIdentity};
+
+#[path = "timing.rs"]
+mod timing;
 
 #[derive(Clone, Copy, Debug)]
 enum Inventory {
@@ -197,6 +201,7 @@ enum Pilot {
     Refusals,
     Recovery,
     Relay,
+    Timing,
 }
 
 async fn run_read_pilot(pilot: Pilot) {
@@ -239,17 +244,20 @@ async fn run_read_pilot(pilot: Pilot) {
         },
     )
     .unwrap();
-    let (service, working, minted) = service_and_credential(&world);
+    let (mut service, working, minted) = service_and_credential(&world);
+    let transactions =
+        matches!(pilot, Pilot::Timing).then(|| timing::transactions(&mut service, &world, &minted));
     let write = ANNOTATION;
     let grant = task(&minted, write, *egress.current().certificate_thumbprint());
     let tokens = TokenServiceProcess::start(service, &world, &ca).await;
-    let data = MemoryBackend::new();
-    data.seed(Record {
-        id: RecordId::parse("inv-2026-001").unwrap(),
-        body: "Invoice 2026-001".to_owned(),
-        notes: Vec::new(),
-    })
-    .unwrap();
+    let (store, data) = SocketStore::start(
+        world.clock.clone(),
+        Record {
+            id: RecordId::parse("inv-2026-001").unwrap(),
+            body: "Invoice 2026-001".to_owned(),
+            notes: Vec::new(),
+        },
+    );
     let observed = Arc::new(ObservedBackend {
         data,
         reads: AtomicUsize::new(0),
@@ -363,10 +371,30 @@ async fn run_read_pilot(pilot: Pilot) {
         harness.stop().await;
         stop.send(()).unwrap();
         task.await.unwrap();
+        assert!(store.stop().await.reopen().journal().is_empty());
         world.replicas.verify_recovery(2).await;
         return;
     }
     let client = tatarus_net::Client::new(workload);
+    if let Some(transactions) = transactions {
+        let report = timing::measure(
+            &client,
+            &destination,
+            &transactions,
+            &mode,
+            &observed.reads,
+            &tokens,
+            &world,
+        )
+        .await;
+        harness.stop().await;
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        assert!(store.stop().await.reopen().journal().is_empty());
+        world.replicas.verify_recovery(2).await;
+        timing::write_report(&report);
+        return;
+    }
     if matches!(pilot, Pilot::Refusals) {
         let altered = std::str::from_utf8(write)
             .unwrap()
@@ -381,7 +409,7 @@ async fn run_read_pilot(pilot: Pilot) {
             .unwrap();
         assert_eq!(denied.status(), http::StatusCode::FORBIDDEN);
         assert!(tokens.records().is_empty());
-        assert!(observed.data.journal().is_empty());
+        assert!(store.data.journal().is_empty());
         // Even the exact annotation grant cannot stand in for the task grant,
         // ticket and preview. The write must stop before an intent or mint.
         let denied = client
@@ -391,7 +419,7 @@ async fn run_read_pilot(pilot: Pilot) {
         assert!(denied.status().is_client_error());
         assert_eq!(world.replicas.appends_attempted(), 0);
         assert!(tokens.records().is_empty());
-        assert!(observed.data.journal().is_empty());
+        assert!(store.data.journal().is_empty());
         let refused = world.replicas.sorted(&world.pki.roots);
         assert!(refused.intents.is_empty());
         assert!(refused.outcomes.is_empty());
@@ -399,6 +427,7 @@ async fn run_read_pilot(pilot: Pilot) {
         harness.stop().await;
         stop.send(()).unwrap();
         task.await.unwrap();
+        assert!(store.stop().await.reopen().journal().is_empty());
         // The task hold preceded the first append. Reopen every disk to
         // verify there is no partial record of a dispatch.
         for replica in world.replicas.recovered().await {
@@ -508,6 +537,7 @@ async fn run_read_pilot(pilot: Pilot) {
     harness.stop().await;
     stop.send(()).unwrap();
     task.await.unwrap();
+    assert!(store.stop().await.reopen().journal().is_empty());
     world.replicas.verify_recovery(2).await;
 }
 
@@ -611,7 +641,7 @@ async fn check_relay(
     dest: &Destination,
     token: &MintedToken,
     world: &World,
-    observed: &ObservedBackend,
+    observed: &ObservedBackend<tatarus_connector::uds::UdsBackend>,
     tokens: &TokenServiceProcess,
 ) {
     use clap::Parser;
