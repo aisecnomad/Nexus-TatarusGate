@@ -985,6 +985,63 @@ async fn an_outcome_too_old_for_the_log_is_set_aside_and_frees_its_slot() {
     );
 }
 
+/// The directory of records set aside is full, so the next one stays in the
+/// journal and keeps its slot. An operator archives the files, as the limit
+/// tells them to. The room is back on the next pass, in the same process: a
+/// count taken once at start would keep refusing until a restart, with the
+/// directory empty and the journal filling.
+#[tokio::test]
+async fn archiving_what_was_set_aside_gives_the_room_back_without_a_restart() {
+    use tatarus_core::limits::audit::OUTCOME_RECOVERY_HORIZON;
+    use tatarus_wal::outbox::{
+        MAX_UNDELIVERABLE, OutcomeJournal, UNDELIVERABLE_DIR, UNDELIVERABLE_SUFFIX,
+    };
+
+    let rig = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outcomes");
+    let writer = rig.pki.signer(&rig.node).writer().clone();
+    let roots = rig.pki.roots.as_ref();
+    let wal = rig.replicas.client(2, GENEROUS);
+
+    let journal = OutcomeJournal::open(&path, writer.clone(), roots.clone()).unwrap();
+    let recorder = rig.recorder.clone().with_outcome_journal(journal.clone());
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+    let (_payload, open) = recorder.dispatch(fwd, facts()).await.unwrap().into_parts();
+    rig.replicas.set_all(Mode::Refuse);
+    let answered = open.answered();
+    let reply = Ok(ResponseReply {
+        tag: echo(answered.tag()),
+        operation: operation(),
+        answer: ResponseAnswer::Release(b"done".to_vec()),
+    });
+    let result = BackendResult {
+        outcome: BackendOutcome::Committed,
+        reference: Some(BackendReference::parse("pay_991").unwrap()),
+    };
+    let (_completion, record) = answered.record(result, reply).await.into_parts();
+    assert!(matches!(record, OutcomeRecord::Unrecorded(_)));
+
+    // Earlier passes of this process filled the directory.
+    let aside = path.join(UNDELIVERABLE_DIR);
+    let earlier = |n: usize| aside.join(format!("{n:064x}{UNDELIVERABLE_SUFFIX}"));
+    for n in 0..MAX_UNDELIVERABLE {
+        std::fs::write(earlier(n), b"an earlier record").unwrap();
+    }
+    let too_late = NOW.plus(OUTCOME_RECOVERY_HORIZON + Duration::from_secs(61));
+    assert_eq!(journal.recover(&wal, too_late).await.unwrap(), 1);
+    assert_eq!(journal.undeliverable(), MAX_UNDELIVERABLE);
+
+    // The operator archives them. Nothing restarts.
+    for n in 0..MAX_UNDELIVERABLE {
+        std::fs::remove_file(earlier(n)).unwrap();
+    }
+    assert_eq!(journal.recover(&wal, too_late).await.unwrap(), 0);
+    assert_eq!(journal.undeliverable(), 1);
+    assert_eq!(std::fs::read_dir(&aside).unwrap().count(), 1);
+}
+
 #[tokio::test]
 async fn a_restart_retries_the_signed_outcome_without_repeating_the_effect() {
     use tatarus_wal::outbox::{JournalError, OutcomeJournal};

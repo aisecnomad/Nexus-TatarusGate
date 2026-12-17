@@ -90,7 +90,8 @@ pub struct OutcomeJournal {
     capacity: Arc<Semaphore>,
     pending: Mutex<Pending>,
     undeliverable_dir: PathBuf,
-    // Files in `undeliverable_dir`. Changed only under `recovery_cursor`.
+    // Files in `undeliverable_dir`, as last counted: at open and on each pass
+    // that has a record to set aside. Changed only under `recovery_cursor`.
     undeliverable: AtomicUsize,
     // Serialize recovery passes without holding the pending index during I/O.
     // Resume after the last attempted digest even when that entry was removed.
@@ -296,7 +297,9 @@ impl OutcomeJournal {
 
     /// How many records are set aside in [`UNDELIVERABLE_DIR`]. Each is an
     /// operation whose outcome never reached the log. Alert when this is not
-    /// zero.
+    /// zero. The directory is counted when the journal opens and whenever a
+    /// record is about to be set aside, so files an operator archived are
+    /// still counted until the next such pass.
     #[must_use]
     pub fn undeliverable(&self) -> usize {
         self.undeliverable.load(Ordering::Relaxed)
@@ -373,6 +376,17 @@ impl OutcomeJournal {
         // caller cannot stop between a durable file and its count.
         let written = tokio::task::spawn_blocking(move || {
             let mut moved = Vec::with_capacity(expired.len());
+            // An operator archives the files as each operation is resolved, and
+            // nothing tells this process. The directory is counted again on
+            // every pass, so that archiving gives the room back without a
+            // restart. A directory that cannot be read keeps the last count.
+            match open_undeliverable(&journal.undeliverable_dir) {
+                Ok(held) => journal.undeliverable.store(held, Ordering::Relaxed),
+                Err(error) => tracing::error!(
+                    %error,
+                    "could not count the undeliverable directory; the last count stands"
+                ),
+            }
             for (digest, encoded) in expired {
                 if journal.undeliverable.load(Ordering::Relaxed) >= MAX_UNDELIVERABLE {
                     tracing::error!(
