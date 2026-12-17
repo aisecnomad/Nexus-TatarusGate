@@ -263,6 +263,22 @@ done
             containers.append(cname)
             return cname
 
+        def wait_for_listeners(ports):
+            deadline = time.monotonic() + 90
+            while True:
+                states = [json.loads(d("inspect", name))[0]["State"] for name in containers]
+                if not all(state["Running"] for state in states):
+                    raise ValueError("a service exited during startup")
+                try:
+                    for port in ports:
+                        with socket.create_connection(("127.0.0.1", port), timeout=1):
+                            pass
+                    return
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise ValueError("listeners did not become available")
+                    time.sleep(0.2)
+
         # Explicit one-time initialization on new, private volumes.
         d("run", "--rm", "--network=none", "--user=65533:2000", "--read-only", "--cap-drop=ALL",
           "--security-opt=no-new-privileges", *mount("data-connector", "/var/lib/tatarusgate"),
@@ -276,6 +292,9 @@ done
             service(component, image, invocation(component),
                     mount("config-"+component, "/etc/tatarusgate/"+component, True) + mount("data-"+component, "/var/lib/tatarusgate"),
                     publish=f"127.0.0.1:{args.token_port}:8443" if component == "tokend" else None)
+        # Consumers authenticate their initial key fetch before binding. Wait
+        # for the Token Service listener before starting those one-shot processes.
+        wait_for_listeners([args.token_port])
         service("backend", images["tatarus-connector"], invocation("connector", "backend"),
                 mount("config-backend", "/etc/tatarusgate/backend", True) + mount("data-connector", "/var/lib/tatarusgate") + mount("socket", "/run/tatarusgate"), user="65533:2000", net="none")
         service("connector", images["tatarus-connector"], invocation("connector", "connector"),
@@ -286,20 +305,7 @@ done
         envoy = next(c for c in workloads["gateway"]["containers"] if c["name"] == "envoy")
         service("envoy", args.envoy_image, ["/usr/local/bin/envoy", *envoy["args"]],
                 mount("config-envoy", "/etc/tatarusgate/envoy", True) + mount("envoy-config", "/etc/envoy", True), net="container:"+gateway)
-        deadline = time.monotonic() + 90
-        while True:
-            states = [json.loads(d("inspect", name))[0]["State"] for name in containers]
-            if not all(state["Running"] for state in states):
-                raise ValueError("a service exited during startup")
-            try:
-                for port in (args.gateway_port,args.token_port):
-                    with socket.create_connection(("127.0.0.1", port), timeout=1):
-                        pass
-                break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise ValueError("listeners did not become available")
-                time.sleep(0.2)
+        wait_for_listeners([args.gateway_port, args.token_port])
         probe_env = {**environment, "TATARUS_RELEASE_1A_TEST_TRUST":"disposable-only",
                      "TATARUS_RELEASE_1A_FIXTURE_DIR":str(fixture),
                      "TATARUS_RELEASE_1A_TOKEN_ADDRESS":f"127.0.0.1:{args.token_port}",

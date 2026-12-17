@@ -28,6 +28,13 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install hash-locked build and manifest tooling
+        run: |
+          python3 -m venv "$RUNNER_TEMP/distribution-python"
+          "$RUNNER_TEMP/distribution-python/bin/python" -m pip install --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
       - name: Preload the locked build inputs
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -35,18 +42,18 @@ jobs:
           cargo +1.100.0 fetch --locked --target x86_64-unknown-linux-gnu
       - name: Build each service from the exact clean source with frozen offline Cargo
         run: |
-          python3 -I -B tools/traceability/build_candidate.py \
+          "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/traceability/build_candidate.py \
             --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/candidate-build" \
             > "$RUNNER_TEMP/candidate-build-record.json"
       - name: Package binaries, Debian package and OCI images and exercise each image
         run: |
-          python3 -I -B tools/traceability/package_candidate.py \
+          "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/traceability/package_candidate.py \
             --candidate "$RUNNER_TEMP/candidate-build/candidate" \
             --output "$RUNNER_TEMP/distribution" --images
-          python3 -I -B tools/traceability/package_candidate.py --verify "$RUNNER_TEMP/distribution"
+          "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/traceability/package_candidate.py --verify "$RUNNER_TEMP/distribution"
       - name: Unpack the Debian package into an isolated root and exercise installed binaries
         run: |
-          python3 -I -B tools/ci/smoke_debian_package.py \
+          "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/ci/smoke_debian_package.py \
             --distribution "$RUNNER_TEMP/distribution" --root "$RUNNER_TEMP/package-root" \
             --output "$RUNNER_TEMP/package-smoke" --sudo
       - name: Scan exact images with a current vulnerability database
@@ -62,18 +69,13 @@ jobs:
               --input "$RUNNER_TEMP/distribution/images/$service.docker.tar.gz" \
               --output "$RUNNER_TEMP/image-scans/$service.json"
           done
-          python3 -I -B tools/ci/check_image_scan.py --distribution "$RUNNER_TEMP/distribution" \
+          "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/ci/check_image_scan.py --distribution "$RUNNER_TEMP/distribution" \
             --scans "$RUNNER_TEMP/image-scans" --database-metadata "$RUNNER_TEMP/image-scans/database.json" \
             --output "$RUNNER_TEMP/image-scans/summary.json"
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
       - name: Validate and package the Helm chart
         run: |
           bash tools/helm/fetch_helm.sh "$RUNNER_TEMP/helm"
-          python3 -m venv "$RUNNER_TEMP/chart-python"
-          "$RUNNER_TEMP/chart-python/bin/python" -m pip install --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
-          "$RUNNER_TEMP/chart-python/bin/python" -B tools/helm/test_chart.py --helm "$RUNNER_TEMP/helm/helm"
+          "$RUNNER_TEMP/distribution-python/bin/python" -B tools/helm/test_chart.py --helm "$RUNNER_TEMP/helm/helm"
           mkdir "$RUNNER_TEMP/chart"
           "$RUNNER_TEMP/helm/helm" package charts/tatarusgate \
             --destination "$RUNNER_TEMP/chart" \
@@ -82,7 +84,7 @@ jobs:
       - name: Record the build context and its qualification boundary
         env:
           ARTIFACT_ROOT: ${{ runner.temp }}
-        run: python3 -B tools/ci/engineering_build_record.py
+        run: '"$RUNNER_TEMP/distribution-python/bin/python" -B tools/ci/engineering_build_record.py'
       - name: Retain the complete engineering distribution
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

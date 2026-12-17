@@ -45,7 +45,7 @@ jobs:
           name: pre-release-1a-${{ github.sha }}
           path: ${{ runner.temp }}/engineering-artifacts
       - name: Verify the exact distribution before deployment
-        run: python3 -I -B tools/traceability/package_candidate.py --verify "$RUNNER_TEMP/engineering-artifacts/distribution"
+        run: '"$RUNNER_TEMP/deployment-python/bin/python" -I -B tools/traceability/package_candidate.py --verify "$RUNNER_TEMP/engineering-artifacts/distribution"'
       - name: Build only the disposable fixture generator and probe client
         run: |
           rustup toolchain install 1.100.0 --profile minimal --no-self-update

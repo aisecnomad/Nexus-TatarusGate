@@ -7,16 +7,20 @@ directory only after its integrity checks pass. It accepts the engineering
 inventory schema only; it cannot produce a qualified release.
 
 ```sh
-python3 -I -B tools/traceability/package_candidate.py \
+python3.12 -m venv /absolute/build-tools
+/absolute/build-tools/bin/python -m pip install --require-hashes --only-binary=:all: \
+  -r tools/ci/requirements-traceability.txt
+/absolute/build-tools/bin/python -I -B tools/traceability/package_candidate.py \
   --candidate /absolute/build/candidate \
   --output /absolute/new-distribution \
   --images
-python3 -I -B tools/traceability/package_candidate.py \
+/absolute/build-tools/bin/python -I -B tools/traceability/package_candidate.py \
   --verify /absolute/new-distribution
 ```
 
-The builder needs Python 3.11+, Docker with Buildx, and native Linux amd64. The
-candidate builder and packaging output must stay outside the source checkout.
+The builder needs Python 3.12 or 3.13 with the hash-locked traceability
+requirements, Docker with Buildx, and native Linux amd64. Keep the Python
+environment, candidate build output, and packaging output outside the source checkout.
 `--docker-host` optionally selects an explicit local Docker endpoint. Image
 building is optional; omit `--images` to prepare the binary archive, Debian
 package, and fixed container contexts without accessing a daemon or registry.
