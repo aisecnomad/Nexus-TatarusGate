@@ -16,7 +16,7 @@
 pub mod deployment;
 pub mod envoy;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -318,6 +318,7 @@ pub struct Replicas {
     sent: Mutex<usize>,
     disk: std::sync::OnceLock<DiskReplicas>,
     refuse_mints: std::sync::atomic::AtomicBool,
+    refused_outcomes: Mutex<Vec<BTreeSet<Sha256Digest>>>,
 }
 
 // The exchange pilot uses the real store and its sync-before-acknowledge
@@ -396,6 +397,7 @@ impl Replicas {
             sent: Mutex::new(0),
             disk: std::sync::OnceLock::new(),
             refuse_mints: std::sync::atomic::AtomicBool::new(false),
+            refused_outcomes: Mutex::new(vec![BTreeSet::new(); count]),
         })
     }
 
@@ -480,6 +482,26 @@ impl Replicas {
             .iter()
             .filter(|held| held.contains_key(digest))
             .count()
+    }
+
+    /// Wait until each unavailable replica has seen the signed outcome.
+    /// Repeated attempts must carry the same digest on every replica.
+    pub async fn refused_outcome(&self) -> Sha256Digest {
+        assert!(
+            envoy::eventually(|| {
+                self.refused_outcomes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|seen| !seen.is_empty())
+            })
+            .await
+        );
+        let seen = self.refused_outcomes.lock().unwrap();
+        let mut digests = seen.iter().flatten();
+        let first = *digests.next().unwrap();
+        assert!(digests.all(|digest| *digest == first));
+        first
     }
 
     /// Every record any replica holds, once, verified under `roots`.
@@ -648,9 +670,14 @@ impl Transport for Replicas {
                         position,
                     })
                 }
-                Mode::Refuse => Err(TransportError::Refused(
-                    tatarus_core::Reason::RecordUnavailable,
-                )),
+                Mode::Refuse => {
+                    if record.kind() == StatementKind::DispatchOutcome {
+                        self.refused_outcomes.lock().unwrap()[slot].insert(record.digest());
+                    }
+                    Err(TransportError::Refused(
+                        tatarus_core::Reason::RecordUnavailable,
+                    ))
+                }
                 Mode::Silent => {
                     std::future::pending::<()>().await;
                     Err(TransportError::Deadline)

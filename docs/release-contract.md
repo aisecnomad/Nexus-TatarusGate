@@ -198,6 +198,10 @@ the record is written.
   low-impact read and a reversible annotation. It exercises loss of quorum before dispatch and
   reopens local WAL stores to check acknowledged records. For the annotation it also verifies
   the original commit and the exact note after reopening the backend store. High-impact calls are outside this pilot.
+- A [stock Envoy recovery test](../crates/tatarus-extproc-server/tests/token_exchange/approved.rs)
+  withholds WAL acknowledgement after a committed note. The caller receives the operation ID
+  and an unrecorded outcome signal. The test reopens the writer's journal and verifies the
+  identical signed outcome at quorum and the single effect in the reopened backend.
 - The [backend replacement rehearsal](../deploy/rehearsal/README.md) exercises the record
   service on a retained volume. It checks the original note and commit before replaying the
   operation against the replacement. It covers the resource side of recovery in isolation.
@@ -208,10 +212,9 @@ the record is written.
   check that delivered and withheld replies signal an unrecorded outcome.
   A crash before staging or a signing or storage failure can leave an intent open.
   Reconcile an unknown result with the backend before retrying an action.
-- State: **Shown in a library** for the intent, signed-record recovery and the processing server's
-  reply. A deployment must still demonstrate the caller signal through stock Envoy,
-  recovery with the same writer identity and persistent volume after restart, and a
-  single backend effect.
+- State: **Shown in a library** with a stock Envoy loopback rehearsal. The complete deployed
+  route must still demonstrate the caller signal, recovery with the same writer identity
+  and persistent volume after a service restart, and one independently observed backend effect.
 
 ### RC-8. The floor check is probes and structural subsumption
 

@@ -17,6 +17,7 @@ cargo test --locked -p tatarus-extproc-server --test deployment_path --test toke
 cargo test --locked -p tatarus-extproc --test wal_intent -p tatarus-tokend --test extproc_exchange
 cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange
 cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact approved::an_approved_write_through_stock_envoy_commits_once
+cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome
 cargo test --locked -p tatarus-extproc-server --test token_exchange -- --ignored --exact live::devcontainer_relay_through_stock_envoy_with_mint_quorum_outage
 ```
 
@@ -39,6 +40,7 @@ Require a pass from each stock Envoy case. Check each observation separately.
 | Team-permitted write with no task grant or staged approval | Refusal before the intent or mint. |
 | Same team-permitted write with the signed backend commitment removed | HTTP 403. No further log append or mint. An ordinary read still succeeds. |
 | Approved additive write | One signed grant, matching intent, approval use and mint. The resource commits one note. An identical second call receives a client error and cannot add another note. |
+| Outcome log unavailable after the resource commits | Stock Envoy returns the operation ID and `x-tatarus-outcome-record: unrecorded`. Reopening the writer's journal delivers the original signed outcome to a restored quorum. The reopened resource still holds the single committed note. |
 | Unreadable reply after a write in the gRPC suite | The gateway records `Unknown`. The resource retains its original commit. |
 | Quarantined backend or `tools/list` | HTTP 403. No intent or exchange. |
 

@@ -41,6 +41,13 @@ recorder leaves any unconfirmed copy for reconciliation.
 
 ## Check before qualifying RC-7
 
+The [stock Envoy write rehearsal](qualify-the-read-pilot.md) cuts off outcome
+acknowledgements after the approved note reaches disk. The caller observes
+the operation ID and the unrecorded outcome header. After the pilot closes
+the gateway, it reopens the writer's journal, restores quorum and checks the
+replayed digest against the original. It also reopens the backend and checks
+the single note against that operation. WAL transport in this test is in process.
+
 Run the component and backend process checks from the repository root.
 
 ```sh
