@@ -111,8 +111,7 @@ pub(super) async fn exercise(
     db.sql(DATABASE, CUSTODY_SCHEMA);
     db.sql(
         DATABASE,
-        "GRANT SELECT ON tatarus_memory.tombstone TO tatarus_eraser;
-        GRANT INSERT, SELECT ON tatarus_memory.retirement TO tatarus_eraser",
+        "GRANT INSERT, SELECT ON tatarus_memory.retirement TO tatarus_eraser",
     );
     let native_version = KeyId::parse("dedicated-v1").unwrap();
     let native_key = Secret::random().unwrap();
@@ -225,6 +224,60 @@ pub(super) async fn exercise(
         service.erase(&plan, &Approval(sha256(b"other"))).await,
         Err(Error::Denied)
     );
+    // An origin and its copy use separate partitions and keys. Omitting
+    // the copy must fail before tombstones or key retirements commit.
+    let source_version = KeyId::parse("source-only").unwrap();
+    let source_store = PostgresStore::connect(
+        source.clone(),
+        server.clone(),
+        db.address,
+        DATABASE,
+        WRITER,
+        Keys {
+            id: source_version.clone(),
+            key: SealingKey::new(&Secret::random().unwrap()).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut linked = Record {
+        provenance: record.provenance.clone(),
+        text: record.text.clone(),
+    };
+    linked.provenance.key.partition.domain = BackendName::parse("other-domain").unwrap();
+    let source_partition = linked.provenance.key.partition.clone();
+    assert!(matches!(
+        source_store.insert(&linked).await,
+        Ok(Insert::Written)
+    ));
+    let source_key = linked.provenance.key.clone();
+    linked.provenance.derived_from.push(source_key.clone());
+    linked.provenance.key.partition.trust = crate::PartitionTrust::Scratchpad;
+    linked.provenance.zone = tatarus_core::DataZone::Zone3;
+    assert!(matches!(reader.insert(&linked).await, Ok(Insert::Written)));
+    let omitted = CustodyPlan::new(
+        Plan::new(
+            OperationId::from_random([69; 16]),
+            native.tenant.clone(),
+            owner.clone(),
+            vec![target(
+                source_partition.clone(),
+                Selector::PersonalPartition,
+            )],
+        )
+        .unwrap(),
+        BTreeMap::from([(source_partition, BTreeSet::from([source_version]))]),
+    )
+    .unwrap();
+    let omitted_approval = Approval(service.digest(&omitted).unwrap());
+    assert_eq!(
+        service.erase(&omitted, &omitted_approval).await,
+        Err(Error::Scope)
+    );
+    assert_eq!(manager.destructions.load(Ordering::SeqCst), 0);
+    assert!(source_store.get(&source_key).await.unwrap().is_some());
+    assert!(reader.get(&linked.provenance.key).await.unwrap().is_some());
+
     // One unselected native write uses the same key. Even a validly
     // authorized subset cannot destroy the key for both.
     let shared = make(

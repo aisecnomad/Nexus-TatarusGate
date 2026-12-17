@@ -49,6 +49,8 @@ pub use promotion::{
 pub const MAX_ENTRY_BYTES: usize = 32 * 1024;
 /// Maximum entries validated per search response, including missing entries.
 pub const MAX_SEARCH_ENTRIES: usize = 32;
+/// Maximum transitive origin entries recorded in one record's lineage.
+pub const MAX_DERIVED_FROM: usize = 32;
 /// Lifetime of a scratchpad entry.
 pub const SCRATCHPAD_LIFETIME: Duration = Duration::from_secs(604_800);
 
@@ -202,9 +204,27 @@ pub struct Provenance {
     /// Verified owner and source revision for a promotion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promotion: Option<PromotionProvenance>,
+    /// Transitive closure of the entries this record was derived from,
+    /// sorted and bounded by [`MAX_DERIVED_FROM`]. Records sealed before
+    /// lineage existed decode with an empty list: they rely on the
+    /// tombstone and promotion-lineage checks only, which is why new
+    /// derived writes must go through [`Guard::write_derived`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived_from: Vec<EntryKey>,
 }
 
 impl Provenance {
+    // Older promoted records predate derived_from but still authenticate
+    // their exact scratchpad source. Preserve it on every later derivation.
+    fn origins(&self) -> Option<&[EntryKey]> {
+        let lineage = match (&self.promotion, self.derived_from.as_slice()) {
+            (Some(promotion), []) => std::slice::from_ref(&promotion.source),
+            (Some(promotion), origins) if !origins.contains(&promotion.source) => return None,
+            (_, origins) => origins,
+        };
+        lineage_valid(&self.key, lineage).then_some(lineage)
+    }
+
     fn same_operation(&self, other: &Self) -> bool {
         self.key == other.key
             && self.writer == other.writer
@@ -214,6 +234,7 @@ impl Provenance {
             && self.zone == other.zone
             && self.digest == other.digest
             && self.promotion == other.promotion
+            && self.derived_from == other.derived_from
     }
 }
 
@@ -272,6 +293,38 @@ pub trait Store: Sync {
     ) -> impl Future<Output = Result<Insert, Unavailable>> + Send {
         async { Err(Unavailable) }
     }
+}
+
+/// Whether a record's lineage shape is one the guard may trust: bounded,
+/// strictly sorted (so duplicates are unrepresentable), never self-derived,
+/// and confined to the record's tenant and store. Cross-store derivation is
+/// refused rather than recorded, because one store's journal cannot speak
+/// for another store's tombstones.
+pub(crate) fn lineage_valid(key: &EntryKey, derived_from: &[EntryKey]) -> bool {
+    derived_from.len() <= MAX_DERIVED_FROM
+        && derived_from
+            .windows(2)
+            .all(|pair| matches!(pair, [left, right] if left < right))
+        && derived_from.iter().all(|origin| {
+            origin != key
+                && origin.partition.tenant == key.partition.tenant
+                && origin.partition.store == key.partition.store
+        })
+}
+
+/// Read-path erasure authority consulted before any text is released and
+/// before a derived write is accepted. Implementations answer from the
+/// durable tombstone journal (or, for a single authorised plan, from
+/// [`erasure::Plan::blocks`]); there is no cache and no stale answer:
+/// an unavailable journal is an error, and the guard fails closed.
+pub trait ErasureCheck: Sync {
+    /// Whether `entry` or any entry in its recorded lineage is covered by
+    /// an active tombstone.
+    fn blocks(
+        &self,
+        entry: &EntryKey,
+        derived_from: &[EntryKey],
+    ) -> impl Future<Output = Result<bool, Unavailable>> + Send;
 }
 
 /// Policy and taint effects provided by the enforcement point.
@@ -341,4 +394,73 @@ pub enum Error {
     /// A required dependency did not provide an authoritative result.
     #[error(transparent)]
     Unavailable(#[from] Unavailable),
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tatarus_crypto::sha256;
+
+    fn provenance() -> Provenance {
+        Provenance {
+            key: EntryKey {
+                partition: Partition {
+                    tenant: Namespace::parse("finance").unwrap(),
+                    domain: BackendName::parse("eu-internal").unwrap(),
+                    store: BackendName::parse("memory").unwrap(),
+                    owner: Owner::Personal(UserHandle::from_bytes([7; 8])),
+                    trust: PartitionTrust::Curated,
+                },
+                id: OperationId::from_random([1; 16]),
+            },
+            writer: Subject::User(UserHandle::from_bytes([7; 8])),
+            actor: SpiffeId::parse("spiffe://example.org/ns/finance/sa/agent").unwrap(),
+            tree: Txn::from_random([2; 16]),
+            source: Source {
+                tool: ToolName::parse("remember").unwrap(),
+                model: None,
+                zone: DataZone::Zone2,
+                agent_output: false,
+            },
+            written_at: UnixMillis::from_secs(1_000),
+            expires_at: UnixMillis::from_secs(2_000),
+            zone: DataZone::Zone2,
+            digest: sha256(b"text"),
+            promotion: None,
+            derived_from: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn records_sealed_before_lineage_decode_with_empty_lineage() {
+        // The pre-lineage wire form has no derived_from field at all; it
+        // must still open, with empty lineage, rather than being hidden.
+        let mut wire = serde_json::to_value(provenance()).unwrap();
+        wire.as_object_mut().unwrap().remove("derived_from");
+        let decoded: Provenance = serde_json::from_value(wire).unwrap();
+        assert!(decoded.derived_from.is_empty());
+        assert!(decoded == provenance());
+    }
+
+    #[test]
+    fn lineage_shape_is_bounded_sorted_and_confined() {
+        let record = provenance();
+        let origin = EntryKey {
+            id: OperationId::from_random([3; 16]),
+            ..record.key.clone()
+        };
+        assert!(lineage_valid(&record.key, std::slice::from_ref(&origin)));
+        assert!(!lineage_valid(
+            &record.key,
+            std::slice::from_ref(&record.key)
+        ));
+        assert!(!lineage_valid(
+            &record.key,
+            &[origin.clone(), origin.clone()]
+        ));
+        let mut foreign = origin;
+        foreign.partition.store = BackendName::parse("other-store").unwrap();
+        assert!(!lineage_valid(&record.key, &[foreign]));
+    }
 }

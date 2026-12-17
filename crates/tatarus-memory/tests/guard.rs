@@ -13,10 +13,11 @@ use tatarus_core::{
 };
 use tatarus_crypto::{Secret, sha256};
 use tatarus_inspection::{DetectorPin, SpotlightingSeed};
+use tatarus_memory::erasure::{Plan, Selector, Target};
 use tatarus_memory::{
-    Action, Enforcement, EntryKey, Error, Guard, GuardConfig, Insert, MAX_SEARCH_ENTRIES,
-    MemoryPath, MemoryRoute, Owner, Partition, PartitionTrust, Record, SCRATCHPAD_LIFETIME,
-    Session, Source, Store, Unavailable,
+    Action, Enforcement, EntryKey, ErasureCheck, Error, Guard, GuardConfig, Insert,
+    MAX_DERIVED_FROM, MAX_SEARCH_ENTRIES, MemoryPath, MemoryRoute, Owner, Partition,
+    PartitionTrust, Record, SCRATCHPAD_LIFETIME, Session, Source, Store, Unavailable,
 };
 use zeroize::Zeroizing;
 
@@ -93,6 +94,32 @@ impl Enforcement for Gate {
     }
 }
 
+/// Journal double answering from authorised plans through the same
+/// predicate the durable journal implements, or refusing outright.
+#[derive(Default)]
+struct TestJournal {
+    plans: Mutex<Vec<Plan>>,
+    unavailable: AtomicBool,
+}
+
+impl ErasureCheck for TestJournal {
+    async fn blocks(
+        &self,
+        entry: &EntryKey,
+        derived_from: &[EntryKey],
+    ) -> Result<bool, Unavailable> {
+        if self.unavailable.load(Ordering::Relaxed) {
+            return Err(Unavailable);
+        }
+        Ok(self
+            .plans
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|plan| plan.blocks(entry, derived_from)))
+    }
+}
+
 struct Rig {
     alice: Subject,
     groups: BTreeSet<GroupName>,
@@ -104,6 +131,7 @@ struct Rig {
     clock: Arc<ManualClock>,
     store: TestStore,
     gate: Gate,
+    journal: TestJournal,
 }
 
 impl Rig {
@@ -129,6 +157,7 @@ impl Rig {
             clock: Arc::new(ManualClock::new(UnixMillis::from_secs(1_000))),
             store: TestStore::default(),
             gate: Gate::default(),
+            journal: TestJournal::default(),
         }
     }
 
@@ -154,10 +183,11 @@ impl Rig {
         }
     }
 
-    fn guard(&self) -> Guard<'_, TestStore, Gate> {
+    fn guard(&self) -> Guard<'_, TestStore, Gate, TestJournal> {
         Guard::new(
             &self.store,
             &self.gate,
+            &self.journal,
             self.clock.as_ref(),
             GuardConfig {
                 detector: &self.detector,
@@ -707,4 +737,418 @@ async fn only_the_enforcement_point_for_this_memory_path_can_reach_storage() {
             );
         }
     }
+}
+
+fn derived_key(rig: &Rig, byte: u8) -> EntryKey {
+    EntryKey {
+        id: OperationId::from_random([byte; 16]),
+        ..rig.key.clone()
+    }
+}
+
+fn erase_writes(rig: &Rig, partition: Partition, ids: &[EntryKey]) {
+    let plan = Plan::new(
+        OperationId::from_random([200; 16]),
+        rig.key.partition.tenant.clone(),
+        UserHandle::from_bytes([7; 8]),
+        vec![Target {
+            partition,
+            selector: Selector::Writes(ids.iter().map(|key| key.id.clone()).collect()),
+            backups_expire_at: UnixMillis::from_secs(9_999),
+        }],
+    )
+    .unwrap();
+    rig.journal.plans.lock().unwrap().push(plan);
+}
+
+#[tokio::test]
+async fn pre_lineage_promotion_carries_the_scratchpad_source_into_later_copies() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let session = rig.session();
+    let mut scratchpad = derived_key(&rig, 13);
+    scratchpad.partition.trust = PartitionTrust::Scratchpad;
+    let promoted = rig.key.clone();
+    let copy = derived_key(&rig, 14);
+    guard
+        .write(&session, promoted.clone(), source(), "Reviewed note")
+        .await
+        .unwrap();
+    // Model the authenticated promotion metadata present before derived_from existed.
+    {
+        let mut records = rig.store.records.lock().unwrap();
+        let saved = &mut records.get_mut(&promoted).unwrap().provenance;
+        assert!(saved.derived_from.is_empty());
+        saved.promotion = Some(tatarus_memory::PromotionProvenance {
+            source: scratchpad.clone(),
+            source_revision: sha256(b"revision"),
+            ticket: tatarus_core::TicketId::from_random([1; 16]),
+            approval_digest: sha256(b"approval"),
+            approver: UserHandle::from_bytes([7; 8]),
+        });
+    }
+    let provenance = guard
+        .write_derived(
+            &session,
+            copy.clone(),
+            source(),
+            "Copy",
+            std::slice::from_ref(&promoted),
+        )
+        .await
+        .unwrap();
+    assert!(provenance.derived_from.contains(&scratchpad));
+    assert!(provenance.derived_from.contains(&promoted));
+    erase_writes(&rig, scratchpad.partition.clone(), &[scratchpad]);
+    assert!(matches!(
+        guard.read(&session, &promoted).await,
+        Err(Error::Hidden)
+    ));
+    assert!(matches!(
+        guard.read(&session, &copy).await,
+        Err(Error::Hidden)
+    ));
+    assert!(
+        guard
+            .read_search(&session, &[promoted, copy])
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn derived_record_of_erased_write_is_hidden_on_read_and_search() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let session = rig.session();
+    let origin = rig.key.clone();
+    let derived = derived_key(&rig, 11);
+    let grandchild = derived_key(&rig, 12);
+    guard
+        .write(&session, origin.clone(), source(), "Origin note")
+        .await
+        .unwrap();
+    let recorded = guard
+        .write_derived(
+            &session,
+            derived.clone(),
+            source(),
+            "Derived note",
+            std::slice::from_ref(&origin),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recorded.derived_from.as_slice(),
+        std::slice::from_ref(&origin)
+    );
+    let recorded = guard
+        .write_derived(
+            &session,
+            grandchild.clone(),
+            source(),
+            "Second generation",
+            std::slice::from_ref(&derived),
+        )
+        .await
+        .unwrap();
+    // The closure is transitive: erasing the origin must hide both.
+    assert_eq!(recorded.derived_from.len(), 2);
+    assert!(recorded.derived_from.contains(&origin));
+    assert!(recorded.derived_from.contains(&derived));
+    assert_eq!(
+        guard
+            .read(&session, &grandchild)
+            .await
+            .unwrap()
+            .text
+            .as_str(),
+        "Second generation"
+    );
+
+    erase_writes(
+        &rig,
+        origin.partition.clone(),
+        std::slice::from_ref(&origin),
+    );
+    for key in [&origin, &derived, &grandchild] {
+        assert!(matches!(
+            guard.read(&session, key).await,
+            Err(Error::Hidden)
+        ));
+    }
+    let result = guard
+        .read_search(&session, &[derived, grandchild])
+        .await
+        .unwrap();
+    assert!(result.entries.is_empty());
+    assert_eq!(result.zone, None);
+}
+
+#[tokio::test]
+async fn personal_partition_erasure_blocks_derived_records_in_other_partitions() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let session = rig.session();
+    let origin = rig.scratch();
+    let mut derived = derived_key(&rig, 21);
+    derived.partition.owner = Owner::Team(GroupName::parse("operations").unwrap());
+    derived.partition.trust = PartitionTrust::Scratchpad;
+    guard
+        .write(&session, origin.clone(), source(), "Personal scratch")
+        .await
+        .unwrap();
+    guard
+        .write_derived(
+            &session,
+            derived.clone(),
+            source(),
+            "Team copy",
+            std::slice::from_ref(&origin),
+        )
+        .await
+        .unwrap();
+    assert!(guard.read(&session, &derived).await.is_ok());
+
+    let plan = Plan::new(
+        OperationId::from_random([201; 16]),
+        rig.key.partition.tenant.clone(),
+        UserHandle::from_bytes([7; 8]),
+        vec![Target {
+            partition: origin.partition.clone(),
+            selector: Selector::PersonalPartition,
+            backups_expire_at: UnixMillis::from_secs(9_999),
+        }],
+    )
+    .unwrap();
+    rig.journal.plans.lock().unwrap().push(plan);
+    assert!(matches!(
+        guard.read(&session, &derived).await,
+        Err(Error::Hidden)
+    ));
+    assert!(
+        guard
+            .read_search(&session, std::slice::from_ref(&derived))
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn erasure_journal_unavailable_fails_closed() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let session = rig.session();
+    let origin = rig.key.clone();
+    let derived = derived_key(&rig, 31);
+    guard
+        .write(&session, origin.clone(), source(), "Origin note")
+        .await
+        .unwrap();
+    guard
+        .write_derived(
+            &session,
+            derived.clone(),
+            source(),
+            "Derived note",
+            std::slice::from_ref(&origin),
+        )
+        .await
+        .unwrap();
+
+    rig.journal.unavailable.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        guard.read(&session, &derived).await,
+        Err(Error::Unavailable(_))
+    ));
+    assert!(matches!(
+        guard.read(&session, &origin).await,
+        Err(Error::Unavailable(_))
+    ));
+    assert!(matches!(
+        guard
+            .read_search(&session, std::slice::from_ref(&derived))
+            .await,
+        Err(Error::Unavailable(_))
+    ));
+    let writes = rig.store.writes.load(Ordering::Relaxed);
+    assert!(matches!(
+        guard
+            .write_derived(
+                &session,
+                derived_key(&rig, 32),
+                source(),
+                "Another copy",
+                std::slice::from_ref(&origin),
+            )
+            .await,
+        Err(Error::Unavailable(_))
+    ));
+    assert_eq!(rig.store.writes.load(Ordering::Relaxed), writes);
+}
+
+#[tokio::test]
+async fn write_derived_from_tombstoned_origin_is_refused() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let session = rig.session();
+    let origin = rig.key.clone();
+    guard
+        .write(&session, origin.clone(), source(), "Origin note")
+        .await
+        .unwrap();
+    erase_writes(
+        &rig,
+        origin.partition.clone(),
+        std::slice::from_ref(&origin),
+    );
+
+    let derived = derived_key(&rig, 41);
+    assert!(matches!(
+        guard
+            .write_derived(
+                &session,
+                derived.clone(),
+                source(),
+                "Resurrected copy",
+                std::slice::from_ref(&origin),
+            )
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(!rig.store.records.lock().unwrap().contains_key(&derived));
+    // A tombstoned key itself cannot be rewritten either.
+    assert!(matches!(
+        guard.write(&session, origin, source(), "Origin note").await,
+        Err(Error::Denied)
+    ));
+}
+
+#[tokio::test]
+async fn cyclic_oversized_and_foreign_lineage_is_refused_at_write() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let session = rig.session();
+    let origin = rig.key.clone();
+    guard
+        .write(&session, origin.clone(), source(), "Origin note")
+        .await
+        .unwrap();
+    let derived = derived_key(&rig, 51);
+
+    // Self-derivation is a cycle of length one.
+    assert!(matches!(
+        guard
+            .write_derived(
+                &session,
+                derived.clone(),
+                source(),
+                "Copy",
+                std::slice::from_ref(&derived),
+            )
+            .await,
+        Err(Error::Denied)
+    ));
+    // A missing origin cannot establish lineage.
+    assert!(matches!(
+        guard
+            .write_derived(
+                &session,
+                derived.clone(),
+                source(),
+                "Copy",
+                &[derived_key(&rig, 52)],
+            )
+            .await,
+        Err(Error::Denied)
+    ));
+    // Cross-tenant and cross-store origins are refused, not recorded.
+    let mut foreign = origin.clone();
+    foreign.partition.tenant = Namespace::parse("research").unwrap();
+    assert!(matches!(
+        guard
+            .write_derived(&session, derived.clone(), source(), "Copy", &[foreign])
+            .await,
+        Err(Error::Denied)
+    ));
+    let mut other_store = origin.clone();
+    other_store.partition.store = BackendName::parse("other-store").unwrap();
+    assert!(matches!(
+        guard
+            .write_derived(&session, derived.clone(), source(), "Copy", &[other_store])
+            .await,
+        Err(Error::Denied)
+    ));
+    // More direct origins than the bound.
+    let many: Vec<_> = (0..=MAX_DERIVED_FROM)
+        .map(|index| derived_key(&rig, u8::try_from(index).unwrap().saturating_add(60)))
+        .collect();
+    assert!(matches!(
+        guard
+            .write_derived(&session, derived.clone(), source(), "Copy", &many)
+            .await,
+        Err(Error::Limit)
+    ));
+    // A closure that expands past the bound: an origin already carrying a
+    // full lineage cannot be derived from again.
+    let mut full = rig
+        .store
+        .records
+        .lock()
+        .unwrap()
+        .get(&origin)
+        .unwrap()
+        .provenance
+        .clone();
+    full.derived_from = (0..MAX_DERIVED_FROM)
+        .map(|index| derived_key(&rig, u8::try_from(index).unwrap().saturating_add(100)))
+        .collect();
+    full.derived_from.sort();
+    rig.store
+        .records
+        .lock()
+        .unwrap()
+        .get_mut(&origin)
+        .unwrap()
+        .provenance = full;
+    assert!(matches!(
+        guard
+            .write_derived(
+                &session,
+                derived,
+                source(),
+                "Copy",
+                std::slice::from_ref(&origin),
+            )
+            .await,
+        Err(Error::Limit)
+    ));
+}
+
+#[tokio::test]
+async fn curated_derivation_from_scratchpad_origin_needs_promotion_not_derivation() {
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let session = rig.session();
+    let origin = rig.scratch();
+    guard
+        .write(&session, origin.clone(), source(), "Scratch origin")
+        .await
+        .unwrap();
+    assert!(matches!(
+        guard
+            .write_derived(
+                &session,
+                derived_key(&rig, 71),
+                source(),
+                "Scratch origin",
+                std::slice::from_ref(&origin),
+            )
+            .await,
+        Err(Error::Denied)
+    ));
 }

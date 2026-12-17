@@ -89,10 +89,14 @@ impl<K: MemoryKeys, E: Enforcement> GuardedMemory<K, E> {
         })
     }
 
-    fn guard(&self) -> Guard<'_, PostgresStore<K>, E> {
+    fn guard(&self) -> Guard<'_, PostgresStore<K>, E, PostgresStore<K>> {
+        // The store answers the erasure check from the same database's
+        // committed tombstones the journal writes: no cache, no second
+        // connection, and an unavailable database fails closed.
         Guard::new(
             &self.store,
             &self.enforcement,
+            &self.store,
             self.clock.as_ref(),
             GuardConfig {
                 detector: &self.config.detector,
@@ -115,6 +119,24 @@ impl<K: MemoryKeys, E: Enforcement> GuardedMemory<K, E> {
         text: &str,
     ) -> Result<Provenance, Error> {
         self.guard().write(session, key, source, text).await
+    }
+
+    /// Screens and inserts a write derived from existing entries,
+    /// recording its transitive lineage. See [`Guard::write_derived`].
+    ///
+    /// # Errors
+    /// As [`Guard::write_derived`].
+    pub async fn write_derived(
+        &self,
+        session: &Session<'_>,
+        key: EntryKey,
+        source: Source,
+        text: &str,
+        derived_from: &[EntryKey],
+    ) -> Result<Provenance, Error> {
+        self.guard()
+            .write_derived(session, key, source, text, derived_from)
+            .await
     }
 
     /// Loads and re-screens a single record. See [`Guard::read`].

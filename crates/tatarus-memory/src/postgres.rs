@@ -16,21 +16,23 @@ use zeroize::Zeroizing;
 
 use crate::guard::provenance_current;
 use crate::{
-    EntryKey, Insert, MAX_ENTRY_BYTES, Partition, PartitionTrust, PromotionCommit, Provenance,
-    Record, Store, Unavailable,
+    EntryKey, ErasureCheck, Insert, MAX_ENTRY_BYTES, Partition, PartitionTrust, PromotionCommit,
+    Provenance, Record, Store, Unavailable, lineage_valid,
 };
 
 /// Migration for the dedicated memory database. Apply it as the migration
 /// owner, then grant a separate service role `USAGE` on the schema and `SELECT`
-/// on the entry and tombstone tables and `EXECUTE` on `tatarus_memory.put`.
-/// Grant `EXECUTE` on `tatarus_memory.promote` to the authorized promotion service.
+/// on the entry, tombstone and derived tables and `EXECUTE` on
+/// `tatarus_memory.put` and `tatarus_memory.put_with_lineage`.
+/// Grant `EXECUTE` on `tatarus_memory.promote_with_lineage` to the authorized promotion service.
 /// A separate erasure role may replace a record's
 /// ciphertext with NULL to retain its tombstone.
 pub const POSTGRES_SCHEMA: &str = concat!(
     include_str!("../sql/memory.sql"),
     include_str!("../sql/erasure.sql"),
     include_str!("../sql/promotion.sql"),
-    include_str!("../sql/holds.sql")
+    include_str!("../sql/holds.sql"),
+    include_str!("../sql/derived.sql")
 );
 
 const MAX_SEALED_BYTES: usize = 212_992;
@@ -99,7 +101,11 @@ impl<K: MemoryKeys> PostgresStore<K> {
             AND NOT has_schema_privilege(current_user, 'tatarus_memory', 'CREATE')
             AND has_table_privilege(current_user, 'tatarus_memory.entry', 'SELECT')
             AND has_table_privilege(current_user, 'tatarus_memory.tombstone', 'SELECT')
+            AND has_table_privilege(current_user, 'tatarus_memory.derived', 'SELECT')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.derived', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.derived', 'INSERT,UPDATE')
             AND has_function_privilege(current_user, 'tatarus_memory.put(bytea,bytea,text,bytea)', 'EXECUTE')
+            AND has_function_privilege(current_user, 'tatarus_memory.put_with_lineage(bytea,bytea,text,bytea,bytea[],bytea[])', 'EXECUTE')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.entry', 'INSERT,DELETE,TRUNCATE,TRIGGER')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.tombstone', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.tombstone', 'INSERT,UPDATE')
@@ -197,12 +203,20 @@ impl<K: MemoryKeys> PostgresStore<K> {
         let digest_bytes: &[u8] = digest.as_bytes();
         let partition_bytes: &[u8] = partition.as_bytes();
         database_call(self.client.query_opt(
-            "SELECT e.key_id, e.ciphertext, e.promoted_from_partition, e.promoted_from_entry
+            "SELECT e.key_id, e.ciphertext, e.promoted_from_partition, e.promoted_from_entry,
+                    (SELECT coalesce(array_agg(d.origin_partition ORDER BY d.origin_partition, d.origin_address), '{}')
+                     FROM tatarus_memory.derived AS d WHERE d.address = e.address AND d.partition_address = e.partition_address),
+                    (SELECT coalesce(array_agg(d.origin_address ORDER BY d.origin_partition, d.origin_address), '{}')
+                     FROM tatarus_memory.derived AS d WHERE d.address = e.address AND d.partition_address = e.partition_address)
              FROM tatarus_memory.entry AS e WHERE e.address = $1 AND e.partition_address = $2
              AND NOT EXISTS (SELECT FROM tatarus_memory.tombstone AS t
                  WHERE (t.partition_address = $2 AND t.entry_address IN ($1, '\\x'::bytea))
                     OR (t.partition_address = e.promoted_from_partition
-                        AND t.entry_address IN (e.promoted_from_entry, '\\x'::bytea)))",
+                        AND t.entry_address IN (e.promoted_from_entry, '\\x'::bytea))
+                    OR EXISTS (SELECT FROM tatarus_memory.derived AS d
+                        WHERE d.address = e.address AND d.partition_address = e.partition_address
+                          AND t.partition_address = d.origin_partition
+                          AND t.entry_address IN (d.origin_address, '\\x'::bytea)))",
             &[&digest_bytes, &partition_bytes],
         ))
         .await
@@ -246,6 +260,30 @@ impl<K: MemoryKeys> PostgresStore<K> {
                 return Ok(None);
             }
         } else if lineage_partition.is_some() || lineage_entry.is_some() {
+            return Ok(None);
+        }
+        // The sealed lineage and the derived table must agree exactly:
+        // either copy alone could otherwise be edited to drop an origin
+        // an erasure plan covers. Records sealed before lineage existed
+        // have neither copy and rely on the tombstone checks above.
+        let origin_partitions: Vec<Vec<u8>> = row.try_get(4).map_err(|_| Unavailable)?;
+        let origin_entries: Vec<Vec<u8>> = row.try_get(5).map_err(|_| Unavailable)?;
+        let mut recorded: Vec<(Vec<u8>, Vec<u8>)> =
+            origin_partitions.into_iter().zip(origin_entries).collect();
+        recorded.sort();
+        let mut sealed: Vec<(Vec<u8>, Vec<u8>)> = record
+            .provenance
+            .derived_from
+            .iter()
+            .map(|origin| {
+                Ok((
+                    partition_address(&origin.partition)?.as_bytes().to_vec(),
+                    entry_address(origin)?.as_bytes().to_vec(),
+                ))
+            })
+            .collect::<Result<_, Unavailable>>()?;
+        sealed.sort();
+        if recorded != sealed {
             return Ok(None);
         }
         Ok(Some(record))
@@ -307,11 +345,27 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
         let sealed = seal_record(protector, &version, &digest, record)?;
         let digest_bytes: &[u8] = digest.as_bytes();
         let partition_bytes: &[u8] = partition.as_bytes();
-        let written = database_call(self.client.query_one(
-            "SELECT tatarus_memory.put($1, $2, $3, $4)",
-            &[&digest_bytes, &partition_bytes, &version.as_str(), &sealed],
-        ))
-        .await?;
+        let (origin_partitions, origin_entries) = lineage_addresses(record)?;
+        let written = if origin_entries.is_empty() {
+            database_call(self.client.query_one(
+                "SELECT tatarus_memory.put($1, $2, $3, $4)",
+                &[&digest_bytes, &partition_bytes, &version.as_str(), &sealed],
+            ))
+            .await?
+        } else {
+            database_call(self.client.query_one(
+                "SELECT tatarus_memory.put_with_lineage($1, $2, $3, $4, $5, $6)",
+                &[
+                    &digest_bytes,
+                    &partition_bytes,
+                    &version.as_str(),
+                    &sealed,
+                    &origin_partitions,
+                    &origin_entries,
+                ],
+            ))
+            .await?
+        };
         self.insertion_result(key, written, before).await
     }
 
@@ -350,8 +404,9 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
             crate::Owner::Personal(owner) => owner.as_str(),
             crate::Owner::Team(_) => source.writer.as_str(),
         };
+        let (origin_partitions, origin_entries) = lineage_addresses(destination)?;
         let written = database_call(self.client.query_one(
-            "SELECT tatarus_memory.promote($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            "SELECT tatarus_memory.promote_with_lineage($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
             &[
                 &key.partition.tenant.as_str(),
                 &subject,
@@ -364,6 +419,8 @@ impl<K: MemoryKeys> Store for PostgresStore<K> {
                 &version.as_str(),
                 &sealed,
                 &commit.valid_until().as_millis(),
+                &origin_partitions,
+                &origin_entries,
             ],
         ))
         .await?;
@@ -382,6 +439,60 @@ struct EntryToSeal<'a> {
 struct OpenedEntry {
     provenance: Provenance,
     text: String,
+}
+
+type LineageAddresses = (Vec<Vec<u8>>, Vec<Vec<u8>>);
+
+fn lineage_addresses(record: &Record) -> Result<LineageAddresses, Unavailable> {
+    if !lineage_valid(&record.provenance.key, &record.provenance.derived_from) {
+        return Err(Unavailable);
+    }
+    let mut partitions = Vec::with_capacity(record.provenance.derived_from.len());
+    let mut entries = Vec::with_capacity(record.provenance.derived_from.len());
+    for origin in &record.provenance.derived_from {
+        partitions.push(partition_address(&origin.partition)?.as_bytes().to_vec());
+        entries.push(entry_address(origin)?.as_bytes().to_vec());
+    }
+    Ok((partitions, entries))
+}
+
+/// Whether any of `keys` is covered by a committed tombstone, answered
+/// from the journal's own table with no cache: a tombstone committed by
+/// erasure preparation blocks the next read, and any database failure is
+/// an error the guard turns into a refusal, never a release.
+pub(crate) async fn tombstone_blocks(
+    client: &Client,
+    keys: &[EntryKey],
+) -> Result<bool, Unavailable> {
+    let mut partitions = Vec::with_capacity(keys.len());
+    let mut entries = Vec::with_capacity(keys.len());
+    for key in keys {
+        partitions.push(partition_address(&key.partition)?.as_bytes().to_vec());
+        entries.push(entry_address(key)?.as_bytes().to_vec());
+    }
+    let row = database_call(client.query_one(
+        "SELECT EXISTS (SELECT FROM unnest($1::bytea[], $2::bytea[]) AS k(partition_address, entry_address)
+             JOIN tatarus_memory.tombstone AS t
+               ON t.partition_address = k.partition_address
+              AND t.entry_address IN (k.entry_address, '\\x'::bytea))",
+        &[&partitions, &entries],
+    ))
+    .await?;
+    row.try_get(0).map_err(|_| Unavailable)
+}
+
+impl<K: MemoryKeys> ErasureCheck for PostgresStore<K> {
+    async fn blocks(
+        &self,
+        entry: &EntryKey,
+        derived_from: &[EntryKey],
+    ) -> Result<bool, Unavailable> {
+        self.session_time()?;
+        let mut keys = Vec::with_capacity(derived_from.len().saturating_add(1));
+        keys.push(entry.clone());
+        keys.extend(derived_from.iter().cloned());
+        tombstone_blocks(&self.client, &keys).await
+    }
 }
 
 pub(crate) fn entry_address(key: &EntryKey) -> Result<Sha256Digest, Unavailable> {
@@ -413,6 +524,7 @@ fn seal_record(
 ) -> Result<Vec<u8>, Unavailable> {
     if record.text.len() > MAX_ENTRY_BYTES
         || record.provenance.zone != partition_zone(&record.provenance.key.partition)
+        || !lineage_valid(&record.provenance.key, &record.provenance.derived_from)
     {
         return Err(Unavailable);
     }
@@ -444,6 +556,7 @@ fn open_record(
     let opened: OpenedEntry = serde_json::from_slice(&plaintext).ok()?;
     let text = Zeroizing::new(opened.text);
     if &opened.provenance.key != key
+        || !lineage_valid(key, &opened.provenance.derived_from)
         || opened.provenance.zone != partition_zone(&key.partition)
         || text.len() > MAX_ENTRY_BYTES
         || opened.provenance.digest != sha256(text.as_bytes())

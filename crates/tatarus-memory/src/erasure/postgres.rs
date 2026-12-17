@@ -8,8 +8,8 @@ use tokio::time::timeout;
 use tokio_postgres::{Client, Transaction};
 
 use super::{Attempt, Journal, Plan, Preparation, Presence, Provider, Selector, Target};
-use crate::postgres::{entry_address, partition_address};
-use crate::{EntryKey, Unavailable};
+use crate::postgres::{entry_address, partition_address, tombstone_blocks};
+use crate::{EntryKey, ErasureCheck, Unavailable};
 
 const DEADLINE: Duration = Duration::from_millis(250);
 
@@ -50,6 +50,8 @@ impl PostgresErasure {
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_reviewer', 'INSERT,UPDATE')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE')
+            AND has_table_privilege(current_user, 'tatarus_memory.tombstone', 'SELECT')
+            AND has_table_privilege(current_user, 'tatarus_memory.derived', 'SELECT')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.tombstone', 'UPDATE,DELETE,TRUNCATE')
             FROM pg_catalog.pg_stat_ssl JOIN pg_catalog.pg_roles ON rolname = current_user
             WHERE pid = pg_catalog.pg_backend_pid()";
@@ -138,6 +140,49 @@ impl Journal for PostgresErasure {
             tx.commit().await.map_err(|_| Unavailable)
         };
         timeout(DEADLINE, work).await.map_err(|_| Unavailable)?
+    }
+
+    async fn blocks(
+        &self,
+        entry: &EntryKey,
+        derived_from: &[EntryKey],
+    ) -> Result<bool, Unavailable> {
+        self.tombstoned(entry, derived_from).await
+    }
+}
+
+impl PostgresErasure {
+    async fn tombstoned(
+        &self,
+        entry: &EntryKey,
+        derived_from: &[EntryKey],
+    ) -> Result<bool, Unavailable> {
+        if entry.partition.store != self.native_store
+            || derived_from
+                .iter()
+                .any(|origin| origin.partition.store != self.native_store)
+        {
+            // This journal cannot speak for another store's tombstones.
+            return Err(Unavailable);
+        }
+        let mut keys = Vec::with_capacity(derived_from.len().saturating_add(1));
+        keys.push(entry.clone());
+        keys.extend(derived_from.iter().cloned());
+        let work = async {
+            let db = self.db.lock().await;
+            tombstone_blocks(&db, &keys).await
+        };
+        timeout(DEADLINE, work).await.map_err(|_| Unavailable)?
+    }
+}
+
+impl ErasureCheck for PostgresErasure {
+    async fn blocks(
+        &self,
+        entry: &EntryKey,
+        derived_from: &[EntryKey],
+    ) -> Result<bool, Unavailable> {
+        self.tombstoned(entry, derived_from).await
     }
 }
 
@@ -245,10 +290,13 @@ async fn legally_held(tx: &Transaction<'_>, plan: &Plan) -> Result<bool, Unavail
 async fn records_present(tx: &Transaction<'_>, selection: &Selection) -> Result<bool, Unavailable> {
     let row = tx
         .query_one(
-            "SELECT EXISTS (SELECT FROM tatarus_memory.entry
-        WHERE ciphertext IS NOT NULL AND (
-            (partition_address = $1 AND ($2 OR address = ANY($3::bytea[])))
-            OR (promoted_from_partition = $1 AND ($2 OR promoted_from_entry = ANY($3::bytea[])))))",
+            "SELECT EXISTS (SELECT FROM tatarus_memory.entry AS e
+        WHERE e.ciphertext IS NOT NULL AND (
+            (e.partition_address = $1 AND ($2 OR e.address = ANY($3::bytea[])))
+            OR (e.promoted_from_partition = $1 AND ($2 OR e.promoted_from_entry = ANY($3::bytea[])))
+            OR EXISTS (SELECT FROM tatarus_memory.derived AS d
+                WHERE d.address = e.address AND d.partition_address = e.partition_address AND d.origin_partition = $1
+                  AND ($2 OR d.origin_address = ANY($3::bytea[])))))",
             &[
                 &selection.partition.as_slice(),
                 &selection.all,
@@ -317,10 +365,13 @@ impl Selection {
 }
 
 async fn delete_records(tx: &Transaction<'_>, selection: &Selection) -> Result<(), Unavailable> {
-    tx.execute("UPDATE tatarus_memory.entry SET ciphertext = NULL
-                        WHERE ciphertext IS NOT NULL AND (
-                            (partition_address = $1 AND ($2 OR address = ANY($3::bytea[])))
-                            OR (promoted_from_partition = $1 AND ($2 OR promoted_from_entry = ANY($3::bytea[]))))",
+    tx.execute("UPDATE tatarus_memory.entry AS e SET ciphertext = NULL
+                        WHERE e.ciphertext IS NOT NULL AND (
+                            (e.partition_address = $1 AND ($2 OR e.address = ANY($3::bytea[])))
+                            OR (e.promoted_from_partition = $1 AND ($2 OR e.promoted_from_entry = ANY($3::bytea[])))
+                            OR EXISTS (SELECT FROM tatarus_memory.derived AS d
+                                WHERE d.address = e.address AND d.partition_address = e.partition_address AND d.origin_partition = $1
+                                  AND ($2 OR d.origin_address = ANY($3::bytea[]))))",
                         &[&selection.partition.as_slice(), &selection.all, &selection.addresses])
                         .await.map_err(|_| Unavailable)?;
     Ok(())
