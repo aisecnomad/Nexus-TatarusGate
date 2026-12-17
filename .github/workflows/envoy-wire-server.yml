@@ -117,6 +117,7 @@ jobs:
         run: |
           set -euo pipefail
           cases=(
+            live::concurrent_envoys_report_their_own_governed_listener
             live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange
             approved::an_approved_write_through_stock_envoy_commits_once
             approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome
@@ -126,7 +127,7 @@ jobs:
           for name in "${cases[@]}"; do
             grep -Fx "test $name ... ok" "$RUNNER_TEMP/envoy-pilot.log"
           done
-          grep -E '^test result: ok\. 3 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-pilot.log"
+          grep -E '^test result: ok\. 4 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-pilot.log"
       - name: Require a devcontainer relay read, scope denial and mint outage through stock Envoy
         env:
           TATARUS_ENVOY_BIN: ${{ runner.temp }}/envoy-linux-amd64

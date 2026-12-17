@@ -6,7 +6,9 @@ use common::deployment::connector;
 use std::path::Path;
 use std::process::{Child, Command};
 use tatarus_core::{SpiffeId, SystemClock};
-use tatarus_net::{Destination, ExpectedServer, WorkloadIdentity};
+use tatarus_net::{
+    ClientError, Destination, ExpectedServer, PeerCredPolicy, UdsClient, WorkloadIdentity,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum Inventory {
@@ -109,15 +111,8 @@ pub(super) async fn start(dir: &Path, gate: u16, backend: u16) -> (Envoy, Destin
     let executable = dir.join("envoy");
     fs::write(&executable, bytes).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o500)).unwrap();
-    let listen = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let config = format!(
         include_str!("live.yaml"),
-        listen = listen,
         route = ROUTE,
         agent = agent(),
         gate = cluster("gate", gate, "envoy", &engine()),
@@ -139,17 +134,42 @@ pub(super) async fn start(dir: &Path, gate: u16, backend: u16) -> (Envoy, Destin
             .spawn()
             .unwrap(),
     );
+    let port = listener_port(&mut child.0, dir).await;
+    (
+        child,
+        Destination {
+            address: Address::new("127.0.0.1", port).unwrap(),
+            expected: ExpectedServer::Exact(common::envoy::envoy()),
+        },
+    )
+}
+
+// Let the child bind port zero. Ask that process for the actual address only
+// once its workers are live, without exercising an authorized business call.
+async fn listener_port(child: &mut Child, dir: &Path) -> u16 {
+    let admin = UdsClient::new(
+        dir.join("admin.sock"),
+        PeerCredPolicy::current_process().unwrap(),
+    );
     let deadline = tokio::time::Instant::now().checked_add(GENEROUS).unwrap();
+    let get = |path: &'static str| {
+        http::Request::get(path)
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
     loop {
-        assert!(
-            child.0.try_wait().unwrap().is_none(),
-            "Envoy exited before serving"
-        );
-        if tokio::net::TcpStream::connect(("127.0.0.1", listen))
-            .await
-            .is_ok()
-        {
-            break;
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("Envoy exited before serving: {status}");
+        }
+        match admin.send_until(get("/ready"), deadline).await {
+            Ok(response) if response.status() == http::StatusCode::OK => break,
+            Ok(response) => assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE),
+            Err(ClientError::Connect(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) => {}
+            Err(error) => panic!("Envoy readiness probe failed: {error:?}"),
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -157,16 +177,78 @@ pub(super) async fn start(dir: &Path, gate: u16, backend: u16) -> (Envoy, Destin
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    (
-        child,
-        Destination {
-            address: Address::new("127.0.0.1", listen).unwrap(),
-            expected: ExpectedServer::Exact(common::envoy::envoy()),
-        },
-    )
+    let response = admin
+        .send_until(get("/listeners?format=json"), deadline)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let bytes = tatarus_net::read_limited_within(response.into_body(), 8192, deadline)
+        .await
+        .unwrap();
+    let listeners: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let [listener] = listeners["listener_statuses"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected one governed listener, got {listeners}");
+    };
+    assert_eq!(listener["name"], "first_party");
+    let socket = &listener["local_address"]["socket_address"];
+    assert_eq!(socket["address"], "127.0.0.1");
+    let port = u16::try_from(socket["port_value"].as_u64().unwrap()).unwrap();
+    assert_ne!(port, 0);
+    port
 }
 
 const ANNOTATION: &[u8] = br#"{"id":2,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"idempotency_key":"note-2026-001","note":"Checked","record_id":"inv-2026-001"},"name":"annotate_record"}}"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned Envoy executable in TATARUS_ENVOY_BIN"]
+async fn concurrent_envoys_report_their_own_governed_listener() {
+    let mut world = World::new();
+    let ca = world.take_ca();
+    let first = TempDir::new().unwrap();
+    let second = TempDir::new().unwrap();
+    for dir in [&first, &second] {
+        fs::write(dir.path().join("ca.pem"), ca.bundle_pem()).unwrap();
+        identity(
+            &world,
+            &ca,
+            dir.path(),
+            "envoy",
+            &common::envoy::envoy(),
+            None,
+        );
+        identity(
+            &world,
+            &ca,
+            dir.path(),
+            "egress",
+            &engine(),
+            Some(&pod(GATEWAY_POD)),
+        );
+    }
+    // Hold an upstream address without serving any requests. Readiness is
+    // entirely local to each Envoy's workers and its own bound listener.
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let ((a, destination_a), (mut b, destination_b)) = tokio::join!(
+        start(first.path(), port, port),
+        start(second.path(), port, port)
+    );
+    assert_ne!(destination_a.address.port(), destination_b.address.port());
+    drop(a);
+    assert_eq!(
+        listener_port(&mut b.0, second.path()).await,
+        destination_b.address.port()
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", destination_b.address.port()))
+            .await
+            .is_ok()
+    );
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn annotation_requires_current_reversal_evidence_before_mint() {
