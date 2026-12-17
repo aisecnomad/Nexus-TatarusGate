@@ -2,8 +2,9 @@
 
 Checks enforced across every ``.github/workflows/*.yml`` / ``.yaml`` file:
 1. Every ``uses:`` action reference is pinned to a full 40-hex commit SHA
-   (or ``docker://...@sha256:<64-hex>`` for container actions); repository-local
-   actions (``./``) are exempt.
+   (or ``docker://...@sha256:<64-hex>`` for container actions). Canonical
+   self-repository references (``$/``) use the workflow's revision; legacy
+   repository-local actions (``./``) are exempt.
    One reviewed exception: the SLSA reusable builders
    (``slsa-framework/slsa-github-generator/.github/workflows/*_slsa3.yml``)
    must be called by their release tag ``@vX.Y.Z``.
@@ -45,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SELF_REPOSITORY_RE = re.compile(r"^\$/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 DOCKER_PIN_RE = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-f]{64}$")
 SLSA_BUILDER_RE = re.compile(
     r"^slsa-framework/slsa-github-generator/\.github/workflows/[a-z0-9_]+_slsa3\.yml$"
@@ -1014,6 +1016,14 @@ def validate_uses_ref(
 ) -> str | None:
     """Validate one action reference. Returns canonical `owner/repo` for commit-pinned actions."""
     where = f"{path}:{line_no}"
+    if ref.startswith("$/"):
+        # GitHub binds this form to the workflow's repository revision, not
+        # files supplied by an earlier checkout step. It carries no @ref.
+        # Keep the accepted path canonical instead of exempting arbitrary
+        # strings that happen to start with the self-repository prefix.
+        if not SELF_REPOSITORY_RE.fullmatch(ref) or any(part in (".", "..") for part in ref[2:].split("/")):
+            errors.append(f"{where}: `{ref}` must name a canonical self-repository path without an @ref")
+        return None
     if ref.startswith("./"):
         return None
     if ref.startswith("docker://"):

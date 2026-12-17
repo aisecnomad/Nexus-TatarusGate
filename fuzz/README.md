@@ -20,9 +20,12 @@ the main workspace does not pin, and nothing in it ships in a release.
 `libfuzzer-sys` is exact-pinned and the lock file is committed, like every
 other dependency in this repository.
 
-`.github/workflows/fuzz.yml` runs short confirmation runs when the targets
-or the fuzzed crates change, and a longer weekly campaign. Verified CI
-remains the merge gate; this workflow is not a required check.
+Verified CI calls `.github/workflows/fuzz.yml` for a required smoke run of
+all six targets for 10 seconds each on every change. The same workflow also
+runs standalone confirmation campaigns for 60 seconds per target when the
+targets or fuzzed crates change, and 300 seconds per target weekly. These
+longer campaigns remain advisory. A smoke failure fails the required Verified
+CI aggregate; short runs are regression checks, not exhaustive coverage.
 
 Run a target locally:
 

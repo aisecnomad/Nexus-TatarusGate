@@ -12,7 +12,15 @@ The **Current Status** column distinguishes blocking checks from targets. See [V
 | Latency budget (hot path) | Warm gates 1–3 under 1 ms p99 and governed gates 1–5 under 5 ms p99 without relationship lookup or inspection | Yes (once 8-vCPU rig exists) | **Open (not blocking)** — comparator (`tools/ci/reference_rig.py`) exists; dedicated 8-vCPU reference rig runs pending |
 | Kill-switch drill | p99 propagation <= 1 s on the reference multi-node rig | Yes (Phase 1+) | **Local rehearsal only** (`examples/revocation_latency.py`, `revocation-cluster.yml`); 30-day production rig drill open |
 | Differential conformance | Rust, Go (`controller/internal/jcs`, `contracts/jcs/go`), and Python (`contracts/jcs/python`, `reference/`) agree on shared canonical-JSON & token-profile vectors | Yes | **Active & blocking** in `Verified CI` (`contracts`, `controller`, `rust`, `reference`) |
-| Fuzz (`tatarus-canon`, `tatarus-schema`, `tatarus-mcp`) | libFuzzer targets (`fuzz/`) and Go JCS fuzzing run with zero panics or fixed-point violations | Advisory (Go JCS 20 s fuzzing blocks `controller`) | **Non-blocking** in `.github/workflows/fuzz.yml` (PR path-filtered + weekly); Go JCS 20 s fuzzing is **active & blocking** in `Verified CI` (`controller`) |
+| Fuzz (`tatarus-canon`, `tatarus-schema`, `tatarus-mcp`) | All six libFuzzer targets (`fuzz/`) and Go JCS fuzzing run with zero panics or fixed-point violations | Yes (smoke); longer campaigns advisory | **Active & blocking** in `Verified CI`: `fuzz-smoke` calls the shared `.github/workflows/fuzz.yml` for 10 s per Rust target; Go JCS runs for 20 s in `controller`. Standalone Rust campaigns retain 60 s per target on relevant PRs and 300 s weekly. |
+
+The Rust smoke gate runs without path filters whenever `fuzz/Cargo.toml` exists.
+The base-lane guard refuses a change that removes that marker without explicitly
+retiring the lane. All six targets use the same pinned nightly, cargo-fuzz version,
+sanitizer instrumentation and resource limits as the longer campaigns. A crash,
+timeout, build failure or cancelled job fails the required aggregate; crash
+artifacts are retained for seven days. These short runs catch regressions but do
+not establish exhaustive parser coverage or replace sustained fuzzing.
 
 ## Measured Latency Requirements
 

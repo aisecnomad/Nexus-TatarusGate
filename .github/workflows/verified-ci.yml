@@ -57,6 +57,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       has_cargo: ${{ steps.lanes.outputs.has_cargo }}
+      has_fuzz: ${{ steps.lanes.outputs.has_fuzz }}
       has_controller: ${{ steps.lanes.outputs.has_controller }}
       has_reference: ${{ steps.lanes.outputs.has_reference }}
       has_contracts: ${{ steps.lanes.outputs.has_contracts }}
@@ -109,6 +110,14 @@ jobs:
             if [[ "$before_tree" == "$head_tree" ]]; then mode=skip; fi
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+  fuzz-smoke:
+    name: Fuzz smoke (six parser targets)
+    needs: inventory
+    if: needs.inventory.outputs.has_fuzz == 'true'
+    uses: $/.github/workflows/fuzz.yml
+    with:
+      seconds: 10
 
   fork:
     name: Upstream rebase, patch budget and compatibility
@@ -722,7 +731,7 @@ jobs:
   verified-ci:
     name: Verified CI
     if: always()
-    needs: [inventory, workflows, secrets, reference, rust, deny, msrv, controller, contracts, conformance, traceability, fork, sidecar, middleware]
+    needs: [inventory, workflows, secrets, reference, rust, fuzz-smoke, deny, msrv, controller, contracts, conformance, traceability, fork, sidecar, middleware]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

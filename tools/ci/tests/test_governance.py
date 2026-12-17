@@ -908,6 +908,7 @@ CONTROLLER = (
 # The lane each job runs for. The aggregate accepts a skipped job, so a lane job runs exactly
 # when inventory reports its lane, and the three repository-wide jobs always run.
 LANE_OF_JOB = {
+    "fuzz-smoke": "fuzz",
     "reference": "reference", "rust": "cargo", "deny": "cargo", "msrv": "cargo", "controller": "controller",
     "contracts": "contracts", "conformance": "conformance", "traceability": "traceability", "sidecar": "sidecar",
 }
