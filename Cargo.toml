@@ -50,7 +50,7 @@ thiserror = { version = "=2.0.21", default-features = false, features = ["std"] 
 # Third-party crates: cryptography and TLS. All cryptography goes through
 # tatarus-crypto, which is the only crate that names aws-lc-rs. A FIPS build
 # swaps the `aws-lc-sys` feature for `fips` on this one line.
-aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys"] }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 # No `tls12` feature: TLS 1.2 is not compiled in.
 rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
