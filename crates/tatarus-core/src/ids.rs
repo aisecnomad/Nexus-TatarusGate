@@ -792,6 +792,18 @@ impl ResourceUri {
         let authority = rest.split('/').next().unwrap_or(rest);
         authority.split(':').next().unwrap_or(authority)
     }
+
+    /// The path, as a request to the resource carries it: `/` when the URI
+    /// has none. The type admits one spelling of a path, so a request path
+    /// can be compared with this one byte for byte.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        let rest = self.0.strip_prefix("https://").unwrap_or(&self.0);
+        match rest.find('/') {
+            Some(i) => rest.get(i..).unwrap_or("/"),
+            None => "/",
+        }
+    }
 }
 
 string_id_common!(ResourceUri);
@@ -799,6 +811,18 @@ string_id_common!(ResourceUri);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resource_uri_gives_its_path_as_a_request_carries_it() {
+        for (uri, path) in [
+            ("https://tools.example", "/"),
+            ("https://tools.example:8443", "/"),
+            ("https://tools.example/mcp", "/mcp"),
+            ("https://tools.example:8443/a/b.c", "/a/b.c"),
+        ] {
+            assert_eq!(ResourceUri::parse(uri).unwrap().path(), path, "{uri}");
+        }
+    }
 
     #[test]
     fn txn_round_trips_and_rejects_other_shapes() {

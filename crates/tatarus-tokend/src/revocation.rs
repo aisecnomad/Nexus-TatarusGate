@@ -32,7 +32,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use tatarus_core::{BackendName, Namespace, PodUid, SpiffeId, Subject, ToolName, Txn, UnixMillis};
+use tatarus_core::{BackendName, Namespace, PodUid, SpiffeId, Subject, Txn, UnixMillis};
 use tatarus_revocation::Freshness;
 use tatarus_revocation_state::revocation::{
     Head, Heartbeat, Kill, Kind, Record, Replica, Selector,
@@ -123,8 +123,13 @@ impl ReplicaView {
                 inner.set = Arc::new(next);
             }
             None => {
+                // The authority refuses such an entry at admission, so this is a
+                // journal written before it did. The kind is not a secret and
+                // tells the operator which entry to look for.
                 tracing::error!(
-                    "a verified revocation entry names an identifier of a form this service cannot read; refusing all mints"
+                    kind = ?record.body.payload.selector.kind,
+                    "a verified revocation entry names an identifier of a form this service \
+                     cannot read; refusing all mints until the journal is replaced (REV-059)"
                 );
                 inner.unreadable = true;
             }
@@ -207,12 +212,10 @@ pub fn selector_of(kill: &Kill) -> Option<RevocationSelector> {
         Kind::LogicalAgent => RevocationSelector::AdvisoryAgentLabel(value.clone()),
         Kind::Backend => RevocationSelector::Backend(BackendName::parse(value).ok()?),
         // A tool is named with its backend, `<backend>/<tool>`: a tool name alone is not unique.
+        // The form is defined once, where the enforcement point builds the same selector.
         Kind::Tool => {
-            let (backend, tool) = value.split_once('/')?;
-            RevocationSelector::Tool {
-                backend: BackendName::parse(backend).ok()?,
-                tool: ToolName::parse(tool).ok()?,
-            }
+            let (backend, tool) = kill.selector.tool_parts()?;
+            RevocationSelector::Tool { backend, tool }
         }
     })
 }

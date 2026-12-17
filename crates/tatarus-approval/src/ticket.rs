@@ -25,7 +25,7 @@ use crate::code::{
 use crate::digest::{ApprovalSubject, PreviewBinding};
 use crate::display::MAX_DISPLAY_ARGUMENTS;
 use crate::payment::{PaymentConfirmation, PaymentRoute};
-use crate::webauthn::{VerifiedAssertion, encoded_webauthn_challenge};
+use crate::webauthn::{SignedDecision, VerifiedAssertion, VerifiedDenial, encoded_challenge_for};
 
 /// Default ticket lifetime for a single-approver hold (`15 minutes`, `APR-085`).
 pub const SINGLE_APPROVER_TTL: Duration = Duration::from_secs(15 * 60);
@@ -485,6 +485,9 @@ impl TicketSpec {
 struct IssuedChallenge {
     /// Holding rule this challenge was issued for; only an assertion for that rule may use it.
     rule: RuleId,
+    /// What the challenge is signed for. The signed bytes differ by decision,
+    /// and a challenge issued for one is never accepted for the other.
+    decision: SignedDecision,
     issued_at: UnixMillis,
     used: bool,
 }
@@ -742,8 +745,9 @@ impl Ticket {
         }
     }
 
-    /// Mints a fresh single-use WebAuthn challenge (`CHALLENGE_TTL = 5 minutes`) when
-    /// the signing page loads (`ADR 0012`, `APR-032`, `APR-088`).
+    /// Mints a fresh single-use WebAuthn challenge to **approve**
+    /// (`CHALLENGE_TTL = 5 minutes`) when the signing page loads (`ADR 0012`,
+    /// `APR-032`, `APR-088`). Use [`Ticket::issue_denial_challenge`] for a denial.
     ///
     /// The challenge is stored with `rule`, the holding rule the signing page is
     /// collecting an approval for, and [`Ticket::record_assertion`] accepts it only
@@ -758,6 +762,32 @@ impl Ticket {
     /// or the random source fails.
     pub fn issue_challenge(
         &mut self,
+        rule: &RuleId,
+        now: UnixMillis,
+    ) -> Result<(ChallengeId, String), ApprovalError> {
+        self.issue_challenge_for(SignedDecision::Approve, rule, now)
+    }
+
+    /// Mints a fresh single-use WebAuthn challenge to **deny**. It has the
+    /// limits and the rule binding of [`Ticket::issue_challenge`], and a
+    /// different domain tag in its preimage, so the signature over it is a
+    /// denial and cannot be presented as an approval.
+    ///
+    /// Returns `(challenge_id, base64url_challenge)`.
+    ///
+    /// # Errors
+    /// Those of [`Ticket::issue_challenge`].
+    pub fn issue_denial_challenge(
+        &mut self,
+        rule: &RuleId,
+        now: UnixMillis,
+    ) -> Result<(ChallengeId, String), ApprovalError> {
+        self.issue_challenge_for(SignedDecision::Deny, rule, now)
+    }
+
+    fn issue_challenge_for(
+        &mut self,
+        decision: SignedDecision,
         rule: &RuleId,
         now: UnixMillis,
     ) -> Result<(ChallengeId, String), ApprovalError> {
@@ -779,11 +809,12 @@ impl Ticket {
             ));
         }
         let id = ChallengeId(random_array::<32>().map_err(|_| ApprovalError::Crypto)?);
-        let encoded = encoded_webauthn_challenge(&id, &self.h);
+        let encoded = encoded_challenge_for(decision, &id, &self.h);
         self.challenges.insert(
             id,
             IssuedChallenge {
                 rule: rule.clone(),
+                decision,
                 issued_at: now,
                 used: false,
             },
@@ -791,15 +822,39 @@ impl Ticket {
         Ok((id, encoded))
     }
 
-    /// Look up an unused, live challenge issued for this exact holding rule.
-    /// A denial adapter must check the same binding as an approval before
-    /// calling [`Ticket::deny`]. This lookup does not consume the challenge.
+    /// Look up an unused, live **approval** challenge issued for this exact
+    /// holding rule. This lookup does not consume the challenge.
     ///
     /// # Errors
     /// Returns [`ApprovalError::ChallengeInvalid`] on a missing, used,
-    /// mismatched or stale challenge.
+    /// mismatched or stale challenge, and on one issued to deny.
     pub fn challenge_issued_at(
         &self,
+        id: ChallengeId,
+        rule: &RuleId,
+        now: UnixMillis,
+    ) -> Result<UnixMillis, ApprovalError> {
+        self.live_challenge(SignedDecision::Approve, id, rule, now)
+    }
+
+    /// Look up an unused, live **denial** challenge issued for this exact
+    /// holding rule. This lookup does not consume the challenge.
+    ///
+    /// # Errors
+    /// Returns [`ApprovalError::ChallengeInvalid`] on a missing, used,
+    /// mismatched or stale challenge, and on one issued to approve.
+    pub fn denial_challenge_issued_at(
+        &self,
+        id: ChallengeId,
+        rule: &RuleId,
+        now: UnixMillis,
+    ) -> Result<UnixMillis, ApprovalError> {
+        self.live_challenge(SignedDecision::Deny, id, rule, now)
+    }
+
+    fn live_challenge(
+        &self,
+        decision: SignedDecision,
         id: ChallengeId,
         rule: &RuleId,
         now: UnixMillis,
@@ -809,6 +864,7 @@ impl Ticket {
             .get(&id)
             .ok_or(ApprovalError::ChallengeInvalid)?;
         if ch.used
+            || ch.decision != decision
             || &ch.rule != rule
             || now < ch.issued_at
             || now.since(ch.issued_at) > CHALLENGE_TTL
@@ -1131,6 +1187,57 @@ impl Ticket {
             by: person.clone(),
             denied_at: now,
         };
+        Ok(())
+    }
+
+    /// Records a denial that an eligible approver **signed**, moving the ticket
+    /// irreversibly to [`TicketState::Denied`].
+    ///
+    /// The decision is not an argument: it is the type of `verified`, which
+    /// only a signature over the denial challenge produces. The challenge must
+    /// be one this ticket issued to deny, for the rule the denial names, unused
+    /// and live; it is consumed.
+    ///
+    /// # Errors
+    /// Returns [`ApprovalError`] if the ticket is not pending, the digest or the
+    /// challenge does not match, or the person is not eligible for the rule. A
+    /// digest mismatch voids the ticket, as it does for an approval.
+    pub fn deny_signed(
+        &mut self,
+        verified: &VerifiedDenial,
+        registry: &Registry,
+        exclusions: &ExclusionContext,
+        now: UnixMillis,
+    ) -> Result<(), ApprovalError> {
+        self.refresh_expiry(now)?;
+        if !matches!(self.state, TicketState::Pending) {
+            return Err(ApprovalError::NotPending);
+        }
+        if !constant_time_eq(verified.h().as_bytes(), self.h.as_bytes()) {
+            self.state = TicketState::Void(VoidReason::DigestMismatch);
+            return Err(ApprovalError::DigestMismatch);
+        }
+        // The ceremony chosen at registration holds for a denial too: a
+        // payment ticket takes the browser's payment confirmation only.
+        let witness = verified.witness();
+        if witness.payment_binding != self.payment().map(PaymentConfirmation::binding)
+            || self
+                .payment()
+                .is_some_and(|payment| !payment.accepts(witness))
+        {
+            return Err(ApprovalError::ChallengeInvalid);
+        }
+        self.denial_challenge_issued_at(verified.challenge_id(), verified.rule_id(), now)?;
+        self.deny(
+            verified.person(),
+            verified.rule_id(),
+            registry,
+            exclusions,
+            now,
+        )?;
+        if let Some(ch) = self.challenges.get_mut(&verified.challenge_id()) {
+            ch.used = true;
+        }
         Ok(())
     }
 

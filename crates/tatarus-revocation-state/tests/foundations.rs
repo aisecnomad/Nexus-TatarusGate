@@ -20,12 +20,51 @@ fn freshness_signer() -> Result<SigningKey> {
     Ok(signing_key_from_seed(&[83; 32])?)
 }
 
+/// A selector for a short test name, spelled as its kind is spelled.
 fn selector(tenant: &str, kind: Kind, value: &str) -> Selector {
+    let value = match kind {
+        Kind::Transaction => txn(value),
+        Kind::User => user(value),
+        Kind::Tool => format!("backend-1/{value}"),
+        Kind::Tenant | Kind::Workload | Kind::Instance | Kind::LogicalAgent | Kind::Backend => {
+            value.to_owned()
+        }
+    };
     Selector {
         tenant: tenant.into(),
         kind,
-        value: value.into(),
+        value,
     }
+}
+
+/// Identifiers in the form the authority admits, from the short names the
+/// tests use: a kill names a real identifier of its kind.
+fn hex_of(name: &str, width: usize) -> String {
+    let mut hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+    assert!(
+        hex.len() <= width,
+        "{name} is too long for a test identifier"
+    );
+    while hex.len() < width {
+        hex.push('0');
+    }
+    hex
+}
+
+fn user(name: &str) -> String {
+    format!("usr_{}", hex_of(name, 16))
+}
+
+fn txn(name: &str) -> String {
+    let h = hex_of(name, 32);
+    format!(
+        "del-{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
 }
 
 fn kill(selector: Selector) -> Kill {
@@ -413,7 +452,7 @@ fn checkpoint_refuses_signed_rollback_and_rewrite() -> Result<()> {
     );
 
     // A competing entry made with the same key at the same sequence also fails.
-    let replacement = rolled_back.kill(kill(selector("finance", Kind::User, "replacement")))?;
+    let replacement = rolled_back.kill(kill(selector("finance", Kind::User, "replaced")))?;
     assert_eq!(replacement.body.sequence, checkpoint.sequence);
     assert!(!rolled_back.can_resume(&checkpoint));
     assert!(guarded.apply_entry(&replacement).is_err());
@@ -1128,4 +1167,91 @@ fn argument_hmac_keeps_its_wire_profile() {
         digest,
         "615e97727db368f81f3d7fe85e0b417677002f40844cf55e66560c9e518e1f0e"
     );
+}
+
+/// An entry is permanent, the gateway matches it by exact text and the Token
+/// Service stops minting at one it cannot read. A misspelt value must not get
+/// into the journal: it would match nothing, or stop every mint for good.
+#[test]
+fn a_kill_whose_value_is_not_an_identifier_of_its_kind_is_refused_at_admission() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("kills");
+    Authority::initialize(&path)?;
+    let mut authority = Authority::open(
+        &path,
+        "cluster-a",
+        signing_key_from_seed(&[47; 32])?,
+        freshness_signer()?,
+    )?;
+    let raw = |kind, value: &str| Selector {
+        tenant: "finance".into(),
+        kind,
+        value: value.into(),
+    };
+
+    let misspelt = [
+        (Kind::Tenant, "Finance"),
+        (Kind::Transaction, "txn-1"),
+        (Kind::Workload, "payments-agent"),
+        (Kind::Instance, "Pod_1"),
+        (Kind::User, "alice"),
+        (Kind::Backend, "Payments_MCP"),
+        // A tool is killed on its backend. The bare name is what stopped the
+        // Token Service, and a second separator is not a tool name either.
+        (Kind::Tool, "refund.create"),
+        (Kind::Tool, "payments-mcp/"),
+        (Kind::Tool, "/refund.create"),
+        (Kind::Tool, "payments-mcp/refund/create"),
+        (Kind::Tool, "Payments/refund.create"),
+    ];
+    for (kind, value) in misspelt {
+        let refused = authority.kill(kill(raw(kind, value)));
+        assert!(refused.is_err(), "{kind:?} {value} was admitted");
+    }
+    assert!(authority.entry_after(0)?.is_none(), "nothing was appended");
+
+    let spelled = [
+        raw(Kind::Tenant, "finance"),
+        raw(
+            Kind::Transaction,
+            "del-00000000-0000-4000-8000-000000000001",
+        ),
+        raw(
+            Kind::Workload,
+            "spiffe://test.example/ns/finance/sa/payments-agent",
+        ),
+        raw(Kind::Instance, "pod-1"),
+        raw(Kind::User, "usr_0123456789abcdef"),
+        raw(Kind::User, "spiffe://test.example/ns/finance/sa/scheduler"),
+        raw(Kind::LogicalAgent, "refund-agent"),
+        raw(Kind::Backend, "payments-mcp"),
+        raw(Kind::Tool, "payments-mcp/refund.create"),
+    ];
+    for (n, selector) in spelled.into_iter().enumerate() {
+        let record = authority.kill(kill(selector))?;
+        assert_eq!(record.body.sequence, u64::try_from(n)?.saturating_add(1));
+    }
+    Ok(())
+}
+
+/// The tool selector is built and read in one place, so the enforcement point
+/// that matches a call and the Token Service that refuses a mint cannot come
+/// to mean different tools by one entry.
+#[test]
+fn a_tool_selector_names_the_tool_on_its_backend_and_reads_back() -> Result<()> {
+    use tatarus_core::{BackendName, ToolName};
+
+    let backend = BackendName::parse("payments-mcp")?;
+    let tool = ToolName::parse("refund.create")?;
+    let built = Selector::tool("finance", &backend, &tool);
+    assert_eq!(built.kind, Kind::Tool);
+    assert_eq!(built.tenant, "finance");
+    assert_eq!(built.value, "payments-mcp/refund.create");
+    assert_eq!(built.tool_parts(), Some((backend, tool)));
+    built.check_readable()?;
+
+    let mut other_kind = built.clone();
+    other_kind.kind = Kind::Backend;
+    assert_eq!(other_kind.tool_parts(), None);
+    Ok(())
 }

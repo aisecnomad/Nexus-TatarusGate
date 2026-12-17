@@ -35,6 +35,7 @@ Immutable once accepted. To change a decision, add a new record that supersedes 
 | [0029](0029-irreversible-effects-need-backend-authorization.md) | Highest-assurance irreversible effects need backend authorization | Proposed (V12, issue #240) |
 | [0030](0030-a-task-is-authorized-by-a-signed-grant.md) | A signed TaskGrant authorizes work within its recorded scope | Proposed (V13, issue #238) |
 | [0031](0031-payment-confirmation.md) | Require the native payment ceremony at ticket recording and mint | Proposed |
+| [0032](0032-outcome-recovery-horizon.md) | An unresolved outcome may be a day late, and a replay is the same digest | Accepted |
 
 ## ADR-M001 — Language follows the plane
 

@@ -410,6 +410,7 @@ fn confused_deputy() {
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "portal-web".to_owned(),
                 sub: Subject::User(user_handle),
                 session_started_at: Some(T0),
@@ -505,6 +506,7 @@ fn audience_replay() {
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "scheduler-cli".to_owned(),
                 sub: Subject::Service(spiffe("finance", "nightly-job")),
                 session_started_at: None,
@@ -679,6 +681,7 @@ fn idp_termination() {
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "web-app".to_owned(),
                 sub: user_sub.clone(),
                 session_started_at: Some(T0),
@@ -762,6 +765,7 @@ fn idp_termination() {
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "web-app".to_owned(),
                 sub: user_sub.clone(),
                 session_started_at: Some(T0.plus(Duration::from_secs(10))),
@@ -882,6 +886,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "portal".to_owned(),
                 sub: alice.clone(),
                 session_started_at: Some(T0),
@@ -911,6 +916,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "portal".to_owned(),
                 sub: alice.clone(),
                 session_started_at: Some(T0),
@@ -1023,6 +1029,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         svc.mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "portal".to_owned(),
                 sub: carol.clone(),
                 session_started_at: Some(T0),
@@ -1057,6 +1064,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         svc.mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "portal".to_owned(),
                 sub: carol.clone(),
                 session_started_at: Some(T0),
@@ -1089,6 +1097,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         svc.mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "portal".to_owned(),
                 sub: carol.clone(),
                 session_started_at: Some(T0),
@@ -1113,6 +1122,44 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         )
         .is_ok()
     );
+
+    // 3b. `REV-017` on the edge: the revoked replica is the edge initiator's own. It opens no
+    // tree for any agent pod, while a sibling replica of the same edge workload still does.
+    let edge_r1 = PodUid::parse("pod-00000000-0000-4000-8000-000000000108").unwrap();
+    let edge_r2 = PodUid::parse("pod-00000000-0000-4000-8000-000000000109").unwrap();
+    let mut rev_edge_pod = RevocationSet::new();
+    rev_edge_pod.insert(RevocationSelector::PodInstance(edge_r1.clone()));
+    let from_edge = |edge_pod: PodUid, n: u8| RootMintRequest {
+        edge_caller: world.edge_spiffe.clone(),
+        edge_pod: Some(edge_pod),
+        client_id: "portal".to_owned(),
+        sub: carol.clone(),
+        session_started_at: Some(T0),
+        session_ends_at: Some(SESSION_END),
+        entry_agent: BackendName::parse("support-agent").unwrap(),
+        agent_pod_uid: PodUid::parse(&format!("pod-00000000-0000-4000-8000-0000000001{n}"))
+            .unwrap(),
+        agent_cnf: cnf_for(&[b'e', n]),
+        target_backend: BackendName::parse("support-mcp").unwrap(),
+        target_tool: None,
+        requested_scopes: BTreeSet::from([ticket_scope.clone()]),
+        requested_hops: Some(1),
+        requested_tree_ttl: None,
+        high_assurance: false,
+        advisory_label: None,
+        operation_binding: None,
+        session: None,
+    };
+    assert_eq!(
+        svc.mint_root(from_edge(edge_r1, 10), &world.roots, &rev_edge_pod, T0)
+            .unwrap_err(),
+        MintError::Revoked {
+            kind: "pod_uid",
+            advisory: false,
+        }
+    );
+    svc.mint_root(from_edge(edge_r2, 11), &world.roots, &rev_edge_pod, T0)
+        .unwrap();
 
     // 4. `REV-018`: Revoke `alice` by `Subject` -> all `alice` trees/mints refused; `carol` continues!
     let mut rev_sub = RevocationSet::new();
@@ -1165,6 +1212,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         svc.mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "portal".to_owned(),
                 sub: carol.clone(),
                 session_started_at: Some(T0),
@@ -1197,6 +1245,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         svc.mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "portal".to_owned(),
                 sub: carol.clone(),
                 session_started_at: Some(T0),
@@ -1234,6 +1283,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         svc.mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "portal".to_owned(),
                 sub: carol.clone(),
                 session_started_at: Some(T0),
@@ -1266,6 +1316,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         svc.mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "portal".to_owned(),
                 sub: carol.clone(),
                 session_started_at: Some(T0),
@@ -1298,6 +1349,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         svc.mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "portal".to_owned(),
                 sub: carol,
                 session_started_at: Some(T0),
@@ -1387,6 +1439,7 @@ fn state_isolation() {
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "cli".to_owned(),
                 sub: alice.clone(),
                 session_started_at: Some(T0),
@@ -1420,6 +1473,7 @@ fn state_isolation() {
     let reuse_per_txn_pod = svc.mint_root(
         RootMintRequest {
             edge_caller: world.edge_spiffe.clone(),
+            edge_pod: None,
             client_id: "cli".to_owned(),
             sub: alice.clone(),
             session_started_at: Some(T0),
@@ -1478,6 +1532,7 @@ fn state_isolation() {
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "cli".to_owned(),
                 sub: mallory,
                 session_started_at: Some(T0),
@@ -1554,6 +1609,7 @@ fn hop_budget() {
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "portal".to_owned(),
                 sub: Subject::parse("usr_0123456789abcdef").unwrap(),
                 session_started_at: Some(T0),
@@ -1707,6 +1763,7 @@ fn hop_budget() {
         &mut svc,
         RootMintRequest {
             edge_caller: world.edge_spiffe.clone(),
+            edge_pod: None,
             client_id: "bench-client".to_owned(),
             sub: Subject::Service(spiffe("finance", "bench-svc")),
             session_started_at: None,
@@ -1773,6 +1830,7 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "valid-client".to_owned(),
                 sub: Subject::parse("usr_abcdef0123456789").unwrap(),
                 session_started_at: Some(T0),
@@ -1823,6 +1881,7 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
         svc.mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe,
+                edge_pod: None,
                 client_id: String::new(),
                 sub: Subject::parse("usr_abcdef0123456789").unwrap(),
                 session_started_at: Some(T0),
@@ -1901,6 +1960,7 @@ proptest! {
         let root = svc.mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "prop-client".to_owned(),
                 sub: Subject::parse("usr_0123456789abcdef").unwrap(),
                 session_started_at: Some(T0),
@@ -1991,6 +2051,7 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "rot-client".to_owned(),
                 sub: Subject::parse("usr_abcdef0123456789").unwrap(),
                 session_started_at: Some(T0),
@@ -2025,6 +2086,7 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "rot-client".to_owned(),
                 sub: Subject::parse("usr_abcdef0123456789").unwrap(),
                 session_started_at: Some(T0),
@@ -2143,6 +2205,7 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
     let revocations = RevocationSet::new();
     let root_request = RootMintRequest {
         edge_caller: world.edge_spiffe.clone(),
+        edge_pod: None,
         client_id: "edge-web".to_owned(),
         sub: Subject::Service(spiffe("finance", "scheduler")),
         session_started_at: None,
@@ -2427,6 +2490,7 @@ fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "ha-gateway-client".to_owned(),
                 sub: Subject::Service(spiffe("finance", "scheduler")),
                 session_started_at: None,
@@ -2555,6 +2619,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "portal".to_owned(),
                 sub: Subject::parse("usr_0123456789abcdef").unwrap(),
                 session_started_at: Some(T0),
@@ -2640,6 +2705,7 @@ fn operation_bound_exchange_requires_matching_durable_intent() {
         .mint_root(
             RootMintRequest {
                 edge_caller: world2.edge_spiffe.clone(),
+                edge_pod: None,
                 client_id: "portal".to_owned(),
                 sub: Subject::parse("usr_0123456789abcdef").unwrap(),
                 session_started_at: Some(T0),
@@ -2779,6 +2845,7 @@ fn operation_bound_exchange_rejects_every_intent_field_mismatch() {
             .mint_root(
                 RootMintRequest {
                     edge_caller: world.edge_spiffe.clone(),
+                    edge_pod: None,
                     client_id: "portal".to_owned(),
                     sub: Subject::parse("usr_0123456789abcdef").unwrap(),
                     session_started_at: Some(T0),

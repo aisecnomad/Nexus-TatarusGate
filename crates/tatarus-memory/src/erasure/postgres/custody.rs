@@ -543,7 +543,8 @@ fn require_approval(
 // Every selected row (even one already wiped) needs a key retirement.
 // Check version use across all native partitions, including wiped rows which
 // can survive in backups. The key manager must still fence concurrent writes.
-// A promoted destination also needs an explicit tombstone in this operation.
+// Every promoted or derived destination also needs an explicit tombstone
+// in this operation. Its own target then checks that partition's key versions.
 async fn check_inventory(tx: &Transaction<'_>, item: &Retirement<'_>) -> Result<(), Error> {
     let selection = Selection::new(item.attempt.target())?;
     let versions: Vec<_> = item.versions.iter().map(KeyId::as_str).collect();
@@ -553,7 +554,10 @@ async fn check_inventory(tx: &Transaction<'_>, item: &Retirement<'_>) -> Result<
          WHERE (e.partition_address=$1 AND
                 (($2 OR e.address=ANY($3::bytea[])) <> (e.key_id=ANY($4::text[]))))
             OR ((e.key_id=ANY($4::text[])
-                 OR (e.promoted_from_partition=$1 AND ($2 OR e.promoted_from_entry=ANY($3::bytea[]))))
+                 OR (e.promoted_from_partition=$1 AND ($2 OR e.promoted_from_entry=ANY($3::bytea[])))
+                 OR EXISTS (SELECT FROM tatarus_memory.derived d
+                     WHERE d.address=e.address AND d.partition_address=e.partition_address
+                       AND d.origin_partition=$1 AND ($2 OR d.origin_address=ANY($3::bytea[]))))
                 AND NOT EXISTS (SELECT FROM tatarus_memory.tombstone t
                      WHERE t.tenant=$5 AND t.operation=$6 AND t.partition_address=e.partition_address
                        AND t.entry_address IN (e.address, '\\x'::bytea))))",

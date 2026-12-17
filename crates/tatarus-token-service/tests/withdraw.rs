@@ -24,8 +24,9 @@ use support::{
 use tatarus_core::Subject;
 use tatarus_registry::StateIsolation;
 use tatarus_token_service::{
-    ExchangeCaller, ExchangeRequest, MintError, MintedToken, RenewalRequest, RevocationSet,
-    RootMintRequest, StoreSize, TokenService, Withdrawn,
+    ExchangeCaller, ExchangeRequest, MintError, MintedToken, PodBindingChange, PodBindingConflict,
+    PodBindingRecord, PodHeldFor, RenewalRequest, RevocationSet, RootMintRequest, StoreSize,
+    TokenService, Withdrawn,
 };
 
 const LATER: Duration = Duration::from_secs(5);
@@ -298,4 +299,77 @@ fn a_mint_whose_tree_has_ended_is_not_held_and_its_pod_stays_bound() {
     // A binding is kept for the life of the process when its tree ends. That is not undone.
     assert_eq!(svc.store_size(), dropped);
     assert_eq!(dropped.pod_bindings, 1);
+}
+
+/// The pod bindings are the one part of the service's memory whose loss admits a mint that
+/// must be refused, so a host keeps them: the service reports each change, in order, and a
+/// service that starts again applies them and refuses what the first one refused.
+#[test]
+fn the_pod_bindings_a_host_kept_are_enforced_by_the_service_that_restores_them() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    // A host that did not ask is given nothing, and nothing piles up for it.
+    planner_root(&world, &mut svc, 40).unwrap();
+    assert!(svc.take_pod_binding_changes().is_empty());
+
+    svc.keep_pod_binding_changes();
+    let kept = planner_root(&world, &mut svc, 41).unwrap();
+    let dropped = planner_root(&world, &mut svc, 42).unwrap();
+    assert_eq!(svc.withdraw(&dropped, T0), Withdrawn::Root);
+    let held = |n: u32, token: &MintedToken| PodBindingRecord {
+        agent: spiffe("finance", "planner-agent"),
+        pod: pod(n),
+        held_for: PodHeldFor::Tree(token.claims.txn.clone()),
+    };
+    let changes = svc.take_pod_binding_changes();
+    assert_eq!(
+        changes,
+        [
+            PodBindingChange::Bound(held(41, &kept)),
+            PodBindingChange::Bound(held(42, &dropped)),
+            PodBindingChange::Released(held(42, &dropped)),
+        ]
+    );
+    // Taken once.
+    assert!(svc.take_pod_binding_changes().is_empty());
+
+    // The service that starts again knows none of the trees and all of the bindings.
+    let mut restarted = world.new_service();
+    restarted.keep_pod_binding_changes();
+    for change in changes.clone() {
+        restarted.restore_pod_binding(change).unwrap();
+    }
+    assert_eq!(restarted.store_size().pod_bindings, 1);
+    assert_eq!(
+        planner_root(&world, &mut restarted, 41).unwrap_err(),
+        MintError::StateIsolationViolation {
+            isolation: StateIsolation::PerTxnPod,
+            pod_uid: pod(41),
+        }
+    );
+    planner_root(&world, &mut restarted, 42).unwrap();
+    // What was restored is not reported again; the new binding is.
+    assert_eq!(restarted.take_pod_binding_changes().len(), 1);
+
+    // A change written twice, as after a crash between the write and its acknowledgement,
+    // changes nothing. One that contradicts what is held is refused and changes nothing.
+    let mut again = world.new_service();
+    for change in changes.iter().chain(&changes).cloned() {
+        again.restore_pod_binding(change).unwrap();
+    }
+    assert_eq!(again.store_size().pod_bindings, 1);
+    let other = PodBindingRecord {
+        held_for: PodHeldFor::Tree(dropped.claims.txn.clone()),
+        ..held(41, &kept)
+    };
+    for conflicting in [
+        PodBindingChange::Bound(other.clone()),
+        PodBindingChange::Released(other),
+    ] {
+        assert_eq!(
+            again.restore_pod_binding(conflicting),
+            Err(PodBindingConflict)
+        );
+    }
+    assert_eq!(again.store_size().pod_bindings, 1);
 }

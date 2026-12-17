@@ -11,7 +11,7 @@ use tatarus_core::{
 use tatarus_crypto::sha256;
 use tatarus_registry::{CredentialId, Registry};
 
-use crate::webauthn::verify_bound;
+use crate::webauthn::{SignedDecision, VerifiedDenial, verify_bound};
 use crate::{
     ApprovalError, ApprovalSubject, AssertionError, AssertionResponse, Ceremony, RelyingParty,
     Ticket, TicketSpec, VerifiedAssertion,
@@ -192,6 +192,46 @@ impl PaymentConfirmation {
         ceremony: &Ceremony<'_>,
         response: &AssertionResponse<'_>,
     ) -> Result<VerifiedAssertion, AssertionError> {
+        self.verify_for(
+            SignedDecision::Approve,
+            registry,
+            stored_sign_count,
+            ceremony,
+            response,
+        )
+    }
+
+    /// Verify signed payment data made **to deny**: every check of
+    /// [`Self::verify`], against the denial challenge of the ceremony.
+    ///
+    /// # Errors
+    /// Those of [`Self::verify`]; [`AssertionError::ChallengeMismatch`] when
+    /// the signature covers the approval challenge.
+    pub fn verify_denial(
+        &self,
+        registry: &Registry,
+        stored_sign_count: u32,
+        ceremony: &Ceremony<'_>,
+        response: &AssertionResponse<'_>,
+    ) -> Result<VerifiedDenial, AssertionError> {
+        self.verify_for(
+            SignedDecision::Deny,
+            registry,
+            stored_sign_count,
+            ceremony,
+            response,
+        )
+        .map(VerifiedDenial::from_denial_challenge)
+    }
+
+    fn verify_for(
+        &self,
+        decision: SignedDecision,
+        registry: &Registry,
+        stored_sign_count: u32,
+        ceremony: &Ceremony<'_>,
+        response: &AssertionResponse<'_>,
+    ) -> Result<VerifiedAssertion, AssertionError> {
         let id = CredentialId::parse(response.credential_id)
             .map_err(|_| AssertionError::UnknownCredential)?;
         let (person, key) = self
@@ -212,6 +252,7 @@ impl PaymentConfirmation {
             ceremony,
             response,
             Some(self),
+            decision,
         )
     }
 }

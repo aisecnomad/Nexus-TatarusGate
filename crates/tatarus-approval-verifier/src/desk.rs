@@ -7,7 +7,7 @@ use http::StatusCode;
 use tatarus_approval::{ApprovalError, AssertionError};
 use tatarus_core::{RuleId, TicketId};
 
-use crate::wire::{AssertionOutcome, AssertionSubmission, IssuedChallenge, PageModel};
+use crate::wire::{AssertionOutcome, AssertionSubmission, Decision, IssuedChallenge, PageModel};
 
 /// A boxed future, as the desk port returns.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -23,11 +23,12 @@ pub trait TicketDesk: Send + Sync {
     /// The ticket as the page shows it.
     fn page(&self, ticket: &TicketId) -> BoxFuture<'_, Result<PageModel, DeskError>>;
 
-    /// A fresh challenge for `rule` on `ticket`.
+    /// A fresh challenge for `rule` on `ticket`, to sign for `decision`.
     fn challenge(
         &self,
         ticket: &TicketId,
         rule: &RuleId,
+        decision: Decision,
     ) -> BoxFuture<'_, Result<IssuedChallenge, DeskError>>;
 
     /// Hands over an assertion with the approver's decision.

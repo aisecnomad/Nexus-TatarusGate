@@ -136,10 +136,18 @@ struct TokenServiceProcess {
     records: Arc<MintRecords>,
     stop: Option<oneshot::Sender<()>>,
     feed: tokio::task::JoinHandle<()>,
+    /// Holds the process's pod binding journal for as long as it runs.
+    _state: tempfile::TempDir,
 }
 
 impl TokenServiceProcess {
-    async fn start(service: TokenService, world: &World, ca: &DevCa) -> Self {
+    async fn start(mut service: TokenService, world: &World, ca: &DevCa) -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let (bindings, _) = tatarus_tokend::PodBindingJournal::open(
+            &state.path().join(tatarus_tokend::POD_BINDINGS_DIR),
+            &mut service,
+        )
+        .unwrap();
         let replay = Some(Arc::new(tatarus_tokend::MemoryReplayStore::new(
             world.clock.clone(),
         )));
@@ -164,6 +172,7 @@ impl TokenServiceProcess {
         });
         let endpoint = Arc::new(TokenEndpoint::new(EndpointParts {
             admission: tatarus_tokend::AdmissionLimits::default(),
+            bindings,
             service,
             roots: Arc::new(world.roots.clone()),
             revocation: Arc::new(NothingRevoked),
@@ -205,6 +214,7 @@ impl TokenServiceProcess {
             records,
             stop: Some(stop),
             feed,
+            _state: state,
         }
     }
 

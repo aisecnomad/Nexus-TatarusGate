@@ -66,6 +66,10 @@ pub use enrolment::{
     AuditKeyEnrolmentRequest, EnrolledNodeAuditKey, EnrolmentError, VerifiedSvidAttestation,
     enrol_node_audit_key, sign_enrolment_request,
 };
+pub use integrity::{
+    AirGappedVerifier, AppendOnlyProof, AuditEntry, IntegrityViolation, TamperEvidence,
+    VerifiedEntry, proof_from_evidence, verify_append_only, verify_hash_linkage,
+};
 pub use merkle::{
     ConsistencyProof, INNER_DOMAIN_PREFIX, InclusionProof, LEAF_DOMAIN_PREFIX, MerkleError,
     MerkleTree, compute_root, empty_tree_root, hash_inner, hash_leaf, verify_consistency_proof,

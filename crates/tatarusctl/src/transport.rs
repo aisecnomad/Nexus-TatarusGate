@@ -456,7 +456,7 @@ mod tests {
                 Selector {
                     tenant: "drill".into(),
                     kind: Kind::Transaction,
-                    value: format!("txn-{number}"),
+                    value: format!("del-00000000-0000-4000-8000-{number:012}"),
                 },
                 "test-operator",
                 "drill",
@@ -516,7 +516,7 @@ mod tests {
                 Selector {
                     tenant: "drill".into(),
                     kind: Kind::Transaction,
-                    value: "txn-after-panic".into(),
+                    value: "del-00000000-0000-4000-8000-0000000000ff".into(),
                 },
                 "test-operator",
                 "drill",
@@ -530,7 +530,7 @@ mod tests {
             assert_eq!(page.entries.len(), 1);
             assert_eq!(
                 page.entries[0].body.payload.selector.value,
-                "txn-after-panic"
+                "del-00000000-0000-4000-8000-0000000000ff"
             );
         }
         Ok(())

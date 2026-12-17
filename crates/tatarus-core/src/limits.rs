@@ -128,6 +128,13 @@ pub mod audit {
     /// An intent with no outcome is reported this long after its call
     /// deadline (proposed).
     pub const INTENT_WITHOUT_OUTCOME_AFTER: Duration = Duration::from_secs(5 * 60);
+    /// How old a dispatch outcome signed by its own enforcement point may be
+    /// when a WAL replica stores it. An outcome that missed its quorum is
+    /// retried from the node's outcome journal, so it arrives late by as
+    /// long as the outage lasted. Past this age a replica refuses it and the
+    /// journal sets it aside for a person to resolve; the intent it would
+    /// have closed is reported by reconciliation as unknown.
+    pub const OUTCOME_RECOVERY_HORIZON: Duration = Duration::from_secs(24 * 60 * 60);
     /// The longest life of a node's audit key.
     pub const NODE_AUDIT_KEY_MAX_LIFE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
     /// How long receipts, approvals and approval assertions are kept.

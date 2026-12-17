@@ -55,7 +55,7 @@ fn selector(number: usize) -> Selector {
     Selector {
         tenant: "drill".into(),
         kind: Kind::Transaction,
-        value: format!("txn-{number}"),
+        value: format!("del-00000000-0000-4000-8000-{number:012}"),
     }
 }
 
