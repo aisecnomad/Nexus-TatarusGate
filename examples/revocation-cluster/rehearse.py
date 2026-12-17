@@ -130,7 +130,8 @@ def prepare(kubectl, image, binary, issuer, root):
 
 
 def drill(kubectl):
-    selector = ["--tenant", "drill", "--kind", "transaction", "--value", uuid.uuid4().hex]
+    # The authority admits a kill that names a real transaction identifier.
+    selector = ["--tenant", "drill", "--kind", "transaction", "--value", f"del-{uuid.uuid4()}"]
     local = ["--dir", RUNTIME, "--cluster", CLUSTER]
     route = ["--network-config", f"{RUNTIME}/network.json"]
     journal = f"{RUNTIME}/journal"

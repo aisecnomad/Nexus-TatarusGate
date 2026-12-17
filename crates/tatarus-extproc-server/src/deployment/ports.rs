@@ -12,8 +12,8 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use tatarus_audit_ledger::ReceiptDecision;
 use tatarus_canon::to_canonical_bytes;
 use tatarus_core::{
-    EnforcementMode, OperationId, Reason, Refusal, ResourceUri, RouteId, Stage, TaintView,
-    ToolName, UnixMillis,
+    BackendName, EnforcementMode, OperationId, Reason, Refusal, ResourceUri, RouteId, Stage,
+    TaintView, ToolName, UnixMillis,
 };
 use tatarus_crypto::random::random_array;
 use tatarus_dispatch_record::IntentFacts;
@@ -197,9 +197,11 @@ impl RoutePorts {
                 resolved.backend.name.as_str().to_owned(),
             ));
         }
-        if let Some(tool) = tool {
-            selectors.push(selector(Kind::Tool, tool.as_str().to_owned()));
-        }
+        selectors.extend(tool_selector(
+            &tenant,
+            self.route.as_ref().map(|resolved| &resolved.backend.name),
+            tool,
+        ));
         selectors
     }
 
@@ -915,9 +917,81 @@ impl RouteAudiencePort for RoutePorts {
     }
 }
 
+/// The selector a call to `tool` is checked against, once the Engine has
+/// named the tool.
+///
+/// A tool is killed on its backend, as `<backend>/<tool>`: the form the
+/// authority admits and the Token Service reads. The list is matched by exact
+/// text, so a selector spelled any other way here would let a killed tool
+/// through. A tool is only ever named on a resolved route; without one there
+/// is no backend to name it on and the route's own refusal stands.
+fn tool_selector(
+    tenant: &str,
+    backend: Option<&BackendName>,
+    tool: Option<&ToolName>,
+) -> Option<Selector> {
+    Some(Selector::tool(tenant, backend?, tool?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One kill, written once by an operator, must stop the tool at the
+    /// enforcement point and at the Token Service. Both read the entry the
+    /// authority admitted, so the selector built here has to be that entry's.
+    #[test]
+    fn a_tool_kill_the_authority_admits_is_the_one_a_call_is_checked_against() {
+        use tatarus_revocation_state::revocation::{Authority, Block, Kill, Operation, Replica};
+        use tatarus_revocation_state::signing_key_from_seed;
+
+        let backend = BackendName::parse("payments-mcp").unwrap();
+        let tool = ToolName::parse("refund.create").unwrap();
+        let other = ToolName::parse("refund.read").unwrap();
+        let checked = tool_selector("finance", Some(&backend), Some(&tool)).unwrap();
+        assert_eq!(checked.value, "payments-mcp/refund.create");
+        assert_eq!(tool_selector("finance", None, Some(&tool)), None);
+        assert_eq!(tool_selector("finance", Some(&backend), None), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("kills");
+        Authority::initialize(&journal).unwrap();
+        let entry = || signing_key_from_seed(&[47; 32]).unwrap();
+        let freshness = || signing_key_from_seed(&[83; 32]).unwrap();
+        let mut authority = Authority::open(&journal, "cluster-a", entry(), freshness()).unwrap();
+        // What `tatarusctl kill --kind tool --value payments-mcp/refund.create` commits.
+        let record = authority
+            .kill(Kill::operator(
+                Selector {
+                    tenant: "finance".into(),
+                    kind: Kind::Tool,
+                    value: "payments-mcp/refund.create".into(),
+                },
+                "operator-1",
+                "drill",
+            ))
+            .unwrap();
+        let mut replica =
+            Replica::new("cluster-a", entry().public_key(), freshness().public_key()).unwrap();
+        replica.apply_entry(&record).unwrap();
+        let time = 1_796_309_511_000;
+        let now = Instant::now();
+        replica
+            .apply_heartbeat(&authority.heartbeat(time).unwrap(), time, now)
+            .unwrap();
+
+        assert_eq!(
+            replica.check(std::slice::from_ref(&checked), Operation::ReadOnly, now),
+            Err(Block::Revoked)
+        );
+        let spared = tool_selector("finance", Some(&backend), Some(&other)).unwrap();
+        assert!(
+            replica
+                .check(std::slice::from_ref(&spared), Operation::ReadOnly, now)
+                .is_ok(),
+            "another tool on the backend is not killed"
+        );
+    }
 
     #[test]
     fn the_request_to_be_sent_supplies_the_arguments_for_policy() {

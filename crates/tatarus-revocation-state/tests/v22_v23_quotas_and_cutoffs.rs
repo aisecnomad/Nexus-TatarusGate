@@ -13,11 +13,33 @@ use tempfile::tempdir;
 
 const CLUSTER: &str = "cluster-v22-v23";
 
+/// Identifiers in the form the authority admits, from the short names the
+/// tests use: a kill names a real identifier of its kind.
+fn hex_of(name: &str, width: usize) -> String {
+    let mut hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+    assert!(
+        hex.len() <= width,
+        "{name} is too long for a test identifier"
+    );
+    while hex.len() < width {
+        hex.push('0');
+    }
+    hex
+}
+
+fn user(name: &str) -> String {
+    format!("usr_{}", hex_of(name, 16))
+}
+
+fn workload(name: &str) -> String {
+    format!("spiffe://test.example/ns/default/sa/{name}")
+}
+
 fn user_selector(tenant: &str, user: &str) -> Selector {
     Selector {
         tenant: tenant.to_owned(),
         kind: Kind::User,
-        value: user.to_owned(),
+        value: self::user(user),
     }
 }
 
@@ -25,7 +47,7 @@ fn workload_selector(tenant: &str, workload: &str) -> Selector {
     Selector {
         tenant: tenant.to_owned(),
         kind: Kind::Workload,
-        value: workload.to_owned(),
+        value: self::workload(workload),
     }
 }
 
@@ -186,7 +208,7 @@ fn v23_session_cutoff_scopes_pre_cutoff_trees_and_never_downgrades_persistent_ki
     // 1. Initial session cutoff at T = 5_000 ms.
     let r1 = authority.kill(Kill::session_cutoff(
         "acme",
-        "alice",
+        user("alice"),
         "idp:okta",
         "idp_session_revoked",
         5_000,
@@ -255,7 +277,7 @@ fn v23_session_cutoff_scopes_pre_cutoff_trees_and_never_downgrades_persistent_ki
     // 2. Older or equal cutoff is idempotent and does not append a new journal entry.
     let stale = authority.kill(Kill::session_cutoff(
         "acme",
-        "alice",
+        user("alice"),
         "idp:okta",
         "idp_session_revoked",
         4_500,
@@ -265,7 +287,7 @@ fn v23_session_cutoff_scopes_pre_cutoff_trees_and_never_downgrades_persistent_ki
     // 3. Strictly newer cutoff at T = 7_000 advances the watermark monotonically.
     let r2 = authority.kill(Kill::session_cutoff(
         "acme",
-        "alice",
+        user("alice"),
         "idp:okta",
         "idp_session_revoked",
         7_000,
@@ -307,7 +329,7 @@ fn v23_session_cutoff_scopes_pre_cutoff_trees_and_never_downgrades_persistent_ki
     // 5. Later session-cutoff event NEVER downgrades a persistent kill.
     let no_downgrade = authority.kill(Kill::session_cutoff(
         "acme",
-        "alice",
+        user("alice"),
         "idp:okta",
         "idp_session_revoked",
         99_999,
@@ -320,7 +342,13 @@ fn v23_session_cutoff_scopes_pre_cutoff_trees_and_never_downgrades_persistent_ki
     let req_cutoff = KillRequest {
         cluster: CLUSTER.to_owned(),
         authority_key: entry_pub.as_bytes().try_into()?,
-        kill: Kill::session_cutoff("acme", "alice", "idp:okta", "idp_session_revoked", 8_000),
+        kill: Kill::session_cutoff(
+            "acme",
+            user("alice"),
+            "idp:okta",
+            "idp_session_revoked",
+            8_000,
+        ),
         challenge: [0x77; 32],
     };
     let ack = authority.commit(req_cutoff.clone())?;
@@ -353,12 +381,18 @@ fn v23_rejects_session_cutoff_on_non_user_selectors_and_invalid_timestamps() -> 
     assert!(authority.kill(bad_workload).is_err());
 
     // Zero timestamp must be rejected.
-    let zero_cutoff = Kill::session_cutoff("acme", "bob", "idp:okta", "idp_session_revoked", 0);
+    let zero_cutoff =
+        Kill::session_cutoff("acme", user("bob"), "idp:okta", "idp_session_revoked", 0);
     assert!(authority.kill(zero_cutoff).is_err());
 
     // Timestamp beyond MAX_SAFE_INTEGER must be rejected.
-    let huge_cutoff =
-        Kill::session_cutoff("acme", "bob", "idp:okta", "idp_session_revoked", 1u64 << 54);
+    let huge_cutoff = Kill::session_cutoff(
+        "acme",
+        user("bob"),
+        "idp:okta",
+        "idp_session_revoked",
+        1u64 << 54,
+    );
     assert!(authority.kill(huge_cutoff).is_err());
     Ok(())
 }
@@ -530,7 +564,7 @@ fn logout_churn_for_one_user_uses_one_automated_slot() -> Result<()> {
         for step in 1..=3 {
             authority.kill(Kill::session_cutoff(
                 "tenant-a",
-                "alice",
+                user("alice"),
                 "idp:okta",
                 "idp_session_revoked",
                 now.saturating_add(step * 1_000),
@@ -580,7 +614,7 @@ fn a_cutoff_older_than_the_longest_tree_leaves_the_automated_quota() -> Result<(
         .max(1);
     authority.kill(Kill::session_cutoff(
         "tenant-a",
-        "alice",
+        user("alice"),
         "idp:okta",
         "idp_session_revoked",
         expired,

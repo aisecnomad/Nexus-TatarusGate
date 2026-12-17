@@ -186,6 +186,10 @@ struct SelectorArgs {
     tenant: String,
     #[arg(long)]
     kind: SelectorKind,
+    /// The identifier, spelled as its kind is: a tenant namespace, a `del-`
+    /// transaction, a SPIFFE ID for a workload, a pod UID for an instance, a
+    /// `usr_` handle or SPIFFE ID for a user, a backend name, or
+    /// `<backend>/<tool>` for a tool.
     #[arg(long)]
     value: String,
 }
@@ -369,6 +373,13 @@ async fn main() -> Result<()> {
             owner,
             reason_code,
         } => {
+            // The authority refuses a value that is not an identifier of its
+            // kind. Saying so here, before anything is sent, names the fault
+            // where the operator can see it. A kill is permanent.
+            let selector = Selector::from(selector);
+            selector
+                .check_readable()
+                .context("the selector cannot be admitted")?;
             let key = verifying_key(&key)?;
             let challenge = random::random_array().context("OS entropy unavailable")?;
             let request = KillRequest {
@@ -377,7 +388,7 @@ async fn main() -> Result<()> {
                     .as_bytes()
                     .try_into()
                     .context("invalid Ed25519 key length")?,
-                kill: Kill::operator(selector.into(), owner, reason_code),
+                kill: Kill::operator(selector, owner, reason_code),
                 challenge,
             };
             let mut io = BufReader::new(transport::connect(&dir, Endpoint::Operator).await?);

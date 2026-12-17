@@ -330,8 +330,10 @@ reason says where to look.
 - Run one replica. The state is not shared, and `"single_replica_memory"`
   protects against replayed proofs on one replica only.
 - Roll the Revocation service and this process out together: the process reads
-  a kill that names a tool as `<backend>/<tool>`, and a kill it cannot read
-  makes it refuse every mint until it is restarted ([TD10](../kernel/known-limits.md#tatarus-tokend)).
+  a kill that names a tool as `<backend>/<tool>`. The authority refuses a new
+  kill that is not spelled as its kind. An entry this process cannot read,
+  from a journal written before that rule, makes it refuse every mint until
+  the journal is replaced ([TD10](../kernel/known-limits.md#tatarus-tokend)).
 - The catalog version only moves forward. To roll back, sign the earlier
   content as a new, higher version.
 
