@@ -814,12 +814,12 @@ async fn a_call_without_a_body_is_released_by_its_headers_alone() {
     scenario.payload = Vec::new();
     let rig = Rig::start(scenario, BACKEND_BODY).await;
 
-    let reply = rig.send(request("GET", "/mcp", FORGED, b"")).await;
+    let reply = rig.send(request("POST", "/mcp", FORGED, b"")).await;
     assert_delivered(&reply, RELEASED_BODY);
     let seen = rig.backend.take();
     assert_eq!(seen.len(), 1);
     let seen = &seen[0];
-    assert_eq!(seen.method, "GET");
+    assert_eq!(seen.method, "POST");
     assert!(seen.body.is_empty());
     assert_eq!(
         seen.values("authorization"),
@@ -837,9 +837,20 @@ async fn a_call_without_a_body_is_released_by_its_headers_alone() {
             seen.names()
         );
     }
-    let record = rig.server.log.lock().unwrap();
-    assert_eq!(record.engine_bodies, [Vec::<u8>::new()]);
-    assert_eq!(record.order, ["engine", "intent", "exchange", "inspect"]);
+    {
+        let record = rig.server.log.lock().unwrap();
+        assert_eq!(record.engine_bodies, [Vec::<u8>::new()]);
+        assert_eq!(record.order, ["engine", "intent", "exchange", "inspect"]);
+    }
+
+    // The gates decide a body, and Envoy forwards the method as the caller sent it. The same
+    // call as a `GET` is not the call that was decided: it is refused at the Check, and
+    // neither the Engine nor the backend hears of it. This test sent a `GET` until the
+    // server began to refuse one.
+    let reply = rig.send(request("GET", "/mcp", FORGED, b"")).await;
+    assert_refused(&reply, 403, "route_forbidden");
+    nothing_reached_the_backend(&rig);
+    assert_eq!(rig.server.log.lock().unwrap().engine_bodies.len(), 1);
 }
 
 // ---- What is refused ----------------------------------------------------------------------------
