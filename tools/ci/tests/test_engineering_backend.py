@@ -12,6 +12,25 @@ import engineering_backend as rig
 
 
 class BackendRehearsal(unittest.TestCase):
+    def test_staged_server_requires_exact_read_only_bind(self):
+        volumes = {"state": "store", "seed": "fixture"}
+        info = {
+            "Config": {"User": "65531:65530"},
+            "HostConfig": {"NetworkMode": "none", "ReadonlyRootfs": True, "Privileged": False,
+                           "CapAdd": None, "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges"]},
+            "Mounts": [
+                {"Type": "volume", "Destination": "/state", "Name": "store", "RW": True},
+                {"Type": "volume", "Destination": "/seed", "Name": "fixture", "RW": False},
+                {"Type": "bind", "Destination": rig.CONNECTOR, "Source": "/server", "RW": False},
+            ],
+        }
+        rig.check_mounts(info, "init", volumes, None, Path("/server"))
+        with self.assertRaises(ValueError):
+            rig.check_mounts(info, "init", volumes, None)
+        for change in [{"RW": True}, {"Source": "/other"}]:
+            with mock.patch.dict(info["Mounts"][-1], change), self.assertRaises(ValueError):
+                rig.check_mounts(info, "init", volumes, None, Path("/server"))
+
     def test_private_archive_contents(self):
         stream = io.BytesIO(rig.fixture(65532, 0o700, b"private test data"))
         with tarfile.open(fileobj=stream) as archive:

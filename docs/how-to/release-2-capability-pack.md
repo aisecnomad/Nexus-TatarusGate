@@ -20,7 +20,7 @@ access and renewal of a token issued before payment protection was enabled.
   race detector and checks ten exact rollout, admission, discovery and route
   publication tests. The Go test binary has its own digest and makes
   no FIPS claim. Install the workflow's Go toolchain and a C compiler.
-  It inventories the 64 external tests and four
+  It inventories the 66 external tests and four
   release measurements and emits no report.
 - Adding `--capability-report` requires the external cases to run in the
   same staged workspace and target directory. A missing target, fixture,
@@ -66,7 +66,7 @@ python3 -B tools/ci/build_fips.py --target-dir "$out/build" \
 The Linux FIPS workflow provisions [pinned disposable fixtures](../../tools/ci/phase5-fixtures.sh)
 and saves a version 2 report after all checks pass. Inspect the result against
 the manifest. Require every row from 1 through 13, the separate governance
-group and exactly 64 external passes. Each named case must run once in
+group and exactly 66 external passes. Each named case must run once in
 the targeted pass. The runner rejects zero matches, duplicate or skipped tests,
 an ordinary library in place of a test binary and changed executable hashes.
 
@@ -78,7 +78,11 @@ rotation and withdrawal, and SPIRE outage and recovery. Require all 15 stock
 Envoy wire cases, the signed read, annotation and outage case, grpc-go
 interoperability, the relay read and mint outage, a network-isolated Docker
 workspace read, ten live taint checks and the token service nonce restart
-and session-loss check. Six of the live taint checks cover [protected recordings](protected-recordings.md).
+and session-loss check. The connector fixture runs the staged client and
+service in separate containers with a read before and after a store restart.
+The Envoy loopback fixture checks paired reads and inventory failures. These
+local samples cannot establish deployed latency. Six of the live taint checks
+cover [protected recordings](protected-recordings.md).
 They exercise separate conversion and release decisions, durable MNPI taint
 on withheld results, and refusal of late, mismatched or unacknowledged results.
 Compare the commit, parents, OS, kernel, target and executable hashes against the

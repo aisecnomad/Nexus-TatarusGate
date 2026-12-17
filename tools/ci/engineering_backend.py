@@ -21,7 +21,7 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from deterministic_benchmark import command, digest
-from engineering_image import TAG
+from engineering_image import BASE, TAG
 from reference_rig import hex_value, require
 
 CONNECTOR = "/usr/local/bin/tatarus-connector"
@@ -102,11 +102,13 @@ def volumes(image, body):
         yield names
 
 
-def check_mounts(info, role, names, client):
+def check_mounts(info, role, names, client, server_binary=None):
     """Check the daemon's resolved topology before the process starts."""
     expected = {f"/{path}": ("volume", names[key], write) for path, (key, write) in MOUNTS[role].items()}
     if role == "client":
         expected["/read-client"] = ("bind", str(client), False)
+    elif server_binary is not None:
+        expected[CONNECTOR] = ("bind", str(server_binary), False)
     mounts = info["Mounts"]
     actual = {m["Destination"]: (m["Type"], m.get("Name") or m["Source"], m["RW"]) for m in mounts}
     require(len(mounts) == len(expected) and actual == expected, f"unexpected {role} mounts")
@@ -119,7 +121,7 @@ def check_mounts(info, role, names, client):
 
 
 @contextmanager
-def workload(image, role, names, args, client=None, checksum=None):
+def workload(image, role, names, args, client=None, checksum=None, *, server_binary=None):
     flags = [f"--mount=type=volume,source={names[key]},target=/{path}" + ("" if write else ",readonly")
              for path, (key, write) in MOUNTS[role].items()]
     uid, entrypoint = BACKEND_UID, CONNECTOR
@@ -128,23 +130,25 @@ def workload(image, role, names, args, client=None, checksum=None):
         flags += [f"--mount=type=bind,source={client},target={entrypoint},readonly",
                   "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777",
                   f"--env=TATARUS_RECORD_SHA256={checksum}"]
+    elif server_binary is not None:
+        flags.append(f"--mount=type=bind,source={server_binary},target={CONNECTOR},readonly")
     with container(image, uid, flags, entrypoint, args) as (cid, info):
-        check_mounts(info, role, names, client)
+        check_mounts(info, role, names, client, server_binary)
         yield cid
 
 
-def run(image, client):
+def run(image, client, *, server_binary=None):
     body = f"Invoice {secrets.token_hex(16)}"
     checksum = hashlib.sha256(body.encode()).hexdigest()
     with volumes(image, body) as names:
         init = ["init-store", "--state-dir", STATE, "--seed", SEED]
-        with workload(image, "init", names, init) as cid:
+        with workload(image, "init", names, init, server_binary=server_binary) as cid:
             docker("start", "--attach", cid)
         serve = ["backend", "--state-dir", STATE, "--socket", SOCKET, "--credential", KEY,
                  "--connector-uid", str(CLIENT_UID), "--socket-group", str(GROUP)]
         test = ["--ignored", "--exact", "--color", "never", "--test-threads=1", TEST]
         for _ in range(2):
-            with workload(image, "backend", names, serve) as server:
+            with workload(image, "backend", names, serve, server_binary=server_binary) as server:
                 docker("start", server)
                 with workload(image, "client", names, test, client, checksum) as reader:
                     try:
@@ -153,9 +157,25 @@ def run(image, client):
                         sys.stderr.buffer.write(error.output)
                         raise
                     require(lines.count(f"test {TEST} ... ok") == 1, "missing verified read")
+                    require(sum("test result: ok. 1 passed; 0 failed; 0 ignored;" in line
+                                for line in lines) == 1, "expected one successful read test")
                 docker("stop", "--time=10", server)
                 require(docker("wait", server) == "0", "backend did not shut down cleanly")
     return checksum
+
+
+def run_staged(server, client):
+    """Exercise the two Cargo artifacts from the capability run in a pinned runtime."""
+    docker("pull", "--platform=linux/amd64", BASE)
+    with TemporaryDirectory() as tmp:
+        staged = []
+        for name, source in (("server", server), ("client", client)):
+            path = Path(tmp).resolve() / name
+            shutil.copyfile(source, path)
+            path.chmod(0o555)
+            require(digest(source) == digest(path), f"staged {name} differs from Cargo output")
+            staged.append(path)
+        run(BASE, staged[1], server_binary=staged[0])
 
 
 def build_client(destination):
