@@ -1298,12 +1298,20 @@ async fn observability_mode_turned_on_part_way_ends_the_stream() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_route_with_no_binding_is_refused_before_the_engine() {
+    // A route with no binding forwards nothing. It is refused at the Check, before gates 1
+    // to 3 reserve anything, and no longer on the stream after a reservation that then had
+    // to be given back: there is no claim, so no stream opens at all.
     let mut scenario = Scenario::new();
     scenario.binding = None;
-    let (answer, log) = refused_stream(scenario, &first()).await;
-    assert_eq!(reason_of(&answer), "policy_error");
+    let mut rig = Rig::start(scenario);
+    let Verdict::Deny(response) = rig.verdict().await else {
+        panic!("a route with no binding was allowed");
+    };
+    assert_eq!(response.refusal.reason, Reason::PolicyError);
+    assert_eq!(response.refusal.stage, Stage::Validate);
+    let log = rig.finish().await;
     asked_nobody(&log);
-    assert_eq!(settled_once(&log).budget, Budget::Release(Reservation(7)));
+    assert!(log.lock().unwrap().settled.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
