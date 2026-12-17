@@ -88,26 +88,26 @@
     ]
   },
   "candidate": {
-    "commit": "c34e5a19759d08377959d9f549bd3fa96ae9aec4",
-    "deployment_sha256": "6dc7bf265ac81e55c2e13a61e6c94613f1cd66a246603397a1fd7260f479ff86",
+    "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+    "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
     "environment": "isolated-netns-envoy-1.40.2"
   },
   "results": {
     "RC-1": {
       "candidate": {
-        "commit": "c34e5a19759d08377959d9f549bd3fa96ae9aec4",
-        "deployment_sha256": "6dc7bf265ac81e55c2e13a61e6c94613f1cd66a246603397a1fd7260f479ff86",
+        "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
-      "conditions": "Host network namespaces tg-wl, tg-px and tg-cn. Envoy 1.40.2 listens on 10.88.1.1:8080. The connector listens on 127.0.0.1:9443 in tg-px only. From tg-wl, TCP to 10.88.1.1:9443 and to 10.88.2.2:8443 returned connection refused, and 127.0.0.1:9443 was the workload's own loopback. TCP to 10.88.1.1:8080 connected. A raw TCP write of a bearer token to the connector from tg-px completed the TCP handshake and produced zero handler reads. The authorised read then returned HTTP 200.",
+      "conditions": "Host network namespaces tg-wl, tg-px and tg-cn. Envoy 1.40.2 listens on 10.88.1.1:8080. The connector listens on 127.0.0.1:9443 in tg-px only. From tg-wl, TCP to 10.88.1.1:9443 and to 10.88.2.2:8443 returned connection refused, and 127.0.0.1:9443 was the workload's own loopback. TCP to 10.88.1.1:8080 connected. From tg-px the agent identity presented the captured credential over TLS with a tools/call body and received HTTP 401. The handler read count stayed 0. The authorised read then returned HTTP 200.",
       "outcome": "pass",
       "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     },
     "RC-2": {
       "candidate": {
-        "commit": "c34e5a19759d08377959d9f549bd3fa96ae9aec4",
-        "deployment_sha256": "6dc7bf265ac81e55c2e13a61e6c94613f1cd66a246603397a1fd7260f479ff86",
+        "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
@@ -117,8 +117,8 @@
     },
     "RC-3": {
       "candidate": {
-        "commit": "c34e5a19759d08377959d9f549bd3fa96ae9aec4",
-        "deployment_sha256": "6dc7bf265ac81e55c2e13a61e6c94613f1cd66a246603397a1fd7260f479ff86",
+        "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
@@ -128,8 +128,8 @@
     },
     "RC-4": {
       "candidate": {
-        "commit": "c34e5a19759d08377959d9f549bd3fa96ae9aec4",
-        "deployment_sha256": "6dc7bf265ac81e55c2e13a61e6c94613f1cd66a246603397a1fd7260f479ff86",
+        "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
@@ -139,30 +139,30 @@
     },
     "RC-5": {
       "candidate": {
-        "commit": "c34e5a19759d08377959d9f549bd3fa96ae9aec4",
-        "deployment_sha256": "6dc7bf265ac81e55c2e13a61e6c94613f1cd66a246603397a1fd7260f479ff86",
+        "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
-      "conditions": "The authorised read's canonical body sha256 is cd703432eb215c28167510ea896d251fd739944b9a14520a34eb8683e9e45211. The intent digest, the mint digest and the body the connector observed are that digest. The audience at the intent is https://records.internal/mcp. Operation op-7e83c97c-93be-4486-bfc9-461c87b00ec0. A refund and a benign-labelled refund were not dispatched. The reversible annotation commit was not part of this run.",
+      "conditions": "The authorised read's canonical body sha256 is cd703432eb215c28167510ea896d251fd739944b9a14520a34eb8683e9e45211. The intent digest, the mint digest and the body the connector observed are that digest. The audience at the intent is https://records.internal/mcp. Operation op-21230d3f-9e9c-40e9-870c-b14794351ba1. A refund and a benign-labelled refund were not dispatched. The reversible annotation commit was not part of this run.",
       "outcome": "pass",
       "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     },
     "RC-6": {
       "candidate": {
-        "commit": "c34e5a19759d08377959d9f549bd3fa96ae9aec4",
-        "deployment_sha256": "6dc7bf265ac81e55c2e13a61e6c94613f1cd66a246603397a1fd7260f479ff86",
+        "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
-      "conditions": "One gateway. After the workload kill, mint count stayed 14 and all 12 revocation samples were denied. The revocation sample batch finished in 121359785 ns. After a 5.1 s heartbeat age, both a read and a write returned HTTP 503 and the handler saw no new arrival. A rolling 30-day multi-gateway percentile was not collected and is not claimed.",
+      "conditions": "One gateway. After the workload kill, mint count stayed 14 and all 12 revocation samples were denied. The revocation sample batch finished in 121191418 ns, inside the 1 s bound. After a 5.1 s heartbeat age, both a read and a write returned HTTP 503, which is not the healthy refund's HTTP 403, and the handler saw no new arrival. A rolling 30-day multi-gateway percentile was not collected and is not claimed.",
       "outcome": "pass",
       "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     },
     "RC-7": {
       "candidate": {
-        "commit": "c34e5a19759d08377959d9f549bd3fa96ae9aec4",
-        "deployment_sha256": "6dc7bf265ac81e55c2e13a61e6c94613f1cd66a246603397a1fd7260f479ff86",
+        "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
@@ -172,8 +172,8 @@
     },
     "RC-8": {
       "candidate": {
-        "commit": "c34e5a19759d08377959d9f549bd3fa96ae9aec4",
-        "deployment_sha256": "6dc7bf265ac81e55c2e13a61e6c94613f1cd66a246603397a1fd7260f479ff86",
+        "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
@@ -183,23 +183,23 @@
     },
     "RC-9": {
       "candidate": {
-        "commit": "c34e5a19759d08377959d9f549bd3fa96ae9aec4",
-        "deployment_sha256": "6dc7bf265ac81e55c2e13a61e6c94613f1cd66a246603397a1fd7260f479ff86",
+        "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
-      "conditions": "Reconcile of the live read's intent, mint, outcome and receipt returned 0 findings. The same records with the receipt omitted returned a CommittedWithoutReceipt finding. The same records with the intent omitted returned OutcomeWithoutIntent findings.",
+      "conditions": "Reconcile joined the live read's WAL intent, mint and outcome. The receipt id in the clean check was that outcome's operation id, not a receipt read from a spool. With that id, reconcile returned 0 findings. The same records with the receipt omitted returned a CommittedWithoutReceipt finding. The same records with the intent omitted returned OutcomeWithoutIntent findings.",
       "outcome": "pass",
       "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     },
     "RC-10": {
       "candidate": {
-        "commit": "c34e5a19759d08377959d9f549bd3fa96ae9aec4",
-        "deployment_sha256": "6dc7bf265ac81e55c2e13a61e6c94613f1cd66a246603397a1fd7260f479ff86",
+        "commit": "f910b7d48eab3b0dab5ec1df432c0c1add6adf9e",
+        "deployment_sha256": "9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317",
         "environment": "isolated-netns-envoy-1.40.2"
       },
       "level": "deployed",
-      "conditions": "12 successful gateway reads and 12 baseline handler reads on one host. Gateway p50 24806168 ns, p95 26828479 ns, p99 26828479 ns. Baseline p99 15764 ns. Added p99 26812715 ns. Exchange unavailable: 12 errors, gateway p99 5012507160 ns. WAL unavailable: 12 errors, gateway p99 9222356 ns. Revocation: 12 denials, gateway p99 9654601 ns. The behaviour detector caps consecutive use of one tool, so the sample is 12 distinct records across 4 delegation trees. The 15 percent design target was not met and is not claimed.",
+      "conditions": "12 successful gateway reads and 12 baseline handler reads on one host. Each arm records its own start offsets; they are not one shared replay. Gateway p50 19336255 ns, p95 20622459 ns, p99 20622459 ns. Baseline p99 19135 ns. Added p99 20603324 ns. Exchange unavailable: 12 errors, gateway p99 5004696203 ns. WAL unavailable: 12 errors, gateway p99 5223332 ns. Revocation: 12 denials, gateway p99 3029548 ns. The behaviour detector caps consecutive use of one tool, so the sample is 12 distinct records across 4 delegation trees. The 15 percent design target was not met and is not claimed.",
       "outcome": "pass",
       "evidence": "https://github.com/aisecnomad/Nexus-TatarusGate/blob/e6a24df0532860c7e7a065e34558d87c7651504d/docs/traceability/envoy-isolated/report.json"
     }

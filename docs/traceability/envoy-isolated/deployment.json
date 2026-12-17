@@ -10,7 +10,7 @@
   "envoy_sha256": "1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc",
   "envoy_version": "1.40.2",
   "extproc_server_sha256": "2fdb03281e9734c586f4c0e848bb78661ab41fe1f74009f1c9764d2f06924d33",
-  "harness_sha256": "1fe1a95fa7ee5f257deb340792d4d9b5684e05f3ae16309820622d2f71063601",
+  "harness_sha256": "5cbba687571603a2d5f6208acd420a9297ed681296593eb47cd346f4202d9088",
   "schema": "tatarus.isolated-deployment.v1",
   "tokend_sha256": "c1ff89dfd41675fae5986b67167241020ac22a3fb6db42d79d879d4be80796d9",
   "topology": "one-host-three-netns",

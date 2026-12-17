@@ -1,150 +1,150 @@
 {
-  "capture_sha256": "14bb6181e633e6a8c95f8d9bfcf9d87d42b08bd12e9a2f602d78b6aa1faeed7a",
-  "plan_sha256": "387e2351ccafda8096604026b3025d88413e6929f579350d934a6059b5abb6e4",
+  "capture_sha256": "8f9bb2096cb11298cb0d669460a72c7241b3cae478d2e3033f8686c08a1ab7ae",
+  "plan_sha256": "0b4ab32e6a3fa35c36e5826e3c01042d6342afc82ad2efc8619af02afa3e8fc9",
   "release_authorized": false,
   "runs": {
     "exchange": {
       "baseline": {
         "attempts": 12,
-        "attempts_per_second": 0.2,
+        "attempts_per_second": 0.06666666666666667,
         "denied": 0,
-        "duration_ns": 60000000000,
+        "duration_ns": 180000000000,
         "error_rate": 0.0,
         "errors": 0,
-        "p50_ns": 2173,
-        "p95_ns": 19881,
-        "p99_ns": 19881,
+        "p50_ns": 3753,
+        "p95_ns": 43223,
+        "p99_ns": 43223,
         "successes": 12,
-        "successes_per_second": 0.2,
+        "successes_per_second": 0.06666666666666667,
         "timeouts": 0
       },
       "gateway": {
         "attempts": 12,
-        "attempts_per_second": 0.2,
+        "attempts_per_second": 0.06666666666666667,
         "denied": 0,
-        "duration_ns": 60000000000,
+        "duration_ns": 180000000000,
         "error_rate": 1.0,
         "errors": 12,
-        "p50_ns": 9008126,
-        "p95_ns": 5012507160,
-        "p99_ns": 5012507160,
+        "p50_ns": 3480112,
+        "p95_ns": 5004696203,
+        "p99_ns": 5004696203,
         "successes": 0,
         "successes_per_second": 0.0,
         "timeouts": 0
       },
-      "p99_difference_ns": 5012487279,
-      "paired_delta": {
-        "p50_ns": 9005592,
-        "p95_ns": 5012487279,
-        "p99_ns": 5012487279
+      "p99_difference_ns": 5004652980,
+      "paired_by_attempt": {
+        "p50_ns": 3476822,
+        "p95_ns": 5004652980,
+        "p99_ns": 5004652980
       }
     },
     "normal": {
       "baseline": {
         "attempts": 12,
-        "attempts_per_second": 0.2,
+        "attempts_per_second": 0.06666666666666667,
         "denied": 0,
-        "duration_ns": 60000000000,
+        "duration_ns": 180000000000,
         "error_rate": 0.0,
         "errors": 0,
-        "p50_ns": 2336,
-        "p95_ns": 15764,
-        "p99_ns": 15764,
+        "p50_ns": 2271,
+        "p95_ns": 19135,
+        "p99_ns": 19135,
         "successes": 12,
-        "successes_per_second": 0.2,
+        "successes_per_second": 0.06666666666666667,
         "timeouts": 0
       },
       "gateway": {
         "attempts": 12,
-        "attempts_per_second": 0.2,
+        "attempts_per_second": 0.06666666666666667,
         "denied": 0,
-        "duration_ns": 60000000000,
+        "duration_ns": 180000000000,
         "error_rate": 0.0,
         "errors": 0,
-        "p50_ns": 24806168,
-        "p95_ns": 26828479,
-        "p99_ns": 26828479,
+        "p50_ns": 19336255,
+        "p95_ns": 20622459,
+        "p99_ns": 20622459,
         "successes": 12,
-        "successes_per_second": 0.2,
+        "successes_per_second": 0.06666666666666667,
         "timeouts": 0
       },
-      "p99_difference_ns": 26812715,
-      "paired_delta": {
-        "p50_ns": 24803832,
-        "p95_ns": 26825897,
-        "p99_ns": 26825897
+      "p99_difference_ns": 20603324,
+      "paired_by_attempt": {
+        "p50_ns": 19333893,
+        "p95_ns": 20620332,
+        "p99_ns": 20620332
       }
     },
     "revocation": {
       "baseline": {
         "attempts": 12,
-        "attempts_per_second": 0.2,
+        "attempts_per_second": 0.06666666666666667,
         "denied": 0,
-        "duration_ns": 60000000000,
+        "duration_ns": 180000000000,
         "error_rate": 0.0,
         "errors": 0,
-        "p50_ns": 2098,
-        "p95_ns": 16264,
-        "p99_ns": 16264,
+        "p50_ns": 2090,
+        "p95_ns": 16274,
+        "p99_ns": 16274,
         "successes": 12,
-        "successes_per_second": 0.2,
+        "successes_per_second": 0.06666666666666667,
         "timeouts": 0
       },
       "gateway": {
         "attempts": 12,
-        "attempts_per_second": 0.2,
+        "attempts_per_second": 0.06666666666666667,
         "denied": 12,
-        "duration_ns": 60000000000,
+        "duration_ns": 180000000000,
         "error_rate": 0.0,
         "errors": 0,
-        "p50_ns": 9060461,
-        "p95_ns": 9654601,
-        "p99_ns": 9654601,
+        "p50_ns": 2763337,
+        "p95_ns": 3029548,
+        "p99_ns": 3029548,
         "successes": 0,
         "successes_per_second": 0.0,
         "timeouts": 0
       },
-      "p99_difference_ns": 9638337,
-      "paired_delta": {
-        "p50_ns": 9058382,
-        "p95_ns": 9638337,
-        "p99_ns": 9638337
+      "p99_difference_ns": 3013274,
+      "paired_by_attempt": {
+        "p50_ns": 2761078,
+        "p95_ns": 3013274,
+        "p99_ns": 3013274
       }
     },
     "wal": {
       "baseline": {
         "attempts": 12,
-        "attempts_per_second": 0.2,
+        "attempts_per_second": 0.06666666666666667,
         "denied": 0,
-        "duration_ns": 60000000000,
+        "duration_ns": 180000000000,
         "error_rate": 0.0,
         "errors": 0,
-        "p50_ns": 2202,
-        "p95_ns": 12384,
-        "p99_ns": 12384,
+        "p50_ns": 3986,
+        "p95_ns": 23589,
+        "p99_ns": 23589,
         "successes": 12,
-        "successes_per_second": 0.2,
+        "successes_per_second": 0.06666666666666667,
         "timeouts": 0
       },
       "gateway": {
         "attempts": 12,
-        "attempts_per_second": 0.2,
+        "attempts_per_second": 0.06666666666666667,
         "denied": 0,
-        "duration_ns": 60000000000,
+        "duration_ns": 180000000000,
         "error_rate": 1.0,
         "errors": 12,
-        "p50_ns": 8897811,
-        "p95_ns": 9222356,
-        "p99_ns": 9222356,
+        "p50_ns": 3585875,
+        "p95_ns": 5223332,
+        "p99_ns": 5223332,
         "successes": 0,
         "successes_per_second": 0.0,
         "timeouts": 0
       },
-      "p99_difference_ns": 9209972,
-      "paired_delta": {
-        "p50_ns": 8895859,
-        "p95_ns": 9209972,
-        "p99_ns": 9209972
+      "p99_difference_ns": 5199743,
+      "paired_by_attempt": {
+        "p50_ns": 3582187,
+        "p95_ns": 5199743,
+        "p99_ns": 5199743
       }
     }
   }

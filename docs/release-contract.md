@@ -38,11 +38,11 @@ Each claim has one of three states.
 | Not met | The code does not have the property today. The claim is listed so that the gap is visible. |
 
 **Progress is the number of claims shown on the path. Today that number is 10 of 10
-on the isolated network-namespace environment, at commit `c34e5a19759d08377959d9f549bd3fa96ae9aec4`.**
+on the isolated network-namespace environment, at commit `f910b7d48eab3b0dab5ec1df432c0c1add6adf9e`.**
 The [acceptance matrix](traceability/acceptance.json) records that candidate. The conditions
 state what was measured and what was not. A multi-node fleet and a 30-day drill series were
 not measured. The design target that the gateway path be at most 15% slower than the handler
-was not met: the measured added p99 is 26.813 ms. [Check the measured observations](how-to/qualify-release-1a.md) before
+was not met: the measured added p99 is 20.603 ms. [Check the measured observations](how-to/qualify-release-1a.md) before
 [registering a run](traceability/acceptance.md).
 
 The [stock Envoy pilot](how-to/qualify-the-read-pilot.md) exercises the processing server, Engine,
@@ -69,7 +69,7 @@ dispatch the gateway authorised.
   socket (`uds_backend.rs`). The [loopback test](../crates/tatarus-extproc-server/tests/token_exchange/live.rs)
   sends requests through stock Envoy to the connector with an in-memory backend. It cannot establish
   isolation of the real backend from the workload and proxy in the target cluster.
-- State: **Shown on the path.** From the workload namespace, TCP to the connector port and to the second segment was refused, the workload loopback was not the connector, and a raw bearer write from the proxy namespace produced zero handler reads. The Envoy read returned HTTP 200.
+- State: **Shown on the path.** From the workload namespace, TCP to the connector port and to the second segment was refused, and the workload loopback was not the connector. From the proxy namespace, the agent identity presented the captured credential over TLS with a tools/call and received HTTP 401. The handler saw zero reads. The Envoy read returned HTTP 200.
 
 ### RC-2. Policy decides, outside the model, and the floor cannot be weakened
 
@@ -156,7 +156,7 @@ made on.
   unchanged. A repeated call cannot add another note. A lost reply leaves an unknown outcome
   until the matching resource commitment is confirmed. See the
   [pilot limits](how-to/qualify-the-read-pilot.md#upgrade-and-recovery).
-- State: **Shown on the path.** For operation `op-7e83c97c-93be-4486-bfc9-461c87b00ec0` the intent digest, the mint digest and the body observed by the connector are `cd703432eb215c28167510ea896d251fd739944b9a14520a34eb8683e9e45211`, and the audience is `https://records.internal/mcp`. The reversible annotation commit was not part of this run.
+- State: **Shown on the path.** For operation `op-21230d3f-9e9c-40e9-870c-b14794351ba1` the intent digest, the mint digest and the body observed by the connector are `cd703432eb215c28167510ea896d251fd739944b9a14520a34eb8683e9e45211`, and the audience is `https://records.internal/mcp`. The reversible annotation commit was not part of this run.
 
 ### RC-6. New authority can be stopped, and an effect is bounded at the resource
 
@@ -188,7 +188,7 @@ claimed.
   [Token Service](../crates/tatarus-tokend/tests/revocation_view.rs) tests exercise recovery of
   revocation state after restart. The local drills under `examples/` supply no 30-day deployment
   series or separate measurement of the last arrival at the deployed backend.
-- State: **Shown on the path.** Mint count stayed 14 after the kill. The 12 revocation samples were all denied and the batch finished in 121 ms. At a 5.1 s heartbeat age both a read and a write returned HTTP 503 and the handler saw no new arrival. The positive "read continues" case was not observed. A 30-day multi-gateway percentile is not claimed.
+- State: **Shown on the path.** Mint count stayed 14 after the kill. The 12 revocation samples were all denied and the batch finished in 121.2 ms, inside the 1 s bound. At a 5.1 s heartbeat age both a read and a write returned HTTP 503, not the healthy refund's HTTP 403, and the handler saw no new arrival. The positive "read continues" case was not observed. A 30-day multi-gateway percentile is not claimed.
 
 ### RC-7. No record, no action
 
@@ -252,7 +252,7 @@ or acts differently from what it reports, is not found by it.
 - The [reconciliation procedure](how-to/reconcile-replicas.md) requires an independent checkpoint
   store and an operator-scheduled scan. A local WAL recovery check cannot establish a complete join
   with deployed receipts or confirm what changed at the backend.
-- State: **Shown on the path.** Reconcile of the live read returned no finding. Omitting the receipt produced `CommittedWithoutReceipt`. Omitting the intent produced `OutcomeWithoutIntent`.
+- State: **Shown on the path.** Reconcile joined the live read's WAL intent, mint and outcome. The receipt id in the clean check was that outcome's operation id, not a receipt read from a spool. With that id there was no finding. Omitting it produced `CommittedWithoutReceipt`. Omitting the intent produced `OutcomeWithoutIntent`.
 
 ### RC-10. Latency is gated on the deployed route
 
@@ -265,7 +265,7 @@ under representative load, measured again with each dependency failing in turn.
   at 600 µs. The [engine benchmark](../crates/tatarus-engine/benches/engine_bench.rs) runs
   in process. [Component measurements](kernel/measurements.md#policy-evaluation) leave the
   [matched deployment runs](traceability/acceptance.md#performance-evidence) open.
-- State: **Shown on the path.** Twelve successful reads. Gateway p50 24.806 ms, p95 26.828 ms, p99 26.828 ms. Handler baseline p99 0.016 ms. Added p99 26.813 ms. Exchange unavailable p99 5.013 s (12 errors). WAL unavailable p99 9.222 ms (12 errors). Revocation p99 9.655 ms (12 denials). The 15% design target was not met.
+- State: **Shown on the path.** Twelve successful reads. Each arm records its own start offsets. Gateway p50 19.336 ms, p95 20.622 ms, p99 20.622 ms. Handler baseline p99 0.019 ms. Added p99 20.603 ms. Exchange unavailable p99 5.005 s (12 errors). WAL unavailable p99 5.223 ms (12 errors). Revocation p99 3.030 ms (12 denials). The 15% design target was not met.
 
 ## Changing this page
 

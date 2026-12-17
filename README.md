@@ -20,7 +20,7 @@
 
 ---
 
-> **Status: Pre-Release 1a (in engineering).** No container image, Helm chart, package, or prebuilt binary has been published. **10 of 10** [Release 1a contract](docs/release-contract.md) claims have been run on one host in three network namespaces (`isolated-netns-envoy-1.40.2`), not on a multi-node cluster. The measured added route p99 is 26.813 ms; the 15% design target was not met. A 30-day multi-gateway percentile was not collected. Library tests, `tatarusctl`, the Go controller, and a loopback Python reference gateway also run from source.
+> **Status: Pre-Release 1a (in engineering).** No container image, Helm chart, package, or prebuilt binary has been published. **10 of 10** [Release 1a contract](docs/release-contract.md) claims have been run on one host in three network namespaces (`isolated-netns-envoy-1.40.2`), not on a multi-node cluster. The measured added route p99 is 20.603 ms; the 15% design target was not met. A 30-day multi-gateway percentile was not collected. Library tests, `tatarusctl`, the Go controller, and a loopback Python reference gateway also run from source.
 
 ---
 
