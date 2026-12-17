@@ -6,6 +6,10 @@ journal, floor, service inventory, time source, collection plan and independent
 receipts under change control. Do not put credentials, real customer data or
 private evidence in Git. Retain failed runs as well as the selected run.
 
+A newly provisioned test cluster can be the named environment. Record what was
+actually installed there and submit observations for individual claims as they
+become available. A different cluster, manifest or commit needs its own record.
+
 Use a separate, reviewed checkout for `POLICY`. Use the pinned traceability
 dependencies and Python 3.12. Set `COMMIT` to the full candidate revision and
 `DEPLOYMENT` to the immutable manifest actually installed. Set `ENVIRONMENT`
@@ -108,9 +112,11 @@ For a negative case the event count must be zero.
 * **RC-6** uses the drill format below.
 * **RC-7** includes positive `checks` for `caller_notified` and
   `restart_reconciled` and a negative dispatch check for `without_intent_quorum`.
-  Record the recovered `operation` ID, `pending` and `recovered` signed outcome
-  digests, `backend_effects`, `missing_before` and `missing_after`. Verify one
-  effect and a transition from one missing outcome to zero across restart.
+  Record the recovered annotation's `operation` ID, `pending` and `recovered`
+  signed outcome digests, `backend_effects`, `missing_before` and `missing_after`.
+  Verify one effect and a transition from one missing outcome to zero across
+  restart. The drill can reuse the RC-5 annotation or exercise a separate
+  approved annotation. Include the approval for each write in RC-9.
 * **RC-8** includes `floor_sha256` as in RC-2 and publication `checks`.
   Positive is `unchanged`. Negative cases are `weaker_probe`, `weaker_corpus`
   and `weaker_structure`.
@@ -123,9 +129,9 @@ For a negative case the event count must be zero.
 * **RC-10** uses the [paired route format](measure-route-latency.md).
   Place the exact reviewed plan in `RC-10.plan` and the original measured
   capture in `RC-10.capture`. The checker recomputes both p99 measures for
-  every condition, retains errors and requires successful calls in both
-  normal-load arms. Review sample sufficiency, errors, dependency coverage
-  and the agreed latency budget before accepting a result.
+  every condition, retains errors and requires at least one scheduled request
+  to succeed in both normal-load arms. Review sample sufficiency, errors,
+  dependency coverage and the agreed latency budget before accepting a result.
 
 ## RC-6 drill series
 

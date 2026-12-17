@@ -40,8 +40,9 @@ Token Service and first-party connector over loopback. The default route reads a
 verified task grant, three-party annotation, agent proof and separate approval the embedded
 processor can add a note that an operator can retract. The
 [wire workflow](../.github/workflows/envoy-wire-server.yml) explicitly selects the tests that need
-the pinned Envoy binary. They use test identities, local WAL replicas with in-process transport and
-an in-memory backend. The service binary startup and Unix socket tests run separately. These checks leave
+the pinned Envoy binary. They use test identities and local WAL replicas with in-process transport.
+The read uses an in-memory backend. The approved write reopens a disk-backed store and checks
+the original commit and its single note. The service binary startup and Unix socket tests run separately. These checks leave
 deployment isolation, recovery and independent reconciliation open.
 
 ## The claims
@@ -195,7 +196,8 @@ the record is written.
   calls and recovery of a missing outcome by retrying the signed record. The
   [stock Envoy pilot](../crates/tatarus-extproc-server/tests/token_exchange.rs) covers a
   low-impact read and a reversible annotation. It exercises loss of quorum before dispatch and
-  reopens local WAL stores to check acknowledged records. High-impact calls are outside this pilot.
+  reopens local WAL stores to check acknowledged records. For the annotation it also verifies
+  the original commit and the exact note after reopening the backend store. High-impact calls are outside this pilot.
 - When quorum is lost after an effect, the [library](../crates/tatarus-extproc/tests/wal_intent.rs)
   can return `OutcomeRecord::Unrecorded` to its adapter. The service binary
   [journals signed outcomes](how-to/recover-dispatch-outcomes.md) before the WAL attempt

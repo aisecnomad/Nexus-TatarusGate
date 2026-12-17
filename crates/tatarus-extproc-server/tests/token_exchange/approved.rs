@@ -243,6 +243,7 @@ struct Pilot {
     body: Vec<u8>,
     grant: Sha256Digest,
     approval: Sha256Digest,
+    state: TempDir,
 }
 
 impl Pilot {
@@ -325,14 +326,21 @@ impl Pilot {
             service.catalog(),
             decision_versions(file.version),
         );
-        let data = Arc::new(MemoryBackend::with_clock(world.clock.clone()));
         let record = Record {
             id: RecordId::parse(RECORD).unwrap(),
             body: "Invoice".to_owned(),
             notes: Vec::new(),
         };
         let preview = record.preview_digest().unwrap();
-        data.seed(record).unwrap();
+        let data = Arc::new(
+            MemoryBackend::open_durable(
+                &dir.path().join("records"),
+                rustix::process::geteuid().as_raw(),
+                Some(vec![record]),
+                world.clock.clone(),
+            )
+            .unwrap(),
+        );
         let args = serde_json::json!({"record_id":RECORD, "note":"paid","idempotency_key":"k1"});
         let body = canonical_bytes_of(&serde_json::json!({
             "id":1, "jsonrpc":"2.0", "method":"tools/call",
@@ -397,6 +405,7 @@ impl Pilot {
             body,
             grant,
             approval,
+            state: dir,
         }
     }
 }
@@ -688,7 +697,7 @@ async fn run_write_pilot(scenario: WriteCase) {
         |settings| settings,
     )
     .await;
-    let (_envoy, destination) = live::start(dir.path(), harness.addr.port(), port).await;
+    let (envoy, destination) = live::start(dir.path(), harness.addr.port(), port).await;
     let client = tatarus_net::Client::new(pilot.workload);
     let call = || request(&pilot.body, &pilot.root.compact_jws);
     if scenario == WriteCase::WalUnavailable {
@@ -751,21 +760,33 @@ async fn run_write_pilot(scenario: WriteCase) {
     assert_eq!(commit.record.as_str(), RECORD);
     assert_eq!(commit.note.text.as_str(), "paid");
     assert_eq!(commit.note.key.as_str(), "k1");
-    let before = pilot.data.read(&commit.record).await.unwrap();
-    assert_eq!(before.notes.len(), 1);
-    pilot.data.retract(&commit.record, commit.note.id).unwrap();
+    drop(envoy);
+    harness.stop().await;
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+    drop(pilot.data);
+
+    // Read back the resource from its persisted state after the connector
+    // stops. The signed gateway outcome alone cannot establish what changed.
+    let reopened = MemoryBackend::open_durable(
+        &pilot.state.path().join("records"),
+        rustix::process::geteuid().as_raw(),
+        None,
+        world.clock.clone(),
+    )
+    .unwrap();
+    assert_eq!(reopened.journal().as_slice(), std::slice::from_ref(&commit));
+    let record = reopened.read(&commit.record).await.unwrap();
+    assert_eq!(record.notes.as_slice(), std::slice::from_ref(&commit.note));
+    reopened.retract(&commit.record, commit.note.id).unwrap();
     assert!(
-        pilot
-            .data
+        reopened
             .read(&commit.record)
             .await
             .unwrap()
             .notes
             .is_empty()
     );
-    assert!(pilot.data.commit(&intent.operation_id).unwrap().retracted);
-    harness.stop().await;
-    stop.send(()).unwrap();
-    serving.await.unwrap();
+    assert!(reopened.commit(&intent.operation_id).unwrap().retracted);
     world.replicas.verify_recovery(2).await;
 }

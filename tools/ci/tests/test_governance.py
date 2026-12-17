@@ -197,6 +197,24 @@ class BranchRuleset(unittest.TestCase):
             self.assertNotIn(key, head)
 
 
+class HostedRehearsalWorkflows(unittest.TestCase):
+    def test_build_and_rehearsal_inputs_trigger_pull_request_and_push(self):
+        build_inputs = {".cargo/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates/**"}
+        rehearsal_inputs = {
+            "envoy-wire-server": {"examples/envoy-baseline/main.go", "deploy/devcontainer/**"},
+            "backend-restart": {"deploy/rehearsal/**"},
+        }
+        for workflow, inputs in rehearsal_inputs.items():
+            path = f".github/workflows/{workflow}.yml"
+            code = code_lines((ROOT / path).read_text(encoding="utf-8"))
+            for event in ("pull_request", "push"):
+                with self.subTest(workflow=workflow, event=event):
+                    lines = job_lines(code, event)
+                    self.assertIn("    paths:", lines)
+                    for pattern in {path} | build_inputs | inputs:
+                        self.assertIn(f"      - '{pattern}'", lines)
+
+
 class TheRustPoliciesCannotBeSwitchedOffByDeletion(unittest.TestCase):
     """A job that passes when its input file is gone is switched off by
     deleting the file. deny.toml and rust-version are required instead."""

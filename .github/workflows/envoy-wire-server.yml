@@ -4,30 +4,22 @@ on:
   pull_request:
     paths:
       - '.github/workflows/envoy-wire-server.yml'
-      - 'crates/tatarus-envoy-grpc/**'
-      - 'crates/tatarus-envoy/**'
-      - 'crates/tatarus-extproc*/**'
-      - 'crates/tatarus-token*/**'
-      - 'crates/tatarus-connector/**'
-      - 'crates/tatarus-policy/**'
-      - 'crates/tatarus-wal/**'
-      - 'crates/tatarus-net/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
       - 'examples/envoy-baseline/main.go'
       - 'deploy/devcontainer/**'
   push:
     branches: [main]
     paths:
       - '.github/workflows/envoy-wire-server.yml'
-      - 'crates/tatarus-envoy-grpc/**'
-      - 'crates/tatarus-envoy/**'
-      - 'crates/tatarus-extproc*/**'
-      - 'crates/tatarus-token*/**'
-      - 'crates/tatarus-connector/**'
-      - 'crates/tatarus-policy/**'
-      - 'crates/tatarus-wal/**'
-      - 'crates/tatarus-net/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
       - 'examples/envoy-baseline/main.go'
       - 'deploy/devcontainer/**'
 
