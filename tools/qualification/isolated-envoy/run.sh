@@ -16,10 +16,6 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$root"
 
-if [ "$(id -u)" -ne 0 ]; then
-  exec sudo -n -E bash "$0" "$@"
-fi
-
 envoy_bin="${TATARUS_ENVOY_BIN:-/tmp/tg-envoy/envoy-linux-amd64}"
 if [ ! -f "$envoy_bin" ]; then
   echo "missing Envoy binary: $envoy_bin" >&2
@@ -28,13 +24,21 @@ fi
 pinned="$(sed -n 's/^[[:space:]]*envoySHA[[:space:]]*=[[:space:]]*"\([0-9a-f]\{64\}\)"$/\1/p' examples/envoy-baseline/main.go)"
 echo "${pinned}  ${envoy_bin}" | sha256sum --check --strict
 
-user_home=""
-if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
-  user_home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+# Compile with the caller's toolchain. GitHub-hosted runners install rustup
+# under that user's home. Forcing RUSTUP_HOME=/usr/local/rustup after sudo
+# makes cargo try to create a root-owned directory and fail.
+if [ "${TATARUS_QUAL_BUILT:-}" != "1" ]; then
+  cargo test --locked -p tatarus-extproc-server --test isolated_qualification --no-run
+  cargo build --locked -p tatarus-extproc-server -p tatarus-connector -p tatarus-tokend
+  if ! cargo test --locked -p tatarus-policy --test errors_deny -- --exact an_evaluation_error_in_a_floor_forbid_is_a_deny_even_though_a_permit_matches --color never \
+    >/tmp/tg-policy-error.log 2>&1; then
+    cat /tmp/tg-policy-error.log >&2
+    exit 1
+  fi
+  if [ "$(id -u)" -ne 0 ]; then
+    exec sudo -n -E TATARUS_QUAL_BUILT=1 bash "$0" "$@"
+  fi
 fi
-export PATH="/usr/local/cargo/bin:/usr/sbin:/usr/bin:/bin${user_home:+:${user_home}/.cargo/bin}:${PATH}"
-export RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}"
-export CARGO_HOME="${CARGO_HOME:-/usr/local/cargo}"
 
 cleanup() {
   pkill -f 'isolated_qualification-' 2>/dev/null || true
@@ -86,22 +90,6 @@ rm -rf "$qual"
 mkdir -p "$qual/envoy"
 chmod 0777 "$qual" "$qual/envoy"
 
-# Build as the invoking user when sudo preserved SUDO_USER, so target/
-# stays writable by later non-root commands. The test binary itself runs
-# as root inside the proxy namespace.
-builder="${SUDO_USER:-}"
-build() {
-  if [ -n "$builder" ] && [ "$builder" != "root" ]; then
-    local home
-    home="$(getent passwd "$builder" | cut -d: -f6)"
-    runuser -u "$builder" -- env "PATH=${PATH}" "HOME=${home}" "RUSTUP_HOME=${RUSTUP_HOME}" "CARGO_HOME=${CARGO_HOME}" "$@"
-  else
-    "$@"
-  fi
-}
-build cargo test --locked -p tatarus-extproc-server --test isolated_qualification --no-run
-build cargo build --locked -p tatarus-extproc-server -p tatarus-connector -p tatarus-tokend
-
 bin="$(find target/debug -type f -name 'isolated_qualification-*' ! -name '*.d' -executable -printf '%T@ %p\n' | sort -n | awk 'END { print $2 }')"
 if [ -z "$bin" ]; then
   echo "qualification test binary was not produced" >&2
@@ -147,18 +135,6 @@ pathlib.Path(baseline).write_text(json.dumps(base, indent=2, sort_keys=True) + "
 print(hashlib.sha256(path.read_bytes()).hexdigest())
 PY
 deployment_sha="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$qual/deployment.json")"
-
-# Policy-engine falsifier for an evaluation error. This is the engine the
-# path loads. The faulted rule is not installed on the route.
-set +e
-build cargo test --locked -p tatarus-policy --test errors_deny -- --exact an_evaluation_error_in_a_floor_forbid_is_a_deny_even_though_a_permit_matches --color never >"$qual/policy-error.log" 2>&1
-policy_status=$?
-set -e
-if [ "$policy_status" -ne 0 ]; then
-  echo "policy evaluation-error test failed" >&2
-  cat "$qual/policy-error.log" >&2
-  exit 1
-fi
 
 export TATARUS_ENVOY_BIN="$envoy_bin"
 export TATARUS_QUAL_DIR="$qual"
