@@ -192,7 +192,7 @@ The chart and packages do not generate signers or business authority.
 | Input | Required binding or protection |
 | --- | --- |
 | Candidate | Full source commit, all five binary digests, package digests and immutable image digests. Preserve the build record and inventories. |
-| Identities | One trust domain, separately issued service identities and the exact SPIFFE IDs expected by each peer. Envoy's connector-facing identity must match the processor's sender-bound exchange identity. |
+| Identities | One trust domain and separately issued service identities. Envoy's connector-facing certificate is the processor's sender identity: the same key the processor presents to the Token Service, and a different key pair and SPIFFE ID from the processor listener certificate. The entry catalog lists that sender as a forwarding gateway. The listener identity remains the WAL writer and is not mounted into Envoy. |
 | Signed inputs | Trust roots pinned independently, the signed Registry and entry catalog, the exact shipped platform floor, tool pins, working certificates and the signed WAL access document. |
 | Backend | A connector-only credential, a private socket, synthetic seed records for the first start, and persistent storage for the backend snapshot. |
 | Durable state | Per-writer gateway outcome journal, version guards, revocation state, per-replica WAL volumes and the backend snapshot. Keep state attached to its original writer identity. |
@@ -296,6 +296,10 @@ writer handover before replacing it. A StatefulSet name and a retained
 PVC alone cannot make the old journal belong to a new writer. The chart's
 TCP readiness probes do not authorize traffic.
 Perform the authenticated checks below before opening the route.
+
+Set the [sender and WAL access values](../../charts/tatarusgate/README.md#sender-identity-and-wal-access)
+before activation. The processor requires configured security adapters unless
+the isolated evaluation mode is selected explicitly.
 
 The chart separately enables native Token Service working-certificate
 refresh. The processor uses `--refresh-working-certificates`; the

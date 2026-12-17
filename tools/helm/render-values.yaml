@@ -15,6 +15,7 @@ trust:
   tokenService: spiffe://test.tatarus.internal/ns/system/sa/tokend
   gateway: spiffe://test.tatarus.internal/ns/system/sa/gateway
   envoy: spiffe://test.tatarus.internal/ns/system/sa/envoy
+  sender: spiffe://test.tatarus.internal/ns/system/sa/gateway-sender
   connector: spiffe://test.tatarus.internal/ns/system/sa/connector
   revocation: spiffe://test.tatarus.internal/ns/system/sa/revocation
   cluster: engineering
@@ -22,6 +23,7 @@ trust:
 gateway:
   existingSecret: enrolled-gateway
   envoyIdentitySecret: enrolled-envoy
+  senderIdentitySecret: enrolled-gateway-sender
   route: records-v1
   agentIdentities: [spiffe://test.tatarus.internal/ns/agents/sa/agent]
 connector:

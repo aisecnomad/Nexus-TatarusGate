@@ -20,6 +20,7 @@ trust:
   tokenService: ''
   gateway: ''
   envoy: ''
+  sender: ''
   connector: ''
   revocation: ''
   cluster: ''
@@ -28,6 +29,7 @@ gateway:
   evaluationAdapters: false
   existingSecret: ''
   envoyIdentitySecret: ''
+  senderIdentitySecret: ''
   route: ''
   agentIdentities: []
   resources:

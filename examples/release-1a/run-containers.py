@@ -295,7 +295,7 @@ def main():
         d("pull", helper)
         evidence["images"]["preparation"] = json.loads(d("image", "inspect", helper))[0]["Id"]
         volume = {}
-        for name in (*("config-"+part for part in (*COMPONENTS,"backend")),
+        for name in (*("config-"+part for part in (*COMPONENTS,"backend","sender")),
                      *("data-"+part for part in COMPONENTS if part != "envoy"), "socket", "envoy-config"):
             actual = prefix + "-" + name
             d("volume", "create", "--label", "io.tatarusgate.rehearsal="+prefix, actual)
@@ -305,12 +305,12 @@ def main():
                   for argument in ("--mount", f"type=volume,src={actual},dst=/volumes/{name}")]
         script = """set -eu
 umask 077
-for component in gateway envoy connector tokend revocation wal-0 wal-1 wal-2; do
+for component in gateway envoy connector tokend revocation wal-0 wal-1 wal-2 sender; do
   cp -L /fixture/$component/* /volumes/config-$component/
   chmod 0700 /volumes/config-$component
-  chmod 0600 /volumes/config-$component/*
+  chmod 0400 /volumes/config-$component/*
   chown -R 65532:2000 /volumes/config-$component
-  if [ "$component" != envoy ]; then
+  if [ "$component" != envoy ] && [ "$component" != sender ]; then
     mkdir -p /volumes/data-$component/$component/state
     chmod 0700 /volumes/data-$component/$component /volumes/data-$component/$component/state
     chown -R 65532:2000 /volumes/data-$component
@@ -319,22 +319,23 @@ done
 cp /rendered-envoy.yaml /volumes/envoy-config/envoy.yaml
 chown -R 65532:2000 /volumes/envoy-config
 chmod 0700 /volumes/envoy-config
-chmod 0600 /volumes/envoy-config/envoy.yaml
-mkdir /volumes/config-envoy/gateway
-cp -L /fixture/gateway/certificate-chain.pem /fixture/gateway/private-key.pem /fixture/gateway/trust-bundle.pem /volumes/config-envoy/gateway/
+chmod 0400 /volumes/envoy-config/envoy.yaml
+mkdir /volumes/config-envoy/sender
+cp -L /fixture/sender/certificate-chain.pem /fixture/sender/private-key.pem /fixture/sender/trust-bundle.pem /volumes/config-envoy/sender/
 chown -R 65532:2000 /volumes/config-envoy
-chmod 0700 /volumes/config-envoy/gateway
+chmod 0700 /volumes/config-envoy/sender
+chmod 0400 /volumes/config-envoy/sender/*
 mkdir /volumes/config-tokend/key-store
 cp -L /fixture/key-store/* /volumes/config-tokend/key-store/
 chmod 0700 /volumes/config-tokend/key-store
-chmod 0600 /volumes/config-tokend/key-store/*
+chmod 0400 /volumes/config-tokend/key-store/*
 chown -R 65532:2000 /volumes/config-tokend/key-store
 cp /fixture/credential/credential /volumes/config-connector/backend-credential
 chown 65532:2000 /volumes/config-connector/backend-credential
 cp /fixture/credential/credential /volumes/config-backend/backend-credential
 cp /fixture/seed/records.json /volumes/config-backend/records.json
 chmod 0700 /volumes/config-backend
-chmod 0600 /volumes/config-backend/*
+chmod 0400 /volumes/config-backend/*
 chown -R 65533:2000 /volumes/config-backend
 mkdir -p /volumes/data-connector/backend /volumes/socket/backend
 chown -R 65533:2000 /volumes/data-connector /volumes/socket
@@ -445,7 +446,7 @@ done
         service("connector", images["tatarus-connector"], invocation("connector", "connector"),
                 mount("config-connector", "/etc/tatarusgate/connector", True) + mount("socket", "/run/tatarusgate", True))
         gateway = service("gateway", images["tatarus-extproc-server"], invocation("gateway", "processor"),
-                          mount("config-gateway", "/etc/tatarusgate/gateway", True) + mount("data-gateway", "/var/lib/tatarusgate"),
+                          mount("config-gateway", "/etc/tatarusgate/gateway", True) + mount("config-sender", "/etc/tatarusgate/gateway-sender", True) + mount("data-gateway", "/var/lib/tatarusgate"),
                           publish=f"127.0.0.1:{args.gateway_port}:8443")
         envoy = next(c for c in workloads["gateway"]["containers"] if c["name"] == "envoy")
         service("envoy", args.envoy_image, ["/usr/local/bin/envoy", *envoy["args"]],

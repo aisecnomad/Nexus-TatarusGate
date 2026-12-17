@@ -92,7 +92,7 @@ data:
                         typed_config:
                           '@type': type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
       clusters:
-        {{- $clusters := list (dict "name" "processor" "host" "127.0.0.1" "port" 9443 "identity" .Values.trust.gateway "certDir" "/etc/tatarusgate/envoy" "discovery" "STATIC") (dict "name" "records" "host" (printf "%s-connector" (include "tg.name" .)) "port" 8443 "identity" .Values.trust.connector "certDir" "/etc/tatarusgate/envoy/gateway" "discovery" "STRICT_DNS") }}
+        {{- $clusters := list (dict "name" "processor" "host" "127.0.0.1" "port" 9443 "identity" .Values.trust.gateway "certDir" "/etc/tatarusgate/envoy" "discovery" "STATIC") (dict "name" "records" "host" (printf "%s-connector" (include "tg.name" .)) "port" 8443 "identity" .Values.trust.connector "certDir" "/etc/tatarusgate/envoy/sender" "discovery" "STRICT_DNS") }}
         {{- range $cluster := $clusters }}
         - name: {{ $cluster.name }}
           type: {{ $cluster.discovery }}

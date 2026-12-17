@@ -48,7 +48,7 @@ spec:
             - |
               {{- include "tg.copy" . | nindent 14 }}
               cp -L /credential/credential /private/config/backend-credential
-              chmod 0600 /private/config/backend-credential
+              chmod {{ include "tg.fileMode" . }} /private/config/backend-credential
           securityContext:
             {{- include "tg.security" . | nindent 12 }}
           resources:
@@ -68,7 +68,7 @@ spec:
               chmod 0700 /private/config /data/backend
               chmod 0750 /socket/backend
               cp -L /credential/credential /private/config/backend-credential
-              chmod 0600 /private/config/backend-credential
+              chmod {{ include "tg.fileMode" . }} /private/config/backend-credential
           securityContext:
             {{- include "tg.security" . | nindent 12 }}
             runAsUser: 65533
@@ -154,7 +154,7 @@ spec:
         - name: source
           secret:
             secretName: {{ .Values.connector.existingSecret | quote }}
-            defaultMode: 0440
+            defaultMode: {{ include "tg.fileMode" . }}
             items:
               - {key: certificate-chain.pem, path: certificate-chain.pem}
               - {key: private-key.pem, path: private-key.pem}
@@ -166,7 +166,7 @@ spec:
         - name: credential
           secret:
             secretName: {{ .Values.connector.backendCredentialSecret | quote }}
-            defaultMode: 0440
+            defaultMode: {{ include "tg.fileMode" . }}
             items: [{key: credential, path: credential}]
         - {name: connector-private, emptyDir: {medium: Memory, sizeLimit: 8Mi}}
         - {name: backend-private, emptyDir: {medium: Memory, sizeLimit: 1Mi}}

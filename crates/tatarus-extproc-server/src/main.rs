@@ -137,12 +137,26 @@ struct ServeArgs {
     /// Certificate Envoy presents to the connector. Set only together with
     /// `--envoy-client-private-key`. Token exchange presents this certificate
     /// instead of this server's, so Envoy does not need this server's key.
-    #[arg(long, requires = "envoy_client_private_key")]
+    #[arg(
+        long,
+        visible_alias = "sender-certificate-chain",
+        requires = "envoy_client_private_key"
+    )]
     envoy_client_certificate_chain: Option<PathBuf>,
     /// Private key for `--envoy-client-certificate-chain`. Group and others
     /// must have no access. It must name a different SPIFFE ID from this server.
-    #[arg(long, requires = "envoy_client_certificate_chain")]
+    #[arg(
+        long,
+        visible_alias = "sender-private-key",
+        requires = "envoy_client_certificate_chain"
+    )]
     envoy_client_private_key: Option<PathBuf>,
+    /// Optional trust bundle for the forwarding client. Defaults to the workload bundle.
+    #[arg(long, requires = "envoy_client_certificate_chain")]
+    sender_trust_bundle: Option<PathBuf>,
+    /// Check the enrolled sender identity against the configured SPIFFE ID.
+    #[arg(long, requires = "envoy_client_certificate_chain")]
+    sender_identity: Option<String>,
     /// The trust bundle peers are verified against.
     #[arg(long)]
     trust_bundle: PathBuf,
@@ -374,11 +388,19 @@ async fn run(args: ServeArgs) -> Result<()> {
     let exchange_identity = envoy_client_identity(
         args.envoy_client_certificate_chain,
         args.envoy_client_private_key,
-        args.trust_bundle,
+        args.sender_trust_bundle.unwrap_or(args.trust_bundle),
         &identity,
         clock.clone(),
         &trust_domain,
     )?;
+
+    if let Some(expected) = args.sender_identity {
+        let expected = SpiffeId::parse(&expected).context("sender SPIFFE ID")?;
+        ensure!(
+            exchange_identity.current().spiffe_id() == &expected,
+            "sender identity does not match its enrolled SPIFFE ID"
+        );
+    }
 
     // The signed state, every check of which runs before anything is served.
     let (inputs, mut loaded) =
@@ -679,10 +701,14 @@ where
             let mut failed = false;
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                let result = match client
-                    .keys(tokio::time::Instant::now() + Duration::from_millis(250))
-                    .await
-                {
+                let Some(deadline) =
+                    tokio::time::Instant::now().checked_add(Duration::from_millis(250))
+                else {
+                    eprintln!("tatarus-extproc-server: key refresh deadline overflowed");
+                    failed = true;
+                    continue;
+                };
+                let result = match client.keys(deadline).await {
                     Ok(keys) => deployment
                         .refresh_working_certificates(keys.certificates)
                         .map_err(anyhow::Error::from),
@@ -854,9 +880,10 @@ async fn fetch_working_certificates(
     service: &SpiffeId,
     clock: &dyn Clock,
 ) -> Result<Vec<tatarus_crypto::dsse::Envelope>> {
-    let response = client
-        .keys(tokio::time::Instant::now() + Duration::from_millis(250))
-        .await?;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_millis(250))
+        .context("working-certificate refresh deadline")?;
+    let response = client.keys(deadline).await?;
     Ok(verified_working_certificates(
         response.certificates,
         roots,

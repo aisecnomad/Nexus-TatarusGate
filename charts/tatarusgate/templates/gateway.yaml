@@ -48,14 +48,20 @@ spec:
           args:
             - |
               {{- include "tg.copy" . | nindent 14 }}
-              mkdir -p /data/gateway/state
-              chmod 0700 /data/gateway /data/gateway/state
+              mkdir -p /data/gateway/state /private/sender
+              chmod 0700 /data/gateway /data/gateway/state /private/sender
+              for path in /sender-source/*; do
+                test -f "$path"
+                cp -L -- "$path" "/private/sender/${path##*/}"
+              done
+              chmod {{ include "tg.fileMode" . }} /private/sender/*
           securityContext:
             {{- include "tg.security" . | nindent 12 }}
           resources:
             {{- include "tg.initResources" . | nindent 12 }}
           volumeMounts:
             - {name: processor-source, mountPath: /source, readOnly: true}
+            - {name: sender-source, mountPath: /sender-source, readOnly: true}
             - {name: processor-private, mountPath: /private}
             - {name: data, mountPath: /data}
         - name: prepare-envoy
@@ -64,20 +70,20 @@ spec:
           args:
             - |
               {{- include "tg.copy" . | nindent 14 }}
-              mkdir -p /private/config/gateway
-              chmod 0700 /private/config/gateway
-              for path in /gateway-identity/*; do
+              mkdir -p /private/config/sender
+              chmod 0700 /private/config/sender
+              for path in /sender-identity/*; do
                 test -f "$path"
-                cp -L -- "$path" "/private/config/gateway/${path##*/}"
+                cp -L -- "$path" "/private/config/sender/${path##*/}"
               done
-              chmod 0600 /private/config/gateway/*
+              chmod {{ include "tg.fileMode" . }} /private/config/sender/*
           securityContext:
             {{- include "tg.security" . | nindent 12 }}
           resources:
             {{- include "tg.initResources" . | nindent 12 }}
           volumeMounts:
             - {name: envoy-source, mountPath: /source, readOnly: true}
-            - {name: gateway-identity-source, mountPath: /gateway-identity, readOnly: true}
+            - {name: sender-identity-source, mountPath: /sender-identity, readOnly: true}
             - {name: envoy-private, mountPath: /private}
       containers:
         - name: processor
@@ -99,6 +105,14 @@ spec:
             - /etc/tatarusgate/gateway/private-key.pem
             - --trust-bundle
             - /etc/tatarusgate/gateway/trust-bundle.pem
+            - --sender-identity
+            - {{ .Values.trust.sender | quote }}
+            - --sender-certificate-chain
+            - /etc/tatarusgate/gateway-sender/certificate-chain.pem
+            - --sender-private-key
+            - /etc/tatarusgate/gateway-sender/private-key.pem
+            - --sender-trust-bundle
+            - /etc/tatarusgate/gateway-sender/trust-bundle.pem
             - --trust-domain
             - {{ .Values.trust.domain | quote }}
             - --envoy
@@ -165,6 +179,7 @@ spec:
           resources: {{ toYaml .Values.gateway.resources | nindent 12 }}
           volumeMounts:
             - {name: processor-private, mountPath: /etc/tatarusgate/gateway, subPath: config, readOnly: true}
+            - {name: processor-private, mountPath: /etc/tatarusgate/gateway-sender, subPath: sender, readOnly: true}
             - {name: data, mountPath: /var/lib/tatarusgate}
         - name: envoy
           image: {{ include "tg.image" .Values.images.envoy | quote }}
@@ -192,7 +207,7 @@ spec:
         - name: processor-source
           secret:
             secretName: {{ .Values.gateway.existingSecret | quote }}
-            defaultMode: 0440
+            defaultMode: {{ include "tg.fileMode" . }}
             items:
               - {key: certificate-chain.pem, path: certificate-chain.pem}
               - {key: private-key.pem, path: private-key.pem}
@@ -211,15 +226,23 @@ spec:
         - name: envoy-source
           secret:
             secretName: {{ .Values.gateway.envoyIdentitySecret | quote }}
-            defaultMode: 0440
+            defaultMode: {{ include "tg.fileMode" . }}
             items:
               - {key: certificate-chain.pem, path: certificate-chain.pem}
               - {key: private-key.pem, path: private-key.pem}
               - {key: trust-bundle.pem, path: trust-bundle.pem}
-        - name: gateway-identity-source
+        - name: sender-source
           secret:
-            secretName: {{ .Values.gateway.existingSecret | quote }}
-            defaultMode: 0440
+            secretName: {{ .Values.gateway.senderIdentitySecret | quote }}
+            defaultMode: {{ include "tg.fileMode" . }}
+            items:
+              - {key: certificate-chain.pem, path: certificate-chain.pem}
+              - {key: private-key.pem, path: private-key.pem}
+              - {key: trust-bundle.pem, path: trust-bundle.pem}
+        - name: sender-identity-source
+          secret:
+            secretName: {{ .Values.gateway.senderIdentitySecret | quote }}
+            defaultMode: {{ include "tg.fileMode" . }}
             items:
               - {key: certificate-chain.pem, path: certificate-chain.pem}
               - {key: private-key.pem, path: private-key.pem}

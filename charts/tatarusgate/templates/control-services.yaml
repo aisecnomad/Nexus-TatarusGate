@@ -60,7 +60,7 @@ spec:
                 test -f "$path"
                 cp -L -- "$path" "/private/config/key-store/${path##*/}"
               done
-              chmod 0600 /private/config/key-store/*
+              chmod {{ include "tg.fileMode" . }} /private/config/key-store/*
               {{- else if eq $service.name "revocation" }}
               mkdir -p /data/revocation/operator
               chmod 0700 /data/revocation/operator
@@ -115,7 +115,7 @@ spec:
         - name: source
           secret:
             secretName: {{ $service.secret | quote }}
-            defaultMode: 0440
+            defaultMode: {{ include "tg.fileMode" . }}
             items:
               {{- $keys := list "config.json" "certificate-chain.pem" "private-key.pem" "trust-bundle.pem" "trust-roots.json" }}
               {{- if eq $service.name "tokend" }}
@@ -135,6 +135,6 @@ spec:
         - name: key-source
           secret:
             secretName: {{ $.Values.tokend.keyStoreSecret | quote }}
-            defaultMode: 0440
+            defaultMode: {{ include "tg.fileMode" . }}
         {{- end }}
 {{- end }}
