@@ -48,6 +48,9 @@ jobs:
         run: '"$RUNNER_TEMP/deployment-python/bin/python" -I -B tools/traceability/package_candidate.py --verify "$RUNNER_TEMP/engineering-artifacts/distribution"'
       - name: Build only the disposable fixture generator and probe client
         run: |
+          rustup_home="$RUNNER_TEMP/deployment-rustup"
+          mkdir -m 700 "$rustup_home"
+          export RUSTUP_HOME="$rustup_home"
           rustup toolchain install 1.100.0 --profile minimal --no-self-update
           cargo +1.100.0 build --release --locked -p tatarus-extproc-server \
             --example chart_fixture --message-format=json > "$RUNNER_TEMP/chart-fixture-build.jsonl"

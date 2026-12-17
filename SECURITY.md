@@ -1,6 +1,6 @@
 # Security Policy
 
-> **Pre-Release 1a.** Engineering images, charts, packages and binaries are available for isolated evaluation. The Git tags `v0.1.0-rc.1` and `v0.1.0` cover source prereleases only. Release 1a remains unqualified. Check the [Release 1a contract](docs/release-contract.md) for the evidence required before relying on a control.
+> **Pre-Release 1a.** No release has been published. Unsigned engineering images, charts, packages, and binaries are available for isolated evaluation, or build the CLI from source with `cargo run --locked -p tatarusctl`. The Git tags `v0.1.0-rc.1` and `v0.1.0` cover source prereleases only. Release 1a remains unqualified. Check the [Release 1a contract](docs/release-contract.md) for the evidence required before relying on a control.
 
 ---
 
