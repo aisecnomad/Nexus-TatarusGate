@@ -31,16 +31,20 @@ and inventories; the executable bytes are in the distribution archives.
 To build locally, follow the [candidate builder prerequisites](review-release-candidate.md#prepare-the-inputs):
 clean canonical source, the pinned native Linux amd64 Rust toolchain, a
 reviewed preloaded Cargo cache and an output directory outside the checkout.
-Set `COMMIT` to the full revision and `BUILD_OUT` and `DIST_OUT` to new
-absolute paths. Run at that source checkout's root.
+Set `COMMIT` to the full revision and `BUILD_TOOLS`, `BUILD_OUT` and
+`DIST_OUT` to new absolute paths outside the checkout. Run at that source
+checkout's root.
 
 ```sh
 set -eu
-python3 -I -B tools/traceability/build_candidate.py \
+python3.12 -m venv "$BUILD_TOOLS"
+"$BUILD_TOOLS/bin/python" -m pip install --require-hashes --only-binary=:all: \
+  -r tools/ci/requirements-traceability.txt
+"$BUILD_TOOLS/bin/python" -I -B tools/traceability/build_candidate.py \
   --commit "$COMMIT" --output "$BUILD_OUT"
-python3 -I -B tools/traceability/package_candidate.py \
+"$BUILD_TOOLS/bin/python" -I -B tools/traceability/package_candidate.py \
   --candidate "$BUILD_OUT/candidate" --output "$DIST_OUT" --images
-python3 -I -B tools/traceability/package_candidate.py --verify "$DIST_OUT"
+"$BUILD_TOOLS/bin/python" -I -B tools/traceability/package_candidate.py --verify "$DIST_OUT"
 ```
 
 The packaging step consumes the candidate's existing bytes and verifies
@@ -123,12 +127,11 @@ test -z "$(git status --porcelain)"
 REHEARSAL_DIR="$(mktemp -d "$HOME/tatarus-1a.XXXXXXXX")"
 gh run download "$RUN_ID" --repo aisecnomad/Nexus-TatarusGate \
   --name "pre-release-1a-$COMMIT" --dir "$REHEARSAL_DIR/artifacts"
-python3 -I -B tools/traceability/package_candidate.py \
-  --verify "$REHEARSAL_DIR/artifacts/distribution"
-
-python3 -m venv "$REHEARSAL_DIR/python"
+python3.12 -m venv "$REHEARSAL_DIR/python"
 "$REHEARSAL_DIR/python/bin/python" -m pip install \
   --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
+"$REHEARSAL_DIR/python/bin/python" -I -B tools/traceability/package_candidate.py \
+  --verify "$REHEARSAL_DIR/artifacts/distribution"
 bash tools/helm/fetch_helm.sh "$REHEARSAL_DIR/helm"
 rustup toolchain install 1.100.0 --profile minimal --no-self-update
 export CARGO_TARGET_DIR="$REHEARSAL_DIR/target"
