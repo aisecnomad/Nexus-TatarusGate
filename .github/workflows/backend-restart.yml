@@ -1,0 +1,77 @@
+name: Kubernetes backend restart rehearsal
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/backend-restart.yml'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'deploy/rehearsal/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/backend-restart.yml'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'deploy/rehearsal/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-restart-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  restart:
+    name: Verify one acknowledged note and its commit after Kubernetes pod replacement
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the connector with the workspace toolchain and lockfile
+        run: cargo build --locked -p tatarus-connector --bin tatarus-connector
+      - name: Replace the backend pod and verify that replay preserves the original note and commit
+        run: |
+          set -euo pipefail
+          clients=$(mktemp -d "$RUNNER_TEMP/backend-clients.XXXXXXXX")
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 90 \
+            --output "$clients/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 90 \
+            --output "$clients/kubectl" https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl
+          printf '%s  %s\n' aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "$clients/kind" \
+            6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f "$clients/kubectl" | sha256sum --check --strict
+          chmod 0500 "$clients/kind" "$clients/kubectl"
+          export PATH="$clients:$PATH"
+          export KIND_EXPERIMENTAL_PROVIDER=docker
+          name="tatarus-review-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          config="$RUNNER_TEMP/backend-kubeconfig"
+          trap 'kind delete cluster --name "$name" --kubeconfig "$config"' EXIT
+          kind create cluster --name "$name" --kubeconfig "$config" --wait 120s \
+            --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          python3 -I deploy/rehearsal/backend_restart.py \
+            --binary "${CARGO_TARGET_DIR:-target}/debug/tatarus-connector" \
+            --kind "$clients/kind" --kubeconfig "$config" --context "kind-$name" \
+            > "$RUNNER_TEMP/backend-restart.json"
+          python3 -I -m json.tool "$RUNNER_TEMP/backend-restart.json" > /dev/null
+      - name: Retain the measured restart result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-restart
+          path: ${{ runner.temp }}/backend-restart.json
+          if-no-files-found: error
+          retention-days: 14

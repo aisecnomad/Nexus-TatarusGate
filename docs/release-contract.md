@@ -198,6 +198,9 @@ the record is written.
   low-impact read and a reversible annotation. It exercises loss of quorum before dispatch and
   reopens local WAL stores to check acknowledged records. For the annotation it also verifies
   the original commit and the exact note after reopening the backend store. High-impact calls are outside this pilot.
+- The [backend replacement rehearsal](../deploy/rehearsal/README.md) exercises the record
+  service on a retained volume. It checks the original note and commit before replaying the
+  operation against the replacement. It covers the resource side of recovery in isolation.
 - When quorum is lost after an effect, the [library](../crates/tatarus-extproc/tests/wal_intent.rs)
   can return `OutcomeRecord::Unrecorded` to its adapter. The service binary
   [journals signed outcomes](how-to/recover-dispatch-outcomes.md) before the WAL attempt

@@ -1,0 +1,45 @@
+{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {"name": "record-backend"},
+  "spec": {
+    "automountServiceAccountToken": false,
+    "enableServiceLinks": false,
+    "restartPolicy": "Never",
+    "securityContext": {
+      "runAsNonRoot": true,
+      "runAsUser": 10001,
+      "runAsGroup": 10001,
+      "fsGroup": 10001,
+      "fsGroupChangePolicy": "OnRootMismatch",
+      "seccompProfile": {"type": "RuntimeDefault"}
+    },
+    "containers": [{
+      "name": "backend",
+      "image": "localhost/tatarus-backend-rehearsal:local",
+      "imagePullPolicy": "Never",
+      "args": ["reopen"],
+      "securityContext": {
+        "allowPrivilegeEscalation": false,
+        "readOnlyRootFilesystem": true,
+        "capabilities": {"drop": ["ALL"]}
+      },
+      "readinessProbe": {
+        "exec": {"command": ["/usr/bin/test", "-S", "/run/rehearsal/private/records.sock"]},
+        "periodSeconds": 2
+      },
+      "resources": {
+        "requests": {"cpu": "25m", "memory": "32Mi"},
+        "limits": {"cpu": "1", "memory": "128Mi"}
+      },
+      "volumeMounts": [
+        {"name": "runtime", "mountPath": "/run/rehearsal"},
+        {"name": "records", "mountPath": "/var/lib/rehearsal"}
+      ]
+    }],
+    "volumes": [
+      {"name": "runtime", "emptyDir": {"medium": "Memory", "sizeLimit": "4Mi"}},
+      {"name": "records", "persistentVolumeClaim": {"claimName": "records"}}
+    ]
+  }
+}
