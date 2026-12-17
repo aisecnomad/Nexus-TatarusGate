@@ -6,15 +6,24 @@
 //! strictly at the egress boundary. Brokered credentials are injected only into
 //! Envoy's outbound `Authorization` header mutation, never returned to the agent,
 //! and fail closed (`503`) on vault outage or timeout (`DEP-121`).
+//!
+//! The proof a release is checked against is the call's own acknowledged
+//! intent ([`AcknowledgedIntent`]): the Engine allowed the operation, Gate 5
+//! bound the decision to the exact bytes, and a WAL quorum acknowledged the
+//! signed intent before this port is asked. The port draws that intent once
+//! and refuses when it is absent, names another operation, tree, user,
+//! backend, destination or payload than the exchange request, or has passed
+//! its sealed deadline. No field of the proof is invented here.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tatarus_core::{BackendName, Clock, EnforcementMode, Sha256Digest, Subject, UnixMillis};
+use tatarus_core::{BackendName, Clock, EnforcementMode, Sha256Digest, UnixMillis};
 use tatarus_envoy::{ExchangedCredential, TokenExchangePort, TokenExchangeRequest};
-use tatarus_pep::{Port, PortFailure};
+use tatarus_extproc::{AcknowledgedIntent, FactsSlot};
+use tatarus_pep::{Port, PortFailure, TokenFacts};
 use tatarus_registry::Registry;
 use tatarus_vault::{
     CallerRole, DelegationTokenProof, ExternalVaultPort, ReleaseOutcome, ReleaseProof,
@@ -24,8 +33,9 @@ use tatarus_vault::{
 
 use super::exchange::{CallExchange, ExchangeSource};
 
-/// Maximum lifetime granted to the synthetic gateway-verified proof presented
-/// to [`VaultBroker`] for one Gate 7 call.
+/// The longest a release proof lives past the moment it is checked. The
+/// proof ends at the call's sealed deadline or after this, whichever is
+/// first, so a release can never outlive the dispatch it is for.
 const PROOF_TTL: Duration = Duration::from_secs(30);
 
 /// Per-backend binding naming the external vault secret and route kind.
@@ -112,6 +122,7 @@ impl<X: ExchangeSource> ExchangeSource for VaultBrokerExchange<X> {
     fn port(&self, call: CallExchange<'_>) -> Self::Port {
         VaultExchangePort {
             fallback: self.fallback.port(call),
+            facts: call.facts.clone(),
             registry: call.trust.registry.clone(),
             broker: self.broker.clone(),
             vault: self.vault.clone(),
@@ -125,6 +136,7 @@ impl<X: ExchangeSource> ExchangeSource for VaultBrokerExchange<X> {
 /// Per-call Gate 7 exchange port backed by [`VaultBrokerExchange`].
 pub struct VaultExchangePort<P: TokenExchangePort> {
     fallback: P,
+    facts: FactsSlot,
     registry: Arc<Registry>,
     broker: Arc<Mutex<VaultBroker>>,
     vault: Arc<Mutex<Box<dyn ExternalVaultPort + Send>>>,
@@ -141,26 +153,67 @@ impl<P: TokenExchangePort> fmt::Debug for VaultExchangePort<P> {
     }
 }
 
+/// The release proof of one Gate 7 call: the call's acknowledged intent,
+/// checked against the exchange request it is asked for.
+///
+/// The broker's [`ReleaseProofVerifier`] contract names the proof by a
+/// string. Here that string is the operation's identifier, and the proof
+/// behind it is what the slot gave out for that operation and nothing
+/// else. Every field of the resulting [`DelegationTokenProof`] is read from
+/// the intent or the request; none is assumed.
 struct GatewayProofVerifier<'a> {
-    operation_id: &'a str,
-    subject: &'a Subject,
+    intent: &'a AcknowledgedIntent,
+    request: &'a TokenExchangeRequest<'a>,
+    token: &'a TokenFacts,
     tenant_id: &'a str,
     backend: &'a BackendName,
 }
 
+impl GatewayProofVerifier<'_> {
+    /// Whether the intent is the one this exchange is for: the same
+    /// operation, tree and user as the verified token, the same backend
+    /// and destination as the route, and the same bytes and resolved target
+    /// as the Engine allowed.
+    fn intent_matches(&self) -> bool {
+        let intent = self.intent;
+        let request = self.request;
+        intent.operation == *request.operation
+            && intent.txn == self.token.txn
+            && intent.subject == self.token.subject
+            && intent.backend == *self.backend
+            && intent.target == *request.audience
+            && intent.request_digest == *request.request_digest
+            && intent.resolved == *request.target
+            && intent.registry_version == request.registry_version
+            && intent.policy_version == Some(request.policy_version)
+    }
+}
+
 impl ReleaseProofVerifier for GatewayProofVerifier<'_> {
     fn verify_proof(&self, raw_proof: &str, now: UnixMillis) -> Option<ReleaseProof> {
-        if raw_proof != self.operation_id {
+        if raw_proof != self.intent.operation.to_string() || !self.intent_matches() {
             return None;
         }
+        // The sealed deadline bounds the dispatch; a release for a call
+        // that may no longer be sent proves nothing.
+        if now.0 >= self.intent.call_deadline.0 {
+            return None;
+        }
+        let expires_at = UnixMillis(now.plus(PROOF_TTL).0.min(self.intent.call_deadline.0));
         Some(ReleaseProof::DelegationToken(DelegationTokenProof {
-            token_id: self.operation_id.to_owned(),
-            subject: self.subject.clone(),
+            // One intent, one release: the broker's single-use tracking
+            // keys an approved release by this identifier.
+            token_id: self.intent.operation.to_string(),
+            subject: self.intent.subject.clone(),
             tenant_id: self.tenant_id.to_owned(),
-            audience: self.backend.clone(),
-            expires_at: now.plus(PROOF_TTL),
+            audience: self.intent.backend.clone(),
+            expires_at,
+            // The slot is ready only after the pipeline's revocation gate
+            // cleared the tree and the WAL acknowledged the intent, and the
+            // pipeline reads revocation again before dispatch. The port has
+            // no fresher view, so it attests to the one it was reached under.
             revoked: false,
-            approval_digest: None,
+            approval_digest: self.intent.approval_h,
         }))
     }
 }
@@ -190,11 +243,18 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
         }
 
         let token = request.token.ok_or(PortFailure::Malformed)?;
+        // The intent is drawn once, whatever follows: a release that is
+        // refused here leaves nothing for a second attempt to draw on.
+        let intent = self
+            .facts
+            .take_acknowledged_for(request.operation)
+            .ok_or(PortFailure::Malformed)?;
         let now = self.clock.now();
         let operation_str = request.operation.to_string();
         let verifier = GatewayProofVerifier {
-            operation_id: &operation_str,
-            subject: &token.subject,
+            intent: &intent,
+            request,
+            token,
             tenant_id: &self.tenant,
             backend: &backend.name,
         };
@@ -208,7 +268,9 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
             requires_brokered_credential: true,
             secret_ref: Some(binding.secret_ref()),
             proof: Some(&verified_proof),
-            required_approval_digest: None,
+            // What the Engine required of the call, the broker requires of
+            // the proof: an approved call releases only against its H.
+            required_approval_digest: intent.approval_h,
             action_digest: Some(*request.request_digest),
         };
 
