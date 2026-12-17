@@ -146,6 +146,7 @@ impl Federated {
     fn request(&self, credential: String) -> FederatedRootMintRequest {
         FederatedRootMintRequest {
             edge_caller: self.world.edge_spiffe.clone(),
+            edge_pod: None,
             client_id: EDGE_APP.to_owned(),
             provider: ProviderKind::Keycloak,
             flow: AuthFlow::ThreeLegged,

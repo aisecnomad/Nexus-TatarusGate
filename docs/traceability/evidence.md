@@ -3958,7 +3958,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** The predicate covers a named write and records derived from it while excluding unrelated writes in the same team partition.
+**Shows.** The predicate covers a named write and records derived from it while excluding unrelated writes in the same team partition; the guard evaluates it through the erasure port before releasing reads and searches and before accepting derived writes, failing closed when the journal is unavailable.
 
 **Does not show.** Provenance read-back from a deployed provider that rewrites or restores memory.
 

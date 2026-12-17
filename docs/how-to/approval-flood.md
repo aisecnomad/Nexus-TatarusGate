@@ -42,10 +42,11 @@ not the last, because a flood is how an attacker buys a tired approver.
 
    Set `$SECOPS_ONCALL` to an identifier of 1 to 256 characters from ASCII letters,
    digits and `._:/-`, for example `person:7f3a9c`. An email address or a name
-   with spaces is refused. A kill whose value the Token Service cannot read
-   as its kind (a SPIFFE ID for `workload`) stops every mint, and no tool in
-   this repository lifts a committed kill (`REV-059`), so check the value
-   before sending.
+   with spaces is refused. The value must be an identifier of its kind (a
+   SPIFFE ID for `workload`): `tatarusctl kill` and the authority both refuse
+   one that is not, before anything is committed. No tool in this repository
+   lifts a committed kill (`REV-059`), so check that the value names the
+   workload you mean before sending.
 
 4. Confirm the queue drains: the open-ticket count for the queue falls to the
    tickets not minted by the source, and the single-source alert stops firing

@@ -257,6 +257,11 @@ impl ApprovalDesk {
             || tool.pin.digest != subject.tool_pin
             || envelope.tool_pin != subject.tool_pin
             || subject.policy_version != sha256(&versions).to_prefixed()
+            // B1: the approval binds the exact scope set it authorises.
+            // Requesting a superset, a subset, or a different granted scope
+            // is another call than the one approved. The registry singleton
+            // check stays as the independent source of the tool's scope.
+            || scopes != &subject.scopes
             || scopes.len() != 1
             || !scopes.contains(&tool.scope)
         {

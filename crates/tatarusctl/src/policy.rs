@@ -11,14 +11,18 @@ use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{Sha256Digest, UnixMillis};
 use tatarus_crypto::Signer;
 use tatarus_crypto::dsse::Envelope;
-use tatarus_pap::bundle::{engine_floor_record_path, sign_rollback_platform_bundle};
+use tatarus_pap::bundle::{
+    CosignRollbackRequest, cosign_rollback_platform_bundle, engine_floor_record_path,
+    propose_rollback_platform_bundle, sign_rollback_platform_bundle,
+};
 use tatarus_pap::{
-    EngineBundleLoader, PolicyBundleKind, TeamInventory, verify_policy_bundle_envelope,
+    EngineBundleLoader, PolicyBundleDocument, PolicyBundleKind, TeamInventory,
+    verify_policy_bundle_envelope,
 };
 use tatarus_policy::BundleVersion;
 use tatarus_revocation_state::local_file;
 use tatarus_revocation_state::revocation::unix_ms;
-use tatarus_trust::{MAX_STATEMENT_BYTES, TrustRoots, VersionGuard};
+use tatarus_trust::{MAX_STATEMENT_BYTES, StatementSigner, TrustRoots, VersionGuard};
 
 use crate::{signing_key, write_new};
 
@@ -27,7 +31,9 @@ const ENVELOPE_LIMITS: Limits = Limits::new(MAX_STATEMENT_BYTES, 64, 1_000_000);
 
 #[derive(Subcommand)]
 pub(crate) enum PolicyCommand {
-    /// Re-sign the last good platform bundle's policy content under a strictly higher version (`POL-139`, `MODE-158`).
+    /// Re-sign the last good platform bundle's policy content under a strictly higher version
+    /// (`POL-139`, `MODE-158`), with both signers' keys on this host. Two people who each keep
+    /// their own key use `rollback-propose` and `rollback-cosign` instead.
     Rollback {
         /// Path to the pinned trust-roots JSON file.
         #[arg(long)]
@@ -62,6 +68,77 @@ pub(crate) enum PolicyCommand {
         #[arg(long)]
         as_of_ms: Option<u64>,
         /// Destination path for the newly signed rollback DSSE envelope (must not already exist).
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// First half of a rollback by two people: build the rollback of `--last-good` over
+    /// `--current`, prove it, and sign it with one `policy_signer` key. The output is a proposal
+    /// with one signature, which no Engine loads, for the second signer's `rollback-cosign`.
+    RollbackPropose {
+        /// Path to the pinned trust-roots JSON file.
+        #[arg(long)]
+        trust_roots: PathBuf,
+        /// Pinned SHA-256 hex digest (`64` hex chars or `sha256:...`) of `--trust-roots`.
+        #[arg(long)]
+        trust_roots_digest: String,
+        /// Path to the verified last-good DSSE platform policy bundle JSON.
+        #[arg(long)]
+        last_good: PathBuf,
+        /// Path to the currently active (bad) DSSE platform policy bundle JSON. Required unless `--no-current`.
+        #[arg(long)]
+        current: Option<PathBuf>,
+        /// Propose without `--current`, accepting that the rollback carries no `floor_exceptions`.
+        #[arg(long, default_value_t = false)]
+        no_current: bool,
+        /// Optional explicit target version (defaults to `highest + 1`).
+        #[arg(long)]
+        version: Option<u64>,
+        /// Private 0600 32-byte Ed25519 key file of the proposing `policy_signer`.
+        #[arg(long)]
+        signer_key: PathBuf,
+        /// Optional explicit evaluation timestamp in Unix milliseconds (defaults to system wall clock).
+        #[arg(long)]
+        as_of_ms: Option<u64>,
+        /// Destination path for the proposal (must not already exist).
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Second half of a rollback by two people: build the rollback again from this signer's
+    /// own copies of `--last-good` and `--current`, at one version above the highest of the
+    /// two, and add a second `policy_signer` signature only if the result is byte for byte the
+    /// proposal. Get the bundles from where the fleet gets them, not from the proposer.
+    RollbackCosign {
+        /// Path to the pinned trust-roots JSON file.
+        #[arg(long)]
+        trust_roots: PathBuf,
+        /// Pinned SHA-256 hex digest (`64` hex chars or `sha256:...`) of `--trust-roots`.
+        #[arg(long)]
+        trust_roots_digest: String,
+        /// Path to the proposal written by `rollback-propose`.
+        #[arg(long)]
+        proposal: PathBuf,
+        /// Path to this signer's copy of the last-good DSSE platform policy bundle JSON.
+        #[arg(long)]
+        last_good: PathBuf,
+        /// Path to this signer's copy of the currently active (bad) bundle. Required unless
+        /// `--no-current`, and must be given exactly when the proposer gave it.
+        #[arg(long)]
+        current: Option<PathBuf>,
+        /// Co-sign a proposal that was made with `--no-current`.
+        #[arg(long, default_value_t = false)]
+        no_current: bool,
+        /// The version to co-sign, when the proposer named one with `--version`. Without it a
+        /// proposal at any version but `highest + 1` is refused: agree a higher version with
+        /// the proposer out of band, and give it here yourself.
+        #[arg(long)]
+        version: Option<u64>,
+        /// Private 0600 32-byte Ed25519 key file of the second, different `policy_signer`.
+        #[arg(long)]
+        cosigner_key: PathBuf,
+        /// Optional explicit evaluation timestamp in Unix milliseconds (defaults to system wall clock).
+        #[arg(long)]
+        as_of_ms: Option<u64>,
+        /// Destination path for the signed rollback DSSE envelope (must not already exist).
         #[arg(long)]
         output: PathBuf,
     },
@@ -107,6 +184,58 @@ struct PolicySummary {
     exceptions_computed: Option<bool>,
 }
 
+// CCA-040: without `--current` the rollback carries no floor exceptions, and an Engine on a
+// stricter floor refuses it. Signing that needs an explicit choice.
+const CURRENT_OR_NOT: &str = "policy rollback needs exactly one of --current <active bundle> or \
+    --no-current: without --current the rollback carries no floor_exceptions, and an Engine \
+    whose active floor is stricter than --last-good refuses it";
+
+fn write_rollback(output: &Path, envelope: &Envelope, what: &'static str) -> Result<()> {
+    let bytes = canonical_bytes_of(envelope).context("encode DSSE envelope")?;
+    write_new(output, &bytes).context(what)
+}
+
+/// The summary of a rollback or a proposal on stdout, and the warning that goes with a
+/// rollback whose floor exceptions were not computed.
+fn report_rollback(
+    doc: &PolicyBundleDocument,
+    signers: Vec<StatementSigner>,
+    exceptions_computed: bool,
+) -> Result<()> {
+    let summary = PolicySummary {
+        trust_domain: doc.trust_domain.as_str().to_owned(),
+        version: doc.version,
+        is_rollback: doc.is_rollback,
+        bundle_kind: "platform",
+        signers: signers
+            .into_iter()
+            .map(|s| s.subject.as_str().to_owned())
+            .collect(),
+        exceptions_computed: Some(exceptions_computed),
+    };
+    if !exceptions_computed {
+        #[expect(
+            clippy::print_stderr,
+            reason = "operator warning next to the structured JSON summary on stdout"
+        )]
+        {
+            eprintln!(
+                "warning: floor_exceptions were not computed against an active platform \
+                 floor; an Engine whose active floor is stricter than --last-good will \
+                 refuse this rollback"
+            );
+        }
+    }
+    #[expect(
+        clippy::print_stdout,
+        reason = "CLI subcommand writes structured JSON output on stdout"
+    )]
+    {
+        println!("{}", serde_json::to_string(&summary)?);
+    }
+    Ok(())
+}
+
 pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
     match cmd {
         PolicyCommand::Rollback {
@@ -121,14 +250,7 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             as_of_ms,
             output,
         } => {
-            // CCA-040: without `--current` the rollback carries no floor exceptions, and an
-            // Engine on a stricter floor refuses it. Signing that needs an explicit choice.
-            ensure!(
-                current.is_some() != no_current,
-                "policy rollback needs exactly one of --current <active bundle> or --no-current: \
-                 without --current the rollback carries no floor_exceptions, and an Engine whose \
-                 active floor is stricter than --last-good refuses it"
-            );
+            ensure!(current.is_some() != no_current, CURRENT_OR_NOT);
             ensure!(
                 !output.exists(),
                 "output path already exists; refusing to overwrite"
@@ -157,43 +279,92 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             )
             .context("rollback platform policy bundle")?;
 
-            let out_bytes = canonical_bytes_of(&signed.envelope).context("encode DSSE envelope")?;
-            write_new(&output, &out_bytes).context("write rollback policy bundle")?;
-
-            let doc = signed.document;
-            let summary = PolicySummary {
-                trust_domain: doc.trust_domain.as_str().to_owned(),
-                version: doc.version,
-                is_rollback: doc.is_rollback,
-                bundle_kind: "platform",
-                signers: signed
-                    .signers
-                    .into_iter()
-                    .map(|s| s.subject.as_str().to_owned())
-                    .collect(),
-                exceptions_computed: Some(signed.floor_exceptions_computed),
-            };
-            if !signed.floor_exceptions_computed {
-                #[expect(
-                    clippy::print_stderr,
-                    reason = "operator warning next to the structured JSON summary on stdout"
-                )]
-                {
-                    eprintln!(
-                        "warning: floor_exceptions were not computed against an active platform \
-                         floor; an Engine whose active floor is stricter than --last-good will \
-                         refuse this rollback"
-                    );
-                }
-            }
-            #[expect(
-                clippy::print_stdout,
-                reason = "CLI subcommand writes structured JSON output on stdout"
-            )]
-            {
-                println!("{}", serde_json::to_string(&summary)?);
-            }
-            Ok(())
+            write_rollback(&output, &signed.envelope, "write rollback policy bundle")?;
+            report_rollback(
+                &signed.document,
+                signed.signers,
+                signed.floor_exceptions_computed,
+            )
+        }
+        PolicyCommand::RollbackPropose {
+            trust_roots,
+            trust_roots_digest,
+            last_good,
+            current,
+            no_current,
+            version,
+            signer_key,
+            as_of_ms,
+            output,
+        } => {
+            ensure!(current.is_some() != no_current, CURRENT_OR_NOT);
+            ensure!(
+                !output.exists(),
+                "output path already exists; refusing to overwrite"
+            );
+            let roots = load_trust_roots(&trust_roots, &trust_roots_digest)?;
+            let last_good_env = read_envelope(&last_good)?;
+            let current_env = current.as_deref().map(read_envelope).transpose()?;
+            let key = signing_key(&signer_key).context("load the proposing policy_signer key")?;
+            let proposal = propose_rollback_platform_bundle(
+                &last_good_env,
+                current_env.as_ref(),
+                version.map(BundleVersion),
+                &TeamInventory::default(),
+                &roots,
+                &key,
+                resolve_time(as_of_ms)?,
+            )
+            .context("propose the rollback of the platform policy bundle")?;
+            write_rollback(&output, &proposal.envelope, "write rollback proposal")?;
+            report_rollback(
+                &proposal.document,
+                proposal.signers,
+                proposal.floor_exceptions_computed,
+            )
+        }
+        PolicyCommand::RollbackCosign {
+            trust_roots,
+            trust_roots_digest,
+            proposal,
+            last_good,
+            current,
+            no_current,
+            version,
+            cosigner_key,
+            as_of_ms,
+            output,
+        } => {
+            ensure!(current.is_some() != no_current, CURRENT_OR_NOT);
+            ensure!(
+                !output.exists(),
+                "output path already exists; refusing to overwrite"
+            );
+            let roots = load_trust_roots(&trust_roots, &trust_roots_digest)?;
+            let proposal_env = read_envelope(&proposal)?;
+            let last_good_env = read_envelope(&last_good)?;
+            let current_env = current.as_deref().map(read_envelope).transpose()?;
+            let key =
+                signing_key(&cosigner_key).context("load the co-signing policy_signer key")?;
+            let signed = cosign_rollback_platform_bundle(
+                &CosignRollbackRequest {
+                    proposal: &proposal_env,
+                    last_good: &last_good_env,
+                    current: current_env.as_ref(),
+                    new_version: version.map(BundleVersion),
+                    inventory: &TeamInventory::default(),
+                },
+                &roots,
+                &key,
+                resolve_time(as_of_ms)?,
+            )
+            .context("co-sign the rollback of the platform policy bundle")?;
+            write_rollback(&output, &signed.envelope, "write rollback policy bundle")?;
+            report_rollback(
+                &signed.document,
+                signed.signers,
+                signed.floor_exceptions_computed,
+            )
         }
         PolicyCommand::Verify {
             trust_roots,

@@ -9,7 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use tatarus_core::Sha256Digest;
+use tatarus_core::{
+    BackendName, Namespace, PodUid, Sha256Digest, SpiffeId, Subject, ToolName, Txn,
+};
 use tatarus_crypto::{PublicKey, SigningKey};
 use tatarus_trust::{ObservedVersions, VersionGuard};
 
@@ -176,6 +178,21 @@ pub enum Kind {
     Backend,
 }
 
+impl Kind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Tenant => "tenant",
+            Self::Transaction => "transaction",
+            Self::Workload => "workload",
+            Self::Instance => "instance",
+            Self::User => "user",
+            Self::LogicalAgent => "logical agent",
+            Self::Tool => "tool",
+            Self::Backend => "backend",
+        }
+    }
+}
+
 /// Exact, tenant-scoped match against authenticated request identities.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -189,6 +206,76 @@ pub struct Selector {
 }
 
 impl Selector {
+    /// The selector of one tool on one backend.
+    ///
+    /// A tool name is unique only within its backend, so the value is
+    /// `<backend>/<tool>`. Neither name can hold a `/`, so the value reads
+    /// back one way. Every component that names a tool in a selector builds it
+    /// here or reads it with [`Self::tool_parts`]: the enforcement point that
+    /// matches a call against the list and the Token Service that refuses a
+    /// mint must mean the same tool by the same entry.
+    #[must_use]
+    pub fn tool(tenant: impl Into<String>, backend: &BackendName, tool: &ToolName) -> Self {
+        Self {
+            tenant: tenant.into(),
+            kind: Kind::Tool,
+            value: format!("{backend}/{tool}"),
+        }
+    }
+
+    /// The backend and the tool a [`Kind::Tool`] selector names, or `None`
+    /// when this is another kind or the value is not `<backend>/<tool>`.
+    #[must_use]
+    pub fn tool_parts(&self) -> Option<(BackendName, ToolName)> {
+        if self.kind != Kind::Tool {
+            return None;
+        }
+        let (backend, tool) = self.value.split_once('/')?;
+        Some((
+            BackendName::parse(backend).ok()?,
+            ToolName::parse(tool).ok()?,
+        ))
+    }
+
+    /// Whether the value is an identifier of its kind, spelled as the
+    /// components that match on it spell it.
+    ///
+    /// The list is matched by exact text at an enforcement point and is parsed
+    /// into typed identifiers by the Token Service, which stops minting when
+    /// it meets an entry it cannot read. An entry is only ever added, so a
+    /// misspelt one would either match nothing or stop every mint until the
+    /// journal is replaced. The authority therefore refuses one at admission.
+    /// Replay does not apply this rule: a journal written before it existed
+    /// must still open.
+    ///
+    /// # Errors
+    /// Names the kind whose form the value does not have.
+    pub fn check_readable(&self) -> Result<()> {
+        let readable = match self.kind {
+            Kind::Tenant => Namespace::parse(&self.value).is_ok(),
+            Kind::Transaction => Txn::parse(&self.value).is_ok(),
+            Kind::Workload => SpiffeId::parse(&self.value).is_ok(),
+            Kind::Instance => PodUid::parse(&self.value).is_ok(),
+            Kind::User => Subject::parse(&self.value).is_ok(),
+            // A label is free text within the identifier alphabet, which
+            // `validate` has checked.
+            Kind::LogicalAgent => true,
+            Kind::Backend => BackendName::parse(&self.value).is_ok(),
+            Kind::Tool => self.tool_parts().is_some(),
+        };
+        ensure!(
+            readable,
+            "the value is not a {} identifier{}",
+            self.kind.label(),
+            if self.kind == Kind::Tool {
+                "; name a tool as <backend>/<tool>"
+            } else {
+                ""
+            }
+        );
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
         validate_id(&self.tenant)?;
         validate_id(&self.value)?;
@@ -855,6 +942,11 @@ impl Authority {
                     .ok_or_else(|| anyhow::anyhow!("revocation index mismatch"));
             }
         }
+        // Only a new entry is held to this: an entry is permanent, and one a
+        // consumer cannot read stops that consumer for good. A retry of an
+        // entry already in the journal was answered above, so a journal
+        // written before this rule keeps answering for what it holds.
+        kill.selector.check_readable()?;
         self.check_admission(&kill)?;
         let next_effective = match kill.session_cutoff_unix_ms {
             None => EffectiveKill::Persistent,

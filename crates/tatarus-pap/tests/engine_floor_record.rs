@@ -20,13 +20,14 @@ use tatarus_core::{Namespace, RuleId, UnixMillis};
 use tatarus_crypto::Signer;
 use tatarus_crypto::dsse::Envelope;
 use tatarus_pap::bundle::{
-    FLOOR_RECORD_SUFFIX, SignPlatformRequest, engine_floor_record_path,
+    CosignRollbackRequest, FLOOR_RECORD_SUFFIX, SignPlatformRequest,
+    cosign_rollback_platform_bundle, engine_floor_record_path, propose_rollback_platform_bundle,
     sign_rollback_platform_bundle,
 };
 use tatarus_pap::{
-    BundleLoadError, EngineBundleLoader, PLATFORM_VERSION_SCOPE, POLICY_BUNDLE_SCHEMA,
-    POLICY_VERSION_KIND, PolicyBundleDocument, PolicyBundleKind, ProofError, TeamBundleEntry,
-    TeamInventory, generate_policy_schema_from_backends, sign_platform_bundle,
+    BundleLoadError, BundleSignError, EngineBundleLoader, PLATFORM_VERSION_SCOPE,
+    POLICY_BUNDLE_SCHEMA, POLICY_VERSION_KIND, PolicyBundleDocument, PolicyBundleKind, ProofError,
+    TeamBundleEntry, TeamInventory, generate_policy_schema_from_backends, sign_platform_bundle,
     verify_policy_bundle_envelope,
 };
 use tatarus_policy::{ANNOTATION_SEMANTICS, BundleVersion, PolicySchema};
@@ -798,5 +799,198 @@ fn a_floor_record_edited_by_hand_cannot_weaken_the_floor() {
     assert_eq!(std::fs::read(fx.record()).unwrap(), fx.payload(&v5));
     assert!(is_floor_monotonicity(
         &loader.apply_envelope(&weakened, fx.as_of)
+    ));
+}
+
+/// The version of a rollback is the co-signer's to derive, like every other field. A
+/// proposer who names the highest version a bundle may carry would otherwise decide alone
+/// that no later bundle can replace this one, and get a second signature for it from a
+/// co-signer whose bundles are the right ones.
+#[test]
+fn a_co_signer_does_not_take_the_version_from_the_proposal() {
+    const HIGHEST_A_BUNDLE_MAY_CARRY: u64 = 9_007_199_254_740_991;
+    let fx = Fixture::new();
+    let v5 = fx.sign(5, OVER_1000, "", &[]);
+    let v6 = fx.sign(6, &floor(&[OVER_1000, OVER_500]), OVER_1000, &[]);
+    let propose = |version: Option<u64>| {
+        propose_rollback_platform_bundle(
+            &v5,
+            Some(&v6),
+            version.map(BundleVersion),
+            &fx.inventory,
+            &fx.keyring.roots,
+            &fx.keyring.alice,
+            fx.as_of,
+        )
+        .unwrap()
+        .envelope
+    };
+    let cosign = |proposal: &Envelope, version: Option<u64>| {
+        cosign_rollback_platform_bundle(
+            &CosignRollbackRequest {
+                proposal,
+                last_good: &v5,
+                current: Some(&v6),
+                new_version: version.map(BundleVersion),
+                inventory: &fx.inventory,
+            },
+            &fx.keyring.roots,
+            &fx.keyring.bob,
+            fx.as_of,
+        )
+    };
+
+    for proposed in [8, HIGHEST_A_BUNDLE_MAY_CARRY] {
+        let proposal = propose(Some(proposed));
+        // The same bundles, the same rules, the same exceptions: only the version is not
+        // the one the co-signer's inputs give, and that alone refuses the signature.
+        let Err(BundleSignError::RollbackProposalVersion {
+            proposed: named,
+            expected,
+        }) = cosign(&proposal, None)
+        else {
+            panic!("a proposal at version {proposed} was co-signed unasked");
+        };
+        assert_eq!((named, expected), (proposed, 7));
+        // Naming another version does not help the proposal either.
+        assert!(matches!(
+            cosign(&proposal, Some(7)),
+            Err(BundleSignError::RollbackProposalVersion { expected: 7, .. })
+        ));
+    }
+
+    // A version both signers agreed on is signed when the co-signer names it themselves.
+    let agreed = cosign(&propose(Some(8)), Some(8)).unwrap();
+    assert_eq!(agreed.document.version, 8);
+    assert_eq!(agreed.signers.len(), 2);
+    // And the default, one above the highest, needs naming by neither.
+    assert_eq!(cosign(&propose(None), None).unwrap().document.version, 7);
+}
+
+/// Two policy signers roll back without either holding the other's key. The first proposes
+/// and signs. The second builds the rollback again from their own copies of the bundles and
+/// signs only the same bytes, so the second signature is a second derivation and not an
+/// approval of a file.
+#[test]
+fn two_signers_roll_back_without_sharing_a_key() {
+    let fx = Fixture::new();
+    let v5 = fx.sign(5, OVER_1000, "", &[]);
+    let v6 = fx.sign(6, &floor(&[OVER_1000, OVER_500]), OVER_1000, &[]);
+    let propose = |signer: &dyn Signer| {
+        propose_rollback_platform_bundle(
+            &v5,
+            Some(&v6),
+            None,
+            &fx.inventory,
+            &fx.keyring.roots,
+            signer,
+            fx.as_of,
+        )
+    };
+    let cosign = |proposal: &Envelope,
+                  last_good: &Envelope,
+                  current: Option<&Envelope>,
+                  signer: &dyn Signer| {
+        cosign_rollback_platform_bundle(
+            &CosignRollbackRequest {
+                proposal,
+                last_good,
+                current,
+                new_version: None,
+                inventory: &fx.inventory,
+            },
+            &fx.keyring.roots,
+            signer,
+            fx.as_of,
+        )
+    };
+
+    let proposal = propose(&fx.keyring.alice).unwrap();
+    assert_eq!(proposal.document.version, 7);
+    assert!(proposal.document.is_rollback);
+    assert!(proposal.floor_exceptions_computed);
+    assert_eq!(proposal.envelope.signatures.len(), 1);
+    // One signature is a proposal and not a bundle: nothing loads it.
+    let mut engine = fx.open().unwrap();
+    engine.apply_envelope(&v5, fx.as_of).unwrap();
+    engine.apply_envelope(&v6, fx.as_of).unwrap();
+    assert!(engine.apply_envelope(&proposal.envelope, fx.as_of).is_err());
+
+    let rollback = cosign(&proposal.envelope, &v5, Some(&v6), &fx.keyring.bob).unwrap();
+    assert_eq!(rollback.signers.len(), 2);
+    assert!(rollback.floor_exceptions_computed);
+    // The same bytes the one-host form signs.
+    let two: [&dyn Signer; 2] = [&fx.keyring.alice, &fx.keyring.bob];
+    let one_host = sign_rollback_platform_bundle(
+        &v5,
+        Some(&v6),
+        Some(BundleVersion(7)),
+        &fx.inventory,
+        &fx.keyring.roots,
+        &two,
+        fx.as_of,
+    )
+    .unwrap();
+    assert_eq!(rollback.envelope.payload, one_host.envelope.payload);
+    assert_eq!(
+        engine.apply_envelope(&rollback.envelope, fx.as_of).unwrap(),
+        BundleVersion(7)
+    );
+
+    // The proposer cannot be their own second signer, with the same key or another of theirs.
+    for same_person in [&fx.keyring.alice, &fx.keyring.alice_second_key] {
+        assert!(matches!(
+            cosign(&proposal.envelope, &v5, Some(&v6), same_person),
+            Err(BundleSignError::Statement(_))
+        ));
+    }
+    // Nor can someone who is not a policy signer be either half.
+    assert!(propose(&fx.keyring.eve_kill_only).is_err());
+    assert!(matches!(
+        cosign(
+            &proposal.envelope,
+            &v5,
+            Some(&v6),
+            &fx.keyring.eve_kill_only
+        ),
+        Err(BundleSignError::Statement(_))
+    ));
+
+    // A co-signer whose own bundles give another rollback refuses the proposal: another
+    // last good bundle, or no current bundle and so no floor exceptions.
+    let other_good = fx.sign(4, &floor(&[OVER_1000, UNTRUSTED]), "", &[]);
+    assert!(matches!(
+        cosign(&proposal.envelope, &other_good, Some(&v6), &fx.keyring.bob),
+        Err(BundleSignError::RollbackProposalMismatch)
+    ));
+    assert!(matches!(
+        cosign(&proposal.envelope, &v5, None, &fx.keyring.bob),
+        Err(BundleSignError::RollbackProposalVersion {
+            proposed: 7,
+            expected: 6
+        })
+    ));
+    // A proposal that is not a rollback at all, though a policy signer signed it.
+    let not_a_rollback = {
+        let mut doc = proposal.document.clone();
+        doc.is_rollback = false;
+        let one: [&dyn Signer; 1] = [&fx.keyring.alice];
+        sign_statement(
+            payload_type::POLICY_BUNDLE,
+            &canonical_bytes_of(&doc).unwrap(),
+            &one,
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        cosign(&not_a_rollback, &v5, Some(&v6), &fx.keyring.bob),
+        Err(BundleSignError::RollbackProposalMismatch)
+    ));
+    // A proposal whose payload was changed after it was signed has no signer.
+    let mut tampered = proposal.envelope.clone();
+    tampered.payload = not_a_rollback.payload;
+    assert!(matches!(
+        cosign(&tampered, &v5, Some(&v6), &fx.keyring.bob),
+        Err(BundleSignError::Statement(_))
     ));
 }

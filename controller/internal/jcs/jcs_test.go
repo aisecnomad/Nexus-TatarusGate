@@ -795,7 +795,7 @@ func TestSharedCrateNumberVectorsAndLengthCeiling(t *testing.T) {
 // TestApprovalDigestV1GoldenVectors verifies cross-language parity of canonical
 // approval subject serialization and SHA-256 H against Rust and TypeScript (CCA-036).
 func TestApprovalDigestV1GoldenVectors(t *testing.T) {
-	vecPath := filepath.Join("..", "..", "..", "crates", "tatarus-approval", "tests", "fixtures", "approval_digest_v1.json")
+	vecPath := filepath.Join("..", "..", "..", "crates", "tatarus-approval", "tests", "fixtures", "approval_digest_v2.json")
 	raw, err := os.ReadFile(vecPath)
 	if err != nil {
 		t.Fatalf("read approval digest vectors: %v", err)

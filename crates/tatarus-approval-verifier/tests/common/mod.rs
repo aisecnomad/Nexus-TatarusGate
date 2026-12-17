@@ -12,7 +12,8 @@ use std::time::Duration;
 use tatarus_approval::{
     ApprovalSubject, ApproverCount, Approvers, ChallengeId, CodeMode,
     DEFAULT_DISTINCT_PERSON_ACROSS_RULES, HoldingRule, PreviewBinding, RelyingParty,
-    SINGLE_APPROVER_TTL, TicketSpec, encoded_webauthn_challenge,
+    SINGLE_APPROVER_TTL, SignedDecision, TicketSpec, encoded_challenge_for,
+    encoded_webauthn_challenge,
 };
 use tatarus_canon::{Limits, Object, Value, canonical_bytes_of, parse};
 use tatarus_core::{
@@ -426,6 +427,7 @@ impl TestWorld {
             txn: Txn::from_random([0xab; 16]),
             policy_version: "floor:v1+finance:v4".to_owned(),
             holding_rules: rule_ids.iter().map(|r| RuleId::parse(r).unwrap()).collect(),
+            scopes: BTreeSet::from([ScopeName::parse("ledger:transfer").unwrap()]),
             ticket_nonce: [0x5a; 32],
             expires_at,
             preview: PreviewBinding::Digest {
@@ -517,7 +519,8 @@ pub struct BuiltAssertion {
     pub signature_der: Vec<u8>,
 }
 
-/// Builds a valid WebAuthn Level 2 ES256 assertion for `(rp, challenge_id, h)`.
+/// Builds a valid WebAuthn Level 2 ES256 assertion for `(rp, challenge_id, h)`,
+/// signed to approve.
 pub fn build_es256_assertion(
     rp: &RelyingParty,
     signing_key: &SigningKey,
@@ -526,7 +529,29 @@ pub fn build_es256_assertion(
     flags: u8,
     sign_count: u32,
 ) -> BuiltAssertion {
-    let challenge_b64 = encoded_webauthn_challenge(challenge_id, h);
+    build_es256_assertion_for(
+        SignedDecision::Approve,
+        rp,
+        signing_key,
+        challenge_id,
+        h,
+        flags,
+        sign_count,
+    )
+}
+
+/// Builds a valid WebAuthn Level 2 ES256 assertion over the challenge of
+/// `decision`, as an authenticator does for the challenge the page hands it.
+pub fn build_es256_assertion_for(
+    decision: SignedDecision,
+    rp: &RelyingParty,
+    signing_key: &SigningKey,
+    challenge_id: &ChallengeId,
+    h: &Sha256Digest,
+    flags: u8,
+    sign_count: u32,
+) -> BuiltAssertion {
+    let challenge_b64 = encoded_challenge_for(decision, challenge_id, h);
     let client_data_json = format!(
         r#"{{"type":"webauthn.get","challenge":"{}","origin":"{}","crossOrigin":false}}"#,
         challenge_b64,
@@ -650,6 +675,7 @@ impl TestWorld {
                     .iter()
                     .map(|h| RuleId::parse(&h.rule).unwrap())
                     .collect(),
+                scopes: vec![ScopeName::parse("ledger:transfer").unwrap()],
                 ticket_nonce: "5a".repeat(32),
                 expires_at: T0.plus(ttl),
                 preview: PreviewBindingWire::Digest {
@@ -706,12 +732,39 @@ pub fn sign_challenge(
     h_prefixed: &str,
     sign_count: u32,
 ) -> BuiltAssertion {
+    sign_decision(
+        SignedDecision::Approve,
+        rp,
+        key,
+        challenge_id_b64,
+        h_prefixed,
+        sign_count,
+    )
+}
+
+/// A software authenticator's answer to a challenge issued for `decision`.
+pub fn sign_decision(
+    decision: SignedDecision,
+    rp: &RelyingParty,
+    key: &SigningKey,
+    challenge_id_b64: &str,
+    h_prefixed: &str,
+    sign_count: u32,
+) -> BuiltAssertion {
     let id: [u8; 32] = tatarus_crypto::b64url_decode_strict(challenge_id_b64)
         .unwrap()
         .try_into()
         .unwrap();
     let h = Sha256Digest::from_prefixed(h_prefixed).unwrap();
-    build_es256_assertion(rp, key, &ChallengeId::from_bytes(id), &h, 0x05, sign_count)
+    build_es256_assertion_for(
+        decision,
+        rp,
+        key,
+        &ChallengeId::from_bytes(id),
+        &h,
+        0x05,
+        sign_count,
+    )
 }
 
 /// Transport identities from a development CA in the eval trust domain.

@@ -600,7 +600,7 @@ fn selector() -> Selector {
     Selector {
         tenant: "drill".into(),
         kind: Kind::Transaction,
-        value: "txn-1".into(),
+        value: "del-00000000-0000-4000-8000-000000000001".into(),
     }
 }
 
@@ -740,7 +740,7 @@ fn gateway_requires_the_previous_revocation_head_before_accepting_freshness() {
             Selector {
                 tenant: "finance".into(),
                 kind: Kind::User,
-                value: "test-user".into(),
+                value: "usr_0123456789abcdef".into(),
             },
             "operator",
             "drill",

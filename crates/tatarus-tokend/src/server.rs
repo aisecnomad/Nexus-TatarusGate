@@ -69,8 +69,8 @@ use tatarus_net::{
 use tatarus_token_service::{
     AuthFlow, Confirmation, EdgeSession, ExchangeCaller, ExchangeRequest, Expectation,
     FederatedRootMintRequest, FeedError, FeedReport, ForwardedProof, IntentFeed, IssuerName,
-    MintError, MintedToken, ProviderKind, RenewalRequest, RevocationSet, RootMintRequest,
-    SessionKey, TokenService, Withdrawn,
+    MintError, MintedToken, PodBindingChange, ProviderKind, RenewalRequest, RevocationSet,
+    RootMintRequest, SessionKey, TokenService, Withdrawn,
 };
 use tatarus_trust::TrustRoots;
 use tatarus_wal::wire::ReadResponse;
@@ -78,6 +78,7 @@ use tokio::net::TcpListener;
 use tokio::time::Instant;
 
 use crate::admission::{Admission, AdmissionLimits, Charge, Class};
+use crate::bindings::{PodBindingJournal, WriteStop, block_off_worker};
 use crate::mintlog::MintLog;
 use crate::refusal::{Refused, detail_of, new_trace, refusal_for, trace_text};
 use crate::refusals::{RefusalLimiter, Verdict};
@@ -165,6 +166,7 @@ pub struct TokenEndpoint {
     request_timeout: Duration,
     refusals: RefusalLimiter,
     admission: Admission,
+    bindings: PodBindingJournal,
 }
 
 impl std::fmt::Debug for TokenEndpoint {
@@ -198,6 +200,9 @@ pub struct EndpointParts {
     pub request_timeout: Duration,
     /// How fast each kind of caller may ask for mints.
     pub admission: AdmissionLimits,
+    /// Where the service's pod bindings are kept across a restart. It was opened over
+    /// `service`, which already holds what it stored.
+    pub bindings: PodBindingJournal,
 }
 
 impl TokenEndpoint {
@@ -218,6 +223,7 @@ impl TokenEndpoint {
             request_timeout: parts.request_timeout,
             refusals: RefusalLimiter::new(),
             admission: Admission::new(parts.admission),
+            bindings: parts.bindings,
         }
     }
 
@@ -239,13 +245,56 @@ impl TokenEndpoint {
 
     /// Runs `f` on the service. A lock that a panic poisoned means the tree state may be torn:
     /// the endpoint refuses everything from then on, and the operator restarts the process.
+    ///
+    /// This helper never drains the journal. Only the writer that holds the gate can
+    /// change a binding and take its records, including on a refused exchange.
     fn with_service<T>(
         &self,
         f: impl FnOnce(&mut TokenService) -> T,
     ) -> Result<T, ServiceUnavailable> {
-        let mut guard: MutexGuard<'_, TokenService> =
-            self.service.lock().map_err(|_| ServiceUnavailable)?;
+        let mut guard = self.service.lock().map_err(|_| ServiceUnavailable)?;
         Ok(f(&mut guard))
+    }
+
+    /// Both a mint and a withdrawal acquire the journal gate before mutating the
+    /// service. Hold it through the append and any replacement. Otherwise a delayed
+    /// release could overwrite the journal with a snapshot missing a newer mint.
+    fn persist_bindings(
+        &self,
+        _gate: &MutexGuard<'_, ()>,
+        changes: Vec<PodBindingChange>,
+    ) -> Result<(), WriteStop> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.bindings.commit(changes)?;
+        let live = self
+            .with_service(|service| service.pod_binding_snapshot())
+            .map_err(|_| WriteStop::Poisoned)?;
+        self.bindings.maybe_compact(&live)
+    }
+
+    fn withdraw(&self, token: &MintedToken) -> Result<Withdrawn, ServiceUnavailable> {
+        block_off_worker(|| {
+            let gate = self.bindings.lock_gate();
+            let (done, changes) = self.with_service(|service| {
+                let done = service.withdraw(token, self.clock.now());
+                (done, service.take_pod_binding_changes())
+            })?;
+            match self.persist_bindings(&gate, changes) {
+                Ok(()) => {}
+                Err(WriteStop::TimedOut) => {
+                    // The release is in flight or deferred behind an earlier append.
+                    drop(gate);
+                    self.bindings.spawn_recovery();
+                    tracing::error!("pod binding release deferred until journal recovery");
+                }
+                Err(WriteStop::Poisoned) => {
+                    tracing::error!("pod binding release failed; mints are refused until restart");
+                }
+            }
+            Ok(done)
+        })
     }
 
     /// Hand a ticket from the host's approval verifier to the running
@@ -624,7 +673,7 @@ impl TokenEndpoint {
         trace: Option<TraceId>,
     ) -> Response<Full<Bytes>> {
         let done = self
-            .with_service(|service| service.withdraw(&minted.token, self.clock.now()))
+            .withdraw(&minted.token)
             .map_or("the service lock is poisoned", Withdrawn::describe);
         with_detail(
             refuse(reason, Stage::Dispatch, trace),
@@ -643,6 +692,11 @@ impl TokenEndpoint {
                     u64::try_from(key_ends.as_secs().saturating_sub(now.as_secs())).unwrap_or(0);
                 if !current {
                     refuse(Reason::StaleFreshness, Stage::Dispatch, trace)
+                } else if self.bindings.has_failed() {
+                    // A poisoned log refuses mints until restart. A sync that has not
+                    // finished yet refuses them only until recovery sees the disk answer.
+                    // Either way the service does not say it is healthy.
+                    refuse(Reason::RecordUnavailable, Stage::Dispatch, trace)
                 } else if key_valid_secs < MIN_KEY_LIFE_FOR_HEALTH.as_secs() {
                     // The key's certificate is about to end, or has: a service that cannot mint
                     // for much longer does not say it is healthy.
@@ -916,6 +970,7 @@ impl TokenEndpoint {
         let session = body.session.map(edge_session).transpose()?;
         let request = RootMintRequest {
             edge_caller: peer.spiffe_id().clone(),
+            edge_pod: peer.pod_uid().cloned(),
             client_id: body.client_id,
             sub: body.sub,
             session_started_at: body.session_started_at,
@@ -954,6 +1009,7 @@ impl TokenEndpoint {
             .map_err(|_| Failure::Malformed)?;
         let request = FederatedRootMintRequest {
             edge_caller: peer.spiffe_id().clone(),
+            edge_pod: peer.pod_uid().cloned(),
             client_id: body.client_id,
             provider: provider(body.provider),
             flow: flow(body.flow),
@@ -1005,14 +1061,15 @@ impl TokenEndpoint {
         })
     }
 
-    /// Runs one mint under the service lock.
+    /// Runs one mint.
     ///
-    /// Everything the verdict rests on is taken once the lock is held, not before it is waited
-    /// for: the time the request has left, the revocation set and the clock. A request that
-    /// queued behind a slow mint or a rotation past its deadline is shed instead of minted, its
-    /// caller having been told, or being about to be told, that it failed. A kill that reached
-    /// the revocation set while the request waited is seen by it. The lock order is the service
-    /// first and the revocation view second; nothing takes them the other way round.
+    /// Everything the verdict rests on is taken once the service lock is held, not before it
+    /// is waited for: the time the request has left, the revocation set and the clock. A
+    /// request that queued behind a slow mint or a rotation past its deadline is shed instead
+    /// of minted, its caller having been told, or being about to be told, that it failed. A
+    /// kill that reached the revocation set while the request waited is seen by it. The lock
+    /// order is the journal gate, then the service, then the revocation view. The service lock
+    /// is dropped before the disk is waited on, and the wait is [`block_off_worker`].
     fn mint(
         &self,
         deadline: Instant,
@@ -1020,19 +1077,65 @@ impl TokenEndpoint {
             &mut TokenService,
             &RevocationSet,
             UnixMillis,
-        ) -> Result<MintedToken, MintError>,
+        ) -> Result<MintedToken, MintError>
+        + Send,
     ) -> Result<Minted, Failure> {
-        self.with_service(|service| {
-            start_mint(
-                service,
+        block_off_worker(|| self.mint_durable(deadline, mint))
+    }
+
+    fn mint_durable(
+        &self,
+        deadline: Instant,
+        mint: impl FnOnce(
+            &mut TokenService,
+            &RevocationSet,
+            UnixMillis,
+        ) -> Result<MintedToken, MintError>
+        + Send,
+    ) -> Result<Minted, Failure> {
+        let gate = self.bindings.lock_gate();
+        if self.bindings.has_failed() {
+            // A timed-out sync is finished by the recovery thread. A poisoned log stays
+            // refused. Drop the gate first so recovery can take it.
+            drop(gate);
+            self.bindings.spawn_recovery();
+            return Err(Failure::Unrecorded);
+        }
+        let (attempt, changes) = {
+            let mut service = self.service.lock().map_err(|_| Failure::Unavailable)?;
+            if self.bindings.has_failed() {
+                return Err(Failure::Unrecorded);
+            }
+            // An exchange or renewal can establish pod isolation before a later
+            // check refuses it. Drain those changes under the same gate too.
+            let attempt = start_mint(
+                &mut *service,
                 deadline,
                 self.revocation.as_ref(),
                 self.clock.as_ref(),
                 mint,
-            )
-        })
-        .map_err(|ServiceUnavailable| Failure::Unavailable)?
-        .map(|(token, at, revocations)| Minted {
+            );
+            (attempt, service.take_pod_binding_changes())
+        };
+        if let Err(stop) = self.persist_bindings(&gate, changes) {
+            if let Ok((token, at, _)) = attempt {
+                let release = self
+                    .with_service(|service| {
+                        let _ = service.withdraw(&token, at);
+                        service.take_pod_binding_changes()
+                    })
+                    .map_err(|_| Failure::Unavailable)?;
+                if stop == WriteStop::TimedOut {
+                    self.bindings.defer(release);
+                }
+            }
+            if stop == WriteStop::TimedOut {
+                drop(gate);
+                self.bindings.spawn_recovery();
+            }
+            return Err(Failure::Unrecorded);
+        }
+        attempt.map(|(token, at, revocations)| Minted {
             token,
             at,
             revocations,
@@ -1114,6 +1217,8 @@ enum Failure {
     Late,
     /// The service lock is poisoned.
     Unavailable,
+    /// A pod binding could not be made durable, now or earlier. What was minted is withdrawn.
+    Unrecorded,
     /// The service refused.
     Mint(MintError),
 }
@@ -1127,6 +1232,11 @@ impl Failure {
             Self::Stale => refuse(Reason::StaleFreshness, Stage::Dispatch, trace),
             Self::Late => shed(trace),
             Self::Unavailable => refuse(Reason::DependencyUnavailable, Stage::Dispatch, trace),
+            Self::Unrecorded => with_detail(
+                refuse(Reason::RecordUnavailable, Stage::Dispatch, trace),
+                "the pod binding journal is not writable; restart after the disk is repaired"
+                    .to_owned(),
+            ),
             Self::Mint(error) => {
                 let response = refusal_response(&refusal_for(&error, trace));
                 // The detail is the operator's, under the trace the caller was given: it goes

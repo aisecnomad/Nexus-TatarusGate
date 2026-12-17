@@ -48,8 +48,8 @@ use tatarus_tokend::wire::{
     TOKEN_EXCHANGE_GRANT, TokenResponse,
 };
 use tatarus_tokend::{
-    AdmissionLimits, EndpointParts, MintLog, MintLogUnavailable, RevocationSource, StaleRevocation,
-    TokenEndpoint,
+    AdmissionLimits, EndpointParts, MintLog, MintLogUnavailable, POD_BINDINGS_DIR,
+    PodBindingJournal, RevocationSource, StaleRevocation, TokenEndpoint,
 };
 use tatarus_trust::{
     Role, TRUST_ROOTS_SCHEMA, TrustRoot, TrustRoots, TrustRootsDocument, TrustSigner,
@@ -575,7 +575,7 @@ impl Harness {
         let signers: [&dyn tatarus_crypto::Signer; 2] = [&reviewer_a, &reviewer_b];
         let signed = sign_minimal_entry_catalog(&catalog, &roots, &signers, 2, now).unwrap();
         let catalog = SignedEntryCatalog::load_from_bytes(&signed, &roots, 2, now).unwrap();
-        let service = TokenService::new(
+        let mut service = TokenService::new(
             server_id.clone(),
             ResourceUri::parse("https://tokens.tatarus.internal").unwrap(),
             SignatureAlgorithm::Es256,
@@ -584,6 +584,10 @@ impl Harness {
             now,
         )
         .unwrap();
+        // The pod binding journal, in the harness's own directory, as the process keeps it
+        // under `state_dir`.
+        let (bindings, _) =
+            PodBindingJournal::open(&dir.path().join(POD_BINDINGS_DIR), &mut service).unwrap();
 
         // The server's own identity and listener.
         let (identity, tls) = server_side(&ca, &clock, &server_id);
@@ -609,6 +613,7 @@ impl Harness {
             }),
             request_timeout,
             admission,
+            bindings,
         };
         let endpoint = Arc::new(make_endpoint(parts));
         let (stop, stopped) = oneshot::channel::<()>();

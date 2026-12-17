@@ -44,9 +44,10 @@ is verified.
      digits and `._:/-`, for example `person:7f3a9c`. An email address or a
      name with spaces is refused. `$BACKEND` must be the backend's registered
      name: lowercase letters, digits and inner hyphens, up to 63 characters.
-     A kill whose value the Token Service cannot read as a backend name stops
-     every mint. No tool in this repository lifts a committed backend
-     revocation (`REV-059`).
+     `tatarusctl kill` and the authority refuse a value that is not a backend
+     name. No tool in this repository lifts a committed backend revocation
+     (`REV-059`). To stop one tool and leave the backend running, use
+     `--kind tool --value "$BACKEND/$TOOL"`.
 
 ## Exit check
 

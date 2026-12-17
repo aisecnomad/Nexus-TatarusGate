@@ -13,9 +13,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::envoy::{
     BACKEND_BODY, CALLER_BODY, CANONICAL_BODY, Client, Harness, ROUTE, Script, agent,
-    caller_headers, check_request, check_request_as_map, check_request_bytes, denial_mark_of,
-    eventually, local_reply_headers, request_body, request_headers, request_headers_with,
-    request_headers_with_bytes, response_body, response_headers, tag_of,
+    caller_headers, check_request, check_request_as_map, check_request_bytes, check_request_to,
+    denial_mark_of, eventually, local_reply_headers, request_body, request_headers,
+    request_headers_with, request_headers_with_bytes, response_body, response_headers, tag_of,
 };
 use common::spiffe;
 use prost::Message;
@@ -80,6 +80,18 @@ async fn a_call_is_checked_forwarded_and_its_response_released() {
         ok.headers_to_remove.iter().any(|h| h == "authorization"),
         "the caller's credential is stripped before the backend: {ok:?}"
     );
+    // The gates decided a `POST`. A header that asks a framework to run another
+    // method in its place does not reach the backend.
+    for name in [
+        "x-http-method-override",
+        "x-http-method",
+        "x-method-override",
+    ] {
+        assert!(
+            ok.headers_to_remove.iter().any(|h| h == name),
+            "{name} is not removed"
+        );
+    }
     assert!(!ok.headers_to_remove.iter().any(|h| h == "x-tatarus-call"));
     let tag = tag_of(&response);
     assert_eq!(tag.len(), 32);
@@ -246,6 +258,51 @@ async fn a_route_the_filter_does_not_name_is_refused() {
         .await;
     assert_eq!(denied_status(&check.message.unwrap()), 403);
     assert_eq!(harness.server.waiting(), 0);
+    harness.stop().await;
+}
+
+/// Gates 4 to 6 govern the body. A caller with a valid credential and an
+/// allowed body must not reach another path of the backend, add a query, or
+/// use another method: Envoy forwards those as sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_is_not_a_post_to_the_backends_resource_path_is_refused_at_check() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    for (method, path) in [
+        ("POST", "/admin"),
+        ("POST", "/mcp/admin"),
+        ("POST", "/mcp?force=true"),
+        ("POST", "/mcp/"),
+        ("GET", "/mcp"),
+        ("DELETE", "/mcp"),
+    ] {
+        let check = envoy
+            .check(&check_request_to(
+                Some(harness.caller_certificate()),
+                Some(ROUTE),
+                method,
+                path,
+                &caller_headers(),
+            ))
+            .await;
+        let response = check.message.unwrap();
+        assert_eq!(denied_status(&response), 403, "{method} {path}");
+    }
+    // Nothing was admitted, so nothing waits and nothing is owed.
+    assert_eq!(harness.server.waiting(), 0);
+    assert!(harness.gateway.seen().settled.is_empty());
+    // The same caller, credential and route are admitted at the resource's
+    // path, so each refusal above was for the method or the path.
+    let check = envoy
+        .check(&check_request_to(
+            Some(harness.caller_certificate()),
+            Some(ROUTE),
+            "POST",
+            "/mcp",
+            &caller_headers(),
+        ))
+        .await;
+    assert!(allowed(&check.message.unwrap()));
     harness.stop().await;
 }
 
