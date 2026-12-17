@@ -27,8 +27,11 @@ access and renewal of a token issued before payment protection was enabled.
   failed or skipped case, changed executable or wrong ancestry prevents
   publication. A previous report is never replaced. Record a failed run
   separately and retry with a fresh output path. Every ignored functional
-  case in the compiled Rust harnesses must be classified and executed. A new
-  or missing ignored case fails the run.
+  case in the compiled Rust harnesses must be classified. The 64 external
+  cases and the four measurements are executed here.
+  `isolated_envoy_qualification` is classified and run by the isolated
+  network-namespace workflow, not by this pack. A new or missing ignored
+  case fails the run.
 
 ## Run the external cases
 

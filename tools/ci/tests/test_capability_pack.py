@@ -160,8 +160,16 @@ class CapabilityPackTests(unittest.TestCase):
 
     def test_every_ignored_case_is_classified_and_bound_to_its_binary(self):
         groups = {}
-        for case in (*pack.REQUIRED, *pack.MEASUREMENTS):
+        for case in (*pack.REQUIRED, *pack.MEASUREMENTS, *pack.SEPARATE_HARNESS):
             groups.setdefault(case[:2], []).append(case[2])
+        self.assertEqual(
+            pack.SEPARATE_HARNESS,
+            ((
+                "tatarus-extproc-server",
+                "isolated_qualification",
+                "isolated_envoy_qualification",
+            ),),
+        )
         self.assertIn(
             ("tatarus-extproc-server", "token_exchange",
              "approved::an_approved_write_through_stock_envoy_commits_once"),
