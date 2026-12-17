@@ -259,8 +259,10 @@ done
                 arguments += ["--publish", publish]
             if not command or not command[0].startswith("/usr/local/bin/"):
                 raise ValueError("unexpected chart executable")
-            d(*arguments, *volumes_args, "--entrypoint", command[0], image, *command[1:])
+            # Docker can create the named container before runtime startup
+            # fails. Track it before invoking run so failure cleanup covers it.
             containers.append(cname)
+            d(*arguments, *volumes_args, "--entrypoint", command[0], image, *command[1:])
             return cname
 
         def wait_for_listeners(ports):

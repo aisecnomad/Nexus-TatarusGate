@@ -19,7 +19,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      CARGO_HOME: ${{ runner.temp }}/distribution-cargo
       CARGO_INCREMENTAL: '0'
       PYTHONDONTWRITEBYTECODE: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
@@ -35,6 +34,11 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/distribution-python"
           "$RUNNER_TEMP/distribution-python/bin/python" -m pip install --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
+      - name: Prepare the isolated Cargo cache
+        run: |
+          cargo_cache="$RUNNER_TEMP/distribution-cargo"
+          mkdir -m 700 "$cargo_cache"
+          printf 'CARGO_HOME=%s\n' "$cargo_cache" >> "$GITHUB_ENV"
       - name: Preload the locked build inputs
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
