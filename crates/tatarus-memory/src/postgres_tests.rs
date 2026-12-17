@@ -165,6 +165,47 @@ async fn try_connect_eraser(
     PostgresErasure::attach(client, DATABASE, BackendName::parse("notes").unwrap()).await
 }
 
+/// Every scan of `tombstone` in the read query must have an index
+/// condition on the partition address. With sequential scans disabled the
+/// planner takes an index wherever one applies, so a scan left without a
+/// condition (a sequential scan or a full index scan) means each read
+/// would pass over every tombstone of the store.
+fn reads_reach_tombstones_through_the_index(db: &Database) {
+    let plan = db.sql(
+        DATABASE,
+        &format!(
+            "SET enable_seqscan = off; SET plan_cache_mode = force_generic_plan;
+             PREPARE read_entry(bytea, bytea) AS {};
+             EXPLAIN (COSTS OFF, FORMAT JSON) EXECUTE read_entry('\\x'::bytea, '\\x'::bytea)",
+            crate::postgres::READ_ENTRY
+        ),
+    );
+    let plan: serde_json::Value = serde_json::from_str(&plan).unwrap();
+    let text = |node: &serde_json::Value, key: &str| -> Option<String> {
+        node.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let mut scans = Vec::new();
+    let mut pending: Vec<&serde_json::Value> = plan.pointer("/0/Plan").into_iter().collect();
+    while let Some(node) = pending.pop() {
+        if text(node, "Relation Name").as_deref() == Some("tombstone") {
+            let indexed = ["Index Cond", "Recheck Cond"].into_iter().any(|key| {
+                text(node, key).is_some_and(|condition| condition.contains("partition_address"))
+            });
+            assert!(indexed, "a read scans tombstone without the index: {node}");
+            scans.push(node);
+        }
+        pending.extend(
+            node.get("Plans")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten(),
+        );
+    }
+    assert_eq!(scans.len(), 3, "{plan}");
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL 17+ initdb, pg_ctl and psql on PATH"]
 async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
@@ -339,6 +380,11 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
     );
     db.sql(DATABASE, include_str!("postgres_tests/lineage.sql"));
     db.sql(DATABASE, include_str!("postgres_tests/shadowed_type.sql"));
+    db.sql(
+        DATABASE,
+        include_str!("postgres_tests/tombstoned_lineage.sql"),
+    );
+    reads_reach_tombstones_through_the_index(&db);
     let (first, second) = tokio::join!(writer.insert(&record), another.insert(&record));
     assert!(matches!(
         (first.unwrap(), second.unwrap()),

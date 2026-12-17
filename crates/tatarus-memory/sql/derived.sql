@@ -71,11 +71,15 @@ BEGIN
     LOOP
         PERFORM tatarus_memory.lock_partition(part);
     END LOOP;
+    -- One EXISTS for the entry and one for its origins. A single EXISTS over
+    -- tombstone with the origin test OR-ed in has no index condition and
+    -- reads every tombstone of the store on each write.
     IF EXISTS (SELECT FROM tatarus_memory.tombstone AS t
-        WHERE (t.partition_address = p_partition AND t.entry_address IN (p_address, '\x'::bytea))
-           OR EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
-                      WHERE t.partition_address = origin.partition_address
-                        AND t.entry_address IN (origin.entry_address, '\x'::bytea))) THEN
+        WHERE t.partition_address = p_partition AND t.entry_address IN (p_address, '\x'::bytea))
+       OR EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
+           JOIN tatarus_memory.tombstone AS t
+             ON t.partition_address = origin.partition_address
+            AND t.entry_address IN (origin.entry_address, '\x'::bytea)) THEN
         RETURN -1;
     END IF;
     INSERT INTO tatarus_memory.entry (address, partition_address, key_id, ciphertext)
@@ -135,10 +139,12 @@ BEGIN
            WHERE ((t.partition_address = p_source_partition
                    AND t.entry_address IN (p_source, '\x'::bytea))
                OR (t.partition_address = p_destination_partition
-                   AND t.entry_address IN (p_destination, '\x'::bytea))
-               OR EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
-                          WHERE t.partition_address = origin.partition_address
-                            AND t.entry_address IN (origin.entry_address, '\x'::bytea)))) THEN
+                   AND t.entry_address IN (p_destination, '\x'::bytea)))) OR
+       -- Kept apart from the test above so that both can use the index.
+       EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
+           JOIN tatarus_memory.tombstone AS t
+             ON t.partition_address = origin.partition_address
+            AND t.entry_address IN (origin.entry_address, '\x'::bytea)) THEN
         RETURN -1;
     END IF;
 
