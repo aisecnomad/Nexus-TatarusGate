@@ -899,8 +899,6 @@ impl World {
         exchange: X,
         working_certificates: Vec<Envelope>,
     ) -> Deployment<X> {
-        let registry = self.registry(rate);
-        let engine_state = Self::engine(&registry);
         let node = self.pki.node(&engine());
         let recorder = DispatchRecorder::new(
             self.replicas.client(2, Duration::from_secs(1)),
@@ -908,6 +906,18 @@ impl World {
             self.clock.clone(),
             RecorderConfig::default(),
         );
+        self.deployment_using_recorder(rate, exchange, working_certificates, recorder)
+    }
+
+    pub fn deployment_using_recorder<X: ExchangeSource>(
+        &self,
+        rate: Option<u32>,
+        exchange: X,
+        working_certificates: Vec<Envelope>,
+        recorder: DispatchRecorder,
+    ) -> Deployment<X> {
+        let registry = self.registry(rate);
+        let engine_state = Self::engine(&registry);
         Deployment::new(
             Self::config(),
             TrustState {
