@@ -71,11 +71,12 @@ use tatarus_core::{Clock, ResourceUri, Sha256Digest, SpiffeId, SystemClock, Trus
 use tatarus_dispatch_record::{DEFAULT_MAX_CALL_WINDOW, DispatchRecorder, RecorderConfig};
 use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
 use tatarus_extproc_server::deployment::{
-    Deployment, DeploymentConfig, MtlsInventory, TokenServiceExchange,
+    Deployment, DeploymentConfig, MtlsInventory, SecurityAdapters, TokenServiceExchange,
+    attach_gates,
 };
 use tatarus_extproc_server::feed::{FeedEvent, follow};
 use tatarus_extproc_server::files::{
-    InputPaths, Inputs, check_node_identity, load_node_signer, read_public_key,
+    InputPaths, Inputs, check_node_identity, load_node_and_audit_signer, read_public_key,
 };
 use tatarus_extproc_server::{ProcessingServer, ServerSettings};
 use tatarus_mcp::Implementation;
@@ -231,6 +232,23 @@ struct ServeArgs {
     /// path at once.
     #[arg(long, default_value_t = 256)]
     max_in_flight: usize,
+    /// JSON file that arms the OPA advisor, relationship gate, receipt spool
+    /// and vault broker. The process does not listen without it unless
+    /// `--evaluation-adapters` is set.
+    #[arg(long)]
+    security_adapters: Option<PathBuf>,
+    /// Evaluation only: start without those adapters. Refused together with
+    /// `--security-adapters`.
+    #[arg(long)]
+    evaluation_adapters: bool,
+    /// Access-document version the WAL quorum must acknowledge. Required
+    /// when more than one replica is configured.
+    #[arg(long)]
+    wal_access_version: Option<u64>,
+    /// SHA-256 of that access document, 64 hex characters. Required with
+    /// `--wal-access-version`.
+    #[arg(long)]
+    wal_access_sha256: Option<String>,
 }
 
 #[tokio::main]
@@ -249,7 +267,7 @@ async fn run(args: ServeArgs) -> Result<()> {
     // Installed before anything else: until a handler is installed, SIGHUP's
     // default action ends the process, so a reload sent while the server
     // starts would stop it instead.
-    let mut hangup = signal(SignalKind::hangup()).context("SIGHUP handler")?;
+    let hangup = signal(SignalKind::hangup()).context("SIGHUP handler")?;
     let terminate = signal(SignalKind::terminate()).context("SIGTERM handler")?;
     let interrupt = signal(SignalKind::interrupt()).context("SIGINT handler")?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -375,7 +393,7 @@ async fn run(args: ServeArgs) -> Result<()> {
         loaded.trust.registry.version(),
         inputs.policy_version().map_or(0, |version| version.0),
     );
-    let signer = load_node_signer(
+    let (signer, audit_key) = load_node_and_audit_signer(
         &args.node_key,
         &args.node_chain,
         &loaded.trust.roots,
@@ -412,9 +430,31 @@ async fn run(args: ServeArgs) -> Result<()> {
     );
     let wal = WalClient::with_deadline(
         replication,
-        Arc::new(MtlsTransport::new(client)),
+        Arc::new(MtlsTransport::new(client.clone())),
         Duration::from_millis(args.wal_deadline_ms),
     );
+    let wal = match (args.wal_access_version, args.wal_access_sha256.as_deref()) {
+        (Some(version), Some(hex)) => {
+            let digest = Sha256Digest::from_hex(hex).context("--wal-access-sha256")?;
+            wal.require_access_document(version, digest)
+        }
+        (None, None) if args.wal_replicas.len() == 1 => wal,
+        (None, None) => bail!(
+            "--wal-access-version and --wal-access-sha256 are required when more than one \
+             write-ahead log replica is configured"
+        ),
+        _ => bail!("--wal-access-version and --wal-access-sha256 must be set together"),
+    };
+    if args.evaluation_adapters && args.security_adapters.is_some() {
+        bail!("--evaluation-adapters cannot be combined with --security-adapters");
+    }
+    if !args.evaluation_adapters && args.security_adapters.is_none() {
+        bail!(
+            "security adapters are required; pass --security-adapters, or --evaluation-adapters \
+             for an evaluation process that does not enforce Gate 5, the OPA advisor, the \
+             receipt spool or the vault broker"
+        );
+    }
     let recorder = DispatchRecorder::new(
         wal.clone(),
         signer,
@@ -434,30 +474,144 @@ async fn run(args: ServeArgs) -> Result<()> {
         exchange_deadline,
         clock.clone(),
     );
-    let exchange = match args.annotation_task {
+    let exchange = match args.annotation_task.as_ref() {
         Some(path) => exchange.with_annotation(Arc::new(
-            tatarus_token_service::annotation::AnnotationGrant::load(&path, clock.now())?,
+            tatarus_token_service::annotation::AnnotationGrant::load(path, clock.now())?,
         )),
         None => exchange,
     };
+    let inventory = Arc::new(inventory);
+    let mut parts = RuntimeParts {
+        node,
+        listen_addr: args.listen,
+        max_in_flight: args.max_in_flight,
+        node_key: args.node_key,
+        node_chain: args.node_chain,
+        envoys,
+        identity,
+        trust_domain,
+        hangup,
+        inputs,
+        clock: clock.clone(),
+        journal,
+        recorder,
+        wal,
+        terminate,
+        interrupt,
+        feed,
+        identity_reloader,
+        spool: None,
+        spool_recorder: None,
+    };
+    if let Some(path) = args.security_adapters.clone() {
+        let node_id = parts.node.clone();
+        let pod = parts.identity.current().pod_uid().cloned();
+        let adapters = SecurityAdapters::load(
+            &path,
+            parts.identity.clone(),
+            tatarus_audit_ledger::NodeInstanceId::new(node_id, pod),
+            audit_key,
+            parts.clock.clone(),
+        )
+        .context("--security-adapters")?;
+        let (exchange, advisor, relationship, spool, stream) = adapters
+            .wrap_exchange(exchange, parts.clock.clone())
+            .context("--security-adapters")?;
+        let deployment = Deployment::new(
+            config,
+            loaded.trust,
+            engine,
+            replica,
+            parts.recorder.clone(),
+            exchange,
+            inventory,
+            parts.clock.clone(),
+            tokio::runtime::Handle::current(),
+        )
+        .context("deployment")?;
+        let deployment = attach_gates(deployment, advisor, relationship, &spool, stream)
+            .context("security adapters")?;
+        parts.spool_recorder = Some(spool.recorder());
+        parts.spool = Some(spool);
+        eprintln!(
+            "tatarus-extproc-server: security adapters armed (OPA advisor, relationship gate, \
+             receipt spool, vault broker)"
+        );
+        return finish(Arc::new(deployment), parts).await;
+    }
+    eprintln!(
+        "tatarus-extproc-server: evaluation adapters: Gate 5, the OPA advisor, the receipt spool \
+         and the vault broker are not armed"
+    );
     let deployment = Arc::new(
         Deployment::new(
             config,
             loaded.trust,
             engine,
             replica,
-            recorder.clone(),
+            parts.recorder.clone(),
             exchange,
-            Arc::new(inventory),
-            clock.clone(),
+            inventory,
+            parts.clock.clone(),
             tokio::runtime::Handle::current(),
         )
         .context("deployment")?,
     );
+    finish(deployment, parts).await
+}
+struct RuntimeParts {
+    node: tatarus_core::SpiffeId,
+    listen_addr: std::net::SocketAddr,
+    max_in_flight: usize,
+    node_key: PathBuf,
+    node_chain: PathBuf,
+    envoys: BTreeSet<tatarus_core::SpiffeId>,
+    identity: Arc<tatarus_net::IdentitySource>,
+    trust_domain: tatarus_core::TrustDomain,
+    hangup: Signal,
+    inputs: tatarus_extproc_server::files::Inputs,
+    clock: Arc<dyn tatarus_core::Clock>,
+    journal: Arc<tatarus_wal::outbox::OutcomeJournal>,
+    recorder: tatarus_dispatch_record::DispatchRecorder,
+    wal: tatarus_wal::WalClient,
+    terminate: Signal,
+    interrupt: Signal,
+    feed: tokio::task::JoinHandle<()>,
+    identity_reloader: tokio::task::JoinHandle<()>,
+    spool: Option<tatarus_receipt_spool::Spool>,
+    spool_recorder: Option<tatarus_receipt_spool::Recorder>,
+}
+
+async fn finish<X>(deployment: Arc<Deployment<X>>, parts: RuntimeParts) -> Result<()>
+where
+    X: tatarus_extproc_server::deployment::ExchangeSource,
+{
+    let RuntimeParts {
+        node,
+        listen_addr,
+        max_in_flight,
+        node_key,
+        node_chain,
+        envoys,
+        identity,
+        trust_domain,
+        mut hangup,
+        inputs,
+        clock,
+        journal,
+        recorder,
+        wal,
+        terminate,
+        interrupt,
+        feed,
+        identity_reloader,
+        spool,
+        spool_recorder,
+    } = parts;
     let server = ProcessingServer::new(
         deployment.clone(),
         ServerSettings {
-            max_in_flight: args.max_in_flight,
+            max_in_flight,
             ..ServerSettings::for_clients(envoys)
         },
     );
@@ -470,14 +624,14 @@ async fn run(args: ServeArgs) -> Result<()> {
     )
     .context("server TLS")?;
 
-    let listener = TcpListener::bind(args.listen)
+    let listener = TcpListener::bind(listen_addr)
         .await
-        .with_context(|| format!("listen on {}", args.listen))?;
+        .with_context(|| format!("listen on {listen_addr}"))?;
     eprintln!(
         "tatarus-extproc-server: serving on {} as node {node}",
         listener
             .local_addr()
-            .map_or_else(|_| args.listen.to_string(), |addr| addr.to_string())
+            .map_or_else(|_| listen_addr.to_string(), |addr| addr.to_string())
     );
 
     let key_refresh = {
@@ -544,11 +698,26 @@ async fn run(args: ServeArgs) -> Result<()> {
                     ),
                 }
                 let roots = deployment.trust().roots.clone();
-                match load_node_signer(&args.node_key, &args.node_chain, &roots, clock.now())
+                match load_node_and_audit_signer(&node_key, &node_chain, &roots, clock.now())
+                    .and_then(|(next_node, next_audit)| {
+                        check_node_identity(&next_node, &identity.current())?;
+                        Ok((next_node, next_audit))
+                    })
                     .map_err(anyhow::Error::from)
-                    .and_then(|next| Ok(recorder.rotate_signer(next)?))
-                {
-                    Ok(()) => eprintln!("tatarus-extproc-server: node audit key reloaded"),
+                    .and_then(|(next_node, next_audit)| {
+                        recorder.rotate_signer(next_node)?;
+                        if let Some(spool_recorder) = &spool_recorder {
+                            spool_recorder.rotate_signer(next_audit)?;
+                            eprintln!(
+                                "tatarus-extproc-server: node audit key reloaded for the \
+                                 receipt spool"
+                            );
+                        }
+                        Ok(())
+                    }) {
+                    Ok(()) => {
+                        eprintln!("tatarus-extproc-server: node audit key reloaded");
+                    }
                     Err(error) => eprintln!(
                         "tatarus-extproc-server: node audit key not reloaded, the loaded key stays \
                          in use: {error:#}"
@@ -614,6 +783,16 @@ async fn run(args: ServeArgs) -> Result<()> {
     };
     feed.abort();
     identity_reloader.abort();
+    if let Some(spool) = spool {
+        let shutdown = spool.shutdown(Duration::from_secs(5));
+        if !shutdown.flushed {
+            eprintln!(
+                "tatarus-extproc-server: receipt spool stopped with {} undelivered; no ledger \
+                 transport is wired (RS1)",
+                shutdown.undelivered
+            );
+        }
+    }
     eprintln!(
         "tatarus-extproc-server: stopped, {} connections cut off",
         report.connections_cut_off

@@ -60,6 +60,13 @@ class Chart(unittest.TestCase):
             ["--set", "image.digest=latest"],
             ["--set", "trustRootsSha256=abc"],
             ["--set", "route=bad/path"],
+            ["--set", "gateway.evaluationAdapters=false"],
+            ["--set-string", "gateway.evaluationAdapters=true"],
+            ["--set", "wal.accessVersion=1"],
+            ["--set-string", "wal.accessVersion="],
+            ["--set-string", "wal.accessVersion=18446744073709551616"],
+            ["--set", "wal.accessSha256="],
+            ["--set", "wal.accessSha256=wrong"],
             ["--set", "replay.port=5432"],
             ["--set", "agent.namespace="],
             ["--set", "extraArgs[0]=--unsafe"],
@@ -163,6 +170,19 @@ class Chart(unittest.TestCase):
             }.get(role, {"processor", "token"}))
             if role == "connector" or role.startswith("wal-"):
                 self.assertEqual(spec["egress"], [])
+
+    def test_only_the_evaluation_processor_receives_access_pins(self):
+        version, digest = "18446744073709551615", "d" * 64
+        docs = render("--set-string", f"wal.accessVersion={version},wal.accessSha256={digest}")
+        flags = {"--evaluation-adapters", f"--wal-access-version={version}",
+                 f"--wal-access-sha256={digest}"}
+        for role, pod in pods(docs).items():
+            for container in pod["containers"]:
+                expected = flags if role == "processor" else set()
+                self.assertEqual(flags.intersection(container.get("args", [])), expected)
+        issuer = render("--set", "gateway.enabled=false,gateway.evaluationAdapters=false",
+                        "--set-string", "wal.accessVersion=,wal.accessSha256=")
+        self.assertNotIn("processor", pods(issuer))
 
     def test_routing_quorum_and_identity_agree(self):
         token = json.loads(self.config["token"])

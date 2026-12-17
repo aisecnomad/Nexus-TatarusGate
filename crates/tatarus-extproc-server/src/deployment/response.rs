@@ -30,6 +30,8 @@ pub(crate) type ContextCell = Arc<Mutex<Option<ResponseContext>>>;
 pub struct RouteResponse {
     shared: Arc<Shared>,
     context: ContextCell,
+    /// Set when a receipt could not be written after the backend had answered.
+    unrecorded: bool,
 }
 
 impl std::fmt::Debug for RouteResponse {
@@ -55,7 +57,11 @@ enum Read {
 
 impl RouteResponse {
     pub(crate) fn new(shared: Arc<Shared>, context: ContextCell) -> Self {
-        Self { shared, context }
+        Self {
+            shared,
+            context,
+            unrecorded: false,
+        }
     }
 
     fn context(&self) -> Option<ResponseContext> {
@@ -151,8 +157,22 @@ impl ResponseHooks for RouteResponse {
             .shared
             .with_engine(|engine| engine.close_operation(operation, outcome, None))
             .map_err(|_| PortFailure::Unavailable)?;
-        if let Ok(Some(spool)) = self.shared.receipt_spool() {
-            spool.record_settled(operation, outcome, self.shared.now());
+        // The backend effect is already committed. A receipt that cannot be
+        // written must not become a retryable 503: the response is released
+        // and marked unrecorded, the same signal the WAL path uses.
+        let recorded = match self.shared.receipt_spool() {
+            Ok(Some(spool)) => spool
+                .record_settled(operation, outcome, self.shared.now())
+                .is_ok(),
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        if !recorded {
+            self.unrecorded = true;
+            tracing::error!(
+                %operation,
+                "receipt spool did not record the settled outcome; releasing the response as unrecorded"
+            );
         }
         // Only a response that read as one well-formed result is released,
         // re-encoded from the parsed value so that nothing the parser dropped
@@ -173,5 +193,9 @@ impl ResponseHooks for RouteResponse {
             operation: operation.clone(),
             answer,
         })
+    }
+
+    fn receipt_unrecorded(&self) -> bool {
+        self.unrecorded
     }
 }

@@ -36,6 +36,8 @@
 
 use std::fmt;
 use std::sync::Arc;
+
+use super::release::GatewayReleaseAuthority;
 use std::time::Duration;
 
 use tatarus_core::{Clock, Sha256Digest, SpiffeId};
@@ -72,6 +74,11 @@ pub trait ExchangeSource: Send + Sync + 'static {
 
     /// The exchange port for one call.
     fn port(&self, call: CallExchange<'_>) -> Self::Port;
+
+    /// The vault release authority this source verifies, when it brokers credentials.
+    fn release_authority(&self) -> Option<Arc<GatewayReleaseAuthority>> {
+        None
+    }
 }
 
 /// The Token Service's exchange endpoint, for each call.

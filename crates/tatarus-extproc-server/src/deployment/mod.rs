@@ -42,7 +42,9 @@ mod inventory;
 mod limiter;
 mod ports;
 mod relationship;
+mod release;
 mod response;
+mod security;
 mod spool;
 mod vault;
 
@@ -53,7 +55,8 @@ use std::time::Duration;
 use tatarus_advisor_opa::OpaAdvisor;
 use tatarus_audit_ledger::NodeInstanceId;
 use tatarus_core::{
-    Clock, OperationId, Outcome, ResourceUri, RouteId, SpiffeId, TrustDomain, UnixMillis,
+    BackendName, Clock, OperationId, Outcome, ResourceUri, RouteId, SpiffeId, Subject, TrustDomain,
+    UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{HmacKey, Secret};
@@ -67,7 +70,7 @@ use tatarus_node_state::NodeStateVerifier;
 use tatarus_pep::{Budget, Orphan, Reservation, Target, TargetKind};
 use tatarus_receipt_spool::Recorder as SpoolRecorder;
 use tatarus_registry::Registry;
-use tatarus_revocation_state::revocation::Replica;
+use tatarus_revocation_state::revocation::{Kind, Replica, Selector};
 use tatarus_trace::SpanSink;
 use tatarus_trust::TrustRoots;
 use tokio::runtime::Handle;
@@ -79,7 +82,9 @@ pub use inventory::{InventoryUnavailable, MtlsInventory, ToolInventory};
 pub use limiter::{Limited, RouteLimiter};
 pub use ports::RoutePorts;
 pub use relationship::{RelationshipGate, RelationshipRouteRule};
+pub use release::{GatewayReleaseAuthority, ReleaseFault, ReleaseGrant};
 pub use response::RouteResponse;
+pub use security::{SecurityAdapterError, SecurityAdapters, attach_gates};
 use spool::ReceiptSpoolGate;
 pub use vault::{VaultBrokerExchange, VaultExchangePort, VaultRouteBinding};
 
@@ -131,6 +136,9 @@ pub enum DeploymentError {
     /// The process has no randomness for the argument-zone key.
     #[error("no randomness for the argument-zone key: {0}")]
     Randomness(#[from] tatarus_crypto::RandomError),
+    /// The vault release authority could not install its revocation check.
+    #[error("the vault release authority could not be armed")]
+    ReleaseAuthority,
 }
 
 /// What every call shares. Private: calls reach it through [`RoutePorts`].
@@ -154,6 +162,7 @@ pub(crate) struct Shared {
     span_sink: RwLock<Option<SpanSink>>,
     relationship: RwLock<Option<Arc<RelationshipGate>>>,
     receipt_spool: RwLock<Option<Arc<ReceiptSpoolGate>>>,
+    releases: Option<Arc<release::GatewayReleaseAuthority>>,
 }
 
 impl Shared {
@@ -261,6 +270,10 @@ impl<X: ExchangeSource> Deployment<X> {
         let trust_domain = trust.roots.trust_domain().clone();
         let tenant = trust_domain.as_str().to_owned();
         let zone_key = HmacKey::from_secret(&Secret::<32>::random()?);
+        let releases = exchange.release_authority();
+        if let Some(authority) = &releases {
+            arm_release_oracle(authority, &replica, &tenant)?;
+        }
         Ok(Self {
             shared: Arc::new(Shared {
                 config,
@@ -282,6 +295,7 @@ impl<X: ExchangeSource> Deployment<X> {
                 span_sink: RwLock::new(None),
                 relationship: RwLock::new(None),
                 receipt_spool: RwLock::new(None),
+                releases,
             }),
             exchange,
         })
@@ -571,8 +585,22 @@ impl<X: ExchangeSource> Gateway for Deployment<X> {
                     "decision engine lock poisoned while closing orphaned operation"
                 );
             }
+            if let Some(authority) = &self.shared.releases {
+                authority.cancel_live(operation);
+            }
             if let Ok(Some(spool)) = self.shared.receipt_spool() {
-                spool.record_settled(operation, outcome, self.shared.now());
+                if let Err(fault) = spool.record_settled(operation, outcome, self.shared.now()) {
+                    tracing::error!(
+                        %fault,
+                        %operation,
+                        "orphaned receipt was not settled; the unsettled entry was kept"
+                    );
+                }
+            } else if self.shared.receipt_spool().is_err() {
+                tracing::error!(
+                    %operation,
+                    "receipt spool lock poisoned while settling an orphaned call"
+                );
             }
         }
     }
@@ -600,4 +628,34 @@ impl<X: ExchangeSource> Gateway for Deployment<X> {
             }
         }
     }
+}
+
+fn arm_release_oracle(
+    authority: &release::GatewayReleaseAuthority,
+    replica: &Arc<Mutex<Replica>>,
+    tenant: &str,
+) -> Result<(), DeploymentError> {
+    let replica = Arc::clone(replica);
+    let tenant = tenant.to_owned();
+    authority
+        .set_oracle(move |subject: &Subject, backend: &BackendName| {
+            let guard = replica.lock().map_err(|_| ())?;
+            let selectors = vec![
+                Selector {
+                    tenant: tenant.clone(),
+                    kind: Kind::User,
+                    value: subject.as_str().to_owned(),
+                },
+                Selector {
+                    tenant: tenant.clone(),
+                    kind: Kind::Backend,
+                    value: backend.as_str().to_owned(),
+                },
+            ];
+            let view = guard
+                .view(&selectors, None, std::time::Instant::now())
+                .map_err(|_| ())?;
+            Ok(view.listed)
+        })
+        .map_err(|_| DeploymentError::ReleaseAuthority)
 }

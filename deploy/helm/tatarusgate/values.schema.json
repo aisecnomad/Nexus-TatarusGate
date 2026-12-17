@@ -27,9 +27,10 @@
       }
     },
     "gateway": {
-      "type": "object", "additionalProperties": false, "required": ["enabled", "workingRevision", "identityRevision"],
+      "type": "object", "additionalProperties": false, "required": ["enabled", "evaluationAdapters", "workingRevision", "identityRevision"],
       "properties": {
         "enabled": { "type": "boolean" },
+        "evaluationAdapters": { "type": "boolean" },
         "identityRevision": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,10}[a-z0-9]$" },
         "workingRevision": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,10}[a-z0-9]$" }
       }
@@ -82,8 +83,12 @@
       }
     },
     "wal": {
-      "type": "object", "additionalProperties": false, "required": ["requireDistinctNodes"],
-      "properties": { "requireDistinctNodes": { "type": "boolean" } }
+      "type": "object", "additionalProperties": false, "required": ["requireDistinctNodes", "accessVersion", "accessSha256"],
+      "properties": {
+        "requireDistinctNodes": { "type": "boolean" },
+        "accessVersion": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})?$" },
+        "accessSha256": { "type": "string", "pattern": "^([0-9a-f]{64})?$" }
+      }
     }
   }
 }

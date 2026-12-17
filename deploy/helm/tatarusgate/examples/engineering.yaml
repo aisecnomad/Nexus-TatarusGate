@@ -3,6 +3,12 @@ image:
   repository: registry.example.invalid/tatarusgate
   digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 trustRootsSha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+gateway:
+  # This render-only example explicitly opts in to the evaluation profile.
+  evaluationAdapters: true
+wal:
+  accessVersion: "1"
+  accessSha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 trustDomain: engineering.example
 cluster: cluster-a
 issuer: https://tokens.engineering.example

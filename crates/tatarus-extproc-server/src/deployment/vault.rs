@@ -7,26 +7,23 @@
 //! Envoy's outbound `Authorization` header mutation, never returned to the agent,
 //! and fail closed (`503`) on vault outage or timeout (`DEP-121`).
 
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use tatarus_core::{BackendName, Clock, EnforcementMode, Sha256Digest, Subject, UnixMillis};
+use tatarus_core::{BackendName, Clock, EnforcementMode, Sha256Digest, Subject};
 use tatarus_envoy::{ExchangedCredential, TokenExchangePort, TokenExchangeRequest};
 use tatarus_pep::{Port, PortFailure};
 use tatarus_registry::Registry;
 use tatarus_vault::{
-    CallerRole, DelegationTokenProof, ExternalVaultPort, ReleaseOutcome, ReleaseProof,
-    ReleaseProofVerifier, RouteKind, VaultBroker, VaultError, VaultSecretRef,
-    VerifiedCredentialReleaseRequest, VerifiedReleaseProof,
+    CallerRole, ExternalVaultPort, ReleaseOutcome, ReleaseProof, ReleaseProofVerifier, RouteKind,
+    VaultBroker, VaultError, VaultSecretRef, VerifiedCredentialReleaseRequest,
+    VerifiedReleaseProof,
 };
 
 use super::exchange::{CallExchange, ExchangeSource};
-
-/// Maximum lifetime granted to the synthetic gateway-verified proof presented
-/// to [`VaultBroker`] for one Gate 7 call.
-const PROOF_TTL: Duration = Duration::from_secs(30);
+use super::release::{GatewayReleaseAuthority, ReleaseContext};
 
 /// Per-backend binding naming the external vault secret and route kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +65,7 @@ pub struct VaultBrokerExchange<X: ExchangeSource> {
     routes: Arc<BTreeMap<BackendName, VaultRouteBinding>>,
     tenant: Arc<str>,
     clock: Arc<dyn Clock>,
+    releases: Arc<GatewayReleaseAuthority>,
 }
 
 impl<X: ExchangeSource> fmt::Debug for VaultBrokerExchange<X> {
@@ -82,7 +80,10 @@ impl<X: ExchangeSource> fmt::Debug for VaultBrokerExchange<X> {
 impl<X: ExchangeSource> VaultBrokerExchange<X> {
     /// Wraps `fallback` with a [`VaultBroker`] and [`ExternalVaultPort`] for
     /// the named backends.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns [`super::DeploymentError::Randomness`] when the release-proof
+    /// key cannot be drawn.
     pub fn new(
         fallback: X,
         broker: VaultBroker,
@@ -90,15 +91,28 @@ impl<X: ExchangeSource> VaultBrokerExchange<X> {
         routes: BTreeMap<BackendName, VaultRouteBinding>,
         tenant: impl Into<String>,
         clock: Arc<dyn Clock>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, super::DeploymentError> {
+        let tenant = Arc::<str>::from(tenant.into());
+        let backends: BTreeSet<BackendName> = routes.keys().cloned().collect();
+        Ok(Self {
             fallback,
             broker: Arc::new(Mutex::new(broker)),
             vault: Arc::new(Mutex::new(vault)),
             routes: Arc::new(routes),
-            tenant: Arc::from(tenant.into()),
+            releases: Arc::new(GatewayReleaseAuthority::new(
+                Arc::clone(&clock),
+                tenant.as_ref(),
+                backends,
+            )?),
+            tenant,
             clock,
-        }
+        })
+    }
+
+    /// The authority that binds release proofs to Engine allows.
+    #[must_use]
+    pub fn release_authority(&self) -> Arc<GatewayReleaseAuthority> {
+        Arc::clone(&self.releases)
     }
 }
 
@@ -107,6 +121,10 @@ impl<X: ExchangeSource> ExchangeSource for VaultBrokerExchange<X> {
 
     fn sender_key(&self) -> Sha256Digest {
         self.fallback.sender_key()
+    }
+
+    fn release_authority(&self) -> Option<Arc<GatewayReleaseAuthority>> {
+        Some(Arc::clone(&self.releases))
     }
 
     fn port(&self, call: CallExchange<'_>) -> Self::Port {
@@ -118,6 +136,7 @@ impl<X: ExchangeSource> ExchangeSource for VaultBrokerExchange<X> {
             routes: self.routes.clone(),
             tenant: self.tenant.clone(),
             clock: self.clock.clone(),
+            releases: Arc::clone(&self.releases),
         }
     }
 }
@@ -131,6 +150,7 @@ pub struct VaultExchangePort<P: TokenExchangePort> {
     routes: Arc<BTreeMap<BackendName, VaultRouteBinding>>,
     tenant: Arc<str>,
     clock: Arc<dyn Clock>,
+    releases: Arc<GatewayReleaseAuthority>,
 }
 
 impl<P: TokenExchangePort> fmt::Debug for VaultExchangePort<P> {
@@ -142,26 +162,34 @@ impl<P: TokenExchangePort> fmt::Debug for VaultExchangePort<P> {
 }
 
 struct GatewayProofVerifier<'a> {
-    operation_id: &'a str,
+    authority: &'a GatewayReleaseAuthority,
+    operation: &'a tatarus_core::OperationId,
     subject: &'a Subject,
     tenant_id: &'a str,
     backend: &'a BackendName,
+    request_digest: &'a Sha256Digest,
+    fault: Cell<Option<super::release::ReleaseFault>>,
 }
 
 impl ReleaseProofVerifier for GatewayProofVerifier<'_> {
-    fn verify_proof(&self, raw_proof: &str, now: UnixMillis) -> Option<ReleaseProof> {
-        if raw_proof != self.operation_id {
-            return None;
+    fn verify_proof(&self, raw_proof: &str, now: tatarus_core::UnixMillis) -> Option<ReleaseProof> {
+        match self.authority.verify_release(
+            raw_proof,
+            ReleaseContext {
+                operation: self.operation,
+                subject: self.subject,
+                tenant_id: self.tenant_id,
+                backend: self.backend,
+                request_digest: self.request_digest,
+            },
+            now,
+        ) {
+            Ok(proof) => Some(proof),
+            Err(fault) => {
+                self.fault.set(Some(fault));
+                None
+            }
         }
-        Some(ReleaseProof::DelegationToken(DelegationTokenProof {
-            token_id: self.operation_id.to_owned(),
-            subject: self.subject.clone(),
-            tenant_id: self.tenant_id.to_owned(),
-            audience: self.backend.clone(),
-            expires_at: now.plus(PROOF_TTL),
-            revoked: false,
-            approval_digest: None,
-        }))
     }
 }
 
@@ -191,15 +219,24 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
 
         let token = request.token.ok_or(PortFailure::Malformed)?;
         let now = self.clock.now();
-        let operation_str = request.operation.to_string();
+        let raw_proof = self
+            .releases
+            .proof_status(request.operation, now)
+            .map_err(super::release::exchange_failure)?;
         let verifier = GatewayProofVerifier {
-            operation_id: &operation_str,
+            authority: &self.releases,
+            operation: request.operation,
             subject: &token.subject,
             tenant_id: &self.tenant,
             backend: &backend.name,
+            request_digest: request.request_digest,
+            fault: Cell::new(None),
         };
-        let verified_proof = VerifiedReleaseProof::verify(&verifier, &operation_str, now)
-            .ok_or(PortFailure::Malformed)?;
+        let verified = VerifiedReleaseProof::verify(&verifier, &raw_proof, now);
+        if let Some(fault) = verifier.fault.get() {
+            return Err(super::release::exchange_failure(fault));
+        }
+        let verified_proof = verified.ok_or(PortFailure::Malformed)?;
 
         let release_request = VerifiedCredentialReleaseRequest {
             caller_role: CallerRole::from_authenticated_egress(Some(EnforcementMode::Gateway)),

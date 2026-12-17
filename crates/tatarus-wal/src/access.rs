@@ -181,6 +181,12 @@ const VERSION_KIND: &str = "wal-access";
 struct AccessDocument {
     version: u64,
     deployment: String,
+    /// First instant the grants may be applied. Absent means no start bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    not_before: Option<UnixMillis>,
+    /// First instant the grants must no longer be applied. Absent means no expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    not_after: Option<UnixMillis>,
     replicas: Vec<SpiffeId>,
     writers: Vec<WriterGrant>,
     resolvers: Vec<SpiffeId>,
@@ -238,6 +244,9 @@ pub enum AccessDocumentError {
     /// with a different document, or could not be made durable.
     #[error("the access document's version was refused")]
     Version(#[from] RollbackError),
+    /// `not_before` is not earlier than `not_after`.
+    #[error("the access document's validity interval is empty")]
+    Validity,
 }
 
 /// An access document whose signature and structure were checked.
@@ -254,6 +263,8 @@ pub struct SignedAccess {
     replicas: BTreeSet<SpiffeId>,
     access: WalAccess,
     digest: Sha256Digest,
+    not_before: Option<UnixMillis>,
+    not_after: Option<UnixMillis>,
 }
 
 fn distinct(ids: Vec<SpiffeId>) -> Result<BTreeSet<SpiffeId>, AccessDocumentError> {
@@ -290,6 +301,8 @@ pub fn sign_access_document(
         version,
         deployment: deployment.to_owned(),
         replicas: replicas.iter().cloned().collect(),
+        not_before: None,
+        not_after: None,
         writers: access
             .writers
             .iter()
@@ -368,11 +381,18 @@ impl SignedAccess {
         let AccessDocument {
             version,
             deployment,
+            not_before,
+            not_after,
             replicas,
             writers,
             resolvers,
             readers,
         } = document;
+        if let (Some(start), Some(end)) = (not_before, not_after)
+            && start.0 >= end.0
+        {
+            return Err(AccessDocumentError::Validity);
+        }
         if [
             replicas.len(),
             writers.len(),
@@ -429,6 +449,8 @@ impl SignedAccess {
             replicas,
             access,
             digest: statement.payload_digest(),
+            not_before,
+            not_after,
         })
     }
 
@@ -455,6 +477,18 @@ impl SignedAccess {
     #[must_use]
     pub fn replicas(&self) -> &BTreeSet<SpiffeId> {
         &self.replicas
+    }
+
+    /// First instant the grants may be applied, when the document names one.
+    #[must_use]
+    pub const fn not_before(&self) -> Option<UnixMillis> {
+        self.not_before
+    }
+
+    /// First instant the grants must stop being applied, when the document names one.
+    #[must_use]
+    pub const fn not_after(&self) -> Option<UnixMillis> {
+        self.not_after
     }
 
     fn scope(&self, deployment: &str, replica: &SpiffeId) -> Result<(), AccessDocumentError> {

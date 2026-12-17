@@ -68,6 +68,18 @@ imagePullSecrets:
 {{- if and .Values.bootstrap (or .Release.IsUpgrade (not .Values.storage.create)) -}}
 {{- fail "bootstrap requires a fresh install with new chart-owned volumes" -}}
 {{- end -}}
+{{- if and .Values.gateway.enabled (not .Values.bootstrap) -}}
+{{- if not (eq .Values.gateway.evaluationAdapters true) -}}
+{{- fail "this engineering chart requires explicit gateway.evaluationAdapters=true for the isolated read pilot" -}}
+{{- end -}}
+{{- $version := .Values.wal.accessVersion -}}
+{{- if or (not (regexMatch "^(0|[1-9][0-9]{0,19})$" $version)) (and (eq (len $version) 20) (gt $version "18446744073709551615")) -}}
+{{- fail "set wal.accessVersion to the quoted uint64 version from tatarus-wald check-config" -}}
+{{- end -}}
+{{- if not (regexMatch "^[0-9a-f]{64}$" .Values.wal.accessSha256) -}}
+{{- fail "set wal.accessSha256 to the signed payload digest from tatarus-wald check-config" -}}
+{{- end -}}
+{{- end -}}
 {{- if not (regexMatch "^sha256:[0-9a-f]{64}$" .Values.image.digest) -}}
 {{- fail "provide image.digest from the image manifest" -}}
 {{- end -}}

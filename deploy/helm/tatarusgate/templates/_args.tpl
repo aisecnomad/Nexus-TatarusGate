@@ -37,6 +37,9 @@
 - "--node-key=/etc/gate/node.key"
 - "--node-chain=/etc/gate/node-chain.json"
 - "--message-timeout-ms=5000"
+- "--evaluation-adapters"
+- "--wal-access-version={{ $v.wal.accessVersion }}"
+- "--wal-access-sha256={{ $v.wal.accessSha256 }}"
 - "--wal-quorum=2"
 {{- range $replica := list "wal-0" "wal-1" "wal-2" }}
 {{- $ctx := dict "root" $.root "role" $replica }}

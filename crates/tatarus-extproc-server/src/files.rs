@@ -152,7 +152,9 @@ impl FileError {
 /// server's start where it should be refused. The flag changes nothing for a
 /// regular file, which is the only kind a caller goes on to read.
 fn open_input(path: &Path) -> Result<File, FileError> {
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    // `NOFOLLOW` refuses a symlink instead of opening whatever it names.
+    // `NONBLOCK` refuses a FIFO or device that would wait for a writer.
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW;
     rustix::fs::open(path, flags, Mode::empty())
         .map(File::from)
         .map_err(|errno| FileError::io(path)(io::Error::from(errno)))
@@ -200,6 +202,31 @@ fn read_rest(file: File, path: &Path, limit: u64) -> Result<Vec<u8>, FileError> 
 /// or is larger than `limit`.
 pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, FileError> {
     let (file, _) = open_regular(path, limit)?;
+    read_rest(file, path, limit)
+}
+
+/// Reads a private regular file of at most `limit` bytes.
+///
+/// The path is opened with `O_NOFOLLOW`. The open descriptor must be a
+/// regular file owned by this process's effective user, with no group or
+/// other permission bits, and no larger than `limit`. The bytes are read
+/// from that descriptor.
+///
+/// # Errors
+/// Returns [`FileError`] when any check fails or the file cannot be read.
+pub fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>, FileError> {
+    let (file, metadata) = open_regular(path, limit)?;
+    let mode = metadata.mode() & 0o7777;
+    let owner = metadata.uid();
+    let expected_owner = rustix::process::geteuid().as_raw();
+    if mode & 0o077 != 0 || owner != expected_owner {
+        return Err(FileError::Exposed {
+            path: path.to_owned(),
+            mode,
+            owner,
+            expected_owner,
+        });
+    }
     read_rest(file, path, limit)
 }
 
@@ -713,11 +740,28 @@ pub fn load_node_signer(
     roots: &TrustRoots,
     now: UnixMillis,
 ) -> Result<NodeSigner, LoadError> {
+    load_node_and_audit_signer(seed, chain, roots, now).map(|(signer, _)| signer)
+}
+
+/// Like [`load_node_signer`], also returning the exact same verified
+/// `Arc<dyn Signer>` so the WAL recorder and receipt spool rotate atomically
+/// from a single verified file read without TOCTOU or split-brain keys.
+///
+/// # Errors
+/// Returns [`LoadError`] when a file is refused, the chain does not certify
+/// the key, or the chain claims hardware custody for a key held in a file.
+pub fn load_node_and_audit_signer(
+    seed: &Path,
+    chain: &Path,
+    roots: &TrustRoots,
+    now: UnixMillis,
+) -> Result<(NodeSigner, Arc<dyn tatarus_crypto::Signer>), LoadError> {
     let seed = read_seed(seed)?;
-    let key = tatarus_revocation_state::signing_key_from_seed(&seed)?;
+    let key: Arc<dyn tatarus_crypto::Signer> =
+        Arc::new(tatarus_revocation_state::signing_key_from_seed(&seed)?);
     let bytes = read_file(chain, MAX_SMALL_FILE_BYTES)?;
     let chain: NodeChain = serde_json::from_slice(&bytes).map_err(LoadError::NodeChain)?;
-    let signer = NodeSigner::new(Arc::new(key), chain, roots, now)?;
+    let signer = NodeSigner::new(Arc::clone(&key), chain, roots, now)?;
     // Hardware custody tells every verifier that the chain's keys are held
     // where they cannot be copied, and verifiers accept high-impact records
     // on the strength of it. A key read from a file can be copied by whoever
@@ -725,7 +769,7 @@ pub fn load_node_signer(
     if signer.custody() != KeyCustody::Evaluation {
         return Err(LoadError::FileKeyUnderHardwareCustody);
     }
-    Ok(signer)
+    Ok((signer, key))
 }
 
 /// Refuses an audit key that `workload` could not write records with.

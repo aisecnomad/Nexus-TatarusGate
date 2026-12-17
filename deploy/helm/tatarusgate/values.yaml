@@ -15,6 +15,8 @@ inputsRevision: v1
 gateway:
   # Disable while bootstrapping the WAL and obtaining current working keys.
   enabled: true
+  # Opt in to this isolated evaluation profile before enabling the gateway.
+  evaluationAdapters: false
   # Rotate independently of the Token Service and signed inputs.
   workingRevision: w1
   # New gateway identities may be necessary when replacing Pods. Rotate
@@ -57,3 +59,7 @@ storage:
   accessMode: ReadWriteOncePod
 wal:
   requireDistinctNodes: true
+  # Pin the signed WAL access payload reported by tatarus-wald check-config.
+  # Quote the decimal version to preserve the entire uint64 range.
+  accessVersion: ""
+  accessSha256: ""

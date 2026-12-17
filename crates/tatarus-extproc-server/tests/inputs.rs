@@ -27,7 +27,7 @@ use tatarus_devpki::DevCa;
 use tatarus_extproc_server::feed::{FeedEvent, follow};
 use tatarus_extproc_server::files::{
     FileError, InputPaths, Inputs, LoadError, POLICY_VERSION_FILE, REGISTRY_VERSION_FILE,
-    check_node_identity, load_node_signer, read_file, read_public_key, read_seed,
+    check_node_identity, load_node_signer, read_file, read_private, read_public_key, read_seed,
 };
 use tatarus_net::{
     Address, Client, IdentitySource, ServerTlsPolicy, WorkloadIdentity, server_config,
@@ -363,6 +363,39 @@ fn key_files_of_any_other_length_or_kind_are_refused() {
     let key = signing_key_from_seed(&[9; 32]).unwrap().public_key();
     let path = write_mode(dir.path(), "public", key.as_bytes(), 0o644);
     assert_eq!(read_public_key(&path).unwrap(), key);
+}
+
+#[test]
+fn a_symlink_is_not_followed_when_a_secret_or_config_file_is_opened() {
+    let dir = TempDir::new().unwrap();
+    let target = write_mode(dir.path(), "target", &[7; 32], 0o600);
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let seed = read_seed(&link).unwrap_err();
+    let config = read_private(&link, 64).unwrap_err();
+    assert!(
+        matches!(seed, FileError::Io { .. }),
+        "a symlink must not be opened as the seed: {seed}"
+    );
+    assert!(
+        matches!(config, FileError::Io { .. }),
+        "a symlink must not be opened as configuration: {config}"
+    );
+}
+
+#[test]
+fn a_config_file_group_can_read_is_refused_with_that_reason() {
+    let dir = TempDir::new().unwrap();
+    let path = write_mode(dir.path(), "adapters.json", b"{}", 0o640);
+    let error = read_private(&path, 1024).unwrap_err();
+    let text = error.to_string();
+    assert!(matches!(error, FileError::Exposed { .. }), "{error}");
+    assert!(
+        text.contains("readable"),
+        "group read is not only a write bit: {text}"
+    );
+    let path = write_mode(dir.path(), "private.json", b"{}", 0o600);
+    assert_eq!(read_private(&path, 1024).unwrap(), b"{}");
 }
 
 #[test]

@@ -4,6 +4,8 @@ Chart `0.1.0-1a.1` deploys the buffered MCP read route on Linux amd64. Stock Env
 
 This is a private engineering build. The standalone processor cannot stage a human approval and the standalone Token Service lacks the trusted-host approval adapter. Writes stay disabled. The embedding tests exercise the reversible annotation separately. Running this chart grants no release authorization or deployment evidence.
 
+Before serving, set `gateway.evaluationAdapters=true` explicitly for this isolated engineering profile. This passes `--evaluation-adapters` to the processor and leaves the relationship gate, OPA advisor, receipt spool and Vault broker disabled. Keep the gateway disabled for workloads that require those adapters. Use a build of the processor with the matching adapter and WAL options.
+
 ## Prepare the environment
 
 Use Helm 3.19 or compatible, Kubernetes 1.29 or newer, three Linux amd64 nodes, IPv4, a CNI that enforces both directions of NetworkPolicy, standard CoreDNS with the `k8s-app=kube-dns` label in `kube-system`, and a dedicated namespace. Review any other NetworkPolicies first. Kubernetes adds their permissions together. Restrict who can create Pods, set peer labels, read Secrets, mutate signed inputs or mount claims in these namespaces. The chart does not grant Kubernetes API permissions.
@@ -74,7 +76,9 @@ kubectl -n gate create configmap tg-pilot-working-w1 --from-file=working.json \
   --dry-run=client -o json | jq '.immutable = true' | kubectl -n gate create -f -
 ```
 
-3. Enable the gateway. The Token Service keeps the same Pod template. Record the three WAL identities, working key and installed floor digest. Run an authenticated canary through stock Envoy before permitting other traffic. Startup and readiness probes establish TCP reachability only. Check signed heartbeats, quorum, inventory and the canary separately.
+3. Run `tatarus-wald check-config --config /etc/gate/config` for each replica using its staged inputs. Confirm all three report the same verified access version and payload digest. Set `wal.accessVersion` to the quoted decimal version and `wal.accessSha256` to the 64 lowercase hex digits following `sha256:`. Hashing the outer signed file gives a different value. Refresh both pins when rotating the signed access payload. The processor counts only acknowledgements matching the configured pair.
+
+Enable the gateway. The Token Service keeps the same Pod template. Record the three WAL identities, working key and installed floor digest. Run an authenticated canary through stock Envoy before permitting other traffic. Startup and readiness probes establish TCP reachability only. Check signed heartbeats, quorum, inventory and the canary separately.
 
 ```sh
 helm upgrade pilot "$chart" -n gate --reset-values -f "$values" \

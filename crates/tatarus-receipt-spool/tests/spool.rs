@@ -15,11 +15,93 @@ use common::{Alerts, HeldSigner, Ledger, Node, PATIENCE, T0, record_many, spool_
 use tatarus_audit_ledger::CheckpointStatus;
 use tatarus_canon::{Limits, parse_as};
 use tatarus_core::limits::audit::CHECKPOINT_INTERVAL;
-use tatarus_crypto::Signer;
+use tatarus_crypto::{SignatureAlgorithm, Signer, SigningKey};
 use tatarus_receipt_spool::{
     Admission, FillLevel, LedgerState, NoObserver, RecordError, SpoolAlert, SpoolError, Spooled,
     read_spool,
 };
+
+/// A signer replaced while the spool runs signs receipts written after the
+/// replacement on a new segment under the new key. Receipts already sealed keep
+/// the previous key, and non-Ed25519 keys are refused before touching the writer.
+#[test]
+fn a_rotated_signer_signs_later_receipts_with_the_new_key() {
+    let ledger = Ledger::new();
+    ledger.set_down(true);
+    let node = Node::new(&ledger);
+    let first = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+    let spool = node
+        .try_open_with(
+            node.config(32),
+            spool_key(1),
+            Arc::clone(&first) as Arc<dyn Signer>,
+            Arc::new(NoObserver),
+        )
+        .unwrap();
+    let recorder = spool.recorder();
+    recorder.record(node.receipt(1)).unwrap();
+    wait_until("the first receipt to be written", || {
+        spool.status().receipts == 1
+    });
+
+    // Non-Ed25519 signers must be rejected cleanly without affecting the writer.
+    let p256 = Arc::new(SigningKey::generate(SignatureAlgorithm::Es256).unwrap());
+    assert!(matches!(
+        recorder.rotate_signer(p256 as Arc<dyn Signer>),
+        Err(SpoolError::InvalidConfig(_))
+    ));
+
+    let second = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+    recorder
+        .rotate_signer(Arc::clone(&second) as Arc<dyn Signer>)
+        .unwrap();
+    recorder.record(node.receipt(2)).unwrap();
+    wait_until("the second receipt to be written", || {
+        spool.status().receipts == 2
+    });
+    let spooled = spool.read_spooled().unwrap();
+    let receipts: Vec<_> = spooled
+        .iter()
+        .filter_map(|entry| match entry {
+            Spooled::Receipt(receipt) => Some(receipt),
+            Spooled::Checkpoint(_) => None,
+        })
+        .collect();
+    assert!(
+        receipts.len() >= 2,
+        "both receipts stay while the ledger is down"
+    );
+    assert_eq!(receipts[0].envelope.signatures[0].keyid, first.key_id());
+    assert_eq!(receipts[1].envelope.signatures[0].keyid, second.key_id());
+    // Cryptographically verify each DSSE signature matches its keyid (catches split-lock bugs).
+    let first_id = first.key_id();
+    let second_id = second.key_id();
+    tatarus_crypto::dsse::verify(
+        &receipts[0].envelope,
+        &|id| (*id == first_id).then(|| first.public_key()),
+        65_536,
+    )
+    .unwrap();
+    tatarus_crypto::dsse::verify(
+        &receipts[1].envelope,
+        &|id| (*id == second_id).then(|| second.public_key()),
+        65_536,
+    )
+    .unwrap();
+    // Reopening under `second` must see only `first`'s 1-entry segment as backlog, not `second`'s.
+    drop(spool);
+    ledger.set_down(false);
+    let reopened = node.try_open_with(
+        node.config(32),
+        spool_key(1),
+        Arc::clone(&second) as Arc<dyn Signer>,
+        Arc::new(NoObserver),
+    );
+    assert!(
+        matches!(reopened, Err(SpoolError::Backlog { entries: 1 })),
+        "expected only the 1 receipt from first key in backlog, got {reopened:?}"
+    );
+}
 
 /// `OBS-059`, `DEP-162`: with the ledger reachable, receipts are shipped as
 /// they are written and the spool stays near empty; the ledger verifies every
@@ -320,6 +402,7 @@ fn the_fill_is_reported_at_each_level_and_a_full_spool_refuses() {
     wait_until("6 receipts to be written", || spool.status().receipts == 6);
     assert_eq!(spool.status().level, FillLevel::Normal);
     assert_eq!(recorder.admit_high_impact(), Admission::Admit);
+    assert_eq!(recorder.admit_backpressure(), Admission::Admit);
 
     recorder.record(node.receipt(7)).unwrap();
     wait_until("the warning level", || {
@@ -334,6 +417,7 @@ fn the_fill_is_reported_at_each_level_and_a_full_spool_refuses() {
         }) == 1
     });
     assert_eq!(recorder.admit_high_impact(), Admission::Admit);
+    assert_eq!(recorder.admit_backpressure(), Admission::Admit);
 
     recorder.record(node.receipt(8)).unwrap();
     recorder.record(node.receipt(9)).unwrap();
@@ -349,6 +433,10 @@ fn the_fill_is_reported_at_each_level_and_a_full_spool_refuses() {
         }) == 1
     });
     assert_eq!(recorder.admit_high_impact(), Admission::Admit);
+    assert!(matches!(
+        recorder.admit_backpressure(),
+        Admission::Refuse { .. }
+    ));
 
     recorder.record(node.receipt(10)).unwrap();
     wait_until("the full level", || {

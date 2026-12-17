@@ -384,7 +384,6 @@ impl Spool {
             dir: Arc::clone(&dir),
             key: Arc::clone(&key),
             signer,
-            signer_id,
             clock: Arc::clone(&clock),
             observer: Arc::clone(&observer),
             commands: received,
@@ -462,6 +461,20 @@ impl Spool {
             opened_at: self.opened_at,
             retry_after_secs: self.retry_after_secs,
         }
+    }
+
+    /// Replaces the spool's audit signing key on the writer thread.
+    ///
+    /// Receipts already queued are sealed under the previous key; the writer
+    /// then switches to `next` and opens a fresh segment whose header records
+    /// `next.key_id()` so every DSSE envelope carries the matching key ID and
+    /// signature from a single immutable signer.
+    ///
+    /// # Errors
+    /// [`SpoolError::InvalidConfig`] when `next` is not Ed25519, or
+    /// [`SpoolError::Thread`] when the writer has stopped or failed.
+    pub fn rotate_signer(&self, next: Arc<dyn Signer>) -> Result<(), SpoolError> {
+        rotate_signer(&self.shared, &self.commands, next)
     }
 
     /// A snapshot of the spool.
@@ -595,6 +608,15 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    /// Replaces the spool's audit signing key on the writer thread.
+    ///
+    /// # Errors
+    /// [`SpoolError::InvalidConfig`] when `next` is not Ed25519, or
+    /// [`SpoolError::Thread`] when the writer has stopped or failed.
+    pub fn rotate_signer(&self, next: Arc<dyn Signer>) -> Result<(), SpoolError> {
+        rotate_signer(&self.shared, &self.commands, next)
+    }
+
     /// Records a receipt outside the first class (`OBS-058`, `OBS-060`). The
     /// spool gives it its place in the node's chain: `seq` is set by the
     /// spool, whatever it held.
@@ -644,9 +666,23 @@ impl Recorder {
     /// while the spool is full, closed or failed.
     #[must_use]
     pub fn admit_high_impact(&self) -> Admission {
+        self.admit_at(FillLevel::Full)
+    }
+
+    /// Whether another receipt can be promised before a call is dispatched.
+    ///
+    /// Refuses at the critical high-water (90% of capacity), and when the
+    /// spool is closed or failed, so admission stops while a receipt can
+    /// still be stored for calls already in flight.
+    #[must_use]
+    pub fn admit_backpressure(&self) -> Admission {
+        self.admit_at(FillLevel::Critical)
+    }
+
+    fn admit_at(&self, refuse_at: FillLevel) -> Admission {
         let open = self.shared.accepting.load(Ordering::SeqCst)
             && !self.shared.failed.load(Ordering::SeqCst);
-        if open && self.shared.level() != FillLevel::Full {
+        if open && self.shared.level() < refuse_at {
             Admission::Admit
         } else {
             Admission::Refuse {
@@ -773,4 +809,20 @@ fn check_config(config: &SpoolConfig) -> Result<(), SpoolError> {
 fn retry_after_secs(retry_after: Duration) -> u32 {
     let secs = retry_after.as_secs().max(1);
     u32::try_from(secs).unwrap_or(u32::MAX)
+}
+
+fn rotate_signer(
+    shared: &Shared,
+    commands: &Sender<Command>,
+    next: Arc<dyn Signer>,
+) -> Result<(), SpoolError> {
+    if next.algorithm() != SignatureAlgorithm::Ed25519 {
+        return Err(SpoolError::InvalidConfig("the audit key must be Ed25519"));
+    }
+    if shared.failed.load(Ordering::SeqCst) || !shared.accepting.load(Ordering::SeqCst) {
+        return Err(SpoolError::Thread);
+    }
+    commands
+        .send(Command::RotateSigner(next))
+        .map_err(|_| SpoolError::Thread)
 }
