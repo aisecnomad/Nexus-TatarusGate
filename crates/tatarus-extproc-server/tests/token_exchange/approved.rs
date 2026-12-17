@@ -688,7 +688,13 @@ async fn run_write_pilot(scenario: WriteCase) {
         |settings| settings,
     )
     .await;
-    let (_envoy, destination) = live::start(dir.path(), harness.addr.port(), port).await;
+    let (_envoy, destination) = live::start(
+        dir.path(),
+        harness.addr.port(),
+        port,
+        pilot.workload.clone(),
+    )
+    .await;
     let client = tatarus_net::Client::new(pilot.workload);
     let call = || request(&pilot.body, &pilot.root.compact_jws);
     if scenario == WriteCase::WalUnavailable {
@@ -719,6 +725,7 @@ async fn run_write_pilot(scenario: WriteCase) {
         harness.stop().await;
         stop.send(()).unwrap();
         serving.await.unwrap();
+        pilot._tokens.stop().await;
         if scenario == WriteCase::OtherTask {
             world.replicas.verify_recovery(2).await;
         }
@@ -767,5 +774,6 @@ async fn run_write_pilot(scenario: WriteCase) {
     harness.stop().await;
     stop.send(()).unwrap();
     serving.await.unwrap();
+    pilot._tokens.stop().await;
     world.replicas.verify_recovery(2).await;
 }

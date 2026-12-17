@@ -94,7 +94,12 @@ fn cluster(name: &str, port: u16, key: &str, service: &SpiffeId) -> String {
     )
 }
 
-pub(super) async fn start(dir: &Path, gate: u16, backend: u16) -> (Envoy, Destination) {
+pub(super) async fn start(
+    dir: &Path,
+    gate: u16,
+    backend: u16,
+    workload: Arc<IdentitySource>,
+) -> (Envoy, Destination) {
     let path = std::env::var_os("TATARUS_ENVOY_BIN").expect("set TATARUS_ENVOY_BIN");
     let bytes = fs::read(path).unwrap();
     let source = include_str!("../../../../examples/envoy-baseline/main.go");
@@ -140,20 +145,34 @@ pub(super) async fn start(dir: &Path, gate: u16, backend: u16) -> (Envoy, Destin
             .unwrap(),
     );
     let deadline = tokio::time::Instant::now().checked_add(GENEROUS).unwrap();
+    let tls = tatarus_net::client_config(workload, ExpectedServer::Exact(common::envoy::envoy()))
+        .unwrap();
     loop {
         assert!(
             child.0.try_wait().unwrap().is_none(),
             "Envoy exited before serving"
         );
-        if tokio::net::TcpStream::connect(("127.0.0.1", listen))
-            .await
-            .is_ok()
-        {
-            break;
-        }
+        // An accepting TCP socket precedes a ready TLS listener. Prove the
+        // configured peer without sending a governed request or adding a WAL
+        // record to the pilot's assertions.
+        let ready = tokio::time::timeout_at(deadline, async {
+            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", listen))
+                .await
+                .map_err(|error| error.to_string())?;
+            tls.connect(tcp)
+                .await
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+        let error = match ready {
+            Ok(Ok(())) => break,
+            Ok(Err(error)) => error,
+            Err(error) => panic!("Envoy TLS startup timed out: {error}"),
+        };
         assert!(
             tokio::time::Instant::now() < deadline,
-            "Envoy startup timed out"
+            "Envoy TLS startup timed out: {error}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -349,7 +368,8 @@ async fn run_read_pilot(pilot: Pilot) {
             settings
         })
         .await;
-    let (_envoy, destination) = start(dir.path(), harness.addr.port(), port).await;
+    let (_envoy, destination) =
+        start(dir.path(), harness.addr.port(), port, workload.clone()).await;
     if matches!(pilot, Pilot::Relay) {
         check_relay(
             dir.path(),
@@ -363,6 +383,7 @@ async fn run_read_pilot(pilot: Pilot) {
         harness.stop().await;
         stop.send(()).unwrap();
         task.await.unwrap();
+        tokens.stop().await;
         world.replicas.verify_recovery(2).await;
         return;
     }
@@ -399,6 +420,7 @@ async fn run_read_pilot(pilot: Pilot) {
         harness.stop().await;
         stop.send(()).unwrap();
         task.await.unwrap();
+        tokens.stop().await;
         // The task hold preceded the first append. Reopen every disk to
         // verify there is no partial record of a dispatch.
         for replica in world.replicas.recovered().await {
@@ -482,7 +504,7 @@ async fn run_read_pilot(pilot: Pilot) {
         .replicas
         .end_disk_outage_after_one_request(before)
         .await;
-    drop(tokens);
+    tokens.stop().await;
     let result = client.send(&destination, call(), GENEROUS).await.unwrap();
     assert_eq!(result.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(observed.reads.load(Ordering::SeqCst), 1);

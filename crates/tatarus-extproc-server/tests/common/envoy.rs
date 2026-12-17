@@ -555,7 +555,10 @@ impl<G: Gateway> Harness<G> {
             let _sent = shutdown.send(());
         }
         if let Some(served) = self.served.take() {
-            let _joined = tokio::time::timeout(GENEROUS, served).await;
+            tokio::time::timeout(GENEROUS, served)
+                .await
+                .expect("the processing server stopped before recovery")
+                .expect("the processing server task did not panic");
         }
     }
 }

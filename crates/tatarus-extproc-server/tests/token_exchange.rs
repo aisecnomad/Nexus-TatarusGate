@@ -71,6 +71,60 @@ use tokio::sync::oneshot;
 /// only when its certificate names its pod.
 const GATEWAY_POD: &str = "pod-00000000-0000-4000-8000-0000000000e1";
 
+#[tokio::test]
+async fn disk_replica_recovery_waits_for_a_cancelled_append() {
+    use std::task::Poll;
+    use tatarus_core::{KeyCustody, ManualClock, OperationId};
+    use tatarus_wal::statement::{DispatchOutcome, Statement};
+    use tatarus_wal::{ReplicaSpec, Transport};
+
+    let pki = common::Pki::new(KeyCustody::Hardware);
+    let node = pki.node(&engine());
+    let record = pki
+        .signer(&node)
+        .sign(
+            &Statement::Outcome(DispatchOutcome {
+                operation_id: OperationId::parse("op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a0001")
+                    .unwrap(),
+                node: engine(),
+                time: NOW,
+                outcome: Outcome::NotSent,
+                backend_reference: None,
+                response_withheld: false,
+                resolved_by: None,
+            }),
+            &ManualClock::new(NOW),
+        )
+        .unwrap();
+    let replicas = common::Replicas::new(vec![common::Mode::Ack]);
+    replicas.persist(&pki.roots);
+    let replica = ReplicaSpec {
+        address: Address::new("127.0.0.1", 7000).unwrap(),
+        identity: common::spiffe("wal", "replica-0"),
+    };
+    let mut append = replicas.append(
+        &replica,
+        &record,
+        tokio::time::Instant::now().checked_add(GENEROUS).unwrap(),
+    );
+    // The current-thread runtime cannot run the owned disk task before this
+    // future is cancelled. Recovery must await that task's store ownership,
+    // even though the transport never acknowledges the durable record.
+    std::future::poll_fn(|cx| {
+        assert!(append.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(append);
+    assert_eq!(replicas.holders(&record.digest()), 0);
+    let recovered = tokio::time::timeout(GENEROUS, replicas.recovered())
+        .await
+        .expect("the cancelled disk write completed before recovery");
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].outcomes.len(), 1);
+    assert_eq!(recovered[0].outcomes[0].digest(), record.digest());
+}
+
 // ---- The Token Service process, in this one --------------------------------
 
 /// Nothing is revoked, and the list is fresh.
@@ -116,6 +170,7 @@ struct TokenServiceProcess {
     records: Arc<MintRecords>,
     stop: Option<oneshot::Sender<()>>,
     feed: tokio::task::JoinHandle<()>,
+    served: Option<tokio::task::JoinHandle<tatarus_net::ShutdownReport>>,
 }
 
 impl TokenServiceProcess {
@@ -170,7 +225,7 @@ impl TokenServiceProcess {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = Address::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
-        drop(tokio::spawn(tatarus_tokend::serve(
+        let served = tokio::spawn(tatarus_tokend::serve(
             listener,
             tls,
             ServerLimits::default(),
@@ -178,18 +233,34 @@ impl TokenServiceProcess {
             async {
                 stopped.await.ok();
             },
-        )));
+        ));
         Self {
             endpoint,
             address,
             records,
             stop: Some(stop),
             feed,
+            served: Some(served),
         }
     }
 
     fn records(&self) -> Vec<MintRecord> {
         self.records.observed.lock().unwrap().clone()
+    }
+
+    async fn stop(mut self) {
+        self.stop.take().unwrap().send(()).unwrap();
+        let report = tokio::time::timeout(GENEROUS, self.served.take().unwrap())
+            .await
+            .expect("the Token Service stopped before recovery")
+            .expect("the Token Service task did not panic");
+        assert_eq!(report.connections_cut_off, 0);
+        self.feed.abort();
+        let stopped = tokio::time::timeout(GENEROUS, &mut self.feed)
+            .await
+            .expect("the intent feed stopped before recovery")
+            .expect_err("the intent feed runs until stopped");
+        assert!(stopped.is_cancelled(), "the intent feed did not panic");
     }
 }
 
@@ -604,6 +675,8 @@ async fn the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_o
         })
         .await
     );
+    harness.stop().await;
+    tokens.stop().await;
     let recovered = world.replicas.recovered().await;
     assert_eq!(recovered.len(), 3);
     for replica in recovered {
@@ -620,7 +693,6 @@ async fn the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_o
         intent.operation_id
     );
     assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
-    harness.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

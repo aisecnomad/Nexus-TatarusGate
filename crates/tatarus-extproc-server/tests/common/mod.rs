@@ -324,7 +324,7 @@ pub struct Replicas {
 // rule. Transport failure injection stays outside the persistence boundary.
 struct DiskReplicas {
     roots: Arc<TrustRoots>,
-    stores: Vec<tokio::sync::Mutex<Option<WalStore>>>,
+    stores: Vec<Arc<tokio::sync::Mutex<Option<WalStore>>>>,
     dir: TempDir,
 }
 
@@ -351,7 +351,7 @@ impl Replicas {
             assert_eq!(self.appends_attempted(), 0);
             let dir = TempDir::new().unwrap();
             let stores = (0..self.identities.len())
-                .map(|i| tokio::sync::Mutex::new(Some(DiskReplicas::open(&dir, i))))
+                .map(|i| Arc::new(tokio::sync::Mutex::new(Some(DiskReplicas::open(&dir, i)))))
                 .collect();
             DiskReplicas {
                 roots: roots.clone(),
@@ -625,14 +625,22 @@ impl Transport for Replicas {
                     }
                     let position = if let Some(disk) = self.disk.get() {
                         let verified = disk.verify(record);
-                        let guard = disk.stores[slot].lock().await;
-                        guard
-                            .as_ref()
-                            .unwrap()
-                            .append(&verified)
-                            .await
-                            .unwrap()
-                            .position
+                        // A timed-out transport drops its future, but the
+                        // store deliberately finishes a handed-off write.
+                        // Its task must retain the slot lock until that write
+                        // completes, so recovery cannot reopen a live store.
+                        let guard = disk.stores[slot].clone().lock_owned().await;
+                        tokio::spawn(async move {
+                            guard
+                                .as_ref()
+                                .unwrap()
+                                .append(&verified)
+                                .await
+                                .unwrap()
+                                .position
+                        })
+                        .await
+                        .unwrap()
                     } else {
                         1
                     };
