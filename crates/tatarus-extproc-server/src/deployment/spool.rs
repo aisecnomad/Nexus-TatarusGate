@@ -233,8 +233,9 @@ impl ReceiptSpoolGate {
     ///
     /// The pending entry is removed under the lock before the spool is asked,
     /// so a concurrent settlement cannot record the same call. A missing
-    /// entry (already taken, or never tracked) is not an error. If recording
-    /// fails, the entry is put back when it is still absent.
+    /// entry (already taken, or never tracked) is not an error. Settlement
+    /// is terminal. There is no retry worker for these operation IDs, so a
+    /// refusal must signal the evidence gap and still free the pending slot.
     ///
     /// # Errors
     /// [`SpoolFault::Poisoned`] or [`SpoolFault::Rejected`].
@@ -254,7 +255,7 @@ impl ReceiptSpoolGate {
         let Some(receipt) = receipt else {
             return Ok(());
         };
-        let recorded = self.record(&SpoolRecordInput {
+        self.record(&SpoolRecordInput {
             timestamp,
             trace_id: &receipt.trace_id,
             txn: &receipt.txn,
@@ -269,16 +270,7 @@ impl ReceiptSpoolGate {
             refusal_reason: None,
             operation_id: Some(operation.clone()),
             dispatch_outcome: Some(outcome),
-        });
-        if let Err(fault) = recorded {
-            if let Ok(mut pending) = self.pending.lock() {
-                pending.entry(operation.clone()).or_insert(receipt);
-            } else {
-                self.note(SpoolFault::Poisoned);
-            }
-            return Err(fault);
-        }
-        Ok(())
+        })
     }
 
     /// Enqueues a chained [`ReceiptBody`] with strictly increasing `seq`.
@@ -484,6 +476,29 @@ mod tests {
             }
         );
         assert_eq!(gate.saturated_faults(), 0);
+    }
+
+    #[test]
+    fn rejected_terminal_receipts_free_their_slots_without_discarding_in_flight_calls() {
+        let (gate, spool) = open_gate();
+        let waiting = operation(1);
+        let settled = operation(2);
+        gate.track_pending(waiting.clone(), context())
+            .expect("waiting");
+        gate.track_pending(settled.clone(), context())
+            .expect("settled");
+        drop(spool);
+        assert_eq!(
+            gate.record_settled(&settled, Outcome::Committed, SystemClock.now()),
+            Err(SpoolFault::Rejected)
+        );
+        assert!(!gate.contains_pending(&settled));
+        assert!(gate.contains_pending(&waiting));
+        // Cleanup after a response must not attempt the same recording twice.
+        gate.record_settled(&settled, Outcome::Committed, SystemClock.now())
+            .expect("already settled");
+        assert_eq!(gate.rejected.load(Ordering::Relaxed), 1);
+        assert_eq!(gate.writer.lock().expect("writer").0, 1);
     }
 
     #[test]

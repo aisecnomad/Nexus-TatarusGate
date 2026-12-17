@@ -55,8 +55,7 @@ use std::time::Duration;
 use tatarus_advisor_opa::OpaAdvisor;
 use tatarus_audit_ledger::NodeInstanceId;
 use tatarus_core::{
-    BackendName, Clock, OperationId, Outcome, ResourceUri, RouteId, SpiffeId, Subject, TrustDomain,
-    UnixMillis,
+    Clock, OperationId, Outcome, ResourceUri, RouteId, SpiffeId, TrustDomain, UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{HmacKey, Secret};
@@ -70,7 +69,7 @@ use tatarus_node_state::NodeStateVerifier;
 use tatarus_pep::{Budget, Orphan, Reservation, Target, TargetKind};
 use tatarus_receipt_spool::Recorder as SpoolRecorder;
 use tatarus_registry::Registry;
-use tatarus_revocation_state::revocation::{Kind, Replica, Selector};
+use tatarus_revocation_state::revocation::{Block, Kind, Operation, Replica};
 use tatarus_trace::SpanSink;
 use tatarus_trust::TrustRoots;
 use tokio::runtime::Handle;
@@ -555,6 +554,12 @@ impl<X: ExchangeSource> Gateway for Deployment<X> {
     }
 
     fn settle(&self, orphan: Orphan) {
+        // There is no caller left to signal on a disconnected stream.
+        // The settlement path still logs every recording failure.
+        self.settle_with_receipt(orphan);
+    }
+
+    fn settle_with_receipt(&self, orphan: Orphan) -> bool {
         match orphan.budget() {
             Budget::Untouched => {}
             Budget::Release(reservation) => {
@@ -588,21 +593,21 @@ impl<X: ExchangeSource> Gateway for Deployment<X> {
             if let Some(authority) = &self.shared.releases {
                 authority.cancel_live(operation);
             }
-            if let Ok(Some(spool)) = self.shared.receipt_spool() {
-                if let Err(fault) = spool.record_settled(operation, outcome, self.shared.now()) {
-                    tracing::error!(
-                        %fault,
-                        %operation,
-                        "orphaned receipt was not settled; the unsettled entry was kept"
-                    );
-                }
-            } else if self.shared.receipt_spool().is_err() {
+            let Ok(spool) = self.shared.receipt_spool() else {
                 tracing::error!(
                     %operation,
                     "receipt spool lock poisoned while settling an orphaned call"
                 );
+                return false;
+            };
+            if let Some(spool) = spool
+                && let Err(fault) = spool.record_settled(operation, outcome, self.shared.now())
+            {
+                tracing::error!(%fault, %operation, "orphaned receipt unrecorded, reconcile the operation");
+                return false;
             }
         }
+        true
     }
 
     fn delivered(&self, _operation: &OperationId, settled: Reservation) {
@@ -638,24 +643,41 @@ fn arm_release_oracle(
     let replica = Arc::clone(replica);
     let tenant = tenant.to_owned();
     authority
-        .set_oracle(move |subject: &Subject, backend: &BackendName| {
-            let guard = replica.lock().map_err(|_| ())?;
-            let selectors = vec![
-                Selector {
-                    tenant: tenant.clone(),
-                    kind: Kind::User,
-                    value: subject.as_str().to_owned(),
-                },
-                Selector {
-                    tenant: tenant.clone(),
-                    kind: Kind::Backend,
-                    value: backend.as_str().to_owned(),
-                },
+        .set_call_oracle(move |scope| {
+            // Use the issuing call's complete set again after WAL quorum.
+            // A new credential requires a fresh replica even for a read on
+            // an existing tree. The replica evaluates cutoffs and freshness
+            // against the same locked snapshot.
+            const REQUIRED: [Kind; 7] = [
+                Kind::Workload,
+                Kind::Instance,
+                Kind::Transaction,
+                Kind::User,
+                Kind::LogicalAgent,
+                Kind::Backend,
+                Kind::Tool,
             ];
-            let view = guard
-                .view(&selectors, None, std::time::Instant::now())
-                .map_err(|_| ())?;
-            Ok(view.listed)
+            if scope.selectors.len() != REQUIRED.len()
+                || !REQUIRED.iter().all(|kind| {
+                    scope
+                        .selectors
+                        .iter()
+                        .any(|s| s.tenant == tenant && s.kind == *kind)
+                })
+            {
+                return Err(());
+            }
+            let guard = replica.lock().map_err(|_| ())?;
+            match guard.check_with_tree_start(
+                &scope.selectors,
+                scope.tree_started,
+                Operation::NewDelegation,
+                std::time::Instant::now(),
+            ) {
+                Ok(()) => Ok(false),
+                Err(Block::Revoked) => Ok(true),
+                Err(Block::Unavailable) => Err(()),
+            }
         })
         .map_err(|_| DeploymentError::ReleaseAuthority)
 }

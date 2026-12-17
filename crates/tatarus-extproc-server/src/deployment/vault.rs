@@ -261,7 +261,14 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
             .facts
             .take_acknowledged_for(request.operation)
             .ok_or(PortFailure::Malformed)?;
+        // Wait for the shared broker and adapter before the final replica
+        // check. Never carry a pre-wait revocation decision into release.
+        let mut broker = self.broker.lock().map_err(|_| PortFailure::Unavailable)?;
+        let mut vault = self.vault.lock().map_err(|_| PortFailure::Unavailable)?;
         let now = self.clock.now();
+        if now >= intent.call_deadline {
+            return Err(PortFailure::DeadlineExceeded);
+        }
         let raw_proof = self
             .releases
             .proof_status(request.operation, now)
@@ -292,11 +299,13 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
             action_digest: Some(*request.request_digest),
         };
 
-        // Fixed lock ordering: broker first, vault adapter second.
-        let mut broker = self.broker.lock().map_err(|_| PortFailure::Unavailable)?;
-        let mut vault = self.vault.lock().map_err(|_| PortFailure::Unavailable)?;
-        // Waiting for the oracle or either lock may have exhausted the deadline.
-        match broker.release_for_egress_verified(&release_request, &mut **vault, self.clock.now()) {
+        // The replica may have been busy. An expired proof is a timeout,
+        // not a permanent policy denial from the broker.
+        let release_at = self.clock.now();
+        if release_at >= verified_proof.as_proof().expires_at() {
+            return Err(PortFailure::DeadlineExceeded);
+        }
+        match broker.release_for_egress_verified(&release_request, &mut **vault, release_at) {
             ReleaseOutcome::Released { credential, .. } => {
                 if !credential
                     .header_name()

@@ -138,14 +138,13 @@ fn default_kind() -> String {
     "short_lived_access_token".to_owned()
 }
 
+// This local-only link has no evidence of the remote ledger's position.
+// Even an empty position would acknowledge checkpoints during key rotation.
 struct HoldingLedger;
 
 impl LedgerLink for HoldingLedger {
     fn position(&mut self) -> Result<Position, LinkError> {
-        Ok(Position {
-            receipts: 0,
-            checkpoints: 0,
-        })
+        Err(LinkError::Unavailable)
     }
 
     fn deliver(&mut self, _entries: &[Spooled]) -> Result<(), LinkError> {
@@ -153,7 +152,7 @@ impl LedgerLink for HoldingLedger {
     }
 
     fn close_flushed(&mut self) -> Result<(), LinkError> {
-        Ok(())
+        Err(LinkError::Unavailable)
     }
 }
 
@@ -416,5 +415,18 @@ fn credential_kind(kind: &str) -> Result<CredentialKind, SecurityAdapterError> {
         _ => Err(SecurityAdapterError::Refused(format!(
             "vault credential kind {kind} is not a short-lived kind"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_holding_link_cannot_confirm_ledger_position_delivery_or_flush() {
+        let mut link = HoldingLedger;
+        assert!(matches!(link.position(), Err(LinkError::Unavailable)));
+        assert!(matches!(link.deliver(&[]), Err(LinkError::Unavailable)));
+        assert!(matches!(link.close_flushed(), Err(LinkError::Unavailable)));
     }
 }

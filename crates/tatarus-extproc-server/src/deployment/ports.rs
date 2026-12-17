@@ -44,6 +44,15 @@ use super::{Shared, TrustState};
 use crate::gateway::RequestSink;
 use crate::peer::PresentedPeer;
 
+/// Only the authenticated root session start can satisfy a session cutoff.
+/// The current JWT profile does not carry that timestamp. Keep it unknown
+/// in that case so a renewed token's issue time cannot lift a cutoff.
+fn session_start(token: Option<&TokenFacts>) -> Option<u64> {
+    token
+        .and_then(|facts| facts.session_started_at)
+        .and_then(|at| u64::try_from(at.0).ok())
+}
+
 /// The route and its backend, as the Registry had them when the call began.
 #[derive(Debug, Clone)]
 struct Resolved {
@@ -207,9 +216,7 @@ impl RoutePorts {
 
     fn view(&self, token: Option<&TokenFacts>, tool: Option<&ToolName>) -> Port<RevocationView> {
         let selectors = self.selectors(token, tool);
-        let tree_started = token
-            .and_then(|facts| facts.session_started_at)
-            .and_then(|at| u64::try_from(at.0).ok());
+        let tree_started = session_start(token);
         self.shared
             .with_replica(|replica| replica.view(&selectors, tree_started, Instant::now()))
             .map_err(|_| PortFailure::Unavailable)?
@@ -765,12 +772,18 @@ impl RoutePorts {
         }
         if let Some(authority) = &self.shared.releases
             && authority.covers(&resolved.backend.name)
-            && let Err(fault) = authority.authorize(super::release::ReleaseGrant {
-                operation: operation.clone(),
-                subject: verified.claims.sub.clone(),
-                backend: resolved.backend.name.clone(),
-                request_digest: allowed.request_digest,
-            })
+            && let Err(fault) = authority.authorize_call(
+                super::release::ReleaseGrant {
+                    operation: operation.clone(),
+                    subject: verified.claims.sub.clone(),
+                    backend: resolved.backend.name.clone(),
+                    request_digest: allowed.request_digest,
+                },
+                super::release::ReleaseScope {
+                    selectors: self.selectors(admitted.token(), Some(&tool.name)),
+                    tree_started: session_start(admitted.token()),
+                },
+            )
         {
             if let Some(spool) = &receipt_spool {
                 spool.discard_pending(&operation);

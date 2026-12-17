@@ -196,6 +196,14 @@ pub trait Gateway: Send + Sync + 'static {
     /// debt. The gateway releases it on its ledger. Must not block.
     fn settle(&self, orphan: Orphan);
 
+    /// Settle a refusal whose reply can still tell the caller about missing
+    /// receipt evidence. Return false when the receipt could not be recorded.
+    /// Gateways without a receipt spool have no extra recording duty.
+    fn settle_with_receipt(&self, orphan: Orphan) -> bool {
+        self.settle(orphan);
+        true
+    }
+
     /// Takes the outcome record of a sent call. A record that is
     /// [`OutcomeRecord::Unrecorded`] needs operator visibility even if a
     /// durable journal is also retrying the signed outcome.

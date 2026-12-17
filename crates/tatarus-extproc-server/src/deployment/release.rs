@@ -3,11 +3,10 @@
 //! A release proof is an HMAC over the operation the Engine allowed, the
 //! verified subject, the tenant, the backend and the request digest. The
 //! operation id alone is not a proof. A proof is single-use, expires, and is
-//! refused when the grant is revoked or the revocation replica lists the
-//! subject or backend. Revoking an operation records a tombstone, including
-//! an operation that has no live grant, and a later authorize of that
-//! operation is refused. The revocation oracle is called without holding the
-//! grant lock.
+//! checked against the same authenticated selectors at admission and again
+//! after WAL quorum. A local operation cancellation remains effective through
+//! the longest possible call window. Durable selector revocations belong to
+//! the replica. The grant lock is never held while consulting that replica.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -16,7 +15,9 @@ use std::time::Duration;
 
 use tatarus_core::{BackendName, Clock, OperationId, Reason, Sha256Digest, Subject, UnixMillis};
 use tatarus_crypto::{HmacKey, Secret, constant_time_eq, hmac_sha256_fields};
+use tatarus_dispatch_record::MAX_CALL_WINDOW_CEILING;
 use tatarus_pep::PortFailure;
+use tatarus_revocation_state::revocation::Selector;
 use tatarus_vault::{DelegationTokenProof, ReleaseProof};
 
 use super::DeploymentError;
@@ -35,7 +36,7 @@ pub enum ReleaseFault {
     /// The revocation oracle was not installed, or could not answer.
     #[error("vault release revocation state is unavailable")]
     RevocationUnavailable,
-    /// The subject or backend is revoked.
+    /// A selector or the operation itself is revoked.
     #[error("vault release is revoked")]
     Revoked,
     /// The grant table is full of unexpired proofs.
@@ -128,12 +129,18 @@ pub struct ReleaseContext<'a> {
     pub request_digest: &'a Sha256Digest,
 }
 
-/// Answers whether `subject` or `backend` is on the revocation replica.
-/// `Ok(true)` means revoked.
-pub(crate) type ReleaseOracle =
-    Arc<dyn Fn(&Subject, &BackendName) -> Result<bool, ()> + Send + Sync>;
+/// Immutable facts retained by the issuing authority, never taken from a
+/// downstream request or reconstructed from a renewed token's issue time.
+pub(super) struct ReleaseScope {
+    pub selectors: Vec<Selector>,
+    pub tree_started: Option<u64>,
+}
+
+type ReleaseOracle =
+    Arc<dyn Fn(&Subject, &BackendName, Option<&ReleaseScope>) -> Result<bool, ()> + Send + Sync>;
 
 struct Issued {
+    scope: Option<Arc<ReleaseScope>>,
     subject: Subject,
     tenant_id: String,
     backend: BackendName,
@@ -159,9 +166,9 @@ pub struct GatewayReleaseAuthority {
 
 struct GrantState {
     live: BTreeMap<OperationId, Issued>,
-    /// Operations that must not be authorized again, including ones revoked
-    /// before a grant existed. Bounded by [`MAX_GRANTS`].
-    revoked: BTreeSet<OperationId>,
+    /// Explicit local cancellations, including those preceding issuance.
+    /// Never drop a live cancellation to make room for another operation.
+    revoked: BTreeMap<OperationId, UnixMillis>,
 }
 
 impl fmt::Debug for GatewayReleaseAuthority {
@@ -190,7 +197,7 @@ impl GatewayReleaseAuthority {
             backends: backends.into_iter().collect(),
             grants: Mutex::new(GrantState {
                 live: BTreeMap::new(),
-                revoked: BTreeSet::new(),
+                revoked: BTreeMap::new(),
             }),
             oracle: Mutex::new(None),
         })
@@ -215,7 +222,21 @@ impl GatewayReleaseAuthority {
         &self,
         oracle: impl Fn(&Subject, &BackendName) -> Result<bool, ()> + Send + Sync + 'static,
     ) -> Result<(), ReleaseFault> {
-        let oracle: ReleaseOracle = Arc::new(oracle);
+        self.install_oracle(Arc::new(move |subject, backend, _| {
+            oracle(subject, backend)
+        }))
+    }
+
+    /// A deployed gateway must supply all authenticated call facts. A caller
+    /// using the standalone grant API cannot bypass that requirement.
+    pub(super) fn set_call_oracle(
+        &self,
+        oracle: impl Fn(&ReleaseScope) -> Result<bool, ()> + Send + Sync + 'static,
+    ) -> Result<(), ReleaseFault> {
+        self.install_oracle(Arc::new(move |_, _, scope| oracle(scope.ok_or(())?)))
+    }
+
+    fn install_oracle(&self, oracle: ReleaseOracle) -> Result<(), ReleaseFault> {
         let mut slot = self.oracle.lock().map_err(|_| ReleaseFault::Poisoned)?;
         if slot.is_some() {
             return Err(ReleaseFault::RevocationUnavailable);
@@ -226,9 +247,9 @@ impl GatewayReleaseAuthority {
 
     /// Marks `operation` revoked. A later presentation of its proof is refused.
     ///
-    /// An unknown operation is recorded in the tombstone set, so a grant
-    /// issued later for it cannot succeed. The set is bounded: a revoke that
-    /// cannot be recorded fails closed.
+    /// The cancellation covers even an unknown operation for the maximum
+    /// dispatch window, longer than the proof lifetime. Operation IDs are
+    /// unique per call. Long-lived kills must be published to the replica.
     ///
     /// # Errors
     /// [`ReleaseFault::Poisoned`] when the grant lock is poisoned.
@@ -236,15 +257,17 @@ impl GatewayReleaseAuthority {
     /// operation is not already recorded.
     pub fn revoke(&self, operation: &OperationId) -> Result<(), ReleaseFault> {
         let mut grants = self.grants.lock().map_err(|_| ReleaseFault::Poisoned)?;
-        if !grants.revoked.contains(operation) {
-            if grants.revoked.len() >= MAX_GRANTS {
-                return Err(ReleaseFault::Saturated);
-            }
-            grants.revoked.insert(operation.clone());
-        }
         if let Some(issued) = grants.live.get_mut(operation) {
             issued.revoked = true;
         }
+        let now = self.clock.now();
+        grants.revoked.retain(|_, until| *until > now);
+        if grants.revoked.len() >= MAX_GRANTS && !grants.revoked.contains_key(operation) {
+            return Err(ReleaseFault::Saturated);
+        }
+        grants
+            .revoked
+            .insert(operation.clone(), now.plus(MAX_CALL_WINDOW_CEILING));
         Ok(())
     }
 
@@ -263,13 +286,29 @@ impl GatewayReleaseAuthority {
     /// # Errors
     /// Revocation unavailable, revoked, saturated, randomness, or a poisoned lock.
     pub fn authorize(&self, grant: ReleaseGrant) -> Result<String, ReleaseFault> {
+        self.issue(grant, None)
+    }
+
+    pub(super) fn authorize_call(
+        &self,
+        grant: ReleaseGrant,
+        scope: ReleaseScope,
+    ) -> Result<String, ReleaseFault> {
+        self.issue(grant, Some(Arc::new(scope)))
+    }
+
+    fn issue(
+        &self,
+        grant: ReleaseGrant,
+        scope: Option<Arc<ReleaseScope>>,
+    ) -> Result<String, ReleaseFault> {
         if !self.covers(&grant.backend) {
             return Err(ReleaseFault::NotVault);
         }
         if self.tombstoned(&grant.operation)? {
             return Err(ReleaseFault::Revoked);
         }
-        if self.revoked_now(&grant.subject, &grant.backend)? {
+        if self.revoked_now(&grant.subject, &grant.backend, scope.as_deref())? {
             return Err(ReleaseFault::Revoked);
         }
         let mut nonce = [0u8; 16];
@@ -289,7 +328,11 @@ impl GatewayReleaseAuthority {
         });
         let token = format!("v1.{}.{}", hex_encode(&nonce), hex_encode(&mac));
         let mut grants = self.grants.lock().map_err(|_| ReleaseFault::Poisoned)?;
-        if grants.revoked.contains(&grant.operation) {
+        if grants
+            .revoked
+            .get(&grant.operation)
+            .is_some_and(|until| *until > now)
+        {
             return Err(ReleaseFault::Revoked);
         }
         grants
@@ -301,6 +344,7 @@ impl GatewayReleaseAuthority {
         grants.live.insert(
             grant.operation,
             Issued {
+                scope,
                 subject: grant.subject,
                 tenant_id: self.tenant_id.clone(),
                 backend: grant.backend,
@@ -326,7 +370,11 @@ impl GatewayReleaseAuthority {
         now: UnixMillis,
     ) -> Result<String, ReleaseFault> {
         let grants = self.grants.lock().map_err(|_| ReleaseFault::Poisoned)?;
-        if grants.revoked.contains(operation) {
+        if grants
+            .revoked
+            .get(operation)
+            .is_some_and(|until| *until > now)
+        {
             return Err(ReleaseFault::Revoked);
         }
         let Some(issued) = grants.live.get(operation) else {
@@ -356,7 +404,11 @@ impl GatewayReleaseAuthority {
         now: UnixMillis,
     ) -> Result<ReleaseProof, ReleaseFault> {
         let mut grants = self.grants.lock().map_err(|_| ReleaseFault::Poisoned)?;
-        if grants.revoked.contains(context.operation) {
+        if grants
+            .revoked
+            .get(context.operation)
+            .is_some_and(|until| *until > now)
+        {
             return Err(ReleaseFault::Revoked);
         }
         let Some(issued) = grants.live.get_mut(context.operation) else {
@@ -406,47 +458,51 @@ impl GatewayReleaseAuthority {
         let backend = issued.backend.clone();
         let expires_at = issued.expires_at;
         let tenant_id = issued.tenant_id.clone();
+        let scope = issued.scope.clone();
         drop(grants);
-        match self.revoked_now(&subject, &backend) {
-            Ok(true) => {
-                let mut grants = self.grants.lock().map_err(|_| ReleaseFault::Poisoned)?;
-                if grants.revoked.len() < MAX_GRANTS {
-                    grants.revoked.insert(context.operation.clone());
-                }
-                if let Some(issued) = grants.live.get_mut(context.operation) {
-                    issued.revoked = true;
-                }
-                Err(ReleaseFault::Revoked)
-            }
-            Ok(false) => {
-                if !tatarus_vault::is_valid_proof_id(context.operation.as_str()) {
-                    return Err(ReleaseFault::Unbound);
-                }
-                Ok(ReleaseProof::DelegationToken(DelegationTokenProof {
-                    token_id: context.operation.to_string(),
-                    subject,
-                    tenant_id,
-                    audience: backend,
-                    expires_at,
-                    revoked: false,
-                    approval_digest: None,
-                }))
-            }
-            Err(fault) => Err(fault),
+        // Replica kills already have their own retention and the acknowledged
+        // intent and proof are spent. Do not allocate permanent local entries.
+        if self.revoked_now(&subject, &backend, scope.as_deref())?
+            || self.tombstoned(context.operation)?
+        {
+            return Err(ReleaseFault::Revoked);
         }
+        if self.clock.now() >= expires_at {
+            return Err(ReleaseFault::Expired);
+        }
+        if !tatarus_vault::is_valid_proof_id(context.operation.as_str()) {
+            return Err(ReleaseFault::Unbound);
+        }
+        Ok(ReleaseProof::DelegationToken(DelegationTokenProof {
+            token_id: context.operation.to_string(),
+            subject,
+            tenant_id,
+            audience: backend,
+            expires_at,
+            revoked: false,
+            approval_digest: None,
+        }))
     }
 
     fn tombstoned(&self, operation: &OperationId) -> Result<bool, ReleaseFault> {
         let grants = self.grants.lock().map_err(|_| ReleaseFault::Poisoned)?;
-        Ok(grants.revoked.contains(operation))
+        Ok(grants
+            .revoked
+            .get(operation)
+            .is_some_and(|until| *until > self.clock.now()))
     }
 
-    fn revoked_now(&self, subject: &Subject, backend: &BackendName) -> Result<bool, ReleaseFault> {
+    fn revoked_now(
+        &self,
+        subject: &Subject,
+        backend: &BackendName,
+        scope: Option<&ReleaseScope>,
+    ) -> Result<bool, ReleaseFault> {
         let oracle = {
             let guard = self.oracle.lock().map_err(|_| ReleaseFault::Poisoned)?;
             guard.clone().ok_or(ReleaseFault::RevocationUnavailable)?
         };
-        oracle(subject, backend).map_err(|_| ReleaseFault::RevocationUnavailable)
+        oracle(subject, backend, scope).map_err(|_| ReleaseFault::RevocationUnavailable)
     }
 
     fn mac(&self, parts: &MacParts<'_>) -> [u8; 32] {
@@ -544,6 +600,204 @@ mod tests {
     use tatarus_pep::PortFailure;
 
     use super::*;
+
+    use tatarus_revocation_state::revocation::{Authority, Kill, Kind, Replica};
+    use tatarus_revocation_state::signing_key_from_seed;
+
+    const HEARTBEAT: u64 = 1_796_309_511_000;
+
+    fn scope(tree_started: Option<u64>) -> ReleaseScope {
+        let selectors = [
+            (Kind::Workload, "spiffe://acme.example/ns/team/sa/agent"),
+            (Kind::Instance, "pod-engineering"),
+            (
+                Kind::Transaction,
+                "del-00000000-0000-4000-8000-000000000001",
+            ),
+            (Kind::User, "usr_0123456789abcdef"),
+            (Kind::LogicalAgent, "finance-agent"),
+            (Kind::Backend, "billing"),
+            (Kind::Tool, "billing/invoice.read"),
+        ]
+        .into_iter()
+        .map(|(kind, value)| Selector {
+            tenant: "acme".into(),
+            kind,
+            value: value.into(),
+        })
+        .collect();
+        ReleaseScope {
+            selectors,
+            tree_started,
+        }
+    }
+
+    struct Fixture {
+        authority: GatewayReleaseAuthority,
+        writer: Authority,
+        replica: Arc<Mutex<Replica>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = dir.path().join("kills");
+            Authority::initialize(&journal).unwrap();
+            let entry = || signing_key_from_seed(&[47; 32]).unwrap();
+            let freshness = || signing_key_from_seed(&[83; 32]).unwrap();
+            let writer = Authority::open(&journal, "cluster-a", entry(), freshness()).unwrap();
+            let mut replica =
+                Replica::new("cluster-a", entry().public_key(), freshness().public_key()).unwrap();
+            replica
+                .apply_heartbeat(
+                    &writer.heartbeat(HEARTBEAT).unwrap(),
+                    HEARTBEAT,
+                    std::time::Instant::now(),
+                )
+                .unwrap();
+            let replica = Arc::new(Mutex::new(replica));
+            let authority =
+                GatewayReleaseAuthority::new(Arc::new(SystemClock), "acme", [grant().backend])
+                    .unwrap();
+            crate::deployment::arm_release_oracle(&authority, &replica, "acme").unwrap();
+            Self {
+                authority,
+                writer,
+                replica,
+                _dir: dir,
+            }
+        }
+
+        fn publish(&mut self, kill: Kill) {
+            let record = self.writer.kill(kill).unwrap();
+            let mut replica = self.replica.lock().unwrap();
+            replica.apply_entry(&record).unwrap();
+            let next = HEARTBEAT + 1;
+            replica
+                .apply_heartbeat(
+                    &self.writer.heartbeat(next).unwrap(),
+                    next,
+                    std::time::Instant::now(),
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn every_selector_is_rechecked_after_the_grant_and_before_vault_release() {
+        for selector in scope(None).selectors {
+            let mut fixture = Fixture::new();
+            let proof = fixture
+                .authority
+                .authorize_call(grant(), scope(None))
+                .unwrap();
+            let kind = selector.kind;
+            fixture.publish(Kill::operator(selector, "operator-1", "drill"));
+            assert_eq!(
+                fixture
+                    .authority
+                    .verify_release(&proof, context(&grant()), SystemClock.now())
+                    .unwrap_err(),
+                ReleaseFault::Revoked,
+                "{kind:?}"
+            );
+            // A replica refusal spends the proof without occupying a local
+            // cancellation slot for the lifetime of the gateway.
+            assert!(fixture.authority.grants.lock().unwrap().revoked.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_cutoff_uses_only_the_verified_root_session_time() {
+        for start in [None, Some(HEARTBEAT - 1), Some(HEARTBEAT)] {
+            let mut fixture = Fixture::new();
+            let proof = fixture
+                .authority
+                .authorize_call(grant(), scope(start))
+                .unwrap();
+            fixture.publish(Kill::session_cutoff(
+                "acme",
+                "usr_0123456789abcdef",
+                "idp:okta",
+                "idp_session_revoked",
+                HEARTBEAT - 1,
+            ));
+            let result =
+                fixture
+                    .authority
+                    .verify_release(&proof, context(&grant()), SystemClock.now());
+            if start == Some(HEARTBEAT) {
+                result.expect("session established after cutoff");
+            } else {
+                assert_eq!(result.unwrap_err(), ReleaseFault::Revoked);
+            }
+        }
+    }
+
+    #[test]
+    fn a_release_requires_a_complete_scope_and_a_current_heartbeat() {
+        let mut fixture = Fixture::new();
+        let mut incomplete = scope(None);
+        incomplete.selectors.pop();
+        assert_eq!(
+            fixture
+                .authority
+                .authorize_call(grant(), incomplete)
+                .unwrap_err(),
+            ReleaseFault::RevocationUnavailable
+        );
+        assert_eq!(
+            fixture.authority.authorize(grant()).unwrap_err(),
+            ReleaseFault::RevocationUnavailable
+        );
+        let proof = fixture
+            .authority
+            .authorize_call(grant(), scope(Some(HEARTBEAT - 1)))
+            .unwrap();
+        // A new signed head with no corresponding heartbeat invalidates the
+        // previous clearance, even though this unrelated kill does not match.
+        let record = fixture
+            .writer
+            .kill(Kill::operator(
+                Selector {
+                    tenant: "acme".into(),
+                    kind: Kind::Backend,
+                    value: "other".into(),
+                },
+                "operator-1",
+                "drill",
+            ))
+            .unwrap();
+        fixture
+            .replica
+            .lock()
+            .unwrap()
+            .apply_entry(&record)
+            .unwrap();
+        assert_eq!(
+            fixture
+                .authority
+                .verify_release(&proof, context(&grant()), SystemClock.now())
+                .unwrap_err(),
+            ReleaseFault::RevocationUnavailable
+        );
+    }
+
+    #[test]
+    fn local_cancellations_are_reclaimed_after_the_maximum_call_window() {
+        let clock = Arc::new(tatarus_core::ManualClock::new(SystemClock.now()));
+        let authority =
+            GatewayReleaseAuthority::new(clock.clone(), "acme", [grant().backend]).unwrap();
+        let before = grant().operation;
+        authority.revoke(&before).unwrap();
+        clock.advance(MAX_CALL_WINDOW_CEILING);
+        let next = OperationId::parse("op-00000000-0000-4000-8000-00000000000b").unwrap();
+        authority.revoke(&next).unwrap();
+        let state = authority.grants.lock().unwrap();
+        assert_eq!(state.revoked.len(), 1);
+        assert!(state.revoked.contains_key(&next));
+    }
 
     fn grant() -> ReleaseGrant {
         ReleaseGrant {

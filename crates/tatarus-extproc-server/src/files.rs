@@ -19,8 +19,10 @@
 //! custody promises the records it signs, so it is refused when its chain
 //! says hardware.
 
+use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::{self, Read as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -145,25 +147,63 @@ impl FileError {
     }
 }
 
+#[derive(Clone, Copy)]
+enum InputKind {
+    Direct,
+    SignedDocument,
+}
+
+/// Resolve a Kubernetes projected document, `name -> ..data/name` and
+/// `..data -> generation`. Pin the directory handles and open only single
+/// components without following links. A concurrent rotation can return an
+/// old or new file or fail this reload, but cannot redirect it elsewhere.
+fn open_projection(path: &Path, flags: OFlags) -> rustix::io::Result<File> {
+    use rustix::fs::{open, openat, readlinkat};
+    use rustix::io::Errno;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path.file_name().ok_or(Errno::INVAL)?;
+    let directory = flags | OFlags::DIRECTORY;
+    let root = open(parent, directory, Mode::empty())?;
+    let link = readlinkat(&root, name, Vec::new())?;
+    if link.as_bytes() != Path::new("..data").join(name).as_os_str().as_bytes() {
+        return Err(Errno::LOOP);
+    }
+    let target = readlinkat(&root, "..data", Vec::new())?;
+    let generation = OsStr::from_bytes(target.as_bytes());
+    if Path::new(generation).file_name() != Some(generation) {
+        return Err(Errno::LOOP);
+    }
+    let generation = openat(&root, generation, directory, Mode::empty())?;
+    openat(&generation, name, flags, Mode::empty()).map(File::from)
+}
+
 /// Opens `path` for reading without waiting on it.
 ///
 /// Opening a named pipe for reading waits until something opens it for
 /// writing, and some devices wait too: a path that names one would hang the
 /// server's start where it should be refused. The flag changes nothing for a
 /// regular file, which is the only kind a caller goes on to read.
-fn open_input(path: &Path) -> Result<File, FileError> {
+fn open_input(path: &Path, kind: InputKind) -> Result<File, FileError> {
     // `NOFOLLOW` refuses a symlink instead of opening whatever it names.
     // `NONBLOCK` refuses a FIFO or device that would wait for a writer.
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW;
-    rustix::fs::open(path, flags, Mode::empty())
-        .map(File::from)
-        .map_err(|errno| FileError::io(path)(io::Error::from(errno)))
+    match rustix::fs::open(path, flags, Mode::empty()) {
+        Err(rustix::io::Errno::LOOP) if matches!(kind, InputKind::SignedDocument) => {
+            open_projection(path, flags)
+        }
+        result => result.map(File::from),
+    }
+    .map_err(|errno| FileError::io(path)(io::Error::from(errno)))
 }
 
 /// Opens `path` and checks, on the handle, that it is a regular file of at
 /// most `limit` bytes.
-fn open_regular(path: &Path, limit: u64) -> Result<(File, Metadata), FileError> {
-    let file = open_input(path)?;
+fn open_regular(path: &Path, limit: u64, kind: InputKind) -> Result<(File, Metadata), FileError> {
+    let file = open_input(path, kind)?;
     let metadata = file.metadata().map_err(FileError::io(path))?;
     if !metadata.is_file() {
         return Err(FileError::NotRegular {
@@ -195,13 +235,14 @@ fn read_rest(file: File, path: &Path, limit: u64) -> Result<Vec<u8>, FileError> 
     Ok(contents)
 }
 
-/// Reads a regular file of at most `limit` bytes.
+/// Reads a regular document of at most `limit` bytes, including a Kubernetes
+/// projection. Private files and keys must use their dedicated readers.
 ///
 /// # Errors
 /// Returns [`FileError`] when the file cannot be read, is not a regular file
 /// or is larger than `limit`.
 pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, FileError> {
-    let (file, _) = open_regular(path, limit)?;
+    let (file, _) = open_regular(path, limit, InputKind::SignedDocument)?;
     read_rest(file, path, limit)
 }
 
@@ -215,7 +256,7 @@ pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, FileError> {
 /// # Errors
 /// Returns [`FileError`] when any check fails or the file cannot be read.
 pub fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>, FileError> {
-    let (file, metadata) = open_regular(path, limit)?;
+    let (file, metadata) = open_regular(path, limit, InputKind::Direct)?;
     let mode = metadata.mode() & 0o7777;
     let owner = metadata.uid();
     let expected_owner = rustix::process::geteuid().as_raw();
@@ -290,7 +331,7 @@ fn read_seed_owned_by(
 /// Opens a key file and checks, on the handle, that it is a regular file of
 /// exactly [`KEY_FILE_BYTES`].
 fn open_key_file(path: &Path) -> Result<(File, Metadata), FileError> {
-    let file = open_input(path)?;
+    let file = open_input(path, InputKind::Direct)?;
     let metadata = file.metadata().map_err(FileError::io(path))?;
     if !metadata.is_file() {
         return Err(FileError::NotRegular {

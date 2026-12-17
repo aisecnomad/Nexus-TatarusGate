@@ -659,6 +659,15 @@ fn filler_receipt(stream: &NodeInstanceId, n: u64, timestamp: UnixMillis) -> Rec
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_spool_refuses_before_dispatch_and_does_not_503_after_the_effect() {
+    check_full_spool(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_backend_reply_marks_a_failed_receipt_even_with_wal_quorum() {
+    check_full_spool(true).await;
+}
+
+async fn check_full_spool(unreadable: bool) {
     let mut world = World::new();
     let token = world.credential();
     let dir = tempfile::tempdir().unwrap();
@@ -734,15 +743,33 @@ async fn a_full_spool_refuses_before_dispatch_and_does_not_503_after_the_effect(
 
     stream.send(&response_headers("200")).await;
     continued_response_headers(stream.next().await.unwrap());
-    stream.send(&response_body(&backend_result(1, false))).await;
-    let (body, headers) = released_marked(stream.next().await.unwrap());
-    assert!(!body.is_empty(), "the committed read must be released");
-    assert!(
-        headers
+    if unreadable {
+        stream.send(&response_body(b"truncated")).await;
+        let Some(EnvoyResponse::ImmediateResponse(reply)) = stream.next().await.unwrap().response
+        else {
+            panic!("expected an unknown-outcome response");
+        };
+        let headers = reply.headers.unwrap();
+        let mut set = headers
+            .set_headers
             .iter()
-            .any(|(name, value)| name == "x-tatarus-outcome-record" && value == b"unrecorded"),
-        "a post-effect receipt failure is unrecorded, not a retryable 503: {headers:?}"
-    );
+            .filter_map(|item| item.header.as_ref());
+        assert!(
+            set.clone()
+                .any(|h| h.key == "x-tatarus-outcome-record" && h.bytes() == b"unrecorded")
+        );
+        assert!(set.any(|h| h.key == "x-tatarus-operation" && !h.bytes().is_empty()));
+    } else {
+        stream.send(&response_body(&backend_result(1, false))).await;
+        let (body, headers) = released_marked(stream.next().await.unwrap());
+        assert!(!body.is_empty(), "the committed read must be released");
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| name == "x-tatarus-outcome-record" && value == b"unrecorded"),
+            "a post-effect receipt failure is unrecorded, not a retryable 503: {headers:?}"
+        );
+    }
 
     // A new call is refused before dispatch once the spool cannot hold a receipt.
     let tag = admit(&mut envoy, &world, &token).await;
