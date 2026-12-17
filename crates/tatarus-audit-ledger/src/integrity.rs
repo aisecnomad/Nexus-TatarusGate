@@ -13,8 +13,9 @@
 //!   [`VerifiedEntry`] values incrementally, verifying each against the
 //!   running chain state.
 //! - [`AppendOnlyProof`]: a certificate that a contiguous range of verified
-//!   entries passed all integrity checks. Its fields are private and it
-//!   does not deserialise, so it cannot be typed by hand.
+//!   entries for one `(node_id, pod_uid)` stream passed all integrity
+//!   checks. Its fields are private and it does not deserialise, so it
+//!   cannot be typed by hand. Entries from two streams do not produce one.
 //! - [`verify_hash_linkage`]: the structural check over untrusted
 //!   [`AuditEntry`] projections. It can report violations but can never
 //!   produce an [`AppendOnlyProof`].
@@ -34,7 +35,11 @@
 //!
 //! A clean [`verify_append_only`] result therefore says that entries whose
 //! content hashes and signatures were checked at construction link up, in
-//! order, with no gap, repeat or time regression.
+//! order, with no gap, repeat or time regression. An [`AppendOnlyProof`]
+//! over those entries also names the `(node_id, pod_uid)` stream each
+//! verified receipt carried. That name comes from the signed receipt body,
+//! not from the caller of [`proof_from_evidence`]. Entries that do not all
+//! name the same stream do not produce a proof.
 //!
 //! Three things a clean result still does not show:
 //!
@@ -57,6 +62,7 @@
 //!   [`IntegrityViolation`]; the verifier never silently skips a check.
 
 use serde::{Deserialize, Serialize};
+use tatarus_core::{PodUid, SpiffeId};
 
 /// An untrusted projection of a log entry: only the fields needed for
 /// structural linkage checks.
@@ -89,7 +95,10 @@ pub struct AuditEntry {
 ///
 /// ```compile_fail
 /// use tatarus_audit_ledger::integrity::VerifiedEntry;
+/// use tatarus_core::SpiffeId;
 /// let _entry = VerifiedEntry {
+///     node_id: SpiffeId::parse("spiffe://example.org/ns/tatarus/sa/gateway").unwrap(),
+///     pod_uid: None::<tatarus_core::PodUid>,
 ///     sequence: 1,
 ///     timestamp_ms: 0,
 ///     entry_hash: [0u8; 32],
@@ -112,13 +121,20 @@ pub struct AuditEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedEntry {
     entry: AuditEntry,
+    /// Workload the verified receipt named.
+    node_id: SpiffeId,
+    /// Pod instance the verified receipt named, when the receipt bound one.
+    pod_uid: Option<PodUid>,
 }
 
 impl VerifiedEntry {
-    /// Sealed constructor: callers in this crate must have verified the
-    /// receipt's signature and recomputed its hashes first (see
+    /// Sealed constructor. `node_id` and `pod_uid` are the instance the
+    /// verified receipt body named. Callers in this crate must have checked
+    /// the receipt's signature and recomputed its hashes first (see
     /// `AuditLedger::verify_receipt_entry`).
     pub(crate) const fn from_verified_parts(
+        node_id: SpiffeId,
+        pod_uid: Option<PodUid>,
         sequence: u64,
         timestamp_ms: i64,
         entry_hash: [u8; 32],
@@ -131,7 +147,24 @@ impl VerifiedEntry {
                 entry_hash,
                 prev_hash,
             },
+            node_id,
+            pod_uid,
         }
+    }
+
+    /// Workload the verified receipt named.
+    ///
+    /// Sequence numbers are comparable only inside one `(node_id, pod_uid)`
+    /// stream.
+    #[must_use]
+    pub const fn node_id(&self) -> &SpiffeId {
+        &self.node_id
+    }
+
+    /// Pod instance the verified receipt named, when the receipt bound one.
+    #[must_use]
+    pub const fn pod_uid(&self) -> Option<&PodUid> {
+        self.pod_uid.as_ref()
     }
 
     /// 1-based sequence number within the replica's chain.
@@ -223,18 +256,31 @@ impl TamperEvidence {
     }
 }
 
-/// A certificate that a contiguous range of [`VerifiedEntry`] values passed
-/// all integrity checks.
+/// A certificate that a contiguous range of [`VerifiedEntry`] values for
+/// one replica stream passed all integrity checks.
+///
+/// The stream is the `(node_id, pod_uid)` each verified receipt named.
+/// [`proof_from_evidence`] copies it from those entries and returns nothing
+/// when they do not all name the same stream, so the certificate cannot be
+/// moved onto another node by whoever holds the entries. Sequence numbers
+/// and hashes are meaningful only inside that stream.
+///
+/// The proof still does not show that the range is the whole log. Entries
+/// removed from the tail, or a range that does not start at sequence 1,
+/// can certify cleanly for the stream they do cover. A serialised proof
+/// read back from storage is a claim, not a proof.
 ///
 /// Fields are private, there is no public constructor, and the type does
 /// not deserialise: the only way to obtain one is [`proof_from_evidence`]
-/// over entries that verify cleanly. Serialisation is for reporting only;
-/// a serialised proof read back from storage is a claim, not a proof, and
-/// must be re-derived from the receipts.
+/// over entries that verify cleanly and share one stream. Serialisation is
+/// for reporting only; a stored copy must be re-derived from the receipts.
 ///
 /// ```compile_fail
 /// use tatarus_audit_ledger::integrity::AppendOnlyProof;
+/// use tatarus_core::SpiffeId;
 /// let _proof = AppendOnlyProof {
+///     node_id: SpiffeId::parse("spiffe://example.org/ns/tatarus/sa/gateway").unwrap(),
+///     pod_uid: None::<tatarus_core::PodUid>,
 ///     first_sequence: 1,
 ///     last_sequence: 1,
 ///     first_hash: [0u8; 32],
@@ -249,6 +295,8 @@ impl TamperEvidence {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AppendOnlyProof {
+    node_id: SpiffeId,
+    pod_uid: Option<PodUid>,
     first_sequence: u64,
     last_sequence: u64,
     first_hash: [u8; 32],
@@ -257,6 +305,18 @@ pub struct AppendOnlyProof {
 }
 
 impl AppendOnlyProof {
+    /// Workload the verified entries named.
+    #[must_use]
+    pub const fn node_id(&self) -> &SpiffeId {
+        &self.node_id
+    }
+
+    /// Pod instance the verified entries named, when the receipts bound one.
+    #[must_use]
+    pub const fn pod_uid(&self) -> Option<&PodUid> {
+        self.pod_uid.as_ref()
+    }
+
     /// Sequence number of the first verified entry.
     #[must_use]
     pub const fn first_sequence(&self) -> u64 {
@@ -298,7 +358,9 @@ impl AppendOnlyProof {
 ///
 /// Returns [`TamperEvidence`] with all violations found (empty if clean).
 /// Use [`proof_from_evidence`] to turn clean evidence over the same
-/// entries into an [`AppendOnlyProof`].
+/// entries into an [`AppendOnlyProof`]. This check does not look at which
+/// stream an entry belongs to. The proof is withheld when the entries do
+/// not all name one `(node_id, pod_uid)`.
 pub fn verify_append_only(entries: &[VerifiedEntry]) -> TamperEvidence {
     check_linkage(entries, VerifiedEntry::as_audit_entry)
 }
@@ -395,10 +457,12 @@ fn check_linkage<T>(entries: &[T], project: impl Fn(&T) -> &AuditEntry) -> Tampe
 /// The entries are verified again here and the result must equal `evidence`.
 /// The evidence is therefore bound to the entries: clean evidence taken from
 /// another range, or from no entries at all, does not certify a chain that
-/// would not pass on its own.
+/// would not pass on its own. Every entry must also name the same
+/// `(node_id, pod_uid)` stream. The proof records that stream; it does not
+/// take a stream from the caller.
 ///
-/// Returns `None` if `entries` is empty, does not verify cleanly, or is not
-/// the range `evidence` describes.
+/// Returns `None` if `entries` is empty, does not verify cleanly, is not
+/// the range `evidence` describes, or the entries name more than one stream.
 #[must_use]
 pub fn proof_from_evidence(
     evidence: &TamperEvidence,
@@ -413,7 +477,17 @@ pub fn proof_from_evidence(
     }
     let first = entries.first()?;
     let last = entries.last()?;
+    let node_id = first.node_id();
+    let pod_uid = first.pod_uid();
+    if entries
+        .iter()
+        .any(|entry| entry.node_id() != node_id || entry.pod_uid() != pod_uid)
+    {
+        return None;
+    }
     Some(AppendOnlyProof {
+        node_id: node_id.clone(),
+        pod_uid: pod_uid.cloned(),
         first_sequence: first.sequence(),
         last_sequence: last.sequence(),
         first_hash: first.entry_hash(),
@@ -576,8 +650,24 @@ impl Default for AirGappedVerifier {
 mod tests {
     use super::*;
 
-    #[allow(clippy::cast_possible_truncation)]
+    fn fixture_node(name: &str) -> SpiffeId {
+        SpiffeId::parse(&format!(
+            "spiffe://prod.tatarus.internal/ns/tatarus-system/sa/{name}"
+        ))
+        .unwrap()
+    }
+
     fn chain(start_seq: u64, count: u64) -> Vec<VerifiedEntry> {
+        chain_on(&fixture_node("gateway-a"), None, start_seq, count)
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn chain_on(
+        node_id: &SpiffeId,
+        pod_uid: Option<&PodUid>,
+        start_seq: u64,
+        count: u64,
+    ) -> Vec<VerifiedEntry> {
         let mut entries = Vec::with_capacity(count as usize);
         let mut prev: Option<[u8; 32]> = None;
         for i in 0..count {
@@ -589,10 +679,30 @@ mod tests {
                 .unwrap_or(i64::MAX)
                 .saturating_add(1)
                 .saturating_mul(1000);
-            entries.push(VerifiedEntry::from_verified_parts(seq, ts, hash, prev));
+            entries.push(VerifiedEntry::from_verified_parts(
+                node_id.clone(),
+                pod_uid.cloned(),
+                seq,
+                ts,
+                hash,
+                prev,
+            ));
             prev = Some(hash);
         }
         entries
+    }
+
+    /// One more entry after `head`, linked by hash, sequence and timestamp,
+    /// keeping the stream identity `next` already carries.
+    fn continue_with(head: &[VerifiedEntry], mut next: VerifiedEntry) -> Vec<VerifiedEntry> {
+        let mut out = head.to_vec();
+        if let Some(prev) = head.last() {
+            next.entry.prev_hash = Some(prev.entry_hash());
+            next.entry.sequence = prev.sequence().saturating_add(1);
+            next.entry.timestamp_ms = prev.timestamp_ms().saturating_add(1000);
+        }
+        out.push(next);
+        out
     }
 
     #[test]
@@ -699,6 +809,31 @@ mod tests {
         assert_eq!(proof.entries_verified(), 5);
         assert_eq!(proof.first_hash(), entries[0].entry_hash());
         assert_eq!(proof.last_hash(), entries[4].entry_hash());
+    }
+
+    #[test]
+    fn proof_records_one_stream_and_refuses_a_mix() {
+        let entries = chain(1, 3);
+        let evidence = verify_append_only(&entries);
+        let proof = proof_from_evidence(&evidence, &entries).unwrap();
+        assert_eq!(proof.node_id(), entries[0].node_id());
+        assert_eq!(proof.pod_uid(), entries[0].pod_uid());
+
+        let other_node = fixture_node("gateway-b");
+        let foreign = chain_on(&other_node, None, 99, 1).pop().expect("one entry");
+        let mixed_node = continue_with(&entries, foreign);
+        let mixed_evidence = verify_append_only(&mixed_node);
+        assert!(mixed_evidence.is_clean());
+        assert!(proof_from_evidence(&mixed_evidence, &mixed_node).is_none());
+
+        let pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000002").unwrap();
+        let other_pod = chain_on(entries[0].node_id(), Some(&pod), 99, 1)
+            .pop()
+            .expect("one entry");
+        let mixed_pod = continue_with(&entries, other_pod);
+        let pod_evidence = verify_append_only(&mixed_pod);
+        assert!(pod_evidence.is_clean());
+        assert!(proof_from_evidence(&pod_evidence, &mixed_pod).is_none());
     }
 
     #[test]

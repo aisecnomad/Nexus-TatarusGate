@@ -11,7 +11,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{AuditTestWorld, T0, sample_receipt_body};
+use common::{AuditTestWorld, T0, default_pod_uid, sample_receipt_body};
 use tatarus_audit_ledger::integrity::{
     AirGappedVerifier, proof_from_evidence, verify_append_only, verify_hash_linkage,
 };
@@ -55,7 +55,7 @@ fn verified_entries_mint_a_proof_and_streaming_agrees() {
     let as_of = T0.plus(Duration::from_secs(60));
 
     // From stored receipts and from re-verifying presented receipts alike.
-    let stored = ledger.verified_entries(&node);
+    let stored = ledger.verified_entries(&node).unwrap();
     let presented: Vec<_> = signed
         .iter()
         .map(|receipt| {
@@ -77,6 +77,8 @@ fn verified_entries_mint_a_proof_and_streaming_agrees() {
     assert_eq!(proof.entries_verified(), 3);
     assert_eq!(proof.first_hash(), stored[0].entry_hash());
     assert_eq!(proof.last_hash(), stored[2].entry_hash());
+    assert_eq!(proof.node_id(), &node);
+    assert_eq!(proof.pod_uid(), Some(&default_pod_uid()));
 
     let mut verifier = AirGappedVerifier::new();
     verifier.verify_batch(&stored);
@@ -122,6 +124,7 @@ fn altered_receipt_with_stale_hash_is_refused_at_construction() {
     // proof.
     let projections: Vec<_> = ledger
         .verified_entries(&node)
+        .unwrap()
         .iter()
         .map(|entry| entry.as_audit_entry().clone())
         .collect();
@@ -149,5 +152,40 @@ fn rewritten_chain_with_recomputed_hashes_but_bad_signatures_is_refused() {
             Err(LedgerError::InvalidSignature(_))
         ));
         prev = Some(link);
+    }
+}
+
+#[test]
+fn sequence_zero_receipt_is_rejected_with_or_without_prev() {
+    let world = AuditTestWorld::new();
+    let (ledger, node, key, _signed) = enrolled_ledger(&world);
+    let as_of = T0.plus(Duration::from_secs(60));
+
+    // `SignedReceipt::sign` already refuses seq 0. A hand-built canonical
+    // payload signed by the enrolled key is the path `verify_receipt_entry`
+    // must close, whether or not a previous hash is attached.
+    for prev_receipt_hash in [None, Some(Sha256Digest::from_bytes([0xAB; 32]))] {
+        let body = sample_receipt_body(&node, 0, T0, None, None);
+        let receipt_hash = body.canonical_hash().unwrap();
+        let payload = ReceiptEnvelopePayload {
+            body,
+            prev_receipt_hash,
+            receipt_hash,
+        };
+        let signed = SignedReceipt {
+            envelope: dsse::sign(
+                payload_type::RECEIPT,
+                &canonical_bytes_of(&payload).unwrap(),
+                &[&key],
+            )
+            .unwrap(),
+        };
+        assert_eq!(
+            ledger.verify_receipt_entry(&signed, &world.roots, as_of),
+            Err(LedgerError::InvalidSequence {
+                expected: 1,
+                got: 0,
+            })
+        );
     }
 }
