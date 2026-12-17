@@ -42,17 +42,32 @@ fi
 
 upstream=https://github.com/agentgateway/agentgateway.git
 fork=https://github.com/aisecnomad/agentgateway.git
-git fetch --quiet --no-tags --no-recurse-submodules "$upstream" "refs/tags/$AGENTGATEWAY_VERSION"
+
+# Anonymous HTTPS fetch from a GitHub-hosted runner asks for a username when
+# checkout has persist-credentials: false. The workflow may set a read-only
+# token for this command only. It is not written into the candidate checkout,
+# and the steps that compile and test that tree do not receive it.
+git_fetch() {
+  if [[ -n ${FORK_FETCH_TOKEN:-} ]]; then
+    local basic
+    basic=$(printf 'x-access-token:%s' "$FORK_FETCH_TOKEN" | base64 -w0)
+    git -c "http.extraheader=AUTHORIZATION: basic ${basic}" "$@"
+  else
+    git "$@"
+  fi
+}
+
+git_fetch fetch --quiet --no-tags --no-recurse-submodules "$upstream" "refs/tags/$AGENTGATEWAY_VERSION"
 base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
 [[ $base == "$AGENTGATEWAY_UPSTREAM_COMMIT" ]] || { echo 'Upstream tag differs from its reviewed commit' >&2; exit 1; }
-git fetch --quiet --no-tags --no-recurse-submodules "$fork" "$AGENTGATEWAY_FORK_COMMIT"
+git_fetch fetch --quiet --no-tags --no-recurse-submodules "$fork" "$AGENTGATEWAY_FORK_COMMIT"
 source_commit=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
 [[ $source_commit == "$AGENTGATEWAY_FORK_COMMIT" ]] || { echo 'Unexpected fork commit' >&2; exit 1; }
 git merge-base --is-ancestor "$base" "$source_commit" || { echo 'Fork is missing the pinned upstream history' >&2; exit 1; }
 
 target=$base
 if [[ $target_tag != "$AGENTGATEWAY_VERSION" ]]; then
-  git fetch --quiet --no-tags --no-recurse-submodules "$upstream" "refs/tags/$target_tag"
+  git_fetch fetch --quiet --no-tags --no-recurse-submodules "$upstream" "refs/tags/$target_tag"
   target=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
   git merge-base --is-ancestor "$base" "$target" || { echo 'Upstream release is on a different history' >&2; exit 1; }
 fi

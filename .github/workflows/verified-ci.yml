@@ -123,6 +123,10 @@ jobs:
       - name: Replay the reviewed fork onto the upstream release
         env:
           MODE: ${{ needs.inventory.outputs.fork_mode }}
+          # Read-only token for the fetch only. The test and lint steps below
+          # do not set it, so the unreviewed upstream tree never sees it
+          # (TG-AUD-095). It is not written into that checkout.
+          FORK_FETCH_TOKEN: ${{ github.token }}
         run: bash tools/ci/agentgateway/rehearse.sh "$RUNNER_TEMP/fork-source" "$MODE"
       - name: Install the reviewed toolchain
         run: rustup toolchain install 1.100.0 --profile minimal --component clippy --no-self-update

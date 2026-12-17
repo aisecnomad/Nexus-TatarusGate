@@ -79,6 +79,17 @@ class ForkRehearsal(unittest.TestCase):
         return subprocess.run(["bash", str(self.tools / "agentgateway" / "rehearse.sh"),
                                str(self.root / "result"), mode], env=self.env, text=True, capture_output=True)
 
+    def test_a_fetch_token_is_not_written_into_the_candidate_checkout(self):
+        token = "not-a-real-token"
+        self.env["FORK_FETCH_TOKEN"] = token
+        result = self.rehearse()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(token, result.stdout)
+        self.assertNotIn(token, result.stderr)
+        config = (self.root / "result" / ".git" / "config").read_text(encoding="utf-8")
+        self.assertNotIn(token, config)
+        self.assertNotIn("extraheader", config)
+
     def test_source_tree_is_replayed_and_both_remote_heads_are_preserved(self):
         fork_head = self.git(self.fork, "rev-parse", "HEAD")
         result = self.rehearse()
