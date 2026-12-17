@@ -349,12 +349,17 @@ async fn start_envoy(dir: &Path, gate: u16, connector_port: u16) -> Envoy {
     let executable = dir.join("envoy");
     fs::copy(&source, &executable).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o500)).unwrap();
+    // The shared template binds an ephemeral loopback port. This harness
+    // needs the fixed address the workload namespace is allowed to open.
     let template = include_str!("token_exchange/live.yaml").replace(
-        "socket_address: {{address: 127.0.0.1, port_value: {listen}}}",
-        "socket_address: {{address: 10.88.1.1, port_value: {listen}}}",
+        "socket_address: {{address: 127.0.0.1, port_value: 0}}",
+        "socket_address: {{address: 10.88.1.1, port_value: 8080}}",
+    );
+    assert!(
+        template.contains("10.88.1.1, port_value: 8080"),
+        "isolated Envoy listener was not pinned to 10.88.1.1:8080"
     );
     let config = template
-        .replacen("{listen}", "8080", 1)
         .replacen("{route}", ROUTE, 1)
         .replacen("{agent}", agent().as_str(), 1)
         .replacen(
