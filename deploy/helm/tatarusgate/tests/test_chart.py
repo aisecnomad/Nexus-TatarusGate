@@ -112,7 +112,12 @@ class Chart(unittest.TestCase):
         updated = pods(render("--is-upgrade", "--set", "gateway.identityRevision=v2"))
         self.assertEqual({r for r in updated if self.pods[r] != updated[r]}, {"envoy", "processor", "connector"})
         for role in ["envoy", "processor"]:
-            self.assertIn(PREFIX + "processor-identity-v2", json.dumps(updated[role]))
+            self.assertIn(PREFIX + "envoy-client-identity-v2", json.dumps(updated[role]))
+        self.assertNotIn(PREFIX + "processor-identity-", json.dumps(updated["envoy"]))
+        self.assertIn(PREFIX + "processor-identity-v2", json.dumps(updated["processor"]))
+        args = updated["processor"]["containers"][0]["args"]
+        self.assertIn("--envoy-client-certificate-chain=/etc/gate/egress.crt", args)
+        self.assertIn("--envoy-client-private-key=/etc/gate/egress.key", args)
 
     def test_container_restrictions_and_references(self):
         self.assertEqual(set(self.pods), ROLES)

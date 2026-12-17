@@ -29,9 +29,9 @@ projected:
           - {key: tls.key, path: tls.key}
           - {key: ca.crt, path: ca.crt}
     {{- end }}
-    {{- if eq $role "envoy" }}
+    {{- if or (eq $role "envoy") (eq $role "processor") }}
     - secret:
-        name: {{ $prefix }}-processor-identity-{{ $identityRevision }}
+        name: {{ $prefix }}-envoy-client-identity-{{ $identityRevision }}
         items:
           - {key: tls.crt, path: egress.crt}
           - {key: tls.key, path: egress.key}

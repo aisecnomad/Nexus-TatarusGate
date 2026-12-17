@@ -678,11 +678,16 @@ mod tests {
         crate::write_new(&receipts, b"[]").unwrap();
         let grants = WalAccess::new().allow_reader(caller.clone());
         let mut peers = Vec::new();
-        let mut ids = BTreeSet::new();
+        let ids: BTreeSet<_> = (0..3)
+            .map(|n| {
+                SpiffeId::parse(&format!("spiffe://audit.test/ns/wal/sa/replica-{n}")).unwrap()
+            })
+            .collect();
+        let document =
+            sign_access_document(1, "audit-deployment", &ids, &grants, &[&administrator]).unwrap();
+        let access = SignedAccess::load(&document, &roots, now).unwrap();
         let mut servers = Vec::new();
-        for n in 0..3 {
-            let id =
-                SpiffeId::parse(&format!("spiffe://audit.test/ns/wal/sa/replica-{n}")).unwrap();
+        for (n, id) in ids.into_iter().enumerate() {
             let issued = ca.issue_workload(&id, None, hour, now).unwrap();
             let identity = tatarus_net::WorkloadIdentity::from_pem(
                 issued.cert_chain_pem().as_bytes(),
@@ -701,7 +706,6 @@ mod tests {
             .unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             peers.push(serde_json::json!({"host":"127.0.0.1", "port":listener.local_addr().unwrap().port(), "identity":id}));
-            ids.insert(id.clone());
             let (store, opened) = WalStore::open(
                 &dir.path().join(format!("wal-{n}")),
                 tatarus_wal::store::default_log_options(),
@@ -710,6 +714,11 @@ mod tests {
             let config = ReplicaConfig {
                 identity: id,
                 access: grants.clone(),
+                access_version: access.version(),
+                access_digest: *access.digest(),
+                access_not_before: access.not_before(),
+                access_not_after: access.not_after(),
+                publication: None,
                 roots: roots.clone(),
                 clock: Arc::new(SystemClock),
                 limits: ServerLimits {
@@ -731,11 +740,7 @@ mod tests {
             servers.push((stop, task));
         }
         let access_file = dir.path().join("access.json");
-        crate::write_new(
-            &access_file,
-            &sign_access_document(1, "audit-deployment", &ids, &grants, &[&administrator]).unwrap(),
-        )
-        .unwrap();
+        crate::write_new(&access_file, &document).unwrap();
         let config = serde_json::json!({
             "identity":{"certificate_chain":cert,"private_key":keyfile,"trust_bundle":bundle,"spiffe_id":caller},
             "trust_roots":root_file,"trust_roots_sha256":sha256(&root_bytes),"access":access_file,
