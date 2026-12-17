@@ -16,6 +16,7 @@ use std::time::Duration;
 use tatarus_core::{BackendName, Clock, OperationId, Reason, Sha256Digest, Subject, UnixMillis};
 use tatarus_crypto::{HmacKey, Secret, constant_time_eq, hmac_sha256_fields};
 use tatarus_dispatch_record::MAX_CALL_WINDOW_CEILING;
+#[cfg(test)]
 use tatarus_pep::PortFailure;
 use tatarus_revocation_state::revocation::Selector;
 use tatarus_vault::{DelegationTokenProof, ReleaseProof};
@@ -86,6 +87,7 @@ pub(crate) fn admission_reason(fault: ReleaseFault) -> Reason {
 /// A revoked subject is a refusal (`Malformed`, which the exchange reports as
 /// 403). An expired proof is a deadline. A used proof, a revocation outage, a
 /// poisoned lock, a full table, or a missing nonce is unavailable.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn exchange_failure(fault: ReleaseFault) -> PortFailure {
     match fault {

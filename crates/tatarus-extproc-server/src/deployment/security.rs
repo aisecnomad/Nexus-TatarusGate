@@ -350,16 +350,15 @@ impl SecurityAdapters {
         })
     }
 
-    /// Wraps `fallback` so configured backends broker credentials, and fails
-    /// closed when the release authority cannot be created.
+    /// Wraps `fallback` so configured backends broker credentials.
     ///
-    /// # Errors
-    /// [`SecurityAdapterError::Deployment`] when the proof key cannot be drawn.
+    /// The release proof is the call's acknowledged intent. This constructor
+    /// does not draw a separate grant key.
     pub fn wrap_exchange<X: ExchangeSource>(
         self,
         fallback: X,
         clock: Arc<dyn Clock>,
-    ) -> Result<ArmedExchange<X>, SecurityAdapterError> {
+    ) -> ArmedExchange<X> {
         let exchange = VaultBrokerExchange::new(
             fallback,
             self.vault_broker,
@@ -367,14 +366,14 @@ impl SecurityAdapters {
             self.vault_routes,
             self.tenant,
             clock,
-        )?;
-        Ok((
+        );
+        (
             exchange,
             self.advisor,
             self.relationship,
             self.spool,
             self.stream,
-        ))
+        )
     }
 }
 

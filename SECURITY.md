@@ -1,6 +1,6 @@
 # Security Policy
 
-> **Pre-Release 1a.** No release has been published. Unsigned engineering images, charts, packages, and binaries are available for isolated evaluation, or build the CLI from source with `cargo run --locked -p tatarusctl`. The Git tags `v0.1.0-rc.1` and `v0.1.0` cover source prereleases only. Release 1a remains unqualified. Check the [Release 1a contract](docs/release-contract.md) for the evidence required before relying on a control.
+> **Pre-Release 1a.** No release artefact has been published: there is no container image, package, Helm chart, or prebuilt binary. The Git tags `v0.1.0-rc.1` and `v0.1.0` mark engineering prereleases of the source tree only (SemVer 0.x, no stability promise) and exercise the provenance workflow; they are not Release 1a and carry no deployment qualification. Build the CLI from source with `cargo run --locked -p tatarusctl`. A documented control is not a shipped control until its acceptance evidence is linked in the [Release 1a contract](docs/release-contract.md).
 
 ---
 

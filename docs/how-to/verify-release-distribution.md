@@ -5,7 +5,7 @@ Use this procedure for the five Linux services covered by the
 record containing digests and build identity. Customers can verify that
 record without access to private deployment reports.
 
-**Only engineering builds are available. Release 1a remains unqualified.** The Git tags `v0.1.0-rc.1` and
+**No release artefact has been published.** The Git tags `v0.1.0-rc.1` and
 `v0.1.0` mark engineering prereleases of the source tree and nothing more. The
 current [provenance workflow](../../.github/workflows/slsa-provenance.yml)
 attests the source archive only. It still needs a protected producer for

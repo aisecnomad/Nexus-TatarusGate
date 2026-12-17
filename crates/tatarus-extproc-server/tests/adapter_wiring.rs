@@ -817,8 +817,7 @@ async fn vault_broker_exchange_injects_short_lived_secret_outbound_only_and_fail
         vault_routes,
         "acme.internal",
         world.clock.clone(),
-    )
-    .expect("vault exchange");
+    );
 
     let deployment = Arc::new(
         world.build_deployment_with(
@@ -959,21 +958,7 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
         vault_routes,
         "acme.internal",
         world.clock.clone(),
-    )
-    .expect("vault exchange");
-    exchange
-        .release_authority()
-        .set_oracle(|_, _| Ok(false))
-        .expect("oracle");
-    exchange
-        .release_authority()
-        .authorize(tatarus_extproc_server::deployment::ReleaseGrant {
-            operation: OperationId::parse("op-00000000-0000-4000-8000-000000000001").unwrap(),
-            subject: Subject::parse("usr_0123456789abcdef").unwrap(),
-            backend: backend_name.clone(),
-            request_digest: Sha256Digest::from_bytes([7; 32]),
-        })
-        .expect("grant");
+    );
     let slot = FactsSlot::new();
     let mut port = exchange.port(CallExchange {
         trust: &trust,
@@ -1023,8 +1008,11 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
         "external vault port must never be called for write effects"
     );
 
-    // An authorized grant alone cannot release a credential. This port has
-    // no WAL-acknowledged intent, even when the effect is read-only.
+    // A read with the same binding is refused too while the slot holds no
+    // acknowledged intent for the operation: the proof the broker is shown
+    // is the call's own intent, never a value the port makes up (`VH1`).
+    // `vault_broker_exchange_injects_short_lived_secret_outbound_only_and_fails_closed`
+    // is the positive path, through the real Gate 5 deposit and WAL.
     let read_target = Target {
         audience: Some(audience.clone()),
         kind: TargetKind::Tool,
@@ -1046,54 +1034,12 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
         trace_id: &trace_id,
     };
     assert!(
-        exchange
-            .release_authority()
-            .proof_status(&op, world.clock.now())
-            .is_ok()
+        matches!(port.exchange(&read_req), Err(PortFailure::Malformed)),
+        "a read without an acknowledged intent must fail closed"
     );
-    assert!(matches!(
-        port.exchange(&read_req),
-        Err(PortFailure::Malformed)
-    ));
-    assert_eq!(vault_calls.load(Ordering::SeqCst), 0);
-
-    let forged = OperationId::parse("op-00000000-0000-4000-8000-000000000002").unwrap();
-    exchange
-        .release_authority()
-        .authorize(tatarus_extproc_server::deployment::ReleaseGrant {
-            operation: forged.clone(),
-            subject: Subject::parse("usr_0123456789abcdef").unwrap(),
-            backend: backend_name.clone(),
-            request_digest: digest,
-        })
-        .expect("second grant");
-    exchange
-        .release_authority()
-        .revoke(&forged)
-        .expect("revoke");
-    assert!(matches!(
-        exchange
-            .release_authority()
-            .proof_status(&forged, world.clock.now()),
-        Err(tatarus_extproc_server::deployment::ReleaseFault::Revoked)
-    ));
-    let revoked_req = TokenExchangeRequest {
-        operation: &forged,
-        request_digest: &digest,
-        policy_version: digest,
-        registry_version: 1,
-        target: &read_target,
-        audience: &audience,
-        caller: None,
-        subject_token: None,
-        token: Some(&token_facts),
-        sender_cnf_thumbprint: &cnf,
-        hops_left: 1,
-        trace_id: &trace_id,
-    };
-    assert!(
-        port.exchange(&revoked_req).is_err(),
-        "a revoked operation id must not release a credential"
+    assert_eq!(
+        vault_calls.load(Ordering::SeqCst),
+        0,
+        "no release proof, no vault call"
     );
-    assert_eq!(vault_calls.load(Ordering::SeqCst), 0);
 }
