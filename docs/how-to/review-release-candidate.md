@@ -23,33 +23,49 @@ Python 3.12 and the [pinned dependencies](../../tools/ci/requirements-traceabili
 Use a fresh private directory outside the clone for `OUT` at every step.
 The Linux verifier also needs Git and OpenSSH with SSH signature support.
 
-Each builder builds from its own clean checkout of the requested commit.
-Use the reviewed toolchain and dependency cache, the same absolute paths,
-target, OS and linker, and a fresh target directory. Record the build
-environment and check out the source before entering the isolated builder.
-No signing service should execute candidate code.
+Each builder builds from its own clean checkout of the requested commit,
+including no untracked or ignored files. Use the reviewed toolchain and
+dependency cache, the same absolute paths, target, OS and linker. Set
+`CARGO_HOME` to an absolute path containing the preloaded, reviewed cache;
+keep its configuration under the builder operator's control. Choose a
+nonexistent directory outside the checkout as `BUILDER_OUT`. Record the
+build environment and check out the source before entering the isolated
+builder. No signing service should execute candidate code.
 
 ```sh
-set -eu
-umask 077
-test "$(git rev-parse HEAD)" = "$COMMIT"
-test -z "$(git status --porcelain --untracked-files=all)"
-export CARGO_TARGET_DIR="$OUT/target"
-export SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$COMMIT")"
-cargo build --release --frozen -p tatarus-connector -p tatarus-extproc-server \
-  -p tatarus-tokend -p tatarus-wald -p tatarusctl
-mkdir "$OUT/binaries"
-for service in tatarus-connector tatarus-extproc-server tatarus-tokend tatarus-wald tatarusctl
-do
-  install -m 0755 "$CARGO_TARGET_DIR/release/$service" "$OUT/binaries/$service"
-done
+python3 -I -B "$POLICY/tools/traceability/build_candidate.py" \
+  --tag "$TAG" --commit "$COMMIT" --output "$BUILDER_OUT"
+BINARIES="$BUILDER_OUT/candidate/binaries"
 ```
 
-Stage only these five outputs, including `tatarusctl` for the revocation
-feed. The verifier reads regular files of at most 1 GiB each. Preserve
-outputs in immutable storage. Reproducibility is an observation on an
-actual build pair. Different build IDs or a one-byte difference stop the
+This is the same per-service recipe used for the [distribution inventories](verify-release-distribution.md#prepare-unsigned-inventories-in-the-builder).
+It requires the installed pinned native Linux amd64 toolchain, performs
+only frozen offline Cargo builds, and records the source timestamp, compiler
+versions, five executable digests and unsigned inventory digests. It never
+installs a toolchain or dependencies. Cargo's offline mode does not sandbox
+build scripts: the isolated builder must separately deny network access and
+hold no signing credentials.
+
+The completed `candidate` directory appears only after all five services,
+their inventory subjects and the unchanged checkout pass. A failed attempt
+retains private captures and target directories for diagnosis, removes the
+partial candidate and refuses to reuse the output directory. Keep captures
+private because they include local paths. The `build.json` status is always
+`unsigned-unqualified`; the inventories still need completion and review.
+No acceptance claim changes.
+
+Stage only the five outputs in `BINARIES`, including `tatarusctl` for the
+revocation feed. The verifier reads regular files of at most 1 GiB each.
+Preserve outputs in immutable storage. Reproducibility is an observation on
+an actual build pair. Different build IDs or a one-byte difference stop the
 comparison. Retain both builds and investigate mismatches.
+
+For an engineering build of a committed branch, omit `--tag`. That mode
+still requires clean exact source and the canonical origin, but deliberately
+does not require a commit on `main`. It creates no tag and emits a distinct
+engineering inventory without a release tag. It cannot satisfy the tagged
+release, independent-review or distribution verifiers. Use it for testing
+the recipe before starting release qualification.
 
 ## Rebuild and review
 
