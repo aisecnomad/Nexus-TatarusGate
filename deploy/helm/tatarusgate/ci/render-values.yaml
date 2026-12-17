@@ -1,0 +1,4 @@
+# Offline lint and template fixture only. These are intentionally unusable references.
+images:
+  services: registry.invalid/render-only/tatarusgate@sha256:1111111111111111111111111111111111111111111111111111111111111111
+trustRootsSha256: "2222222222222222222222222222222222222222222222222222222222222222"

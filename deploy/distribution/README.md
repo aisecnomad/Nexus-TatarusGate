@@ -1,0 +1,59 @@
+# Pre-Release 1a engineering distribution
+
+Version `0.1.0-pre.1a.1` builds for Linux amd64. The Actions job produces an engineering download for its exact Git revision. The bundle carries SHA-256 checksums, the OCI manifest digest, Cargo dependency notices, and build metadata. Protected publication and independent qualification have separate evidence requirements. [Engineering workflow](../../.github/workflows/engineering-distribution.yml) · [Release verification](../../docs/how-to/verify-release-distribution.md) · [Results by contract claim](../../docs/how-to/pre-release-1a-claims.md)
+
+| Download | Contents |
+| --- | --- |
+| `tatarusgate-0.1.0-pre.1a.1-linux-amd64.oci.tar` | Debian 13 slim image containing the five executables, Cedar floor source and license notices. The default command displays CLI help. |
+| `tatarusgate-0.1.0-pre.1a.1.tgz` | Helm chart for stock Envoy, the processing server, Token Service, revocation service, three receipt WAL replicas, and the connector with its records backend. |
+| `nexus-tatarusgate_0.1.0~pre.1a.1_amd64.deb` | Debian package with binaries in `/usr/bin`, floor under `/usr/share/tatarusgate/policy/`, and notices and build metadata under `/usr/share/doc/nexus-tatarusgate/`. |
+| `nexus-tatarusgate-0.1.0-pre.1a.1-linux-amd64.tar.gz` | Five prebuilt executables with permissions preserved, the floor, the MIT license, third-party notices and `build-info.json`. |
+| `bin/` | The same five binaries individually. The archive preserves executable modes when transferring between machines. |
+
+`tatarusctl` provides operator commands and the revocation service. `tatarus-extproc-server` serves Envoy's external processing API. `tatarus-tokend` handles token exchange. `tatarus-wald` serves a receipt-log replica. `tatarus-connector` runs the first-party connector and its Unix-socket records backend. The package installs files only. Starting services requires commissioned identities, signed inputs and durable volumes. The current standalone processor can serve the enrolled read path. Staging a human-approved write currently requires the trusted host described in the contract. [Helm operator guide](../helm/tatarusgate/README.md) · [Task and approval authority](../../docs/release-contract.md#rc-4-untrusted-content-cannot-grant-authority)
+
+## Build from a clean checkout
+
+Use Linux amd64 with a Debian-family packaging environment, GNU coreutils, Bash, Git, Python 3.11 or newer, a C/C++ toolchain with CMake and Perl, binutils, dpkg-dev, rustup, Docker Engine 25 or newer with Buildx and support for OCI image export, and Helm 4.3.3. Use the repository's pinned Rust toolchain and its standard-library notices. The initial build downloads locked Cargo dependencies, toolchain components and the pinned Debian base. Choose a new output directory outside the checkout. The build verifies the exported files before making them available.
+
+```sh
+rustup show active-toolchain
+rustup component add rust-docs
+bash deploy/distribution/build.sh ../tatarusgate-engineering-1a
+cd ../tatarusgate-engineering-1a
+sha256sum --check --strict SHA256SUMS
+```
+
+`distribution.json` identifies both the binary source and the packaging source. A clean build uses the same commit for both. Compare the manifest for the specific download you use. Linker, system libraries, Docker exporter and Helm packaging can affect checksums across builders. `build-info.json` in the native archive includes runtime dependencies derived from the ELF binaries. Cargo programs may display the workspace crate version `0.1.0`.
+
+## Use the native binaries
+
+After checking the bundle, install the package on a compatible Debian-family host or extract the archive as an unprivileged user.
+
+```sh
+sudo apt install ./nexus-tatarusgate_0.1.0~pre.1a.1_amd64.deb
+tatarusctl --help
+```
+
+```sh
+tar -xzf nexus-tatarusgate-0.1.0-pre.1a.1-linux-amd64.tar.gz
+./nexus-tatarusgate-0.1.0-pre.1a.1-linux-amd64/bin/tatarusctl --help
+```
+
+## Use the image and chart
+
+Docker can load the local archive for inspection and a CLI smoke check. Its repository name is an import reference. The engineering build creates no public registry release.
+
+```sh
+docker load --input tatarusgate-0.1.0-pre.1a.1-linux-amd64.oci.tar
+docker run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+  docker.io/library/tatarusgate:0.1.0-pre.1a.1 --help
+```
+
+For an offline containerd cluster, import the archive into the Kubernetes namespace on every eligible node. Make the chart's pinned stock Envoy image available to those nodes as well. Verify that the CRI resolves the service image by the digest shown in `image-values.yaml`. When using a private registry, set `images.services` to the verified digest reference in that registry.
+
+```sh
+sudo ctr -n k8s.io images import --digests tatarusgate-0.1.0-pre.1a.1-linux-amd64.oci.tar
+```
+
+Follow the chart's operator guide to prepare the nonsecret deployment values, image references, identity Secrets, signed policy envelopes, durable state and first-install bootstrap settings. The floor source in the download supplies the canonical bytes to verify during policy commissioning. It needs a signed envelope for the chosen trust roots before the processor accepts it. The chart supports verification and rollback against retained volumes. [Helm deployment and recovery](../helm/tatarusgate/README.md)

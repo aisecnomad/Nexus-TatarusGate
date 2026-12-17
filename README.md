@@ -20,7 +20,7 @@
 
 ---
 
-> **Status: Pre-Release 1a (in engineering).** No container image, Helm chart, package, or prebuilt binary has been published. Today, **0 of 10** [Release 1a contract](docs/release-contract.md) claims are qualified on a deployed cluster; library tests, `tatarusctl`, the Go controller, and a loopback Python reference gateway run from source. Controls, latency targets, and editions below are **design targets** unless linked to verified code.
+> **Pre-Release 1a is in engineering.** The engineering build produces a Linux amd64 container image, a Helm chart, a Debian package and five prebuilt binaries. The Release 1a acceptance register records **0 of 10 claims qualified on the deployed path**. The verification matrix lists the evidence and remaining test for each claim. [Build and install](deploy/distribution/README.md) · [Engineering verification](docs/how-to/pre-release-1a-claims.md) · [Release contract](docs/release-contract.md)
 
 ---
 

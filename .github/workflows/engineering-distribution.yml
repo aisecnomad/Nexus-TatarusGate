@@ -1,0 +1,96 @@
+name: Engineering distribution
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/engineering-distribution.yml'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'LICENSE'
+      - 'crates/**'
+      - 'deploy/distribution/**'
+      - 'deploy/helm/tatarusgate/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/engineering-distribution.yml'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'LICENSE'
+      - 'crates/**'
+      - 'deploy/distribution/**'
+      - 'deploy/helm/tatarusgate/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engineering-distribution-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build:
+    name: Build the unsigned Linux amd64 distribution
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Debian packaging tools and the pinned Rust toolchain's license texts
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends binutils build-essential cmake dpkg-dev pkg-config
+          rustup component add rust-docs
+          rustc -vV
+          cargo -V
+          test -s "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
+      - name: Install Helm v4.3.3
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/helm-4.3.3"
+          cd "$RUNNER_TEMP/helm-4.3.3"
+          archive=helm-v4.3.3-linux-amd64.tar.gz
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 3 --output "$archive" "https://get.helm.sh/$archive"
+          printf '%s  %s\n' '6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656' "$archive" | sha256sum --check --strict
+          tar -xzf "$archive" linux-amd64/helm
+          test "$(linux-amd64/helm version --template '{{.Version}}')" = v4.3.3
+      - name: Select the Docker image store used for the OCI export
+        run: |
+          set -euo pipefail
+          if [[ $(docker info --format '{{json .DriverStatus}}') == *io.containerd.snapshotter.v1* ]]; then
+            config=/etc/docker/daemon.json
+            if sudo test -f "$config"; then sudo cat "$config"; else echo '{}'; fi > "$RUNNER_TEMP/docker-existing.json"
+            jq '.features["containerd-snapshotter"] = false' "$RUNNER_TEMP/docker-existing.json" > "$RUNNER_TEMP/docker-classic.json"
+            sudo dockerd --validate --config-file "$RUNNER_TEMP/docker-classic.json"
+            sudo install -D -m 0600 "$RUNNER_TEMP/docker-classic.json" "$config"
+            sudo systemctl restart docker
+          fi
+          docker version
+          docker buildx inspect --bootstrap
+          status=$(docker info --format '{{json .DriverStatus}}')
+          [[ $status != *io.containerd.snapshotter.v1* ]]
+      - name: Build and verify all distribution formats
+        env:
+          HELM: ${{ runner.temp }}/helm-4.3.3/linux-amd64/helm
+        run: bash deploy/distribution/build.sh "$RUNNER_TEMP/engineering-distribution"
+      - name: Preserve executable modes in the downloadable artifact
+        run: |
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --format=%ct HEAD)" \
+            -cf "$RUNNER_TEMP/engineering-distribution.tar" -C "$RUNNER_TEMP" engineering-distribution
+      - name: Upload the engineering distribution
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineering-distribution-${{ github.sha }}
+          path: ${{ runner.temp }}/engineering-distribution.tar
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 1

@@ -1,0 +1,51 @@
+# Supply the independently verified service image from your build.
+images:
+  services: registry.invalid/tatarusgate/services@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  envoy: docker.io/envoyproxy/envoy@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb
+imagePullPolicy: IfNotPresent
+trustDomain: tatarus.example
+trustRootsSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+issuer: https://tokens.tatarus.example
+resource: https://records.tatarus.example/mcp
+route: records-v1
+revocationCluster: pilot
+identities:
+  agent: spiffe://tatarus.example/ns/agents/sa/agent
+  gateway: spiffe://tatarus.example/ns/gateway/sa/envoy
+  processor: spiffe://tatarus.example/ns/gateway/sa/processor
+  connector: spiffe://tatarus.example/ns/records/sa/connector
+  tokenService: spiffe://tatarus.example/ns/identity/sa/token-service
+  revocation: spiffe://tatarus.example/ns/identity/sa/revocation
+  wal:
+    - spiffe://tatarus.example/ns/audit/sa/wal-0
+    - spiffe://tatarus.example/ns/audit/sa/wal-1
+    - spiffe://tatarus.example/ns/audit/sa/wal-2
+# Names default to <release>-<role>-identity and <release>-<role>-config.
+identitySecrets: {}
+configMaps: {}
+backendCredentialSecret: ""
+backendSeedConfigMap: ""
+bootstrap:
+  backend: false
+  revocation: false
+storage:
+  size: 1Gi
+  # Empty selects the cluster's default StorageClass.
+  className: ""
+wal:
+  # Three eligible nodes are required. Set tolerations explicitly for a test rig.
+  tolerations: []
+resources:
+  requests: {cpu: 25m, memory: 48Mi}
+  limits: {cpu: "1", memory: 256Mi}
+# No workload can enter the gateway until both selectors are explicitly set.
+# Set selector maps of namespace and pod LABELS; both must match.
+client:
+  namespaceLabels: {}
+  podLabels: {}
+# Optional existing PVC by workload suffix (connector holds only backend state).
+existingClaims: {}
+tokenKeyStoreSecret: ""
+# Change to trigger a rolling replacement after an operator updates staged inputs.
+inputRevision: ""
+forwarderSecret: ""

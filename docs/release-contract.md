@@ -35,6 +35,8 @@ The [acceptance matrix](traceability/acceptance.json) has no deployment candidat
 results. [Check the measured observations](how-to/qualify-release-1a.md) before
 [registering a run](traceability/acceptance.md).
 
+The [engineering distribution](../deploy/distribution/README.md) builds the container, Helm chart, Debian package and Linux binaries for this path. The [engineering verification matrix](how-to/pre-release-1a-claims.md) records the checks run for each claim and the evidence still required.
+
 The [stock Envoy pilot](how-to/qualify-the-read-pilot.md) exercises the processing server, Engine,
 Token Service and first-party connector over loopback. The default route reads a record. With a
 verified task grant, three-party annotation, agent proof and separate approval the embedded
