@@ -39,22 +39,49 @@
 4. Roll back every affected workload to the last known-good release. The
    release process should rehearse rollback on every release (`OPS-088`).
    Rolling back the policy bundle always takes two distinct `policy_signer`
-   people listed in `--trust-roots`, each with their own key file
-   (`--signer-key` and `--cosigner-key`), whether or not a signer was
-   reachable from the compromised pipeline. If either was reachable, replace
-   that signing authority first. Then check that `--trust-roots` still lists
-   two distinct `policy_signer` people who signed `--last-good` and, when
-   `--current` is given, the bad bundle. `tatarusctl policy rollback`
-   verifies both against that file and refuses to sign if the replacement
-   left either with fewer than two.
+   people listed in `--trust-roots`, whether or not a signer was reachable
+   from the compromised pipeline. If either was reachable, replace that
+   signing authority first. Then check that `--trust-roots` still lists two
+   distinct `policy_signer` people who signed `--last-good` and, when
+   `--current` is given, the bad bundle. The commands verify both against
+   that file and refuse to sign if the replacement left either with fewer
+   than two.
+
+   Each signer runs one command, on their own host, with their own key.
+   Neither key leaves its holder. The first signer proposes:
 
    ```bash
-   tatarusctl policy rollback --trust-roots "$TRUST_ROOTS" --trust-roots-digest "$TRUST_ROOTS_SHA256" \
+   tatarusctl policy rollback-propose --trust-roots "$TRUST_ROOTS" --trust-roots-digest "$TRUST_ROOTS_SHA256" \
      --last-good "$LAST_GOOD_BUNDLE" --current "$CURRENT_BUNDLE" \
-     --signer-key "$POLICY_SIGNER_A" --cosigner-key "$POLICY_SIGNER_B" --output "$INCIDENT_DIR/rollback.dsse"
+     --signer-key "$POLICY_SIGNER_A" --output "$INCIDENT_DIR/rollback.proposal"
    ```
 
-   The command writes a new platform bundle with the last-good content,
+   The proposal carries one signature, and no Engine loads it. The first
+   signer sends it to the second. The second signer takes `--last-good` and
+   `--current` from where the fleet gets its bundles, not from the first
+   signer, and co-signs:
+
+   ```bash
+   tatarusctl policy rollback-cosign --trust-roots "$TRUST_ROOTS" --trust-roots-digest "$TRUST_ROOTS_SHA256" \
+     --proposal "$INCIDENT_DIR/rollback.proposal" \
+     --last-good "$LAST_GOOD_BUNDLE" --current "$CURRENT_BUNDLE" \
+     --cosigner-key "$POLICY_SIGNER_B" --output "$INCIDENT_DIR/rollback.dsse"
+   ```
+
+   `rollback-cosign` builds the rollback again from the second signer's own
+   copies, at the proposal's version, runs the same proofs, and signs only if
+   the result is byte for byte the proposal. A proposal built from another
+   bundle, with another rule or another exception, is refused (`the proposal
+   is not the rollback of these bundles`), and so is a second signature by
+   the person who proposed. The second signature therefore means that a
+   second person derived the same rollback, not that they approved a file.
+
+   `tatarusctl policy rollback --signer-key ... --cosigner-key ...` does both
+   halves in one command and needs both private keys readable by one account
+   on one host. That is one point of compromise for a control that is meant
+   to take two. Use it only for a rehearsal with test keys.
+
+   The result is a new platform bundle with the last-good content,
    marked as a rollback, at a version one above the higher of the last-good
    and current bundles. It does not restore the old version number. An
    explicit `--version` must be higher than both. The command refuses a team

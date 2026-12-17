@@ -252,6 +252,105 @@ fn tatarusctl_policy_rollback_resigns_v4_as_v6_and_verify_blocks_downgrade() {
     let v6_json: serde_json::Value = serde_json::from_slice(&out_v6.stdout).unwrap();
     assert_eq!(v6_json["version"], 6);
     assert_eq!(v6_json["is_rollback"], true);
+
+    // 5. The same rollback by two people who each hold only their own key: one proposes, the
+    //    other builds it again from their own copies and co-signs.
+    let proposal_path = dir.path().join("rollback-v7.proposal.json");
+    let v7_path = dir.path().join("bundle-v7-rollback.json");
+    let policy = |args: &[&str]| {
+        Command::new(bin)
+            .arg("policy")
+            .args(args)
+            .args(["--trust-roots", roots_path.to_str().unwrap()])
+            .args(["--trust-roots-digest", &digest_hex])
+            .args(["--as-of-ms", &NOW_MS.to_string()])
+            .output()
+            .unwrap()
+    };
+    let proposed = policy(&[
+        "rollback-propose",
+        "--last-good",
+        v4_path.to_str().unwrap(),
+        "--current",
+        v5_path.to_str().unwrap(),
+        "--version",
+        "7",
+        "--signer-key",
+        alice_path.to_str().unwrap(),
+        "--output",
+        proposal_path.to_str().unwrap(),
+    ]);
+    assert!(
+        proposed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&proposed.stderr)
+    );
+    let proposed_json: serde_json::Value = serde_json::from_slice(&proposed.stdout).unwrap();
+    assert_eq!(proposed_json["version"], 7);
+    assert_eq!(proposed_json["is_rollback"], true);
+    assert_eq!(
+        proposed_json["signers"],
+        serde_json::json!(["person:alice01"])
+    );
+    // A proposal has one signature, and is not a bundle anything accepts.
+    let as_bundle = policy(&["verify", "--bundle", proposal_path.to_str().unwrap()]);
+    assert!(!as_bundle.status.success());
+
+    let cosign = |key: &Path, current: &[&str], output: &Path| {
+        let mut args = vec![
+            "rollback-cosign",
+            "--proposal",
+            proposal_path.to_str().unwrap(),
+            "--last-good",
+            v4_path.to_str().unwrap(),
+            "--cosigner-key",
+            key.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+        ];
+        args.extend_from_slice(current);
+        policy(&args)
+    };
+    let with_current = ["--current", v5_path.to_str().unwrap()];
+    // The proposer is not their own second signer.
+    let by_proposer = cosign(&alice_path, &with_current, &v7_path);
+    assert!(!by_proposer.status.success());
+    assert!(!v7_path.exists());
+    // A co-signer whose inputs give another rollback does not sign the proposal.
+    let other_inputs = cosign(&bob_path, &["--no-current"], &v7_path);
+    assert!(!other_inputs.status.success());
+    assert!(
+        String::from_utf8_lossy(&other_inputs.stderr).contains("not the rollback of these bundles"),
+        "stderr: {}",
+        String::from_utf8_lossy(&other_inputs.stderr)
+    );
+    assert!(!v7_path.exists());
+
+    let cosigned = cosign(&bob_path, &with_current, &v7_path);
+    assert!(
+        cosigned.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cosigned.stderr)
+    );
+    let cosigned_json: serde_json::Value = serde_json::from_slice(&cosigned.stdout).unwrap();
+    assert_eq!(cosigned_json["version"], 7);
+    assert_eq!(
+        cosigned_json["signers"],
+        serde_json::json!(["person:alice01", "person:bob0002"])
+    );
+    let out_v7 = policy(&[
+        "verify",
+        "--bundle",
+        v7_path.to_str().unwrap(),
+        "--version-state",
+        state_path.to_str().unwrap(),
+        "--advance-version-state",
+    ]);
+    assert!(
+        out_v7.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_v7.stderr)
+    );
 }
 
 #[test]

@@ -189,6 +189,13 @@ pub enum BundleSignError {
     /// Attempted to roll back a non-platform bundle or mismatched trust domain.
     #[error("invalid rollback source bundle: {0}")]
     InvalidRollbackSource(&'static str),
+    /// The proposal a co-signer was given is not the rollback their own copies of the last
+    /// good and current bundles give at the proposal's version.
+    #[error(
+        "the proposal is not the rollback of these bundles: build it from the same \
+         --last-good and --current the proposer used, or refuse it"
+    )]
+    RollbackProposalMismatch,
 }
 
 /// Parameters for signing a platform policy bundle.
@@ -420,21 +427,20 @@ pub struct SignedRollback {
     pub floor_exceptions_computed: bool,
 }
 
-/// [`rollback_platform_bundle_with_inventory`], reporting in
-/// [`SignedRollback::floor_exceptions_computed`] whether the co-signed
-/// `floor_exceptions` were computed against `current_envelope`'s floor (`CCA-040`).
+/// The rollback document for `last_good_envelope` over `current_envelope`, proven, and
+/// whether its `floor_exceptions` were computed against the current floor.
 ///
-/// # Errors
-/// Returns [`BundleSignError`] on signature, trust-domain, version, or proof failure.
-pub fn sign_rollback_platform_bundle(
+/// The document is a function of its inputs alone: two people who hold the same bundles,
+/// trust roots and target version build the same bytes. That is what lets a second signer
+/// check a proposal by building it again ([`cosign_rollback_platform_bundle`]).
+fn rollback_document(
     last_good_envelope: &Envelope,
     current_envelope: Option<&Envelope>,
     new_version: Option<BundleVersion>,
     inventory: &TeamInventory,
     roots: &TrustRoots,
-    signers: &[&dyn Signer],
     as_of: UnixMillis,
-) -> Result<SignedRollback, BundleSignError> {
+) -> Result<(PolicyBundleDocument, bool), BundleSignError> {
     let (good_doc, _) = verify_policy_bundle_envelope(last_good_envelope, roots, as_of)?;
     let PolicyBundleKind::Platform {
         floor_cedar,
@@ -510,15 +516,6 @@ pub fn sign_rollback_platform_bundle(
         .iter()
         .map(|t| (t.namespace.clone(), t.cedar.clone()))
         .collect();
-    let distinct_people = count_distinct_policy_signers(roots, signers, as_of);
-    if distinct_people < MIN_PLATFORM_SIGNERS {
-        return Err(BundleSignError::Statement(
-            StatementError::InsufficientSigners {
-                required: MIN_PLATFORM_SIGNERS,
-                found: distinct_people,
-            },
-        ));
-    }
 
     let prev_floor_ref = parsed_current_floor
         .as_ref()
@@ -530,7 +527,10 @@ pub fn sign_rollback_platform_bundle(
     };
 
     // Re-verify confinement, floor monotonicity (against valid `current_envelope` with
-    // two-signer co-signed rollback exceptions), and non-skippable forbid proofs.
+    // two-signer co-signed rollback exceptions), and non-skippable forbid proofs. The proof
+    // is of the document as it will be when it has the two signers it needs: every caller
+    // refuses to return an envelope that fewer than two distinct policy signers signed, and
+    // no Engine loads one.
     prove_platform_bundle(&PlatformProofInput {
         trust_domain: &good_doc.trust_domain,
         version: BundleVersion(target_version),
@@ -539,7 +539,7 @@ pub fn sign_rollback_platform_bundle(
         teams: &team_pairs,
         previous_floor: prev_floor_ref,
         floor_exceptions: effective_exceptions,
-        distinct_signer_count: distinct_people,
+        distinct_signer_count: MIN_PLATFORM_SIGNERS,
         inventory,
         recorded_corpus: &[],
     })?;
@@ -558,6 +558,56 @@ pub fn sign_rollback_platform_bundle(
         },
     };
 
+    Ok((rollback_doc, prev_floor_ref.is_some()))
+}
+
+fn require_two_policy_signers(
+    roots: &TrustRoots,
+    signers: &[&dyn Signer],
+    as_of: UnixMillis,
+) -> Result<(), BundleSignError> {
+    let found = count_distinct_policy_signers(roots, signers, as_of);
+    if found < MIN_PLATFORM_SIGNERS {
+        return Err(BundleSignError::Statement(
+            StatementError::InsufficientSigners {
+                required: MIN_PLATFORM_SIGNERS,
+                found,
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// [`rollback_platform_bundle_with_inventory`], reporting in
+/// [`SignedRollback::floor_exceptions_computed`] whether the co-signed
+/// `floor_exceptions` were computed against `current_envelope`'s floor (`CCA-040`).
+///
+/// Both signers' keys are in this one call, so both are on one host under one account. Two
+/// people who each keep their own key use [`propose_rollback_platform_bundle`] and
+/// [`cosign_rollback_platform_bundle`] instead.
+///
+/// # Errors
+/// Returns [`BundleSignError`] on signature, trust-domain, version, or proof failure.
+pub fn sign_rollback_platform_bundle(
+    last_good_envelope: &Envelope,
+    current_envelope: Option<&Envelope>,
+    new_version: Option<BundleVersion>,
+    inventory: &TeamInventory,
+    roots: &TrustRoots,
+    signers: &[&dyn Signer],
+    as_of: UnixMillis,
+) -> Result<SignedRollback, BundleSignError> {
+    // Before the proofs, as it was: who may sign is the cheaper answer and the clearer one.
+    verify_policy_bundle_envelope(last_good_envelope, roots, as_of)?;
+    require_two_policy_signers(roots, signers, as_of)?;
+    let (rollback_doc, floor_exceptions_computed) = rollback_document(
+        last_good_envelope,
+        current_envelope,
+        new_version,
+        inventory,
+        roots,
+        as_of,
+    )?;
     let (envelope, verified) =
         sign_and_self_verify(&rollback_doc, roots, signers, MIN_PLATFORM_SIGNERS, as_of)?;
 
@@ -565,7 +615,124 @@ pub fn sign_rollback_platform_bundle(
         envelope,
         document: rollback_doc,
         signers: verified.signers().to_vec(),
-        floor_exceptions_computed: prev_floor_ref.is_some(),
+        floor_exceptions_computed,
+    })
+}
+
+/// A rollback one policy signer has proposed and signed, for a second to check and co-sign
+/// ([`cosign_rollback_platform_bundle`]).
+#[derive(Debug)]
+pub struct RollbackProposal {
+    /// The DSSE envelope with the proposer's signature alone. No Engine loads it: a platform
+    /// bundle needs two distinct policy signers.
+    pub envelope: Envelope,
+    /// The rollback document (`is_rollback = true`).
+    pub document: PolicyBundleDocument,
+    /// The proposer.
+    pub signers: Vec<StatementSigner>,
+    /// As [`SignedRollback::floor_exceptions_computed`].
+    pub floor_exceptions_computed: bool,
+}
+
+/// The first half of a rollback by two people who each keep their own key: builds and
+/// proves the rollback document as [`sign_rollback_platform_bundle`] does, and signs it with
+/// `proposer` alone (`POL-139`, `MODE-158`).
+///
+/// # Errors
+/// Returns [`BundleSignError`] when `proposer` is not a policy signer in `roots`, and on
+/// signature, trust-domain, version, or proof failure.
+pub fn propose_rollback_platform_bundle(
+    last_good_envelope: &Envelope,
+    current_envelope: Option<&Envelope>,
+    new_version: Option<BundleVersion>,
+    inventory: &TeamInventory,
+    roots: &TrustRoots,
+    proposer: &dyn Signer,
+    as_of: UnixMillis,
+) -> Result<RollbackProposal, BundleSignError> {
+    let (document, floor_exceptions_computed) = rollback_document(
+        last_good_envelope,
+        current_envelope,
+        new_version,
+        inventory,
+        roots,
+        as_of,
+    )?;
+    let (envelope, verified) = sign_and_self_verify(&document, roots, &[proposer], 1, as_of)?;
+    Ok(RollbackProposal {
+        envelope,
+        document,
+        signers: verified.signers().to_vec(),
+        floor_exceptions_computed,
+    })
+}
+
+/// The second half: checks a proposal and adds `cosigner`'s signature to it.
+///
+/// The co-signer does not sign what the proposer sent. They build the rollback document
+/// again from their own copies of the last good and the current bundle, at the proposal's
+/// version, run the same proofs, and sign only if the bytes are the proposal's bytes. A
+/// proposal that differs in one rule, one team or one exception is refused, so a second
+/// signature means a second person derived the same rollback and not that they approved a
+/// file they were handed.
+///
+/// # Errors
+/// Returns [`BundleSignError::RollbackProposalMismatch`] when the proposal is not the
+/// rollback these inputs give, [`BundleSignError::Statement`] when the proposal is not signed
+/// by a policy signer or `cosigner` is not a second, different one, and the errors of
+/// [`sign_rollback_platform_bundle`] otherwise.
+pub fn cosign_rollback_platform_bundle(
+    proposal: &Envelope,
+    last_good_envelope: &Envelope,
+    current_envelope: Option<&Envelope>,
+    inventory: &TeamInventory,
+    roots: &TrustRoots,
+    cosigner: &dyn Signer,
+    as_of: UnixMillis,
+) -> Result<SignedRollback, BundleSignError> {
+    let (proposed, _): (PolicyBundleDocument, VerifiedStatement) = verify_and_parse(
+        proposal,
+        roots,
+        payload_type::POLICY_BUNDLE,
+        Role::PolicySigner,
+        1,
+        as_of,
+    )?;
+    if !proposed.is_rollback {
+        return Err(BundleSignError::RollbackProposalMismatch);
+    }
+    let (document, floor_exceptions_computed) = rollback_document(
+        last_good_envelope,
+        current_envelope,
+        Some(BundleVersion(proposed.version)),
+        inventory,
+        roots,
+        as_of,
+    )?;
+    let canonical_bytes =
+        canonical_bytes_of(&document).map_err(|e| BundleSignError::Canonical(e.to_string()))?;
+    if canonical_bytes != proposal.payload || document != proposed {
+        return Err(BundleSignError::RollbackProposalMismatch);
+    }
+
+    let added = sign_statement(payload_type::POLICY_BUNDLE, &canonical_bytes, &[cosigner])?;
+    let mut envelope = proposal.clone();
+    envelope.signatures.extend(added.signatures);
+    // Two distinct people, as the trust roots name them: the proposer's key twice, or two
+    // keys of one person, is one signer and is refused here.
+    let (_, verified) = verify_and_parse::<PolicyBundleDocument>(
+        &envelope,
+        roots,
+        payload_type::POLICY_BUNDLE,
+        Role::PolicySigner,
+        MIN_PLATFORM_SIGNERS,
+        as_of,
+    )?;
+    Ok(SignedRollback {
+        envelope,
+        document,
+        signers: verified.signers().to_vec(),
+        floor_exceptions_computed,
     })
 }
 
