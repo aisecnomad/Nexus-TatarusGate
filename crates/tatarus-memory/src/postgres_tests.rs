@@ -1,15 +1,12 @@
 //! PostgreSQL acceptance test with disposable TLS identities and a dedicated database.
 
-#![cfg(unix)]
-#![allow(clippy::unwrap_used)]
-
 #[path = "../../tatarus-approval/tests/common/mod.rs"]
 mod approval_fixture;
-#[path = "postgres/erasure.rs"]
+#[path = "postgres_tests/erasure.rs"]
 mod custody;
 #[path = "../../../tests/support/postgres.rs"]
 mod fixture;
-#[path = "postgres/holds.rs"]
+#[path = "postgres_tests/holds.rs"]
 mod holds;
 
 use approval_fixture::{TestWorld, build_es256_assertion, self_hold};
@@ -22,27 +19,29 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use crate::erasure::{
+    Authorize, Journal, Outcome, Plan, PostgresErasure, Preparation, Selector, Target, erase,
+};
+use crate::postgres::PostgresStore;
+use crate::{
+    Action, Enforcement, EntryKey, Error, Guard, GuardConfig, GuardedMemory, GuardedMemoryConfig,
+    Insert, MemoryConnection, MemoryKeys, MemoryPath, MemoryRoute, Owner, Partition,
+    PartitionTrust, PersonalPromotion, PromotionBinding, Provenance, Record, Session, Source,
+    Store, Unavailable,
+};
 use tatarus_approval::{
     ApprovalSubject, AssertionError, AssertionResponse, Ceremony, CodeMode, ExclusionContext,
     SINGLE_APPROVER_TTL, Ticket, TicketProgress, VerifiedAssertion, verify_assertion,
 };
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{
-    ActionClass, ActionClasses, BackendName, Clock, DataZone, Effect, KeyId, Namespace,
-    OperationId, PersonId, SpiffeId, Subject, SystemClock, TaintFlags, TaintView, ToolName,
-    TrustDomain, Txn, UnixMillis, UserHandle,
+    ActionClass, ActionClasses, BackendName, Clock, DataZone, Effect, KeyId, ManualClock,
+    Namespace, OperationId, PersonId, SpiffeId, Subject, SystemClock, TaintFlags, TaintView,
+    ToolName, TrustDomain, Txn, UnixMillis, UserHandle,
 };
 use tatarus_crypto::{Secret, SigningKey, aead::SealingKey, sha256};
 use tatarus_devpki::DevCa;
 use tatarus_inspection::{DetectorPin, SpotlightingSeed};
-use tatarus_memory::erasure::{
-    Authorize, Journal, Outcome, Plan, PostgresErasure, Preparation, Selector, Target, erase,
-};
-use tatarus_memory::{
-    Action, Enforcement, EntryKey, Error, Guard, GuardConfig, Insert, MemoryKeys, MemoryPath,
-    MemoryRoute, Owner, Partition, PartitionTrust, PersonalPromotion, PostgresStore,
-    PromotionBinding, Provenance, Record, Session, Source, Store, Unavailable,
-};
 use tatarus_net::{ExpectedServer, IdentitySource, WorkloadIdentity, client_config};
 use tokio::net::TcpStream;
 use tokio_postgres::{Config, NoTls, config::SslMode};
@@ -331,6 +330,151 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         bytes
     );
 
+    // Expiry is enforced on the raw store path too, with the guard's own
+    // predicate: at expires_at == now the record is already hidden, and a
+    // not-yet-valid or overlong-scratchpad record is never persisted.
+    let manual = Arc::new(ManualClock::new(SystemClock.now()));
+    let manual_identity = WorkloadIdentity::from_pem(
+        client_cert.cert_chain_pem().as_bytes(),
+        client_cert.private_key_pem().as_bytes(),
+        server_ca.bundle_pem().as_bytes(),
+    )
+    .unwrap();
+    let manual_source = IdentitySource::fixed(manual_identity, manual.clone());
+    let timed = PostgresStore::connect(
+        manual_source,
+        server.clone(),
+        db.address,
+        DATABASE,
+        WRITER,
+        Keys::new(),
+    )
+    .await
+    .unwrap();
+    let expiring_key = EntryKey {
+        id: OperationId::from_random([7; 16]),
+        ..key.clone()
+    };
+    let mut expiring = Record {
+        provenance: Provenance {
+            key: expiring_key.clone(),
+            written_at: manual.now(),
+            expires_at: manual.now().plus(Duration::from_secs(2)),
+            ..record.provenance.clone()
+        },
+        text: record.text.clone(),
+    };
+    assert!(matches!(
+        timed.insert(&expiring).await.unwrap(),
+        Insert::Written
+    ));
+    assert!(timed.get(&expiring_key).await.unwrap().is_some());
+    manual.set(expiring.provenance.expires_at);
+    assert!(
+        timed.get(&expiring_key).await.unwrap().is_none(),
+        "expires_at == now must be indistinguishable from absent"
+    );
+    assert!(timed.insert(&expiring).await.is_err());
+    expiring.provenance.key.id = OperationId::from_random([8; 16]);
+    expiring.provenance.written_at = manual.now().plus(Duration::from_secs(60));
+    expiring.provenance.expires_at = manual.now().plus(Duration::from_secs(120));
+    assert!(timed.insert(&expiring).await.is_err(), "not yet valid");
+    assert!(timed.get(&expiring.provenance.key).await.unwrap().is_none());
+    expiring.provenance.key.id = OperationId::from_random([9; 16]);
+    expiring.provenance.key.partition.trust = PartitionTrust::Scratchpad;
+    expiring.provenance.zone = DataZone::Zone3;
+    expiring.provenance.written_at = manual.now();
+    expiring.provenance.expires_at = manual.now().plus(Duration::from_secs(8 * 86_400));
+    assert!(
+        timed.insert(&expiring).await.is_err(),
+        "overlong scratchpad"
+    );
+    assert!(timed.get(&expiring.provenance.key).await.unwrap().is_none());
+    drop(timed);
+
+    // The public facade owns the store and exposes only guard operations:
+    // a scoped write/read round-trips, another subject is refused.
+    let facade = GuardedMemory::connect(
+        MemoryConnection {
+            source: source.clone(),
+            server: server.clone(),
+            address: db.address,
+            database: DATABASE,
+            role: WRITER,
+        },
+        Keys::new(),
+        TestPolicy::default(),
+        Arc::new(SystemClock),
+        GuardedMemoryConfig {
+            detector: DetectorPin::new("detectors", "1", "norm-v1", 5_000, 8_000).unwrap(),
+            policy_digest: sha256(b"test policy"),
+            curated_lifetime: ttl,
+            compliance_list: None,
+        },
+    )
+    .await
+    .unwrap();
+    let facade_key = EntryKey {
+        id: OperationId::from_random([10; 16]),
+        ..key.clone()
+    };
+    let facade_groups = BTreeSet::new();
+    let facade_spotlight = SpotlightingSeed::from_secret(&Secret::new(&[8; 32]));
+    let facade_actor = SpiffeId::parse("spiffe://memory.test/ns/finance/sa/agent").unwrap();
+    let facade_tree = Txn::from_random([11; 16]);
+    let facade_session = Session {
+        tenant: &facade_key.partition.tenant,
+        route: MemoryRoute {
+            mode: tatarus_core::EnforcementMode::Gateway,
+            path: MemoryPath::Remote,
+            store: &facade_key.partition.store,
+        },
+        domain: &facade_key.partition.domain,
+        subject: &record.provenance.writer,
+        groups: &facade_groups,
+        actor: &facade_actor,
+        tree: &facade_tree,
+        taint: TaintView::Known(TaintFlags::CLEAN),
+        sensitive_route: false,
+        sensitive_memory_enabled: false,
+        automatic_read: false,
+        spotlight: &facade_spotlight,
+        turn: 1,
+    };
+    facade
+        .write(
+            &facade_session,
+            facade_key.clone(),
+            Source {
+                tool: ToolName::parse("remember").unwrap(),
+                model: None,
+                zone: DataZone::Zone2,
+                agent_output: false,
+            },
+            bytes,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        facade
+            .read(&facade_session, &facade_key)
+            .await
+            .unwrap()
+            .text
+            .as_str(),
+        bytes
+    );
+    let stranger = Subject::User(UserHandle::from_bytes([12; 8]));
+    let stranger_session = Session {
+        subject: &stranger,
+        ..facade_session
+    };
+    assert!(matches!(
+        facade.read(&stranger_session, &facade_key).await,
+        Err(Error::Hidden)
+    ));
+    drop(facade);
+
     let corrupted_address = sha256(&canonical_bytes_of(&key).unwrap()).to_hex();
     db.sql(DATABASE, &format!(
         "UPDATE tatarus_memory.entry SET ciphertext = set_byte(ciphertext, 0, get_byte(ciphertext, 0) # 1)
@@ -387,7 +531,7 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         guard
             .read_search(&session, std::slice::from_ref(&key))
             .await,
-        Err(tatarus_memory::Error::Unavailable(_))
+        Err(crate::Error::Unavailable(_))
     ));
 
     db.sql(DATABASE, &format!(
@@ -475,8 +619,8 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
             "SELECT count(*) FROM tatarus_memory.entry WHERE ciphertext IS NOT NULL"
         )
         .trim(),
-        "2",
-        "the late legal hold must preserve both intact ciphertexts"
+        "4",
+        "the late legal hold must preserve the intact, expiry, facade and later write ciphertexts"
     );
     holds::complete_lift(&db, &owner, 3);
     assert_eq!(
@@ -491,7 +635,8 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         .trim(),
         "0"
     );
-    record.provenance.key.id = OperationId::from_random([10; 16]);
+    // A fresh ID distinguishes partition erasure from a duplicate-key refusal.
+    record.provenance.key.id = OperationId::from_random([13; 16]);
     assert!(writer.insert(&record).await.is_err());
 
     assert_eq!(
@@ -726,7 +871,7 @@ async fn check_personal_promotion(
         .await
         .unwrap();
     let allow_notes = |_: &Session<'_>, key: &EntryKey, _: Action| Ok(key.partition.store == store);
-    let policy = tatarus_memory::LiveEnforcement::new(authority, scope.clone(), &allow_notes);
+    let policy = crate::LiveEnforcement::new(authority, scope.clone(), &allow_notes);
     let guard = Guard::new(
         writer,
         &policy,
@@ -851,7 +996,7 @@ async fn check_personal_promotion(
         minimum: i64::MAX,
         ..scope.clone()
     };
-    let stale = tatarus_memory::LiveEnforcement::new(authority, stale_scope, &allow_notes);
+    let stale = crate::LiveEnforcement::new(authority, stale_scope, &allow_notes);
     let fenced = Guard::new(
         writer,
         &stale,
@@ -1135,7 +1280,7 @@ async fn check_personal_promotion(
         .open(tenant.clone(), other_tree, now.plus(ttl))
         .await
         .unwrap();
-    let fresh = tatarus_memory::LiveEnforcement::new(authority, pristine.clone(), &allow_notes);
+    let fresh = crate::LiveEnforcement::new(authority, pristine.clone(), &allow_notes);
     let reader = Guard::new(
         writer,
         &fresh,
@@ -1298,10 +1443,10 @@ async fn check_team_promotion(
     authority: &tatarus_state_store::live_taint::Authority,
     proposal: Proposal,
 ) {
+    use crate::LiveEnforcement;
     use approval_fixture::group_hold;
     use tatarus_approval::ApproverCount;
     use tatarus_core::GroupName;
-    use tatarus_memory::LiveEnforcement;
     use tatarus_registry::RotaSchedule;
 
     let mut world = TestWorld::new();

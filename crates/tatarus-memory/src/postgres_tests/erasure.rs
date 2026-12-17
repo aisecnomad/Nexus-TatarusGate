@@ -7,13 +7,14 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use tatarus_core::{BackendName, KeyId, OperationId, Sha256Digest, SpiffeId, Subject, UserHandle};
-use tatarus_crypto::{Secret, SignatureAlgorithm, SigningKey, aead::SealingKey, sha256};
-use tatarus_memory::erasure::{
+use crate::erasure::{
     Attempt, AuthorizeCustody, CUSTODY_SCHEMA, CustodyPlan, Error, KeyCustody, Outcome, Plan,
     PostgresErasure, Presence, Provider, Retirement, Selector, Target,
 };
-use tatarus_memory::{EntryKey, Insert, Owner, PostgresStore, Record, Store, Unavailable};
+use crate::postgres::PostgresStore;
+use crate::{EntryKey, Insert, Owner, Record, Store, Unavailable};
+use tatarus_core::{BackendName, KeyId, OperationId, Sha256Digest, SpiffeId, Subject, UserHandle};
+use tatarus_crypto::{Secret, SignatureAlgorithm, SigningKey, aead::SealingKey, sha256};
 use tatarus_net::IdentitySource;
 
 use super::{DATABASE, Database, Keys, WRITER, connect_eraser, holds};

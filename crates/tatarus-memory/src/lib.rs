@@ -4,11 +4,24 @@
 //! taint and processing domain. Request data supplies the text and entry to
 //! access. Partition checks and the policy decision precede any storage call.
 //! The reader records raised taint before any Zone 3 content leaves the guard.
+//!
+//! The PostgreSQL store itself is crate-private: it decrypts without scope,
+//! screening or taint checks, so the only public entry point is
+//! [`GuardedMemory`], which owns it and exposes only guard operations. The
+//! raw store cannot be named, constructed or read from outside this crate:
+//!
+//! ```compile_fail
+//! use tatarus_memory::PostgresStore;
+//! ```
 
 pub mod erasure;
+mod facade;
 mod guard;
 mod live;
 mod postgres;
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod postgres_tests;
 mod promotion;
 
 use std::collections::BTreeSet;
@@ -23,9 +36,10 @@ use tatarus_core::{
 use tatarus_inspection::SpotlightingSeed;
 use zeroize::Zeroizing;
 
+pub use facade::{GuardedMemory, GuardedMemoryConfig, MemoryConnection};
 pub use guard::{Guard, GuardConfig, ReadEntry, ReadResult};
 pub use live::{EntryPolicy, LiveEnforcement};
-pub use postgres::{MemoryKeys, POSTGRES_SCHEMA, PostgresStore};
+pub use postgres::{MemoryKeys, POSTGRES_SCHEMA};
 pub use promotion::{
     PromotionBinding, PromotionCommit, PromotionProvenance, PromotionRequest as PersonalPromotion,
     PromotionRequest,
@@ -234,6 +248,10 @@ pub enum Action {
 pub struct Unavailable;
 
 /// A byte-preserving store with immutable records and atomic key insertion.
+///
+/// This is a trusted port for the guard, not a public read path: an
+/// implementor already holds its own records. The shipped PostgreSQL store
+/// is crate-private and reachable only through [`GuardedMemory`].
 pub trait Store: Sync {
     /// Loads a record from the exact key. Erased keys and unverifiable records
     /// are returned as absent. Dependency failures remain errors.

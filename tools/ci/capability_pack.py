@@ -129,8 +129,8 @@ REQUIRED = (
     )),
     (
         "tatarus-memory",
-        "postgres",
-        "tls_store_persists_encrypted_records_and_preserves_tombstones",
+        None,
+        "postgres_tests::tls_store_persists_encrypted_records_and_preserves_tombstones",
     ),
     (
         "tatarus-governance",
