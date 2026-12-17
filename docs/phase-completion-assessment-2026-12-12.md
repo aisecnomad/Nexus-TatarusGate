@@ -15,7 +15,7 @@ on 2026-12-10 to defer operational qualification while implementation continues.
   evidence, or has measurements where required. Only `tools/traceability/acceptance.py` supplies the
   observed gate counts. Neither percentage establishes operational qualification.
 
-The review used the roadmap, five independent code audits, the traceability register and evidence map,
+The review used the roadmap, five separate AI code audits (separate sessions, not independent reviewers), the traceability register and evidence map,
 workspace tests, CI results, the release contract and open issues and PRs. The audits cited crates, files
 and tests. Reviewers checked the highest-impact audit claims against the source.
 

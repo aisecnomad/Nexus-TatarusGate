@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use tatarus_approval_verifier::wire::TicketIntake;
-use tatarus_core::{ActionClass, Effect, ResourceUri, Sha256Digest, Subject, UserHandle};
+use tatarus_core::{
+    ActionClass, Effect, ResourceUri, ScopeName, Sha256Digest, Subject, UserHandle,
+};
 
 /// One tool of a sink backend. A sink performs no real action whatever it is
 /// asked; the tool here is what the ticket names.
@@ -19,6 +21,8 @@ pub struct SinkTool {
     pub action_class: ActionClass,
     /// The effect the ticket carries.
     pub effect: Effect,
+    /// The scope an approval for this tool authorises minting.
+    pub scope: ScopeName,
 }
 
 /// A registered sink backend: the only kind of target a drill ticket names.

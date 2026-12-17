@@ -40,12 +40,30 @@ fn fresh_replica(authority: &Authority, now: Instant) -> Result<Replica> {
     Ok(replica)
 }
 
+/// Identifiers in the form the authority admits, from the short names the
+/// tests use: a kill names a real identifier of its kind.
+fn hex_of(name: &str, width: usize) -> String {
+    let mut hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+    assert!(
+        hex.len() <= width,
+        "{name} is too long for a test identifier"
+    );
+    while hex.len() < width {
+        hex.push('0');
+    }
+    hex
+}
+
+fn user(name: &str) -> String {
+    format!("usr_{}", hex_of(name, 16))
+}
+
 fn kill_user(value: &str) -> Kill {
     Kill::operator(
         Selector {
             tenant: "finance".into(),
             kind: Kind::User,
-            value: value.into(),
+            value: user(value),
         },
         "operator-1",
         "drill",

@@ -1,7 +1,7 @@
 package jcs_test
 
 // Replay the shared JCS corpus (contracts/jcs/corpus) against the
-// shipping Go canonicaliser. Every implementation runs the same corpus;
+// Go differential verifier. Every implementation runs the same corpus;
 // see corpus/README.md. Both entry points are exercised: ParseStrict's
 // verdict and CanonicalizeJSON's verdict + canonical bytes must agree
 // with the corpus, so a parse-only caller cannot accept what

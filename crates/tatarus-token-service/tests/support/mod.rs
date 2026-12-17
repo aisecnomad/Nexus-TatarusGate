@@ -405,6 +405,7 @@ pub(crate) fn service_root(
 ) -> RootMintRequest {
     RootMintRequest {
         edge_caller: world.edge_spiffe.clone(),
+        edge_pod: None,
         client_id: "edge-web".to_owned(),
         sub: Subject::Service(spiffe("finance", "scheduler")),
         session_started_at: None,

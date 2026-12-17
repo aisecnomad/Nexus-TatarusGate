@@ -315,6 +315,7 @@ impl World {
             RootMintRequest {
                 session: None,
                 edge_caller: self.edge.clone(),
+                edge_pod: None,
                 client_id: "edge-web".to_owned(),
                 sub: Subject::User(UserHandle::from_bytes([0x12; 8])),
                 session_started_at: Some(T0),

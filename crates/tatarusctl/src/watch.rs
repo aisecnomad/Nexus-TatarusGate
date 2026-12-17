@@ -327,11 +327,18 @@ mod tests {
     const TIME: u64 = 1_796_309_511_000;
     const FRESHNESS_SEED: [u8; 32] = [94; 32];
 
-    fn selector(value: &str) -> Selector {
+    /// A transaction selector for a short test name: the authority admits a
+    /// kill that names a real transaction identifier.
+    fn selector(name: &str) -> Selector {
+        let mut hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+        assert!(hex.len() <= 12, "{name} is too long for a test identifier");
+        while hex.len() < 12 {
+            hex.push('0');
+        }
         Selector {
             tenant: "drill".into(),
             kind: Kind::Transaction,
-            value: value.into(),
+            value: format!("del-00000000-0000-4000-8000-{hex}"),
         }
     }
 
@@ -349,8 +356,8 @@ mod tests {
         let freshness = signing_key_from_seed(&FRESHNESS_SEED)?;
         let freshness_pin = freshness.public_key();
         let mut authority = Authority::open(&journal, CLUSTER, key, freshness)?;
-        let revoked = authority.kill(kill("revoked"))?;
-        let target = [selector("protected")];
+        let revoked = authority.kill(kill("killed"))?;
+        let target = [selector("kept")];
         let killed = [revoked.body.payload.selector.clone()];
         let now = Instant::now();
         let mut replica = Replica::new(CLUSTER, public, freshness_pin)?;
@@ -449,7 +456,7 @@ mod tests {
                     CLUSTER,
                     public.clone(),
                     freshness_pin.clone(),
-                    selector("protected"),
+                    selector("kept"),
                     None,
                     false,
                 )?;
@@ -521,7 +528,7 @@ mod tests {
             CLUSTER,
             key.public_key(),
             freshness_pin,
-            selector("protected"),
+            selector("kept"),
             None,
             false,
         )?;
@@ -540,7 +547,7 @@ mod tests {
         )?;
         assert_eq!(watch.check(now).0, Ok(()));
 
-        watch.push.apply_entry(&primary.kill(kill("primary"))?)?;
+        watch.push.apply_entry(&primary.kill(kill("first"))?)?;
         assert_eq!(watch.check(now).0, Err(Block::Unavailable));
         watch
             .push

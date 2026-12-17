@@ -3,6 +3,12 @@
 # second builder and the two-maintainer rule in SECURITY.md, neither of which
 # exists yet.
 #
+# A push runs this workflow only for a final tag, vMAJOR.MINOR.PATCH. A
+# prerelease or build-metadata tag (v0.1.0-rc.1, v0.1.0+build) is not a
+# release: the push filter does not start a run, and a dispatch on such a tag
+# records that with tools/ci/release_tag_class.py instead of failing
+# release_gate.py. The gate itself still accepts only vMAJOR.MINOR.PATCH.
+#
 # The gate is two independent checks of the same attestation, and both must
 # pass: the pinned slsa-verifier release (signature, Rekor entry, source, tag,
 # builder) and tools/ci/release_gate.py (pinned values and release commit).
@@ -17,7 +23,9 @@ name: SLSA provenance
 on:
   workflow_dispatch:
   push:
-    tags: ['v*']
+    # Final semver only. GitHub matches the whole tag: v0.1.0 matches,
+    # v0.1.0-rc.1 and v0.1.0+build.1 do not. See the filter cheat sheet.
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 permissions: {}
 # One run per ref at a time, and a running attestation is never cancelled.
 concurrency:
@@ -73,12 +81,22 @@ jobs:
       # grant here fails the run before it starts. upload-assets is false
       # below, so that job is skipped and never receives the token.
       contents: write # parse-time grant for the generator's upload-assets job; see above
-    # Called by release tag, not by SHA, on purpose: the generator derives the
-    # builder id in the attestation from the ref it is called by, and the SLSA
-    # project documents that any other ref fails or mislabels the build. The
-    # pin is enforced downstream instead: slsa-verifier and release_gate.py
-    # both refuse a builder id other than this tag (tools/ci/release.lock), and
-    # tools/ci/check_action_pins.py allows exactly this form for the builders.
+    # Called by release tag, not by SHA. Scorecard's Pinned-Dependencies check
+    # flags this line. SHA pinning does not verify.
+    #
+    # slsa-github-generator v2.1.0, README section "Referencing SLSA builders
+    # and generators": the reusable workflow MUST be referenced by a tag of the
+    # form @vX.Y.Z so slsa-verifier can verify the trusted builder. A shorter
+    # tag fails the build. A commit SHA also fails, including the commit that
+    # tag v2.1.0 points at (f7dd8c54c2067bafc12ca7a55595d5ee9b75204a): the
+    # generator reports "Invalid ref: <40-hex>. Expected ref of the form
+    # refs/tags/vX.Y.Z". GitHub gives a workflow called by SHA no branch or tag
+    # identity, and a fork's commit is indistinguishable from one on main, so
+    # the verifier trusts the tag (slsa-verifier issue 12). The maintainer
+    # confirmed the exception in slsa-github-generator issue 4440.
+    # tools/ci/check_action_pins.py allows exactly @vX.Y.Z for these builders
+    # and a SHA for every other action. release.lock pins the builder id to
+    # @refs/tags/v2.1.0, which is the ref this call writes into the attestation.
     uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0 # zizmor: ignore[unpinned-uses]
     with:
       base64-subjects: ${{ needs.build.outputs.hashes }}
@@ -169,7 +187,11 @@ jobs:
             --source-tag "$TAG" \
             --builder-id "$BUILDER"
       - name: Gate, second check — every value in tools/ci/release.lock
-        if: github.ref_type == 'tag'
+        # Final tags only. A hyphen or plus is a prerelease or build suffix.
+        # Those tags never reach release_gate.py, which refuses any other form
+        # on purpose. A tag with neither character still has to be
+        # vMAJOR.MINOR.PATCH or this step fails.
+        if: "${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') && !contains(github.ref_name, '+') }}"
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -178,6 +200,13 @@ jobs:
             --provenance "$RUNNER_TEMP/attestation/$PROVENANCE" \
             --artifact "$RUNNER_TEMP/subject/$ARTIFACT" \
             --tag "$TAG" --commit "$GITHUB_SHA"
+      - name: A prerelease tag is not a final release
+        if: "${{ github.ref_type == 'tag' && (contains(github.ref_name, '-') || contains(github.ref_name, '+')) }}"
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 -I tools/ci/release_tag_class.py "$TAG"
       - name: Drill — a dispatched build is not a release
         if: github.ref_type != 'tag'
         env:

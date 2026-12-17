@@ -2,7 +2,7 @@
 """Deterministic generator for the shared JCS conformance corpus.
 
 One corpus, executed by every implementation: Rust `tatarus-canon`, the
-shipping Go `controller/internal/jcs`, the Go oracle `contracts/jcs/go`, the
+Go verifier `controller/internal/jcs`, the Go oracle `contracts/jcs/go`, the
 Python oracle `contracts/jcs/python`, and the TypeScript conformance kernel
 (its declared safe-integer subset, tagged in the data).
 

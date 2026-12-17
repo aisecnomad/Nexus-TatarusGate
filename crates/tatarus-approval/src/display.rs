@@ -285,6 +285,9 @@ pub struct SigningPageView {
     pub tool: SanitizedText,
     /// Target resource URI (`APR-026`).
     pub target: SanitizedText,
+    /// Exact scope set the approval authorises minting, sorted. What the
+    /// approver sees is what may mint (B1).
+    pub scopes: Vec<SanitizedText>,
     /// Sanitized arguments in deterministic UTF-16 canonical member order.
     pub arguments: Vec<ArgumentDisplay>,
     /// Delegation tree taint flags (`APR-027`).
@@ -323,6 +326,8 @@ pub struct IndependentNoticeView {
     pub tool: SanitizedText,
     /// Sanitized target URI.
     pub target: SanitizedText,
+    /// Exact scope set the approval authorises minting, sorted.
+    pub scopes: Vec<SanitizedText>,
     /// Sanitized key argument summaries (`name=canonical_value`).
     pub key_arguments: Vec<SanitizedText>,
     /// Confirmation code for the approver (`Compare` or `Entry`).
@@ -503,12 +508,23 @@ pub fn render_views(
     };
 
     let h_prefixed = ticket.h().to_prefixed();
+    let scopes: Vec<SanitizedText> = subject
+        .scopes
+        .iter()
+        .map(|scope| {
+            track(sanitize_display_text(
+                scope.as_str(),
+                MAX_DISPLAY_FIELD_CHARS,
+            ))
+        })
+        .collect();
     let page = SigningPageView {
         ticket_id: ticket.ticket_id().as_str().to_owned(),
         h_prefixed: h_prefixed.clone(),
         backend,
         tool: tool.clone(),
         target: target.clone(),
+        scopes: scopes.clone(),
         arguments: arg_displays,
         tree_taint: input.tree_taint,
         cumulative_spend: input.cumulative_spend,
@@ -523,6 +539,7 @@ pub fn render_views(
         h_prefixed,
         tool,
         target,
+        scopes,
         key_arguments: notice_args,
         code: notice_code,
         total_truncated_fields: total_notice_truncated,

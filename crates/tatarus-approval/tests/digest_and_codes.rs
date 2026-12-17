@@ -12,8 +12,8 @@ use tatarus_approval::{
 };
 use tatarus_canon::{Limits, Number, Value, parse, to_canonical_bytes};
 use tatarus_core::{
-    ActionClass, ActionClasses, BackendName, Effect, Namespace, ResourceUri, RuleId, SpiffeId,
-    Subject, ToolName, Txn, UnixMillis, UserHandle,
+    ActionClass, ActionClasses, BackendName, Effect, Namespace, ResourceUri, RuleId, ScopeName,
+    SpiffeId, Subject, ToolName, Txn, UnixMillis, UserHandle,
 };
 use tatarus_crypto::{Secret, sha256};
 
@@ -39,7 +39,7 @@ fn approval_digest_h_matches_shared_cross_language_known_answer_vectors() {
     use tatarus_canon::to_canonical_string;
     use tatarus_core::Sha256Digest;
 
-    let raw = include_str!("fixtures/approval_digest_v1.json");
+    let raw = include_str!("fixtures/approval_digest_v2.json");
     let doc: serde_json::Value = serde_json::from_str(raw).expect("valid fixture json");
     let vectors = doc["vectors"].as_array().expect("vectors array");
     assert_eq!(vectors.len(), 2);
@@ -94,6 +94,12 @@ fn approval_digest_h_matches_shared_cross_language_known_answer_vectors() {
                 .iter()
                 .map(|v| RuleId::parse(v.as_str().unwrap()).unwrap())
                 .collect(),
+            scopes: subj["scopes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| ScopeName::parse(v.as_str().unwrap()).unwrap())
+                .collect(),
             ticket_nonce,
             expires_at: UnixMillis(subj["expires_at_ms"].as_i64().unwrap()),
             preview,
@@ -112,11 +118,11 @@ fn approval_digest_h_matches_shared_cross_language_known_answer_vectors() {
     // Hardcoded known-answer literals so a schema rename cannot silently move both sides.
     assert_eq!(
         seen_digests[0],
-        "sha256:37287eb5d0fb42e9cae53e2aaf0bc620ce4632db7263b45e0cbff29ab42d61e4"
+        "sha256:178834780d3919e418848e8c49a2a5771db6b345aacd35dc5008ecc0fa4e204e"
     );
     assert_eq!(
         seen_digests[1],
-        "sha256:0971392da5c8993de531442b59930ef154780d2c453a3dddfbac15b101896c43"
+        "sha256:7855c9786195a6fa3c66ec93b4dbc913fddca17a0b4c8ef5670a83810c3e9459"
     );
 }
 
@@ -438,5 +444,44 @@ proptest! {
         prop_assert_eq!(code.expose().len(), 8);
         prop_assert!(key.verify(&h, code.expose()));
         prop_assert!(!code.expose().chars().any(|c| matches!(c, 'I' | 'L' | 'O' | 'U')));
+    }
+}
+
+#[test]
+fn changing_scopes_changes_h_and_request_key() {
+    let world = TestWorld::new();
+    let subject = world.sample_subject(&["finance::wire_hold"], UnixMillis(1_800_000_900_000));
+    let mut other = subject.clone();
+    other.scopes = BTreeSet::from([ScopeName::parse("ledger:read").unwrap()]);
+    assert_ne!(subject.digest().unwrap(), other.digest().unwrap());
+    assert_ne!(subject.request_key().unwrap(), other.request_key().unwrap());
+    // Duplicate scopes collapse canonically: same set, same H.
+    let mut dup = subject.clone();
+    dup.scopes = ["ledger:transfer", "ledger:transfer"]
+        .iter()
+        .map(|s| ScopeName::parse(s).unwrap())
+        .collect();
+    assert_eq!(subject.digest().unwrap(), dup.digest().unwrap());
+}
+
+#[test]
+fn empty_or_oversized_scope_set_is_invalid() {
+    let world = TestWorld::new();
+    let mut subject = world.sample_subject(&["finance::wire_hold"], UnixMillis(1_800_000_900_000));
+    subject.scopes = BTreeSet::new();
+    assert!(subject.digest().is_err());
+    assert!(subject.request_key().is_err());
+    subject.scopes = (0..33)
+        .map(|i| ScopeName::parse(&format!("scope:{i}")).unwrap())
+        .collect();
+    assert!(subject.digest().is_err());
+    // Control and unicode-confusable scope strings cannot be constructed.
+    for bad in [
+        "ledger:transfer\u{202e}",
+        "ledger:\u{0442}ransfer",
+        "Ledger:Transfer",
+        "ledger: transfer",
+    ] {
+        assert!(ScopeName::parse(bad).is_err(), "{bad:?}");
     }
 }

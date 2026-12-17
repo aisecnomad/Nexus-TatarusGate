@@ -108,8 +108,9 @@ var code=input?input.value.trim():'';
 if(codeMode==='entry'&&!code){say('Type the code from your notice first.');return;}
 var base='/t/'+encodeURIComponent(ticket);
 say('Asking for a challenge…');
-post(base+'/challenge',{rule:rule}).then(function(c){
+post(base+'/challenge',{rule:rule,decision:decision}).then(function(c){
 if(!c.ok){throw new Error('challenge refused ('+(c.body.error||c.status)+')');}
+if(c.body.decision!==decision){throw new Error('challenge refused (decision_mismatch)');}
 return assertion(c).then(function(got){
 var r=got.cred.response;
 var payload={rule:rule,decision:decision,challenge_id:c.body.challenge_id,credential_id:got.cred.id,authenticator_data:bytesToB64u(r.authenticatorData),client_data_json:bytesToB64u(r.clientDataJSON),signature:bytesToB64u(r.signature),spc_used:got.spc};
@@ -231,6 +232,24 @@ fn yes_no(flag: bool) -> &'static str {
     if flag { "yes" } else { "no" }
 }
 
+/// The exact scope set bound into `H` (ADR 0012). Each name is escaped, in the
+/// sorted order the desk stored, so the page shows the set the signature
+/// authorises.
+fn push_scopes(html: &mut String, scopes: &[String]) {
+    html.push_str("<dt>Scopes</dt><dd>");
+    let mut first = true;
+    for scope in scopes {
+        if !first {
+            html.push(' ');
+        }
+        first = false;
+        html.push_str("<code>");
+        html.push_str(&escape(scope));
+        html.push_str("</code>");
+    }
+    html.push_str("</dd>");
+}
+
 /// Renders the signing page for `model`.
 #[must_use]
 pub fn render_page(model: &PageModel) -> String {
@@ -278,7 +297,9 @@ pub fn render_page(model: &PageModel) -> String {
     html.push_str(&escape(&model.backend));
     html.push_str("</code></dd><dt>Target</dt><dd><code>");
     html.push_str(&escape(&model.target));
-    html.push_str("</code></dd><dt>Ticket</dt><dd><code>");
+    html.push_str("</code></dd>");
+    push_scopes(&mut html, &model.scopes);
+    html.push_str("<dt>Ticket</dt><dd><code>");
     html.push_str(&escape(&model.ticket_id));
     html.push_str("</code></dd><dt>Request digest</dt><dd><code>");
     html.push_str(&escape(&model.h));
@@ -488,4 +509,52 @@ pub fn render_enrol_not_found() -> String {
     html.push_str(STYLE);
     html.push_str("</style></head><body><main><h1>No such enrolment session</h1><p>This link does not name an enrolment this service holds. The session may have ended, or the link may be wrong. Nothing here can be enrolled.</p></main></body></html>\n");
     html
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CodeWire, PageModel, PreviewWire, StateWire, render_page};
+    use tatarus_core::TaintFlags;
+
+    fn page(scopes: Vec<String>) -> PageModel {
+        PageModel {
+            ticket_id: "apr-11111111-1111-4111-8111-111111111111".to_owned(),
+            h: "sha256:ab".to_owned(),
+            rp_id: "approve.example".to_owned(),
+            state: StateWire::Pending,
+            backend: "ledger".to_owned(),
+            tool: "transfer_funds".to_owned(),
+            target: "https://mcp.example/ledger".to_owned(),
+            scopes,
+            arguments: Vec::new(),
+            taint: TaintFlags::CLEAN,
+            cumulative_spend: None,
+            preview: PreviewWire::NotApplicable,
+            auditor_finding: None,
+            code: CodeWire::Compare {
+                code: "ABCD2345".to_owned(),
+            },
+            holds: Vec::new(),
+            min_read_ms: 3_000,
+            challenge_ttl_ms: 60_000,
+            sanitized_chars: 0,
+            truncated_fields: 0,
+            payment: None,
+        }
+    }
+
+    #[test]
+    fn the_signing_page_escapes_each_bound_scope() {
+        let hostile = "ledger<script>&\"'";
+        let html = render_page(&page(vec![hostile.to_owned(), "ledger:read".to_owned()]));
+        assert!(html.contains(
+            "<dt>Scopes</dt><dd><code>ledger&lt;script&gt;&amp;&quot;&#39;</code> <code>ledger:read</code></dd>"
+        ));
+        assert!(
+            !html.contains(hostile),
+            "a scope must not be interpolated raw"
+        );
+        let empty = render_page(&page(Vec::new()));
+        assert!(empty.contains("<dt>Scopes</dt><dd></dd>"));
+    }
 }

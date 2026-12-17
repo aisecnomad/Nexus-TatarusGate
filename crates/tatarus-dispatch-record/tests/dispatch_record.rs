@@ -893,6 +893,155 @@ async fn a_key_renewed_for_the_same_pod_closes_a_call_past_the_old_keys_expiry()
     assert!(stored.iter().all(Result::is_ok), "{stored:?}");
 }
 
+/// The log was out of reach for longer than a replica accepts a late
+/// outcome. The record can never be stored, so it must leave the journal, or
+/// it holds its slot for good and enough of them stop every dispatch. What
+/// leaves the journal is kept: it is the only signed evidence of the result.
+#[tokio::test]
+async fn an_outcome_too_old_for_the_log_is_set_aside_and_frees_its_slot() {
+    use tatarus_core::limits::audit::OUTCOME_RECOVERY_HORIZON;
+    use tatarus_wal::outbox::{OutcomeJournal, UNDELIVERABLE_DIR, UNDELIVERABLE_SUFFIX};
+
+    let rig = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outcomes");
+    let writer = rig.pki.signer(&rig.node).writer().clone();
+    let roots = rig.pki.roots.as_ref();
+    let reopen = || OutcomeJournal::open(&path, writer.clone(), roots.clone()).unwrap();
+    let wal = rig.replicas.client(2, GENEROUS);
+    let set_aside = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(path.join(UNDELIVERABLE_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+
+    let journal = reopen();
+    let recorder = rig.recorder.clone().with_outcome_journal(journal.clone());
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+    let (_payload, open) = recorder.dispatch(fwd, facts()).await.unwrap().into_parts();
+    rig.replicas.set_all(Mode::Refuse);
+    let answered = open.answered();
+    let reply = Ok(ResponseReply {
+        tag: echo(answered.tag()),
+        operation: operation(),
+        answer: ResponseAnswer::Release(b"done".to_vec()),
+    });
+    let result = BackendResult {
+        outcome: BackendOutcome::Committed,
+        reference: Some(BackendReference::parse("pay_991").unwrap()),
+    };
+    let (_completion, record) = answered.record(result, reply).await.into_parts();
+    assert!(matches!(record, OutcomeRecord::Unrecorded(_)));
+
+    // Up to the horizon, and for the margin a replica's clock may be behind,
+    // the record is still retried and nothing is set aside.
+    let margin = Duration::from_secs(60);
+    let last_retry = NOW.plus(OUTCOME_RECOVERY_HORIZON + margin);
+    assert_eq!(journal.recover(&wal, last_retry).await.unwrap(), 1);
+    assert_eq!(journal.undeliverable(), 0);
+    assert!(set_aside().is_empty());
+
+    let too_late = last_retry.plus(Duration::from_millis(1));
+    assert_eq!(journal.recover(&wal, too_late).await.unwrap(), 0);
+    assert_eq!(journal.undeliverable(), 1);
+    let files = set_aside();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let name = files[0].file_name().unwrap().to_str().unwrap();
+    assert!(name.ends_with(UNDELIVERABLE_SUFFIX), "{name}");
+    let kept = std::fs::read(&files[0]).unwrap();
+    let text = String::from_utf8(kept).unwrap();
+    assert!(
+        text.contains("\"envelope\"") && text.contains("\"node_chain\""),
+        "{text}"
+    );
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&files[0]), 0o600);
+        assert_eq!(mode(&path.join(UNDELIVERABLE_DIR)), 0o700);
+    }
+
+    // A later pass does not set it aside twice, and the record is never
+    // sent again once the log is back.
+    rig.replicas.set_all(Mode::Ack);
+    assert_eq!(journal.recover(&wal, too_late).await.unwrap(), 0);
+    assert_eq!(journal.undeliverable(), 1);
+    assert!(journal.reserve(&writer).is_some());
+    // One process holds the journal: let go of every handle before reopening.
+    drop(recorder);
+    drop(journal);
+
+    // The slot is free on disk as well, and the count survives a restart.
+    let journal = reopen();
+    assert_eq!(journal.undeliverable(), 1);
+    assert_eq!(journal.recover(&wal, too_late).await.unwrap(), 0);
+    let sorted = rig.replicas.sorted(roots);
+    assert_eq!(sorted.intents.len(), 1);
+    assert!(
+        sorted.outcomes.is_empty(),
+        "the intent stays open for a person to resolve"
+    );
+}
+
+/// The directory of records set aside is full, so the next one stays in the
+/// journal and keeps its slot. An operator archives the files, as the limit
+/// tells them to. The room is back on the next pass, in the same process: a
+/// count taken once at start would keep refusing until a restart, with the
+/// directory empty and the journal filling.
+#[tokio::test]
+async fn archiving_what_was_set_aside_gives_the_room_back_without_a_restart() {
+    use tatarus_core::limits::audit::OUTCOME_RECOVERY_HORIZON;
+    use tatarus_wal::outbox::{
+        MAX_UNDELIVERABLE, OutcomeJournal, UNDELIVERABLE_DIR, UNDELIVERABLE_SUFFIX,
+    };
+
+    let rig = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outcomes");
+    let writer = rig.pki.signer(&rig.node).writer().clone();
+    let roots = rig.pki.roots.as_ref();
+    let wal = rig.replicas.client(2, GENEROUS);
+
+    let journal = OutcomeJournal::open(&path, writer.clone(), roots.clone()).unwrap();
+    let recorder = rig.recorder.clone().with_outcome_journal(journal.clone());
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+    let (_payload, open) = recorder.dispatch(fwd, facts()).await.unwrap().into_parts();
+    rig.replicas.set_all(Mode::Refuse);
+    let answered = open.answered();
+    let reply = Ok(ResponseReply {
+        tag: echo(answered.tag()),
+        operation: operation(),
+        answer: ResponseAnswer::Release(b"done".to_vec()),
+    });
+    let result = BackendResult {
+        outcome: BackendOutcome::Committed,
+        reference: Some(BackendReference::parse("pay_991").unwrap()),
+    };
+    let (_completion, record) = answered.record(result, reply).await.into_parts();
+    assert!(matches!(record, OutcomeRecord::Unrecorded(_)));
+
+    // Earlier passes of this process filled the directory.
+    let aside = path.join(UNDELIVERABLE_DIR);
+    let earlier = |n: usize| aside.join(format!("{n:064x}{UNDELIVERABLE_SUFFIX}"));
+    for n in 0..MAX_UNDELIVERABLE {
+        std::fs::write(earlier(n), b"an earlier record").unwrap();
+    }
+    let too_late = NOW.plus(OUTCOME_RECOVERY_HORIZON + Duration::from_secs(61));
+    assert_eq!(journal.recover(&wal, too_late).await.unwrap(), 1);
+    assert_eq!(journal.undeliverable(), MAX_UNDELIVERABLE);
+
+    // The operator archives them. Nothing restarts.
+    for n in 0..MAX_UNDELIVERABLE {
+        std::fs::remove_file(earlier(n)).unwrap();
+    }
+    assert_eq!(journal.recover(&wal, too_late).await.unwrap(), 0);
+    assert_eq!(journal.undeliverable(), 1);
+    assert_eq!(std::fs::read_dir(&aside).unwrap().count(), 1);
+}
+
 #[tokio::test]
 async fn a_restart_retries_the_signed_outcome_without_repeating_the_effect() {
     use tatarus_wal::outbox::{JournalError, OutcomeJournal};
@@ -931,7 +1080,7 @@ async fn a_restart_retries_the_signed_outcome_without_repeating_the_effect() {
         let (completion, record) = answered.record(result, reply).await.into_parts();
         assert!(matches!(completion, Completion::Deliver(_)));
         assert!(matches!(record, OutcomeRecord::Unrecorded(_)));
-        assert_eq!(journal.recover(&wal).await.unwrap(), 1);
+        assert_eq!(journal.recover(&wal, NOW).await.unwrap(), 1);
         // Drop even the in-memory copy. Only the on-disk journal survives.
     }
 
@@ -943,10 +1092,10 @@ async fn a_restart_retries_the_signed_outcome_without_repeating_the_effect() {
     let journal = reopen();
     assert!(journal.reserve(other.writer()).is_none());
     rig.replicas.set_all(Mode::Ack);
-    assert_eq!(journal.recover(&wal).await.unwrap(), 0);
+    assert_eq!(journal.recover(&wal, NOW).await.unwrap(), 0);
     drop(journal);
     rig.replicas.set_all(Mode::Refuse);
-    assert_eq!(reopen().recover(&wal).await.unwrap(), 0);
+    assert_eq!(reopen().recover(&wal, NOW).await.unwrap(), 0);
 
     let sorted = rig.replicas.sorted(roots);
     assert_eq!(sorted.intents.len(), 1);
@@ -1031,7 +1180,7 @@ async fn restart_closes_a_confirmed_minority_intent_but_creates_no_orphan_on_tot
         assert!(rig.replicas.sorted(roots).outcomes.is_empty());
         rig.replicas.set_all(Mode::Ack);
         let wal = rig.replicas.client(2, GENEROUS);
-        assert_eq!(reopen().recover(&wal).await.unwrap(), 0);
+        assert_eq!(reopen().recover(&wal, NOW).await.unwrap(), 0);
         let sorted = rig.replicas.sorted(roots);
         assert_eq!(sorted.intents.len(), usize::from(minority));
         assert_eq!(sorted.outcomes.len(), usize::from(minority));
@@ -1099,7 +1248,7 @@ async fn a_crash_after_quorum_before_compaction_replays_the_exact_same_digest() 
     rig.clock.advance(Duration::from_secs(60));
     let journal = reopen();
     let before = rig.replicas.appends_attempted();
-    assert_eq!(journal.recover(&wal).await.unwrap(), 0);
+    assert_eq!(journal.recover(&wal, NOW).await.unwrap(), 0);
     assert!(rig.replicas.appends_attempted() > before);
     let only_copy = rig.replicas.verified(roots);
     assert_eq!(only_copy.len(), 2);
@@ -1189,9 +1338,9 @@ async fn bounded_recovery_passes_reach_every_pending_outcome_during_an_outage() 
     // appends cannot contribute to the retry count.
     let retries = common::Replicas::new(vec![Mode::Refuse; 3]);
     let wal = retries.client(2, GENEROUS);
-    assert_eq!(journal.recover(&wal).await.unwrap(), 5);
+    assert_eq!(journal.recover(&wal, NOW).await.unwrap(), 5);
     assert_eq!(retries.attempted_digests().len(), 4);
-    assert_eq!(journal.recover(&wal).await.unwrap(), 5);
+    assert_eq!(journal.recover(&wal, NOW).await.unwrap(), 5);
     assert_eq!(retries.attempted_digests().len(), 5);
 }
 
@@ -1226,7 +1375,7 @@ async fn compaction_failure_stops_admission_but_still_retries_pending_outcomes()
     let wal = rig.replicas.client(2, GENEROUS);
     rig.replicas.set_all(Mode::Ack);
     assert!(matches!(
-        journal.recover(&wal).await,
+        journal.recover(&wal, NOW).await,
         Err(JournalError::Log(_))
     ));
     assert!(journal.reserve(&writer).is_none());

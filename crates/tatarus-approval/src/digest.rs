@@ -1,7 +1,7 @@
 //! Canonical request binding digest `H` (`ADR 0012`, `APR-042..APR-054`).
 //!
 //! Every human approval binds to `H = SHA-256(JCS(subject))` over a fixed-schema
-//! canonical JSON object (`tatarusgate/approval-subject/v1`). The Engine, the
+//! canonical JSON object (`tatarusgate/approval-subject/v2`). The Engine, the
 //! Token Service, and the Token Vault each recompute `H` independently from
 //! their own copy of the inputs and compare in constant time; none accepts
 //! another component's `H` on trust.
@@ -10,23 +10,29 @@ use std::collections::BTreeSet;
 
 use tatarus_canon::{Limits, Number, Object, Value, parse, to_canonical_bytes};
 use tatarus_core::{
-    BackendName, ResourceUri, RuleId, Sha256Digest, SpiffeId, Subject, ToolName, Txn, UnixMillis,
+    BackendName, ResourceUri, RuleId, ScopeName, Sha256Digest, SpiffeId, Subject, ToolName, Txn,
+    UnixMillis,
 };
 use tatarus_crypto::{frame_fields, sha256};
 
 use crate::ApprovalError;
 
 /// Versioned schema tag inside the canonical JSON object hashed by `H`.
-pub const APPROVAL_SUBJECT_SCHEMA: &str = "tatarusgate/approval-subject/v1";
+pub const APPROVAL_SUBJECT_SCHEMA: &str = "tatarusgate/approval-subject/v2";
 
 /// Versioned schema tag for duplicate-suppression request identity (`request_key`).
-pub const REQUEST_KEY_SCHEMA: &str = "tatarusgate/approval-request-key/v1";
+pub const REQUEST_KEY_SCHEMA: &str = "tatarusgate/approval-request-key/v2";
 
 /// Maximum actors permitted in a delegation actor chain inside `H`.
 pub const MAX_ACTOR_CHAIN_LEN: usize = 32;
 
 /// Maximum holding rules permitted on one ticket.
 pub const MAX_HOLDING_RULES: usize = 32;
+
+/// Maximum scopes an approval may bind. Redemption requires the requested
+/// scope set to equal this set exactly (B1); a v1 subject, which bound no
+/// scope, digests differently and is refused, never dual-accepted.
+pub const MAX_SCOPES: usize = 32;
 
 /// Maximum byte length of a policy version identifier or idempotency key in `H`.
 pub const MAX_METADATA_STRING_BYTES: usize = 256;
@@ -113,6 +119,11 @@ pub struct ApprovalSubject {
     pub policy_version: String,
     /// Non-empty set of rule identifiers holding this call for approval.
     pub holding_rules: BTreeSet<RuleId>,
+    /// Exact scope set this approval authorises minting. Bound into `H` and
+    /// `request_key`; redemption refuses any requested set that is not
+    /// exactly this set, so an approval for one scope cannot mint another
+    /// granted scope.
+    pub scopes: BTreeSet<ScopeName>,
     /// Fresh 256-bit ticket nonce chosen when the ticket is registered.
     pub ticket_nonce: [u8; 32],
     /// Ticket expiration timestamp (`UnixMillis`).
@@ -131,6 +142,13 @@ impl ApprovalSubject {
         if self.holding_rules.is_empty() || self.holding_rules.len() > MAX_HOLDING_RULES {
             return Err(ApprovalError::Invalid(
                 "holding_rules must contain between 1 and 32 rules",
+            ));
+        }
+        // `ScopeName` is bounded and control/unicode-confusable-free by
+        // construction (lowercase ASCII charset); only cardinality is checked.
+        if self.scopes.is_empty() || self.scopes.len() > MAX_SCOPES {
+            return Err(ApprovalError::Invalid(
+                "scopes must contain between 1 and 32 scopes",
             ));
         }
         if self.policy_version.is_empty()
@@ -207,6 +225,13 @@ impl ApprovalSubject {
                 .collect(),
         );
         insert(&mut obj, "holding_rules", rules)?;
+        let scopes = Value::Array(
+            self.scopes
+                .iter()
+                .map(|s| Value::from(s.as_str()))
+                .collect(),
+        );
+        insert(&mut obj, "scopes", scopes)?;
         Ok(obj)
     }
 

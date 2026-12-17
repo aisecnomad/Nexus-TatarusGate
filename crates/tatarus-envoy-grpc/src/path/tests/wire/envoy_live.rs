@@ -29,7 +29,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use http_body_util::Full;
 use hyper::client::conn::http1 as client_http1;
@@ -39,6 +39,7 @@ use tatarus_envoy::config::ProcessingMode;
 use tatarus_envoy::{
     EnvoyRuntimeConfig, EnvoyVersion, ExtAuthzConfig, ExtProcConfig, audit_envoy_config,
 };
+use tatarus_net::{ClientError, PeerCredPolicy, UdsClient};
 
 use super::interop::{document, write_identity};
 use super::*;
@@ -110,14 +111,6 @@ fn real_now() -> UnixMillis {
     UnixMillis(i64::try_from(since.as_millis()).unwrap())
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// The last of a log, for a failure message. Envoy logs the headers it was sent, so the log
 /// may hold bytes that are not text: they are shown as replacement characters and not lost.
 fn tail(path: &Path) -> String {
@@ -140,7 +133,6 @@ enum HeaderForm {
 
 /// Where everything is, for the configuration.
 struct Wiring<'a> {
-    listen: u16,
     backend: u16,
     gate: u16,
     dir: &'a Path,
@@ -195,11 +187,17 @@ fn gate_cluster(name: &str, wiring: &Wiring<'_>) -> String {
 /// settings.
 fn envoy_config(wiring: &Wiring<'_>) -> String {
     format!(
-        r#"static_resources:
+        r#"admin:
+  address: {{pipe: {{path: admin.sock, mode: 384}}}}
+  allow_paths:
+    - exact: /ready
+    - exact: "/listeners?format=json"
+static_resources:
   listeners:
     - name: first_party
       address:
-        socket_address: {{address: 127.0.0.1, port_value: {listen}}}
+        socket_address: {{address: 127.0.0.1, port_value: 0}}
+      enable_reuse_port: false
       filter_chains:
         - filters:
             - name: envoy.filters.network.http_connection_manager
@@ -263,7 +261,6 @@ fn envoy_config(wiring: &Wiring<'_>) -> String {
                   address:
                     socket_address: {{address: 127.0.0.1, port_value: {backend}}}
 {authorize}{process}"#,
-        listen = wiring.listen,
         backend = wiring.backend,
         raw = wiring.form == HeaderForm::Raw,
         authorize = gate_cluster("authorize", wiring),
@@ -419,7 +416,7 @@ struct Envoy {
 impl Envoy {
     /// Checks the configuration the way an operator would, then runs it and waits until the
     /// listener answers.
-    async fn start(binary: &Path, dir: &Path, config: &str, listen: u16) -> Self {
+    async fn start(binary: &Path, dir: &Path, config: &str) -> Self {
         let path = dir.join("envoy.yaml");
         fs::write(&path, config).unwrap();
         let checked = Command::new(binary)
@@ -439,6 +436,7 @@ impl Envoy {
         let sink = fs::File::create(&log).unwrap();
         let mut command = Command::new(binary);
         command
+            .current_dir(dir)
             .arg("-c")
             .arg(&path)
             .args(["--disable-hot-restart", "--concurrency", "1"])
@@ -455,20 +453,72 @@ impl Envoy {
             .stderr(sink)
             .spawn()
             .unwrap();
-        let listen: SocketAddr = ([127, 0, 0, 1], listen).into();
-        let mut envoy = Self { child, listen, log };
+        // Acquire ownership before probing so Drop reaps the child even on a failed probe.
+        let mut envoy = Self {
+            child,
+            listen: ([127, 0, 0, 1], 0).into(),
+            log,
+        };
+        let port = envoy.listener_port(dir).await;
+        envoy.listen.set_port(port);
+        envoy
+    }
 
-        let deadline = Instant::now().checked_add(PATIENCE).unwrap();
+    /// A successful TCP connect could belong to another concurrently starting test.
+    /// Ask the child which ephemeral port it owns through its private admin socket.
+    async fn listener_port(&mut self, dir: &Path) -> u16 {
+        let admin = UdsClient::new(
+            dir.join("admin.sock"),
+            PeerCredPolicy::current_process().unwrap(),
+        );
+        let deadline = tokio::time::Instant::now().checked_add(PATIENCE).unwrap();
+        let get = |path: &'static str| {
+            http::Request::get(path)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
         loop {
-            if let Some(status) = envoy.child.try_wait().unwrap() {
-                panic!("Envoy ended at start ({status}):\n{}", tail(&envoy.log));
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("Envoy ended at start ({status}):\n{}", tail(&self.log));
             }
-            if TcpStream::connect(listen).await.is_ok() {
-                return envoy;
+            match admin.send_until(get("/ready"), deadline).await {
+                Ok(reply) if reply.status() == StatusCode::OK => break,
+                Ok(reply) => assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE),
+                Err(ClientError::Connect(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) => {}
+                Err(error) => panic!("Envoy readiness probe failed: {error:?}"),
             }
-            assert!(Instant::now() < deadline, "Envoy never listened");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Envoy never listened"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        let response = admin
+            .send_until(get("/listeners?format=json"), deadline)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = tatarus_net::read_limited_within(response.into_body(), 8192, deadline)
+            .await
+            .unwrap();
+        let listeners: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let [listener] = listeners["listener_statuses"]
+            .as_array()
+            .unwrap()
+            .as_slice()
+        else {
+            panic!("expected one governed listener, got {listeners}");
+        };
+        assert_eq!(listener["name"], "first_party");
+        let socket = &listener["local_address"]["socket_address"];
+        assert_eq!(socket["address"], "127.0.0.1");
+        let port = u16::try_from(socket["port_value"].as_u64().unwrap()).unwrap();
+        assert_ne!(port, 0);
+        port
     }
 }
 
@@ -591,16 +641,14 @@ impl Rig {
             .unwrap();
         write_identity(path, "envoy", &issued);
 
-        let listen = free_port();
         let wiring = Wiring {
-            listen,
             backend: backend.addr.port(),
             gate: server.addr.port(),
             dir: path,
             form,
         };
         let binary = staged_envoy(path);
-        let envoy = Envoy::start(&binary, path, &envoy_config(&wiring), listen).await;
+        let envoy = Envoy::start(&binary, path, &envoy_config(&wiring)).await;
         Self {
             server,
             backend,
@@ -814,12 +862,12 @@ async fn a_call_without_a_body_is_released_by_its_headers_alone() {
     scenario.payload = Vec::new();
     let rig = Rig::start(scenario, BACKEND_BODY).await;
 
-    let reply = rig.send(request("GET", "/mcp", FORGED, b"")).await;
+    let reply = rig.send(request("POST", "/mcp", FORGED, b"")).await;
     assert_delivered(&reply, RELEASED_BODY);
     let seen = rig.backend.take();
     assert_eq!(seen.len(), 1);
     let seen = &seen[0];
-    assert_eq!(seen.method, "GET");
+    assert_eq!(seen.method, "POST");
     assert!(seen.body.is_empty());
     assert_eq!(
         seen.values("authorization"),
@@ -837,9 +885,20 @@ async fn a_call_without_a_body_is_released_by_its_headers_alone() {
             seen.names()
         );
     }
-    let record = rig.server.log.lock().unwrap();
-    assert_eq!(record.engine_bodies, [Vec::<u8>::new()]);
-    assert_eq!(record.order, ["engine", "intent", "exchange", "inspect"]);
+    {
+        let record = rig.server.log.lock().unwrap();
+        assert_eq!(record.engine_bodies, [Vec::<u8>::new()]);
+        assert_eq!(record.order, ["engine", "intent", "exchange", "inspect"]);
+    }
+
+    // The gates decide a body, and Envoy forwards the method as the caller sent it. The same
+    // call as a `GET` is not the call that was decided: it is refused at the Check, and
+    // neither the Engine nor the backend hears of it. This test sent a `GET` until the
+    // server began to refuse one.
+    let reply = rig.send(request("GET", "/mcp", FORGED, b"")).await;
+    assert_refused(&reply, 403, "route_forbidden");
+    nothing_reached_the_backend(&rig);
+    assert_eq!(rig.server.log.lock().unwrap().engine_bodies.len(), 1);
 }
 
 // ---- What is refused ----------------------------------------------------------------------------

@@ -29,6 +29,7 @@ use tatarus_trust::{
     verify_node_chain,
 };
 
+use crate::integrity::VerifiedEntry;
 use crate::merkle::{
     ConsistencyProof, InclusionProof, MerkleError, MerkleTree, verify_consistency_proof,
 };
@@ -1236,6 +1237,42 @@ struct VerifiedStoredReceipt {
     link_hash: Sha256Digest,
 }
 
+/// Projects a verified stored receipt to the sealed integrity entry.
+///
+/// Sequences are 1-based. [`SignedReceipt::sign`] and append both reject
+/// `seq == 0`, and this path must too: a hand-built payload signed by the
+/// enrolled key is otherwise accepted. The zero check comes first.
+/// `(seq == 1) != prev_receipt_hash.is_none()` holds for `seq == 0` only
+/// when `prev` is absent, so a zero sequence that carries a previous hash
+/// would pass it and become a [`VerifiedEntry`]. A non-zero sequence whose
+/// `prev_receipt_hash` presence disagrees with `seq == 1` is a broken link.
+fn verified_entry_of(receipt: &VerifiedStoredReceipt) -> Result<VerifiedEntry, LedgerError> {
+    let body = &receipt.payload.body;
+    if body.seq == 0 {
+        return Err(LedgerError::InvalidSequence {
+            expected: 1,
+            got: 0,
+        });
+    }
+    if (body.seq == 1) != receipt.payload.prev_receipt_hash.is_none() {
+        return Err(LedgerError::BrokenHashChain {
+            node_id: body.node_id.clone(),
+            seq: body.seq,
+        });
+    }
+    Ok(VerifiedEntry::from_verified_parts(
+        body.node_id.clone(),
+        body.pod_uid.clone(),
+        body.seq,
+        body.timestamp.0,
+        *receipt.link_hash.as_bytes(),
+        receipt
+            .payload
+            .prev_receipt_hash
+            .map(|hash| *hash.as_bytes()),
+    ))
+}
+
 #[derive(Debug, Clone)]
 struct NodeLedgerState {
     enrolled_at: UnixMillis,
@@ -1511,6 +1548,77 @@ impl AuditLedger {
         state.receipts.push(parsed);
         state.stream_state = NodeStreamState::Connected;
         Ok((expected_seq, link_hash))
+    }
+
+    /// Verifies one signed receipt against its replica's enrolled audit key
+    /// and projects it to a sealed [`VerifiedEntry`] for offline integrity
+    /// verification ([`crate::integrity`]).
+    ///
+    /// This is the only public construction path for a [`VerifiedEntry`]
+    /// from a receipt that has not been appended: the DSSE signature is
+    /// checked against the enrolled key (historical rotation allowed, as
+    /// for spool recovery), the payload must be byte-for-byte canonical,
+    /// and `receipt_hash` is recomputed from the body and must match, so
+    /// an altered receipt carrying its stale stored hash is refused, as is
+    /// a chain rewritten under an unenrolled key. Sequence contiguity and
+    /// `prev_receipt_hash` linkage across a range are
+    /// [`crate::integrity::verify_append_only`]'s job; this method does
+    /// not append anything and does not consult the stored chain beyond
+    /// enrolment.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError`] if the replica is unenrolled, the signature,
+    /// canonical form, key validity window, or recomputed hash fails, the
+    /// sequence is 0, or `prev_receipt_hash` presence disagrees with
+    /// `seq == 1`.
+    pub fn verify_receipt_entry(
+        &self,
+        signed: &SignedReceipt,
+        roots: &TrustRoots,
+        as_of: UnixMillis,
+    ) -> Result<VerifiedEntry, LedgerError> {
+        let parsed = self.verify_receipt_against_enrolled_instance(
+            signed,
+            roots,
+            as_of,
+            KeyUsageMode::AllowHistoricalRotation,
+        )?;
+        verified_entry_of(&parsed)
+    }
+
+    /// Sealed [`VerifiedEntry`] projections of every receipt stored for
+    /// `instance`, in sequence order.
+    ///
+    /// An unenrolled instance yields an empty vector. A stored receipt that
+    /// cannot be projected is returned as [`Err`]: dropping it would shorten
+    /// the chain and show up later as an unexplained gap.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError`] when a stored receipt has sequence 0 or a
+    /// `prev_receipt_hash` whose presence disagrees with `seq == 1`.
+    pub fn verified_entries_for_instance(
+        &self,
+        instance: &NodeInstanceId,
+    ) -> Result<Vec<VerifiedEntry>, LedgerError> {
+        let Some(state) = self.nodes.get(instance) else {
+            return Ok(Vec::new());
+        };
+        state.receipts.iter().map(verified_entry_of).collect()
+    }
+
+    /// Sealed [`VerifiedEntry`] projections of the stored chain when a
+    /// single replica of `node_id` is enrolled (empty if unenrolled or
+    /// ambiguous; use [`Self::verified_entries_for_instance`] for
+    /// multi-replica workloads).
+    ///
+    /// # Errors
+    /// Returns [`LedgerError`] when a stored receipt cannot be projected.
+    /// An unenrolled or ambiguous `node_id` is an empty vector, not an error.
+    pub fn verified_entries(&self, node_id: &SpiffeId) -> Result<Vec<VerifiedEntry>, LedgerError> {
+        let Ok(inst) = self.resolve_single_instance(node_id) else {
+            return Ok(Vec::new());
+        };
+        self.verified_entries_for_instance(&inst)
     }
 
     fn verify_receipt_against_enrolled_instance(

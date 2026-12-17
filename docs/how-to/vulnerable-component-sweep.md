@@ -50,8 +50,8 @@ unresolved entries as affected until review resolves them (see step 3).
    ASCII letters, digits and `._:/-`, for example `person:7f3a9c`. An email address
    or a name with spaces is refused. `$BACKEND` must be the backend's
    registered name: lowercase letters, digits and inner hyphens, up to 63
-   characters. A kill whose value the Token Service cannot read as a backend
-   name stops every mint.
+   characters. `tatarusctl kill` and the authority refuse a value that is not
+   a backend name.
 
 4. Require a fresh reviewed bill and successful admission for a replacement.
    A new bill cannot cancel the existing persistent revocation. Keep the
