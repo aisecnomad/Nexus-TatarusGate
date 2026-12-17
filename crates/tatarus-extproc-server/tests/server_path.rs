@@ -80,6 +80,18 @@ async fn a_call_is_checked_forwarded_and_its_response_released() {
         ok.headers_to_remove.iter().any(|h| h == "authorization"),
         "the caller's credential is stripped before the backend: {ok:?}"
     );
+    // The gates decided a `POST`. A header that asks a framework to run another
+    // method in its place does not reach the backend.
+    for name in [
+        "x-http-method-override",
+        "x-http-method",
+        "x-method-override",
+    ] {
+        assert!(
+            ok.headers_to_remove.iter().any(|h| h == name),
+            "{name} is not removed"
+        );
+    }
     assert!(!ok.headers_to_remove.iter().any(|h| h == "x-tatarus-call"));
     let tag = tag_of(&response);
     assert_eq!(tag.len(), 32);

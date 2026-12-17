@@ -85,6 +85,16 @@ fn target(high_impact: bool) -> Target {
     }
 }
 
+impl Scenario {
+    fn target(&self) -> Target {
+        let mut target = target(self.high_impact);
+        if self.target_without_audience {
+            target.audience = None;
+        }
+        target
+    }
+}
+
 fn binding() -> ExchangeBinding {
     ExchangeBinding {
         audience: payments_audience(),
@@ -162,6 +172,8 @@ struct Scenario {
     log: Log,
     identity: Result<(), Reason>,
     high_impact: bool,
+    /// Admission names no audience for the route; the binding still does.
+    target_without_audience: bool,
     token: Port<TokenAnswer>,
     admit: Port<AdmissionAnswer>,
     route_rules: RouteRules,
@@ -184,6 +196,7 @@ impl Scenario {
             log: Log::default(),
             identity: Ok(()),
             high_impact: false,
+            target_without_audience: false,
             token: Ok(TokenAnswer::Valid(TokenFacts::new(
                 Txn::from_random([0x22; 16]),
                 Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
@@ -254,7 +267,7 @@ impl Ports<Vec<u8>> for Gates {
                 policy_version: tatarus_crypto::sha256(b"policy"),
                 registry_version: 7,
                 operation: OperationId::from_random([0x33; 16]),
-                target: target(self.scenario.high_impact),
+                target: self.scenario.target(),
                 payload: self.scenario.payload.clone(),
             }),
             EngineScript::Deny(refusal) => EngineAnswer::Refuse(refusal.clone()),
@@ -346,7 +359,7 @@ impl Assembly for Scenario {
                 instance: None,
             }),
             token: bearer_token(request.headers()),
-            target: target(self.high_impact),
+            target: self.target(),
         })
     }
 
@@ -891,17 +904,23 @@ async fn a_request_that_is_not_a_post_to_the_resource_path_is_refused_at_the_che
             .unwrap();
         method.clone_into(&mut http.method);
         path.clone_into(&mut http.path);
-        let request = AuthzRequest::from_wire(wire).unwrap();
-        let mut rig = Rig::start_with(Scenario::new(), request, Duration::from_secs(5), true);
-        let Verdict::Deny(response) = rig.verdict().await else {
-            panic!("{method} {path} was allowed");
-        };
-        assert_eq!(response.refusal.reason, Reason::RouteForbidden);
-        assert_eq!(response.refusal.stage, Stage::Validate);
-        assert_eq!(response.http_status, 403);
-        let log = rig.finish().await;
-        // Refused before gate 1: nothing was reserved, so nothing is owed.
-        assert!(log.lock().unwrap().settled.is_empty(), "{method} {path}");
+        // The check reads the resource the forward is bound to, so it holds
+        // whether or not admission named an audience for the route.
+        for target_without_audience in [false, true] {
+            let request = AuthzRequest::from_wire(wire.clone()).unwrap();
+            let mut scenario = Scenario::new();
+            scenario.target_without_audience = target_without_audience;
+            let mut rig = Rig::start_with(scenario, request, Duration::from_secs(5), true);
+            let Verdict::Deny(response) = rig.verdict().await else {
+                panic!("{method} {path} was allowed");
+            };
+            assert_eq!(response.refusal.reason, Reason::RouteForbidden);
+            assert_eq!(response.refusal.stage, Stage::Validate);
+            assert_eq!(response.http_status, 403);
+            let log = rig.finish().await;
+            // Refused before gate 1: nothing was reserved, so nothing is owed.
+            assert!(log.lock().unwrap().settled.is_empty(), "{method} {path}");
+        }
     }
 }
 

@@ -410,9 +410,13 @@ impl<A: Assembly> EnvoyPath<A> {
         // The gates govern the body, and Envoy forwards the method and the
         // path as the caller sent them: only a `POST` to the path of the
         // backend's resource, with no query, is the call the gates decide.
-        // `ResourceUri` has one spelling, so the comparison is exact.
-        if let Some(resource) = target.audience.as_ref()
-            && (request.method() != "POST" || request.path() != resource.path())
+        // `ResourceUri` has one spelling, so the comparison is exact. The
+        // resource is read from the binding the forward is made on, not from
+        // the target of admission: the two come from different methods of the
+        // assembly, and a target with no audience must not skip the check. A
+        // route with no binding forwards nothing and is refused on the stream.
+        if let Some(binding) = self.assembly.binding(&route)
+            && (request.method() != "POST" || request.path() != binding.audience.path())
         {
             lane.deny(EnvoyImmediateResponse::from_refusal(
                 Refusal::new(Reason::RouteForbidden, Stage::Validate).with_trace(trace_id),
