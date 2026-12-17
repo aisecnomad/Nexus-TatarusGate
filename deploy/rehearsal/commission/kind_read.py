@@ -63,7 +63,7 @@ def packaged(dist):
     if not re.fullmatch(r"[0-9A-Za-z.+-]+", version):
         raise ValueError("invalid version in distribution receipt")
     image = receipt["oci_image"]
-    if not re.fullmatch(r"docker\.io/library/tatarusgate@sha256:[0-9a-f]{64}", image):
+    if not re.fullmatch(r"ghcr\.io/aisecnomad/tatarusgate@sha256:[0-9a-f]{64}", image):
         raise ValueError("unexpected packaged image reference")
     chart = dist / f"tatarusgate-{version}.tgz"
     oci = dist / f"tatarusgate-{version}-linux-amd64.oci.tar"
@@ -101,7 +101,9 @@ def values(service, envoy, roots):
         "resource": "https://records.internal/mcp", "route": "records-v1", "revocationCluster": "local-drill",
         "identities": {
             "agent": DOMAIN + "ns/finance/sa/refund-agent", "gateway": DOMAIN + "ns/gateway/sa/envoy",
-            "processor": DOMAIN + "ns/gateway/sa/engine", "connector": DOMAIN + "ns/finance/sa/records-connector",
+            "processor": DOMAIN + "ns/gateway/sa/engine",
+            "envoyClient": DOMAIN + "ns/gateway/sa/envoy-client",
+            "connector": DOMAIN + "ns/finance/sa/records-connector",
             "tokenService": DOMAIN + "ns/tatarus-system/sa/token-service",
             "revocation": DOMAIN + "ns/rehearsal/sa/authority",
             "wal": [DOMAIN + "ns/tatarus-system/sa/" + r for r in WALS],
@@ -237,7 +239,7 @@ def import_images(name, archive, images):
     for node in nodes:
         with archive.open("rb") as stream:
             checked("docker", "exec", "-i", node, "ctr", "--namespace", "k8s.io", "images", "import",
-                    "--local", "--platform", "linux/amd64", "--base-name", "docker.io/library/tatarusgate",
+                    "--local", "--platform", "linux/amd64", "--base-name", "ghcr.io/aisecnomad/tatarusgate",
                     "--digests", "-", stdin=stream, stdout=subprocess.DEVNULL, timeout=180)
         for image in (images["envoy"], images["client"]):
             checked("docker", "exec", node, "crictl", "pull", image, stdout=subprocess.DEVNULL, timeout=200)
@@ -256,7 +258,7 @@ def commission(kube, fixture, images):
         raise RuntimeError("identity generation incomplete")
     config = fixture / "inputs/configs"
     secret = fixture / "inputs/secrets"
-    for role in (*ROLES, "processor", "forwarder"):
+    for role in (*ROLES, "processor", "envoy-client"):
         material = files(certificates / role)
         if (secret / role).is_dir():
             material.update(files(secret / role))
