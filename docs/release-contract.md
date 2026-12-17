@@ -195,9 +195,16 @@ the record is written.
   and that neither the caller nor reconciliation is told about.
 - [Recorder tests](../crates/tatarus-dispatch-record/tests/dispatch_record.rs) cover high-impact
   calls and recovery of a missing outcome by retrying the signed record. The
-  [stock Envoy pilot](../crates/tatarus-extproc-server/tests/token_exchange.rs) covers a
-  low-impact read and a reversible annotation. It exercises loss of quorum before dispatch and
-  reopens local WAL stores to check acknowledged records. High-impact calls are outside this pilot.
+  [stock Envoy pilot](../crates/tatarus-extproc-server/tests/token_exchange/approved.rs)
+  exercises a reversible annotation. Approval makes its intent subject to high-impact recording.
+  The gateway refuses to dispatch when either the grant or the intent lacks quorum. When the
+  replicas refuse the outcome after the note commits, the caller receives HTTP 200, a single
+  `x-tatarus-outcome-record` header set to `unrecorded` and the original operation ID in
+  `x-tatarus-operation`. The resource journal retains one note after a repeat request.
+- The [recovery check](../crates/tatarus-extproc-server/tests/token_exchange/approved/recovery.rs)
+  stops the gateway, finds an open intent and approval use, then reopens the local journal with
+  the original writer. Every reopened replica must contain the exact signed outcome that the
+  replicas first refused. A second recovery pass sends nothing.
 - When quorum is lost after an effect, the [library](../crates/tatarus-extproc/tests/wal_intent.rs)
   can return `OutcomeRecord::Unrecorded` to its adapter. The service binary
   [journals signed outcomes](how-to/recover-dispatch-outcomes.md) before the WAL attempt
@@ -205,10 +212,10 @@ the record is written.
   check that delivered and withheld replies signal an unrecorded outcome.
   A crash before staging or a signing or storage failure can leave an intent open.
   Reconcile an unknown result with the backend before retrying an action.
-- State: **Shown in a library** for the intent, signed-record recovery and the processing server's
-  reply. A deployment must still demonstrate the caller signal through stock Envoy,
-  recovery with the same writer identity and persistent volume after restart, and a
-  single backend effect.
+- State: **Shown in a library.** The loopback pilot exercises the caller signal and recovery
+  using local files and in-process replica transport. A deployment must demonstrate the same
+  behaviour through stock Envoy, durable identity and volume reuse after a workload restart,
+  and a single backend effect.
 
 ### RC-8. The floor check is probes and structural subsumption
 
@@ -242,6 +249,11 @@ or acts differently from what it reports, is not found by it.
   [Audit Ledger](../crates/tatarus-audit-ledger/src/reconcile_bridge.rs) exposes
   `reconcile_replica_union`. Its [tests](../crates/tatarus-audit-ledger/tests/reconciliation.rs)
   check the signing identity and pinned tool on execution receipts.
+- The [approved write rehearsal](../crates/tatarus-extproc-server/tests/token_exchange/approved/recovery.rs)
+  delivers the gateway's signed, spooled receipts to an in-memory Audit Ledger. After recovery
+  the ledger must reconcile cleanly against each reopened replica. The test then omits the
+  grant, intent, mint, approval use, outcome and receipt one at a time from copies of the
+  evidence. Each omission must produce a finding for the original operation.
 - For a pilot write, [resource recovery](../crates/tatarus-connector/README.md#approval-and-recovery-contract)
   looks up the original operation in the backend journal. The journal can confirm a committed
   effect even when the gateway recorded an unreadable reply. An absent match remains unresolved.

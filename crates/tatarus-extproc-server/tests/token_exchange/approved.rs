@@ -24,6 +24,9 @@ use tatarus_registry::{ApproverEntry, Credential, CredentialId, Registry, Regist
 use tatarus_trust::VersionGuard;
 use tatarus_wal::StatementKind;
 
+#[path = "approved/recovery.rs"]
+mod recovery;
+
 #[path = "../../../tatarus-approval/tests/common/mod.rs"]
 mod webauthn;
 
@@ -241,6 +244,7 @@ struct Pilot {
     root: MintedToken,
     connector: Connector,
     store: SocketStore,
+    recovery: Option<recovery::Trial>,
     body: Vec<u8>,
     grant: Sha256Digest,
     approval: Sha256Digest,
@@ -248,15 +252,12 @@ struct Pilot {
 
 impl Pilot {
     async fn new() -> Self {
-        Self::over(None).await
-    }
-
-    async fn over(live_backend: Option<(&std::path::Path, u16)>) -> Self {
-        Self::configured(live_backend, |_| {}).await
+        Self::configured(None, false, |_| {}).await
     }
 
     async fn configured(
         live_backend: Option<(&std::path::Path, u16)>,
+        recover: bool,
         configure: impl FnOnce(&mut RegistryFile),
     ) -> Self {
         let mut world = World::new();
@@ -357,7 +358,12 @@ impl Pilot {
             world.clock.clone(),
         )
         .with_annotation(annotation);
-        let deployment = world.deployment_with(Some(600), exchange, working);
+        let (deployment, recovery) = if recover {
+            let (gateway, trial) = recovery::Trial::new(&world, exchange, working);
+            (Arc::new(gateway), Some(trial))
+        } else {
+            (world.deployment_with(Some(600), exchange, working), None)
+        };
         world.reload_registry(&deployment, &file);
         deployment.replace_engine(
             World::engine(&deployment.trust().registry).with_record_check(Arc::new(Related)),
@@ -394,6 +400,7 @@ impl Pilot {
             root,
             connector,
             store,
+            recovery,
             body,
             grant,
             approval,
@@ -402,7 +409,7 @@ impl Pilot {
 }
 
 pub(super) async fn check_reversal_evidence(version: u64) {
-    let pilot = Pilot::configured(None, |file| {
+    let pilot = Pilot::configured(None, false, |file| {
         let tool = file.backends[0]
             .tools
             .iter_mut()
@@ -557,6 +564,40 @@ async fn an_unreadable_write_reply_is_unknown_even_when_the_resource_committed()
     Box::pin(run(true)).await;
 }
 
+/// The default suite uses the gRPC client in place of the proxy. The live
+/// test below additionally requires the caller to see the operation headers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unrecorded_write_is_recovered_without_a_second_effect() {
+    let pilot = Box::pin(Pilot::configured(None, true, |_| {})).await;
+    let world = &pilot.world;
+    let peer = gateway_peer(&pilot.ca, world, pilot.source.clone()).await;
+    let harness = Harness::start_gateway_as(
+        pilot.deployment,
+        pilot.ca,
+        world.clock.clone(),
+        pilot.source,
+        |settings| settings,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+    let (stream, reply) =
+        submit_body(&mut envoy, world, &pilot.root.compact_jws, &pilot.body).await;
+    let (body, token) = forwarded(reply);
+    let response = pilot.connector.handle(request(&body, &token), &peer).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let result = response.into_body().collect().await.unwrap().to_bytes();
+    let commits = pilot.store.data.journal();
+    assert_eq!(commits.len(), 1);
+    let before = world.replicas.begin_disk_outage().await;
+    answer_with(stream, &result).await;
+    drop(envoy);
+    harness.stop().await;
+    drop(pilot.connector);
+    let files = pilot.store.stop().await;
+    pilot.recovery.unwrap().recover(world, before).await;
+    assert_eq!(files.reopen().journal(), commits);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
     use tatarus_envoy::{ExtAuthzOutcome, InboundHeaderNames, RouteAudiencePort, check_ext_authz};
@@ -617,8 +658,10 @@ async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
 async fn an_approved_write_through_stock_envoy_commits_once() {
     for scenario in [
         WriteCase::WalUnavailable,
+        WriteCase::IntentUnavailable,
         WriteCase::OtherTask,
         WriteCase::Commit,
+        WriteCase::OutcomeUnavailable,
     ] {
         Box::pin(run_write_pilot(scenario)).await;
     }
@@ -627,15 +670,18 @@ async fn an_approved_write_through_stock_envoy_commits_once() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WriteCase {
     WalUnavailable,
+    IntentUnavailable,
     OtherTask,
     Commit,
+    OutcomeUnavailable,
 }
 
 async fn run_write_pilot(scenario: WriteCase) {
     let dir = TempDir::new().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let pilot = Box::pin(Pilot::over(Some((dir.path(), port)))).await;
+    let outage = scenario == WriteCase::OutcomeUnavailable;
+    let pilot = Box::pin(Pilot::configured(Some((dir.path(), port)), outage, |_| {})).await;
     let world = &pilot.world;
     fs::write(dir.path().join("ca.pem"), pilot.ca.bundle_pem()).unwrap();
     let _proxy = live::identity(
@@ -671,9 +717,29 @@ async fn run_write_pilot(scenario: WriteCase) {
     } else {
         pilot.connector
     });
+    // Switch off the replicas after the resource has committed, before
+    // Envoy can forward the connector response to the processing server.
+    let outage_start = Arc::new(std::sync::OnceLock::new());
+    let fail = outage.then(|| {
+        (
+            pilot.store.data.clone(),
+            world.replicas.clone(),
+            outage_start.clone(),
+        )
+    });
     let handler = move |request, peer: Arc<tatarus_net::PeerIdentity>| {
         let app = app.clone();
-        async move { app.handle(request, &peer).await }
+        let fail = fail.clone();
+        async move {
+            let response = app.handle(request, &peer).await;
+            if let Some((store, replicas, before)) = fail
+                && before.get().is_none()
+                && !store.journal().is_empty()
+            {
+                before.set(replicas.begin_disk_outage().await).unwrap();
+            }
+            response
+        }
     };
     let serving = tokio::spawn(tatarus_net::serve(
         listener,
@@ -692,22 +758,43 @@ async fn run_write_pilot(scenario: WriteCase) {
         |settings| settings,
     )
     .await;
-    let (_envoy, destination) = live::start(dir.path(), harness.addr.port(), port).await;
+    let (envoy, destination) = live::start(dir.path(), harness.addr.port(), port).await;
     let client = tatarus_net::Client::new(pilot.workload);
     let call = || request(&pilot.body, &pilot.root.compact_jws);
     if scenario == WriteCase::WalUnavailable {
         // The first append for a write is the signed task grant.
         world.replicas.set_all(common::Mode::Refuse);
+    } else if scenario == WriteCase::IntentUnavailable {
+        // A durable grant alone must never release a credential.
+        world.replicas.refuse_intents();
     }
     let result = client.send(&destination, call(), GENEROUS).await.unwrap();
     let status = result.status();
+    if outage {
+        let records = world.replicas.sorted(&world.pki.roots);
+        let operation = records.intents[0].statement().operation_id.to_string();
+        for (name, expected) in [
+            ("x-tatarus-outcome-record", "unrecorded"),
+            ("x-tatarus-operation", operation.as_str()),
+        ] {
+            let mut values = result.headers().get_all(name).iter();
+            assert_eq!(values.next().expect("missing recovery header"), expected);
+            assert!(values.next().is_none(), "duplicate {name}");
+        }
+    } else {
+        assert!(!result.headers().contains_key("x-tatarus-outcome-record"));
+        assert!(!result.headers().contains_key("x-tatarus-operation"));
+    }
     let payload = result.into_body().collect().await.unwrap().to_bytes();
-    if scenario != WriteCase::Commit {
+    if !matches!(scenario, WriteCase::Commit | WriteCase::OutcomeUnavailable) {
         let records = world.replicas.sorted(&world.pki.roots);
         assert!(pilot.store.data.journal().is_empty());
-        if scenario == WriteCase::WalUnavailable {
+        if scenario != WriteCase::OtherTask {
             assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
-            assert!(records.task_grants.is_empty());
+            assert_eq!(
+                records.task_grants.len(),
+                usize::from(scenario == WriteCase::IntentUnavailable)
+            );
             assert!(records.intents.is_empty());
             assert!(records.mints.is_empty());
             assert!(records.approval_uses.is_empty());
@@ -724,7 +811,7 @@ async fn run_write_pilot(scenario: WriteCase) {
         stop.send(()).unwrap();
         serving.await.unwrap();
         assert!(pilot.store.stop().await.reopen().journal().is_empty());
-        if scenario == WriteCase::OtherTask {
+        if scenario != WriteCase::WalUnavailable {
             world.replicas.verify_recovery(2).await;
         }
         return;
@@ -738,6 +825,15 @@ async fn run_write_pilot(scenario: WriteCase) {
         "unexpected second response {}",
         retry.status()
     );
+    drop(retry);
+    drop(client);
+    drop(envoy);
+    harness.stop().await;
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+    if let Some(trial) = pilot.recovery {
+        trial.recover(world, *outage_start.get().unwrap()).await;
+    }
     let sorted = world.replicas.sorted(&world.pki.roots);
     assert_eq!(sorted.intents.len(), 1);
     assert!(sorted.task_grant_for(&sorted.intents[0]).is_some());
@@ -758,9 +854,6 @@ async fn run_write_pilot(scenario: WriteCase) {
     assert_eq!(commit.note.key.as_str(), "k1");
     let before = pilot.store.data.read(&commit.record).await.unwrap();
     assert_eq!(before.notes.len(), 1);
-    harness.stop().await;
-    stop.send(()).unwrap();
-    serving.await.unwrap();
     let files = pilot.store.stop().await;
     world.replicas.verify_recovery(2).await;
 

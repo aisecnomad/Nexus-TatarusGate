@@ -37,6 +37,8 @@ Require a pass from each stock Envoy case. Check each observation separately.
 | Partial list, wrong response ID or inventory outage | HTTP 503. No new intent, mint or record lookup. |
 | Changed note using the original task | HTTP 403 before mint. No backend mutation. |
 | Approved annotation without grant quorum | HTTP 503 before an intent, mint or mutation. |
+| Approved annotation with a durable grant but no intent quorum | HTTP 503. Only the grant is durable. No approval use, mint or backend mutation. |
+| WAL outage after the approved note commits | HTTP 200 with `x-tatarus-outcome-record` set to `unrecorded` and the matching operation ID in `x-tatarus-operation`. A repeat request cannot add a second note. |
 | Connector provisioned with a different signed task | The connector refuses the exchanged operation. The gateway withholds the reply. No resource mutation. |
 | Operator retraction | The journal retains a retraction. The record has no active note. |
 | Devcontainer relay reads an unassigned record | HTTP 403 before another WAL append, mint or backend read. |
@@ -154,11 +156,21 @@ to provision the trusted decision versions and persistent resource journal.
 The stock Envoy test signs mint, intent and outcome records and requires
 disk append before acknowledgement. It waits for outstanding replicas to
 finish before closing and reopening the local WAL stores, then checks every
-acknowledged digest against a quorum. Replica
-transport and failure injection are in process. The backend journal is in
-memory. Keep traffic stopped if its state is lost. The rehearsal does not
-establish cross-restart business idempotency, live task issuance, budget
-recovery, a multi-zone quorum or independent deployment qualification.
+acknowledged digest against a quorum. Replica transport and failure
+injection are in process. The backend journal is file-backed. Keep traffic
+stopped if its state is lost.
+
+If an otherwise successful response reports an unrecorded outcome, keep
+the operation ID. Do not repeat the action. Follow the
+[signed outcome recovery procedure](recover-dispatch-outcomes.md).
+The [rehearsal](../../crates/tatarus-extproc-server/tests/token_exchange/approved/recovery.rs)
+evaluates reconciliation after the grace period, reopens the gateway's
+journal under the same writer identity and retries the signed record.
+Check its digest on each reopened replica. A second recovery pass must
+send nothing. The locally verified receipt must then reconcile with the
+recovered records. Removing any one of the six pieces of evidence must
+identify the same operation. The test uses an in-memory ledger and
+does not independently witness its checkpoints.
 
 The Token Service signs the operation ID, final request digest and
 verified intent digest for each read and write. Compare the mint and

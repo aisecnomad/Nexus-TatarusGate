@@ -317,7 +317,8 @@ pub struct Replicas {
     pub timeline: Arc<Mutex<Vec<Event>>>,
     sent: Mutex<usize>,
     disk: std::sync::OnceLock<DiskReplicas>,
-    refuse_mints: std::sync::atomic::AtomicBool,
+    refused_kind: std::sync::OnceLock<StatementKind>,
+    pub first_refused_outcome: std::sync::OnceLock<Sha256Digest>,
 }
 
 // The exchange pilot uses the real store and its sync-before-acknowledge
@@ -362,8 +363,13 @@ impl Replicas {
     }
 
     pub fn refuse_mints(&self) {
-        self.refuse_mints
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.refused_kind.set(StatementKind::MintRecord).unwrap();
+    }
+
+    pub fn refuse_intents(&self) {
+        self.refused_kind
+            .set(StatementKind::DispatchIntent)
+            .unwrap();
     }
 
     /// Close each writer before reconstructing its index. Read from the
@@ -395,7 +401,8 @@ impl Replicas {
             timeline: Arc::new(Mutex::new(Vec::new())),
             sent: Mutex::new(0),
             disk: std::sync::OnceLock::new(),
-            refuse_mints: std::sync::atomic::AtomicBool::new(false),
+            refused_kind: std::sync::OnceLock::new(),
+            first_refused_outcome: std::sync::OnceLock::new(),
         })
     }
 
@@ -607,6 +614,11 @@ impl Transport for Replicas {
                 .position(|id| *id == replica.identity)
                 .unwrap();
             let mode = self.modes.lock().unwrap()[slot];
+            // Capture the digest before counting the attempt so a recovery
+            // test can compare it to the first envelope on the reopened WAL.
+            if mode == Mode::Refuse && record.kind() == StatementKind::DispatchOutcome {
+                self.first_refused_outcome.get_or_init(|| record.digest());
+            }
             {
                 let mut sent = self.sent.lock().unwrap();
                 *sent = sent.saturating_add(1);
@@ -616,9 +628,7 @@ impl Transport for Replicas {
             }
             match mode {
                 Mode::Ack | Mode::Slow(_) => {
-                    if record.kind() == StatementKind::MintRecord
-                        && self.refuse_mints.load(std::sync::atomic::Ordering::SeqCst)
-                    {
+                    if self.refused_kind.get() == Some(&record.kind()) {
                         return Err(TransportError::Refused(
                             tatarus_core::Reason::RecordUnavailable,
                         ));
