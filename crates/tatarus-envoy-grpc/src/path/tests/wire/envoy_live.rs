@@ -118,6 +118,68 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// How many times to claim a port before giving up. The claim is dropped before
+/// Envoy binds it, so another listener in this process can take it first.
+const ENVOY_BIND_ATTEMPTS: u8 = 8;
+
+/// Bringing a rig up binds three ports. The Envoy one is claimed and then
+/// released (`free_port`) so Envoy can bind it, and a connect is not proof
+/// that Envoy won the race: the peer may be this process's own TLS listener.
+/// Hyper then reads the TLS alert as `Parse(Version)`.
+fn rig_setup() -> &'static tokio::sync::Mutex<()> {
+    static SETUP: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+    &SETUP
+}
+
+/// Whether `pid` has an IPv4 TCP listener on `127.0.0.1:port`.
+///
+/// `/proc/net/tcp` prints the address little-endian (`127.0.0.1` is
+/// `0100007F`) and `TCP_LISTEN` as `0A`. The inode has to be one of the
+/// process's sockets, not merely a listener on that port.
+fn process_listens_on(pid: u32, port: u16) -> bool {
+    let wanted = format!("0100007F:{port:04X}");
+    let mut inodes = Vec::new();
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(target) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        let text = target.to_string_lossy();
+        let Some(number) = text
+            .strip_prefix("socket:[")
+            .and_then(|rest| rest.strip_suffix(']'))
+        else {
+            continue;
+        };
+        let Ok(inode) = number.parse::<u64>() else {
+            continue;
+        };
+        inodes.push(inode);
+    }
+    let Ok(table) = fs::read_to_string("/proc/net/tcp") else {
+        return false;
+    };
+    for line in table.lines().skip(1) {
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        if columns.len() < 10 {
+            continue;
+        }
+        if !columns[1].eq_ignore_ascii_case(&wanted) || !columns[3].eq_ignore_ascii_case("0A") {
+            continue;
+        }
+        let Ok(inode) = columns[9].parse::<u64>() else {
+            continue;
+        };
+        if inodes.contains(&inode) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The last of a log, for a failure message. Envoy logs the headers it was sent, so the log
 /// may hold bytes that are not text: they are shown as replacement characters and not lost.
 fn tail(path: &Path) -> String {
@@ -310,6 +372,18 @@ fn the_configuration_the_tests_run_is_one_the_audit_accepts() {
     audit_envoy_config(&audited()).unwrap();
 }
 
+#[test]
+fn a_listener_is_attributed_to_the_process_that_holds_it_and_not_after_it_is_dropped() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert!(process_listens_on(std::process::id(), port));
+    drop(listener);
+    assert!(
+        !process_listens_on(std::process::id(), port),
+        "a closed listener is still credited to this process"
+    );
+}
+
 // ---- The backend, Envoy and the client ---------------------------------------------------------
 
 /// One request as the backend received it.
@@ -417,9 +491,10 @@ struct Envoy {
 }
 
 impl Envoy {
-    /// Checks the configuration the way an operator would, then runs it and waits until the
-    /// listener answers.
-    async fn start(binary: &Path, dir: &Path, config: &str, listen: u16) -> Self {
+    /// Checks the configuration the way an operator would, then runs it and waits until this
+    /// process is listening. A successful `connect` is not that: the port was free only when
+    /// it was probed, and another listener can own it by the time Envoy starts.
+    async fn start(binary: &Path, dir: &Path, config: &str, listen: u16) -> Result<Self, String> {
         let path = dir.join("envoy.yaml");
         fs::write(&path, config).unwrap();
         let checked = Command::new(binary)
@@ -428,12 +503,13 @@ impl Envoy {
             .stdin(Stdio::null())
             .output()
             .unwrap();
-        assert!(
-            checked.status.success(),
-            "Envoy rejects the configuration:\n{}\n{}",
-            String::from_utf8_lossy(&checked.stderr),
-            config
-        );
+        if !checked.status.success() {
+            return Err(format!(
+                "Envoy rejects the configuration:\n{}\n{}",
+                String::from_utf8_lossy(&checked.stderr),
+                config
+            ));
+        }
 
         let log = dir.join("envoy.log");
         let sink = fs::File::create(&log).unwrap();
@@ -461,13 +537,18 @@ impl Envoy {
         let deadline = Instant::now().checked_add(PATIENCE).unwrap();
         loop {
             if let Some(status) = envoy.child.try_wait().unwrap() {
-                panic!("Envoy ended at start ({status}):\n{}", tail(&envoy.log));
+                return Err(format!(
+                    "Envoy ended at start ({status}):\n{}",
+                    tail(&envoy.log)
+                ));
             }
-            if TcpStream::connect(listen).await.is_ok() {
-                return envoy;
+            if process_listens_on(envoy.child.id(), listen.port()) {
+                return Ok(envoy);
             }
-            assert!(Instant::now() < deadline, "Envoy never listened");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if Instant::now() >= deadline {
+                return Err(format!("Envoy never listened:\n{}", tail(&envoy.log)));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 }
@@ -573,6 +654,9 @@ impl Rig {
         tune: impl FnOnce(&mut ShellConfig),
         form: HeaderForm,
     ) -> Self {
+        // The claim of Envoy's port is dropped before Envoy binds it. Hold every
+        // other rig off its own binds until this Envoy owns the port it was given.
+        let _setup = rig_setup().lock().await;
         // Envoy reads the clock of the machine, so the certificates are issued by it.
         let server = Server::start_tuned(Pki::at(real_now()), scenario, tune).await;
         let backend = Backend::start(backend_answers.to_vec(), backend_delay).await;
@@ -591,22 +675,30 @@ impl Rig {
             .unwrap();
         write_identity(path, "envoy", &issued);
 
-        let listen = free_port();
-        let wiring = Wiring {
-            listen,
-            backend: backend.addr.port(),
-            gate: server.addr.port(),
-            dir: path,
-            form,
-        };
         let binary = staged_envoy(path);
-        let envoy = Envoy::start(&binary, path, &envoy_config(&wiring), listen).await;
-        Self {
-            server,
-            backend,
-            envoy,
-            _dir: dir,
+        let mut failure = String::new();
+        for _ in 0..ENVOY_BIND_ATTEMPTS {
+            let listen = free_port();
+            let wiring = Wiring {
+                listen,
+                backend: backend.addr.port(),
+                gate: server.addr.port(),
+                dir: path,
+                form,
+            };
+            match Envoy::start(&binary, path, &envoy_config(&wiring), listen).await {
+                Ok(envoy) => {
+                    return Self {
+                        server,
+                        backend,
+                        envoy,
+                        _dir: dir,
+                    };
+                }
+                Err(message) => failure = message,
+            }
         }
+        panic!("Envoy never owned its listener:\n{failure}");
     }
 
     /// Sends one request to Envoy on a connection of its own, and reads the whole answer.
