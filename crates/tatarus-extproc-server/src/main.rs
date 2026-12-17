@@ -376,24 +376,44 @@ async fn run(args: ServeArgs) -> Result<()> {
 
     // Pinned to the SPIFFE ID it starts with: the audit key is certified for
     // that workload, and a reload must not make this node another one.
-    let identity = IdentitySource::from_files_pinned(
-        IdentityPaths {
-            certificate_chain: args.certificate_chain,
-            private_key: args.private_key,
-            trust_bundle: args.trust_bundle.clone(),
-        },
-        clock.clone(),
-    )
-    .context("workload identity")?;
-    let exchange_identity = envoy_client_identity(
+    let sender_bundle = args
+        .sender_trust_bundle
+        .unwrap_or_else(|| args.trust_bundle.clone());
+    let identity_paths = IdentityPaths {
+        certificate_chain: args.certificate_chain,
+        private_key: args.private_key,
+        trust_bundle: args.trust_bundle,
+    };
+    let (identity, exchange_identity) = match (
         args.envoy_client_certificate_chain,
         args.envoy_client_private_key,
-        args.sender_trust_bundle.unwrap_or(args.trust_bundle),
-        &identity,
-        clock.clone(),
-        &trust_domain,
-    )?;
-
+    ) {
+        (Some(certificate_chain), Some(private_key)) => {
+            let pair = IdentitySource::from_files_separated(
+                identity_paths,
+                IdentityPaths {
+                    certificate_chain,
+                    private_key,
+                    trust_bundle: sender_bundle,
+                },
+                clock.clone(),
+            )
+            .context("separated listener and sender identities")?;
+            ensure!(
+                pair.1.current().spiffe_id().trust_domain() == trust_domain.as_str(),
+                "--envoy-client-certificate-chain is outside --trust-domain"
+            );
+            pair
+        }
+        (None, None) => {
+            let identity = IdentitySource::from_files_pinned(identity_paths, clock.clone())
+                .context("workload identity")?;
+            (identity.clone(), identity)
+        }
+        _ => bail!(
+            "--envoy-client-certificate-chain and --envoy-client-private-key must be set together"
+        ),
+    };
     if let Some(expected) = args.sender_identity {
         let expected = SpiffeId::parse(&expected).context("sender SPIFFE ID")?;
         ensure!(
@@ -407,7 +427,7 @@ async fn run(args: ServeArgs) -> Result<()> {
         Inputs::open(paths, trust_domain.clone(), clock.now()).context("signed state")?;
     let key_client = args.refresh_working_certificates.then(|| {
         TokenServiceClient::new(
-            Client::new(identity.clone()),
+            Client::new(exchange_identity.clone()),
             token_service_address.clone(),
             token_service.clone(),
         )
@@ -862,8 +882,7 @@ where
         let shutdown = spool.shutdown(Duration::from_secs(5));
         if !shutdown.flushed {
             eprintln!(
-                "tatarus-extproc-server: receipt spool stopped with {} undelivered; no ledger \
-                 transport is wired (RS1)",
+                "tatarus-extproc-server: receipt spool stopped with {} undelivered at the shutdown deadline",
                 shutdown.undelivered
             );
         }
@@ -953,46 +972,6 @@ fn replication(replicas: &[String], quorum: Option<usize>) -> Result<Replication
                 .context("--wal-replica and --wal-quorum")?)
         }
     }
-}
-
-/// The identity token exchange presents.
-///
-/// With no Envoy client paths, exchange uses this server's identity. With
-/// both paths, it uses that other certificate. The two SPIFFE IDs must
-/// differ: the client key is what internet-facing Envoy holds, and it must
-/// not be able to prove it is this server.
-fn envoy_client_identity(
-    chain: Option<PathBuf>,
-    key: Option<PathBuf>,
-    trust_bundle: PathBuf,
-    server: &Arc<IdentitySource>,
-    clock: Arc<dyn Clock>,
-    trust_domain: &TrustDomain,
-) -> Result<Arc<IdentitySource>> {
-    let (Some(chain), Some(key)) = (chain, key) else {
-        return Ok(server.clone());
-    };
-    let client = IdentitySource::from_files_pinned(
-        IdentityPaths {
-            certificate_chain: chain,
-            private_key: key,
-            trust_bundle,
-        },
-        clock,
-    )
-    .context("envoy client identity")?;
-    let client_id = client.current().spiffe_id().clone();
-    let server_id = server.current().spiffe_id().clone();
-    ensure!(
-        client_id != server_id,
-        "--envoy-client-certificate-chain names {server_id}, this server's identity; Envoy's \
-         client key must be a different SPIFFE ID"
-    );
-    ensure!(
-        client_id.trust_domain() == trust_domain.as_str(),
-        "--envoy-client-certificate-chain is outside --trust-domain"
-    );
-    Ok(client)
 }
 
 /// Parses `host:port`, where the host is a DNS name, an IPv4 address or an

@@ -323,6 +323,7 @@ class ChartTests(unittest.TestCase):
             {"gateway": {"envoyIdentitySecret": "enrolled-gateway-sender"}},
             {"trust": {"sender": "spiffe://test.tatarus.internal/ns/system/sa/gateway"}},
             {"trust": {"sender": "spiffe://test.tatarus.internal/ns/system/sa/envoy"}},
+            {"trust": {"envoy": "spiffe://test.tatarus.internal/ns/system/sa/gateway"}},
         ]
         for values in invalid:
             with self.subTest(values=values):

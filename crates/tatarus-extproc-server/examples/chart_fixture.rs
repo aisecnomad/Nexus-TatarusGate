@@ -442,14 +442,25 @@ fn generated_chart_inputs_are_current_private_and_exclusive() {
     .unwrap();
     assert!(loaded.is_forwarding_gateway(&spiffe("gateway", "sender")));
     assert!(!loaded.is_forwarding_gateway(&engine()));
-    assert_ne!(
-        fs::read(root.join("gateway/private-key.pem")).unwrap(),
-        fs::read(root.join("sender/private-key.pem")).unwrap()
-    );
-    assert_ne!(
-        fs::read(root.join("gateway/certificate-chain.pem")).unwrap(),
-        fs::read(root.join("sender/certificate-chain.pem")).unwrap()
-    );
+    let paths = |component: &str| tatarus_net::IdentityPaths {
+        certificate_chain: root.join(component).join("certificate-chain.pem"),
+        private_key: root.join(component).join("private-key.pem"),
+        trust_bundle: root.join(component).join("trust-bundle.pem"),
+    };
+    let (listener, sender) = tatarus_net::IdentitySource::from_files_separated(
+        paths("gateway"),
+        paths("sender"),
+        std::sync::Arc::new(SystemClock),
+    )
+    .unwrap();
+    assert_eq!(listener.current().spiffe_id(), &engine());
+    assert_eq!(sender.current().spiffe_id(), &spiffe("gateway", "sender"));
+    for identity in [listener, sender] {
+        assert_eq!(
+            identity.current().pod_uid(),
+            Some(&PodUid::parse(POD).unwrap())
+        );
+    }
     let seed: Value =
         serde_json::from_slice(&fs::read(root.join("seed/records.json")).unwrap()).unwrap();
     assert_eq!(seed[0]["id"], "record-1");
