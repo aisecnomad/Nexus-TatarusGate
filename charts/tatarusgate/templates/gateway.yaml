@@ -156,6 +156,12 @@ spec:
             - {{ .Values.wal.accessSha256 | quote }}
             - --wal-quorum
             - '2'
+            - --wal-deadline-ms
+            - '500'
+            - --inventory-deadline-ms
+            - '1000'
+            - --exchange-deadline-ms
+            - '1000'
             - --node-key
             - /etc/tatarusgate/gateway/node.key
             - --node-chain

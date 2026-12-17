@@ -609,37 +609,41 @@ async fn probe_disposable_chart_route() {
     }
     let root_body: RootBody =
         serde_json::from_slice(&fs::read(root.join("agent/root-request.json")).unwrap()).unwrap();
-    let response = client(&root, "edge")
-        .send(
-            &tokens,
-            http::Request::post(ROOT_PATH)
-                .header("content-type", "application/json")
-                .body(Full::new(Bytes::from(
-                    canonical_bytes_of(&root_body).unwrap(),
-                )))
-                .unwrap(),
-            Duration::from_secs(10),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        response.status(),
-        http::StatusCode::OK,
-        "root mint refused; inspect service refusal logs"
-    );
-    let minted: TokenResponse = serde_json::from_slice(&body(response).await).unwrap();
-    assert_eq!(minted.audience.as_str(), common::deployment::AGENT_RESOURCE);
-    assert_eq!(minted.cnf, root_body.agent_cnf);
-    assert_eq!(minted.scope, common::deployment::SELF_SCOPE);
-    assert!((1..=60).contains(&minted.expires_in));
+    let edge_client = client(&root, "edge");
+    let root_bytes = canonical_bytes_of(&root_body).unwrap();
+    let mint_root = || async {
+        let response = edge_client
+            .send(
+                &tokens,
+                http::Request::post(ROOT_PATH)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(root_bytes.clone())))
+                    .unwrap(),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            http::StatusCode::OK,
+            "root mint refused; inspect service refusal logs"
+        );
+        let minted: TokenResponse = serde_json::from_slice(&body(response).await).unwrap();
+        assert_eq!(minted.audience.as_str(), common::deployment::AGENT_RESOURCE);
+        assert_eq!(minted.cnf, root_body.agent_cnf);
+        assert_eq!(minted.scope, common::deployment::SELF_SCOPE);
+        assert!((1..=60).contains(&minted.expires_in));
+        minted
+    };
+    let mut minted = mint_root().await;
     let agent = client(&root, "agent");
-    let request = |payload: Vec<u8>, authorized: bool| {
+    let request = |payload: Vec<u8>, token: Option<&str>| {
         let mut request = http::Request::post(common::deployment::CONNECTOR_RESOURCE)
             .header("content-type", "application/json")
             .header("mcp-protocol-version", common::deployment::PROTOCOL)
             .header("mcp-session-id", common::deployment::SESSION);
-        if authorized {
-            request = request.header("authorization", format!("Bearer {}", minted.access_token));
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
         }
         request.body(Full::new(Bytes::from(payload))).unwrap()
     };
@@ -647,7 +651,7 @@ async fn probe_disposable_chart_route() {
     let denied = agent
         .send(
             &gateway,
-            request(read.clone(), false),
+            request(read.clone(), None),
             Duration::from_secs(10),
         )
         .await
@@ -667,7 +671,7 @@ async fn probe_disposable_chart_route() {
         let response = agent
             .send(
                 &gateway,
-                request(read.clone(), true),
+                request(read.clone(), Some(minted.access_token.as_str())),
                 Duration::from_secs(10),
             )
             .await
@@ -675,20 +679,26 @@ async fn probe_disposable_chart_route() {
         if response.status() == http::StatusCode::OK {
             break response;
         }
-        read_readiness_refusals.push(response.status().as_u16());
+        let status = response.status();
+        let refusal_body = body(response).await;
+        read_readiness_refusals.push(status.as_u16());
         assert!(
             matches!(
-                response.status(),
+                status,
                 http::StatusCode::UNAUTHORIZED
                     | http::StatusCode::FORBIDDEN
                     | http::StatusCode::SERVICE_UNAVAILABLE
             ) && tokio::time::Instant::now() < read_deadline,
-            "read did not become ready (HTTP {}); inspect service refusal logs",
-            response.status().as_u16()
+            "read did not become ready (HTTP {}; refusals={read_readiness_refusals:?}; body={}); inspect service refusal logs",
+            status.as_u16(),
+            String::from_utf8_lossy(&refusal_body)
         );
         // Repeating an idempotent read observes consumer key refresh after a
-        // restart. The root mint and unapproved write are each sent once.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // restart. Mint a fresh root token for the next readiness attempt so
+        // the behaviour monitor's per-tree identical-call bound is not tripped
+        // by startup or key-refresh retries.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        minted = mint_root().await;
     };
     let returned = body(response).await;
     let value: Value = serde_json::from_slice(&returned).unwrap();
@@ -702,7 +712,7 @@ async fn probe_disposable_chart_route() {
     let denied = agent
         .send(
             &gateway,
-            request(write_request, true),
+            request(write_request, Some(minted.access_token.as_str())),
             Duration::from_secs(10),
         )
         .await
@@ -714,7 +724,11 @@ async fn probe_disposable_chart_route() {
     );
     let unapproved_write_status = denied.status().as_u16();
     let response = agent
-        .send(&gateway, request(read, true), Duration::from_secs(10))
+        .send(
+            &gateway,
+            request(read, Some(minted.access_token.as_str())),
+            Duration::from_secs(10),
+        )
         .await
         .unwrap();
     assert_eq!(response.status(), http::StatusCode::OK);
