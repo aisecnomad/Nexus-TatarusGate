@@ -27,7 +27,7 @@ Each claim has one of three states.
 | State | Meaning |
 |---|---|
 | Shown on the path | The falsifying test ran against a deployment of the path above and did not falsify the claim. The run, its revision and its conditions are recorded. |
-| Shown in a library | A test in this repository shows the property for a library called in-process. No deployment has been tested, so this is not evidence about the path. |
+| Shown in a library | An in-process test shows the property for a library. The complete deployment path still needs qualification. |
 | Not met | The code does not have the property today. The claim is listed so that the gap is visible. |
 
 **Progress is the number of claims shown on the path. Today that number is 0 of 10.**
@@ -35,12 +35,14 @@ The [acceptance matrix](traceability/acceptance.json) has no deployment candidat
 results. [Check the measured observations](how-to/qualify-release-1a.md) before
 [registering a run](traceability/acceptance.md).
 
-The [single-image build](how-to/build-pre-release-1a.md) packages all five binaries
-in one image. Its [Debian 13 comparison](engineering-results/fb040fe.md) applies only to
-`fb040fe`. The [per-service build](how-to/install-pre-release-1a.md) supplies separate
-images and a matching chart for the disposable cluster rehearsal. Both builds also
-provide a binary archive and a Debian package. Each requires its own manifests and
-evidence. Build, installation and rehearsal checks leave each claim's state unchanged.
+The [three engineering builds](deployment.md) each require their own image digests,
+chart and observations. The [Debian 13 comparison](engineering-results/fb040fe.md)
+covers only the single-image build at `fb040fe`. The [per-service rehearsal](how-to/install-pre-release-1a.md)
+checks connector replacement with retained storage. The [commissioned chart](../deploy/helm/commissioned-tatarusgate/README.md)
+uses a separate Envoy client identity for the connector and the processor's token
+exchange. Its [disposable read exercise](../deploy/rehearsal/commission/README.md)
+uses test identities. The [engineering results](how-to/pre-release-1a-claims.md)
+record the limits of those observations. None qualifies a deployed write.
 
 The [stock Envoy pilot](how-to/qualify-the-read-pilot.md) exercises the processing server, Engine,
 Token Service and first-party connector over loopback. The default route reads a record. With a
@@ -50,8 +52,11 @@ processor can add a note that an operator can retract. The
 the pinned Envoy binary. They use test identities, local WAL replicas with in-process transport and
 a file-backed store on a peer-checked Unix socket. The write pilot reopens the store to verify the
 original commit, the single note and the subsequent retraction. The
-[isolated rehearsal](getting-started.md#isolated-docker-pilot) runs inside one container. The service binary startup tests run separately. Deployment isolation,
-full-route recovery and independent reconciliation remain open.
+[Docker pilot](getting-started.md#isolated-docker-pilot) runs inside one container.
+The separate [namespace experiment](traceability/envoy-isolated/README.md) at `f910b7d`
+used three network namespaces on one host. Envoy and the connector shared a namespace
+and the record handler ran in memory. Deployment isolation, full-route recovery and
+independent reconciliation remain open.
 
 The [local checks](how-to/check-engineering-claims.md)
 map each claim to named tests. The [revocation collector](how-to/collect-revocation-evidence.md)
@@ -297,7 +302,10 @@ under representative load, measured again with each dependency failing in turn.
   at 600 µs. The [engine benchmark](../crates/tatarus-engine/benches/engine_bench.rs) runs
   in process. [Component measurements](kernel/measurements.md#policy-evaluation) leave the
   [matched deployment runs](traceability/acceptance.md#performance-evidence) open.
-- State: **Not met.** No latency figure is claimed.
+- The [namespace experiment](traceability/envoy-isolated/README.md) used 12 samples per
+  arm and different start offsets. Its 20.603 ms p99 difference missed the 15% design
+  target in that experiment. The historical capture cannot satisfy matched replay.
+- State: **Not met.** No deployed latency figure is claimed.
 
 ## Changing this page
 

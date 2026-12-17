@@ -18,7 +18,7 @@
 
 </div>
 
-> **Pre-Release 1a (in engineering).** The Linux amd64 binaries, Debian packages, OCI images and Helm charts are unsigned. Choose the [single-image build](docs/how-to/build-pre-release-1a.md) or the [per-service build](docs/how-to/install-pre-release-1a.md). The [ten contract checks](docs/how-to/check-engineering-claims.md) run locally. **0 of 10** [release claims](docs/release-contract.md) are qualified on a deployment.
+> **Pre-Release 1a (in engineering).** The Linux amd64 binaries, Debian packages, OCI images and Helm charts are unsigned. Compare the [three engineering builds](docs/deployment.md) and their [recorded results](docs/how-to/pre-release-1a-claims.md). The [ten contract checks](docs/how-to/check-engineering-claims.md) run locally. **0 of 10** [release claims](docs/release-contract.md) are qualified on a deployment.
 
 ## Quick start
 
@@ -49,8 +49,10 @@ For the Rust gateway, [run the isolated Docker pilot](docs/getting-started.md#is
 | [Python demo](reference/README.md) | A catalogue lookup, refusal after revocation and seven signed records. This is a separate reference implementation. |
 | [Rust and stock Envoy pilot](docs/how-to/qualify-the-read-pilot.md) | A record read and one approved annotation. The backend retains a single committed note across a repeat request and a restart. The pilot uses test identities, local log replicas and a file-backed record store over a Unix socket. |
 | [Rust workspace and Go packages](CONTRIBUTING.md#running-tests) | Library and integration tests cover policy, delegation and audit records. Go tests exercise verification and reconciliation off the request path. |
-| [Single-image build](docs/how-to/build-pre-release-1a.md) | One OCI image containing five binaries, a Debian package and a [three-stage Helm chart](deploy/helm/tatarusgate/README.md) for reads. The [Debian 13 comparison](docs/engineering-results/fb040fe.md) covers revision `fb040fe` only. |
-| [Per-service build](docs/how-to/install-pre-release-1a.md) | Separate service images, binary and Debian archives, a [read-only chart](charts/tatarusgate/README.md) and a [disposable cluster rehearsal](examples/release-1a/README.md). Keep each build's images, chart and inventories together. |
+| [Single-image reference build](docs/how-to/build-pre-release-1a.md) | One OCI image containing five binaries, a Debian package and a [three-stage Helm chart](deploy/helm/tatarusgate/README.md) for reads. The [Debian 13 comparison](docs/engineering-results/fb040fe.md) covers revision `fb040fe` only. |
+| [Per-service build](docs/how-to/install-pre-release-1a.md) | Separate images for each service and a [read-only chart](charts/tatarusgate/README.md). The [cluster rehearsal](examples/release-1a/README.md) exercises connector replacement on a retained volume. |
+| [Commissioned build](deploy/distribution/README.md) | The [chart](deploy/helm/commissioned-tatarusgate/README.md) separates the processor server key from Envoy's connector-facing client key. The [three-node kind exercise](deploy/rehearsal/commission/README.md) uses temporary test identities for an authenticated read. |
+| [Isolated Envoy measurements](docs/traceability/envoy-isolated/README.md) | The run at `f910b7d` used three network namespaces on one Linux host and an in-memory record handler. Its timings cannot establish deployed route latency. |
 | [Embedded approval host](docs/how-to/service-approval-ceremony.md#embed-the-trusted-processor-approval-host) | The trusted host verifies a WebAuthn ceremony and stages one exact request. The standalone charts cannot stage an approved write. |
 | [Deployment qualification](docs/traceability/acceptance.md) | The [acceptance matrix](docs/traceability/acceptance.json) has no candidate or results. Open checks include backend isolation, recovery, revocation timing and end-to-end p99 latency. |
 

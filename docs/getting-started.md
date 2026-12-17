@@ -1,6 +1,6 @@
 # Getting started
 
-**Pre-Release 1a** supports local source builds and two unsigned Linux amd64 distributions. Choose one of the checks below. Each runs independently from the repository root. The [release contract](release-contract.md) describes what still needs to be demonstrated on a deployment.
+**Pre-Release 1a** supports local source builds and three unsigned Linux amd64 distributions. Choose one of the checks below. Each runs independently from the repository root. The [release contract](release-contract.md) describes what still needs to be demonstrated on a deployment.
 
 | Goal | What you need |
 | --- | --- |
@@ -10,6 +10,7 @@
 | [Test a read and a reversible write](#stock-envoy-pilot) | Linux x86-64, Rust build tools and the pinned stock Envoy binary |
 | [Build the binary archive, Debian package, single OCI image and chart](how-to/build-pre-release-1a.md) | Linux amd64, Docker, Helm 3, Debian packaging tools and pinned Rust. [Reference hashes](engineering-results/fb040fe.md) apply to `fb040fe` only. |
 | [Install the per-service images and chart](how-to/install-pre-release-1a.md) | A matching set of service images and Helm values. For the disposable rehearsal, use a dedicated Linux amd64 machine with Docker, Python 3.12 and the documented tools. |
+| [Run a commissioned read](../deploy/rehearsal/commission/README.md) | A matching [commissioned bundle](../deploy/distribution/README.md), Docker with Buildx, Helm 4.3.3, kind, kubectl, Rust and Python. Use disposable test identities. |
 | [Check all ten contract claims locally](how-to/check-engineering-claims.md) | Pinned Envoy, Rust, Python and traceability dependencies |
 | [Run the Go checks](#go-verification-and-reconciliation) | Go 1.26.12+ with cgo and a C compiler for the race detector |
 
@@ -113,7 +114,7 @@ Run `cargo run --locked -p tatarusctl -- --help` for the full list of commands.
 
 ## Planned Kubernetes workflow **[future]**
 
-The proposed chart repository, CRDs and commands below remain design targets. Use the [engineering installation guide](how-to/install-pre-release-1a.md) for the current per-service chart. The example model route is outside the scope of Release 1a, which targets buffered MCP `tools/call` on stock Envoy. Local policy verification is available for existing signed bundles.
+The proposed chart repository, CRDs and commands below remain design targets. See the [deployment guide](deployment.md) for the three engineering charts and their installation requirements. The example model route is outside the scope of Release 1a, which targets buffered MCP `tools/call` on stock Envoy. Local policy verification is available for existing signed bundles.
 
 <details>
 <summary>Explore the proposed cluster configuration, policy example and rollout plan</summary>
