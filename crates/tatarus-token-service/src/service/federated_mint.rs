@@ -200,6 +200,7 @@ impl TokenService {
             identity,
             root: RootMintRequest {
                 edge_caller: req.edge_caller,
+                edge_pod: req.edge_pod,
                 client_id: req.client_id,
                 sub,
                 session_started_at: Some(session_started_at),

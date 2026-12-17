@@ -5117,7 +5117,7 @@ evidence:
   covers: partial
   tests:
   - tatarus-memory::erasure::derived_records_are_hidden_without_deleting_an_unrelated_team_entry
-  shows: The predicate covers a named write and records derived from it while excluding unrelated writes in the same team partition.
+  shows: The predicate covers a named write and records derived from it while excluding unrelated writes in the same team partition; the guard evaluates it through the erasure port before releasing reads and searches and before accepting derived writes, failing closed when the journal is unavailable.
   not_shown: Provenance read-back from a deployed provider that rewrites or restores memory.
 - requirement: MEM-093
   covers: partial

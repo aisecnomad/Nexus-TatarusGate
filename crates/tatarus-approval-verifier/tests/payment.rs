@@ -127,7 +127,9 @@ async fn decide(
     sign_count: u32,
 ) -> Result<AssertionOutcome, DeskError> {
     let page = desk.page(ticket_id).await.unwrap();
-    let challenge = desk.challenge(ticket_id, &rule()).await?;
+    let challenge = desk
+        .challenge(ticket_id, &rule(), Decision::Approve)
+        .await?;
     clock.advance(Duration::from_secs(4));
     let key = world.key_of("person:alice");
     let built = if answer.through_browser {
@@ -321,7 +323,10 @@ async fn a_plain_assertion_on_a_payment_ticket_is_refused_by_name() {
 
     // A confirmation of other payment data than the ticket's is refused too.
     let page = desk.page(&ticket()).await.unwrap();
-    let challenge = desk.challenge(&ticket(), &rule()).await.unwrap();
+    let challenge = desk
+        .challenge(&ticket(), &rule(), Decision::Approve)
+        .await
+        .unwrap();
     clock.advance(Duration::from_secs(4));
     let mut other = page.payment.clone().unwrap();
     other.amount = "25000.00".to_owned();

@@ -27,6 +27,7 @@
 extern crate self as tatarus_tokend;
 
 pub mod admission;
+pub mod bindings;
 pub mod config;
 pub mod feed;
 pub mod log;
@@ -39,6 +40,9 @@ pub mod server;
 pub use tatarus_token_api::wire;
 
 pub use admission::{AdmissionLimits, Allowance, InvalidAllowance};
+pub use bindings::{
+    POD_BINDINGS_DIR, PodBindingJournal, PodBindingJournalError, PodBindingUnwritable,
+};
 pub use mintlog::{MintLog, MintLogUnavailable, WalMintLog};
 pub use refusals::{REFUSAL_LINES_PER_WINDOW, REFUSAL_WINDOW_SECS};
 pub use replay::MemoryReplayStore;

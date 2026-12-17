@@ -131,6 +131,22 @@ impl Approved {
         } else {
             backend.destructive_scopes = scopes(&["payments:refund"]);
         }
+        // B1 walkthrough: the specialist is also granted a second scope at
+        // this backend, so substituting it passes the grant check and must
+        // be refused by the approval's exact scope binding alone.
+        backend
+            .supported_scopes
+            .insert(ScopeName::parse("payments:read").unwrap());
+        let specialist_entry = doc
+            .agents
+            .iter_mut()
+            .find(|agent| agent.name == name("specialist-agent"))
+            .unwrap();
+        specialist_entry
+            .allowed_targets
+            .entry(name("payments-mcp"))
+            .or_default()
+            .insert(ScopeName::parse("payments:read").unwrap());
         svc.update_catalog(world.sign_and_load_catalog(&doc).1)
             .unwrap();
         if with_registry {
@@ -147,6 +163,7 @@ impl Approved {
                 RootMintRequest {
                     session: None,
                     edge_caller: world.edge_spiffe.clone(),
+                    edge_pod: None,
                     client_id: "edge-web".to_owned(),
                     sub: Subject::User(user.clone()),
                     session_started_at: Some(T0),
@@ -295,6 +312,7 @@ impl Approved {
             )
             .to_prefixed(),
             holding_rules: BTreeSet::from([rule()]),
+            scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
             ticket_nonce: [0x5a; 32],
             expires_at: T0.plus(SINGLE_APPROVER_TTL),
             preview: PreviewBinding::Digest {
@@ -439,6 +457,16 @@ impl Approved {
         approval: Option<ApprovalEvidence>,
         bytes: &[u8],
     ) -> Result<MintedToken, MintError> {
+        self.exchange_scopes(n, approval, bytes, &["payments:refund"])
+    }
+
+    fn exchange_scopes(
+        &mut self,
+        n: u8,
+        approval: Option<ApprovalEvidence>,
+        bytes: &[u8],
+        requested: &[&str],
+    ) -> Result<MintedToken, MintError> {
         self.svc.exchange(
             ExchangeRequest {
                 canonical_request: Some(bytes.to_vec()),
@@ -446,7 +474,7 @@ impl Approved {
                 caller: ExchangeCaller::Direct(self.specialist.clone()),
                 target_backend: name("payments-mcp"),
                 target_tool: Some(refund_tool()),
-                requested_scopes: scopes(&["payments:refund"]),
+                requested_scopes: scopes(requested),
                 operation_binding: Some((op(n), sha256(bytes))),
                 approval,
             },
@@ -1462,4 +1490,74 @@ fn approved_writes_require_enforced_preview_and_expire_with_the_ticket() {
     world.svc.hold_approval_ticket(ticket).unwrap();
     let minted = world.exchange(1, None).unwrap();
     assert_eq!(minted.claims.exp, expires_at.as_secs());
+}
+
+#[test]
+fn approval_for_one_scope_cannot_mint_another_granted_scope() {
+    // B1 walkthrough, non-payment route: the approval binds
+    // {payments:refund}; payments:read is granted to the specialist, so the
+    // grant check passes. Both the singleton rule and exact scope binding
+    // prohibit substitution. The subset case below isolates exact binding.
+    let mut world = Approved::new();
+    let subject = world.subject();
+    let ticket = world.approved_ticket(subject.clone(), 0x42);
+    let h = *ticket.h();
+    let ticket_id = ticket.ticket_id().clone();
+    world.svc.hold_approval_ticket(ticket).unwrap();
+    world.write_intent(1, Some(h));
+    let before = world.charged();
+    let refused_exchange = world.exchange_scopes(
+        1,
+        Some(evidence_for(&ticket_id, subject)),
+        CALL,
+        &["payments:read"],
+    );
+    assert_eq!(
+        refused_exchange.err(),
+        Some(refused(ApprovalRefusal::OtherCall))
+    );
+    assert_eq!(world.charged(), before);
+}
+
+#[test]
+fn scope_set_mismatch_in_either_direction_is_refused() {
+    // Superset: approved {payments:refund}, requested both granted scopes.
+    let mut world = Approved::new();
+    let subject = world.subject();
+    let ticket = world.approved_ticket(subject.clone(), 0x42);
+    let h = *ticket.h();
+    let ticket_id = ticket.ticket_id().clone();
+    world.svc.hold_approval_ticket(ticket).unwrap();
+    world.write_intent(1, Some(h));
+    let before = world.charged();
+    assert_eq!(
+        world
+            .exchange_scopes(
+                1,
+                Some(evidence_for(&ticket_id, subject)),
+                CALL,
+                &["payments:refund", "payments:read"],
+            )
+            .err(),
+        Some(refused(ApprovalRefusal::OtherCall))
+    );
+    assert_eq!(world.charged(), before);
+
+    // Subset: approved {payments:refund, payments:read}, requested one.
+    let mut world = Approved::new();
+    let mut subject = world.subject();
+    subject.scopes = scopes(&["payments:refund", "payments:read"]);
+    let ticket = world.approved_ticket(subject.clone(), 0x42);
+    let h = *ticket.h();
+    let ticket_id = ticket.ticket_id().clone();
+    world.svc.hold_approval_ticket(ticket).unwrap();
+    world.write_intent(1, Some(h));
+    let before = world.charged();
+    assert_eq!(
+        world
+            .exchange(1, Some(evidence_for(&ticket_id, subject)))
+            .err(),
+        Some(refused(ApprovalRefusal::OtherCall))
+    );
+    assert_eq!(world.charged(), before);
 }

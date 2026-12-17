@@ -59,6 +59,11 @@ def canonicalize(raw: bytes | str) -> bytes:
         data = raw
     if len(data) > MAX_INPUT_BYTES:
         raise CanonError("input exceeds the size limit")
+    if data.startswith(b"\xef\xbb\xbf"):
+        # RFC 8259 section 8.1 forbids a byte order mark and parsers
+        # differ on whether they skip one; refuse it by name, as the
+        # Rust canonicaliser does.
+        raise CanonError("input starts with a byte order mark")
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as err:

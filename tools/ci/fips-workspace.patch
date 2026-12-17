@@ -119,8 +119,8 @@ index 1b0f6f9d..b47ff4eb 100644
 +aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["fips"] }
  zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
  # No `tls12` feature: TLS 1.2 is not compiled in.
--rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
-+rustls = { version = "=0.23.48", default-features = false, features = ["fips", "std", "prefer-post-quantum"] }
+-rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
++rustls = { version = "=0.23.49", default-features = false, features = ["fips", "std", "prefer-post-quantum"] }
  tokio-rustls = { version = "=0.26.6", default-features = false }
  rustls-webpki = { version = "=0.103.17", default-features = false, features = ["std"] }
  rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["std"] }

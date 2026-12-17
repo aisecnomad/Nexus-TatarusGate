@@ -830,6 +830,34 @@ pub fn check_request(
     check_request_bytes(certificate, route_name, &bytes)
 }
 
+/// `check_request` for a request with another method or path than the
+/// governed `POST /mcp`.
+pub fn check_request_to(
+    certificate: Option<String>,
+    route_name: Option<&str>,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> CheckRequest {
+    let mut raw = vec![
+        HeaderValue::raw(":method", method.as_bytes()),
+        HeaderValue::raw(":path", path.as_bytes()),
+    ];
+    raw.extend(
+        headers
+            .iter()
+            .map(|(k, v)| HeaderValue::raw(k, v.as_bytes())),
+    );
+    check_request_with(
+        certificate,
+        route_name,
+        HttpRequest {
+            header_map: Some(EnvoyHeaderMap { headers: raw }),
+            ..http_request()
+        },
+    )
+}
+
 /// `check_request` with header values that need not be UTF-8, as the raw
 /// form carries whatever bytes the caller sent.
 pub fn check_request_bytes(

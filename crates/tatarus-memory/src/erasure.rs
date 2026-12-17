@@ -13,7 +13,7 @@ use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{BackendName, Namespace, OperationId, Sha256Digest, UnixMillis, UserHandle};
 use tatarus_crypto::sha256;
 
-use crate::{EntryKey, Owner, Partition, Unavailable};
+use crate::{EntryKey, ErasureCheck, Owner, Partition, Unavailable};
 
 mod postgres;
 pub use postgres::PostgresErasure;
@@ -148,7 +148,10 @@ impl Plan {
     }
 
     /// Whether a record or any of its independently established source writes
-    /// is covered by this tombstone. Evaluate it before releasing a read.
+    /// is covered by this tombstone. This is the journal-side predicate the
+    /// guard's read path evaluates through [`ErasureCheck`]: for a single
+    /// authorised plan the plan itself is the check; for the durable
+    /// journal the same semantics are answered from committed tombstones.
     #[must_use]
     pub fn blocks(&self, entry: &EntryKey, derived_from: &[EntryKey]) -> bool {
         self.blocks_key(entry) || derived_from.iter().any(|origin| self.blocks_key(origin))
@@ -200,6 +203,18 @@ pub trait Journal: Sync {
         target: &Target,
         digest: Sha256Digest,
     ) -> impl Future<Output = Result<Preparation, Unavailable>> + Send;
+
+    /// Whether `entry` or any entry in its recorded lineage is covered by
+    /// an active tombstone in this journal. The default refuses: a journal
+    /// that cannot answer must never be read as "not erased", so the guard
+    /// fails closed until the implementation answers from durable state.
+    fn blocks(
+        &self,
+        _entry: &EntryKey,
+        _derived_from: &[EntryKey],
+    ) -> impl Future<Output = Result<bool, Unavailable>> + Send {
+        async { Err(Unavailable) }
+    }
 
     /// Finalizes an unchanged plan without lifting its tombstones.
     fn complete(
@@ -327,4 +342,18 @@ pub async fn erase(
     }
     journal.complete(plan, digest).await?;
     Ok(Outcome::Complete)
+}
+
+/// A single authorised plan is its own read-path check: the guard evaluates
+/// exactly this predicate before releasing a record or accepting a derived
+/// write. Deployments with many plans use the durable journal instead,
+/// which answers the same question from committed tombstones.
+impl ErasureCheck for Plan {
+    async fn blocks(
+        &self,
+        entry: &EntryKey,
+        derived_from: &[EntryKey],
+    ) -> Result<bool, Unavailable> {
+        Ok(Plan::blocks(self, entry, derived_from))
+    }
 }

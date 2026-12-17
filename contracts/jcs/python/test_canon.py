@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from canon import CanonError, canonicalize
+from test_corpus import SharedCorpus  # noqa: F401  (run by unittest.main)
 
 FIXTURES = Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "contracts"
 VECTORS = FIXTURES / "jcs" / "vectors.json"

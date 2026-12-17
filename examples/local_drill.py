@@ -61,6 +61,10 @@ def json_events(child):
     return events
 
 
+DRILL_TXN = "del-00000000-0000-4000-8000-000000000001"
+NEXT_DRILL_TXN = "del-00000000-0000-4000-8000-000000000002"
+
+
 def run_drill(binary, directory):
     directory = pathlib.Path(directory)
     journal = directory / "revocations.jsonl"
@@ -68,8 +72,9 @@ def run_drill(binary, directory):
     public = directory / "revocation.pub"
     freshness_secret = directory / "freshness.key"
     freshness_public = directory / "freshness.pub"
-    target = ["--tenant", "drill", "--kind", "transaction", "--value", "txn-1"]
-    next_target = [*target[:-1], "txn-2"]
+    # The authority admits a kill that names a real identifier of its kind.
+    target = ["--tenant", "drill", "--kind", "transaction", "--value", DRILL_TXN]
+    next_target = [*target[:-1], NEXT_DRILL_TXN]
     socket_dir = ["--dir", str(directory)]
     authority_pin = ["--cluster", "local", "--key", str(public)]
     subscriber_pins = [*authority_pin, "--freshness-key", str(freshness_public)]

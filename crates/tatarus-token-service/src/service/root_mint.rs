@@ -109,8 +109,9 @@ impl TokenService {
         // Every tree that is opened makes room first, so the store holds the live trees and not
         // every tree there has been. An ended tree mints nothing, so this refuses nobody.
         self.expire_trees(now);
-        // A revoked edge workload, or one in a revoked tenant, starts no tree (`REV-016`, `REV-020`).
-        revocations.check_workload(&req.edge_caller)?;
+        // A revoked edge workload, one in a revoked tenant, or a revoked instance of the edge
+        // starts no tree (`REV-016`, `REV-017`, `REV-020`).
+        revocations.check_edge(&req.edge_caller, req.edge_pod.as_ref())?;
         // A token for one operation is a terminal dispatch credential, minted only
         // against that call's dispatch intent. An intent names its tree, and this tree has no
         // name until it is opened below, so none can be on record. The exchange checks one.
@@ -399,7 +400,7 @@ impl TokenService {
             if matches!(state, PodBindingState::PerTxn(_)) {
                 bound_to_this_tree = Some(pod.clone());
             }
-            self.pod_isolation.insert(pod, state);
+            self.bind_pod(pod, state);
         }
         self.store.open_tree(tree, record, jti, lineage, meta);
 

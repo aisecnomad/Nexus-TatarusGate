@@ -226,6 +226,7 @@ fn notice() -> (Delivery, IndependentNoticeView) {
         h_prefixed: h.to_prefixed(),
         tool: sanitize_display_text("annotate_record", 100),
         target: sanitize_display_text("https://records.example", 100),
+        scopes: vec![sanitize_display_text("records:write", 100)],
         key_arguments: vec![sanitize_display_text("record=synthetic-1", 100)],
         code: NoticeCode::Compare(CompareCode::for_digest(&h)),
         total_truncated_fields: 0,

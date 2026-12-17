@@ -33,7 +33,12 @@
 //! 5. the caller may write this statement: a person's decision on an
 //!    unknown outcome is an outcome that only a resolver may write, and a
 //!    resolver writes nothing else ([`crate::access`]);
-//! 6. the statement's time is within a minute of the replica's clock;
+//! 6. the statement's time is within [`MAX_STATEMENT_SKEW`] of the replica's
+//!    clock, except an unresolved outcome (`resolved_by` is absent), which
+//!    may be up to [`OUTCOME_RECOVERY_HORIZON`] behind that clock. A future
+//!    time is never given the longer window. A digest the replica already
+//!    holds is acknowledged without a second write; a different statement
+//!    for the same operation is a conflict (ADR 0032);
 //! 7. the replica holds no contradicting statement (record 0010), and where
 //!    the statement is an intent or an outcome other than a person's
 //!    decision, the replica holds no intent and no such outcome of the
@@ -50,6 +55,7 @@ use http::{Method, Request, Response};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use tatarus_canon::parse_as;
+use tatarus_core::limits::audit::OUTCOME_RECOVERY_HORIZON;
 use tatarus_core::{Clock, Reason, Refusal, SpiffeId, Stage, UnixMillis};
 use tatarus_net::{
     BodyError, PeerIdentity, ServerLimits, ServerTls, ShutdownReport, read_limited_within,
@@ -61,6 +67,7 @@ use tokio::time::Instant;
 
 pub use crate::access::WalAccess;
 use crate::record::{RecordError, WalRecord};
+use crate::statement::Statement;
 use crate::store::{MAX_PAGE_RECORDS, StoreError, StoreOpenReport, WalStore};
 use crate::wire::{
     AppendAck, AppendRequest, HEALTH_PATH, HealthReport, MAX_REQUEST_BYTES, RECORDS_PATH,
@@ -283,7 +290,7 @@ async fn append(
         return refuse(Reason::RouteForbidden, Stage::Admit);
     }
 
-    if skewed(verified.statement().time(), now) {
+    if skewed(verified.statement(), now) {
         tracing::debug!("refused a statement whose time is far from the replica's clock");
         return refuse(Reason::MalformedRequest, Stage::Validate);
     }
@@ -318,8 +325,39 @@ async fn append(
     }
 }
 
-fn skewed(time: UnixMillis, now: UnixMillis) -> bool {
-    time.abs_diff(now) > MAX_STATEMENT_SKEW
+/// Whether a statement's time is too far from the replica's clock to store.
+///
+/// A statement dated ahead of the clock is never given more than
+/// [`MAX_STATEMENT_SKEW`]. Neither is one dated behind it, with one
+/// exception: an outcome that the enforcement point which dispatched the
+/// call signed itself. That statement is retried from the node's outcome
+/// journal after a quorum was missed, so its lateness measures an outage and
+/// not a clock. Refusing it would leave the intent open for good and the
+/// journal slot taken for good. The exception widens no authority: the
+/// caller is still authenticated now, its key certificate must be in force
+/// now and at the statement's time, and the store still refuses an outcome
+/// that contradicts one it holds or that another instance dispatched.
+fn skewed(statement: &Statement, now: UnixMillis) -> bool {
+    outside_window(statement.time(), now, oldest_accepted(statement))
+}
+
+fn outside_window(time: UnixMillis, now: UnixMillis, oldest: Duration) -> bool {
+    if time > now {
+        return time.since(now) > MAX_STATEMENT_SKEW;
+    }
+    now.since(time) > oldest
+}
+
+fn oldest_accepted(statement: &Statement) -> Duration {
+    match statement {
+        Statement::Outcome(outcome) if outcome.resolved_by.is_none() => OUTCOME_RECOVERY_HORIZON,
+        Statement::TaskGrant(_)
+        | Statement::Intent(_)
+        | Statement::Outcome(_)
+        | Statement::Mint(_)
+        | Statement::ApprovalUse(_)
+        | Statement::RevocationAccepted(_) => MAX_STATEMENT_SKEW,
+    }
 }
 
 async fn read(state: &State, request: &Request<Incoming>) -> Response<Full<Bytes>> {
@@ -426,15 +464,33 @@ mod tests {
     #[test]
     fn a_statement_a_minute_from_now_is_accepted_and_one_beyond_is_not() {
         let now = UnixMillis(1_800_000_000_000);
-        assert!(!skewed(now.plus(MAX_STATEMENT_SKEW), now));
-        assert!(!skewed(now.minus(MAX_STATEMENT_SKEW), now));
-        assert!(skewed(
-            now.plus(MAX_STATEMENT_SKEW + Duration::from_millis(1)),
-            now
+        let beyond = MAX_STATEMENT_SKEW + Duration::from_millis(1);
+        assert!(!outside_window(
+            now.plus(MAX_STATEMENT_SKEW),
+            now,
+            MAX_STATEMENT_SKEW
         ));
-        assert!(skewed(
-            now.minus(MAX_STATEMENT_SKEW + Duration::from_millis(1)),
-            now
+        assert!(!outside_window(
+            now.minus(MAX_STATEMENT_SKEW),
+            now,
+            MAX_STATEMENT_SKEW
         ));
+        assert!(outside_window(now.plus(beyond), now, MAX_STATEMENT_SKEW));
+        assert!(outside_window(now.minus(beyond), now, MAX_STATEMENT_SKEW));
+    }
+
+    #[test]
+    fn a_longer_past_window_never_lengthens_the_future_one() {
+        let now = UnixMillis(1_800_000_000_000);
+        let beyond = MAX_STATEMENT_SKEW + Duration::from_millis(1);
+        let horizon = OUTCOME_RECOVERY_HORIZON;
+        assert!(!outside_window(now.minus(horizon), now, horizon));
+        assert!(outside_window(
+            now.minus(horizon + Duration::from_millis(1)),
+            now,
+            horizon
+        ));
+        assert!(!outside_window(now.plus(MAX_STATEMENT_SKEW), now, horizon));
+        assert!(outside_window(now.plus(beyond), now, horizon));
     }
 }

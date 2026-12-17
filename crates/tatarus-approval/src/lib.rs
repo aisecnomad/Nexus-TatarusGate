@@ -100,9 +100,10 @@ pub use ticket::{
     check_on_duty_availability, pause_signal_for_ticket,
 };
 pub use webauthn::{
-    AssertionError, AssertionResponse, Ceremony, RelyingParty, VerifiedAssertion,
-    der_signature_to_fixed, derive_webauthn_challenge, encoded_webauthn_challenge,
-    verify_assertion,
+    AssertionError, AssertionResponse, Ceremony, RelyingParty, SignedDecision, VerifiedAssertion,
+    VerifiedDenial, WEBAUTHN_CHALLENGE_DOMAIN, WEBAUTHN_DENIAL_DOMAIN, der_signature_to_fixed,
+    derive_webauthn_challenge, encoded_challenge_for, encoded_webauthn_challenge, verify_assertion,
+    verify_denial,
 };
 
 use tatarus_core::Reason;

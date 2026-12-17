@@ -121,9 +121,11 @@ pub enum TransitionError {
 /// Tracks operation state transitions and checks engine-level invariants.
 ///
 /// An allowed operation moves through `Open -> Settled | Released | Closed`,
-/// a held one through `Held -> Closed`. The verifier rejects illegal
-/// transitions (double settlement, settlement after release, settlement of a
-/// held call, etc.) and leaves the recorded state as it was.
+/// a held one through `Held -> Open | Held | Released | Closed` on
+/// re-evaluation or close. Settled, released and closed are terminal. The
+/// verifier rejects illegal transitions (double settlement, settlement after
+/// release, settlement of a held call, re-evaluation of a terminal operation,
+/// etc.) and leaves the recorded state as it was.
 #[derive(Debug, Clone)]
 pub struct EngineStateVerifier {
     operations: BTreeMap<OperationId, OperationPhase>,
@@ -162,23 +164,43 @@ impl EngineStateVerifier {
     /// and recording that denial must not make the open reservation look
     /// released: the evaluation is counted and the phase is unchanged.
     ///
+    /// A held operation may be evaluated again: `Allow` opens it (the
+    /// approval flow), `Hold` keeps it held, and any other outcome releases
+    /// it. A settled, released or closed operation is terminal: re-evaluating
+    /// it under the same id is refused, so a denial or finalization can never
+    /// be overwritten by a later evaluation. This is where
+    /// [`EngineStateInvariant::NoDoubleFinalization`] and
+    /// [`EngineStateInvariant::ClosedNotOpen`] are also enforced.
+    ///
+    /// Every call increments [`Self::evaluation_count`], including refusals.
+    ///
     /// # Errors
     /// Returns [`TransitionError::AlreadyOpen`] if `op` is allowed while its
-    /// reservation is still open. The recorded phase does not change.
+    /// reservation is still open, and
+    /// [`TransitionError::AlreadySettled`],
+    /// [`TransitionError::AlreadyReleased`] or
+    /// [`TransitionError::AlreadyClosed`] if `op` is already in that terminal
+    /// phase. On any error the recorded phase and outcome do not change.
     pub fn record_evaluation(
         &mut self,
         op: &OperationId,
         outcome: RecordedOutcome,
     ) -> Result<StateTransition, TransitionError> {
         self.evaluation_count = self.evaluation_count.saturating_add(1);
-        if self.operations.get(op) == Some(&OperationPhase::Open) {
-            return match outcome {
-                RecordedOutcome::Allow => Err(TransitionError::AlreadyOpen),
-                RecordedOutcome::Deny
-                | RecordedOutcome::Hold
-                | RecordedOutcome::BudgetExhausted
-                | RecordedOutcome::Outage => Ok(StateTransition::Evaluated),
-            };
+        match self.operations.get(op) {
+            Some(OperationPhase::Open) => {
+                return match outcome {
+                    RecordedOutcome::Allow => Err(TransitionError::AlreadyOpen),
+                    RecordedOutcome::Deny
+                    | RecordedOutcome::Hold
+                    | RecordedOutcome::BudgetExhausted
+                    | RecordedOutcome::Outage => Ok(StateTransition::Evaluated),
+                };
+            }
+            Some(OperationPhase::Settled) => return Err(TransitionError::AlreadySettled),
+            Some(OperationPhase::Released) => return Err(TransitionError::AlreadyReleased),
+            Some(OperationPhase::Closed) => return Err(TransitionError::AlreadyClosed),
+            Some(OperationPhase::Held) | None => {}
         }
         self.outcomes.insert(op.clone(), outcome);
         let phase = match outcome {
@@ -751,6 +773,267 @@ mod tests {
         let text = json.unwrap();
         assert!(text.contains("OperationsConsistent"));
         assert!(text.contains("test violation"));
+    }
+
+    /// A denial is terminal: allowing the same id afterwards must not flip
+    /// the operation back to Open or erase the recorded denial.
+    #[test]
+    fn a_denied_operation_cannot_be_allowed_under_the_same_id() {
+        let mut v = EngineStateVerifier::new();
+        let id = op(70);
+        v.record_evaluation(&id, RecordedOutcome::Deny).unwrap();
+        assert_eq!(
+            v.record_evaluation(&id, RecordedOutcome::Allow)
+                .unwrap_err(),
+            TransitionError::AlreadyReleased,
+        );
+        assert_eq!(v.phase_of(&id), Some(OperationPhase::Released));
+        assert_eq!(v.outcomes.get(&id), Some(&RecordedOutcome::Deny));
+        assert!(v.check_drained().is_empty());
+        assert!(v.is_consistent());
+    }
+
+    #[test]
+    fn a_settled_operation_cannot_be_reevaluated() {
+        let mut v = EngineStateVerifier::new();
+        let id = op(71);
+        v.record_evaluation(&id, RecordedOutcome::Allow).unwrap();
+        v.record_settlement(&id).unwrap();
+        for outcome in [RecordedOutcome::Allow, RecordedOutcome::Deny] {
+            assert_eq!(
+                v.record_evaluation(&id, outcome).unwrap_err(),
+                TransitionError::AlreadySettled,
+                "{outcome:?}",
+            );
+            assert_eq!(v.phase_of(&id), Some(OperationPhase::Settled));
+            assert_eq!(v.outcomes.get(&id), Some(&RecordedOutcome::Allow));
+        }
+        assert!(v.check_drained().is_empty());
+    }
+
+    #[test]
+    fn a_closed_operation_cannot_be_reevaluated() {
+        let mut v = EngineStateVerifier::new();
+        let id = op(72);
+        v.record_evaluation(&id, RecordedOutcome::Allow).unwrap();
+        v.record_settlement(&id).unwrap();
+        v.record_close(&id).unwrap();
+        assert_eq!(
+            v.record_evaluation(&id, RecordedOutcome::Allow)
+                .unwrap_err(),
+            TransitionError::AlreadyClosed,
+        );
+        assert_eq!(v.phase_of(&id), Some(OperationPhase::Closed));
+        assert_eq!(v.outcomes.get(&id), Some(&RecordedOutcome::Allow));
+        assert!(v.check_drained().is_empty());
+    }
+
+    /// The approval flow only opens a held call on Allow; a denial on
+    /// re-evaluation releases it, and from there the id is terminal.
+    #[test]
+    fn a_held_operation_denied_on_reevaluation_is_released() {
+        let mut v = EngineStateVerifier::new();
+        let id = op(73);
+        v.record_evaluation(&id, RecordedOutcome::Hold).unwrap();
+        v.record_evaluation(&id, RecordedOutcome::Deny).unwrap();
+        assert_eq!(v.phase_of(&id), Some(OperationPhase::Released));
+        assert_eq!(v.outcomes.get(&id), Some(&RecordedOutcome::Deny));
+        assert_eq!(
+            v.record_evaluation(&id, RecordedOutcome::Allow)
+                .unwrap_err(),
+            TransitionError::AlreadyReleased,
+        );
+        assert_eq!(v.phase_of(&id), Some(OperationPhase::Released));
+    }
+
+    fn verifier_in_phase(phase: OperationPhase, id: &OperationId) -> EngineStateVerifier {
+        let mut v = EngineStateVerifier::new();
+        match phase {
+            OperationPhase::Open => {
+                v.record_evaluation(id, RecordedOutcome::Allow).unwrap();
+            }
+            OperationPhase::Held => {
+                v.record_evaluation(id, RecordedOutcome::Hold).unwrap();
+            }
+            OperationPhase::Settled => {
+                v.record_evaluation(id, RecordedOutcome::Allow).unwrap();
+                v.record_settlement(id).unwrap();
+            }
+            OperationPhase::Released => {
+                v.record_evaluation(id, RecordedOutcome::Deny).unwrap();
+            }
+            OperationPhase::Closed => {
+                v.record_evaluation(id, RecordedOutcome::Allow).unwrap();
+                v.record_settlement(id).unwrap();
+                v.record_close(id).unwrap();
+            }
+        }
+        assert_eq!(v.phase_of(id), Some(phase));
+        v
+    }
+
+    /// Exhaustive phase × outcome matrix for `record_evaluation`: every one
+    /// of the 25 cells asserts the exact result, phase and recorded outcome.
+    /// Terminal phases (Settled/Released/Closed) refuse every outcome and
+    /// keep their outcome; Open keeps its reservation; only Held moves.
+    #[test]
+    fn record_evaluation_phase_outcome_matrix_is_exhaustive() {
+        use OperationPhase::{Closed, Held, Open, Released, Settled};
+        use RecordedOutcome::{Allow, BudgetExhausted, Deny, Hold, Outage};
+
+        // (existing phase, outcome, expected result, expected phase,
+        //  expected recorded outcome)
+        type Case = (
+            OperationPhase,
+            RecordedOutcome,
+            Result<StateTransition, TransitionError>,
+            OperationPhase,
+            RecordedOutcome,
+        );
+        let ok = Ok(StateTransition::Evaluated);
+        let cases: [Case; 25] = [
+            (Open, Allow, Err(TransitionError::AlreadyOpen), Open, Allow),
+            (Open, Deny, ok.clone(), Open, Allow),
+            (Open, Hold, ok.clone(), Open, Allow),
+            (Open, BudgetExhausted, ok.clone(), Open, Allow),
+            (Open, Outage, ok.clone(), Open, Allow),
+            (Held, Allow, ok.clone(), Open, Allow),
+            (Held, Deny, ok.clone(), Released, Deny),
+            (Held, Hold, ok.clone(), Held, Hold),
+            (Held, BudgetExhausted, ok.clone(), Released, BudgetExhausted),
+            (Held, Outage, ok.clone(), Released, Outage),
+            (
+                Settled,
+                Allow,
+                Err(TransitionError::AlreadySettled),
+                Settled,
+                Allow,
+            ),
+            (
+                Settled,
+                Deny,
+                Err(TransitionError::AlreadySettled),
+                Settled,
+                Allow,
+            ),
+            (
+                Settled,
+                Hold,
+                Err(TransitionError::AlreadySettled),
+                Settled,
+                Allow,
+            ),
+            (
+                Settled,
+                BudgetExhausted,
+                Err(TransitionError::AlreadySettled),
+                Settled,
+                Allow,
+            ),
+            (
+                Settled,
+                Outage,
+                Err(TransitionError::AlreadySettled),
+                Settled,
+                Allow,
+            ),
+            (
+                Released,
+                Allow,
+                Err(TransitionError::AlreadyReleased),
+                Released,
+                Deny,
+            ),
+            (
+                Released,
+                Deny,
+                Err(TransitionError::AlreadyReleased),
+                Released,
+                Deny,
+            ),
+            (
+                Released,
+                Hold,
+                Err(TransitionError::AlreadyReleased),
+                Released,
+                Deny,
+            ),
+            (
+                Released,
+                BudgetExhausted,
+                Err(TransitionError::AlreadyReleased),
+                Released,
+                Deny,
+            ),
+            (
+                Released,
+                Outage,
+                Err(TransitionError::AlreadyReleased),
+                Released,
+                Deny,
+            ),
+            (
+                Closed,
+                Allow,
+                Err(TransitionError::AlreadyClosed),
+                Closed,
+                Allow,
+            ),
+            (
+                Closed,
+                Deny,
+                Err(TransitionError::AlreadyClosed),
+                Closed,
+                Allow,
+            ),
+            (
+                Closed,
+                Hold,
+                Err(TransitionError::AlreadyClosed),
+                Closed,
+                Allow,
+            ),
+            (
+                Closed,
+                BudgetExhausted,
+                Err(TransitionError::AlreadyClosed),
+                Closed,
+                Allow,
+            ),
+            (
+                Closed,
+                Outage,
+                Err(TransitionError::AlreadyClosed),
+                Closed,
+                Allow,
+            ),
+        ];
+
+        for (index, (phase, outcome, expected, expected_phase, expected_outcome)) in
+            cases.into_iter().enumerate()
+        {
+            let id = op(80);
+            let mut v = verifier_in_phase(phase, &id);
+            let before = v.evaluation_count();
+            assert_eq!(
+                v.record_evaluation(&id, outcome),
+                expected,
+                "cell {index}: {phase:?} + {outcome:?}",
+            );
+            assert_eq!(
+                v.phase_of(&id),
+                Some(expected_phase),
+                "cell {index}: {phase:?} + {outcome:?}",
+            );
+            assert_eq!(
+                v.outcomes.get(&id),
+                Some(&expected_outcome),
+                "cell {index}: {phase:?} + {outcome:?}",
+            );
+            // Refusals are counted too, uniformly.
+            assert_eq!(v.evaluation_count(), before + 1, "cell {index}");
+            assert!(v.is_consistent(), "cell {index}");
+        }
     }
 
     #[test]

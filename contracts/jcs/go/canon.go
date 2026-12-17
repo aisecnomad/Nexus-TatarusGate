@@ -53,6 +53,12 @@ func Canonicalize(raw []byte) ([]byte, error) {
 	if len(raw) > maxInputBytes {
 		return nil, refuse("input exceeds the size limit")
 	}
+	if bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF}) {
+		// RFC 8259 section 8.1 forbids a byte order mark and parsers
+		// differ on whether they skip one; refuse it by name, as the
+		// Rust canonicaliser does.
+		return nil, refuse("input starts with a byte order mark")
+	}
 	// encoding/json replaces invalid UTF-8 with U+FFFD and still succeeds.
 	// Two different invalid inputs would then share one canonical document.
 	if !utf8.Valid(raw) {

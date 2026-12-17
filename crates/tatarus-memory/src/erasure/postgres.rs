@@ -8,8 +8,8 @@ use tokio::time::timeout;
 use tokio_postgres::{Client, Transaction};
 
 use super::{Attempt, Journal, Plan, Preparation, Presence, Provider, Selector, Target};
-use crate::postgres::{entry_address, partition_address};
-use crate::{EntryKey, Unavailable};
+use crate::postgres::{entry_address, partition_address, tombstone_blocks};
+use crate::{EntryKey, ErasureCheck, Unavailable};
 
 const DEADLINE: Duration = Duration::from_millis(250);
 
@@ -50,6 +50,10 @@ impl PostgresErasure {
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_reviewer', 'INSERT,UPDATE')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
             AND NOT has_any_column_privilege(current_user, 'tatarus_memory.hold_receipt', 'INSERT,UPDATE')
+            AND has_table_privilege(current_user, 'tatarus_memory.tombstone', 'SELECT')
+            AND has_table_privilege(current_user, 'tatarus_memory.derived', 'SELECT')
+            AND NOT has_table_privilege(current_user, 'tatarus_memory.derived', 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(current_user, 'tatarus_memory.derived', 'INSERT,UPDATE')
             AND NOT has_table_privilege(current_user, 'tatarus_memory.tombstone', 'UPDATE,DELETE,TRUNCATE')
             FROM pg_catalog.pg_stat_ssl JOIN pg_catalog.pg_roles ON rolname = current_user
             WHERE pid = pg_catalog.pg_backend_pid()";
@@ -139,6 +143,49 @@ impl Journal for PostgresErasure {
         };
         timeout(DEADLINE, work).await.map_err(|_| Unavailable)?
     }
+
+    async fn blocks(
+        &self,
+        entry: &EntryKey,
+        derived_from: &[EntryKey],
+    ) -> Result<bool, Unavailable> {
+        self.tombstoned(entry, derived_from).await
+    }
+}
+
+impl PostgresErasure {
+    async fn tombstoned(
+        &self,
+        entry: &EntryKey,
+        derived_from: &[EntryKey],
+    ) -> Result<bool, Unavailable> {
+        if entry.partition.store != self.native_store
+            || derived_from
+                .iter()
+                .any(|origin| origin.partition.store != self.native_store)
+        {
+            // This journal cannot speak for another store's tombstones.
+            return Err(Unavailable);
+        }
+        let mut keys = Vec::with_capacity(derived_from.len().saturating_add(1));
+        keys.push(entry.clone());
+        keys.extend(derived_from.iter().cloned());
+        let work = async {
+            let db = self.db.lock().await;
+            tombstone_blocks(&db, &keys).await
+        };
+        timeout(DEADLINE, work).await.map_err(|_| Unavailable)?
+    }
+}
+
+impl ErasureCheck for PostgresErasure {
+    async fn blocks(
+        &self,
+        entry: &EntryKey,
+        derived_from: &[EntryKey],
+    ) -> Result<bool, Unavailable> {
+        self.tombstoned(entry, derived_from).await
+    }
 }
 
 impl Provider for PostgresErasure {
@@ -213,8 +260,7 @@ async fn prepare(
     if inserted == 0 {
         return status(tx, plan, digest).await?.ok_or(Unavailable);
     }
-    for target in plan.targets() {
-        let selection = Selection::new(target)?;
+    for selection in Selection::in_lock_order(plan)? {
         let partition = selection.partition.as_slice();
         tx.query_one("SELECT tatarus_memory.lock_partition($1)", &[&partition])
             .await
@@ -245,10 +291,13 @@ async fn legally_held(tx: &Transaction<'_>, plan: &Plan) -> Result<bool, Unavail
 async fn records_present(tx: &Transaction<'_>, selection: &Selection) -> Result<bool, Unavailable> {
     let row = tx
         .query_one(
-            "SELECT EXISTS (SELECT FROM tatarus_memory.entry
-        WHERE ciphertext IS NOT NULL AND (
-            (partition_address = $1 AND ($2 OR address = ANY($3::bytea[])))
-            OR (promoted_from_partition = $1 AND ($2 OR promoted_from_entry = ANY($3::bytea[])))))",
+            "SELECT EXISTS (SELECT FROM tatarus_memory.entry AS e
+        WHERE e.ciphertext IS NOT NULL AND (
+            (e.partition_address = $1 AND ($2 OR e.address = ANY($3::bytea[])))
+            OR (e.promoted_from_partition = $1 AND ($2 OR e.promoted_from_entry = ANY($3::bytea[])))
+            OR EXISTS (SELECT FROM tatarus_memory.derived AS d
+                WHERE d.address = e.address AND d.partition_address = e.partition_address AND d.origin_partition = $1
+                  AND ($2 OR d.origin_address = ANY($3::bytea[])))))",
             &[
                 &selection.partition.as_slice(),
                 &selection.all,
@@ -290,6 +339,18 @@ struct Selection {
 }
 
 impl Selection {
+    // The signed plan is ordered by Partition fields. Both lineage writers
+    // acquire locks in PostgreSQL bytea order on the hashed partition address.
+    fn in_lock_order(plan: &Plan) -> Result<Vec<Self>, Unavailable> {
+        let mut selections = plan
+            .targets()
+            .iter()
+            .map(Self::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        selections.sort_unstable_by_key(|selection| selection.partition);
+        Ok(selections)
+    }
+
     fn new(target: &Target) -> Result<Self, Unavailable> {
         let partition = *partition_address(&target.partition)?.as_bytes();
         let (all, addresses) = match &target.selector {
@@ -317,11 +378,57 @@ impl Selection {
 }
 
 async fn delete_records(tx: &Transaction<'_>, selection: &Selection) -> Result<(), Unavailable> {
-    tx.execute("UPDATE tatarus_memory.entry SET ciphertext = NULL
-                        WHERE ciphertext IS NOT NULL AND (
-                            (partition_address = $1 AND ($2 OR address = ANY($3::bytea[])))
-                            OR (promoted_from_partition = $1 AND ($2 OR promoted_from_entry = ANY($3::bytea[]))))",
+    tx.execute("UPDATE tatarus_memory.entry AS e SET ciphertext = NULL
+                        WHERE e.ciphertext IS NOT NULL AND (
+                            (e.partition_address = $1 AND ($2 OR e.address = ANY($3::bytea[])))
+                            OR (e.promoted_from_partition = $1 AND ($2 OR e.promoted_from_entry = ANY($3::bytea[])))
+                            OR EXISTS (SELECT FROM tatarus_memory.derived AS d
+                                WHERE d.address = e.address AND d.partition_address = e.partition_address AND d.origin_partition = $1
+                                  AND ($2 OR d.origin_address = ANY($3::bytea[]))))",
                         &[&selection.partition.as_slice(), &selection.all, &selection.addresses])
                         .await.map_err(|_| Unavailable)?;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::{Owner, Partition, PartitionTrust};
+    use tatarus_core::{Namespace, OperationId, UnixMillis, UserHandle};
+
+    #[test]
+    fn erasure_locks_follow_lineage_address_order_without_reordering_the_plan() {
+        let owner = UserHandle::from_bytes([4; 8]);
+        let tenant = Namespace::parse("finance").unwrap();
+        let targets = [PartitionTrust::Curated, PartitionTrust::Scratchpad].map(|trust| Target {
+            partition: Partition {
+                tenant: tenant.clone(),
+                domain: BackendName::parse("internal").unwrap(),
+                store: BackendName::parse("notes").unwrap(),
+                owner: Owner::Personal(owner.clone()),
+                trust,
+            },
+            selector: Selector::PersonalPartition,
+            backups_expire_at: UnixMillis::from_secs(120),
+        });
+        let plan = Plan::new(
+            OperationId::from_random([7; 16]),
+            tenant,
+            owner,
+            targets.into(),
+        )
+        .unwrap();
+        let digest = plan.digest().unwrap();
+        let mut addresses: Vec<_> = plan
+            .targets()
+            .iter()
+            .map(|t| *partition_address(&t.partition).unwrap().as_bytes())
+            .collect();
+        assert!(!addresses.is_sorted(), "fixture must reverse lock order");
+        addresses.sort_unstable();
+        let selections = Selection::in_lock_order(&plan).unwrap();
+        assert!(selections.iter().map(|s| s.partition).eq(addresses));
+        assert_eq!(plan.digest().unwrap(), digest);
+    }
 }

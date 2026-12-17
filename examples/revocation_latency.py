@@ -103,7 +103,8 @@ def measure(binary, gateway_count, tls_fixture=None, workload_api=None):
     schema = MTLS_SCHEMA if tls_fixture else SCHEMA
     sample = {"schema": schema, "run": run_id, "unix_ms": time.time_ns() // 1_000_000}
     names = [f"watcher-{n}" for n in range(1, gateway_count + 1)]
-    target = ["--tenant", "drill", "--kind", "transaction", "--value", run_id]
+    # The authority admits a kill that names a real transaction identifier.
+    target = ["--tenant", "drill", "--kind", "transaction", "--value", f"del-{uuid.UUID(run_id)}"]
     runtime = {**os.environ, "TOKIO_WORKER_THREADS": "2"}
     try:
         with tempfile.TemporaryDirectory(prefix="tatarus-latency-") as temporary, ExitStack() as stack:

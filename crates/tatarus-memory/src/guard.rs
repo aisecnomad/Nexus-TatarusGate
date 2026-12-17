@@ -11,9 +11,9 @@ use zeroize::Zeroizing;
 
 use crate::promotion::PROMOTED_ZONE;
 use crate::{
-    Action, Enforcement, EntryKey, Error, Insert, MAX_ENTRY_BYTES, MAX_SEARCH_ENTRIES, Owner,
-    PartitionTrust, PersonalPromotion, PromotionCommit, Provenance, Record, SCRATCHPAD_LIFETIME,
-    Session, Source, Store, Unavailable,
+    Action, Enforcement, EntryKey, ErasureCheck, Error, Insert, MAX_DERIVED_FROM, MAX_ENTRY_BYTES,
+    MAX_SEARCH_ENTRIES, Owner, PartitionTrust, PersonalPromotion, PromotionCommit, Provenance,
+    Record, SCRATCHPAD_LIFETIME, Session, Source, Store, Unavailable, lineage_valid,
 };
 
 /// Trusted configuration from the policy and routing plane.
@@ -61,25 +61,32 @@ pub struct ReadResult {
 }
 
 /// Applies the memory policy at the storage boundary.
-pub struct Guard<'a, S, E> {
+pub struct Guard<'a, S, E, J> {
     store: &'a S,
     enforcement: &'a E,
+    erasure: &'a J,
     clock: &'a dyn Clock,
     config: GuardConfig<'a>,
 }
 
-impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
-    /// Builds a guard around a trusted byte-preserving store and its policy ports.
+impl<'a, S: Store, E: Enforcement, J: ErasureCheck> Guard<'a, S, E, J> {
+    /// Builds a guard around a trusted byte-preserving store, its policy
+    /// ports and the erasure journal consulted before any release. There
+    /// is no guard without an erasure check: a record derived from an
+    /// erased origin must be hidden even when its own key was never
+    /// tombstoned, and an unavailable journal fails closed.
     #[must_use]
     pub fn new(
         store: &'a S,
         enforcement: &'a E,
+        erasure: &'a J,
         clock: &'a dyn Clock,
         config: GuardConfig<'a>,
     ) -> Self {
         Self {
             store,
             enforcement,
+            erasure,
             clock,
             config,
         }
@@ -98,6 +105,28 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
         key: EntryKey,
         source: Source,
         text: &str,
+    ) -> Result<Provenance, Error> {
+        self.write_derived(session, key, source, text, &[]).await
+    }
+
+    /// Screens and inserts a text write derived from existing entries,
+    /// recording the transitive lineage closure in the sealed provenance.
+    /// Every origin must be in scope, readable under policy, present and
+    /// not covered by an active tombstone; the closure is bounded by
+    /// [`MAX_DERIVED_FROM`], so an erased origin hides this record on
+    /// every later read and search, in any partition of the same store.
+    ///
+    /// # Errors
+    /// As [`Guard::write`], plus refusal for a missing, inaccessible,
+    /// tombstoned, self-referential, cross-tenant or cross-store origin
+    /// and for lineage that exceeds the bound once expanded.
+    pub async fn write_derived(
+        &self,
+        session: &Session<'_>,
+        key: EntryKey,
+        source: Source,
+        text: &str,
+        derived_from: &[EntryKey],
     ) -> Result<Provenance, Error> {
         if !in_scope(session, &key)
             || (session.sensitive_route && !session.sensitive_memory_enabled)
@@ -121,6 +150,10 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
         if zone == DataZone::Zone2 && screened.is_tainted() {
             return Err(Error::Denied);
         }
+        let derived_from = self.lineage(session, &key, derived_from).await?;
+        if self.erasure.blocks(&key, &derived_from).await? {
+            return Err(Error::Denied);
+        }
 
         let written_at = self.clock.now();
         let expires_at = written_at.plus(lifetime);
@@ -139,13 +172,14 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
                 zone,
                 digest: sha256(text.as_bytes()),
                 promotion: None,
+                derived_from,
             },
             text: Zeroizing::new(text.to_owned()),
         };
         // Freeze the exact bytes before checking the authoritative tree.
         let flags = self.write_taint(session).await?;
         if (zone == DataZone::Zone2 && flags.is_tainted())
-            || !current(&record.provenance, self.clock.now())
+            || !provenance_current(&record.provenance, self.clock.now())
         {
             return Err(Error::Denied);
         }
@@ -221,8 +255,26 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
             return Err(Error::Screened);
         }
         let now = self.clock.now();
-        if !current(&source.provenance, now) {
+        if !provenance_current(&source.provenance, now) {
             return Err(Error::Hidden);
+        }
+        let origins = source.provenance.origins().ok_or(Error::Hidden)?;
+        if self.erasure.blocks(request.source, origins).await? {
+            return Err(Error::Hidden);
+        }
+        let mut derived_from = origins.to_vec();
+        derived_from.push(request.source.clone());
+        derived_from.sort();
+        derived_from.dedup();
+        if !lineage_valid(request.destination, &derived_from) {
+            return Err(Error::Denied);
+        }
+        if self
+            .erasure
+            .blocks(request.destination, &derived_from)
+            .await?
+        {
+            return Err(Error::Denied);
         }
         let promotion = request.verify(session, &source, now)?;
         let expires_at = now.plus(self.config.curated_lifetime);
@@ -244,6 +296,7 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
                 zone: PROMOTED_ZONE,
                 digest: source.provenance.digest,
                 promotion: Some(promotion),
+                derived_from,
             },
             text: source.text,
         };
@@ -260,6 +313,60 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
             })
             .await?;
         self.finish_insert(inserted, destination.provenance)
+    }
+
+    /// Expands direct origins to their transitive closure. An origin the
+    /// caller cannot read, that is absent, or whose own lineage is
+    /// malformed cannot establish derivation, so the write is refused
+    /// rather than recorded with partial lineage an erasure would miss.
+    async fn lineage(
+        &self,
+        session: &Session<'_>,
+        key: &EntryKey,
+        direct: &[EntryKey],
+    ) -> Result<Vec<EntryKey>, Error> {
+        if direct.len() > MAX_DERIVED_FROM {
+            return Err(Error::Limit);
+        }
+        let mut closure = BTreeSet::new();
+        for origin in direct {
+            if origin == key
+                || origin.partition.tenant != key.partition.tenant
+                || origin.partition.store != key.partition.store
+                || !in_scope(session, origin)
+                || !self.enforcement.permits(session, origin, Action::Read)?
+            {
+                return Err(Error::Denied);
+            }
+            if self.erasure.blocks(origin, &[]).await? {
+                return Err(Error::Denied);
+            }
+            let record = self.store.get(origin).await?.ok_or(Error::Denied)?;
+            let origins = record.provenance.origins().ok_or(Error::Denied)?;
+            if &record.provenance.key != origin
+                || !provenance_current(&record.provenance, self.clock.now())
+                // A curated copy of scratchpad content is a promotion and
+                // needs its signed approval; derivation must not bypass it.
+                || (key.partition.trust == PartitionTrust::Curated
+                    && (origin.partition.trust == PartitionTrust::Scratchpad
+                        || record.provenance.zone == DataZone::Zone3))
+            {
+                return Err(Error::Denied);
+            }
+            if self.erasure.blocks(origin, origins).await? {
+                return Err(Error::Denied);
+            }
+            closure.insert(origin.clone());
+            closure.extend(origins.iter().cloned());
+            if closure.len() > MAX_DERIVED_FROM {
+                return Err(Error::Limit);
+            }
+        }
+        let closure: Vec<_> = closure.into_iter().collect();
+        if !lineage_valid(key, &closure) {
+            return Err(Error::Denied);
+        }
+        Ok(closure)
     }
 
     // Every partition must respect live barriers and the sensitive-data
@@ -282,7 +389,9 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
         match inserted {
             Insert::Written => Ok(provenance),
             Insert::Existing(original) => {
-                if !original.same_operation(&provenance) || !current(&original, self.clock.now()) {
+                if !original.same_operation(&provenance)
+                    || !provenance_current(&original, self.clock.now())
+                {
                     return Err(Error::Conflict);
                 }
                 Ok(*original)
@@ -323,14 +432,21 @@ impl<'a, S: Store, E: Enforcement> Guard<'a, S, E> {
         let record = self.store.get(key).await?.ok_or(Error::Hidden)?;
         let provenance = &record.provenance;
         let checked_at = self.clock.now();
+        let origins = provenance.origins().ok_or(Error::Hidden)?;
         if &provenance.key != key
-            || !current(provenance, checked_at)
+            || !provenance_current(provenance, checked_at)
             || record.text.len() > MAX_ENTRY_BYTES
             || sha256(record.text.as_bytes()) != provenance.digest
             || (session.automatic_read
                 && provenance.source.agent_output
                 && &provenance.tree == session.tree)
         {
+            return Err(Error::Hidden);
+        }
+        // Erasure is checked against the record and its whole recorded
+        // lineage before screening releases anything; an unavailable
+        // journal propagates as Unavailable, never as a release.
+        if self.erasure.blocks(key, origins).await? {
             return Err(Error::Hidden);
         }
         let base_zone = match key.partition.trust {
@@ -462,9 +578,106 @@ fn in_scope(session: &Session<'_>, key: &EntryKey) -> bool {
         }
 }
 
-fn current(provenance: &Provenance, now: UnixMillis) -> bool {
+/// The single validity predicate shared by the guard and the raw store, so
+/// the two layers cannot drift: a record is current only inside
+/// `[written_at, expires_at)`, and a scratchpad record never outlives
+/// [`SCRATCHPAD_LIFETIME`] from its write.
+pub(crate) fn provenance_current(provenance: &Provenance, now: UnixMillis) -> bool {
     provenance.written_at <= now
         && now < provenance.expires_at
         && (provenance.key.partition.trust == PartitionTrust::Curated
             || provenance.expires_at <= provenance.written_at.plus(SCRATCHPAD_LIFETIME))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::provenance_current;
+    use crate::{EntryKey, Owner, Partition, PartitionTrust, Provenance, Source};
+    use std::time::Duration;
+    use tatarus_core::{
+        BackendName, DataZone, Namespace, OperationId, SpiffeId, Subject, ToolName, Txn,
+        UnixMillis, UserHandle,
+    };
+    use tatarus_crypto::sha256;
+
+    fn provenance(
+        trust: PartitionTrust,
+        written_at: UnixMillis,
+        expires_at: UnixMillis,
+    ) -> Provenance {
+        Provenance {
+            key: EntryKey {
+                partition: Partition {
+                    tenant: Namespace::parse("finance").unwrap(),
+                    domain: BackendName::parse("eu-internal").unwrap(),
+                    store: BackendName::parse("memory").unwrap(),
+                    owner: Owner::Personal(UserHandle::from_bytes([7; 8])),
+                    trust,
+                },
+                id: OperationId::from_random([1; 16]),
+            },
+            writer: Subject::User(UserHandle::from_bytes([7; 8])),
+            actor: SpiffeId::parse("spiffe://example.org/ns/finance/sa/agent").unwrap(),
+            tree: Txn::from_random([2; 16]),
+            source: Source {
+                tool: ToolName::parse("remember").unwrap(),
+                model: None,
+                zone: DataZone::Zone2,
+                agent_output: false,
+            },
+            written_at,
+            expires_at,
+            zone: DataZone::Zone2,
+            digest: sha256(b"text"),
+            promotion: None,
+            derived_from: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn expiry_boundary_is_exclusive() {
+        let written = UnixMillis::from_secs(1_000);
+        let expires = UnixMillis::from_secs(2_000);
+        let record = provenance(PartitionTrust::Curated, written, expires);
+        assert!(provenance_current(&record, written));
+        assert!(provenance_current(&record, UnixMillis::from_secs(1_999)));
+        // expires_at == now is already hidden, at both layers.
+        assert!(!provenance_current(&record, expires));
+        assert!(!provenance_current(&record, UnixMillis::from_secs(2_001)));
+    }
+
+    #[test]
+    fn not_yet_valid_record_is_not_current() {
+        let record = provenance(
+            PartitionTrust::Curated,
+            UnixMillis::from_secs(2_000),
+            UnixMillis::from_secs(3_000),
+        );
+        assert!(!provenance_current(&record, UnixMillis::from_secs(1_999)));
+    }
+
+    #[test]
+    fn overlong_scratchpad_record_is_never_current() {
+        let written = UnixMillis::from_secs(1_000);
+        let overlong = provenance(
+            PartitionTrust::Scratchpad,
+            written,
+            written.plus(crate::SCRATCHPAD_LIFETIME + Duration::from_secs(1)),
+        );
+        assert!(!provenance_current(&overlong, written));
+        let at_cap = provenance(
+            PartitionTrust::Scratchpad,
+            written,
+            written.plus(crate::SCRATCHPAD_LIFETIME),
+        );
+        assert!(provenance_current(&at_cap, written));
+        // The cap is a scratchpad rule; curated retention is policy-chosen.
+        let curated = provenance(
+            PartitionTrust::Curated,
+            written,
+            written.plus(crate::SCRATCHPAD_LIFETIME + Duration::from_secs(1)),
+        );
+        assert!(provenance_current(&curated, written));
+    }
 }

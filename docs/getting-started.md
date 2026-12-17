@@ -56,7 +56,7 @@ Run `cargo run --locked -p tatarusctl -- --help` to inspect the full local CLI (
 | `init-key`, `init-journal`, `repair-journal` | Generate Ed25519 keys; initialize or repair a checksummed revocation journal |
 | `serve`, `kill`, `watch`, `revocation-checkpoint` | Run a local revocation authority, submit tenant-scoped kills, watch push/pull feeds, export signed checkpoints |
 | `receipt-append`, `receipt-verify` | Append decision receipts to a local spool and verify signatures/chain heads against pinned keys |
-| `policy verify`, `policy rollback` | Verify DSSE-signed Cedar policy bundles against pinned trust roots and `VersionGuard` state; re-sign two-signer rollbacks |
+| `policy verify`, `policy rollback-propose`, `policy rollback-cosign`, `policy rollback` | Verify DSSE-signed Cedar policy bundles against pinned trust roots and `VersionGuard` state; re-sign two-signer rollbacks, each signer on their own host with their own key (`rollback` needs both keys on one host and is for rehearsal) |
 
 ---
 

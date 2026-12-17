@@ -45,9 +45,18 @@ fn selector(kind: Kind, value: &str) -> Selector {
 
 impl Rig {
     fn new() -> Self {
+        Self::over(None)
+    }
+
+    /// A rig whose authority opens a journal that already holds `records`, as one written by
+    /// an earlier release does. The view is given nothing yet.
+    fn over(records: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let journal = dir.path().join("kills");
         Authority::initialize(&journal).unwrap();
+        if let Some(records) = records {
+            std::fs::write(&journal, records).unwrap();
+        }
         let entry = signing_key_from_seed(&ENTRY_SEED).unwrap();
         let freshness = signing_key_from_seed(&FRESHNESS_SEED).unwrap();
         let replica = Replica::new(CLUSTER, entry.public_key(), freshness.public_key()).unwrap();
@@ -179,14 +188,16 @@ fn every_kind_of_kill_becomes_the_selector_of_its_kind() {
 
 #[test]
 fn a_kill_that_cannot_be_read_refuses_every_mint_and_is_not_dropped() {
-    let mut rig = Rig::new();
-    // A tool is named with its backend. The replica accepts this entry, since it is a valid
-    // identifier, but the set cannot say what it revokes.
-    rig.kill(Kill::operator(
-        selector(Kind::Tool, "refund.create"),
-        "operator-1",
-        "drill",
-    ));
+    // A tool is named with its backend. The authority refuses a bare tool name today, so this
+    // entry comes from a journal an earlier release wrote: it is signed, the replica accepts
+    // it, and the set cannot say what it revokes.
+    let legacy = include_str!("fixtures/bare-tool-kill.jsonl");
+    let mut rig = Rig::over(Some(legacy));
+    let record: tatarus_revocation_state::revocation::Record<Kill> =
+        serde_json::from_str(legacy.trim_end()).unwrap();
+    assert_eq!(record.body.payload.selector.kind, Kind::Tool);
+    assert_eq!(record.body.payload.selector.value, "refund.create");
+    rig.view.apply_entry(&record).unwrap();
     rig.heartbeat();
     assert!(
         rig.view.current().is_err(),
@@ -196,6 +207,16 @@ fn a_kill_that_cannot_be_read_refuses_every_mint_and_is_not_dropped() {
     // the entry lifts it.
     rig.heartbeat();
     assert!(rig.view.current().is_err());
+}
+
+#[test]
+fn the_authority_no_longer_admits_a_kill_the_set_cannot_read() {
+    let mut rig = Rig::new();
+    let bare = Kill::operator(selector(Kind::Tool, "refund.create"), "operator-1", "drill");
+    assert!(rig.authority.kill(bare).is_err());
+    // Nothing was appended, so nothing reaches the view and minting goes on.
+    rig.heartbeat();
+    assert_eq!(*rig.view.current().unwrap(), RevocationSet::new());
 }
 
 #[test]

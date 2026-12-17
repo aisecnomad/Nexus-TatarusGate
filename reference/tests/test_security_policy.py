@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class SecurityPolicy(unittest.TestCase):
     def test_no_release_is_claimed_as_signed(self):
         body = (ROOT / "SECURITY.md").read_text()
-        self.assertIn("No release has been published", body)
+        self.assertIn("No release artefact has been published", body)
         self.assertNotIn("Every TatarusGate release is", body)
         self.assertNotIn("tatarusgate.dev", body)
         self.assertIn("security/advisories/new", body)
