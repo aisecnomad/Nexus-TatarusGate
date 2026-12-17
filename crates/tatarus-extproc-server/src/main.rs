@@ -507,12 +507,24 @@ async fn run(args: ServeArgs) -> Result<()> {
     };
     // Start at once on restart. Recovery can outlive a caller but does not
     // own the connector or any means of repeating the business operation.
+    let recovery_clock = clock.clone();
     let recovery = async move {
+        // Reported when it changes: the count stays until an operator
+        // archives the files, and the journal reports it again at start.
+        let mut reported_undeliverable = 0usize;
         loop {
-            match journal.recover(&wal).await {
+            match journal.recover(&wal, recovery_clock.now()).await {
                 Ok(remaining) => {
                     if remaining > 0 {
                         tracing::warn!(remaining, "signed outcomes awaiting WAL quorum");
+                    }
+                    let undeliverable = journal.undeliverable();
+                    if undeliverable != reported_undeliverable {
+                        reported_undeliverable = undeliverable;
+                        tracing::error!(
+                            undeliverable,
+                            "signed outcomes were set aside undelivered; resolve their operations"
+                        );
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }

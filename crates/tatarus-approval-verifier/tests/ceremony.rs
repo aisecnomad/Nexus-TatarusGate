@@ -14,7 +14,9 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{RP_ID, T0, TICKET_ID, TestWorld, group_hold_wire, self_hold_wire, sign_challenge};
+use common::{
+    RP_ID, T0, TICKET_ID, TestWorld, group_hold_wire, self_hold_wire, sign_challenge, sign_decision,
+};
 use tatarus_approval::{ApprovalError, AssertionError, CHALLENGE_TTL, RelyingParty};
 use tatarus_approval_verifier::wire::{AssertionSubmission, CodeModeWire, CodeWire, Decision};
 use tatarus_approval_verifier::{
@@ -55,10 +57,12 @@ async fn decide(
     sign_count: u32,
 ) -> Result<tatarus_approval_verifier::AssertionOutcome, DeskError> {
     let page = desk.page(&ticket()).await.unwrap();
-    let challenge = desk.challenge(&ticket(), &rule()).await?;
+    let challenge = desk.challenge(&ticket(), &rule(), decision).await?;
+    assert_eq!(challenge.decision, decision);
     // The approver reads the page before deciding.
     clock.advance(Duration::from_secs(4));
-    let built = sign_challenge(
+    let built = sign_decision(
+        decision.into(),
         desk.relying_party(),
         world.key_of(person),
         &challenge.challenge_id,
@@ -251,7 +255,7 @@ async fn a_wrong_entry_code_is_refused_and_three_of_them_void_the_ticket() {
     }
     assert_eq!(desk.page(&ticket()).await.unwrap().state, StateWire::Void);
     assert!(matches!(
-        desk.challenge(&ticket(), &rule()).await,
+        desk.challenge(&ticket(), &rule(), Decision::Approve).await,
         Err(DeskError::Ticket(ApprovalError::Void(_)))
     ));
 }
@@ -313,7 +317,10 @@ async fn a_challenge_is_single_use_and_dies_after_five_minutes() {
     let page = desk.page(&ticket()).await.unwrap();
 
     // A challenge older than its TTL is refused, and so is a reuse.
-    let stale = desk.challenge(&ticket(), &rule()).await.unwrap();
+    let stale = desk
+        .challenge(&ticket(), &rule(), Decision::Approve)
+        .await
+        .unwrap();
     clock.advance(CHALLENGE_TTL + Duration::from_secs(1));
     let submit = |challenge_id: String, person: &str, count: u32| {
         let built = sign_challenge(
@@ -344,7 +351,10 @@ async fn a_challenge_is_single_use_and_dies_after_five_minutes() {
         DeskError::Ticket(ApprovalError::ChallengeInvalid)
     ));
 
-    let fresh = desk.challenge(&ticket(), &rule()).await.unwrap();
+    let fresh = desk
+        .challenge(&ticket(), &rule(), Decision::Approve)
+        .await
+        .unwrap();
     let first = desk
         .submit(
             &ticket(),
@@ -364,7 +374,10 @@ async fn a_challenge_is_single_use_and_dies_after_five_minutes() {
         DeskError::Ticket(ApprovalError::ChallengeInvalid)
     ));
     // Alice again on a fresh challenge does not count twice.
-    let again = desk.challenge(&ticket(), &rule()).await.unwrap();
+    let again = desk
+        .challenge(&ticket(), &rule(), Decision::Approve)
+        .await
+        .unwrap();
     let duplicate = desk
         .submit(&ticket(), submit(again.challenge_id, "person:alice", 3))
         .await
@@ -374,7 +387,10 @@ async fn a_challenge_is_single_use_and_dies_after_five_minutes() {
         DeskError::Ticket(ApprovalError::DuplicateApproverForRule)
     ));
     // Bob on his own challenge completes the two-person rule.
-    let bobs = desk.challenge(&ticket(), &rule()).await.unwrap();
+    let bobs = desk
+        .challenge(&ticket(), &rule(), Decision::Approve)
+        .await
+        .unwrap();
     let done = desk
         .submit(&ticket(), submit(bobs.challenge_id, "person:bob", 2))
         .await
@@ -422,7 +438,10 @@ async fn a_signature_is_accepted_until_its_challenge_is_five_minutes_old() {
     };
 
     // Alice signs four minutes after her challenge was issued.
-    let alices = desk.challenge(&ticket(), &rule()).await.unwrap();
+    let alices = desk
+        .challenge(&ticket(), &rule(), Decision::Approve)
+        .await
+        .unwrap();
     clock.advance(Duration::from_secs(4 * 60));
     let first = desk
         .submit(&ticket(), submit(alices.challenge_id, "person:alice", 1))
@@ -431,7 +450,10 @@ async fn a_signature_is_accepted_until_its_challenge_is_five_minutes_old() {
     assert_eq!(first.outcome, OutcomeKind::Recorded);
 
     // Bob signs one second before his challenge turns five minutes old.
-    let bobs = desk.challenge(&ticket(), &rule()).await.unwrap();
+    let bobs = desk
+        .challenge(&ticket(), &rule(), Decision::Approve)
+        .await
+        .unwrap();
     clock.advance(CHALLENGE_TTL - Duration::from_secs(1));
     let done = desk
         .submit(&ticket(), submit(bobs.challenge_id, "person:bob", 1))
@@ -527,7 +549,10 @@ async fn an_assertion_from_another_origin_or_an_unknown_credential_is_refused_an
     // Signed at a phishing origin.
     let phishing =
         RelyingParty::new("https://approve.evil.example", "approve.evil.example").unwrap();
-    let challenge = desk.challenge(&ticket(), &rule()).await.unwrap();
+    let challenge = desk
+        .challenge(&ticket(), &rule(), Decision::Approve)
+        .await
+        .unwrap();
     let built = sign_challenge(
         &phishing,
         world.key_of("person:alice"),
@@ -683,7 +708,7 @@ async fn an_eligible_approver_can_deny_and_the_ticket_ends() {
     assert_eq!(denied.outcome, OutcomeKind::Denied);
     assert_eq!(desk.page(&ticket()).await.unwrap().state, StateWire::Denied);
     assert!(matches!(
-        desk.challenge(&ticket(), &rule()).await,
+        desk.challenge(&ticket(), &rule(), Decision::Approve).await,
         Err(DeskError::Ticket(ApprovalError::Denied))
     ));
 }
@@ -782,7 +807,7 @@ async fn an_expired_ticket_is_shown_as_expired_and_signs_nothing() {
         StateWire::Expired
     );
     assert!(matches!(
-        desk.challenge(&ticket(), &rule()).await,
+        desk.challenge(&ticket(), &rule(), Decision::Approve).await,
         Err(DeskError::Ticket(ApprovalError::Expired))
     ));
     let rendered =
@@ -881,6 +906,99 @@ async fn notices_exclude_actor_owners_and_linked_subjects() {
     assert_eq!(desk.page(&ticket()).await.unwrap().min_read_ms, 5_000);
 }
 
+/// The decision is in the bytes the authenticator signs. Anything between the
+/// approver's browser and the desk that rewrites the `decision` field of a
+/// submission gets a refusal, not the other decision.
+#[tokio::test]
+async fn a_signature_made_for_one_decision_is_never_taken_as_the_other() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    let (receipt, _) = desk.intake(finance_ticket(&world)).unwrap();
+    let submission = |challenge_id: String, signed: Decision, claimed: Decision| {
+        let built = sign_decision(
+            signed.into(),
+            desk.relying_party(),
+            world.key_of("person:alice"),
+            &challenge_id,
+            &receipt.h,
+            1,
+        );
+        AssertionSubmission {
+            rule: RULE.to_owned(),
+            decision: claimed,
+            challenge_id,
+            credential_id: world.credential_of("person:alice"),
+            authenticator_data: tatarus_crypto::b64url_encode(&built.auth_data),
+            client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
+            signature: tatarus_crypto::b64url_encode(&built.signature_der),
+            entry_code: Some(receipt.notice.code.clone()),
+            spc_used: false,
+        }
+    };
+    let still_pending = || {
+        let status = desk.status(&ticket()).unwrap();
+        assert_eq!(status.state, StateWire::Pending);
+        assert!(status.approvals.is_empty(), "{:?}", status.approvals);
+    };
+
+    // The approver chose to deny and signed the denial challenge. The
+    // submission is rewritten to say "approve".
+    let to_deny = desk
+        .challenge(&ticket(), &rule(), Decision::Deny)
+        .await
+        .unwrap();
+    assert_eq!(to_deny.decision, Decision::Deny);
+    clock.advance(Duration::from_secs(4));
+    let flipped = submission(
+        to_deny.challenge_id.clone(),
+        Decision::Deny,
+        Decision::Approve,
+    );
+    assert!(matches!(
+        desk.submit(&ticket(), flipped).await,
+        Err(DeskError::Assertion(AssertionError::ChallengeMismatch))
+    ));
+    still_pending();
+
+    // An approval-shaped signature over a challenge ID that was issued to
+    // deny is refused as well: the desk remembers what each challenge is for.
+    let forged = submission(to_deny.challenge_id, Decision::Approve, Decision::Approve);
+    assert!(matches!(
+        desk.submit(&ticket(), forged).await,
+        Err(DeskError::Ticket(ApprovalError::ChallengeInvalid))
+    ));
+    still_pending();
+
+    // The other way round: a signature made to approve does not deny.
+    let to_approve = desk
+        .challenge(&ticket(), &rule(), Decision::Approve)
+        .await
+        .unwrap();
+    assert_ne!(to_approve.challenge, to_deny.challenge);
+    let flipped = submission(
+        to_approve.challenge_id.clone(),
+        Decision::Approve,
+        Decision::Deny,
+    );
+    assert!(matches!(
+        desk.submit(&ticket(), flipped).await,
+        Err(DeskError::Assertion(AssertionError::ChallengeMismatch))
+    ));
+    still_pending();
+
+    // The untampered submission still does what the approver signed for.
+    let honest = submission(
+        to_approve.challenge_id,
+        Decision::Approve,
+        Decision::Approve,
+    );
+    assert_eq!(
+        desk.submit(&ticket(), honest).await.unwrap().outcome,
+        OutcomeKind::Approved
+    );
+}
+
 #[tokio::test]
 async fn denial_requires_a_live_unused_challenge_for_the_same_rule() {
     let world = TestWorld::new();
@@ -890,8 +1008,9 @@ async fn denial_requires_a_live_unused_challenge_for_the_same_rule() {
     intake.holds[0].approver_count = 2;
     intake.subject.expires_at = T0.plus(tatarus_approval::TWO_APPROVER_TTL);
     let (receipt, _) = desk.intake(intake).unwrap();
-    let submit = |challenge_id: String, decision, count| {
-        let built = sign_challenge(
+    let submit = |challenge_id: String, decision: Decision, count| {
+        let built = sign_decision(
+            decision.into(),
             desk.relying_party(),
             world.key_of("person:alice"),
             &challenge_id,
@@ -910,7 +1029,10 @@ async fn denial_requires_a_live_unused_challenge_for_the_same_rule() {
             spc_used: false,
         }
     };
-    let stale = desk.challenge(&ticket(), &rule()).await.unwrap();
+    let stale = desk
+        .challenge(&ticket(), &rule(), Decision::Deny)
+        .await
+        .unwrap();
     clock.advance(CHALLENGE_TTL);
     for id in [stale.challenge_id, tatarus_crypto::b64url_encode(&[7; 32])] {
         assert!(matches!(
@@ -920,7 +1042,7 @@ async fn denial_requires_a_live_unused_challenge_for_the_same_rule() {
         assert_eq!(desk.status(&ticket()).unwrap().state, StateWire::Pending);
     }
     let fresh = desk
-        .challenge(&ticket(), &rule())
+        .challenge(&ticket(), &rule(), Decision::Approve)
         .await
         .unwrap()
         .challenge_id;

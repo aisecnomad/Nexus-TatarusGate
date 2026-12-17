@@ -186,7 +186,7 @@ async fn the_engine_registers_a_ticket_and_the_verifier_runs_the_ceremony_throug
     assert_eq!(page.h, receipt.h);
     assert_eq!(page.tool, "transfer_funds");
     let challenge = remote
-        .challenge(&ticket, &RuleId::parse(RULE).unwrap())
+        .challenge(&ticket, &RuleId::parse(RULE).unwrap(), Decision::Approve)
         .await
         .unwrap();
     assert_eq!(challenge.rp_id, RP_ID);
@@ -257,7 +257,7 @@ async fn the_engine_registers_a_ticket_and_the_verifier_runs_the_ceremony_throug
         Err(DeskError::UnknownTicket)
     ));
     let closed = remote
-        .challenge(&ticket, &RuleId::parse(RULE).unwrap())
+        .challenge(&ticket, &RuleId::parse(RULE).unwrap(), Decision::Approve)
         .await
         .unwrap_err();
     assert!(matches!(closed, DeskError::Remote { status: 409, .. }));
@@ -383,7 +383,7 @@ async fn only_a_delivered_notice_can_publish_a_ticket() {
     assert!(matches!(
         served
             .desk
-            .challenge(&ticket, &RuleId::parse(RULE).unwrap())
+            .challenge(&ticket, &RuleId::parse(RULE).unwrap(), Decision::Approve)
             .await,
         Err(DeskError::UnknownTicket)
     ));

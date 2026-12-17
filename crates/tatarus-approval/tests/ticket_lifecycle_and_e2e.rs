@@ -10,8 +10,8 @@ use serde_json::json;
 use tatarus_approval::{
     ApprovalError, ApproverCount, AssertionResponse, CHALLENGE_TTL, Ceremony, CodeMode,
     EntryCodeKey, ExclusionContext, HoldingRule, MAX_ASYNC_TTL, PauseSignal, PreviewBinding,
-    ProtocolSurface, RetryCaller, Ticket, TicketProgress, TicketState, VoidReason,
-    check_on_duty_availability, pause_signal_for_ticket, verify_assertion,
+    ProtocolSurface, RetryCaller, SignedDecision, Ticket, TicketProgress, TicketState, VoidReason,
+    check_on_duty_availability, pause_signal_for_ticket, verify_assertion, verify_denial,
 };
 use tatarus_core::{
     ActionClass, ActionClasses, AutonomyLevel, BackendName, Effect, EnforcementMode, GroupName,
@@ -27,7 +27,10 @@ use tatarus_policy::{
 };
 use tatarus_wal::Statement;
 
-use crate::common::{HOUR, ORIGIN, T0, TestWorld, build_es256_assertion, group_hold, self_hold};
+use crate::common::{
+    HOUR, ORIGIN, T0, TestWorld, build_es256_assertion, build_es256_assertion_for, group_hold,
+    self_hold,
+};
 
 const UP_UV: u8 = 0x01 | 0x04;
 
@@ -446,6 +449,126 @@ fn challenge_single_use_and_five_minute_boundary_are_enforced() {
             T0.plus(Duration::from_secs(5)),
         ),
         Err(ApprovalError::ChallengeInvalid)
+    );
+}
+
+/// What the approver decided is carried by the challenge the signature covers:
+/// the approval and the denial challenge of one `(challenge_id, H)` differ, each
+/// verifier accepts only its own, and the ticket accepts a witness only for a
+/// challenge it issued for that decision.
+#[test]
+fn a_decision_is_bound_to_the_signed_challenge_and_cannot_be_exchanged() {
+    let world = TestWorld::new();
+    let exclusions = ExclusionContext::default();
+    let hold = self_hold("finance::own_confirm", CodeMode::Compare);
+    let rule_id = hold.rule.clone();
+    let mut spec = world.default_spec(vec![hold]);
+    spec.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
+    spec.effect = Effect::Additive;
+    let mut ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
+    let h = *ticket.h();
+    let entry = world
+        .registry
+        .approver_by_person(&PersonId::parse("person:requester").unwrap())
+        .unwrap();
+    let cred = &entry.credentials[0];
+    let signed = |decision, challenge_id| {
+        build_es256_assertion_for(
+            decision,
+            &world.rp,
+            &world.keys.requester,
+            &challenge_id,
+            &h,
+            UP_UV,
+            1,
+        )
+    };
+    let as_approval = |built: &common::BuiltAssertion, challenge_id| {
+        let ceremony = Ceremony {
+            challenge_id,
+            h: &h,
+            rule_id: &rule_id,
+        };
+        let response = AssertionResponse {
+            credential_id: cred.credential_id.as_str(),
+            authenticator_data: &built.auth_data,
+            client_data_json: &built.client_data_json,
+            signature: &built.signature_der,
+        };
+        verify_assertion(&world.rp, entry, cred, 0, &ceremony, &response)
+    };
+    let as_denial = |built: &common::BuiltAssertion, challenge_id| {
+        let ceremony = Ceremony {
+            challenge_id,
+            h: &h,
+            rule_id: &rule_id,
+        };
+        let response = AssertionResponse {
+            credential_id: cred.credential_id.as_str(),
+            authenticator_data: &built.auth_data,
+            client_data_json: &built.client_data_json,
+            signature: &built.signature_der,
+        };
+        verify_denial(&world.rp, entry, cred, 0, &ceremony, &response)
+    };
+
+    let (to_deny, deny_challenge) = ticket.issue_denial_challenge(&rule_id, T0).unwrap();
+    let (to_approve, approve_challenge) = ticket.issue_challenge(&rule_id, T0).unwrap();
+    assert_ne!(deny_challenge, approve_challenge);
+    assert_ne!(
+        tatarus_approval::encoded_challenge_for(SignedDecision::Deny, &to_deny, &h),
+        tatarus_approval::encoded_challenge_for(SignedDecision::Approve, &to_deny, &h),
+    );
+    assert_eq!(
+        deny_challenge,
+        tatarus_approval::encoded_challenge_for(SignedDecision::Deny, &to_deny, &h)
+    );
+
+    // Each verifier refuses the other decision's signature.
+    let denial = signed(SignedDecision::Deny, to_deny);
+    let approval = signed(SignedDecision::Approve, to_approve);
+    assert_eq!(
+        as_approval(&denial, to_deny).unwrap_err(),
+        tatarus_approval::AssertionError::ChallengeMismatch
+    );
+    assert_eq!(
+        as_denial(&approval, to_approve).unwrap_err(),
+        tatarus_approval::AssertionError::ChallengeMismatch
+    );
+
+    // A genuine approval signature over the ID of a challenge that was issued
+    // to deny verifies as a signature, and the ticket still refuses it: the
+    // ticket remembers what it issued each challenge for.
+    let approval_over_denial_id =
+        as_approval(&signed(SignedDecision::Approve, to_deny), to_deny).unwrap();
+    assert_eq!(
+        ticket.record_assertion(
+            approval_over_denial_id,
+            None,
+            None,
+            &world.registry,
+            &exclusions,
+            T0,
+        ),
+        Err(ApprovalError::ChallengeInvalid)
+    );
+    let denial_over_approval_id =
+        as_denial(&signed(SignedDecision::Deny, to_approve), to_approve).unwrap();
+    assert_eq!(
+        ticket.deny_signed(&denial_over_approval_id, &world.registry, &exclusions, T0),
+        Err(ApprovalError::ChallengeInvalid)
+    );
+    assert!(matches!(ticket.state(), TicketState::Pending));
+
+    // The signed denial ends the ticket, and its challenge is spent.
+    let verified = as_denial(&denial, to_deny).unwrap();
+    ticket
+        .deny_signed(&verified, &world.registry, &exclusions, T0)
+        .unwrap();
+    assert!(matches!(ticket.state(), TicketState::Denied { .. }));
+    assert_eq!(
+        ticket.deny_signed(&verified, &world.registry, &exclusions, T0),
+        Err(ApprovalError::Denied)
     );
 }
 

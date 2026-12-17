@@ -27,6 +27,20 @@ and a short code that defeats a signing page that lies.
   five minutes. The ticket also stores the holding rule each challenge was
   issued for, outside the signed bytes, and refuses an assertion that names a
   different rule.
+- **The decision is in the challenge.** An approval and a denial use
+  different domain tags (`tatarusgate/webauthn-challenge/v1` and
+  `tatarusgate/webauthn-denial/v1`), so the two challenges of one random
+  value and one H differ. The page asks for the challenge of the decision the
+  approver chose, and the verifier checks the signature against that
+  challenge only. A signature made to deny is a `VerifiedDenial` and one made
+  to approve is a `VerifiedAssertion`; the ticket takes each for a challenge
+  it issued for that decision and for nothing else. The `decision` field that
+  travels beside an assertion selects which check is run. It cannot change
+  the result of one. This binds the signature to the challenge that was
+  asked for, not to the button that was pressed: whoever can change the
+  request for the challenge chooses the decision (known limit AV-1). A
+  denial through the service ceremony is not signed; it rests on the login
+  session and can only refuse.
 - **The assertion** is verified as WebAuthn Level 2 prescribes, with nothing
   optional: type `webauthn.get`, the exact approval origin, no cross-origin
   or framed use, the relying-party ID hash, user presence **and** user

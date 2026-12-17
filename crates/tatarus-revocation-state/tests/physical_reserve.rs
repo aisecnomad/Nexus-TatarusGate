@@ -5,6 +5,9 @@ use tatarus_revocation_state::revocation::{
 };
 use tatarus_revocation_state::signing_key_from_seed;
 
+/// A user handle: the authority admits a kill that names a real identifier.
+const ALICE: &str = "usr_616c696365000000";
+
 #[test]
 fn superseded_entries_cannot_spend_the_last_operator_slot() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -24,7 +27,7 @@ fn superseded_entries_cannot_spend_the_last_operator_slot() -> Result<(), Box<dy
     let mut authority = open()?;
     let start = unix_ms()?;
     let cutoff =
-        |when| Kill::session_cutoff("acme", "alice", "idp:acme", "idp_session_revoked", when);
+        |when| Kill::session_cutoff("acme", ALICE, "idp:acme", "idp_session_revoked", when);
     authority.kill(cutoff(start))?;
     let latest = cutoff(start.saturating_add(1));
     authority.kill(latest.clone())?;
@@ -42,7 +45,7 @@ fn superseded_entries_cannot_spend_the_last_operator_slot() -> Result<(), Box<dy
         Selector {
             tenant: "other".into(),
             kind: Kind::User,
-            value: "bob".into(),
+            value: "usr_626f620000000000".into(),
         },
         "operator:alice",
         "manual_kill",

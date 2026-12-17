@@ -878,7 +878,7 @@ async fn recover_after_restart(
     .unwrap();
     world.replicas.set_all(common::Mode::Ack);
     let wal = world.replicas.client(2, GENEROUS);
-    assert_eq!(journal.recover(&wal).await.unwrap(), 0);
+    assert_eq!(journal.recover(&wal, NOW).await.unwrap(), 0);
     assert!(world.replicas.holders(&pending) >= 2);
     let records = world.replicas.sorted(&world.pki.roots);
     assert_eq!(records.outcomes.len(), 1);

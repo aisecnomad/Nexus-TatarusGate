@@ -245,7 +245,7 @@ async fn state_changing_requests_need_the_pages_own_origin() {
     let (origin, desk) = serve(&world, &transport, OriginLimits::default()).await;
     intake(&world, &desk);
     let path = format!("/t/{TICKET_ID}/challenge");
-    let body = format!(r#"{{"rule":"{RULE}"}}"#);
+    let body = format!(r#"{{"rule":"{RULE}","decision":"approve"}}"#);
 
     let no_origin = request(&origin, "POST", &path, &[], &body).await;
     assert_eq!(no_origin.status, 403);
@@ -315,10 +315,30 @@ async fn state_changing_requests_need_the_pages_own_origin() {
         "POST",
         &path,
         &[("Origin", common::ORIGIN)],
-        r#"{"rule":"no spaces allowed"}"#,
+        r#"{"rule":"no spaces allowed","decision":"approve"}"#,
     )
     .await;
     assert_eq!(bad_rule.status, 400);
+    // A request that does not say what the approver is signing for gets no
+    // challenge: there is no default decision.
+    let no_decision = request(
+        &origin,
+        "POST",
+        &path,
+        &[("Origin", common::ORIGIN)],
+        &format!(r#"{{"rule":"{RULE}"}}"#),
+    )
+    .await;
+    assert_eq!(no_decision.status, 400);
+    let unknown_decision = request(
+        &origin,
+        "POST",
+        &path,
+        &[("Origin", common::ORIGIN)],
+        &format!(r#"{{"rule":"{RULE}","decision":"maybe"}}"#),
+    )
+    .await;
+    assert_eq!(unknown_decision.status, 400);
     let bad_json = request(&origin, "POST", &path, &[("Origin", common::ORIGIN)], "{").await;
     assert_eq!(bad_json.status, 400);
     let huge = request(
@@ -326,7 +346,10 @@ async fn state_changing_requests_need_the_pages_own_origin() {
         "POST",
         &path,
         &[("Origin", common::ORIGIN)],
-        &format!(r#"{{"rule":"{}"}}"#, "a".repeat(20_000)),
+        &format!(
+            r#"{{"rule":"{}","decision":"approve"}}"#,
+            "a".repeat(20_000)
+        ),
     )
     .await;
     assert_eq!(huge.status, 413);

@@ -1160,6 +1160,81 @@ async fn a_statement_far_from_the_replicas_clock_is_refused() {
     assert_eq!(cluster.held(0).await, vec![on_the_edge.digest()]);
 }
 
+/// An outcome that missed its quorum is retried from the node's journal, so
+/// it reaches a replica late by as long as the log was out of reach. A
+/// replica that refused it for its age would leave the intent open for good.
+#[tokio::test]
+async fn a_late_outcome_from_its_own_node_is_stored_up_to_the_recovery_horizon() {
+    use tatarus_core::Outcome;
+    use tatarus_core::limits::audit::OUTCOME_RECOVERY_HORIZON;
+
+    let cluster = Cluster::new(3).await;
+    let spec = cluster.replicas[0].spec();
+    let transport = cluster.transport(&engine(), None);
+    let node = &engine();
+    // A key that was already in force a day ago: a statement is refused
+    // when its time is outside the window of the key that signed it.
+    let long_lived = cluster.pki.node_with(
+        node,
+        None,
+        NOW.minus(OUTCOME_RECOVERY_HORIZON + HOUR),
+        NOW.plus(HOUR),
+    );
+    let signed = |statement: Statement| cluster.pki.sign(&long_lived, &statement);
+    let late = |n, age| {
+        signed(Statement::Outcome(outcome(
+            node,
+            n,
+            NOW.minus(age),
+            Outcome::Committed,
+        )))
+    };
+
+    let an_hour_late = late(1, Duration::from_secs(60 * 60));
+    let on_the_horizon = late(2, OUTCOME_RECOVERY_HORIZON);
+    let past_the_horizon = late(3, OUTCOME_RECOVERY_HORIZON + Duration::from_millis(1));
+    for stored in [&an_hour_late, &on_the_horizon] {
+        assert_eq!(
+            transport
+                .append(&spec, stored, soon())
+                .await
+                .unwrap()
+                .digest,
+            stored.digest()
+        );
+    }
+    assert_eq!(
+        refused(transport.append(&spec, &past_the_horizon, soon()).await),
+        Reason::MalformedRequest
+    );
+
+    // The longer window is for the past only, and for that statement only.
+    let ahead = signed(Statement::Outcome(outcome(
+        node,
+        4,
+        NOW.plus(MAX_STATEMENT_SKEW + Duration::from_millis(1)),
+        Outcome::Committed,
+    )));
+    let a_late_resolution = signed(Statement::Outcome(resolution(
+        node,
+        5,
+        NOW.minus(MAX_STATEMENT_SKEW + Duration::from_millis(1)),
+        Outcome::Committed,
+        Resolution::Resend,
+    )));
+    for refused_statement in [&ahead, &a_late_resolution] {
+        assert_eq!(
+            refused(transport.append(&spec, refused_statement, soon()).await),
+            Reason::MalformedRequest
+        );
+    }
+    let mut held = cluster.held(0).await;
+    held.sort();
+    let mut expected = vec![an_hour_late.digest(), on_the_horizon.digest()];
+    expected.sort();
+    assert_eq!(held, expected);
+}
+
 #[tokio::test]
 async fn a_statement_that_contradicts_a_stored_one_is_refused_and_a_repeat_is_not() {
     let cluster = Cluster::new(3).await;

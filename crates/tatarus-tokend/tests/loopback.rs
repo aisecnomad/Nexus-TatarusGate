@@ -239,6 +239,33 @@ async fn a_stale_revocation_list_stops_every_mint_and_health_says_so() {
     assert_eq!(h.records().len(), 2);
 }
 
+/// `REV-017` for the edge initiator: a kill of one edge replica stops the tree that replica
+/// asks for, and a sibling replica of the same workload still opens one. The pod is the one
+/// the caller's certificate names, not one the request body claims.
+#[tokio::test]
+async fn a_revoked_edge_instance_opens_no_tree_and_its_sibling_still_does() {
+    let world = World::start().await;
+    world
+        .harness
+        .revoke(RevocationSelector::PodInstance(world.edge.pod.clone()));
+    let (status, body) = world
+        .harness
+        .post(&world.edge, ROOT_PATH, &root_body(sha256(b"planner"), 1))
+        .await;
+    assert!(status.is_client_error(), "{status}");
+    assert_fixed_refusal(&body);
+    assert!(world.harness.records().is_empty());
+
+    let sibling = world
+        .harness
+        .workload(&spiffe("tatarus-system", "gateway-edge"), pod(92));
+    let (status, body) = world
+        .harness
+        .post(&sibling, ROOT_PATH, &root_body(sha256(b"planner"), 1))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+}
+
 #[tokio::test]
 async fn a_revoked_subject_gets_no_token() {
     let world = World::start().await;
