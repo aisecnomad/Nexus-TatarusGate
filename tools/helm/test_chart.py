@@ -11,7 +11,6 @@ import copy
 import json
 from pathlib import Path
 import subprocess
-import tempfile
 import unittest
 
 import yaml
@@ -23,14 +22,15 @@ HELM = "helm"
 
 
 def render(overrides: dict | None = None, *, success: bool = True) -> list[dict]:
-    with tempfile.TemporaryDirectory(prefix="tatarusgate-chart-") as directory:
-        values = Path(directory) / "overrides.json"
-        values.write_text(json.dumps(overrides or {}), encoding="utf-8")
-        result = subprocess.run(
-            [HELM, "template", "r1a", str(CHART), "--namespace", "tatarus-system",
-             "--kube-version", "1.35.0", "-f", str(FIXTURE), "-f", str(values)],
-            capture_output=True, text=True, check=False, timeout=30,
-        )
+    # Helm reads the override document on stdin. The names in it identify
+    # existing Secrets; they are not secret material, and they are not written
+    # into a file.
+    result = subprocess.run(
+        [HELM, "template", "r1a", str(CHART), "--namespace", "tatarus-system",
+         "--kube-version", "1.35.0", "-f", str(FIXTURE), "-f", "-"],
+        input=json.dumps(overrides or {}),
+        capture_output=True, text=True, check=False, timeout=30,
+    )
     if success:
         if result.returncode:
             raise AssertionError(result.stderr)
