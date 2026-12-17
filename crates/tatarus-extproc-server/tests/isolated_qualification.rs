@@ -477,6 +477,7 @@ async fn present_captured_credential(
     server: &SpiffeId,
     addr: &str,
     token: &str,
+    body: &[u8],
 ) -> String {
     let tls = client_config(identity, ExpectedServer::Exact(server.clone())).unwrap();
     let tcp =
@@ -491,10 +492,16 @@ async fn present_captured_credential(
         Ok(opened) => opened,
         Err(error) => return format!("tls:{error}"),
     };
+    let mut extra = String::new();
+    for (name, value) in mcp_headers() {
+        extra.push_str(&format!("{name}: {value}\r\n"));
+    }
     let request = format!(
-        "POST /mcp HTTP/1.1\r\nHost: connector\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST /mcp HTTP/1.1\r\nHost: connector\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n{extra}\r\n",
+        len = body.len(),
     );
-    if stream.write_all(request.as_bytes()).await.is_err() {
+    if stream.write_all(request.as_bytes()).await.is_err() || stream.write_all(body).await.is_err()
+    {
         return "write-refused".to_owned();
     }
     let mut buf = [0u8; 240];
@@ -987,11 +994,13 @@ async fn isolated_envoy_qualification() {
         "a blocked connection reached the handler"
     );
 
+    let bypass_body = tools_call(READ_TOOL, "inv-2026-001", 7);
     let bypass = present_captured_credential(
         Arc::clone(&agent_identity),
         &connector(),
         &format!("127.0.0.1:{connector_port}"),
         &creds[0],
+        &bypass_body,
     )
     .await;
     let reads_after_proxy = gateway_reads.load(Ordering::SeqCst);
@@ -1000,8 +1009,8 @@ async fn isolated_envoy_qualification() {
         "a non-gateway presenter reached the handler: {bypass}"
     );
     assert!(
-        !bypass.starts_with("HTTP/1.1 200"),
-        "connector accepted a credential from a non-gateway identity: {bypass}"
+        bypass.starts_with("HTTP/1.1 401"),
+        "connector did not refuse the non-gateway presenter: {bypass}"
     );
 
     write_phase(&dir, "once read");
