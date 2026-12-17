@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tatarus_token_service::{PodBindingChange, TokenService};
@@ -46,6 +47,10 @@ pub const POD_BINDINGS_DIR: &str = "pod-bindings";
 const MAX_RECORD_BYTES: usize = 8 * 1024;
 const MAX_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 const FORMAT: u8 = 1;
+/// How long one change may wait for the disk. The wait is made with the service's lock held,
+/// so it is also how long a disk that has stopped answering, without failing, can hold every
+/// other request. Past it the change counts as not written and the journal as failed.
+const WRITE_LIMIT: Duration = Duration::from_secs(5);
 
 /// One record of the journal.
 #[derive(Serialize, Deserialize)]
@@ -86,6 +91,7 @@ pub struct PodBindingUnwritable;
 pub struct PodBindingJournal {
     log: FramedLog,
     failed: AtomicBool,
+    write_limit: Duration,
 }
 
 impl std::fmt::Debug for PodBindingJournal {
@@ -153,9 +159,18 @@ impl PodBindingJournal {
             Self {
                 log,
                 failed: AtomicBool::new(false),
+                write_limit: WRITE_LIMIT,
             },
             report.records,
         ))
+    }
+
+    /// Sets how long one change may wait for the disk, in place of five seconds. A test of a
+    /// disk that stops answering sets it short.
+    #[must_use]
+    pub fn with_write_limit(mut self, limit: Duration) -> Self {
+        self.write_limit = limit;
+        self
     }
 
     /// Whether a change could not be made durable since the journal was opened. While it is
@@ -173,7 +188,7 @@ impl PodBindingJournal {
     ///
     /// # Errors
     /// Returns [`PodBindingUnwritable`] when a change is not known to be on disk, because this
-    /// write failed or an earlier one did. The changes are dropped: the caller withdraws what
+    /// write failed, did not finish within the write limit, or an earlier one did either. The changes are dropped: the caller withdraws what
     /// it minted, and the journal stays failed.
     pub fn persist(&self, service: &mut TokenService) -> Result<(), PodBindingUnwritable> {
         let changes = service.take_pod_binding_changes();
@@ -186,7 +201,12 @@ impl PodBindingJournal {
         for change in changes {
             let written = serde_json::to_vec(&Stored { v: FORMAT, change })
                 .map_err(|_| LogError::Closed)
-                .and_then(|record| wait(self.log.append(record)));
+                .and_then(|record| {
+                    // A write still in flight when the limit passes may yet reach the disk.
+                    // It is counted as lost: the token is withheld and the journal fails, so
+                    // the worst a late write does is leave a pod bound after a restart.
+                    wait(self.log.append(record), self.write_limit).unwrap_or(Err(LogError::Closed))
+                });
             if written.is_err() {
                 self.failed.store(true, Ordering::Release);
                 return Err(PodBindingUnwritable);
@@ -209,15 +229,19 @@ impl Wake for Unpark {
 /// The log's writer is a thread of its own and answers through a channel, so the future needs
 /// no runtime to make progress, and this may be called from inside one: the service's lock is
 /// a blocking lock already, and the wait is one `fdatasync`.
-fn wait<F: Future>(future: F) -> F::Output {
+fn wait<F: Future>(future: F, limit: Duration) -> Option<F::Output> {
+    let deadline = Instant::now().checked_add(limit);
     let mut future = pin!(future);
     let waker = Waker::from(Arc::new(Unpark(thread::current())));
     let mut context = Context::from_waker(&waker);
     loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(output) => return output,
-            // A spurious wake polls again; an `unpark` before this `park` is not lost.
-            Poll::Pending => thread::park(),
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return Some(output);
+        }
+        // A spurious wake polls again; an `unpark` before this `park` is not lost.
+        match deadline.and_then(|deadline| deadline.checked_duration_since(Instant::now())) {
+            Some(left) if !left.is_zero() => thread::park_timeout(left),
+            _ => return None,
         }
     }
 }

@@ -35,7 +35,11 @@ and a short code that defeats a signing page that lies.
   to approve is a `VerifiedAssertion`; the ticket takes each for a challenge
   it issued for that decision and for nothing else. The `decision` field that
   travels beside an assertion selects which check is run. It cannot change
-  the result of one.
+  the result of one. This binds the signature to the challenge that was
+  asked for, not to the button that was pressed: whoever can change the
+  request for the challenge chooses the decision (known limit AV-1). A
+  denial through the service ceremony is not signed; it rests on the login
+  session and can only refuse.
 - **The assertion** is verified as WebAuthn Level 2 prescribes, with nothing
   optional: type `webauthn.get`, the exact approval origin, no cross-origin
   or framed use, the relying-party ID hash, user presence **and** user

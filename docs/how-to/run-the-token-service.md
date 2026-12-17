@@ -442,11 +442,16 @@ pod that was held before a restart is still held after it.
   means the directory is open in another process, is readable or writable by
   someone else, is damaged before its last record, or holds a record this
   version does not read. Fix the cause or restore the backup.
-- **A write that fails.** The request is refused `503 record_unavailable`, what
-  it minted is withdrawn, and the process refuses every later mint and reports
+- **A write that fails, or takes more than 5 seconds.** The request is refused
+  `503 record_unavailable`, what it minted is withdrawn, and the process refuses every later mint and reports
   `503 record_unavailable` on `/v1/token/health` until it is restarted on a disk
   it can write. Its memory may hold a binding the disk does not, and no token
   may rest on that.
+- **A pod refused as bound that holds nothing.** A binding is released only
+  when the root that made it is withdrawn. A request that failed after its
+  pod was bound, or a process that died between the write and the reply,
+  leaves the pod bound, and a restart no longer clears it. Replace the pod.
+  There is no command that releases one binding (known limit TD18).
 
 The limits are [TD18](../kernel/known-limits.md#tatarus-tokend).
 

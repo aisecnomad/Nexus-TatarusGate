@@ -14,7 +14,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Harness, T0, World, catalog_doc, root_body};
 use http::{Method, StatusCode};
@@ -128,11 +128,13 @@ async fn a_binding_released_by_a_withdrawal_is_released_after_a_restart() {
 
 // ---- A disk that can be made to fail --------------------------------------------------------
 
-struct Faulty(Arc<AtomicBool>);
+/// A disk whose sync fails while the first flag is set, and does not return while the second is.
+struct Faulty(Arc<AtomicBool>, Arc<AtomicBool>);
 
 struct FaultyFile {
     inner: Box<dyn SegmentWriter>,
     fail: Arc<AtomicBool>,
+    stall: Arc<AtomicBool>,
 }
 
 impl SegmentWriter for FaultyFile {
@@ -141,6 +143,9 @@ impl SegmentWriter for FaultyFile {
     }
 
     fn sync_data(&mut self) -> io::Result<()> {
+        while self.stall.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         if self.fail.load(Ordering::SeqCst) {
             return Err(io::Error::other("injected sync failure"));
         }
@@ -153,6 +158,7 @@ impl SegmentOpener for Faulty {
         Ok(Box::new(FaultyFile {
             inner: OsSegments.create(path)?,
             fail: self.0.clone(),
+            stall: self.1.clone(),
         }))
     }
 
@@ -160,6 +166,7 @@ impl SegmentOpener for Faulty {
         Ok(Box::new(FaultyFile {
             inner: OsSegments.append(path)?,
             fail: self.0.clone(),
+            stall: self.1.clone(),
         }))
     }
 }
@@ -175,9 +182,12 @@ async fn a_binding_that_cannot_be_written_withholds_the_token_and_every_later_on
     let world = {
         let (journal, fail) = (journal.clone(), fail.clone());
         start_with(move |mut parts| {
-            let (bindings, _) =
-                PodBindingJournal::open_with(&journal, Arc::new(Faulty(fail)), &mut parts.service)
-                    .unwrap();
+            let (bindings, _) = PodBindingJournal::open_with(
+                &journal,
+                Arc::new(Faulty(fail, Arc::default())),
+                &mut parts.service,
+            )
+            .unwrap();
             parts.bindings = bindings;
             TokenEndpoint::new(parts)
         })
@@ -203,6 +213,73 @@ async fn a_binding_that_cannot_be_written_withholds_the_token_and_every_later_on
         .send(&world.edge, Method::GET, HEALTH_PATH, Vec::new())
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// The disk stops answering while a binding is written: no error, no return. The wait is made
+/// with the service's lock held, so without a limit this one request would hold every other
+/// request, and the health check with them, for as long as the disk stayed silent. With the
+/// limit the token is withheld, the journal fails as it does on an error, and the health
+/// check answers that it has.
+#[tokio::test]
+async fn a_disk_that_stops_answering_fails_the_journal_and_does_not_hold_the_service() {
+    let dir = TempDir::new().unwrap();
+    let journal = dir.path().join(POD_BINDINGS_DIR);
+    let stall = Arc::new(AtomicBool::new(false));
+    let world = {
+        let (journal, stall) = (journal.clone(), stall.clone());
+        start_with(move |mut parts| {
+            let (bindings, _) = PodBindingJournal::open_with(
+                &journal,
+                Arc::new(Faulty(Arc::default(), stall)),
+                &mut parts.service,
+            )
+            .unwrap();
+            parts.bindings = bindings.with_write_limit(Duration::from_millis(200));
+            TokenEndpoint::new(parts)
+        })
+        .await
+    };
+    assert_eq!(root_status(&world, 1).await, StatusCode::OK);
+    let recorded = world.harness.records().len();
+
+    stall.store(true, Ordering::SeqCst);
+    let asked = Instant::now();
+    assert_eq!(
+        root_status(&world, 2).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(
+        asked.elapsed() < Duration::from_secs(4),
+        "the refusal took {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(world.harness.records().len(), recorded);
+    // The disk is still silent, and the service answers: the health check and a mint on
+    // another pod are both refused at once, not queued behind the write.
+    let asked = Instant::now();
+    let (status, _) = world
+        .harness
+        .send(&world.edge, Method::GET, HEALTH_PATH, Vec::new())
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        root_status(&world, 3).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        asked.elapsed()
+    );
+
+    // The write that was in flight may now reach the disk. Nothing rests on it: the process
+    // stays failed, and the pod it may have bound is the one whose token was withheld.
+    stall.store(false, Ordering::SeqCst);
+    assert_eq!(
+        root_status(&world, 2).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(world.harness.records().len(), recorded);
 }
 
 /// A journal whose records contradict each other stops the start.
