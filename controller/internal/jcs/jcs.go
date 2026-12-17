@@ -54,6 +54,8 @@ var (
 	ErrUnsafeInteger   = errors.New("jcs: number outside the canonical wire profile")
 	ErrLoneSurrogate   = errors.New("jcs: lone surrogate escape")
 	ErrInvalidUTF8     = errors.New("jcs: string is not valid UTF-8")
+	ErrByteOrderMark   = errors.New("jcs: input starts with a byte order mark")
+	ErrTrailingData    = errors.New("jcs: trailing data after the JSON value")
 )
 
 // MaxSafeInteger is 2^53-1, the largest magnitude below which every integer is
@@ -86,8 +88,14 @@ func ParseStrict(data []byte, opts ParseOptions) (any, error) {
 	if len(data) > maxBytes {
 		return nil, fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, len(data), maxBytes)
 	}
+	if bytes.HasPrefix(data, []byte{0xEF, 0xBB, 0xBF}) {
+		// RFC 8259 section 8.1 forbids a byte order mark and parsers
+		// differ on whether they skip one; refuse it by name, as the
+		// Rust canonicaliser does.
+		return nil, ErrByteOrderMark
+	}
 	if !utf8.Valid(data) {
-		return nil, fmt.Errorf("%w: invalid utf-8", ErrMalformedJSON)
+		return nil, fmt.Errorf("%w: invalid utf-8", ErrInvalidUTF8)
 	}
 	// encoding/json silently replaces a lone surrogate escape with U+FFFD, which
 	// would make distinct strings share one canonical form. Refuse them first.
@@ -104,7 +112,7 @@ func ParseStrict(data []byte, opts ParseOptions) (any, error) {
 	}
 	// Reject any trailing tokens.
 	if tok, err := dec.Token(); err != io.EOF {
-		return nil, fmt.Errorf("%w: unexpected trailing token %v", ErrMalformedJSON, tok)
+		return nil, fmt.Errorf("%w: unexpected trailing token %v", ErrTrailingData, tok)
 	}
 	return val, nil
 }
@@ -593,7 +601,11 @@ func parseSafeNumber(s string) (float64, error) {
 	}
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, fmt.Errorf("%w: invalid number %q", ErrMalformedJSON, s)
+		// The decoder has already accepted the token's grammar, so a
+		// failure here is magnitude, not syntax: the number is not a
+		// finite double. That is the profile's unsafe-number refusal,
+		// matching the oracles and the Rust canonicaliser.
+		return 0, fmt.Errorf("%w: number is not a finite double %q", ErrUnsafeInteger, s)
 	}
 	if math.Abs(f) < 1<<53 {
 		return f, nil
