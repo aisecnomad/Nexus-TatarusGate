@@ -42,7 +42,7 @@ Linked is a build-time fact, taken from `[dependencies]` and `[build-dependencie
 | `tatarus-advisor-opa` | `tatarus-devproxy`, `tatarus-extproc-server` |
 | `tatarus-approval` | `tatarus-approval-verifier`, `tatarus-connector`, `tatarus-devproxy`, `tatarus-engined`, `tatarus-extproc-server`, `tatarus-tokend` |
 | `tatarus-approval-verifier` | `tatarus-approval-verifier` |
-| `tatarus-audit-ledger` | `tatarus-devproxy`, `tatarus-extproc-server` |
+| `tatarus-audit-ledger` | `tatarus-devproxy`, `tatarus-extproc-server`, `tatarusctl` |
 | `tatarus-behaviour-detector` | `tatarus-connector`, `tatarus-devproxy`, `tatarus-engined`, `tatarus-extproc-server` |
 | `tatarus-canon` | `tatarus-approval-verifier`, `tatarus-connector`, `tatarus-devproxy`, `tatarus-engined`, `tatarus-extproc-server`, `tatarus-hook`, `tatarus-inspectd`, `tatarus-tokend`, `tatarus-wald`, `tatarusctl` |
 | `tatarus-connector` | `tatarus-connector` |
@@ -69,7 +69,7 @@ Linked is a build-time fact, taken from `[dependencies]` and `[build-dependencie
 | `tatarus-pap` | `tatarus-devproxy`, `tatarus-extproc-server`, `tatarusctl` |
 | `tatarus-pep` | `tatarus-connector`, `tatarus-devproxy`, `tatarus-engined`, `tatarus-extproc-server` |
 | `tatarus-policy` | `tatarus-approval-verifier`, `tatarus-connector`, `tatarus-devproxy`, `tatarus-engined`, `tatarus-extproc-server`, `tatarus-tokend`, `tatarusctl` |
-| `tatarus-postgres-replay` | `tatarus-tokend` |
+| `tatarus-postgres-replay` | `tatarus-devproxy`, `tatarus-extproc-server`, `tatarus-tokend` |
 | `tatarus-receipt-spool` | `tatarus-devproxy`, `tatarus-extproc-server` |
 | `tatarus-registry` | `tatarus-approval-verifier`, `tatarus-connector`, `tatarus-devproxy`, `tatarus-engined`, `tatarus-extproc-server`, `tatarus-tokend`, `tatarusctl` |
 | `tatarus-relationship` | `tatarus-devproxy`, `tatarus-extproc-server` |
@@ -79,13 +79,13 @@ Linked is a build-time fact, taken from `[dependencies]` and `[build-dependencie
 | `tatarus-schema` | `tatarus-connector`, `tatarus-devproxy`, `tatarus-engined`, `tatarus-extproc-server` |
 | `tatarus-sidecar` | `tatarus-sidecar` |
 | `tatarus-token` | `tatarus-connector`, `tatarus-devproxy`, `tatarus-extproc-server`, `tatarus-tokend` |
-| `tatarus-token-api` | `tatarus-devproxy`, `tatarus-extproc-server`, `tatarus-tokend` |
+| `tatarus-token-api` | `tatarus-connector`, `tatarus-devproxy`, `tatarus-extproc-server`, `tatarus-tokend` |
 | `tatarus-token-service` | `tatarus-connector`, `tatarus-devproxy`, `tatarus-extproc-server`, `tatarus-tokend` |
-| `tatarus-tokend` | `tatarus-tokend` |
+| `tatarus-tokend` | `tatarus-devproxy`, `tatarus-extproc-server`, `tatarus-tokend` |
 | `tatarus-trace` | `tatarus-devproxy`, `tatarus-extproc-server` |
 | `tatarus-trust` | `tatarus-approval-verifier`, `tatarus-connector`, `tatarus-devproxy`, `tatarus-engined`, `tatarus-extproc-server`, `tatarus-tokend`, `tatarus-wald`, `tatarusctl` |
 | `tatarus-vault` | `tatarus-devproxy`, `tatarus-extproc-server` |
-| `tatarus-wal` | `tatarus-approval-verifier`, `tatarus-connector`, `tatarus-devproxy`, `tatarus-engined`, `tatarus-extproc-server`, `tatarus-tokend`, `tatarus-wald` |
+| `tatarus-wal` | `tatarus-approval-verifier`, `tatarus-connector`, `tatarus-devproxy`, `tatarus-engined`, `tatarus-extproc-server`, `tatarus-tokend`, `tatarus-wald`, `tatarusctl` |
 | `tatarus-wald` | `tatarus-wald` |
 | `tatarusctl` | `tatarusctl` |
 
