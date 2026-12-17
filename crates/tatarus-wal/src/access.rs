@@ -247,6 +247,12 @@ pub enum AccessDocumentError {
     /// `not_before` is not earlier than `not_after`.
     #[error("the access document's validity interval is empty")]
     Validity,
+    /// The document's inclusive start time has not arrived.
+    #[error("the access document is not yet valid")]
+    NotYetValid,
+    /// The document's exclusive end time has arrived.
+    #[error("the access document has expired")]
+    Expired,
 }
 
 /// An access document whose signature and structure were checked.
@@ -361,6 +367,7 @@ impl SignedAccess {
     /// unknown member. Every identity is inside the roots' trust domain. No
     /// list repeats a workload, no writer has an empty grant, a resolver
     /// holds no other write grant, and a replica holds no grant to write.
+    /// The document's validity window must include `now`.
     ///
     /// # Errors
     /// Returns [`AccessDocumentError`] for each of those, checked in that
@@ -443,7 +450,7 @@ impl SignedAccess {
         }
         access.resolvers = resolvers;
         access.readers = readers;
-        Ok(Self {
+        let signed = Self {
             version,
             deployment,
             replicas,
@@ -451,7 +458,25 @@ impl SignedAccess {
             digest: statement.payload_digest(),
             not_before,
             not_after,
-        })
+        };
+        signed.check_valid_at(now)?;
+        Ok(signed)
+    }
+
+    /// Checks the signed validity bounds again before publishing the grants.
+    /// A slow start can cross a boundary after signature verification.
+    ///
+    /// # Errors
+    /// Returns [`AccessDocumentError::NotYetValid`] before `not_before` or
+    /// [`AccessDocumentError::Expired`] at or after `not_after`.
+    pub fn check_valid_at(&self, now: UnixMillis) -> Result<(), AccessDocumentError> {
+        if self.not_before.is_some_and(|start| now.0 < start.0) {
+            return Err(AccessDocumentError::NotYetValid);
+        }
+        if self.not_after.is_some_and(|end| now.0 >= end.0) {
+            return Err(AccessDocumentError::Expired);
+        }
+        Ok(())
     }
 
     /// The version the document carries.

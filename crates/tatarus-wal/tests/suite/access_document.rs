@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tatarus_canon::canonical_bytes_of;
-use tatarus_core::{KeyCustody, PersonId, SpiffeId, TrustDomain};
+use tatarus_core::{KeyCustody, PersonId, SpiffeId, TrustDomain, UnixMillis};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::keymanager::RootKeyClass;
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
@@ -44,6 +44,10 @@ struct Grant {
 struct Doc {
     version: u64,
     deployment: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_before: Option<UnixMillis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_after: Option<UnixMillis>,
     replicas: Vec<SpiffeId>,
     writers: Vec<Grant>,
     resolvers: Vec<SpiffeId>,
@@ -55,6 +59,8 @@ fn doc(version: u64) -> Doc {
     Doc {
         version,
         deployment: DEPLOYMENT.to_owned(),
+        not_before: None,
+        not_after: None,
         replicas: (0..3).map(replica).collect(),
         writers: vec![
             Grant {
@@ -137,6 +143,37 @@ impl Authority {
 
 fn guard(dir: &TempDir) -> VersionGuard {
     VersionGuard::open(&dir.path().join("versions.json")).unwrap()
+}
+
+#[test]
+fn the_signed_validity_window_includes_the_start_and_excludes_the_end() {
+    let authority = Authority::new();
+    let mut document = doc(4);
+    let later = NOW.plus(Duration::from_millis(1));
+    document.not_before = Some(later);
+    assert!(matches!(
+        authority.verify(&document),
+        Err(AccessDocumentError::NotYetValid)
+    ));
+
+    document.not_before = Some(NOW);
+    document.not_after = Some(later);
+    let verified = authority.verify(&document).unwrap();
+    assert!(matches!(
+        verified.check_valid_at(later),
+        Err(AccessDocumentError::Expired)
+    ));
+
+    document.not_after = Some(NOW);
+    assert!(matches!(
+        authority.verify(&document),
+        Err(AccessDocumentError::Validity)
+    ));
+    document.not_before = None;
+    assert!(matches!(
+        authority.verify(&document),
+        Err(AccessDocumentError::Expired)
+    ));
 }
 
 #[test]

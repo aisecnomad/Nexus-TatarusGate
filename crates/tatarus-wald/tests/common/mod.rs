@@ -473,6 +473,12 @@ impl Process {
         }
     }
 
+    /// Sends `SIGHUP` and waits for the result of this reload.
+    pub(crate) fn reload(&mut self) -> String {
+        kill_process(Pid::from_child(&self.child), Signal::HUP).unwrap();
+        self.wait_for("access document")
+    }
+
     /// Sends `SIGTERM` and waits for a clean exit: all the binary said.
     pub(crate) fn stop(self) -> String {
         kill_process(Pid::from_child(&self.child), Signal::TERM).unwrap();

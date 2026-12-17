@@ -128,6 +128,25 @@ class CandidateBuild(unittest.TestCase):
             self.assertEqual(call["env"]["CARGO_NET_OFFLINE"], "true")
         self.assertFalse(list(self.output.glob(".incomplete-*")))
 
+    def test_private_home_preserves_default_rustup_location(self):
+        with patch.dict(os.environ, {"HOME": str(self.root)}):
+            os.environ.pop("RUSTUP_HOME", None)
+            builder.build(self.args)
+        for call in self.calls():
+            self.assertEqual(call["env"]["HOME"], str(self.output / "home"))
+            self.assertEqual(call["env"]["RUSTUP_HOME"], str(self.root / ".rustup"))
+
+    def test_rustup_home_override_must_be_absolute(self):
+        self.output.mkdir()
+        with patch.dict(os.environ, {"RUSTUP_HOME": "relative"}):
+            with self.assertRaisesRegex(ValueError, "RUSTUP_HOME"):
+                builder.environment(self.output, "1.99.0", "0")
+        custom = str(self.root / "rustup-cache")
+        with patch.dict(os.environ, {"RUSTUP_HOME": custom}):
+            env = builder.environment(self.output, "1.99.0", "0")
+        self.assertEqual(env["RUSTUP_HOME"], custom)
+        self.assertEqual(env["HOME"], str(self.output / "home"))
+
     def test_tagged_build_uses_existing_release_inventory_and_exact_tag_object(self):
         self.args.tag = "v1.2.3"
         record = builder.build(self.args)

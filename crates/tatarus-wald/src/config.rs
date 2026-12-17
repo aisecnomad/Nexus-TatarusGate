@@ -349,16 +349,12 @@ impl AccessReloader {
             now,
         )
         .context("verify the signed access document")?;
-        if let Some(start) = access.not_before()
-            && now.0 < start.0
-        {
-            anyhow::bail!("the access document is not yet valid");
-        }
-        if let Some(end) = access.not_after()
-            && now.0 >= end.0
-        {
-            anyhow::bail!("the access document has expired");
-        }
+        // Keep durable acceptance and publication in order across reloads.
+        let mut guard = self
+            .publication
+            .write()
+            .map_err(|_| anyhow::anyhow!("the access publication lock is poisoned"))?;
+        access.check_valid_at(SystemClock.now())?;
         let version = access.version();
         let next = PublishedAccess {
             version,
@@ -369,10 +365,6 @@ impl AccessReloader {
                 .accept_for(&self.deployment, &self.replica, &self.versions)
                 .context("the access document is not one this replica may run on")?,
         };
-        let mut guard = self
-            .publication
-            .write()
-            .map_err(|_| anyhow::anyhow!("the access publication lock is poisoned"))?;
         *guard = next;
         Ok(version)
     }
@@ -459,12 +451,14 @@ impl Config {
     /// # Errors
     /// A file is missing or has the wrong owner or mode, the trust roots do not match their
     /// pinned digest, or the access document is not signed by a platform administrator, is for
-    /// another deployment, does not name this replica, or is older than one it accepted.
+    /// another deployment, is outside its validity window, does not name this replica,
+    /// or is older than one it accepted.
     pub fn check(&self) -> Result<Checked> {
         let (_, access) = self.signed_inputs(SystemClock.now())?;
         let replica = self.identity.expected_id()?;
         let observed = VersionGuard::observe(&self.version_state())
             .context("read the durable version state")?;
+        access.check_valid_at(SystemClock.now())?;
         access
             .check_for(&self.deployment, &replica, &observed)
             .context("the access document is not one this replica may run on")?;
@@ -503,6 +497,7 @@ impl Config {
         let replica = identity.current().spiffe_id().clone();
         let observed = VersionGuard::observe(&self.version_state())
             .context("read the durable version state")?;
+        access.check_valid_at(clock.now())?;
         access
             .check_for(&self.deployment, &replica, &observed)
             .context("the access document is not one this replica may run on")?;
@@ -534,6 +529,8 @@ impl Config {
         let access_not_before = access.not_before();
         let access_not_after = access.not_after();
         let versions = Arc::new(versions);
+        // Identity acquisition and opening the log can outlast the signed window.
+        access.check_valid_at(clock.now())?;
         let grants = access
             .accept_for(&self.deployment, &replica, &versions)
             .context("the access document is not one this replica may run on")?;

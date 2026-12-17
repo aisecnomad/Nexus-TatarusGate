@@ -81,6 +81,11 @@ def environment(output: Path, toolchain: str, epoch: str) -> dict[str, str]:
     env = {key: os.environ[key] for key in ("PATH", "CARGO_HOME", "RUSTUP_HOME") if key in os.environ}
     if "CARGO_HOME" not in env or not Path(env["CARGO_HOME"]).is_absolute():
         raise ValueError("set CARGO_HOME to the absolute path of a preloaded, reviewed cache")
+    # Rustup shims must still find the installed toolchain after HOME is isolated.
+    if "RUSTUP_HOME" not in env:
+        env["RUSTUP_HOME"] = str(Path.home() / ".rustup")
+    if not Path(env["RUSTUP_HOME"]).is_absolute():
+        raise ValueError("RUSTUP_HOME must be an absolute path")
     home = output / "home"
     home.mkdir(mode=0o700)
     env.update({"HOME": str(home), "LANG": "C", "LC_ALL": "C", "TZ": "UTC",

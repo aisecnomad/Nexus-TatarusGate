@@ -31,8 +31,8 @@ and inventories; the executable bytes are in the distribution archives.
 To build locally, follow the [candidate builder prerequisites](review-release-candidate.md#prepare-the-inputs):
 clean canonical source, the pinned native Linux amd64 Rust toolchain, a
 reviewed preloaded Cargo cache and an output directory outside the checkout.
-For rustup-managed tools, export `RUSTUP_HOME="$(rustup show home)"` before
-building so the private build home can find the installed pinned toolchain.
+The builder locates rustup in the operator's `$HOME/.rustup` before creating
+its private home. Export an absolute `RUSTUP_HOME` for a custom location.
 Set `COMMIT` to the full revision and `BUILD_TOOLS`, `BUILD_OUT` and
 `DIST_OUT` to new absolute paths outside the checkout. Run at that source
 checkout's root.

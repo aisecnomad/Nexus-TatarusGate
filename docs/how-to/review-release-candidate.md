@@ -32,11 +32,10 @@ Each builder builds from its own clean checkout of the requested commit,
 including no untracked or ignored files. Use the reviewed toolchain and
 dependency cache, the same absolute paths, target, OS and linker. Set
 `CARGO_HOME` to an absolute path containing the preloaded, reviewed cache;
-keep its configuration under the builder operator's control. For a
-rustup-managed toolchain, also export `RUSTUP_HOME="$(rustup show home)"`
-before invoking the builder. Its private `HOME` deliberately hides implicit
-per-user toolchain locations. Choose a
-nonexistent directory outside the checkout as `BUILDER_OUT`. Record the
+keep its configuration under the builder operator's control. The builder
+locates rustup in the operator's `$HOME/.rustup` before setting a private
+`HOME`. For a custom location, export an absolute `RUSTUP_HOME`.
+Choose a nonexistent directory outside the checkout as `BUILDER_OUT`. Record the
 build environment and check out the source before entering the isolated
 builder. No signing service should execute candidate code.
 
