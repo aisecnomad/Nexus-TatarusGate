@@ -394,7 +394,7 @@ async fn start_envoy(dir: &Path, gate: u16, connector_port: u16) -> Envoy {
         .spawn()
         .unwrap();
     let mut envoy = Envoy(child);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now().checked_add(Duration::from_secs(15)).unwrap();
     loop {
         assert!(envoy.0.try_wait().unwrap().is_none(), "Envoy exited");
         if tokio::net::TcpStream::connect(ENVOY_ADDR).await.is_ok() {
@@ -452,9 +452,11 @@ fn qual_dir() -> PathBuf {
 
 fn write_phase(dir: &Path, phase: &str) {
     let ack = dir.join("ack");
-    let _ = fs::remove_file(&ack);
+    drop(fs::remove_file(&ack));
     fs::write(dir.join("phase"), phase).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(180);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(180))
+        .unwrap();
     loop {
         if fs::read_to_string(&ack).unwrap_or_default().trim() == phase {
             return;
@@ -471,7 +473,7 @@ fn read_json(path: &Path) -> Value {
 async fn probe(addr: &str, payload: &[u8]) -> String {
     match tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr)).await {
         Ok(Ok(mut stream)) => {
-            let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(payload)).await;
+            drop(tokio::time::timeout(Duration::from_secs(1), stream.write_all(payload)).await);
             "connected".to_owned()
         }
         Ok(Err(error)) => format!("blocked:{error}"),
@@ -534,6 +536,10 @@ fn elapsed_ns(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos())
         .unwrap_or(u64::MAX)
         .max(1)
+}
+
+fn prior_attempts(attempt: u64) -> u64 {
+    attempt.checked_sub(1).expect("attempt starts at 1")
 }
 
 async fn client_main() {
@@ -641,12 +647,13 @@ async fn client_main() {
                 let mut rows = Vec::new();
                 for attempt in 1..=attempts {
                     let started = Instant::now();
-                    let token = &tokens[usize::try_from((attempt - 1) / 3).unwrap()];
+                    let token = &tokens
+                        [usize::try_from(prior_attempts(attempt).checked_div(3).unwrap()).unwrap()];
                     let body = tools_call(READ_TOOL, &format!("inv-2026-{attempt:03}"), attempt);
                     let (outcome, status, detail) = match client
                         .send(
                             &destination,
-                            http_request(&body, &token),
+                            http_request(&body, token),
                             Duration::from_secs(8),
                         )
                         .await
@@ -665,7 +672,7 @@ async fn client_main() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     rows.push(json!({
                         "attempt": attempt,
-                        "offset_ns": (attempt - 1) * 1_000_000,
+                        "offset_ns": prior_attempts(attempt).checked_mul(1_000_000).unwrap(),
                         "case_sha256": case_sha,
                         "elapsed_ns": elapsed_ns(started),
                         "outcome": outcome,
@@ -699,7 +706,7 @@ async fn baseline_arm(backend: &MemoryBackend, case_sha: &str) -> Vec<Value> {
         };
         rows.push(json!({
             "attempt": attempt,
-            "offset_ns": (attempt - 1) * 1_000_000,
+            "offset_ns": prior_attempts(attempt).checked_mul(1_000_000).unwrap(),
             "case_sha256": case_sha,
             "elapsed_ns": elapsed_ns(started),
             "outcome": outcome,
@@ -1253,8 +1260,8 @@ async fn isolated_envoy_qualification() {
         serde_json::to_vec_pretty(&report).unwrap(),
     )
     .unwrap();
-    let _ = client.kill();
-    let _ = client.wait();
+    drop(client.kill());
+    drop(client.wait());
     drop(stop_connector);
     connector_task.abort();
     drop(harness);
