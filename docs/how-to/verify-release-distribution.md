@@ -115,6 +115,9 @@ cannot establish these properties.
 
 Each maintainer starts with the original private `PROOFS`, including the
 builder signature, both candidate reviews and the ten deployment reports.
+Private review also requires the [independently checked branch policy](review-release-candidate.md#check-the-branch-policy)
+in `TRUST/main-ruleset.json`. Keep the export private. Public verification
+uses the approved candidate review digest.
 Run this after the private review on the same retained bytes.
 
 ```sh

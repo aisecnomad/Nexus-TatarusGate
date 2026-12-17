@@ -23,6 +23,11 @@ The GitHub API returned two active rulesets on 13 December 2026. This snapshot p
 
 At this snapshot GitHub required zero reviews and did not require a fresh approval from someone other than the last pusher. The policy below requires both settings to change.
 
+The [Release 1a candidate preflight](../how-to/review-release-candidate.md#check-the-branch-policy)
+rejects that policy. It checks the independently supplied GitHub export during
+review and verification and includes its digest in both maintainer signatures.
+This offline release check leaves the live merge rules unchanged.
+
 ### Ruleset `release tags` (28939859), applied 2026-12-07
 
 Targets `refs/tags/v*`. This ruleset permits creating new tags. **Deletion, non-fast-forward, and update of existing tags are blocked** — a release tag is immutable once cut. Applied before the first release. Source: `recommended-tag-ruleset.json` beside this file.

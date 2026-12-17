@@ -2,9 +2,10 @@
 
 Run this preflight alongside [source verification](verify-independent-source-rebuild.md).
 It checks a second builder's signature over the service digests, the ten
-[deployment observations](../traceability/acceptance.md) and two detached
-maintainer signatures over the same review record. It has no publication
-credentials, performs no deployment and never updates the dashboard.
+[deployment observations](../traceability/acceptance.md), the exported
+branch policy and two detached maintainer signatures over the same review
+record. The preflight runs without publication credentials and leaves the
+deployment and dashboard unchanged.
 
 ## Prepare the inputs
 
@@ -22,6 +23,11 @@ candidate, its manifest digest and environment. Run the verifier with
 Python 3.12 and the [pinned dependencies](../../tools/ci/requirements-traceability.txt).
 Use a fresh private directory outside the clone for `OUT` at every step.
 The Linux verifier also needs Git and OpenSSH with SSH signature support.
+
+For distribution, both builders must start with the [per-service inventory
+recipe](verify-release-distribution.md#prepare-unsigned-inventories-in-the-builder).
+The joint build below is for a standalone rehearsal only. The two recipes can
+select different Cargo features. Never carry a rehearsal result across builds.
 
 Each builder builds from its own clean checkout of the requested commit.
 Use the reviewed toolchain and dependency cache, the same absolute paths,
@@ -70,6 +76,37 @@ OpenSSH Ed25519 key. Never read these pins from the artifact bundle. Check
 that the two reviewers are different people and the independent builder
 has separate administrators. Key inequality alone cannot establish either.
 
+### Check the branch policy
+
+Before each review and verification, obtain a fresh GitHub export using
+an identity that can see the bypass list. Use a trusted workstation outside
+the builder. Follow the [independent review procedure](../governance/branch-protection.md#enabling-independent-review)
+if the policy check fails. The December 13 snapshot with zero required
+approvals fails this check.
+
+```sh
+set -eu
+umask 077
+gh api --hostname github.com repos/aisecnomad/Nexus-TatarusGate/rulesets/28669761 \
+  > "$OUT/main-ruleset.json"
+python3 -I "$POLICY/tools/ci/check_main_ruleset.py" "$OUT/main-ruleset.json"
+sha256sum "$OUT/main-ruleset.json"
+```
+
+Record the retrieval time and digest with the protected release request.
+Provision those exact bytes in `TRUST/main-ruleset.json` alongside the public
+keys, independently of the release inputs. Use a regular file of at most
+1 MiB. Compare the protected digest with the fresh export before signing
+or verifying. Stop on any difference and repeat both reviews against the
+new export. Both signatures cover `main_ruleset_sha256`, including changes
+to whitespace. Earlier v1 signatures cannot approve a v2 review.
+
+The offline verifier checks policy and binds the supplied bytes. It cannot
+authenticate the export, establish its freshness, or prove who approved
+the candidate's changes. Verify those facts independently in GitHub.
+
+### Check the deployment and sign
+
 For each dashboard link, authenticate the [observation index and its
 captures](qualify-release-1a.md). Stage them under `PROOFS`. The preflight
 recomputes all ten checks and binds each index digest to the review. It
@@ -100,7 +137,7 @@ review_candidate review > "$OUT/review.json"
 After review, each maintainer signs the exact file independently.
 
 ```sh
-ssh-keygen -Y sign -n candidate-review-v1@tatarusgate -f "$REVIEWER_SIGNER" "$OUT/review.json"
+ssh-keygen -Y sign -n candidate-review-v2@tatarusgate -f "$REVIEWER_SIGNER" "$OUT/review.json"
 ```
 
 Store the signatures as `maintainer-1.sig` and `maintainer-2.sig` under
