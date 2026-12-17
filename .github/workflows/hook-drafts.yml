@@ -40,6 +40,10 @@ jobs:
           persist-credentials: false
       - name: Export and verify a single draft in a fresh worktree
         shell: bash
+        env:
+          # Referenced here so the read-only job token is present for the
+          # fetch. The compiler and test steps below do not set it.
+          FORK_FETCH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           source tools/ci/read_lock.sh

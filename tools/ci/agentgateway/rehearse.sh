@@ -51,10 +51,14 @@ git_fetch() {
   local token=${FORK_FETCH_TOKEN:-${GITHUB_TOKEN:-}}
   if [[ -n $token ]]; then
     local basic
-    basic=$(printf 'x-access-token:%s' "$token" | base64 -w0)
-    git -c "http.extraheader=AUTHORIZATION: basic ${basic}" "$@"
+    # base64 prints a trailing newline. Leave it in the header and GitHub
+    # rejects the request, then git asks for a username.
+    basic=$(printf 'x-access-token:%s' "$token" | base64 -w0 | tr -d '\n')
+    # An empty credential helper stops a system helper from prompting.
+    GIT_TERMINAL_PROMPT=0 git -c credential.helper= \
+      -c "http.extraheader=AUTHORIZATION: basic ${basic}" "$@"
   else
-    git "$@"
+    GIT_TERMINAL_PROMPT=0 git -c credential.helper= "$@"
   fi
 }
 

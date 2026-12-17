@@ -111,7 +111,11 @@ def run(profile, temp, wire_envoy=None):
     if not all(re.fullmatch(r"[0-9a-f]{40}", rev) for rev in (upstream, fork)):
         raise ValueError("invalid agentgateway source pins")
     candidate, stock = temp / "candidate", temp / "stock"
-    subprocess.run(["bash", integration, candidate, "pinned"], stdout=sys.stderr, check=True)
+    # The fetch token is only for rehearse.sh. The builds below must not see it.
+    fetch_env = os.environ.copy()
+    for name in ("FORK_FETCH_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"):
+        os.environ.pop(name, None)
+    subprocess.run(["bash", integration, candidate, "pinned"], stdout=sys.stderr, env=fetch_env, check=True)
     subprocess.run(["git", "-C", candidate, "worktree", "add", "--quiet", "--detach", stock, upstream], check=True)
     # Both builds emit the same executable name. Serialize pairs sharing this
     # dedicated cache until both executable copies are safely in our context.
