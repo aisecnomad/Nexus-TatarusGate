@@ -1,10 +1,12 @@
-# Isolated Envoy engineering results
+# Historical isolated Envoy engineering results
+
+**The archived RC-10 results do not qualify for release.** The files here preserve the original run, including its mismatched workload.
 
 The [recorded run](report.json) names source commit
 `f910b7d48eab3b0dab5ec1df432c0c1add6adf9e` and tree
 `dfccc50ab714db875c95689e95d881cf65df2119`. Its [manifest](deployment.json)
 has SHA-256 `9a3a39f1d3527ee33de5882f33ea0a6b06318ebef5c5601db4e2a61b8a9b8317`.
-Use this revision for comparisons. Changes to the harness, including the
+Use this revision to audit the archive. Changes to the harness, including the
 later sender-binding check, need fresh measurements.
 
 The [harness](../../../tools/qualification/isolated-envoy/run.sh) uses three
@@ -26,7 +28,27 @@ pass or release approval follows from this run.
 The [timing summary](route-latency.json) reports a normal gateway p99 of
 20.622 ms and a [handler baseline](baseline.json) p99 of 0.019 ms. The
 difference was 20.603 ms. With 12 samples, the nearest-rank p95 and p99
-both equal the maximum. The 15% design target was missed in this experiment.
+both equal the maximum. The mismatched samples cannot establish whether
+the gateway met its 15% design target.
 The historical [plan](RC-10.plan) and [capture](RC-10.capture) use separate
-start offsets per arm. They cannot satisfy the matched replay check and
-must stay out of a candidate proof set.
+start offsets per arm. The gateway requested invoices 001 through 012 but
+labelled every request with the first case digest. The baseline repeatedly
+read invoice 001. The comparator rejects these files with
+`workload differs from plan`. Keep the original files out of candidate proof
+sets, even though the archived plan and capture say `measured`.
+
+## Replaying the engineering fixture
+
+The current [runner](../../../tools/qualification/isolated-envoy/run.sh)
+writes a new plan before collecting samples. It offers the same 12 reads
+at five-millisecond intervals in every baseline and gateway arm. Each
+case digest covers the exact canonical JSON request for that invoice and
+request ID. The raw report retains actual start times separately. Latency
+includes time queued after the scheduled offer, and throughput includes
+any time needed to finish after the 60 ms window.
+
+The [assembler](../../../tools/qualification/isolated-envoy/assemble.py)
+checks every arm against the same plan with the standard
+[route comparator](../../../tools/ci/route_latency.py). The new plan and
+capture use `scope=fixture`. A successful comparison grants no release
+approval and cannot satisfy the deployed RC-10 gate.

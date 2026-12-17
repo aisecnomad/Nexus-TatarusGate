@@ -18,6 +18,8 @@ A null candidate means no deployment was submitted. Library and integration test
 
 To record a run, set `candidate` to an object with the full Git `commit`, `deployment_sha256` of the immutable deployment manifest and `environment`. Key each entry in `results` by claim or exit ID. Include the same `candidate` object, `level` (library, integrated, deployed or independent), `conditions`, `outcome` (pass, fail or inconclusive), and an HTTPS `evidence` link. An independent result means an independent review of the named deployment. Never include credentials, personal data or signed access links. Retain earlier attempts in the evidence store. Clear results when changing the candidate.
 
+An optional top-level `tree` in `acceptance.json` pins the candidate commit’s Git tree. Use the full lowercase object ID from `git rev-parse --verify "${commit}^{tree}"`. Candidate review checks that pin against the selected commit in the local clone and includes it in the signed review. Keep the three fields in each `candidate` object unchanged.
+
 Use a stable HTTPS permalink without user information or query parameters. A simple section anchor such as `#results` is allowed. Keep private reports behind authentication in the evidence store and review the path itself for sensitive data. The dashboard never fetches the link.
 
 A release reviewer must verify the linked evidence, signatures, conditions and exact binary digests. The check validates structure and consistency only. Record any deployed pass in the contract in the same change. A failed or inconclusive rerun removes the deployed designation. No check infers operational status from merged code.

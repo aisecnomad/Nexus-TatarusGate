@@ -80,12 +80,22 @@ def review_record(build: dict, dashboard: dict, deployment: Path, environment: s
         "environment": environment,
     }
     claims = acceptance.release_observations(dashboard, candidate)
+    # Resolve the reviewed commit, even in a clone checked out at a different
+    # revision. The optional register pin is never a source of Git identity.
+    tree_pin = {}
+    if "tree" in dashboard:
+        tree = rebuild.run(
+            "candidate tree", "git", "rev-parse", "--verify", f"{build['commit']}^{{tree}}"
+        ).decode("ascii").rstrip("\n")
+        if not release_gate.SHA1_RE.fullmatch(tree) or dashboard["tree"] != tree:
+            raise ValueError("candidate tree differs from the selected commit")
+        tree_pin["tree"] = tree
     ruleset = main_ruleset_digest(trust)
     # A stable reference can still serve different bytes after review. Sign
     # the exact report or signed evidence index for each claim as well.
     reports = qualify_1a.collect(proofs, candidate, claims)["reports_sha256"]
     return encode({
-        "schema": REVIEW, "build": build, "candidate": candidate,
+        "schema": REVIEW, "build": build, "candidate": candidate, **tree_pin,
         "claims": claims, "reports_sha256": reports, "main_ruleset_sha256": ruleset,
     })
 

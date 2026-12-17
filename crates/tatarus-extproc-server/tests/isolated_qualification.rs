@@ -1,4 +1,4 @@
-//! Release 1a qualification on one host, in three network namespaces.
+//! Release 1a engineering fixture on one host, in three network namespaces.
 //!
 //! The process that runs this test is already inside the proxy namespace
 //! (`tg-px`). Envoy listens on 10.88.1.1:8080. The connector listens on
@@ -15,6 +15,7 @@
 
 mod common;
 
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -68,6 +69,8 @@ const GATEWAY_POD: &str = "pod-00000000-0000-4000-8000-0000000000e1";
 const ENVOY_ADDR: &str = "10.88.1.1:8080";
 const CONNECTOR_ADDR: &str = "127.0.0.1:9443";
 const ATTEMPTS: u64 = 12;
+const INTERVAL_NS: u64 = 5_000_000;
+const WINDOW_NS: u64 = 60_000_000;
 
 struct CountedBackend {
     inner: Arc<MemoryBackend>,
@@ -617,6 +620,66 @@ fn prior_attempts(attempt: u64) -> u64 {
     attempt.checked_sub(1).expect("attempt starts at 1")
 }
 
+struct ReadCase {
+    attempt: u64,
+    offset_ns: u64,
+    id: RecordId,
+    body: Vec<u8>,
+    case_sha256: String,
+}
+
+fn workload() -> (Vec<ReadCase>, String) {
+    let mut schedule = String::new();
+    let mut cases = Vec::new();
+    for attempt in 1..=ATTEMPTS {
+        let offset_ns = prior_attempts(attempt).checked_mul(INTERVAL_NS).unwrap();
+        let id = format!("inv-2026-{attempt:03}");
+        let body = canonical_tools_call(READ_TOOL, &id, attempt);
+        let case_sha256 = hex_digest(&body);
+        writeln!(&mut schedule, "{attempt} {offset_ns} {case_sha256}").unwrap();
+        cases.push(ReadCase {
+            attempt,
+            offset_ns,
+            id: RecordId::parse(&id).unwrap(),
+            body,
+            case_sha256,
+        });
+    }
+    (cases, hex_digest(schedule.as_bytes()))
+}
+
+#[test]
+fn isolated_read_schedule_matches_the_predeclared_fixture() {
+    let (cases, digest) = workload();
+    assert_eq!(cases.len(), 12);
+    assert_eq!(
+        digest,
+        "0483335b6034a030ba0c21e208591817052b6fb92bd3688357240199c5086403"
+    );
+}
+
+fn read_plan(dir: &Path) -> (Vec<ReadCase>, String) {
+    let bytes = fs::read(dir.join("RC-10.plan")).unwrap();
+    let plan: Value = serde_json::from_slice(&bytes).unwrap();
+    let (cases, digest) = workload();
+    assert_eq!(plan["scope"], "fixture");
+    assert_eq!(plan["workload_sha256"], digest);
+    assert_eq!(plan["attempts"], ATTEMPTS);
+    assert_eq!(plan["concurrency"], 1);
+    assert_eq!(plan["window_ms"], WINDOW_NS.checked_div(1_000_000).unwrap());
+    (cases, hex_digest(&bytes))
+}
+
+// Offer each case at the same offset in every arm. A busy worker starts
+// late, so latency includes all time queued behind the previous request.
+async fn offer(origin: Instant, offset_ns: u64) -> Instant {
+    let offered = origin.checked_add(Duration::from_nanos(offset_ns)).unwrap();
+    if Instant::now() < offered {
+        tokio::time::sleep_until(offered.into()).await;
+    }
+    offered
+}
+
 async fn client_main() {
     let dir = qual_dir();
     let route = Command::new("/usr/sbin/ip")
@@ -632,9 +695,7 @@ async fn client_main() {
         Err(error) => error.to_string(),
     };
     fs::write(dir.join("route.txt"), &text).ok();
-    let plan = read_json(&dir.join("client-plan.json"));
-    let attempts = plan["attempts"].as_u64().unwrap();
-    let case_sha = plan["case_sha256"].as_str().unwrap().to_owned();
+    let (cases, _) = read_plan(&dir);
     let token = fs::read_to_string(dir.join("token")).unwrap();
     let token = token.trim().to_owned();
     let tokens: Vec<String> =
@@ -721,17 +782,17 @@ async fn client_main() {
             other if other.starts_with("sample ") => {
                 let mut rows = Vec::new();
                 let origin = Instant::now();
-                for attempt in 1..=attempts {
-                    let started = Instant::now();
-                    let offset_ns =
-                        u64::try_from(started.duration_since(origin).as_nanos()).unwrap();
-                    let token = &tokens
-                        [usize::try_from(prior_attempts(attempt).checked_div(3).unwrap()).unwrap()];
-                    let body = tools_call(READ_TOOL, &format!("inv-2026-{attempt:03}"), attempt);
+                for case in &cases {
+                    let offered = offer(origin, case.offset_ns).await;
+                    let started_ns = u64::try_from(origin.elapsed().as_nanos()).unwrap();
+                    let token = &tokens[usize::try_from(
+                        prior_attempts(case.attempt).checked_div(3).unwrap(),
+                    )
+                    .unwrap()];
                     let (outcome, status, detail) = match client
                         .send(
                             &destination,
-                            http_request(&body, token),
+                            http_request(&case.body, token),
                             Duration::from_secs(8),
                         )
                         .await
@@ -745,18 +806,19 @@ async fn client_main() {
                         }
                         Err(error) => ("error", 0, error.to_string()),
                     };
-                    let elapsed = elapsed_ns(started);
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let elapsed = elapsed_ns(offered);
                     rows.push(json!({
-                        "attempt": attempt,
-                        "offset_ns": offset_ns,
-                        "case_sha256": case_sha,
+                        "attempt": case.attempt,
+                        "offset_ns": case.offset_ns,
+                        "started_ns": started_ns,
+                        "case_sha256": case.case_sha256,
                         "elapsed_ns": elapsed,
                         "outcome": outcome,
                         "status": status,
                         "detail": detail,
                     }));
                 }
+                offer(origin, WINDOW_NS).await;
                 Value::Array(rows)
             }
             other => panic!("unknown client phase {other}"),
@@ -772,24 +834,27 @@ async fn client_main() {
     }
 }
 
-async fn baseline_arm(backend: &MemoryBackend, case_sha: &str) -> Vec<Value> {
-    let id = RecordId::parse("inv-2026-001").unwrap();
+async fn baseline_arm(backend: &MemoryBackend, cases: &[ReadCase]) -> Vec<Value> {
     let mut rows = Vec::new();
     let origin = Instant::now();
-    for attempt in 1..=ATTEMPTS {
-        let started = Instant::now();
-        let outcome = match backend.read(&id).await {
+    for case in cases {
+        let offered = offer(origin, case.offset_ns).await;
+        let started_ns = u64::try_from(origin.elapsed().as_nanos()).unwrap();
+        let outcome = match backend.read(&case.id).await {
             Ok(_) => "ok",
             Err(_) => "error",
         };
+        let elapsed = elapsed_ns(offered);
         rows.push(json!({
-            "attempt": attempt,
-            "offset_ns": u64::try_from(started.duration_since(origin).as_nanos()).unwrap(),
-            "case_sha256": case_sha,
-            "elapsed_ns": elapsed_ns(started),
+            "attempt": case.attempt,
+            "offset_ns": case.offset_ns,
+            "started_ns": started_ns,
+            "case_sha256": case.case_sha256,
+            "elapsed_ns": elapsed,
             "outcome": outcome,
         }));
     }
+    offer(origin, WINDOW_NS).await;
     rows
 }
 
@@ -1009,12 +1074,7 @@ async fn isolated_envoy_qualification() {
     refresh(&world, u64::try_from(NOW.0).unwrap() + 10_000);
     let _envoy = start_envoy(&envoy_dir, harness.addr.port(), connector_port).await;
 
-    let case_sha = hex_digest(&canonical_tools_call(READ_TOOL, "inv-2026-001", 1));
-    fs::write(
-        dir.join("client-plan.json"),
-        serde_json::to_vec(&json!({"attempts": ATTEMPTS, "case_sha256": case_sha})).unwrap(),
-    )
-    .unwrap();
+    let (cases, plan_sha256) = read_plan(&dir);
     fs::write(dir.join("phase"), "").unwrap();
     let mut client = Command::new("/usr/bin/nsenter")
         .arg("--net=/run/netns/tg-wl")
@@ -1209,7 +1269,7 @@ async fn isolated_envoy_qualification() {
     samples.insert(
         "normal".to_owned(),
         json!({
-            "baseline": baseline_arm(&store, &case_sha).await,
+            "baseline": baseline_arm(&store, &cases).await,
             "gateway": load_rows(&dir, "sample normal"),
         }),
     );
@@ -1228,14 +1288,14 @@ async fn isolated_envoy_qualification() {
         "exchange outage still dispatched: {exchange_gateway}"
     );
     assert_eq!(gateway_reads.load(Ordering::SeqCst), exchange_reads);
-    iptables(tokens.port(), false);
     samples.insert(
         "exchange".to_owned(),
         json!({
-            "baseline": baseline_arm(&store, &case_sha).await,
+            "baseline": baseline_arm(&store, &cases).await,
             "gateway": exchange_gateway,
         }),
     );
+    iptables(tokens.port(), false);
 
     let _before = world.replicas.begin_disk_outage().await;
     let wal_reads = gateway_reads.load(Ordering::SeqCst);
@@ -1250,14 +1310,14 @@ async fn isolated_envoy_qualification() {
         "intent outage still dispatched: {wal_gateway}"
     );
     assert_eq!(gateway_reads.load(Ordering::SeqCst), wal_reads);
-    world.replicas.set_all(common::Mode::Ack);
     samples.insert(
         "wal".to_owned(),
         json!({
-            "baseline": baseline_arm(&store, &case_sha).await,
+            "baseline": baseline_arm(&store, &cases).await,
             "gateway": wal_gateway,
         }),
     );
+    world.replicas.set_all(common::Mode::Ack);
 
     refresh(&world, u64::try_from(NOW.0).unwrap() + 20_000);
     tokio::time::sleep(Duration::from_millis(5_100)).await;
@@ -1319,7 +1379,7 @@ async fn isolated_envoy_qualification() {
     samples.insert(
         "revocation".to_owned(),
         json!({
-            "baseline": baseline_arm(&store, &case_sha).await,
+            "baseline": baseline_arm(&store, &cases).await,
             "gateway": revocation_gateway,
         }),
     );
@@ -1348,6 +1408,8 @@ async fn isolated_envoy_qualification() {
         );
     }
     let report = json!({
+        "plan_sha256": plan_sha256,
+        "release_authorized": false,
         "commit": commit,
         "tree": tree,
         "environment": "isolated-netns-envoy-1.40.2",

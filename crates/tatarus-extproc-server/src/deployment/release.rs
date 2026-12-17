@@ -280,8 +280,9 @@ impl GatewayReleaseAuthority {
         }
     }
 
-    /// Records `grant` as an authorized, non-revoked release and returns the
-    /// proof token the exchange must present.
+    /// Records a grant for a standalone authority with a caller-supplied
+    /// oracle. A deployed gateway requires the full authenticated call scope
+    /// and rejects a grant issued through this unscoped entry point.
     ///
     /// # Errors
     /// Revocation unavailable, revoked, saturated, randomness, or a poisoned lock.

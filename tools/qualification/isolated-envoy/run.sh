@@ -1,5 +1,5 @@
 #!/bin/bash
-# Isolated Release 1a qualification for the stock Envoy path.
+# Single-host engineering fixture for the stock Envoy path.
 #
 # Three network namespaces on one host:
 #   tg-wl  10.88.1.2  the agent / workload
@@ -179,6 +179,7 @@ export TATARUS_QUAL_DIR="$qual"
 export TATARUS_DEPLOYMENT_SHA256="$deployment_sha"
 export TATARUS_COMMIT="$(git rev-parse HEAD)"
 export TATARUS_TREE="$(git rev-parse 'HEAD^{tree}')"
+python3 -I -B tools/qualification/isolated-envoy/assemble.py "$qual" --prepare "$TATARUS_COMMIT"
 ip netns exec tg-px "$bin" --exact isolated_envoy_qualification --ignored --test-threads=1 --nocapture &
 test_pid=$!
 status=0
@@ -188,7 +189,7 @@ if [[ "$status" -ne 0 ]]; then
   exit "$status"
 fi
 
-python3 tools/qualification/isolated-envoy/assemble.py "$qual"
+python3 -I -B tools/qualification/isolated-envoy/assemble.py "$qual"
 if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
   chown -R "$SUDO_USER:" "$qual"
 fi
@@ -196,4 +197,4 @@ chmod 0700 "$qual"
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   printf 'qual_dir=%s\n' "$qual" >> "$GITHUB_OUTPUT"
 fi
-echo "qualification report: $qual/report.json"
+echo "engineering fixture report: $qual/report.json"

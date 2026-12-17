@@ -105,6 +105,23 @@ class Review(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "RC-1"):
             candidate.check(self.args)
 
+    def test_tree_pin_uses_the_selected_commit_and_is_signed(self):
+        self.observations["tree"] = self.git("rev-parse", f"{self.args.commit}^{{tree}}")
+        self.git("add", "deployment")
+        self.git("commit", "-q", "-m", "later checkout")
+        other = self.git("rev-parse", "HEAD^{tree}")
+        self.assertNotEqual(other, self.observations["tree"])
+        record = self.prepare()
+        self.assertEqual(json.loads(record)["tree"], self.observations["tree"])
+        self.sign("maintainer-2", record, candidate.REVIEW)
+        candidate.check(self.args)
+        self.observations["tree"] = other
+        with self.assertRaisesRegex(ValueError, "candidate tree"):
+            candidate.check(self.args)
+        del self.observations["tree"]
+        with self.assertRaisesRegex(ValueError, "maintainer-1 signature"):
+            candidate.check(self.args)
+
     def test_no_export_from_the_proofs_or_an_unbounded_file(self):
         supplied = self.ruleset.rename(self.args.proofs / self.ruleset.name)
         self.sign("builder", candidate.check(self.args), candidate.BUILD)
@@ -229,6 +246,7 @@ class Review(unittest.TestCase):
             "schema_version": 1, "route": "pilot",
             "claims": {key: ["team", "check"] for key in results},
             "candidate": self.observations["candidate"], "results": results,
+            "tree": self.git("rev-parse", f"{self.args.commit}^{{tree}}"),
             "phases": {"4": ["operations", "recovery", 112, 112]},
         }
         states = {key: ("Shown on the path", "failure condition") for key in results}
@@ -236,7 +254,11 @@ class Review(unittest.TestCase):
             "id": "RMP-112", "phase": "4", "spec_ref": "Phase 4 > Exit gate",
             "verification": "exercise", "statement": "recovery", "security_critical": True,
         }]
+        for malformed in (None, "HEAD", "0" * 39, "X" * 40):
+            with self.subTest(tree=malformed), self.assertRaisesRegex(ValueError, "tree"):
+                acceptance.report(matrix | {"tree": malformed}, states, requirements, [])
         dashboard = acceptance.report(matrix, states, requirements, [])
+        self.assertEqual(dashboard["tree"], matrix["tree"])
         with patch.object(acceptance, "load", return_value=dashboard):
             claims = json.loads(self.prepare())["claims"]
         self.assertEqual([row["id"] for row in claims], list(acceptance.RELEASE_1A))

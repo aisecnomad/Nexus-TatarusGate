@@ -332,6 +332,17 @@ class Review(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check()
 
+    def test_matched_route_fixture_cannot_qualify(self):
+        path = self.root / "RC-10.plan"
+        plan = read(path) | {"scope": "fixture"}
+        pin = write(path, plan)
+        self.change("RC-10", lambda capture: capture.update(scope="fixture", plan_sha256=pin))
+        capture = read(self.root / "RC-10.capture")
+        summary = review.route_latency.compare(plan, capture, pin)
+        self.assertIs(summary["release_authorized"], False)
+        with self.assertRaisesRegex(ValueError, "RC-10"):
+            self.check()
+
     def test_other_candidate_and_fixture_do_not_count(self):
         for edit in ({"scope": "fixture"}, {"candidate": self.identity | {"environment": "other"}}):
             index = read(self.root / "RC-1")

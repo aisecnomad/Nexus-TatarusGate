@@ -1,145 +1,153 @@
 #!/usr/bin/env python3
-"""Turn the isolated-harness report into an RC-10 route comparison."""
+"""Predeclare and compare the isolated Envoy engineering fixture for RC-10."""
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
-import sys
 from pathlib import Path
+import sys
 
 HERE = Path(__file__).resolve()
 sys.path[:0] = [str(HERE.parents[2] / "ci")]
 import route_latency  # noqa: E402
+from reference_rig import object_members, require  # noqa: E402
+
+ATTEMPTS = 12
+INTERVAL_MS = 5
 
 
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def main() -> int:
-    qual = Path(sys.argv[1])
-    report = json.loads((qual / "report.json").read_text(encoding="utf-8"))
+def encode(value: dict) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def workload() -> str:
+    """Pin the exact ordered canonical requests and their scheduled offer times."""
+    schedule = hashlib.sha256()
+    for attempt in range(1, ATTEMPTS + 1):
+        body = encode({
+            "id": attempt, "jsonrpc": "2.0", "method": "tools/call",
+            "params": {"arguments": {"record_id": f"inv-2026-{attempt:03}"}, "name": "get_record"},
+        })
+        offset = (attempt - 1) * INTERVAL_MS * 1_000_000
+        schedule.update(f"{attempt} {offset} {digest(body)}\n".encode("ascii"))
+    return schedule.hexdigest()
+
+
+def make_plan(qual: Path, commit: str) -> dict:
     deployment = (qual / "deployment.json").read_bytes()
-    baseline = (qual / "baseline.json").read_bytes()
-    commit = report["commit"]
-    environment = report["environment"]
-    candidate = {
-        "commit": commit,
-        "deployment_sha256": digest(deployment),
-        "environment": environment,
-    }
-    if candidate["deployment_sha256"] != report["deployment_sha256"]:
-        raise SystemExit("deployment manifest changed after the run")
-    samples = report["samples"]
-    names = ("normal", "exchange", "wal", "revocation")
-    first = samples["normal"]["gateway"]
-    schedule = "".join(
-        f"{row['attempt']} {row['offset_ns']} {row['case_sha256']}\n" for row in first
-    ).encode("ascii")
+    manifest = json.loads(deployment, object_pairs_hook=object_members)
+    floor = (HERE.parents[3] / "crates/tatarus-policy/floor/release-1a.cedar").read_bytes()
     plan = {
         "schema": "tatarus.route-plan.v1",
-        "scope": "measured",
-        "candidate": candidate,
-        "baseline_sha256": digest(baseline),
-        "collector_sha256": report["harness_sha256"],
-        "rig": report["rig"],
-        "versions": report["versions"],
-        "bundles": {report["floor_sha256"]: report["floor_rules"]},
+        "scope": "fixture",
+        "candidate": {
+            "commit": commit,
+            "deployment_sha256": digest(deployment),
+            "environment": manifest["environment"],
+        },
+        "baseline_sha256": digest((qual / "baseline.json").read_bytes()),
+        "collector_sha256": manifest["harness_sha256"],
+        "rig": "isolated-netns",
+        "versions": {"envoy": manifest["envoy_version"], "extproc": "0.1.0", "connector": "0.1.0"},
+        "bundles": {digest(floor): floor.count(b"@id(")},
         "request_mix": "buffered-mcp-tools-call-read",
-        "workload_sha256": digest(schedule),
-        "attempts": len(first),
+        "workload_sha256": workload(),
+        "attempts": ATTEMPTS,
         "concurrency": 1,
-        # Each arm records its own start times. A dependency outage can take
-        # longer than the normal arm, so the window covers that sequential run.
-        "window_ms": 180_000,
-        "warmup_ms": report["warmup_ms"],
-        "caches_warm": True,
+        "window_ms": ATTEMPTS * INTERVAL_MS,
+        "warmup_ms": 0,
+        "caches_warm": False,
         "dependencies": ["exchange", "wal", "revocation"],
     }
-    plan_bytes = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    plan_sha = digest(plan_bytes)
+    route_latency.validate_plan(plan)
+    return plan
 
-    def project(rows):
-        return [
-            {
-                "attempt": row["attempt"],
-                "offset_ns": row["offset_ns"],
-                "case_sha256": row["case_sha256"],
-                "elapsed_ns": row["elapsed_ns"],
-                "outcome": row["outcome"],
-            }
-            for row in rows
-        ]
 
-    def summarize_arm(rows, deployment):
-        """Check one arm against the start times it actually recorded."""
-        projected = project(rows)
-        schedule = "".join(
-            f"{row['attempt']} {row['offset_ns']} {row['case_sha256']}\n" for row in projected
-        ).encode("ascii")
-        local = dict(plan)
-        local["workload_sha256"] = digest(schedule)
-        summary, latencies = route_latency.summarize(
-            local,
-            {"deployment_sha256": deployment, "samples": projected},
-            deployment,
-        )
-        return summary, latencies
+def prepare(qual: Path, commit: str) -> None:
+    plan_bytes = encode(make_plan(qual, commit))
+    with (qual / "RC-10.plan").open("xb") as output:
+        output.write(plan_bytes)
+    print(f"RC-10 fixture plan SHA-256 {digest(plan_bytes)}")
 
+
+def project(rows: list) -> list:
+    """Check actual sequential starts before projecting onto the shared offer schedule."""
+    samples = []
+    previous_finish = 0
+    for row in rows:
+        offset, started, elapsed = row["offset_ns"], row["started_ns"], row["elapsed_ns"]
+        require(route_latency.count(offset, 0) and route_latency.count(started, 0)
+                and route_latency.count(elapsed)
+                and max(offset, previous_finish) <= started <= offset + elapsed,
+                "invalid start or queued completion time")
+        previous_finish = offset + elapsed
+        samples.append({key: row[key] for key in
+                        ("attempt", "offset_ns", "case_sha256", "elapsed_ns", "outcome")})
+    return samples
+
+
+def assemble(qual: Path) -> dict:
+    report = json.loads((qual / "report.json").read_bytes(), object_pairs_hook=object_members)
+    plan_bytes = (qual / "RC-10.plan").read_bytes()
+    plan = make_plan(qual, report["commit"])
+    require(plan_bytes == encode(plan) and report["plan_sha256"] == digest(plan_bytes),
+            "fixture inputs differ from the predeclared plan")
+    candidate = plan["candidate"]
+    require(report["release_authorized"] is False
+            and all(report[key] == value for key, value in candidate.items())
+            and all(report[key] == plan[key] for key in ("rig", "versions", "warmup_ms"))
+            and report["harness_sha256"] == plan["collector_sha256"]
+            and {report["floor_sha256"]: report["floor_rules"]} == plan["bundles"],
+            "unexpected fixture identity or conditions")
     runs = {}
-    compared_runs = {}
-    for name in names:
-        arm = samples[name]
-        baseline, base_lat = summarize_arm(arm["baseline"], plan["baseline_sha256"])
-        gateway, gate_lat = summarize_arm(arm["gateway"], candidate["deployment_sha256"])
+    for name, pair in report["samples"].items():
+        route_latency.fields(pair, {"baseline", "gateway"})
         runs[name] = {
-            "baseline": {
-                "deployment_sha256": plan["baseline_sha256"],
-                "samples": project(arm["baseline"]),
-            },
-            "gateway": {
-                "deployment_sha256": candidate["deployment_sha256"],
-                "samples": project(arm["gateway"]),
-            },
-        }
-        compared_runs[name] = {
-            "baseline": baseline,
-            "gateway": gateway,
-            "p99_difference_ns": gateway["p99_ns"] - baseline["p99_ns"],
-            "paired_by_attempt": route_latency.percentiles(
-                b - a for a, b in zip(base_lat, gate_lat, strict=True)
-            ),
+            "baseline": {"deployment_sha256": plan["baseline_sha256"],
+                         "samples": project(pair["baseline"])},
+            "gateway": {"deployment_sha256": candidate["deployment_sha256"],
+                        "samples": project(pair["gateway"])},
         }
     capture = {
         "schema": "tatarus.route-capture.v1",
-        "scope": "measured",
+        "scope": plan["scope"],
         "candidate": candidate,
-        "plan_sha256": plan_sha,
+        "plan_sha256": report["plan_sha256"],
         "runs": runs,
     }
-    capture_bytes = json.dumps(capture, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    compared = {
-        "runs": compared_runs,
-    }
-    if not compared["runs"]["normal"]["gateway"]["successes"]:
-        raise SystemExit("normal gateway arm had no successes")
-    if not compared["runs"]["normal"]["baseline"]["successes"]:
-        raise SystemExit("normal baseline arm had no successes")
-    (qual / "RC-10.plan").write_bytes(plan_bytes)
-    (qual / "RC-10.capture").write_bytes(capture_bytes)
-    summary = {
-        "plan_sha256": plan_sha,
-        "capture_sha256": digest(capture_bytes),
-        "runs": compared["runs"],
-        "release_authorized": False,
-    }
-    (qual / "route-latency.json").write_text(
-        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-    normal = compared["runs"]["normal"]
+    summary = route_latency.compare(plan, capture, digest(plan_bytes))
+    require(summary["runs"]["normal"]["paired_successes"] == ATTEMPTS,
+            "normal arm lost calls")
+    capture_bytes = encode(capture)
+    summary["capture_sha256"] = digest(capture_bytes)
+    with (qual / "RC-10.capture").open("xb") as output:
+        output.write(capture_bytes)
+    with (qual / "route-latency.json").open("x", encoding="utf-8") as output:
+        output.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    return summary
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--prepare", metavar="COMMIT")
+    args = parser.parse_args()
+    try:
+        if args.prepare is not None:
+            prepare(args.directory, args.prepare)
+            return 0
+        normal = assemble(args.directory)["runs"]["normal"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Refused RC-10 fixture: {error}", file=sys.stderr)
+        return 1
     print(
-        "RC-10 gateway p50={p50} p95={p95} p99={p99} added_p99={delta} successes={ok}/{n}".format(
+        "RC-10 fixture gateway p50={p50} p95={p95} p99={p99} added_p99={delta} successes={ok}/{n}".format(
             p50=normal["gateway"]["p50_ns"],
             p95=normal["gateway"]["p95_ns"],
             p99=normal["gateway"]["p99_ns"],

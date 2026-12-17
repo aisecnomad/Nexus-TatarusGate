@@ -18,6 +18,27 @@
 //! calls that hold them, so a replaced engine is told about operations it did
 //! not open and ignores them.
 //!
+//! # Vault credential release
+//!
+//! The gateway checks the caller workload and Pod, transaction, subject,
+//! logical agent, backend and tool when issuing a grant. It checks the
+//! same selectors against the local signed replica again after WAL quorum,
+//! once it holds the broker and adapter locks. The second check consumes
+//! the proof. A new credential requires a fresh or warning-state heartbeat,
+//! even for reads on an existing delegation tree. An unavailable replica
+//! or elapsed release deadline produces a retryable failure.
+//!
+//! A user session cutoff is evaluated against the authenticated root
+//! session start. The current delegation JWT carries no such timestamp,
+//! so a matching cutoff conservatively refuses the call, including a user
+//! who reauthenticated after the cutoff. A renewed token's issue time cannot
+//! establish when its delegation tree began.
+//!
+//! This check sees the revocation state applied locally at release time.
+//! It cannot observe kills still in transit or retract a credential already
+//! released by the adapter. The read-only Vault route needs separate
+//! end-to-end qualification.
+//!
 //! # Release 1a limits, stated
 //!
 //! - Taint: no taint evidence reaches the gateway, so every call is
