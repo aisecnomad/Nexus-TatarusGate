@@ -18,6 +18,8 @@ tatarus-connector backend \
   --seed /etc/tatarus/records.json
 ```
 
+For a one-time provisioning job, run `tatarus-connector init-store --state-dir /var/lib/tatarus/records --seed /etc/tatarus/records.json` as the backend user instead of starting the listener with a seed. This command creates a private snapshot, closes it, checks that it reopens and exits. It needs no backend credential. Keep the seed out of the running workload. If the volume is lost, stop and reconcile against a trusted recovery point before restoring service. Never schedule the initializer on restart.
+
 On every restart, omit `--seed` and use the same `--state-dir`. The backend refuses to reseed an existing directory, start without its snapshot, or share an active store with another writer. For separate connector and backend users, also specify `--connector-uid` and `--socket-group` as described by `backend --help`.
 
 A snapshot holds the records, note identifiers, retractions and consumed authorizations together. The service synchronizes the staged snapshot, rechecks expiry, publishes it atomically and synchronizes its directory before acknowledging a write. If that last step fails, stop the backend and reopen its store before reconciling. The checksum detects corruption. Protect the volume against unauthorized edits, rollback and disclosure, including in backups. Restoring an older snapshot can re-enable a spent approval.

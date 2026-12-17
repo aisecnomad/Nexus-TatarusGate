@@ -126,6 +126,15 @@ class BranchRuleset(unittest.TestCase):
                 check_policy(self.ruleset)
             params[key] = True
 
+    def test_incomplete_or_malformed_export_is_a_policy_refusal(self):
+        observed = dict(self.ruleset, source_type="Repository",
+                        source="aisecnomad/Nexus-TatarusGate", id=28669761)
+        for rules in ([{"type": "deletion"}, {"type": "non_fast_forward"}], [None]):
+            with self.subTest(rules=rules), self.assertRaisesRegex(ValueError, "malformed main ruleset"):
+                check_export(json.dumps(observed | {"rules": rules}))
+        with self.assertRaises(ValueError):
+            check_export("[" * 10_000 + "]" * 10_000)
+
     def test_review_alone_cannot_replace_the_other_protections(self):
         rules = self.ruleset["rules"]
         for entry in rules:

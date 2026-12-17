@@ -10,6 +10,14 @@ on:
       - 'rust-toolchain.toml'
       - 'crates/**'
       - 'examples/envoy-baseline/main.go'
+      - 'tools/ci/isolated_pilot.py'
+      - 'tools/ci/tests/test_isolated_pilot.py'
+      - 'tools/ci/capability_pack.py'
+      - 'tools/ci/capability_matrix.py'
+      - 'tools/ci/deterministic_benchmark.py'
+      - 'tools/ci/reference_rig.py'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
       - 'deploy/devcontainer/**'
   push:
     branches: [main]
@@ -21,6 +29,14 @@ on:
       - 'rust-toolchain.toml'
       - 'crates/**'
       - 'examples/envoy-baseline/main.go'
+      - 'tools/ci/isolated_pilot.py'
+      - 'tools/ci/tests/test_isolated_pilot.py'
+      - 'tools/ci/capability_pack.py'
+      - 'tools/ci/capability_matrix.py'
+      - 'tools/ci/deterministic_benchmark.py'
+      - 'tools/ci/reference_rig.py'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
       - 'deploy/devcontainer/**'
 
 permissions:
@@ -114,11 +130,13 @@ jobs:
       - name: Require a read, an approved write and recovery of its signed outcome through stock Envoy
         env:
           TATARUS_ENVOY_BIN: ${{ runner.temp }}/envoy-linux-amd64
+          TATARUS_PILOT_REPORT: ${{ runner.temp }}/loopback-pairs.json
         run: |
           set -euo pipefail
           cases=(
             live::concurrent_envoys_report_their_own_governed_listener
             live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange
+            live::timing::measure_loopback_reads
             approved::an_approved_write_through_stock_envoy_commits_once
             approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome
           )
@@ -127,7 +145,8 @@ jobs:
           for name in "${cases[@]}"; do
             grep -Fx "test $name ... ok" "$RUNNER_TEMP/envoy-pilot.log"
           done
-          grep -E '^test result: ok\. 4 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-pilot.log"
+          grep -E '^test result: ok\. 5 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-pilot.log"
+          test -s "$TATARUS_PILOT_REPORT"
       - name: Require a devcontainer relay read, scope denial and mint outage through stock Envoy
         env:
           TATARUS_ENVOY_BIN: ${{ runner.temp }}/envoy-linux-amd64
@@ -138,6 +157,11 @@ jobs:
             | tee "$RUNNER_TEMP/envoy-relay.log"
           grep -Fx "test $name ... ok" "$RUNNER_TEMP/envoy-relay.log"
           grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-relay.log"
+      - name: Repeat the pilot with only loopback available and measure the read path
+        run: |
+          python3 -I -B tools/ci/isolated_pilot.py "$RUNNER_TEMP/isolated-pilot.json" \
+            --envoy "$RUNNER_TEMP/envoy-linux-amd64"
+          sha256sum "$RUNNER_TEMP/isolated-pilot.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Require a network-isolated workspace read through the host socket
         env:
           TATARUS_DEVCONTAINER_IMAGE: docker.io/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
@@ -165,6 +189,8 @@ jobs:
           path: |
             ${{ runner.temp }}/envoy-live.log
             ${{ runner.temp }}/envoy-pilot.log
+            ${{ runner.temp }}/loopback-pairs.json
+            ${{ runner.temp }}/isolated-pilot.json
             ${{ runner.temp }}/envoy-relay.log
             ${{ runner.temp }}/devproxy.log
             ${{ runner.temp }}/grpc-go-interop.log

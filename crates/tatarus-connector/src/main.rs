@@ -73,6 +73,15 @@ enum Command {
     Serve(Box<ServeArgs>),
     /// Run the record store behind its Unix socket.
     Backend(BackendArgs),
+    /// Create a new durable store and exit without opening a socket.
+    InitStore {
+        /// New directory under an existing private parent on persistent storage.
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// JSON array of records. An existing store is never replaced.
+        #[arg(long)]
+        seed: PathBuf,
+    },
 }
 
 #[derive(clap::Args)]
@@ -172,6 +181,14 @@ async fn main() -> Result<()> {
     match Args::parse().command {
         Command::Serve(args) => run_connector(*args).await,
         Command::Backend(args) => run_backend(args).await,
+        Command::InitStore { state_dir, seed } => {
+            let uid = PeerCredPolicy::current_process()?.uid;
+            // Keep startup and provisioning separate. Opening without a seed
+            // must never create state after loss of a previously used volume.
+            drop(open_store(&state_dir, uid, Some(&seed))?);
+            drop(open_store(&state_dir, uid, None)?);
+            Ok(())
+        }
     }
 }
 
@@ -358,6 +375,16 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
     Ok(())
 }
 
+fn open_store(directory: &Path, owner: u32, seed: Option<&Path>) -> Result<MemoryBackend> {
+    let records = seed
+        .map(|file| {
+            serde_json::from_slice::<Vec<Record>>(&read_bounded(file)?).context("seed records")
+        })
+        .transpose()?;
+    MemoryBackend::open_durable(directory, owner, records, Arc::new(SystemClock))
+        .with_context(|| format!("open record store {}", directory.display()))
+}
+
 async fn run_backend(args: BackendArgs) -> Result<()> {
     let credential = Arc::new(read_credential(&args.credential)?);
     let own_uid = PeerCredPolicy::current_process()?.uid;
@@ -379,17 +406,7 @@ async fn run_backend(args: BackendArgs) -> Result<()> {
     };
     // Validate the socket directory before a first start initializes the store.
     check_socket_directory(&args.socket, own_uid)?;
-    let seed = args
-        .seed
-        .as_ref()
-        .map(|file| {
-            serde_json::from_slice::<Vec<Record>>(&read_bounded(file)?).context("seed records")
-        })
-        .transpose()?;
-    let store = Arc::new(
-        MemoryBackend::open_durable(&args.state_dir, own_uid, seed, Arc::new(SystemClock))
-            .with_context(|| format!("open record store {}", args.state_dir.display()))?,
-    );
+    let store = Arc::new(open_store(&args.state_dir, own_uid, args.seed.as_deref())?);
     let listener = UdsListener::bind(&args.socket, mode)
         .with_context(|| format!("bind {}", args.socket.display()))?;
     if let Some(group) = args.socket_group {

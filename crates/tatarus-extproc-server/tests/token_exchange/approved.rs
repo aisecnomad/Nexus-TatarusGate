@@ -2,6 +2,7 @@
 //! A test authenticator supplies the owner's assertions. The optional stock Envoy
 //! test also exercises the proxy and live connector inventory over mutual TLS.
 
+use super::store::SocketStore;
 use super::*;
 use common::deployment::{CONNECTOR_NAME, root_request};
 use rustls_pki_types::pem::PemObject;
@@ -24,6 +25,9 @@ use tatarus_registry::{ApproverEntry, Credential, CredentialId, Registry, Regist
 use tatarus_trust::VersionGuard;
 use tatarus_wal::StatementKind;
 use tatarus_wal::outbox::OutcomeJournal;
+
+#[path = "approved/recovery.rs"]
+mod recovery;
 
 #[path = "../../../tatarus-approval/tests/common/mod.rs"]
 mod webauthn;
@@ -247,25 +251,22 @@ struct Pilot {
     _tokens: TokenServiceProcess,
     root: MintedToken,
     connector: Connector,
-    data: Arc<MemoryBackend>,
+    store: SocketStore,
+    recovery: Option<recovery::Trial>,
     body: Vec<u8>,
     grant: Sha256Digest,
     approval: Sha256Digest,
-    state: TempDir,
-    writer: tatarus_wal::Writer,
+    _state: TempDir,
 }
 
 impl Pilot {
     async fn new() -> Self {
-        Self::over(None).await
-    }
-
-    async fn over(live_backend: Option<(&std::path::Path, u16)>) -> Self {
-        Self::configured(live_backend, |_| {}).await
+        Self::configured(None, false, |_| {}).await
     }
 
     async fn configured(
         live_backend: Option<(&std::path::Path, u16)>,
+        recover: bool,
         configure: impl FnOnce(&mut RegistryFile),
     ) -> Self {
         let mut world = World::new();
@@ -341,15 +342,7 @@ impl Pilot {
             notes: Vec::new(),
         };
         let preview = record.preview_digest().unwrap();
-        let data = Arc::new(
-            MemoryBackend::open_durable(
-                &dir.path().join("records"),
-                rustix::process::geteuid().as_raw(),
-                Some(vec![record]),
-                world.clock.clone(),
-            )
-            .unwrap(),
-        );
+        let (store, port) = SocketStore::start(world.clock.clone(), record);
         let args = serde_json::json!({"record_id":RECORD, "note":"paid","idempotency_key":"k1"});
         let body = canonical_bytes_of(&serde_json::json!({
             "id":1, "jsonrpc":"2.0", "method":"tools/call",
@@ -359,7 +352,7 @@ impl Pilot {
         let annotation = live::task(&root, &body, *source.current().certificate_thumbprint());
         let connector = Connector::new(
             Authorizer::new(backend(), trust),
-            data.clone(),
+            Arc::new(port),
             world.clock.clone(),
         )
         .unwrap()
@@ -374,23 +367,29 @@ impl Pilot {
             world.clock.clone(),
         )
         .with_annotation(annotation);
-        let signer = world.pki.signer(&world.pki.node(&engine()));
-        let writer = signer.writer().clone();
-        let journal = OutcomeJournal::open(
-            &dir.path().join("dispatch-outcomes"),
-            writer.clone(),
-            world.pki.roots.as_ref().clone(),
-        )
-        .unwrap();
-        let recorder = DispatchRecorder::new(
-            world.replicas.client(2, GENEROUS),
-            signer,
-            world.clock.clone(),
-            RecorderConfig::default(),
-        )
-        .with_outcome_journal(journal);
-        let deployment =
-            Arc::new(world.deployment_using_recorder(Some(600), exchange, working, recorder));
+        let (deployment, recovery) = if recover {
+            let (gateway, trial) = recovery::Trial::new(&world, exchange, working);
+            (Arc::new(gateway), Some(trial))
+        } else {
+            let signer = world.pki.signer(&world.pki.node(&engine()));
+            let journal = OutcomeJournal::open(
+                &dir.path().join("dispatch-outcomes"),
+                signer.writer().clone(),
+                world.pki.roots.as_ref().clone(),
+            )
+            .unwrap();
+            let recorder = DispatchRecorder::new(
+                world.replicas.client(2, GENEROUS),
+                signer,
+                world.clock.clone(),
+                RecorderConfig::default(),
+            )
+            .with_outcome_journal(journal);
+            (
+                Arc::new(world.build_with_recorder(Some(600), exchange, working, recorder)),
+                None,
+            )
+        };
         world.reload_registry(&deployment, &file);
         deployment.replace_engine(
             World::engine(&deployment.trust().registry).with_record_check(Arc::new(Related)),
@@ -426,18 +425,18 @@ impl Pilot {
             _tokens: tokens,
             root,
             connector,
-            data,
+            store,
+            recovery,
             body,
             grant,
             approval,
-            state: dir,
-            writer,
+            _state: dir,
         }
     }
 }
 
 pub(super) async fn check_reversal_evidence(version: u64) {
-    let pilot = Pilot::configured(None, |file| {
+    let pilot = Pilot::configured(None, false, |file| {
         let tool = file.backends[0]
             .tools
             .iter_mut()
@@ -477,8 +476,9 @@ pub(super) async fn check_reversal_evidence(version: u64) {
     assert_eq!(records.outcomes[0].statement().outcome, Outcome::NotSent);
     assert!(records.mints.is_empty());
     assert!(records.approval_uses.is_empty());
-    assert!(pilot.data.journal().is_empty());
+    assert!(pilot.store.data.journal().is_empty());
     harness.stop().await;
+    assert!(pilot.store.stop().await.reopen().journal().is_empty());
 }
 
 pub(super) async fn run(unreadable: bool) {
@@ -568,15 +568,17 @@ pub(super) async fn run(unreadable: bool) {
     let outcome = sorted.outcomes[0].statement();
     assert_eq!(outcome.operation_id, intent.operation_id);
     assert_eq!(outcome.outcome, expected);
-    let commit = pilot.data.commit(&intent.operation_id).unwrap();
+    let commit = pilot.store.data.commit(&intent.operation_id).unwrap();
     assert_eq!(commit.evidence.approval_h, pilot.approval);
     assert_eq!(commit.evidence.request_digest, intent.request_digest);
     let replay = pilot.connector.handle(request(&body, &token), &peer).await;
     let replay: serde_json::Value =
         serde_json::from_slice(&replay.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(replay["result"]["structuredContent"]["replayed"], true);
-    assert_eq!(pilot.data.journal().len(), 1);
+    assert_eq!(pilot.store.data.journal().len(), 1);
     harness.stop().await;
+    let files = pilot.store.stop().await;
+    assert_eq!(files.reopen().journal(), vec![commit]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -587,6 +589,40 @@ async fn an_approved_write_joins_the_signed_grant_intent_mint_and_resource_commi
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreadable_write_reply_is_unknown_even_when_the_resource_committed() {
     Box::pin(run(true)).await;
+}
+
+/// The default suite uses the gRPC client in place of the proxy. The live
+/// test below additionally requires the caller to see the operation headers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unrecorded_write_is_recovered_without_a_second_effect() {
+    let pilot = Box::pin(Pilot::configured(None, true, |_| {})).await;
+    let world = &pilot.world;
+    let peer = gateway_peer(&pilot.ca, world, pilot.source.clone()).await;
+    let harness = Harness::start_gateway_as(
+        pilot.deployment,
+        pilot.ca,
+        world.clock.clone(),
+        pilot.source,
+        |settings| settings,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+    let (stream, reply) =
+        submit_body(&mut envoy, world, &pilot.root.compact_jws, &pilot.body).await;
+    let (body, token) = forwarded(reply);
+    let response = pilot.connector.handle(request(&body, &token), &peer).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let result = response.into_body().collect().await.unwrap().to_bytes();
+    let commits = pilot.store.data.journal();
+    assert_eq!(commits.len(), 1);
+    let before = world.replicas.begin_disk_outage().await;
+    answer_with(stream, &result).await;
+    drop(envoy);
+    harness.stop().await;
+    drop(pilot.connector);
+    let files = pilot.store.stop().await;
+    pilot.recovery.unwrap().recover(world, before).await;
+    assert_eq!(files.reopen().journal(), commits);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -639,8 +675,9 @@ async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
     assert!(parts.ports.route_audience(&call.route).is_none());
     assert!(redirected.is_none());
     gateway.settle(cleared.abandon());
-    assert!(pilot.data.journal().is_empty());
+    assert!(pilot.store.data.journal().is_empty());
     assert_eq!(world.replicas.appends_attempted(), 0);
+    assert!(pilot.store.stop().await.reopen().journal().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -648,8 +685,10 @@ async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
 async fn an_approved_write_through_stock_envoy_commits_once() {
     for scenario in [
         WriteCase::WalUnavailable,
+        WriteCase::IntentUnavailable,
         WriteCase::OtherTask,
         WriteCase::Commit,
+        WriteCase::OutcomeUnavailable { retry: true },
     ] {
         Box::pin(run_write_pilot(scenario)).await;
     }
@@ -658,22 +697,27 @@ async fn an_approved_write_through_stock_envoy_commits_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned Envoy executable in TATARUS_ENVOY_BIN"]
 async fn an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome() {
-    Box::pin(run_write_pilot(WriteCase::Recovery)).await;
+    Box::pin(run_write_pilot(WriteCase::OutcomeUnavailable {
+        retry: false,
+    }))
+    .await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WriteCase {
     WalUnavailable,
+    IntentUnavailable,
     OtherTask,
     Commit,
-    Recovery,
+    OutcomeUnavailable { retry: bool },
 }
 
 async fn run_write_pilot(scenario: WriteCase) {
     let dir = TempDir::new().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let pilot = Box::pin(Pilot::over(Some((dir.path(), port)))).await;
+    let outage = matches!(scenario, WriteCase::OutcomeUnavailable { .. });
+    let pilot = Box::pin(Pilot::configured(Some((dir.path(), port)), outage, |_| {})).await;
     let world = &pilot.world;
     fs::write(dir.path().join("ca.pem"), pilot.ca.bundle_pem()).unwrap();
     let _proxy = live::identity(
@@ -709,18 +753,26 @@ async fn run_write_pilot(scenario: WriteCase) {
     } else {
         pilot.connector
     });
-    let data = pilot.data.clone();
-    let replicas = world.replicas.clone();
+    // Switch off the replicas after the resource has committed, before
+    // Envoy can forward the connector response to the processing server.
+    let outage_start = Arc::new(std::sync::OnceLock::new());
+    let fail = outage.then(|| {
+        (
+            pilot.store.data.clone(),
+            world.replicas.clone(),
+            outage_start.clone(),
+        )
+    });
     let handler = move |request, peer: Arc<tatarus_net::PeerIdentity>| {
         let app = app.clone();
-        let data = data.clone();
-        let replicas = replicas.clone();
+        let fail = fail.clone();
         async move {
             let response = app.handle(request, &peer).await;
-            if scenario == WriteCase::Recovery && !data.journal().is_empty() {
-                // The authorized write is committed, but the gateway has not
-                // received its answer and cannot yet have recorded its outcome.
-                replicas.begin_disk_outage().await;
+            if let Some((store, replicas, before)) = fail
+                && before.get().is_none()
+                && !store.journal().is_empty()
+            {
+                before.set(replicas.begin_disk_outage().await).unwrap();
             }
             response
         }
@@ -748,27 +800,37 @@ async fn run_write_pilot(scenario: WriteCase) {
     if scenario == WriteCase::WalUnavailable {
         // The first append for a write is the signed task grant.
         world.replicas.set_all(common::Mode::Refuse);
+    } else if scenario == WriteCase::IntentUnavailable {
+        // A durable grant alone must never release a credential.
+        world.replicas.refuse_intents();
     }
     let result = client.send(&destination, call(), GENEROUS).await.unwrap();
     let status = result.status();
-    let reported_operation = if scenario == WriteCase::Recovery {
-        assert_eq!(result.headers()["x-tatarus-outcome-record"], "unrecorded");
-        Some(
-            result.headers()["x-tatarus-operation"]
-                .to_str()
-                .unwrap()
-                .to_owned(),
-        )
-    } else {
-        None
-    };
-    let payload = result.into_body().collect().await.unwrap().to_bytes();
-    if matches!(scenario, WriteCase::WalUnavailable | WriteCase::OtherTask) {
+    if outage {
         let records = world.replicas.sorted(&world.pki.roots);
-        assert!(pilot.data.journal().is_empty());
-        if scenario == WriteCase::WalUnavailable {
+        let operation = records.intents[0].statement().operation_id.to_string();
+        for (name, expected) in [
+            ("x-tatarus-outcome-record", "unrecorded"),
+            ("x-tatarus-operation", operation.as_str()),
+        ] {
+            let mut values = result.headers().get_all(name).iter();
+            assert_eq!(values.next().expect("missing recovery header"), expected);
+            assert!(values.next().is_none(), "duplicate {name}");
+        }
+    } else {
+        assert!(!result.headers().contains_key("x-tatarus-outcome-record"));
+        assert!(!result.headers().contains_key("x-tatarus-operation"));
+    }
+    let payload = result.into_body().collect().await.unwrap().to_bytes();
+    if scenario != WriteCase::Commit && !outage {
+        let records = world.replicas.sorted(&world.pki.roots);
+        assert!(pilot.store.data.journal().is_empty());
+        if scenario != WriteCase::OtherTask {
             assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
-            assert!(records.task_grants.is_empty());
+            assert_eq!(
+                records.task_grants.len(),
+                usize::from(scenario == WriteCase::IntentUnavailable)
+            );
             assert!(records.intents.is_empty());
             assert!(records.mints.is_empty());
             assert!(records.approval_uses.is_empty());
@@ -784,7 +846,8 @@ async fn run_write_pilot(scenario: WriteCase) {
         harness.stop().await;
         stop.send(()).unwrap();
         serving.await.unwrap();
-        if scenario == WriteCase::OtherTask {
+        assert!(pilot.store.stop().await.reopen().journal().is_empty());
+        if scenario != WriteCase::WalUnavailable {
             world.replicas.verify_recovery(2).await;
         }
         return;
@@ -792,7 +855,10 @@ async fn run_write_pilot(scenario: WriteCase) {
     let json: serde_json::Value = serde_json::from_slice(&payload).unwrap();
     assert_eq!(status, http::StatusCode::OK, "unexpected refusal {json}");
     assert_eq!(json["result"]["structuredContent"]["replayed"], false);
-    if scenario == WriteCase::Commit {
+    if matches!(
+        scenario,
+        WriteCase::Commit | WriteCase::OutcomeUnavailable { retry: true }
+    ) {
         let retry = client.send(&destination, call(), GENEROUS).await.unwrap();
         assert!(
             retry.status().is_client_error(),
@@ -800,12 +866,13 @@ async fn run_write_pilot(scenario: WriteCase) {
             retry.status()
         );
     }
+    drop(client);
     drop(envoy);
     harness.stop().await;
     stop.send(()).unwrap();
     serving.await.unwrap();
-    if let Some(operation) = reported_operation {
-        recover_after_restart(world, pilot.state.path(), pilot.writer, &operation).await;
+    if let Some(trial) = pilot.recovery {
+        trial.recover(world, *outage_start.get().unwrap()).await;
     }
     let sorted = world.replicas.sorted(&world.pki.roots);
     assert_eq!(sorted.intents.len(), 1);
@@ -818,73 +885,39 @@ async fn run_write_pilot(scenario: WriteCase) {
     assert_eq!(intent.approval_h, Some(pilot.approval));
     assert_eq!(intent.request_digest, sha256(&pilot.body));
     assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
-    assert_eq!(pilot.data.journal().len(), 1);
-    let commit = pilot.data.commit(&intent.operation_id).unwrap();
+    assert_eq!(pilot.store.data.journal().len(), 1);
+    let commit = pilot.store.data.commit(&intent.operation_id).unwrap();
     assert_eq!(commit.evidence.approval_h, pilot.approval);
     assert_eq!(commit.evidence.request_digest, intent.request_digest);
     assert_eq!(commit.record.as_str(), RECORD);
     assert_eq!(commit.note.text.as_str(), "paid");
     assert_eq!(commit.note.key.as_str(), "k1");
-    drop(pilot.data);
+    let before = pilot.store.data.read(&commit.record).await.unwrap();
+    assert_eq!(before.notes.as_slice(), std::slice::from_ref(&commit.note));
+    let files = pilot.store.stop().await;
+    world.replicas.verify_recovery(2).await;
 
-    // Read back the resource from its persisted state after the connector
-    // stops. The signed gateway outcome alone cannot establish what changed.
-    let reopened = MemoryBackend::open_durable(
-        &pilot.state.path().join("records"),
-        rustix::process::geteuid().as_raw(),
-        None,
-        world.clock.clone(),
-    )
-    .unwrap();
-    assert_eq!(reopened.journal().as_slice(), std::slice::from_ref(&commit));
-    let record = reopened.read(&commit.record).await.unwrap();
-    assert_eq!(record.notes.as_slice(), std::slice::from_ref(&commit.note));
-    reopened.retract(&commit.record, commit.note.id).unwrap();
+    // Reconcile the recovered transaction with the gateway's evidence.
+    // The operator retracts the note only after this first restart.
+    let restored = files.reopen();
+    assert_eq!(restored.journal(), vec![commit.clone()]);
+    assert_eq!(restored.read(&commit.record).await.unwrap(), before);
+    restored.retract(&commit.record, commit.note.id).unwrap();
+    drop(restored);
+
+    // A second restart must preserve both the retraction and the original
+    // operation. The journal is still the authority for an uncertain reply.
+    let restored = files.reopen();
     assert!(
-        reopened
+        restored
             .read(&commit.record)
             .await
             .unwrap()
             .notes
             .is_empty()
     );
-    assert!(reopened.commit(&intent.operation_id).unwrap().retracted);
-    world.replicas.verify_recovery(2).await;
-}
-
-async fn recover_after_restart(
-    world: &World,
-    state: &std::path::Path,
-    writer: tatarus_wal::Writer,
-    operation: &str,
-) {
-    let before = world.replicas.sorted(&world.pki.roots);
-    assert_eq!(before.intents.len(), 1);
-    assert_eq!(before.intents[0].writer(), &writer);
-    assert_eq!(
-        before.intents[0].statement().operation_id.to_string(),
-        operation
-    );
-    assert!(before.outcomes.is_empty());
-
-    let pending = world.replicas.refused_outcome().await;
-    assert_eq!(world.replicas.holders(&pending), 0);
-
-    let journal = OutcomeJournal::open(
-        &state.join("dispatch-outcomes"),
-        writer,
-        world.pki.roots.as_ref().clone(),
-    )
-    .unwrap();
-    world.replicas.set_all(common::Mode::Ack);
-    let wal = world.replicas.client(2, GENEROUS);
-    assert_eq!(journal.recover(&wal, NOW).await.unwrap(), 0);
-    assert!(world.replicas.holders(&pending) >= 2);
-    let records = world.replicas.sorted(&world.pki.roots);
-    assert_eq!(records.outcomes.len(), 1);
-    assert_eq!(records.outcomes[0].digest(), pending);
-    assert_eq!(
-        records.outcomes[0].statement().operation_id.to_string(),
-        operation
-    );
+    assert!(restored.commit(&intent.operation_id).unwrap().retracted);
+    let mut expected = commit;
+    expected.retracted = true;
+    assert_eq!(restored.journal(), vec![expected]);
 }

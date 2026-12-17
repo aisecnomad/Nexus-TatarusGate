@@ -82,11 +82,18 @@ fn the_backend_requires_a_socket_directory_only_its_owner_can_change() {
     fs::create_dir(&runtime).unwrap();
     let socket = runtime.join("backend.sock");
 
+    let seed = dir.path().join("seed.json");
+    fs::write(&seed, "[]").unwrap();
     for mode in [0o770, 0o707] {
         fs::set_permissions(&runtime, fs::Permissions::from_mode(mode)).unwrap();
-        let output = backend_command(&credential, &socket).output().unwrap();
+        let output = backend_command(&credential, &socket)
+            .arg("--seed")
+            .arg(&seed)
+            .output()
+            .unwrap();
         assert!(!output.status.success());
         assert!(stderr_of(output).contains("writable only by its owner"));
+        assert!(!socket.with_extension("state").exists());
         assert!(!socket.exists());
     }
 
@@ -134,4 +141,41 @@ fn a_missing_or_already_initialized_store_is_never_silently_reseeded() {
     assert!(!output.status.success());
     assert!(stderr_of(output).contains("open record store"));
     assert!(!socket.exists());
+}
+
+#[test]
+fn provision_once_without_a_listener_and_never_replace_spent_state() {
+    let parent = tempfile::tempdir().unwrap();
+    let state = parent.path().join("store");
+    let seed = parent.path().join("records.json");
+    let initialize = || {
+        Command::new(env!("CARGO_BIN_EXE_tatarus-connector"))
+            .arg("init-store")
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--seed")
+            .arg(&seed)
+            .output()
+            .unwrap()
+    };
+
+    fs::write(&seed, "invalid").unwrap();
+    assert!(!initialize().status.success());
+    assert!(!state.exists());
+    fs::write(&seed, r#"[{"id":"inv-1","body":"Invoice one","notes":[]}]"#).unwrap();
+    let output = initialize();
+    assert!(output.status.success(), "{}", stderr_of(output));
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let snapshot = state.join("records.v1");
+    let original = fs::read(&snapshot).unwrap();
+    fs::write(&seed, "[]").unwrap();
+    assert!(!initialize().status.success());
+    assert_eq!(fs::read(&snapshot).unwrap(), original);
+    // A damaged directory also requires deliberate recovery.
+    fs::write(&snapshot, b"damaged").unwrap();
+    assert!(!initialize().status.success());
+    assert_eq!(fs::read(&snapshot).unwrap(), b"damaged");
 }

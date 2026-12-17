@@ -907,10 +907,12 @@ impl World {
             self.clock.clone(),
             RecorderConfig::default(),
         );
-        self.deployment_using_recorder(rate, exchange, working_certificates, recorder)
+        self.build_with_recorder(rate, exchange, working_certificates, recorder)
     }
 
-    pub fn deployment_using_recorder<X: ExchangeSource>(
+    /// A deployment whose recorder may share its writer key with the receipt
+    /// spool and retain signed outcomes across gateway restarts.
+    pub fn build_with_recorder<X: ExchangeSource>(
         &self,
         rate: Option<u32>,
         exchange: X,

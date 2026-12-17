@@ -1,55 +1,104 @@
-# Getting Started
+# Getting started
 
-> **Status: Pre-Release 1a.** Part 1 runs locally from source **today** in under 5 minutes. Part 2 documents the planned Kubernetes deployment workflow; steps marked **[future]** describe charts, CRDs, and CLI commands that are not published yet.
+**Pre-release 1a** supports local source builds and a private [engineering distribution](how-to/build-pre-release-1a.md). Choose one of the checks below. Each runs independently from the repository root. The [release contract](release-contract.md) describes what still needs to be demonstrated on a cluster.
 
----
-
-## Part 1: Run and verify locally today (under 5 minutes)
-
-Verify an allowed MCP tool call, a revoked denial, and signed receipt verification before touching cluster infrastructure.
-
-### Local prerequisites
-
-| Component | Required version | Used for |
-|-----------|-----------------|----------|
-| Unix OS + Git | Linux or macOS | Workspace checkout and Unix-socket drills |
-| Python + `venv` + OpenSSL + SQLite | `3.12+` (`python3.12` for reference demo) | Reference gateway demo and local revocation drill |
-| Rust toolchain (`rustup`) | `1.100.0` pinned via [`rust-toolchain.toml`](../rust-toolchain.toml) (MSRV `1.97.0`) | Rust kernel crates and `tatarusctl` |
-| Go + `cgo` + C compiler | `1.26.12+` | Controller `-race` tests |
-
-### 1. Prove allow + revoke + receipt verification (loopback demo)
-
-From the repository root, launch the disposable single-tenant reference gateway (installs hash-locked wheels from [`reference/requirements.txt`](../reference/requirements.txt) in a temporary environment and cleans up on exit):
+| Goal | What you need |
+| --- | --- |
+| [Run a read-only call and revoke it](#python-reference-gateway) | Unix, Python 3.12 with `venv` and SQLite, OpenSSL and access to the [pinned wheels](../reference/requirements.txt) |
+| [Exercise the Rust CLI](#rust-cli-and-local-drill) | Unix, Python 3.12+, a C compiler and [Rust 1.100.0](../rust-toolchain.toml) via rustup |
+| [Run the isolated pilot](#isolated-docker-pilot) | Linux x86-64, Docker, Python 3.12, curl and Rust build tools |
+| [Test a read and a reversible write](#stock-envoy-pilot) | Linux x86-64, Rust build tools and the pinned stock Envoy binary |
+| [Build binaries, OCI, Debian and Helm artifacts](how-to/build-pre-release-1a.md) | Linux amd64, Docker, Helm 3, Debian packaging tools and pinned Rust |
+| [Check all ten contract claims locally](how-to/check-engineering-claims.md) | Pinned Envoy, Rust, Python and traceability dependencies |
+| [Run the Go checks](#go-verification-and-reconciliation) | Go 1.26.12+ with cgo and a C compiler for the race detector |
 
 ```bash
 git clone https://github.com/aisecnomad/Nexus-TatarusGate.git
 cd Nexus-TatarusGate
+```
+
+## Python reference gateway
+
+```bash
 python3.12 -I reference/demo.py
 ```
 
-Expected result: **three `PASS` lines** confirming:
+The demo installs hash-locked wheels in a temporary environment and starts a gateway and backend on loopback. A successful run prints three `PASS` lines.
 
-1. **Allow path:** `catalog_lookup` passes auth, Cedar policy, tool pin check, and token exchange (`HTTP 200`, returns `Model Context Protocol`).
-2. **Deny path:** After revoking the transaction, the identical request fails closed (`HTTP 401`).
-3. **Audit path:** Seven signed decision receipts verify cleanly, then temporary keys and state are removed.
+1. The gateway checks the caller, Cedar policy and tool definition. The `catalog_lookup` call returns `Model Context Protocol` (HTTP 200).
+2. The gateway refuses the same transaction after revocation (HTTP 401).
+3. The drill verifies seven signed records and removes the temporary keys and state.
 
-### 2. Build and test the Rust kernel, Go controller, and local drill
+This demo uses one tenant and a single read-only tool. Follow the [manual walkthrough](../reference/README.md#run-the-gateway) to keep the receipts or inspect individual responses.
 
-```bash
-cargo test --workspace --locked
-(cd controller && go test -race ./...)
-python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl"
-```
+## Rust CLI and local drill
 
-To measure local revocation propagation latency:
+Build the CLI before starting the drill. The first build downloads the pinned toolchain and dependencies.
 
 ```bash
-python3 examples/revocation_latency.py
+cargo build --locked -p tatarusctl
+ctl="${CARGO_TARGET_DIR:-target}/debug/tatarusctl"
+"$ctl" --help
+python3 -B examples/local_drill.py "$ctl"
 ```
 
-### `tatarusctl` commands available today
+The drill uses disposable keys and Unix sockets. It deliberately interrupts the revocation service, so you may see connection errors during recovery. Check for exit code zero and the final line `Push-only service, rollback refusal, restart replay, and receipt verification passed.`
 
-Run `cargo run --locked -p tatarusctl -- --help` to inspect the full local CLI (`crates/tatarusctl`):
+To measure the time from a local journal commit to a watcher’s first denial, run a single round.
+
+```bash
+python3 -B examples/revocation_latency.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl" --rounds 1
+```
+
+Check for `"outcome": "denied"` for both watchers. A single round leaves `meets_sustained_local_target` false because that measure needs 30 days of samples. See [Phase 0](phase-0.md#measure-durable-commit-to-denial) for the measurement limits.
+
+To install the tools privately on Linux x86-64, [build an unsigned evaluation bundle](how-to/install-evaluation-bundle.md) from a clean checkout.
+
+## Isolated Docker pilot
+
+Use a clean checkout on Linux x86-64 with the pinned Rust toolchain, a C compiler and a local Docker daemon on `/var/run/docker.sock`. The following command builds the integration harness and downloads the pinned Envoy executable. Docker fetches its pinned image on the first run. The command checks the Envoy digest before starting the pilot.
+
+```bash
+out="$(mktemp -d)"
+python3 -I -B tools/ci/isolated_pilot.py "$out/pilot.json"
+python3 -m json.tool "$out/pilot.json"
+```
+
+To reuse a downloaded executable, add `--envoy /absolute/path/to/envoy-linux-amd64` to the pilot command. Choose a new output file outside the checkout for each run. A successful run prints the report digest and records the three test names, source and binary identities and [read timings](how-to/measure-read-pilot.md). CI retains the same JSON in the `envoy-wire-server` artifact.
+
+The non-root container has a read-only root filesystem, no external network and no Linux capabilities. It mounts only two input files in a read-only directory. A temporary filesystem holds the Envoy copy, test identities, write-ahead logs and backend snapshots. The tests reopen the store to check the write and its retraction. Docker removes all that state when the run ends.
+
+These tests share one user and one host. They cannot establish separate workload isolation, survival of host failure or representative cluster latency. The [release contract](release-contract.md) keeps those checks separate.
+
+## Stock Envoy pilot
+
+The Rust integration tests use stock Envoy on loopback, ephemeral identities, local log replicas and a file-backed record store over a Unix socket. The write test embeds the processor so it can stage the signed task and approval. The standalone processor cannot stage them.
+
+On Linux x86-64, obtain the exact binary listed in the [Envoy workflow](../.github/workflows/envoy-wire-server.yml) under “Download the pinned Envoy release”. Set `TATARUS_ENVOY_BIN` to its absolute path. The tests check the binary against the [pinned SHA-256](../examples/envoy-baseline/main.go) before starting a private copy. Select both tests explicitly because the default workspace run skips them.
+
+```bash
+export TATARUS_ENVOY_BIN=/absolute/path/to/envoy-linux-amd64
+cargo test --locked -p tatarus-extproc-server --test token_exchange -- --exact --ignored \
+  live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange \
+  approved::an_approved_write_through_stock_envoy_commits_once
+```
+
+Check for **2 passed**. The first test reads a record and verifies that dispatch stops when log quorum or token exchange is unavailable. The second commits one approved annotation and verifies that a repeat cannot add a second note.
+
+See the [pilot guide](how-to/qualify-the-read-pilot.md) for all expected observations. You can also [measure loopback reads](how-to/measure-read-pilot.md) with and without an inventory outage. [Release qualification](how-to/qualify-release-1a.md) requires separate deployment checks.
+
+## Go verification and reconciliation
+
+```bash
+go -C controller test -race -count=1 ./...
+go -C contracts/jcs/go test -count=1 ./...
+```
+
+The first command tests the [Go libraries](../controller/README.md) for signatures, receipts, canonical JSON and control-plane reconciliation. The second checks a separate canonical JSON implementation against the shared contract fixtures. Neither command starts a Kubernetes controller. For the complete Rust workspace and the other test suites, see [Contributing](../CONTRIBUTING.md#running-tests).
+
+## Local CLI commands
+
+Run `cargo run --locked -p tatarusctl -- --help` for the full list of commands.
 
 | Command | Purpose |
 |---------|---------|
@@ -60,9 +109,12 @@ Run `cargo run --locked -p tatarusctl -- --help` to inspect the full local CLI (
 
 ---
 
-## Part 2: Target cluster deployment workflow **[future]**
+## Planned Kubernetes workflow **[future]**
 
-The steps below map the planned production onboarding flow. Commands marked **[future]** are design targets; working commands are called out inline.
+The Helm chart and cluster commands have yet to ship. The example model route is outside the scope of Release 1a, which targets buffered MCP `tools/call` on stock Envoy. Local policy verification is available for existing signed bundles.
+
+<details>
+<summary>Explore the proposed cluster configuration, policy example and rollout plan</summary>
 
 ### Cluster prerequisites **[future]**
 
@@ -96,7 +148,7 @@ helm install tatarusgate tatarusgate/tatarusgate \
   --values values.yaml
 ```
 
-Minimal production-sane `values.yaml` (3 replicas across availability zones, HSM-backed key custody):
+This example shows the proposed `values.yaml` schema for three replicas and HSM-backed keys.
 
 ```yaml
 enforcement:
@@ -297,7 +349,7 @@ spec:
 
 ### Step 6: Inspect receipts and run kill drills **[future]**
 
-*(Today: run `tatarusctl receipt-verify`, `examples/local_drill.py`, and `python3 examples/revocation_latency.py`.)*
+Use the [local drill](#rust-cli-and-local-drill) to try revocation and receipt verification today.
 
 ```bash
 # [future] Inspect recent receipts and explain a decision trace
@@ -310,18 +362,13 @@ tatarusctl drill kill --namespace my-team
 
 ---
 
-## Progressive adoption path
+## Proposed adoption path **[future]**
 
-Do not deploy every control on day one — mandating a full ten-component stack before developer onboarding drives teams toward shadow agents. Sequence adoption in two dimensions:
+These suggestions cover the wider roadmap. The [Release 1a contract](release-contract.md) defines which checks must pass on the deployed route before release.
 
-**1. Minimum Viable ACP first (monitor, then enforce):** Start with the core controls that break the Lethal Trifecta — **Agent Inventory & Identity**, **Observability**, **Gateway Tool Allowlisting & Deterministic Policy**, **Default-Deny Egress**, and **Kill Switch**. Observe real tool-call telemetry before locking allowlists so legitimate workflows are not broken.
+Inventory agents and their tool calls before setting allowlists. Start with a single read-only route. Check its policy decisions, network isolation, revocation and receipts before adding writes.
 
-**2. Identity maturity (`CRAWL → WALK → RUN`):**
-- **Crawl:** Replace long-lived static API keys with short-lived, rotated credentials issued from a vault (≤ 1 h TTL).
-- **Walk:** Issue one OIDC/OAuth workload identity per agent (never per team) with RFC 8693 OBO delegation for user-initiated flows.
-- **Run:** Enforce SPIFFE/SPIRE X.509 SVIDs bound to AgentBOM image digests over mTLS.
-
-**3. Route-risk promotion gates:** Roll out one risk class at a time; advance only after meeting the exit gate:
+Use a separate workload identity for each agent. Replace long-lived static API keys with short-lived credentials from a vault. The target architecture uses SPIFFE/SPIRE workload certificates bound to AgentBOM image digests and RFC 8693 token exchange for user delegation.
 
 | Stage | Scope enabled | Exit criteria to advance |
 |-------|---------------|--------------------------|
@@ -350,4 +397,6 @@ Do not deploy every control on day one — mandating a full ten-component stack 
 
 ---
 
-Next: [Architecture](architecture.md) · [Policy Guide](policy-guide.md) · [Deployment Guide](deployment.md) · [Release 1a Contract](release-contract.md)
+</details>
+
+[Architecture](architecture.md) · [Policy Guide](policy-guide.md) · [Deployment Guide](deployment.md) · [Release 1a Contract](release-contract.md)

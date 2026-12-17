@@ -1,7 +1,11 @@
 # Compare Release 1a route latency
 
-Use this offline calculator for [RC-10](../release-contract.md#rc-10-latency-is-gated-on-the-deployed-route).
-It reads paired measurements from the caller, with and without the gateway.
+Measure and compare [RC-10](../release-contract.md#rc-10-latency-is-gated-on-the-deployed-route).
+The [caller recorder](../../tools/traceability/route_capture.py) times an approved
+client with and without the gateway. Its offline command assembles the paired
+capture. If you already have a capture, use the calculator below.
+The [isolated Envoy pilot](measure-read-pilot.md) has only a gateway arm.
+Its outage samples cannot serve as a baseline.
 The [Phase 0 reference rig](../ci-gates.md#paired-phase-0-reference-measurements)
 measures a separate in-process path.
 
@@ -54,7 +58,98 @@ with decimal integers, one space between fields and a final LF on every line.
 schedule.update(f"{attempt} {offset_ns} {case_sha256}\n".encode("ascii"))
 ```
 
-## Collect and read the results
+## Record the caller
+
+Use a reviewed checkout and the [qualification environment](qualify-release-1a.md).
+The Python entry point accepts your existing caller as a function. The caller
+controls the route, credentials and request deadline. No URL, executable,
+outage command or credential comes from the plan. Use a separately authorised
+baseline deployment. Keep the candidate's backend isolation in force.
+
+For each of `normal` and the dependency names, run both `baseline` and `gateway`
+under the same offered schedule. Use a fresh opaque run ID each time. Independently
+monitor the deployment and dependency state before warm-up through final drain.
+Prepare the same initial backend state, then run the planned warm-up with your client.
+Pass a sequence of `(offset_ns, case_bytes)` pairs from the approved workload.
+The recorder checks the entire sequence and its digest before the first call.
+
+From a trusted driver with `tools/traceability` on its import path, call the
+recorder once for each run. Pass paths as `pathlib.Path` objects. The deployment
+and collector digests must come from what was actually installed and run.
+Include the driver and recorder in the reviewed collector build.
+
+```python
+from route_capture import record_arm
+
+trace_digest = record_arm(
+    plan_path, plan_sha256,
+    arm=arm, condition=condition, run_id=run_id,
+    deployment_sha256=installed_manifest_digest,
+    collector_sha256=running_collector_digest,
+    schedule=approved_cases, invoke=client.call_to_completion,
+    directory=private_trace_directory,
+)
+```
+
+The callback receives the one-based attempt number and exact case bytes.
+It must be safe at the planned concurrency. Return `ok`, `denied`, `error` or
+`timeout` after consuming the response or establishing a terminal failure.
+Use `denied` only for a verified policy refusal. The recorder counts
+`TimeoutError` as `timeout` and other `OSError` exceptions as `error`. Other
+exceptions invalidate the run. The driver must enforce deadlines and retain
+its own transport log, including incomplete attempts.
+
+The recorder offers work at the planned offsets on a monotonic clock, queues
+excess calls and waits for the full offered window and every completion. It
+creates `<run_id>.trace` exclusively in the private directory and returns its
+SHA-256. It stores timing and case hashes without request or response contents.
+Retain each trace even when the whole arm fails. Check the collector's own
+capacity before using it at the planned rate.
+
+## Assemble the capture
+
+Obtain the independently reviewed observation file and digest for all runs.
+Use a JSON object with `schema` equal to `tatarus.route-windows.v1`, the same
+`scope` and `plan_sha256`, and `runs` keyed by unique run ID. For each run,
+record exactly these fields.
+
+| Field | Observation |
+| --- | --- |
+| `arm`, `condition` | The observed deployment arm and condition. Include every pair exactly once. |
+| `trace_sha256`, `deployment_sha256` | Digests of the retained trace and the installed arm manifest. |
+| `from_ns`, `through_ns` | Bounds of uninterrupted monitoring in the caller's monotonic clock domain. Include the warm-up, offered window and last completion. |
+| `unavailable` | An empty list for normal operation or a list containing only the selected dependency for the whole interval. |
+
+Verify clock alignment, cache state, warm-up traffic and actual outage transitions
+independently. Reject gaps or changes in the monitored state. An HTTP failure by
+itself cannot identify the dependency responsible. The [tests](../../tools/traceability/test_route_capture.py)
+show the trace and window formats using fixtures only.
+
+Use the reviewed candidate and plan pins and the authenticated window digest.
+Set `TRACES` to the private directory containing the original traces and
+`BASELINE` to the installed baseline manifest. Choose a new output path.
+
+```sh
+set -eu
+umask 077
+python3 -I -B tools/traceability/route_capture.py \
+  --plan "$PROOFS/RC-10.plan" --plan-sha256 "$PLAN_SHA256" \
+  --windows "$WINDOWS" --windows-sha256 "$WINDOWS_SHA256" --traces "$TRACES" \
+  --commit "$COMMIT" --environment "$ENVIRONMENT" --scope "$SCOPE" \
+  --deployment "$DEPLOYMENT" --baseline "$BASELINE" \
+  --output "$PROOFS/RC-10.capture"
+```
+
+The command reads local files only. It checks the trace and manifest digests,
+the observation intervals, peak simultaneous calls, scheduled workload and all
+terminal outcomes. Save the report and its `windows_sha256` with the monitored
+state records. Independently authenticate `capture_sha256` before using it
+in the [RC-10 evidence index](qualify-release-1a.md#files-in-proofs).
+The assembler preserves failures. The qualifier additionally requires
+`measured` scope and a successful normal-load call in both arms. Neither
+command grants release approval.
+
+## Read the results
 
 The capture has `schema` of `tatarus.route-capture.v1`, the same `candidate`
 and `scope`, `plan_sha256` of the exact reviewed plan bytes, and `runs`.
