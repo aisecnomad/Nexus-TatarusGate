@@ -173,11 +173,13 @@ class HttpsTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def server(self, status=200, answer=None, delay=0, chunk_delay=0):
+    def server(self, status=200, answer=None, delay=0, chunk_delay=0, *, tls12_only=False):
         response_body = json.dumps(answer if answer is not None else
                                    {"jsonrpc": "2.0", "id": 7, "result": {"content": []}}).encode()
         self.arrivals = []
         arrivals = self.arrivals
+        self.negotiated_versions = []
+        negotiated_versions = self.negotiated_versions
 
         class Handler(BaseHTTPRequestHandler):
             def handle(self):
@@ -188,6 +190,7 @@ class HttpsTests(unittest.TestCase):
                     pass
 
             def do_POST(self):
+                negotiated_versions.append(self.connection.version())
                 arrivals.append(self.rfile.read(int(self.headers["Content-Length"])))
                 time.sleep(delay)
                 try:
@@ -211,6 +214,11 @@ class HttpsTests(unittest.TestCase):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.maximum_version = ssl.TLSVersion.TLSv1_3
+        if tls12_only:
+            # A correctly authenticated peer with an older TLS version must
+            # still receive no application request from the collector.
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.maximum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(self.root / "server.pem", self.root / "server.key")
         context.load_verify_locations(self.root / "ca.pem")
         context.verify_mode = ssl.CERT_REQUIRED
@@ -230,6 +238,12 @@ class HttpsTests(unittest.TestCase):
         body = b'{"jsonrpc":"2.0","id":7,"method":"tools/call"}'
         self.assertEqual(self.caller(self.server())(body), "ok")
         self.assertEqual(self.arrivals, [body])
+        self.assertEqual(self.negotiated_versions, ["TLSv1.3"])
+
+    def test_tls12_only_peer_receives_no_request(self):
+        self.assertEqual(self.caller(self.server(tls12_only=True))(b'{"id":7}'), "error")
+        self.assertEqual(self.arrivals, [])
+        self.assertEqual(self.negotiated_versions, [])
 
     def test_wrong_leaf_pin_sends_no_request(self):
         self.assertEqual(self.caller(self.server(), pin="0" * 64)(b'{"id":7}'), "error")

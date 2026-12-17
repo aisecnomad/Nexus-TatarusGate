@@ -21,8 +21,8 @@
 {{- if or (eq .Values.gateway.existingSecret .Values.gateway.envoyIdentitySecret) (eq .Values.gateway.existingSecret .Values.gateway.senderIdentitySecret) (eq .Values.gateway.envoyIdentitySecret .Values.gateway.senderIdentitySecret) -}}
 {{- fail "processor listener, Envoy edge and sender identities must use distinct Secrets" -}}
 {{- end -}}
-{{- if or (eq .Values.trust.sender .Values.trust.gateway) (eq .Values.trust.sender .Values.trust.envoy) -}}
-{{- fail "the sender identity must differ from the processor listener and the Envoy edge identity" -}}
+{{- if or (eq .Values.trust.sender .Values.trust.gateway) (eq .Values.trust.sender .Values.trust.envoy) (eq .Values.trust.gateway .Values.trust.envoy) -}}
+{{- fail "processor listener, Envoy edge and sender identities must be distinct" -}}
 {{- end -}}
 {{- $prefix := printf "spiffe://%s/" .Values.trust.domain -}}
 {{- $ids := list .Values.trust.tokenService .Values.trust.gateway .Values.trust.envoy .Values.trust.sender .Values.trust.connector .Values.trust.revocation -}}

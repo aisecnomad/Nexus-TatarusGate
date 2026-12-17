@@ -109,10 +109,11 @@ class HttpsCaller:
         require(hex_value(peer_pin, 64), "server leaf certificate pin is required")
         require(type(timeout_ms) is int and 1 <= timeout_ms <= 10_000, "invalid deadline")
         bounded_file(key, MAX_BODY, private=True)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        # Keep the platform's certificate-verification defaults as well as the
+        # explicit protocol bounds for this route measurement client.
+        context = ssl.create_default_context(cafile=str(ca))
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.maximum_version = ssl.TLSVersion.TLSv1_3
-        context.load_verify_locations(cafile=str(ca))
         # SPIFFE SVIDs need not have DNS SANs. Chain validation PLUS an exact
         # independently obtained DER leaf pin authenticates this reviewed peer.
         context.check_hostname = False

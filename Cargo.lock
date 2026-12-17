@@ -3024,6 +3024,7 @@ dependencies = [
  "hyper-util",
  "proptest",
  "prost",
+ "rcgen",
  "rustix",
  "rustls",
  "rustls-pki-types",

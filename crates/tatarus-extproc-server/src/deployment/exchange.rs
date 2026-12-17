@@ -23,7 +23,10 @@
 //! TLS. [`ExchangeSource::sender_key`] is the thumbprint of the identity this
 //! exchange client presents now. The processing server passes its sender
 //! identity, which is a different key pair and workload from its listener
-//! certificate when the sender files are configured. The request path refuses
+//! certificate when the sender files are configured. The paired file sources
+//! preserve that distinction across replacement of either installed identity.
+//! Operators must issue fresh keys; this is not historical key-role custody
+//! enforcement across restarts. The request path refuses
 //! a credential bound to anything else. When the sender certificate rotates,
 //! a call whose exchange straddles the rotation is refused, not sent with a
 //! token the backend would refuse.

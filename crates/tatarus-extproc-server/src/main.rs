@@ -345,22 +345,19 @@ async fn run(args: ServeArgs) -> Result<()> {
 
     // Pinned to the SPIFFE ID it starts with: the audit key is certified for
     // that workload, and a reload must not make this node another one.
-    let identity = IdentitySource::from_files_pinned(
-        IdentityPaths {
-            certificate_chain: args.certificate_chain,
-            private_key: args.private_key,
-            trust_bundle: args.trust_bundle,
-        },
-        clock.clone(),
-    )
-    .context("workload identity")?;
-    let sender = match (
-        args.sender_certificate_chain.clone(),
-        args.sender_private_key.clone(),
-        args.sender_trust_bundle.clone(),
+    let identity_paths = IdentityPaths {
+        certificate_chain: args.certificate_chain,
+        private_key: args.private_key,
+        trust_bundle: args.trust_bundle,
+    };
+    let (identity, sender) = match (
+        args.sender_certificate_chain,
+        args.sender_private_key,
+        args.sender_trust_bundle,
     ) {
         (Some(certificate_chain), Some(private_key), Some(trust_bundle)) => {
-            IdentitySource::from_files_pinned(
+            IdentitySource::from_files_separated(
+                identity_paths,
                 IdentityPaths {
                     certificate_chain,
                     private_key,
@@ -368,33 +365,25 @@ async fn run(args: ServeArgs) -> Result<()> {
                 },
                 clock.clone(),
             )
-            .context("sender identity")?
+            .context("separated listener and sender identities")?
         }
-        (None, None, None) => identity.clone(),
+        (None, None, None) => {
+            let identity = IdentitySource::from_files_pinned(identity_paths, clock.clone())
+                .context("workload identity")?;
+            (identity.clone(), identity)
+        }
         _ => bail!(
             "--sender-certificate-chain, --sender-private-key and --sender-trust-bundle must be set together"
         ),
     };
     let separate_sender = !Arc::ptr_eq(&identity, &sender);
-    if separate_sender {
-        let presented = sender.current();
-        let listener = identity.current();
-        ensure!(
-            presented.spiffe_id() != listener.spiffe_id(),
-            "sender identity must name a different workload from the listener certificate"
-        );
-        ensure!(
-            presented.certificate_thumbprint() != listener.certificate_thumbprint(),
-            "sender identity must use a different key pair from the listener certificate"
-        );
-    }
 
     // The signed state, every check of which runs before anything is served.
     let (inputs, mut loaded) =
         Inputs::open(paths, trust_domain.clone(), clock.now()).context("signed state")?;
     let key_client = args.refresh_working_certificates.then(|| {
         TokenServiceClient::new(
-            Client::new(identity.clone()),
+            Client::new(sender.clone()),
             token_service_address.clone(),
             token_service.clone(),
         )
