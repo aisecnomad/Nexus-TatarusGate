@@ -93,16 +93,18 @@ pub struct AuditEntry {
 /// (`SHA-256` of the canonical envelope payload), never a caller-stated
 /// value. There is no `Deserialize` impl and no public constructor:
 ///
-/// ```compile_fail
-/// use tatarus_audit_ledger::integrity::VerifiedEntry;
+/// ```compile_fail,E0451
+/// use tatarus_audit_ledger::integrity::{AuditEntry, VerifiedEntry};
 /// use tatarus_core::SpiffeId;
 /// let _entry = VerifiedEntry {
+///     entry: AuditEntry {
+///         sequence: 1,
+///         timestamp_ms: 0,
+///         entry_hash: [0u8; 32],
+///         prev_hash: None,
+///     },
 ///     node_id: SpiffeId::parse("spiffe://example.org/ns/tatarus/sa/gateway").unwrap(),
-///     pod_uid: None::<tatarus_core::PodUid>,
-///     sequence: 1,
-///     timestamp_ms: 0,
-///     entry_hash: [0u8; 32],
-///     prev_hash: None,
+///     pod_uid: None,
 /// };
 /// ```
 ///
