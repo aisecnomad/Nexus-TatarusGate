@@ -43,8 +43,10 @@ transaction and repeats the same MCP request for an invoice. First, the
 authenticated inventory succeeds and the client expects HTTP 200. Then
 the fixture returns HTTP 503 for
 the inventory lookup and the client expects HTTP 503 with no further mint
-or backend read. The next pair uses a new JSON-RPC ID. The application
-clock is fixed for test identities and authority. A monotonic clock measures
+or backend read. The next pair uses a new JSON-RPC ID. The harness counts the injected inventory outages so that an unrelated
+503 cannot stand in for the expected refusal. Before each pair, it advances
+the test clock by one millisecond and signs and verifies a new revocation
+heartbeat outside the timed interval. A monotonic clock measures
 each request from just before sending until the full response body arrives.
 
 The JSON report keeps all nanosecond samples in issue order for each

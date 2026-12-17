@@ -17,6 +17,11 @@ on:
       - 'tools/ci/isolated_pilot.py'
       - 'tools/ci/tests/test_isolated_pilot.py'
       - 'tools/ci/capability_pack.py'
+      - 'tools/ci/capability_matrix.py'
+      - 'tools/ci/deterministic_benchmark.py'
+      - 'tools/ci/reference_rig.py'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
       - 'deploy/devcontainer/**'
   push:
     branches: [main]
@@ -35,6 +40,11 @@ on:
       - 'tools/ci/isolated_pilot.py'
       - 'tools/ci/tests/test_isolated_pilot.py'
       - 'tools/ci/capability_pack.py'
+      - 'tools/ci/capability_matrix.py'
+      - 'tools/ci/deterministic_benchmark.py'
+      - 'tools/ci/reference_rig.py'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
       - 'deploy/devcontainer/**'
 
 permissions:

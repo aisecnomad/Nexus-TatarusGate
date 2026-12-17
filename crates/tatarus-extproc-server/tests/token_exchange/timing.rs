@@ -1,6 +1,6 @@
 //! Local stock Envoy timings. No baseline or deployment qualification is inferred.
 
-use super::{Destination, Inventory, Pilot, run_read_pilot};
+use super::{Destination, Inventory, InventoryProbe, Pilot, run_read_pilot};
 use crate::{
     AGENT_POD, GENEROUS, MintedToken, Outcome, READ_TOOL, TokenService, TokenServiceProcess, World,
     mint_credential, pod, request, tools_call,
@@ -60,7 +60,7 @@ pub(super) async fn measure(
     client: &Client,
     destination: &Destination,
     transactions: &[MintedToken],
-    mode: &Mutex<Inventory>,
+    mode: &Mutex<InventoryProbe>,
     reads: &AtomicUsize,
     tokens: &TokenServiceProcess,
     world: &World,
@@ -71,6 +71,20 @@ pub(super) async fn measure(
     for (index, (ok, outage)) in healthy.iter_mut().zip(&mut unavailable).enumerate() {
         let count = index.checked_add(1).unwrap();
         let id = u64::try_from(count).unwrap();
+        // A long run must exercise the same signed freshness check as a
+        // single request. Advance the test clock and publish a new proof
+        // between pairs, outside the request timing interval.
+        let now = crate::NOW.plus(std::time::Duration::from_millis(id));
+        world.clock.set(now);
+        let tick = u64::try_from(now.0).unwrap();
+        let heartbeat = world.authority.lock().unwrap().heartbeat(tick).unwrap();
+        world
+            .replica
+            .lock()
+            .unwrap()
+            .apply_heartbeat(&heartbeat, tick, std::time::Instant::now())
+            .unwrap();
+
         let body = tools_call(READ_TOOL, "inv-2026-001", id);
         for (scenario, sample, expected) in [
             (Inventory::Approved, ok, StatusCode::OK),
@@ -80,7 +94,7 @@ pub(super) async fn measure(
                 StatusCode::SERVICE_UNAVAILABLE,
             ),
         ] {
-            *mode.lock().unwrap() = scenario;
+            mode.lock().unwrap().scenario = scenario;
             let call = request(&body, &transactions[index].compact_jws);
             let start = Instant::now();
             let deadline = start.checked_add(GENEROUS).unwrap();
@@ -99,6 +113,13 @@ pub(super) async fn measure(
                 assert_eq!(json["id"], id);
                 assert_eq!(json["result"]["structuredContent"]["id"], "inv-2026-001");
             }
+            // A 503 from an earlier gate cannot count as a measured inventory refusal.
+            let outages = if matches!(scenario, Inventory::Unavailable) {
+                count
+            } else {
+                index
+            };
+            assert_eq!(mode.lock().unwrap().outages, outages);
             assert_eq!(reads.load(Ordering::SeqCst), count);
             assert_eq!(tokens.records.observed.lock().unwrap().len(), count);
         }

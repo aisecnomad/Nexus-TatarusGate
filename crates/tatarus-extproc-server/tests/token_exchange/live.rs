@@ -23,6 +23,11 @@ enum Inventory {
     WrongId,
 }
 
+struct InventoryProbe {
+    scenario: Inventory,
+    outages: usize,
+}
+
 pub(super) struct Envoy(Child);
 
 impl Drop for Envoy {
@@ -277,7 +282,10 @@ async fn run_read_pilot(pilot: Pilot) {
     let (stop, stopped) = oneshot::channel::<()>();
     // Keep the caller, credential and tool call fixed. Only the descriptor
     // returned by the authenticated MCP server changes between calls.
-    let mode = Arc::new(Mutex::new(Inventory::Approved));
+    let mode = Arc::new(Mutex::new(InventoryProbe {
+        scenario: Inventory::Approved,
+        outages: 0,
+    }));
     let serving = mode.clone();
     let handler = move |request: http::Request<hyper::body::Incoming>,
                         peer: Arc<tatarus_net::PeerIdentity>| {
@@ -293,7 +301,7 @@ async fn run_read_pilot(pilot: Pilot) {
                 assert!(!request.headers().contains_key("mcp-session-id"));
             }
             let response = app.handle(request, &peer).await;
-            let scenario = *mode.lock().unwrap();
+            let scenario = mode.lock().unwrap().scenario;
             if !list || matches!(scenario, Inventory::Approved) {
                 return response;
             }
@@ -307,7 +315,11 @@ async fn run_read_pilot(pilot: Pilot) {
                     let approved = tools.iter_mut().find(|v| v["name"] == READ_TOOL).unwrap();
                     approved["description"] = "A new unapproved description".into();
                 }
-                Inventory::Unavailable => parts.status = http::StatusCode::SERVICE_UNAVAILABLE,
+                Inventory::Unavailable => {
+                    let mut probe = mode.lock().unwrap();
+                    probe.outages = probe.outages.checked_add(1).unwrap();
+                    parts.status = http::StatusCode::SERVICE_UNAVAILABLE;
+                }
                 Inventory::Missing => tools.retain(|t| t["name"] != READ_TOOL),
                 Inventory::Duplicate => {
                     let item = tools
@@ -479,14 +491,14 @@ async fn run_read_pilot(pilot: Pilot) {
             http::StatusCode::SERVICE_UNAVAILABLE,
         ),
     ] {
-        *mode.lock().unwrap() = scenario;
+        mode.lock().unwrap().scenario = scenario;
         let denied = client.send(&destination, call(), GENEROUS).await.unwrap();
         assert_eq!(denied.status(), expected, "inventory scenario {scenario:?}");
         assert_eq!(world.replicas.sorted(&world.pki.roots).intents.len(), 1);
         assert_eq!(tokens.records().len(), 1);
         assert_eq!(observed.reads.load(Ordering::SeqCst), 1);
     }
-    *mode.lock().unwrap() = Inventory::Approved;
+    mode.lock().unwrap().scenario = Inventory::Approved;
 
     let recorded = world.replicas.sorted(&world.pki.roots);
     let before = world.replicas.begin_disk_outage().await;
