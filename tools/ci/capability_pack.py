@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -429,6 +429,26 @@ def vault_database(environment: dict[str, str]):
             subprocess.run([*control, "-m", "fast", "stop"], env=environment, check=True, timeout=45)
 
 
+@contextmanager
+def case_environment(
+    case: tuple[str, str | None, str], environment: dict[str, str], *, run: bool, measurements: bool,
+):
+    package, target, name = case
+    scratch = environment.get("TATARUS_FIPS_PG_TMPDIR")
+    if run and target == "live_vault" and name in VAULT_DATABASE_TESTS:
+        with vault_database(environment) as env:
+            yield env
+    elif run and not measurements and scratch and (package, target) in {
+        ("tatarus-governance", "postgres"), ("tatarus-state-store", "live_taint"),
+    }:
+        # Keep the production I/O budgets and PostgreSQL settings. These functional
+        # checks cover process restarts and failover, not host power loss.
+        with tempfile.TemporaryDirectory(dir=scratch, prefix="tatarus-pg-") as private:
+            yield dict(environment, TMPDIR=private)
+    else:
+        yield environment
+
+
 def inspect_pack(
     source: Path, cargo: list[str], environment: dict[str, str], *, execute: bool,
     measurements: bool = False,
@@ -474,9 +494,7 @@ def inspect_pack(
                 argv.append("--test-threads=1")
         checksum = digest(binary)
         print(f"[{row}] {package}/{target or 'lib'} {name}", flush=True)
-        database = run and target == "live_vault" and name in VAULT_DATABASE_TESTS
-        fixture = vault_database(environment) if database else nullcontext(environment)
-        with fixture as env:
+        with case_environment(case, environment, run=run, measurements=measurements) as env:
             completed = subprocess.run(
                 argv, text=True, stdout=subprocess.PIPE, env=env,
                 cwd=source / "crates" / package, timeout=300, check=False,
