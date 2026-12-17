@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -117,7 +118,7 @@ class CapabilityPackTests(unittest.TestCase):
             }
             for package, target in dict.fromkeys(case[:2] for case in pack.REQUIRED)
         ]
-        self.assertEqual(len(pack.select(items, root)), 64)
+        self.assertEqual(len(pack.select(items, root)), 66)
         for invalid in (items[1:], [*items, items[0]]):
             with self.assertRaises(ValueError):
                 pack.select(invalid, root)
@@ -167,7 +168,7 @@ class CapabilityPackTests(unittest.TestCase):
              "approved::an_approved_write_through_stock_envoy_commits_once"),
             pack.REQUIRED,
         )
-        self.assertEqual(len(pack.MEASUREMENTS), 4)
+        self.assertEqual(len(pack.MEASUREMENTS), 5)
         self.assertEqual(len(pack.SPIRE), 2)
         live_taint = groups["tatarus-state-store", "live_taint"]
         self.assertEqual(len(live_taint), 10)
@@ -181,6 +182,30 @@ class CapabilityPackTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pack.check_ignored(("wrong-crate", target[1]), "\n".join(lines))
         pack.check_ignored(("other", None), "0 tests, 0 benchmarks")
+
+    def test_functional_token_exchange_inventory_matches_stock_envoy_workflow(self):
+        root = Path(__file__).resolve().parents[3]
+        workflow = (root / ".github/workflows/envoy-wire-server.yml").read_text()
+        target = ("tatarus-extproc-server", "token_exchange")
+        command = "cargo test --locked -p tatarus-extproc-server --test token_exchange -- --exact --ignored"
+        selected = []
+        for step in workflow.split("\n      - name: "):
+            invocations = [line for line in step.splitlines() if line.strip().startswith(command)]
+            if not invocations:
+                continue
+            invocation, = invocations
+            if '"${cases[@]}"' in invocation:
+                names = re.search(r"(?m)^ +cases=\(\n([^)]*)\)", step)
+                self.assertIsNotNone(names)
+                selected.extend(names[1].split())
+            else:
+                self.assertIn('"$name"', invocation)
+                name = re.search(r"(?m)^ +name=([\w:]+)$", step)
+                self.assertIsNotNone(name)
+                selected.append(name[1])
+        self.assertCountEqual(selected, [case[2] for case in pack.REQUIRED if case[:2] == target])
+        self.assertEqual([case[2] for case in pack.MEASUREMENTS if case[:2] == target],
+                         ["live::measure_buffered_read_response_times"])
 
     def test_ignored_library_cases_cannot_be_counted_against_a_binary(self):
         root = Path("/test-workspace")
@@ -423,7 +448,7 @@ class CapabilityPackTests(unittest.TestCase):
                 pack.record(*args)
                 report = json.loads(output.read_text())
                 self.assertEqual(report["parents"], {"source": parent})
-                self.assertEqual(len(report["release_measurements_pending"]), 4)
+                self.assertEqual(report["release_measurements_pending"], [list(case) for case in pack.MEASUREMENTS])
                 release = root / "release.json"
                 with self.assertRaisesRegex(ValueError, "incomplete"):
                     pack.record(release, *args[1:], measurements=True)

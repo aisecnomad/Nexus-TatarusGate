@@ -205,9 +205,8 @@ def observations(claim, data, candidate, proofs, series):
         require(isinstance(plan, dict) and plan.get("candidate") == candidate
                 and plan.get("scope") == "measured", "route plan is not for this deployment")
         report = route_latency.compare(plan, data, pin)
-        normal = report["runs"]["normal"]
-        require(all(normal[arm]["successes"] for arm in ("baseline", "gateway")),
-                "no successful normal-load comparison")
+        require(report["runs"]["normal"]["paired_successes"] > 0,
+                "no successful matched normal-load request")
         return report["runs"]
     else:
         raise ValueError("unknown claim")
@@ -245,10 +244,15 @@ def collect(proofs, candidate, claims=None, *, series=False, selected=acceptance
         except (ValueError, RecursionError, OverflowError) as error:
             raise ValueError(f"{claim} observation check failed") from error
     if {"RC-5", "RC-7", "RC-9"} <= computed.keys():
+        dispatch = computed["RC-5"]
+        recovered = computed["RC-7"]["operation"]
         joined = computed["RC-9"]
-        reviewed = set(computed["RC-5"]["operations"]) | {computed["RC-7"]["operation"]}
-        require(reviewed == set(joined["operations"]) and computed["RC-5"]["annotation"] in joined["approved"],
-                "RC-9 differs from the reviewed operations or lacks annotation approval")
+        require(recovered == dispatch["annotation"] or recovered not in dispatch["operations"],
+                "RC-7 recovery must exercise an annotation, not the RC-5 read")
+        require(set(dispatch["operations"]) | {recovered} == set(joined["operations"]),
+                "RC-9 differs from the reviewed operations")
+        require({dispatch["annotation"], recovered} <= set(joined["approved"]),
+                "RC-9 lacks approval for a reviewed annotation")
     return {"candidate": candidate, "results": results, "reports_sha256": pins,
             "measurements": computed, "release_authorized": False}
 
