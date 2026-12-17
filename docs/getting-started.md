@@ -1,6 +1,6 @@
 # Getting started
 
-**Pre-release 1a** is available from source for local evaluation. Choose one of the checks below. Each runs independently from the repository root. The [release contract](release-contract.md) describes what still needs to be demonstrated on a cluster.
+**Pre-release 1a** supports local source builds and a private [engineering distribution](how-to/build-pre-release-1a.md). Choose one of the checks below. Each runs independently from the repository root. The [release contract](release-contract.md) describes what still needs to be demonstrated on a cluster.
 
 | Goal | What you need |
 | --- | --- |
@@ -8,6 +8,8 @@
 | [Exercise the Rust CLI](#rust-cli-and-local-drill) | Unix, Python 3.12+, a C compiler and [Rust 1.100.0](../rust-toolchain.toml) via rustup |
 | [Run the isolated pilot](#isolated-docker-pilot) | Linux x86-64, Docker, Python 3.12, curl and Rust build tools |
 | [Test a read and a reversible write](#stock-envoy-pilot) | Linux x86-64, Rust build tools and the pinned stock Envoy binary |
+| [Build binaries, OCI, Debian and Helm artifacts](how-to/build-pre-release-1a.md) | Linux amd64, Docker, Helm 3, Debian packaging tools and pinned Rust |
+| [Check all ten contract claims locally](how-to/check-engineering-claims.md) | Pinned Envoy, Rust, Python and traceability dependencies |
 | [Run the Go checks](#go-verification-and-reconciliation) | Go 1.26.12+ with cgo and a C compiler for the race detector |
 
 ```bash

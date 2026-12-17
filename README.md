@@ -18,7 +18,7 @@
 
 </div>
 
-> **Pre-release 1a.** You can run the gateway locally from source. **0 of 10** [release claims](docs/release-contract.md) have been demonstrated on a deployed cluster. No official image, Helm chart, package or prebuilt binary has been published.
+> **Pre-release 1a (in engineering).** [Build and verify](docs/how-to/build-pre-release-1a.md) the Linux amd64 binaries, Debian package, OCI image and Helm chart. They are unsigned engineering artifacts. The [ten contract checks](docs/how-to/check-engineering-claims.md) run locally. **0 of 10** [release claims](docs/release-contract.md) have been demonstrated on a qualifying cluster.
 
 ## Quick start
 
@@ -49,6 +49,7 @@ For the Rust gateway, [run the isolated Docker pilot](docs/getting-started.md#is
 | [Python demo](reference/README.md) | A catalogue lookup, refusal after revocation and seven signed records. This is a separate reference implementation. |
 | [Rust and stock Envoy pilot](docs/how-to/qualify-the-read-pilot.md) | A record read and one approved annotation. Repeating the write leaves a single note. The pilot uses test identities, local log replicas and a file-backed record store over a Unix socket. |
 | [Rust workspace and Go packages](CONTRIBUTING.md#running-tests) | Library and integration tests cover policy, delegation and audit records. Go tests exercise verification and reconciliation off the request path. |
+| [Engineering distribution](docs/how-to/build-pre-release-1a.md) | One verified binary set, reproducible packaging, a private store restart test and a [three-stage Helm deployment](deploy/helm/tatarusgate/README.md) for reads. The trusted embedded pilot also exercises a reversible write. |
 | [Deployment qualification](docs/traceability/acceptance.md) | The [acceptance matrix](docs/traceability/acceptance.json) has no candidate or results. Open checks include backend isolation, recovery, revocation timing and end-to-end p99 latency. |
 
 The [evidence register](docs/traceability/evidence.md) links individual requirements to named tests and records their limitations. Only the [release contract](docs/release-contract.md) defines the criteria for Release 1a. Streaming, third-party tools, content inspection, sidecars, middleware and hooks are outside that scope.

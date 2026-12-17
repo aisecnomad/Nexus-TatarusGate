@@ -46,6 +46,11 @@ the commit and its retraction. The [isolated rehearsal](getting-started.md#isola
 runs inside one container. The service binary startup tests run separately. Deployment isolation,
 host recovery and independent reconciliation remain open.
 
+The [engineering distribution](how-to/build-pre-release-1a.md) packages the five binaries,
+a Debian package, a minimal OCI image and a Helm chart. The [local checks](how-to/check-engineering-claims.md)
+map each claim to named tests. The [revocation collector](how-to/collect-revocation-evidence.md)
+and [route recorder](how-to/measure-route-latency.md) require independently collected deployment inputs.
+
 ## The claims
 
 ### RC-1. There is no way round
@@ -60,7 +65,9 @@ dispatch the gateway authorised.
   (`connector_path.rs`, `mtls_path.rs`) and access to the backend through a peer-checked Unix
   socket (`uds_backend.rs`). The [loopback test](../crates/tatarus-extproc-server/tests/token_exchange/live.rs)
   sends requests through stock Envoy and the connector to the file-backed store. The test processes
-  share one user, so the run cannot establish workload isolation in the target cluster.
+  share one user. A separate [container rehearsal](../tools/ci/engineering_backend.py)
+  uses distinct user IDs, checks the mounted volumes and verifies an authorized read after a
+  store restart. Neither run establishes the agent and proxy network boundaries of the target cluster.
 - State: **Not met.**
 
 ### RC-2. Policy decides, outside the model, and the floor cannot be weakened
@@ -136,7 +143,7 @@ made on.
   request against the Engine decision. The [transport](../crates/tatarus-pep/src/verdict.rs)
   consumes a single dispatch carrying the authorised bytes, audience, operation ID and decision
   versions. The [intent port](../crates/tatarus-extproc/src/intent.rs) releases the matching facts
-  for one exchange after WAL quorum. The [Token Service](../crates/tatarus-token-service/src/service.rs)
+  for one exchange after WAL quorum. The [Token Service](../crates/tatarus-token-service/src/service/exchange.rs)
   checks the signed intent and signs the operation for reads and writes.
 - The [connector](../crates/tatarus-connector/src/auth.rs) verifies the authenticated caller,
   destination, expiry, request digest and independently pinned versions. The optional
