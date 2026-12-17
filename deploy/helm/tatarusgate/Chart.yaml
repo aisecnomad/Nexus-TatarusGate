@@ -1,0 +1,8 @@
+apiVersion: v2
+name: tatarusgate
+description: Pre-release 1a engineering deployment of the first-party MCP read path
+type: application
+version: 0.1.0-1a.1
+appVersion: "0.1.0-1a.1"
+kubeVersion: ">=1.29.0-0"
+home: https://github.com/aisecnomad/Nexus-TatarusGate

@@ -1,0 +1,19 @@
+# Render-only example. Replace the image and trust digests from trusted records.
+image:
+  repository: registry.example.invalid/tatarusgate
+  digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+trustRootsSha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+trustDomain: engineering.example
+cluster: cluster-a
+issuer: https://tokens.engineering.example
+resource: https://records.engineering.example/mcp
+agent:
+  namespace: finance
+  serviceAccount: refund-agent
+edge:
+  namespace: edge
+  serviceAccount: root-issuer
+revocation:
+  namespace: control
+  serviceAccount: revocation
+  service: revocation
