@@ -12,6 +12,11 @@ fix. Findings that were fixed are in the commit history, not here.
 Status of the claims below: the crate behaviour was demonstrated by a test
 unless the entry says "inferred".
 
+A limit in a crate matters to a deployment only if a binary links that crate.
+[Crate status](crate-status.md) lists the crates no binary in this repository
+links; a control in one of those is tested library code and enforces nothing in
+a running system.
+
 ## tatarus-policy
 
 | # | Severity | Limit | Do now | Structural fix |
@@ -186,7 +191,7 @@ One Receipt WAL replica as a process (`RMP-035`, ADR 0010): the replica endpoint
 | WD5 | Low | The protection against an older document is the version state under `state_dir`, an unsigned file. A replica that starts with an empty `state_dir` accepts any validly signed version, and so does one whose state the process's own account replaced. The process checks the owner and mode of the directory and the file, and not the directories above them. | Keep `state_dir` on the replica's persistent volume beside the log, and treat a replica rebuilt from nothing as a deployment of the newest document. | A lowest acceptable version in a signed input that already has rollback protection, or an expiry in the document. |
 | WD6 | Low | The replica has no metrics endpoint and no probe that an unauthenticated caller can use. Its health endpoint answers only a workload the document names. It logs to standard error and nowhere else. | Probe with a TCP check, and read health as a granted workload. | A local-only readiness probe and the metrics of `MET-*`. |
 | WD7 | Low | The log is not encrypted at rest (`RMP-042`), and nothing bounds its growth (W7). | Use an encrypted volume and size it. | Segment encryption with a key from the key manager; retention. |
-| WD8 | Info | The logger in `src/log.rs` is a third copy of the one in `tatarus-tokend` and `tatarus-extproc-server`. A fix to one does not reach the others. | Apply a logger fix to all three. | One shared logger crate. |
+| WD8 | Info | Five daemons each carry their own `src/log.rs`: `tatarus-wald`, `tatarus-tokend` (the same file as `tatarus-wald` but for one comment), `tatarus-engined`, `tatarus-inspectd` and `tatarus-extproc-server` (the last three differ in code). A fix to one does not reach the others. | Apply a logger fix to all five and diff them afterwards. | One shared logger crate. |
 | WD9 | Medium | The configuration file decides which trust roots verify the access document (`trust_roots_sha256`), which `deployment` the replica holds and which `state_dir` remembers the highest version. Whoever can write it as the process's account can have the replica apply grants of their choosing: roots they made and a document signed under them, or an empty `state_dir` and an older, validly signed document. The process refuses a configuration that another account can write and does nothing more. That the signed document is the only place a grant is written protects against a mistake and makes a change reviewable. It does not protect against that account. | Deliver the configuration and the trust-root pin through the same reviewed path as the roots, and give no other workload the replica's account or its volume. | The trust-root pin from the binary's signed provenance or a measured boot value in place of a file the account owns. |
 | WD10 | Medium | A caller the replica turns away leaves no trace. The refusals of `tatarus-wal` (a workload that is not a writer, a kind it may not write, a signing key certified for another workload or pod, a statement that does not verify) are logged at debug level, the process's logger drops everything below info, and there are no metrics (WD6). An operator cannot see from the replica that a workload is trying to write what it may not. A contradicting statement is logged as a warning. | Watch the writers' own error counts, and the mesh's connection logs for callers that should not reach the replica. | Log each refusal at warning with the caller and the reason, rate limited, and count them (`MET-*`). |
 | WD11 | Info | With PEM identity files the replica does not check that its own certificate chains to its own trust bundle. A replica given a certificate from an unrelated authority starts and takes the SPIFFE ID that certificate names; a client that verifies the replica against the pinned roots refuses it, so it serves nobody. `log_dir` is checked for its mode and not for its owner. | Use the Workload API, which is checked against the agent's account and the expected SPIFFE ID. | Verify the leaf against the bundle at load, in `tatarus-net`. |
@@ -326,6 +331,11 @@ The `tatarus-envoy-grpc` crate implements the gRPC wire protocol for stock Envoy
 `Assembly`. The [Release 1a pilot](../how-to/qualify-the-read-pilot.md) uses a separate
 server, `tatarus-extproc-server`. The [wire workflow](../../.github/workflows/envoy-wire-server.yml)
 selects tests for both implementations. Neither suite qualifies a deployment.
+
+No binary links `tatarus-envoy-grpc` ([crate status](crate-status.md)). The server
+that runs is `tatarus-extproc-server`. The two do not share their request path, so a
+fix to how a request is read or refused must be made in both and tested in both, as
+EG14 was, until one of them is removed.
 
 | # | Severity | Limit | Do now | Structural fix |
 | --- | --- | --- | --- | --- |

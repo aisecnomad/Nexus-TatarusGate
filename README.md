@@ -196,7 +196,7 @@ Every request traverses an **eight-gate lifecycle**: `Authenticate → Verify To
 
 ### Control plane layers
 
-Track crate-level coverage in the [component map](docs/traceability/coverage.md) and [kernel status](docs/kernel/status.md).
+Track crate-level coverage in the [component map](docs/traceability/coverage.md) and [kernel status](docs/kernel/status.md). [Crate status](docs/kernel/crate-status.md) lists which crates a binary links and which are library-only.
 
 | Layer | Responsibility | Key crates |
 |-------|---------------|------------|
