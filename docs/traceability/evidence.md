@@ -2591,7 +2591,7 @@ Partial; not security-critical; components at level library.
 
 **Shows.** `AdvisorRequest::from_input` serializes every field of `DecisionInput` in RFC 8785 canonical JSON under `tatarusgate/policy-advisor-request/v1`. On a Unix socket, `tatarus-advisor-opa` sends `POST <decision path>` with the body `{"input":<document>}` where the document is `DecisionInput::canonical_document()` byte for byte; through the real `DecisionEngine`, the SHA-256 of the document a scripted advisor received equals the `input_digest` of the decision record, and the document of an input hashes to the digest its permit carries.
 
-**Does not show.** mTLS wire framing to a remote OPA service. No shipped binary consults an advisor (`OA1`), and CI does not run a real OPA (`OA8`).
+**Does not show.** mTLS wire framing to a remote OPA service. The shipped binary arms an advisor only when `--security-adapters` is set and still has no live sidecar in CI (`OA1`, `OA8`).
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
@@ -2605,7 +2605,7 @@ Partial; not security-critical; components at level library.
 
 **Shows.** A scripted advisor on a Unix socket answers each of `allow`, `deny` and `require_approval` in the contract of `tatarus-advisor-opa`, and the real `DecisionEngine` acts on them as no objection, a deny (`PolicyDenied`) and a hold (`ApprovalPendingGroup`) for a call Cedar permits.
 
-**Does not show.** A real OPA in CI: the three decisions were read from OPA 1.4.2 by hand with the ignored `live_opa` tests (`OA8`). No shipped binary consults an advisor (`OA1`).
+**Does not show.** A real OPA in CI: the three decisions were read from OPA 1.4.2 by hand with the ignored `live_opa` tests (`OA8`). The shipped binary consults an advisor only when `--security-adapters` is set (`OA1`).
 
 Tests:
 - `tatarus-advisor-opa::advisor::a_deny_and_a_hold_keep_what_the_advisor_named`
@@ -2619,7 +2619,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** Advisor `"allow"` (`AdvisorVerdict::NoObjection`) never turns a Cedar `Deny` into `Allow` and never lifts a Cedar `RequireApproval` hold. With the OPA adapter on the port of the real `DecisionEngine`, an advisor that answers `allow` is not asked about a call the floor forbids, which stays denied, and does not lift a Cedar hold; only the exact answer `{"decision":"allow"}` is read as no objection.
 
-**Does not show.** Full gateway end-to-end request lifecycle: no shipped binary consults an advisor (`OA1`).
+**Does not show.** Full gateway end-to-end request lifecycle against a live OPA sidecar. The shipped binary consults an advisor only when `--security-adapters` is set (`OA1`).
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
@@ -6237,7 +6237,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** DecisionEngine enforces the platform floor over team permits, evaluates both Cedar and compiled JSON team rules, composes the restrict-only advisor port, rejects mistyped arguments at Gate 4, and denies on evaluation errors. Platform floor forbids override team permits and advisor `allow`s, Cedar and compiled JSON team rules take effect, and the restrict-only OPA advisor narrows Cedar decisions without minting permits. The advisor port has an adapter to an Open Policy Agent: `tatarus-advisor-opa` asks the Data API of an OPA on a local Unix socket, only when the listener runs as the configured account, sends the document whose SHA-256 is the input digest of the permit, and through the real `DecisionEngine` a deny denies, a hold holds for the approvers named, an allow permits nothing Cedar forbids, an unusable answer denies with `policy_error`, and a silent or absent advisor is an outage.
 
-**Does not show.** No shipped binary consults the advisor (`OA1`), so the full deployed Engine service with a Rego advisor is not shown. CI runs the adapter against a scripted server, and a real OPA 1.4.2 only by hand (`OA8`). The remote mTLS advisor is not built (`OA3`).
+**Does not show.** The shipped binary consults the advisor only when `--security-adapters` is set (`OA1`), so the full deployed Engine service with a Rego advisor is not shown. CI runs the adapter against a scripted server, and a real OPA 1.4.2 only by hand (`OA8`). The remote mTLS advisor is not built (`OA3`).
 
 Tests:
 - `tatarus-engine::engine_conformance::engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny`
