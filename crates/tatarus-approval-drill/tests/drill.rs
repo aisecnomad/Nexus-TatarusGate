@@ -118,6 +118,12 @@ fn receipt_for(intake: &TicketIntake) -> IntakeReceipt {
                 .as_str()
                 .unwrap()
                 .to_owned(),
+            scopes: intake
+                .subject
+                .scopes
+                .iter()
+                .map(|scope| scope.as_str().to_owned())
+                .collect(),
             key_arguments: vec![format!("destination=\"{payee}\"")],
             code_mode,
             code: "7Q2K9M4X".to_owned(),

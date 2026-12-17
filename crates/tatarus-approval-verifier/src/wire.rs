@@ -277,6 +277,9 @@ pub struct PageModel {
     pub tool: String,
     /// The target resource.
     pub target: String,
+    /// The exact scope set the approval authorises minting, sorted. The page
+    /// shows this set and nothing else may mint from the signature (ADR 0012).
+    pub scopes: Vec<String>,
     /// The arguments, in canonical order.
     pub arguments: Vec<ArgumentWire>,
     /// The delegation tree's taint flags.
@@ -578,6 +581,10 @@ pub struct NoticeWire {
     pub tool: String,
     /// The target.
     pub target: String,
+    /// The exact scope set the approval authorises minting, sorted. The
+    /// independent notice shows this set, the same one the signing page shows
+    /// (ADR 0012).
+    pub scopes: Vec<String>,
     /// Key arguments, `name=value`.
     pub key_arguments: Vec<String>,
     /// The code mode.
@@ -595,6 +602,7 @@ impl fmt::Debug for NoticeWire {
             .field("h", &self.h)
             .field("tool", &self.tool)
             .field("target", &self.target)
+            .field("scopes", &self.scopes)
             .field("key_arguments", &self.key_arguments)
             .field("code_mode", &self.code_mode)
             .field("code", &"<redacted>")

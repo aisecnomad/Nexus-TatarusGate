@@ -20,7 +20,7 @@ use tatarus_approval_verifier::wire::{AssertionSubmission, CodeModeWire, CodeWir
 use tatarus_approval_verifier::{
     DeskError, DeskLimits, LocalDesk, OutcomeKind, StateWire, TicketDesk,
 };
-use tatarus_core::{ManualClock, RuleId, TicketId};
+use tatarus_core::{ManualClock, RuleId, ScopeName, TicketId};
 use tatarus_crypto::Secret;
 
 const RULE: &str = "finance::transfer_approval";
@@ -120,6 +120,9 @@ async fn a_destructive_call_is_approved_in_entry_mode_with_the_code_from_the_not
     assert!(!rendered.contains(&receipt.notice.code));
     assert!(rendered.contains("transfer_funds"));
     assert!(rendered.contains("acct_991"));
+    assert_eq!(page.scopes, ["ledger:transfer"]);
+    assert_eq!(receipt.notice.scopes, page.scopes);
+    assert!(rendered.contains("<dt>Scopes</dt><dd><code>ledger:transfer</code></dd>"));
     assert_eq!(page.holds.len(), 1);
     assert_eq!(page.holds[0].required, 1);
 
@@ -150,6 +153,63 @@ async fn a_destructive_call_is_approved_in_entry_mode_with_the_code_from_the_not
         desk.page(&ticket()).await,
         Err(DeskError::UnknownTicket)
     ));
+}
+
+#[tokio::test]
+async fn the_signing_page_and_the_notice_show_the_bound_scope_set() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+    let mut intake = world.intake(
+        TICKET_ID,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    );
+    // Unsorted on intake. The bound set is the sorted set hashed into H.
+    intake.subject.scopes = vec![
+        ScopeName::parse("ledger:transfer").unwrap(),
+        ScopeName::parse("ledger:read").unwrap(),
+    ];
+    let (receipt, notices) = desk.intake(intake).unwrap();
+    let expected = ["ledger:read".to_owned(), "ledger:transfer".to_owned()];
+    assert_eq!(receipt.notice.scopes, expected);
+    assert!(
+        notices
+            .iter()
+            .all(|notice| notice.notice.scopes == expected)
+    );
+    let page = desk.page(&ticket()).await.unwrap();
+    assert_eq!(page.scopes, expected);
+    let rendered = tatarus_approval_verifier::page::render_page(&page);
+    assert!(
+        rendered.contains(
+            "<dt>Scopes</dt><dd><code>ledger:read</code> <code>ledger:transfer</code></dd>"
+        )
+    );
+    let notice_json = serde_json::to_value(&receipt.notice).unwrap();
+    assert_eq!(
+        notice_json["scopes"],
+        serde_json::json!(["ledger:read", "ledger:transfer"])
+    );
+    let mut dropped = notice_json;
+    dropped.as_object_mut().unwrap().remove("scopes");
+    assert!(
+        serde_json::from_value::<tatarus_approval_verifier::wire::NoticeWire>(dropped).is_err(),
+        "a notice without its scope set is not a notice"
+    );
+    let page_json = serde_json::to_value(&page).unwrap();
+    assert_eq!(page_json["scopes"], serde_json::json!(expected));
+    let again: tatarus_approval_verifier::PageModel =
+        serde_json::from_value(page_json.clone()).unwrap();
+    assert_eq!(again.scopes, expected);
+    let mut page_dropped = page_json;
+    page_dropped.as_object_mut().unwrap().remove("scopes");
+    assert!(serde_json::from_value::<tatarus_approval_verifier::PageModel>(page_dropped).is_err());
 }
 
 #[tokio::test]

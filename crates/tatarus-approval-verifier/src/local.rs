@@ -496,6 +496,11 @@ impl LocalDesk {
             h: notice.h_prefixed.clone(),
             tool: notice.tool.as_str().to_owned(),
             target: notice.target.as_str().to_owned(),
+            scopes: notice
+                .scopes
+                .iter()
+                .map(|scope| scope.as_str().to_owned())
+                .collect(),
             key_arguments: notice
                 .key_arguments
                 .iter()
@@ -890,6 +895,11 @@ fn page_model(
         backend: view.backend.as_str().to_owned(),
         tool: view.tool.as_str().to_owned(),
         target: view.target.as_str().to_owned(),
+        scopes: view
+            .scopes
+            .iter()
+            .map(|scope| scope.as_str().to_owned())
+            .collect(),
         arguments: view
             .arguments
             .into_iter()
