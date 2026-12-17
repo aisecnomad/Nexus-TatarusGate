@@ -531,7 +531,7 @@ impl Pilot {
         let request =
             ExchangeRequest::new(&target, &http::Method::POST, &body, &root.compact_jws).unwrap();
         let proof = sign(&key, &leaf, &request, NOW).unwrap();
-        let (approval, grant) = authorize(
+        let (approval, grant) = Box::pin(authorize(
             deployment.clone(),
             tokens.endpoint.clone(),
             world.clock.clone(),
@@ -544,7 +544,7 @@ impl Pilot {
             preview_summary,
             body.clone(),
             proof,
-        )
+        ))
         .await;
         Self {
             world,

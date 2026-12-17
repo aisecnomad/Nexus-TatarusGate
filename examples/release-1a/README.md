@@ -68,9 +68,10 @@ If the same service inputs are run in isolated Docker networks, label that resul
 as a container rehearsal, not a Helm installation or Kubernetes qualification.
 
 A Docker fallback is available for environments that cannot delegate cgroups to
-kind. It uses the chart's service arguments and Envoy configuration, an internal
-Docker network, a networkless backend reached through its peer-checked Unix
-socket, and loopback published listeners. Its one-time volume preparation runs
+kind. It uses the chart's service arguments and Envoy configuration, a private
+Docker bridge network, a networkless backend reached through its peer-checked Unix
+socket, and loopback published listeners. This fallback does not block service
+egress or establish Kubernetes NetworkPolicy enforcement. Its one-time volume preparation runs
 as container root with only the file ownership capabilities needed to model
 Kubernetes volume ownership; the services run without capabilities as their
 separate non-root accounts.

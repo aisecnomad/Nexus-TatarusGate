@@ -103,7 +103,8 @@ def main():
                 "status":"test-trust-unqualified", "environment":"isolated Docker containers, not Kubernetes",
                 "fixture_roots_sha256":record["trust_roots_sha256"],
                 "synthetic_pod_uid":record["synthetic_pod_uid"], "images":{}, "binaries":{},
-                "network_policy_qualification":False, "release_qualification":False,
+                "network_policy_qualification":False, "service_egress_isolation_measured":False,
+                "release_qualification":False,
                 "resources":{"containers":containers,"volumes":volumes,"network":network,"image_tags":image_tags}}
     try:
         if args.distribution:
@@ -234,7 +235,7 @@ done
           "--cap-add=CHOWN", "--cap-add=FOWNER", "--cap-add=DAC_OVERRIDE", "--security-opt=no-new-privileges", "--mount", f"type=bind,src={fixture},dst=/fixture,readonly",
           "--mount", f"type=bind,src={output / 'envoy.yaml'},dst=/rendered-envoy.yaml,readonly",
           *mounts, helper, "/bin/sh", "-ec", script)
-        d("network", "create", "--internal", "--label", "io.tatarusgate.rehearsal="+prefix, network)
+        d("network", "create", "--label", "io.tatarusgate.rehearsal="+prefix, network)
         created_network = True
 
         def mount(name, target, readonly=False):
@@ -325,7 +326,7 @@ done
         evidence["probe_executable_sha256"] = digest(args.probe)
         evidence["completed"] = True
         (output / "rehearsal.json").write_text(json.dumps(evidence, sort_keys=True, indent=2)+"\n")
-        print("Packaged-service container rehearsal passed; result is unqualified test evidence.")
+        print("Disposable service container rehearsal passed; result is unqualified test evidence.")
     finally:
         for name in containers:
             (logs / (name+".log")).write_bytes(d("logs", "--tail", "100", name, check=False, combined=True))

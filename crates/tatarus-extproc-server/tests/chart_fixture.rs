@@ -504,7 +504,9 @@ async fn body(response: http::Response<hyper::body::Incoming>) -> Vec<u8> {
     tatarus_net::body::read_limited_within(
         response.into_body(),
         1024 * 1024,
-        tokio::time::Instant::now() + Duration::from_secs(10),
+        tokio::time::Instant::now()
+            .checked_add(Duration::from_secs(10))
+            .unwrap(),
     )
     .await
     .unwrap()
@@ -525,10 +527,16 @@ async fn probe_disposable_chart_route() {
         tokens.address.clone(),
         token_service_id(),
     );
-    let health_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let health_deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_secs(30))
+        .unwrap();
     loop {
         if let Ok(state) = health
-            .health(tokio::time::Instant::now() + Duration::from_secs(2))
+            .health(
+                tokio::time::Instant::now()
+                    .checked_add(Duration::from_secs(2))
+                    .unwrap(),
+            )
             .await
             && state.revocation_current
             && state.working_key_valid_secs >= 3600
@@ -591,7 +599,9 @@ async fn probe_disposable_chart_route() {
         "missing authorization was not denied"
     );
     let missing_authority_status = denied.status().as_u16();
-    let read_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let read_deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_secs(15))
+        .unwrap();
     let mut read_attempts = 0_u32;
     let response = loop {
         read_attempts = read_attempts.saturating_add(1);
