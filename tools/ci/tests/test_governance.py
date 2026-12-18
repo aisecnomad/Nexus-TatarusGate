@@ -1169,6 +1169,29 @@ class TagRuleset(unittest.TestCase):
             self.assertTrue(release_gate.TAG_RE.fullmatch(tag), tag)
             self.assertTrue(fnmatch.fnmatchcase(f"refs/tags/{tag}", pattern), tag)
 
+    def test_all_curl_location_downloads_enforce_https_redirects(self):
+        # Every `curl` invocation following redirects (`--location` / `-L`) in
+        # workflows and shell scripts must pin both `--proto '=https'` and
+        # `--proto-redir '=https'` to prevent HTTPS-to-HTTP redirect downgrades.
+        candidates = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+        candidates += sorted((ROOT / ".github" / "workflows").glob("*.yaml"))
+        candidates += sorted((ROOT / "tools").rglob("*.sh"))
+        checked = 0
+        for path in candidates:
+            joined = re.sub(r"\\\n\s*", " ", path.read_text(encoding="utf-8"))
+            for lineno, line in enumerate(joined.splitlines(), 1):
+                stripped = line.lstrip()
+                if stripped.startswith("#"):
+                    continue
+                if not re.search(r"\bcurl\b", stripped):
+                    continue
+                if re.search(r"(?:^|\s)(?:--location(?:-trusted)?|-[A-Za-z]*L[A-Za-z]*)(?:\s|$)", stripped):
+                    checked += 1
+                    with self.subTest(file=str(path.relative_to(ROOT)), line=lineno):
+                        self.assertIn("--proto '=https'", stripped)
+                        self.assertIn("--proto-redir '=https'", stripped)
+        self.assertGreater(checked, 0, "expected at least one curl --location invocation")
+
 
 if __name__ == "__main__":
     unittest.main()
