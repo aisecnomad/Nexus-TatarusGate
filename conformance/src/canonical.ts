@@ -17,7 +17,17 @@ export class CanonicalError extends Error {
   }
 }
 
-export function canonicalize(value: Json): string {
+const MAX_CANONICAL_DEPTH = 64;
+
+function isPlainObject(value: object): boolean {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function canonicalizeInner(value: Json, depth: number, seen: Set<object>): string {
+  if (depth > MAX_CANONICAL_DEPTH) {
+    throw new CanonicalError(`maximum canonical nesting depth (${MAX_CANONICAL_DEPTH}) exceeded`);
+  }
   if (value === null) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") {
@@ -30,16 +40,46 @@ export function canonicalize(value: Json): string {
     if (!value.isWellFormed()) throw new CanonicalError("strings require paired Unicode surrogates");
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalize(item)).join(",")}]`;
+  if (Array.isArray(value)) {
+    if (depth + 1 > MAX_CANONICAL_DEPTH) {
+      throw new CanonicalError(`maximum canonical nesting depth (${MAX_CANONICAL_DEPTH}) exceeded`);
+    }
+    if (seen.has(value)) throw new CanonicalError("cyclic array cannot be canonicalized");
+    seen.add(value);
+    try {
+      return `[${value.map((item) => canonicalizeInner(item, depth + 1, seen)).join(",")}]`;
+    } finally {
+      seen.delete(value);
+    }
+  }
   if (typeof value === "object") {
-    const keys = Object.keys(value).sort();
-    return `{${keys
-      .filter((key) => Object.hasOwn(value, key))
-      .map((key) => {
-        const desc = Object.getOwnPropertyDescriptor(value, key);
-        return `${canonicalize(key)}:${canonicalize(desc?.value as Json)}`;
-      })
-      .join(",")}}`;
+    if (!isPlainObject(value)) {
+      throw new CanonicalError("only plain JSON objects are canonical in this profile");
+    }
+    if (depth + 1 > MAX_CANONICAL_DEPTH) {
+      throw new CanonicalError(`maximum canonical nesting depth (${MAX_CANONICAL_DEPTH}) exceeded`);
+    }
+    if (seen.has(value)) throw new CanonicalError("cyclic object cannot be canonicalized");
+    seen.add(value);
+    try {
+      const keys = Object.keys(value).sort();
+      return `{${keys
+        .filter((key) => Object.hasOwn(value, key))
+        .map((key) => {
+          if (key === "$serde_json::private::Number") {
+            throw new CanonicalError("reserved member name");
+          }
+          const desc = Object.getOwnPropertyDescriptor(value, key);
+          return `${canonicalizeInner(key, depth + 1, seen)}:${canonicalizeInner(desc?.value as Json, depth + 1, seen)}`;
+        })
+        .join(",")}}`;
+    } finally {
+      seen.delete(value);
+    }
   }
   throw new CanonicalError("unsupported value");
+}
+
+export function canonicalize(value: Json): string {
+  return canonicalizeInner(value, 0, new Set<object>());
 }

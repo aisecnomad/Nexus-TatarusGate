@@ -118,6 +118,29 @@ impl Registry {
         guard: &VersionGuard,
         as_of: UnixMillis,
     ) -> Result<Self, RegistryError> {
+        let registry = Self::load_staged(envelope_bytes, roots, guard, as_of)?;
+        registry.commit(guard)?;
+        Ok(registry)
+    }
+
+    /// Loads and verifies a signed Registry against `guard` without advancing
+    /// the persisted version guard.
+    ///
+    /// Call [`Self::commit`] once all accompanying trust material (such as
+    /// working certificates, policy schema, and adapter bindings) has also
+    /// verified, so a failed reload cannot leave the guard ahead of the live
+    /// Registry.
+    ///
+    /// # Errors
+    /// Returns [`RegistryError`] for any signature, canonicality, schema, or
+    /// rollback check failure.
+    #[cfg(unix)]
+    pub fn load_staged(
+        envelope_bytes: &[u8],
+        roots: &TrustRoots,
+        guard: &VersionGuard,
+        as_of: UnixMillis,
+    ) -> Result<Self, RegistryError> {
         let envelope: Envelope = parse_as(envelope_bytes, &ENVELOPE_LIMITS)?;
         let (file, statement): (RegistryFile, VerifiedStatement) = verify_and_parse(
             &envelope,
@@ -157,7 +180,7 @@ impl Registry {
         }
 
         let digest = statement.payload_digest();
-        guard.accept(VERSION_KIND, VERSION_SCOPE, file.version, &digest)?;
+        guard.check(VERSION_KIND, VERSION_SCOPE, file.version, &digest)?;
 
         Ok(Self {
             file,
@@ -165,6 +188,17 @@ impl Registry {
             digest,
             signers: statement.signers().to_vec(),
         })
+    }
+
+    /// Commits a previously staged Registry's version and digest to `guard`.
+    ///
+    /// # Errors
+    /// Returns [`RegistryError::Version`] if the guard refuses or cannot
+    /// persist the version.
+    #[cfg(unix)]
+    pub fn commit(&self, guard: &VersionGuard) -> Result<(), RegistryError> {
+        guard.accept(VERSION_KIND, VERSION_SCOPE, self.file.version, &self.digest)?;
+        Ok(())
     }
 
     /// The version of the file. It only rises.

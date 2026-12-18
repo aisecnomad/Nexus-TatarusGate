@@ -27,10 +27,8 @@ export FIXTURE_NAMESPACE=engineering
 export FIXTURE_SERVICE_IMAGE="ghcr.io/aisecnomad/tatarusgate@$(cat /path/to/the/service.oci.digest)"
 export FIXTURE_CLIENT_IMAGE_SHA256="$(cat /path/to/the/verified-client-manifest-sha256)"
 cargo run --locked -p tatarus-extproc-server --example commission_fixture -- generate
-cat "$FIXTURE_OUTPUT/trust-root-sha256.txt" "$FIXTURE_OUTPUT/wal-pins.json"
+cat "$FIXTURE_OUTPUT/trust-root-sha256.txt"
 ```
-
-For this disposable read only, set `adapterMode: evaluation` and copy `accessVersion` and `accessSha256` from `wal-pins.json` under `wal`. The automated runner supplies these values and waits for processor readiness.
 
 The fixture writes files under `inputs/configs/<role>` and `inputs/secrets/<role>`. The chart consumes these as release-named ConfigMaps and Secrets according to its installation guide. Stage ordinary public resources only after checking the root pin. Stage sensitive files as Secrets. The read route is `records-v1`, issuer is `https://tokens.dev.example`, resource is `https://records.internal/mcp` and revocation cluster is `local-drill`. Use the chart's role-specific workload names and port 8443, and the Kubernetes DNS suffix `svc.cluster.local`. The application audience and SVID names are fixed in the signed fixture.
 

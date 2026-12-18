@@ -1,65 +1,68 @@
-# Supply the Linux amd64 pre-release image by repository and manifest digest.
-image:
-  repository: ""
-  digest: ""
-  pullSecret: ""
-
-# Stock Envoy v1.40.2 linux/amd64. The Python init image uses the same
-# index digest as the repository's isolated pilot. Mirror by digest only.
-envoyRepository: docker.io/envoyproxy/envoy
-initRepository: docker.io/library/python
-
-# References only. The signed inputs and private keys are provisioned
-# separately. Rotate the signed inputs, token and WAL identities by changing this suffix.
-inputsRevision: v1
-gateway:
-  # Disable while bootstrapping the WAL and obtaining current working keys.
-  enabled: true
-  # Opt in to this isolated evaluation profile before enabling the gateway.
-  evaluationAdapters: false
-  # Rotate independently of the Token Service and signed inputs.
-  workingRevision: w1
-  # New gateway identities may be necessary when replacing Pods. Rotate
-  # the shared egress certificate at both processor and Envoy together.
-  identityRevision: v1
-trustRootsSha256: ""
-trustDomain: ""
-cluster: ""
-issuer: ""
-resource: ""
+# Supply the independently verified service image from your build.
+images:
+  services: registry.invalid/tatarusgate/services@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  envoy: docker.io/envoyproxy/envoy@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded
+imagePullPolicy: IfNotPresent
+trustDomain: tatarus.example
+trustRootsSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+issuer: https://tokens.tatarus.example
+resource: https://records.tatarus.example/mcp
 route: records-v1
-clusterDomain: cluster.local
-
-# Each external peer must use this ServiceAccount and carry the matching
-# tatarusgate.io/peer Pod label in its own trusted namespace.
-agent:
-  namespace: ""
-  serviceAccount: ""
-# Optional external reconciliation reader. Grant its identity in wal-access.json.
-auditor: {}
-edge:
-  namespace: ""
-  serviceAccount: ""
-revocation:
-  namespace: ""
-  serviceAccount: ""
-  service: ""
-  port: 7100
-# Optional TLS PostgreSQL primary for proof replay. With no writer configured
-# proof-required calls are refused. See README for exact network constraints.
-replay: {}
-
-# Explicit install-only initialization. Never enable this for recovery.
-bootstrap: false
+revocationCluster: pilot
+identities:
+  agent: spiffe://tatarus.example/ns/agents/sa/agent
+  gateway: spiffe://tatarus.example/ns/gateway/sa/envoy
+  processor: spiffe://tatarus.example/ns/gateway/sa/processor
+  envoyClient: spiffe://tatarus.example/ns/gateway/sa/envoy-client
+  connector: spiffe://tatarus.example/ns/records/sa/connector
+  tokenService: spiffe://tatarus.example/ns/identity/sa/token-service
+  revocation: spiffe://tatarus.example/ns/identity/sa/revocation
+  wal:
+    - spiffe://tatarus.example/ns/audit/sa/wal-0
+    - spiffe://tatarus.example/ns/audit/sa/wal-1
+    - spiffe://tatarus.example/ns/audit/sa/wal-2
+# Names default to <release>-<role>-identity and <release>-<role>-config.
+identitySecrets: {}
+configMaps: {}
+backendCredentialSecret: ""
+backendSeedConfigMap: ""
+bootstrap:
+  backend: false
+  revocation: false
+  # Exclusive Unix-millisecond deadline required whenever backend or revocation
+  # bootstrap is true. Prevents re-seeding an empty state after PVC loss.
+  notAfter: null
 storage:
-  # Uses existing claims if create is false. Names are listed in README.
-  create: true
-  storageClass: ""
-  size: 4Gi
-  accessMode: ReadWriteOncePod
+  size: 1Gi
+  # Empty selects the cluster's default StorageClass.
+  className: ""
 wal:
-  requireDistinctNodes: true
-  # Pin the signed WAL access payload reported by tatarus-wald check-config.
-  # Quote the decimal version to preserve the entire uint64 range.
-  accessVersion: ""
-  accessSha256: ""
+  # Three eligible nodes are required. Set tolerations explicitly for a test rig.
+  tolerations: []
+resources:
+  requests: {cpu: 25m, memory: 48Mi}
+  limits: {cpu: "1", memory: 256Mi}
+# No workload can enter the gateway until both selectors are explicitly set.
+# Set selector maps of namespace and pod LABELS; both must match.
+client:
+  namespaceLabels: {}
+  podLabels: {}
+# Set both maps to let enrolled edge initiators connect to the Token Service.
+tokenEntry:
+  namespaceLabels: {}
+  podLabels: {}
+# Optional existing PVC by workload suffix (connector holds only backend state).
+existingClaims: {}
+tokenKeyStoreSecret: ""
+# Change to trigger a rolling replacement after an operator updates staged inputs.
+inputRevision: ""
+# Certificate Envoy presents to the connector. Not the processor server key.
+envoyClientSecret: ""
+# Signed WAL access document version and SHA-256 acknowledged by the three WAL replicas.
+walAccess:
+  version: 1
+  sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+# File name in the processor ConfigMap that arms OPA, OpenFGA, receipt spool and Vault.
+# When empty, evaluationAdapters must be explicitly set to true for isolated evaluation.
+securityAdaptersConfig: ""
+evaluationAdapters: false

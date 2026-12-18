@@ -16,7 +16,6 @@ use std::time::Duration;
 use tatarus_core::{BackendName, Clock, OperationId, Reason, Sha256Digest, Subject, UnixMillis};
 use tatarus_crypto::{HmacKey, Secret, constant_time_eq, hmac_sha256_fields};
 use tatarus_dispatch_record::MAX_CALL_WINDOW_CEILING;
-#[cfg(test)]
 use tatarus_pep::PortFailure;
 use tatarus_revocation_state::revocation::Selector;
 use tatarus_vault::{DelegationTokenProof, ReleaseProof};
@@ -87,7 +86,6 @@ pub(crate) fn admission_reason(fault: ReleaseFault) -> Reason {
 /// A revoked subject is a refusal (`Malformed`, which the exchange reports as
 /// 403). An expired proof is a deadline. A used proof, a revocation outage, a
 /// poisoned lock, a full table, or a missing nonce is unavailable.
-#[cfg(test)]
 #[must_use]
 pub(crate) fn exchange_failure(fault: ReleaseFault) -> PortFailure {
     match fault {
@@ -997,5 +995,57 @@ mod tests {
             authority.authorize(grant()).expect_err("revoked"),
             ReleaseFault::Revoked
         );
+    }
+
+    #[test]
+    fn verify_release_rechecks_tombstone_inserted_during_oracle_call() {
+        let clock = Arc::new(tatarus_core::ManualClock::new(SystemClock.now()));
+        let authority = Arc::new(
+            GatewayReleaseAuthority::new(clock.clone(), "acme", [grant().backend]).unwrap(),
+        );
+        let auth_in_oracle = Arc::clone(&authority);
+        let op = grant().operation;
+        let oracle_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_in_oracle = Arc::clone(&oracle_calls);
+        authority
+            .set_oracle(move |_, _| {
+                // On the second oracle invocation (inside `verify_release`),
+                // insert a local tombstone while the grant lock is released.
+                if calls_in_oracle.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    auth_in_oracle.revoke(&op).unwrap();
+                }
+                Ok(false)
+            })
+            .unwrap();
+        let g = grant();
+        let token = authority.authorize(g.clone()).unwrap();
+        assert_eq!(
+            authority
+                .verify_release(&token, context(&g), clock.now())
+                .unwrap_err(),
+            ReleaseFault::Revoked,
+            "tombstone inserted while oracle runs must block release"
+        );
+    }
+
+    #[test]
+    fn tombstone_table_enforces_max_grants_cap_and_allows_idempotent_re_revoke() {
+        let clock = Arc::new(tatarus_core::ManualClock::new(SystemClock.now()));
+        let authority =
+            GatewayReleaseAuthority::new(clock.clone(), "acme", [grant().backend]).unwrap();
+        let mut first_op = None;
+        for i in 0..MAX_GRANTS {
+            let op = OperationId::parse(&format!("op-00000000-0000-4000-8000-{i:012x}")).unwrap();
+            if first_op.is_none() {
+                first_op = Some(op.clone());
+            }
+            authority.revoke(&op).unwrap();
+        }
+        // Re-revoking an already-tombstoned operation succeeds.
+        authority.revoke(first_op.as_ref().unwrap()).unwrap();
+        // A distinct (MAX_GRANTS + 1)-th operation fails closed with Saturated.
+        let overflow =
+            OperationId::parse(&format!("op-00000000-0000-4000-8000-{MAX_GRANTS:012x}")).unwrap();
+        assert_eq!(authority.revoke(&overflow), Err(ReleaseFault::Saturated));
     }
 }

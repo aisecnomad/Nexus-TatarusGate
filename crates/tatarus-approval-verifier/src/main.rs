@@ -796,18 +796,22 @@ const fn o_nonblock() -> i32 {
 
 #[cfg(unix)]
 fn current_euid() -> Result<u32> {
-    if let Ok(meta) = fs::metadata("/proc/self") {
-        return Ok(meta.uid());
+    if tokio::runtime::Handle::try_current().is_ok()
+        && let Ok(cred) = tatarus_net::PeerCredPolicy::current_process()
+    {
+        return Ok(cred.uid);
     }
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return Ok(tatarus_net::PeerCredPolicy::current_process()?.uid);
-    }
-    let rt = tokio::runtime::Builder::new_current_thread()
+    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()
-        .context("build runtime for peer credentials")?;
-    let _guard = rt.enter();
-    Ok(tatarus_net::PeerCredPolicy::current_process()?.uid)
+    {
+        let _guard = rt.enter();
+        if let Ok(cred) = tatarus_net::PeerCredPolicy::current_process() {
+            return Ok(cred.uid);
+        }
+    }
+    let meta = fs::metadata("/proc/self").context("determine process euid")?;
+    Ok(meta.uid())
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>> {

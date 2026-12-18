@@ -1576,6 +1576,24 @@ impl AuditLedger {
             });
         }
 
+        if matches!(mode, KeyUsageMode::HistoricalStream { .. })
+            && let Some(last) = state.receipts.last()
+            && let (Some(prev_kid), Some(curr_kid)) = (last.writer.key_id(), parsed.writer.key_id())
+            && prev_kid != curr_kid
+            && let (Some(prev_entry), Some(curr_entry)) = (
+                state.chains_by_kid.get(prev_kid),
+                state.chains_by_kid.get(curr_kid),
+            )
+            && curr_entry
+                .retired_at
+                .is_some_and(|retired| retired <= prev_entry.activated_at)
+        {
+            return Err(LedgerError::InvalidSignature(
+                "historical receipt cannot revert to a key retired before the previous receipt's key"
+                    .to_owned(),
+            ));
+        }
+
         // Checkpoints have nondecreasing sizes. Equal sizes commit to the same
         // root and link hash, so a delayed receipt needs only one matching record.
         let checkpoint = state.checkpoints.last().and_then(|last| {
@@ -1705,10 +1723,15 @@ impl AuditLedger {
             .get(&instance)
             .ok_or_else(|| LedgerError::UnenrolledNode(instance.node_id.clone()))?;
 
+        if matches!(
+            mode,
+            KeyUsageMode::LiveActiveOnly | KeyUsageMode::HistoricalStream { .. }
+        ) && state.stream_state == NodeStreamState::FlushedClosed
+        {
+            return Err(LedgerError::StreamClosed(instance.node_id.clone()));
+        }
+
         if matches!(mode, KeyUsageMode::LiveActiveOnly) {
-            if state.stream_state == NodeStreamState::FlushedClosed {
-                return Err(LedgerError::StreamClosed(instance.node_id.clone()));
-            }
             if only_sig.keyid != state.active_key_id {
                 return Err(LedgerError::InvalidSignature(
                     "receipt keyid does not match replica's active enrolled audit key".to_owned(),

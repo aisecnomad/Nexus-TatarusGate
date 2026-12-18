@@ -14,10 +14,11 @@ import subprocess
 
 PATHS = (
     ".github/workflows/engineering-distribution.yml",
-    ".github/workflows/deployment-rehearsal.yml",
     ".github/workflows/verified-ci.yml",
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE", ".cargo",
-    "crates", "packaging", "charts", "tools/ci", "tools/traceability", "tools/helm",
+    ".trivyignore", "trivy.yaml",
+    "crates", "packaging", "deploy/distribution", "deploy/helm/tatarusgate", "deploy/rehearsal",
+    "tools/ci", "tools/traceability", "tools/helm",
     "examples/release-1a", "examples/envoy-baseline/main.go",
 )
 SHA = re.compile(r"[0-9a-f]{40}")
