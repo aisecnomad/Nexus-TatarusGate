@@ -314,6 +314,26 @@ fn check_time_window(
     Ok((UnixMillis::from_secs(iat), UnixMillis::from_secs(exp)))
 }
 
+fn check_auth_time(
+    raw: Option<i64>,
+    issued_at: UnixMillis,
+    now: UnixMillis,
+) -> Result<Option<UnixMillis>, FederationError> {
+    let Some(secs) = raw else {
+        return Ok(None);
+    };
+    let now_s = now.as_secs();
+    let iat_s = issued_at.as_secs();
+    if secs <= 0
+        || secs.checked_mul(1000).is_none()
+        || secs > now_s.saturating_add(MAX_CLOCK_SKEW_SECS)
+        || secs > iat_s.saturating_add(MAX_CLOCK_SKEW_SECS)
+    {
+        return Err(FederationError::TimeWindow);
+    }
+    Ok(Some(UnixMillis::from_secs(secs)))
+}
+
 fn parse_scope_str(raw: Option<&str>) -> Result<BTreeSet<ScopeName>, FederationError> {
     let mut set = BTreeSet::new();
     let Some(text) = raw else {
@@ -524,6 +544,7 @@ struct EntraClaims {
     jti: Option<String>,
     #[serde(default)]
     roles: Vec<String>,
+    auth_time: Option<i64>,
     iat: i64,
     nbf: Option<i64>,
     exp: i64,
@@ -606,9 +627,13 @@ impl EntraAdapter {
         let (issued_at, expires_at) = check_time_window(claims.iat, claims.nbf, claims.exp, now)?;
         let subject = claims.sub.clone();
         let is_app_token = claims.idtyp.as_deref() == Some("app");
-        let (principal, scopes, session_id) = match expected_flow {
+        let (principal, scopes, session_id, auth_time) = match expected_flow {
             AuthFlow::TwoLegged => {
-                if !is_app_token || claims.sid.is_some() || claims.scp.is_some() {
+                if !is_app_token
+                    || claims.sid.is_some()
+                    || claims.scp.is_some()
+                    || claims.auth_time.is_some()
+                {
                     return Err(FederationError::FlowMismatch);
                 }
                 let oid = claims
@@ -619,6 +644,7 @@ impl EntraAdapter {
                 (
                     format!("entra:app:{}:{oid}", self.config.tenant_id),
                     scopes,
+                    None,
                     None,
                 )
             }
@@ -631,6 +657,7 @@ impl EntraAdapter {
                 {
                     return Err(FederationError::FlowMismatch);
                 }
+                let auth_time = check_auth_time(claims.auth_time, issued_at, now)?;
                 let sid = claims
                     .sid
                     .filter(|s| is_clean_identifier(s))
@@ -649,6 +676,7 @@ impl EntraAdapter {
                     format!("entra:user:{}:{principal}", self.config.tenant_id),
                     scopes,
                     Some(sid),
+                    auth_time,
                 )
             }
         };
@@ -671,6 +699,7 @@ impl EntraAdapter {
             principal,
             subject,
             issued_at,
+            auth_time,
             client_id: Some(azp),
             session_id,
             expires_at,
@@ -716,6 +745,7 @@ struct OktaClaims {
     jti: Option<String>,
     #[serde(default)]
     scp: Vec<String>,
+    auth_time: Option<i64>,
     iat: i64,
     nbf: Option<i64>,
     exp: i64,
@@ -792,17 +822,18 @@ impl OktaAdapter {
         let scopes = parse_scope_list(&claims.scp)?;
         let is_client_creds =
             claims.uid.is_none() && claims.sub == claims.cid && claims.sid.is_none();
-        let (principal, session_id) = match expected_flow {
+        let (principal, session_id, auth_time) = match expected_flow {
             AuthFlow::TwoLegged => {
-                if !is_client_creds {
+                if !is_client_creds || claims.auth_time.is_some() {
                     return Err(FederationError::FlowMismatch);
                 }
-                (format!("okta:client:{}", claims.cid), None)
+                (format!("okta:client:{}", claims.cid), None, None)
             }
             AuthFlow::ThreeLegged => {
                 if is_client_creds {
                     return Err(FederationError::FlowMismatch);
                 }
+                let auth_time = check_auth_time(claims.auth_time, issued_at, now)?;
                 let uid = claims
                     .uid
                     .filter(|s| is_clean_segment(s))
@@ -811,7 +842,7 @@ impl OktaAdapter {
                     .sid
                     .filter(|s| is_clean_identifier(s))
                     .ok_or(FederationError::MissingClaim)?;
-                (format!("okta:user:{uid}"), Some(sid))
+                (format!("okta:user:{uid}"), Some(sid), auth_time)
             }
         };
         let replay_key = JtiReplayGuard::compute_key(
@@ -833,6 +864,7 @@ impl OktaAdapter {
             principal,
             subject,
             issued_at,
+            auth_time,
             client_id: Some(claims.cid),
             session_id,
             expires_at,
@@ -1005,7 +1037,7 @@ impl KeycloakAdapter {
                 .is_some_and(|u| u != expected_sa_username)
             || grant.is_some_and(|g| g != "client_credentials");
 
-        let (principal, session_id) = match expected_flow {
+        let (principal, session_id, auth_time) = match expected_flow {
             AuthFlow::TwoLegged => {
                 if !in_two_legged || has_user_claims {
                     return Err(FederationError::FlowMismatch);
@@ -1013,19 +1045,28 @@ impl KeycloakAdapter {
                 if in_three_legged && !has_sa_marker {
                     return Err(FederationError::FlowMismatch);
                 }
-                (format!("keycloak:sa:{}:{}", claims.azp, claims.sub), None)
+                (
+                    format!("keycloak:sa:{}:{}", claims.azp, claims.sub),
+                    None,
+                    None,
+                )
             }
             AuthFlow::ThreeLegged => {
                 if !in_three_legged || has_sa_marker {
                     return Err(FederationError::FlowMismatch);
                 }
+                let auth_time = check_auth_time(claims.auth_time, issued_at, now)?;
                 let Some(sid) = claims.sid else {
                     return Err(FederationError::FlowMismatch);
                 };
                 if !is_clean_identifier(&sid) {
                     return Err(FederationError::MissingClaim);
                 }
-                (format!("keycloak:user:{}", claims.sub), Some(sid))
+                (
+                    format!("keycloak:user:{}", claims.sub),
+                    Some(sid),
+                    auth_time,
+                )
             }
         };
         let replay_key = JtiReplayGuard::compute_key(
@@ -1047,6 +1088,7 @@ impl KeycloakAdapter {
             principal,
             subject,
             issued_at,
+            auth_time,
             client_id: Some(claims.azp),
             session_id,
             expires_at,
@@ -1206,6 +1248,7 @@ impl AwsStsAdapter {
             subject: claims.arn.clone(),
             principal: claims.arn,
             issued_at,
+            auth_time: None,
             client_id: Some(role_owned),
             session_id: None,
             expires_at,
@@ -1352,6 +1395,7 @@ impl GcpStsAdapter {
             subject: claims.sub.clone(),
             principal: claims.sub,
             issued_at,
+            auth_time: None,
             client_id: claims.email,
             session_id: None,
             expires_at,

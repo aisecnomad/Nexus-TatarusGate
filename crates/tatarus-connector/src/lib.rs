@@ -51,7 +51,9 @@ mod record;
 pub mod tools;
 pub mod uds;
 
-pub use auth::{AuthFailure, Authorized, Authorizer, DecisionVersions, TokenTrust};
+pub use auth::{
+    AuthFailure, Authorized, Authorizer, DecisionVersions, TokenTrust, TrustReloadError,
+};
 pub use backend::{
     BackendError, BackendFuture, BackendPort, CommitEvidence, JournalEntry, MemoryBackend,
     WriteContext,

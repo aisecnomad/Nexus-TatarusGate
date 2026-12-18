@@ -53,3 +53,41 @@ class HookTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ProtocolError):
                 await hooks.handle(json.dumps(event).encode())
             self.assertEqual(len(daemon.messages), 3)
+
+    async def test_gemini_correlates_reordered_keys_and_enforces_200_call_cap(self):
+        async with Daemon() as daemon:
+            hooks = await CodingHooks.register(
+                daemon.client, dialect="gemini_cli", txn="tree", session_id="managed"
+            )
+            # Reordered keys in AfterTool must still correlate via canonical sort_keys=True.
+            start = b'{"session_id":"managed","hook_event_name":"BeforeTool","tool_name":"notes","tool_input":{"b":2,"a":{"y":1,"x":0}}}'
+            end = b'{"session_id":"managed","hook_event_name":"AfterTool","tool_name":"notes","tool_input":{"a":{"x":0,"y":1},"b":2},"tool_response":"ok"}'
+            self.assertEqual(await hooks.handle(start), {})
+            self.assertEqual(await hooks.handle(end), {})
+
+            # Remaining 199 calls succeed; the 201st BeforeTool must be refused.
+            for idx in range(199):
+                b_ev = json.dumps({
+                    "session_id": "managed",
+                    "hook_event_name": "BeforeTool",
+                    "tool_name": "notes",
+                    "tool_input": {"i": idx},
+                }).encode()
+                a_ev = json.dumps({
+                    "session_id": "managed",
+                    "hook_event_name": "AfterTool",
+                    "tool_name": "notes",
+                    "tool_input": {"i": idx},
+                    "tool_response": "ok",
+                }).encode()
+                await hooks.handle(b_ev)
+                await hooks.handle(a_ev)
+
+            over = json.dumps({
+                "session_id": "managed",
+                "hook_event_name": "BeforeTool",
+                "tool_name": "notes",
+                "tool_input": {"i": 200},
+            }).encode()
+            with self.assertRaisesRegex(ProtocolError, "session_call_limit"):
+                await hooks.handle(over)

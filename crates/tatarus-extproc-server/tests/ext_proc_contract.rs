@@ -640,3 +640,60 @@ async fn a_response_trailer_envoy_keeps_after_the_release_withholds_the_response
     assert!(!sorted.outcomes[0].statement().response_withheld);
     harness.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_request_headers_frame_on_one_grpc_stream_is_rejected() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let first_tag = admit(&harness, &mut envoy).await;
+    let second_tag = admit(&harness, &mut envoy).await;
+
+    // Complete a full request + response cycle on one stream (`waiting` and `sent`
+    // both become `None`), then try to reuse the same gRPC stream for a second
+    // `RequestHeaders`: `self.started` must refuse it with an immediate 400 and
+    // close the stream without touching the second admitted call's engine path.
+    let mut stream = forward(&mut envoy, &first_tag).await;
+    stream.send(&response_headers("200")).await;
+    response_continued(stream.next().await.unwrap());
+    stream.send(&response_body(BACKEND_BODY)).await;
+    released(stream.next().await.unwrap(), BACKEND_BODY);
+
+    stream.send(&request_headers(&second_tag, "/mcp")).await;
+    assert_eq!(immediate_status(&stream.next().await.unwrap()), 403);
+    assert_eq!(stream.finish().await, 0);
+    assert_eq!(
+        harness.gateway.seen().bodies.len(),
+        1,
+        "the second call on the reused stream never reached the Engine"
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate_8_response_body_replacement_removes_transfer_encoding() {
+    let harness = Harness::start(Script::default()).await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&harness, &mut envoy).await;
+    let mut stream = forward(&mut envoy, &tag).await;
+
+    stream.send(&response_headers("200")).await;
+    response_continued(stream.next().await.unwrap());
+    stream.send(&response_body(BACKEND_BODY)).await;
+    let reply = stream.next().await.unwrap();
+    let Some(EnvoyResponse::ResponseBody(resp)) = reply.response else {
+        panic!("expected ResponseBody reply, got {reply:?}");
+    };
+    let common = resp.response.unwrap();
+    let header_mutation = common
+        .header_mutation
+        .expect("response body replacement mutates framing headers");
+    assert!(
+        header_mutation
+            .remove_headers
+            .iter()
+            .any(|h| h == "transfer-encoding"),
+        "replace_body must strip transfer-encoding alongside setting content-length"
+    );
+    assert_eq!(stream.finish().await, 0);
+    harness.stop().await;
+}

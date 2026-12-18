@@ -47,28 +47,86 @@ export interface ApprovalSubjectV2 {
 }
 
 const PREFIXED_SHA256_RE = /^sha256:[0-9a-f]{64}$/;
+const BACKEND_NAME_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+const TXN_ID_RE = /^del-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const SCOPE_NAME_RE = /^[a-z0-9][a-z0-9:._-]{0,63}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const WHITESPACE_OR_CONTROL_RE = /[\s\x00-\x1f\x7f]/;
 
 /** Converts an `ApprovalSubjectV2` into the exact canonical JSON object hashed by `H`. */
 export function approvalSubjectV2ToJson(subject: ApprovalSubjectV2): Record<string, Json> {
   if (subject.schema !== undefined && subject.schema !== APPROVAL_SUBJECT_V2_SCHEMA) {
     throw new Error(`unexpected approval subject schema: ${subject.schema}`);
   }
-  if (subject.actor_chain.length === 0 || subject.actor_chain.length > 32) {
+  if (typeof subject.backend !== "string" || !BACKEND_NAME_RE.test(subject.backend)) {
+    throw new Error("backend must be a valid RFC 1123 lowercase label");
+  }
+  if (
+    typeof subject.tool !== "string" ||
+    subject.tool.length === 0 ||
+    Buffer.byteLength(subject.tool, "utf8") > 128 ||
+    WHITESPACE_OR_CONTROL_RE.test(subject.tool)
+  ) {
+    throw new Error("tool must be 1..=128 bytes without whitespace or control characters");
+  }
+  if (
+    typeof subject.target !== "string" ||
+    subject.target.length === 0 ||
+    Buffer.byteLength(subject.target, "utf8") > 2048 ||
+    WHITESPACE_OR_CONTROL_RE.test(subject.target)
+  ) {
+    throw new Error("target must be 1..=2048 bytes without whitespace or control characters");
+  }
+  if (
+    typeof subject.sub !== "string" ||
+    subject.sub.length === 0 ||
+    Buffer.byteLength(subject.sub, "utf8") > 256 ||
+    WHITESPACE_OR_CONTROL_RE.test(subject.sub)
+  ) {
+    throw new Error("sub must be 1..=256 bytes without whitespace or control characters");
+  }
+  if (typeof subject.txn !== "string" || !TXN_ID_RE.test(subject.txn)) {
+    throw new Error("txn must be del-<lowercase-uuid>");
+  }
+  if (!Array.isArray(subject.actor_chain) || subject.actor_chain.length === 0 || subject.actor_chain.length > 32) {
     throw new Error("actor_chain must contain 1..=32 entries");
   }
-  if (subject.holding_rules.length === 0 || subject.holding_rules.length > 32) {
+  for (const actor of subject.actor_chain) {
+    if (
+      typeof actor !== "string" ||
+      !actor.startsWith("spiffe://") ||
+      Buffer.byteLength(actor, "utf8") > 2048 ||
+      WHITESPACE_OR_CONTROL_RE.test(actor)
+    ) {
+      throw new Error(`invalid actor_chain SPIFFE ID: ${String(actor)}`);
+    }
+  }
+  if (!Array.isArray(subject.holding_rules) || subject.holding_rules.length === 0 || subject.holding_rules.length > 32) {
     throw new Error("holding_rules must contain 1..=32 entries");
+  }
+  for (const rule of subject.holding_rules) {
+    if (
+      typeof rule !== "string" ||
+      rule.length === 0 ||
+      Buffer.byteLength(rule, "utf8") > 256 ||
+      WHITESPACE_OR_CONTROL_RE.test(rule)
+    ) {
+      throw new Error(`invalid holding_rule: ${String(rule)}`);
+    }
   }
   if (!Array.isArray(subject.scopes) || subject.scopes.length === 0 || subject.scopes.length > 32) {
     throw new Error("scopes must contain 1..=32 entries");
   }
   for (const scope of subject.scopes) {
-    if (!/^[a-z0-9][a-z0-9:._-]{0,63}$/.test(scope)) {
-      throw new Error(`invalid scope name: ${scope}`);
+    if (typeof scope !== "string" || !SCOPE_NAME_RE.test(scope)) {
+      throw new Error(`invalid scope name: ${String(scope)}`);
     }
   }
-  if (!Number.isSafeInteger(subject.expires_at_ms) || subject.expires_at_ms <= 0) {
+  if (
+    !Number.isSafeInteger(subject.expires_at_ms) ||
+    Object.is(subject.expires_at_ms, -0) ||
+    subject.expires_at_ms <= 0
+  ) {
     throw new Error("expires_at_ms must be a positive safe integer");
   }
   if (
@@ -78,13 +136,19 @@ export function approvalSubjectV2ToJson(subject: ApprovalSubjectV2): Record<stri
   ) {
     throw new Error("arguments must be a JSON object");
   }
-  if (!PREFIXED_SHA256_RE.test(subject.tool_pin)) {
+  if (typeof subject.tool_pin !== "string" || !PREFIXED_SHA256_RE.test(subject.tool_pin)) {
     throw new Error("tool_pin must be sha256:<64 lowercase hex>");
   }
-  if (!subject.ticket_nonce || CONTROL_CHAR_RE.test(subject.ticket_nonce)) {
-    throw new Error("ticket_nonce must be non-empty without control characters");
+  if (
+    typeof subject.ticket_nonce !== "string" ||
+    !subject.ticket_nonce ||
+    Buffer.byteLength(subject.ticket_nonce, "utf8") > 256 ||
+    CONTROL_CHAR_RE.test(subject.ticket_nonce)
+  ) {
+    throw new Error("ticket_nonce must be 1..=256 bytes without control characters");
   }
   if (
+    typeof subject.policy_version !== "string" ||
     !subject.policy_version ||
     Buffer.byteLength(subject.policy_version, "utf8") > 256 ||
     CONTROL_CHAR_RE.test(subject.policy_version)
@@ -93,20 +157,36 @@ export function approvalSubjectV2ToJson(subject: ApprovalSubjectV2): Record<stri
   }
   if (
     subject.idempotency_key !== null &&
-    (Buffer.byteLength(subject.idempotency_key, "utf8") > 256 ||
+    (typeof subject.idempotency_key !== "string" ||
+      subject.idempotency_key.length === 0 ||
+      Buffer.byteLength(subject.idempotency_key, "utf8") > 256 ||
       CONTROL_CHAR_RE.test(subject.idempotency_key))
   ) {
-    throw new Error("idempotency_key must be <=256 UTF-8 bytes without control characters");
+    throw new Error("idempotency_key must be null or 1..=256 UTF-8 bytes without control characters");
   }
 
+  if (
+    subject.preview === null ||
+    typeof subject.preview !== "object" ||
+    Array.isArray(subject.preview)
+  ) {
+    throw new Error("preview must be an object");
+  }
   const preview: Record<string, Json> = Object.create(null);
-  preview.mode = subject.preview.mode;
   if (subject.preview.mode === "digest") {
-    if (!PREFIXED_SHA256_RE.test(subject.preview.digest)) {
+    if (typeof subject.preview.digest !== "string" || !PREFIXED_SHA256_RE.test(subject.preview.digest)) {
       throw new Error("preview.digest must be sha256:<64 lowercase hex>");
     }
+    if (typeof subject.preview.enforced_at_commit !== "boolean") {
+      throw new Error("preview.enforced_at_commit must be boolean");
+    }
+    preview.mode = "digest";
     preview.digest = subject.preview.digest;
     preview.enforced_at_commit = subject.preview.enforced_at_commit;
+  } else if (subject.preview.mode === "not_supported" || subject.preview.mode === "not_required") {
+    preview.mode = subject.preview.mode;
+  } else {
+    throw new Error(`unexpected preview mode: ${String((subject.preview as { mode?: unknown }).mode)}`);
   }
 
   const body: Record<string, Json> = Object.create(null);

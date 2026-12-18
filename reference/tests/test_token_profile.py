@@ -236,6 +236,64 @@ class SignedTokenProfile(unittest.TestCase):
                         identity.authenticate("Bearer " + alias_token, certificate, pin["public_key_pem"])
                     self.assertEqual(refusal.exception.status, 401)
 
+    def test_header_and_payload_reject_non_canonical_base64url(self):
+        # Craft a valid ES256 token whose header or payload base64url segment
+        # has non-zero unused trailing bits, and sign THAT exact malleated
+        # signing_input so the cryptographic signature verifies — only strict
+        # canonical base64url enforcement rejects it.
+        issuer_key = ec.generate_private_key(ec.SECP256R1())
+        issuer_pem = issuer_key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        profile = json.loads(FIXTURE.read_bytes())
+        registration = profile["registration"]
+        certificate = base64.b64decode(registration["peer_certificate_der_base64"], validate=True)
+        valid = next(vector for vector in profile["vectors"] if vector["id"] == VALID_CASE)
+        header_bytes = base64.urlsafe_b64decode(valid["jws"]["protected"] + "==")
+        # Ensure header length % 3 != 0 so its base64url encoding has trailing pad bits.
+        header_obj = json.loads(header_bytes)
+        header_raw = json.dumps(header_obj, separators=(",", ":")).encode("ascii")
+        if len(header_raw) % 3 == 0:
+            header_raw = b" " + header_raw
+        claims_obj = json.loads(base64.urlsafe_b64decode(valid["jws"]["payload"] + "=="))
+        claims_raw = json.dumps(claims_obj, separators=(",", ":")).encode("ascii")
+        if len(claims_raw) % 3 == 0:
+            claims_raw = b" " + claims_raw
+
+        def flip_trailing_bit(encoded: str) -> str:
+            idx = B64URL_ALPHABET.index(encoded[-1])
+            return encoded[:-1] + B64URL_ALPHABET[idx ^ 1]
+
+        def sign_parts(h_seg: str, p_seg: str) -> str:
+            signing_input = f"{h_seg}.{p_seg}".encode("ascii")
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+            der = issuer_key.sign(signing_input, ec.ECDSA(hashes.SHA256()))
+            r, s = decode_dss_signature(der)
+            if s > P256_ORDER // 2:
+                s = P256_ORDER - s
+            raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+            return f"{h_seg}.{p_seg}.{b64url(raw_sig)}"
+
+        h_canon = b64url(header_raw)
+        p_canon = b64url(claims_raw)
+        with patch("jwt.api_jwt.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromtimestamp(profile["verify_at"], timezone.utc)
+            # Baseline canonical encoding passes.
+            identity.authenticate("Bearer " + sign_parts(h_canon, p_canon), certificate, issuer_pem)
+            # Non-canonical header or payload trailing bits must be refused with 401.
+            for label, h_seg, p_seg in (
+                ("header", flip_trailing_bit(h_canon), p_canon),
+                ("payload", h_canon, flip_trailing_bit(p_canon)),
+            ):
+                with self.subTest(segment=label):
+                    malleated = sign_parts(h_seg, p_seg)
+                    with self.assertRaises(Refusal) as refusal:
+                        identity.authenticate("Bearer " + malleated, certificate, issuer_pem)
+                    self.assertEqual(refusal.exception.status, 401)
+
     def test_delegation_token_schema_matches_wire_invariants(self):
         import re
 

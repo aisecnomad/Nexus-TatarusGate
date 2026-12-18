@@ -531,6 +531,10 @@ impl Config {
                     .any(|backend| !backend.cumulative_limits.is_empty()),
             "signed cumulative limits require replay.postgres"
         );
+        ensure!(
+            !matches!(self.replay, ReplayMode::None) || catalog.federation().is_empty(),
+            "signed federation routes require a replay store (replay.postgres or single_replica_memory)"
+        );
         Ok((roots, catalog))
     }
 

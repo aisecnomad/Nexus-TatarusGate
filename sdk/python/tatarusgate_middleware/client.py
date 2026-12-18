@@ -24,6 +24,7 @@ MAX_FRAME = 1024 * 1024
 MAX_DEPTH = 32
 MAX_NODES = 20_000
 MAX_REGISTRATION_MS = 15 * 60 * 1000
+_RESERVED_KEY = "$serde_json::private::Number"
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _SESSION = re.compile(r"[A-Za-z0-9_-]{32,128}\Z")
 
@@ -47,6 +48,8 @@ class ProtocolError(MiddlewareUnavailable):
 def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
+        if key == _RESERVED_KEY:
+            raise ProtocolError("reserved_json_key")
         if key in result:
             raise ProtocolError("duplicate_json_key")
         result[key] = value
@@ -57,7 +60,7 @@ def _bad_constant(_: str) -> None:
     raise ProtocolError("non_finite_json")
 
 
-def _validate(value: Any) -> None:
+def _validate(value: Any, *, max_depth: int = MAX_DEPTH) -> None:
     """Accept plain JSON only, without invoking user serialization methods."""
     stack = [(value, 0)]
     nodes = 0
@@ -65,15 +68,23 @@ def _validate(value: Any) -> None:
     while stack:
         current, depth = stack.pop()
         nodes += 1
-        if nodes > MAX_NODES or depth > MAX_DEPTH:
+        if nodes > MAX_NODES or depth > max_depth:
             raise ProtocolError("json_structure_limit")
         kind = type(current)
         if kind is dict:
-            if len(current) > MAX_NODES - nodes - len(stack):
+            # Charge both object keys and values against MAX_NODES to match
+            # tatarus-canon node accounting.
+            if len(current) * 2 > MAX_NODES - nodes - len(stack):
                 raise ProtocolError("json_structure_limit")
-            if any(type(key) is not str for key in current):
-                raise ProtocolError("non_string_json_key")
-            characters += sum(len(key) for key in current)
+            for key in current:
+                if type(key) is not str:
+                    raise ProtocolError("non_string_json_key")
+                if key == _RESERVED_KEY:
+                    raise ProtocolError("reserved_json_key")
+                if any(0xD800 <= ord(char) <= 0xDFFF for char in key):
+                    raise ProtocolError("invalid_unicode_scalar")
+                characters += len(key)
+            nodes += len(current)
             stack.extend((child, depth + 1) for child in current.values())
         elif kind is list:
             if len(current) > MAX_NODES - nodes - len(stack):
@@ -86,20 +97,28 @@ def _validate(value: Any) -> None:
         elif kind is float:
             if not math.isfinite(current):
                 raise ProtocolError("non_finite_json")
+            if current == 0.0 and math.copysign(1.0, current) < 0:
+                raise ProtocolError("json_negative_zero")
+            if 2**53 <= abs(current) < 1e21:
+                raise ProtocolError("json_number_precision")
         elif kind is int:
             if abs(current) > 2**53 - 1:
                 raise ProtocolError("json_integer_precision")
-        elif kind not in (str, bool, type(None)):
+        elif kind not in (bool, type(None)):
             raise ProtocolError("unsupported_json_type")
         if characters > MAX_FRAME:
             raise ProtocolError("json_size_limit")
 
 
-def _encode(value: Any) -> bytes:
-    _validate(value)
+def _encode(value: Any, *, max_depth: int = MAX_DEPTH, sort_keys: bool = False) -> bytes:
+    _validate(value, max_depth=max_depth)
     try:
         payload = json.dumps(
-            value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=sort_keys,
         ).encode("utf-8")
     except (ValueError, UnicodeError, RecursionError):
         raise ProtocolError("invalid_json") from None
@@ -108,7 +127,12 @@ def _encode(value: Any) -> bytes:
     return payload
 
 
-def decode(payload: bytes | str) -> Any:
+def _encode_canonical(value: Any, *, max_depth: int = MAX_DEPTH) -> bytes:
+    """Encode validated JSON deterministically with sorted keys for correlation."""
+    return _encode(value, max_depth=max_depth, sort_keys=True)
+
+
+def decode(payload: bytes | str, *, max_depth: int = MAX_DEPTH) -> Any:
     """Strict JSON parsing shared by the native adapters (not RFC 8785 JCS)."""
     try:
         raw = payload.encode("utf-8") if type(payload) is str else payload
@@ -119,15 +143,15 @@ def decode(payload: bytes | str) -> Any:
             object_pairs_hook=_object,
             parse_constant=_bad_constant,
         )
-        _validate(value)
+        _validate(value, max_depth=max_depth)
         return value
     except (ValueError, UnicodeError, RecursionError):
         raise ProtocolError("invalid_json") from None
 
 
-def snapshot(value: Any) -> Any:
+def snapshot(value: Any, *, max_depth: int = MAX_DEPTH) -> Any:
     """Detach all mutable JSON values before waiting for a decision."""
-    return decode(_encode(value))
+    return decode(_encode(value, max_depth=max_depth), max_depth=max_depth)
 
 
 def _text(value: Any, maximum: int = 256) -> bool:
@@ -315,11 +339,11 @@ class EngineSession:
         """
         if kind not in ("tool", "model", "memory") or not _text(name):
             raise ValueError("invalid_operation")
-        captured = snapshot(arguments)
+        captured = snapshot(arguments, max_depth=MAX_DEPTH - 1)
         call = {"call_id": uuid.uuid4().hex, "kind": kind, "name": name}
         await self._check({**call, "phase": "before", "input": captured})
         # No external reference to captured survives the pre-check. Only execute
         # obtains it, after the Engine has allowed this invocation.
-        result = snapshot(await execute(captured))
+        result = snapshot(await execute(captured), max_depth=MAX_DEPTH - 1)
         await self._check({**call, "phase": "after", "output": result})
         return result

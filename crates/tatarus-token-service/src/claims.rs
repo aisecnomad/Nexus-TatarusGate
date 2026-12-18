@@ -251,6 +251,7 @@ pub struct OAuthResourceServer {
     resource_uri: ResourceUri,
     expected_issuer: ResourceUri,
     token_service_spiffe: SpiffeId,
+    resource_spiffe: Option<SpiffeId>,
     forwarding_gateways: BTreeSet<SpiffeId>,
 }
 
@@ -267,17 +268,30 @@ impl OAuthResourceServer {
             resource_uri,
             expected_issuer,
             token_service_spiffe,
+            resource_spiffe: None,
             forwarding_gateways: BTreeSet::new(),
         }
     }
 
-    /// Authorizes the forwarding gateway identities listed in `catalog` (`ADR 0006`).
+    /// Authorizes the forwarding gateway identities listed in `catalog` (`ADR 0006`) and pins
+    /// the workload [`SpiffeId`] owning `resource_uri` when registered in `catalog`.
     ///
-    /// A forwarding gateway in this set may present a child token ONLY when the Token Service
-    /// cryptographically bound that gateway pod's own X.509-SVID thumbprint into `claims.cnf`.
+    /// A forwarding gateway in this set may present a child token ONLY when `claims.act` is
+    /// present and the Token Service cryptographically bound that gateway pod's own X.509-SVID
+    /// thumbprint into `claims.cnf`.
     #[must_use]
     pub fn with_catalog(mut self, catalog: &SignedEntryCatalog) -> Self {
         self.forwarding_gateways = catalog.forwarding_gateways().clone();
+        self.resource_spiffe = catalog.spiffe_by_uri(&self.resource_uri).cloned();
+        self
+    }
+
+    /// Pins the workload [`SpiffeId`] owning this resource server so a self-entry root token
+    /// (`claims.act == None`) can only be presented directly by this workload itself and never
+    /// by another workload.
+    #[must_use]
+    pub fn with_resource_spiffe(mut self, spiffe_id: SpiffeId) -> Self {
+        self.resource_spiffe = Some(spiffe_id);
         self
     }
 
@@ -363,15 +377,33 @@ impl OAuthResourceServer {
             });
         }
 
-        let is_authorized_forwarder = self.forwarding_gateways.contains(peer.spiffe_id);
+        // Only exchanged tokens (`c.act.is_some()`) may be presented by an authorized forwarding
+        // gateway; a token without `act` is strictly a self-entry root token (`target == entry`).
+        let is_authorized_forwarder =
+            c.act.is_some() && self.forwarding_gateways.contains(peer.spiffe_id);
         if !is_authorized_forwarder {
-            if let Some(act) = c.act.as_ref().map(ActorChain::current)
-                && peer.spiffe_id != act
-            {
-                return Err(ResourceVerifyError::CallerActorMismatch {
-                    peer: peer.spiffe_id.clone(),
-                    token_actor: act.clone(),
-                });
+            match c.act.as_ref().map(ActorChain::current) {
+                Some(act) => {
+                    if peer.spiffe_id != act {
+                        return Err(ResourceVerifyError::CallerActorMismatch {
+                            peer: peer.spiffe_id.clone(),
+                            token_actor: act.clone(),
+                        });
+                    }
+                }
+                None => match &self.resource_spiffe {
+                    Some(expected_spiffe) => {
+                        if peer.spiffe_id != expected_spiffe {
+                            return Err(ResourceVerifyError::CallerActorMismatch {
+                                peer: peer.spiffe_id.clone(),
+                                token_actor: expected_spiffe.clone(),
+                            });
+                        }
+                    }
+                    None => {
+                        return Err(ResourceVerifyError::SenderConstraintMismatch);
+                    }
+                },
             }
             if peer.pod_uid != &c.pod_uid {
                 return Err(ResourceVerifyError::PodInstanceMismatch {

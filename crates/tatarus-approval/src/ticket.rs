@@ -165,11 +165,11 @@ impl ExclusionContext {
         if let Some(overrides) = &self.live_group_members {
             return overrides
                 .get(group)
-                .is_some_and(|members| members.contains(person));
+                .is_some_and(|members| set_contains_person_folded(members, person));
         }
         registry
             .group_members(group)
-            .is_some_and(|members| members.contains(person))
+            .is_some_and(|members| set_contains_person_folded(members, person))
     }
 
     fn is_person_revoked(&self, person: &PersonId, registry: &Registry) -> bool {
@@ -276,6 +276,7 @@ pub fn check_on_duty_availability(
                 }
             }
             Approvers::Group { rota, .. } => {
+                let mut seen_folded = BTreeSet::new();
                 let eligible_on_duty: Vec<&PersonId> = registry
                     .on_duty(rota, now)
                     .into_iter()
@@ -289,6 +290,7 @@ pub fn check_on_duty_availability(
                                 registry,
                             )
                             .is_ok()
+                            && seen_folded.insert(canonical_person_id(person))
                     })
                     .collect();
                 let needed = usize::from(hold.approver_count.get());
@@ -312,7 +314,7 @@ pub fn check_on_duty_availability(
 /// enough: two seats that only one person can fill stay unfillable however many others
 /// are on duty for a third.
 fn every_seat_gets_a_different_person(seats: &[Vec<&PersonId>]) -> bool {
-    let mut holder: BTreeMap<&PersonId, usize> = BTreeMap::new();
+    let mut holder: BTreeMap<String, usize> = BTreeMap::new();
     (0..seats.len()).all(|seat| {
         let mut tried = BTreeSet::new();
         seat_by_augmenting_path(seat, seats, &mut holder, &mut tried)
@@ -322,25 +324,26 @@ fn every_seat_gets_a_different_person(seats: &[Vec<&PersonId>]) -> bool {
 /// Seats `seat`, moving an earlier holder to another of its seat's people when that frees
 /// someone. The recursion visits each person at most once per seat placed, so it is at
 /// most as deep as the number of seats.
-fn seat_by_augmenting_path<'a>(
+fn seat_by_augmenting_path(
     seat: usize,
-    seats: &[Vec<&'a PersonId>],
-    holder: &mut BTreeMap<&'a PersonId, usize>,
-    tried: &mut BTreeSet<&'a PersonId>,
+    seats: &[Vec<&PersonId>],
+    holder: &mut BTreeMap<String, usize>,
+    tried: &mut BTreeSet<String>,
 ) -> bool {
     let Some(people) = seats.get(seat) else {
         return false;
     };
     for &person in people {
-        if !tried.insert(person) {
+        let key = canonical_person_id(person);
+        if !tried.insert(key.clone()) {
             continue;
         }
-        let free = match holder.get(person).copied() {
+        let free = match holder.get(&key).copied() {
             None => true,
             Some(other) => seat_by_augmenting_path(other, seats, holder, tried),
         };
         if free {
-            holder.insert(person, seat);
+            holder.insert(key, seat);
             return true;
         }
     }
@@ -1033,7 +1036,10 @@ impl Ticket {
             ));
         };
         if reg_approver.revoked
-            || &reg_approver.person != verified.person()
+            || !reg_approver
+                .person
+                .as_str()
+                .eq_ignore_ascii_case(verified.person().as_str())
             || &reg_cred.public_key.key_id() != verified.key_id()
         {
             return Err(ApprovalError::NotEligible(
@@ -1072,10 +1078,10 @@ impl Ticket {
         };
         if self.distinct_person_across_rules
             && competes_across_rules
-            && self
-                .approvals_by_rule
-                .values()
-                .any(|m| m.contains_key(verified.person()))
+            && self.approvals_by_rule.values().any(|m| {
+                m.keys()
+                    .any(|existing| canonical_person_id(existing) == verified_person_folded)
+            })
         {
             return Err(ApprovalError::DuplicateApproverAcrossRules);
         }
@@ -1485,7 +1491,10 @@ fn credential_still_binds(registry: &Registry, rec: &RecordedApproval) -> bool {
         .approver_by_credential_id(&rec.credential_id)
         .is_some_and(|(approver, credential)| {
             !approver.revoked
-                && approver.person == rec.person
+                && approver
+                    .person
+                    .as_str()
+                    .eq_ignore_ascii_case(rec.person.as_str())
                 && credential.public_key.key_id() == rec.key_id
         })
 }

@@ -742,20 +742,6 @@ impl TokenService {
         }
     }
 
-    fn enforce_pod_state_isolation(
-        &mut self,
-        agent_spiffe: &SpiffeId,
-        pod_uid: &PodUid,
-        isolation: StateIsolation,
-        txn: &Txn,
-        sub: &Subject,
-    ) -> Result<(), MintError> {
-        if let Some((key, state)) = self.pod_binding(agent_spiffe, pod_uid, isolation, txn, sub)? {
-            self.bind_pod(key, state);
-        }
-        Ok(())
-    }
-
     fn bind_pod(&mut self, key: (SpiffeId, PodUid), state: PodBindingState) {
         self.note_pod_binding(PodBindingChange::Bound(PodBindingRecord::of(&key, &state)));
         self.pod_isolation.insert(key, state);

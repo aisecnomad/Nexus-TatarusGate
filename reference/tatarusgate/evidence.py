@@ -121,8 +121,113 @@ def read_anchor(anchor_path, public_key):
     if not isinstance(sig_b64, str):
         raise ValueError("invalid evidence anchor signature")
     sig = base64.b64decode(sig_b64, validate=True)
+    if len(sig) != 64:
+        raise ValueError("invalid evidence anchor signature")
+    if base64.b64encode(sig).decode("ascii") != sig_b64:
+        raise ValueError("non-canonical evidence anchor signature")
     public_key.verify(sig, ANCHOR_DOMAIN + rfc8785.dumps(payload))
     return payload
+
+
+def _sync_anchor_locked(db_path, key, target):
+    prev = read_anchor(target, key.public_key()) if target.exists() else None
+    with transaction(Path(db_path)) as conn:
+        tail = conn.execute("SELECT seq,body FROM receipt ORDER BY seq DESC LIMIT 1").fetchone()
+        count, head = (0, GENESIS) if tail is None else (tail[0], digest(parse(tail[1])))
+        payload = _state_seal_payload(conn, count, head)
+        if prev is not None:
+            if count < prev["seq"]:
+                raise ValueError("evidence receipt chain regressed below signed anchor")
+            if prev["seq"] > 0:
+                prev_row = conn.execute(
+                    "SELECT body FROM receipt WHERE seq=?", (prev["seq"],)
+                ).fetchone()
+                if prev_row is None or digest(parse(prev_row[0])) != prev["head"]:
+                    raise ValueError("evidence receipt chain diverged from signed anchor")
+            if prev["active"] is not None:
+                if payload["active"] is None or payload["active"][0] < prev["active"][0]:
+                    raise ValueError("active route generation regressed below signed anchor")
+            # Ensure every signed local_revocation receipt remains enforced in `revoked`.
+            signed_revs = {
+                r["txn"]
+                for (raw_body,) in conn.execute("SELECT body FROM receipt")
+                if (r := parse(raw_body)).get("reason") == "local_revocation"
+                and isinstance(r.get("txn"), str)
+            }
+            if signed_revs:
+                present = {r[0] for r in conn.execute("SELECT txn FROM revoked")}
+                if not signed_revs.issubset(present):
+                    raise ValueError("revoked table missing signed local_revocation entries")
+    write_anchor(target, key, payload)
+    return payload
+
+
+@contextmanager
+def _exclusive_anchor_lock(target):
+    lock_path = Path(target).with_suffix(".lock")
+    with _ANCHOR_LOCK:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
+@contextmanager
+def anchored_transaction(db_path, key, *, anchor_path=None):
+    """Run a SQLite write transaction and update head.anchor.json under one exclusive lock (D5-02).
+
+    Readers holding the shared anchor lock (``verify`` / ``export_verified``) never observe a
+    committed SQLite mutation ahead of its signed anchor.
+    """
+    target = Path(anchor_path) if anchor_path is not None else Path(db_path).parent / ANCHOR_FILENAME
+    with _exclusive_anchor_lock(target):
+        with transaction(Path(db_path), write=True) as conn:
+            yield conn
+        _sync_anchor_locked(db_path, key, target)
+
+
+def recover_anchor_if_forward(db_path, key, *, anchor_path=None):
+    """Verify startup state, rolling head.anchor.json forward ONLY after an authenticated crash-commit gap.
+
+    If a previous run crashed after committing a cryptographically signed receipt to SQLite
+    but before atomically replacing ``head.anchor.json``, the full receipt chain is verified
+    and the anchor is rolled forward. Any regression, divergence, or unauthenticated state
+    mutation (including forging the unsigned ``active`` route row) fails closed.
+    """
+    target = Path(anchor_path) if anchor_path is not None else Path(db_path).parent / ANCHOR_FILENAME
+    with _exclusive_anchor_lock(target):
+        prev = read_anchor(target, key.public_key())
+        with transaction(Path(db_path)) as conn:
+            count, head = verify_snapshot(conn, key.public_key())
+            current = _state_seal_payload(conn, count, head)
+            if current == prev:
+                return count, head
+            if count < prev["seq"]:
+                raise ValueError("evidence receipt chain regressed below signed anchor")
+            if prev["seq"] > 0:
+                prev_row = conn.execute(
+                    "SELECT body FROM receipt WHERE seq=?", (prev["seq"],)
+                ).fetchone()
+                if prev_row is None or digest(parse(prev_row[0])) != prev["head"]:
+                    raise ValueError("evidence receipt chain diverged from signed anchor")
+            if current["active"] != prev["active"]:
+                raise ValueError("active route differs from signed external anchor")
+            if count <= prev["seq"]:
+                raise ValueError("evidence database differs from signed external anchor")
+            if current["revoked_digest"] != prev["revoked_digest"]:
+                new_rows = conn.execute(
+                    "SELECT body FROM receipt WHERE seq > ?", (prev["seq"],)
+                ).fetchall()
+                has_new_local_revocation = any(
+                    parse(r[0]).get("reason") == "local_revocation" for r in new_rows
+                )
+                if not has_new_local_revocation:
+                    raise ValueError("revoked set differs from signed external anchor")
+            write_anchor(target, key, current)
+            return count, head
 
 
 def sync_anchor(db_path, key, anchor_path=None):
@@ -135,44 +240,8 @@ def sync_anchor(db_path, key, anchor_path=None):
     full-filesystem attacker holding ``audit.key``.
     """
     target = Path(anchor_path) if anchor_path is not None else Path(db_path).parent / ANCHOR_FILENAME
-    lock_path = target.with_suffix(".lock")
-    with _ANCHOR_LOCK:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            prev = read_anchor(target, key.public_key()) if target.exists() else None
-            with transaction(Path(db_path)) as conn:
-                tail = conn.execute("SELECT seq,body FROM receipt ORDER BY seq DESC LIMIT 1").fetchone()
-                count, head = (0, GENESIS) if tail is None else (tail[0], digest(parse(tail[1])))
-                payload = _state_seal_payload(conn, count, head)
-                if prev is not None:
-                    if count < prev["seq"]:
-                        raise ValueError("evidence receipt chain regressed below signed anchor")
-                    if prev["seq"] > 0:
-                        prev_row = conn.execute(
-                            "SELECT body FROM receipt WHERE seq=?", (prev["seq"],)
-                        ).fetchone()
-                        if prev_row is None or digest(parse(prev_row[0])) != prev["head"]:
-                            raise ValueError("evidence receipt chain diverged from signed anchor")
-                    if prev["active"] is not None:
-                        if payload["active"] is None or payload["active"][0] < prev["active"][0]:
-                            raise ValueError("active route generation regressed below signed anchor")
-                    # Ensure every signed local_revocation receipt remains enforced in `revoked`.
-                    signed_revs = {
-                        r["txn"]
-                        for (raw_body,) in conn.execute("SELECT body FROM receipt")
-                        if (r := parse(raw_body)).get("reason") == "local_revocation"
-                        and isinstance(r.get("txn"), str)
-                    }
-                    if signed_revs:
-                        present = {r[0] for r in conn.execute("SELECT txn FROM revoked")}
-                        if not signed_revs.issubset(present):
-                            raise ValueError("revoked table missing signed local_revocation entries")
-            write_anchor(target, key, payload)
-            return payload
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
+    with _exclusive_anchor_lock(target):
+        return _sync_anchor_locked(db_path, key, target)
 
 
 def append(conn, key, event):

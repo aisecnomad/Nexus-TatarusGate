@@ -463,4 +463,22 @@ mod tests {
         foreign.partition.store = BackendName::parse("other-store").unwrap();
         assert!(!lineage_valid(&record.key, &[foreign]));
     }
+
+    #[test]
+    fn postgres_schema_hardens_legal_hold_search_path_and_32_byte_guards() {
+        assert!(
+            POSTGRES_SCHEMA
+                .contains("to_regprocedure('tatarus_memory.set_legal_hold(text,text,boolean)')")
+        );
+        assert!(
+            POSTGRES_SCHEMA.contains(
+                "to_regprocedure('tatarus_memory.set_legal_hold(text,text,uuid,boolean)')"
+            )
+        );
+        assert!(POSTGRES_SCHEMA.contains("a partition lock requires a 32-byte partition address"));
+        assert!(
+            POSTGRES_SCHEMA
+                .contains("a memory write requires 32-byte addresses, key_id and ciphertext")
+        );
+    }
 }

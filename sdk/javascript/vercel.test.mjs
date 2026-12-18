@@ -64,3 +64,36 @@ test("unreachable daemon fails registration", async () => {
     python: process.env.PYTHON, socketPath: "/nonexistent/tatarus.sock", daemonUid: 0, txn: "test",
   }), /engine_unavailable/);
 });
+
+test("snapshot enforces reserved key, V9 float band, key+value node budget, and depth 30 headroom", async () => {
+  let calls = 0;
+  const tools = bindTools(definitions(async () => {
+    calls++;
+    return { ok: true };
+  }), async () => {});
+
+  // Reserved serde_json key and V9 unsafe integer band must fail before execution.
+  for (const bad of [
+    { "$serde_json::private::Number": "1" },
+    1e20,
+    -1e20,
+  ]) {
+    await assert.rejects(tools.notes.execute(bad), /unsupported_tool_value/);
+  }
+
+  // Object with 10,000 entries = 1 + 10,000 keys + 10,000 values = 20,001 nodes > 20,000.
+  const wide = Object.create(null);
+  for (let i = 0; i < 10000; i++) wide[`k${i}`] = i;
+  await assert.rejects(tools.notes.execute(wide), /unsupported_tool_value/);
+
+  // Depth 31 fails snapshot headroom (max 30); depth 30 succeeds.
+  let depth31 = 1;
+  for (let i = 0; i < 31; i++) depth31 = [depth31];
+  await assert.rejects(tools.notes.execute(depth31), /unsupported_tool_value/);
+  assert.equal(calls, 0);
+
+  let depth30 = 1;
+  for (let i = 0; i < 30; i++) depth30 = [depth30];
+  assert.equal((await tools.notes.execute(depth30)).ok, true);
+  assert.equal(calls, 1);
+});

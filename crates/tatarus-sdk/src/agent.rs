@@ -10,6 +10,7 @@ use tatarus_core::SpiffeId;
 
 /// A logical agent within a shared runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LogicalAgent {
     /// The logical agent's workload identity.
     identity: SpiffeId,
@@ -42,6 +43,7 @@ impl LogicalAgent {
 
 /// A declaration that registers a logical agent with the gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentDeclaration {
     /// The logical agent being declared.
     agent: LogicalAgent,

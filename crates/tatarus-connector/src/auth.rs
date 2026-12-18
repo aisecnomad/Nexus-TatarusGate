@@ -163,6 +163,7 @@ impl TokenTrust {
                 exp,
             )),
         };
+        let until = UnixMillis::from_secs(claims.exp.saturating_add(REPLAY_GRACE_SECS));
         Ok(Authorized {
             actor: Some(actor.current().clone()),
             pod: claims.pod_uid.clone(),
@@ -176,6 +177,8 @@ impl TokenTrust {
             exp,
             write,
             resolve_only: false,
+            request_digest: body,
+            replay_until: until,
         })
     }
 }
@@ -202,6 +205,8 @@ pub struct Authorized {
     pub approval: Option<Sha256Digest>,
     pub(crate) write: Option<WriteContext>,
     pub(crate) resolve_only: bool,
+    pub(crate) request_digest: Sha256Digest,
+    pub(crate) replay_until: UnixMillis,
 }
 
 /// Why a call was not authorised.
@@ -308,6 +313,108 @@ impl ReplayCache {
         self.expiry.insert((until, jti.clone()));
         Ok(Spend::First)
     }
+
+    fn unspend(&mut self, jti: &Jti, body: Sha256Digest, until: UnixMillis) -> bool {
+        if self.seen.get(jti) == Some(&(body, until)) {
+            self.seen.remove(jti);
+            self.expiry.remove(&(until, jti.clone()));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Why a live trust reload was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TrustReloadError {
+    /// The reloaded roots belong to a different trust domain.
+    #[error("trust domain changed from {loaded} to {candidate}")]
+    TrustDomainChanged {
+        /// Currently loaded trust domain.
+        loaded: String,
+        /// Candidate trust domain.
+        candidate: String,
+    },
+    /// The candidate trust-roots version regressed below the loaded version.
+    #[error("trust roots version regressed from {loaded} to {candidate}")]
+    RootsVersionRegression {
+        /// Currently loaded version.
+        loaded: u64,
+        /// Candidate version.
+        candidate: u64,
+    },
+    /// The candidate entry-catalog version regressed below the loaded version.
+    #[error("entry catalog version regressed from {loaded} to {candidate}")]
+    CatalogVersionRegression {
+        /// Currently loaded version.
+        loaded: u64,
+        /// Candidate version.
+        candidate: u64,
+    },
+    /// The candidate decision versions are invalid or regressed.
+    #[error("decision versions invalid or regressed ({detail})")]
+    DecisionVersionRegression {
+        /// Human-readable detail for operator logs.
+        detail: String,
+    },
+}
+
+fn check_monotonic_trust(
+    loaded: &TokenTrust,
+    candidate: &TokenTrust,
+) -> Result<(), TrustReloadError> {
+    if candidate.roots.trust_domain() != loaded.roots.trust_domain() {
+        return Err(TrustReloadError::TrustDomainChanged {
+            loaded: loaded.roots.trust_domain().as_str().to_owned(),
+            candidate: candidate.roots.trust_domain().as_str().to_owned(),
+        });
+    }
+    if candidate.roots.version() < loaded.roots.version() {
+        return Err(TrustReloadError::RootsVersionRegression {
+            loaded: loaded.roots.version(),
+            candidate: candidate.roots.version(),
+        });
+    }
+    if candidate.catalog.version() < loaded.catalog.version() {
+        return Err(TrustReloadError::CatalogVersionRegression {
+            loaded: loaded.catalog.version(),
+            candidate: candidate.catalog.version(),
+        });
+    }
+    if !candidate.versions.is_valid() {
+        return Err(TrustReloadError::DecisionVersionRegression {
+            detail: "invalid decision versions".to_owned(),
+        });
+    }
+    if candidate.versions.registry_version < loaded.versions.registry_version {
+        return Err(TrustReloadError::DecisionVersionRegression {
+            detail: format!(
+                "registry_version regressed from {} to {}",
+                loaded.versions.registry_version, candidate.versions.registry_version
+            ),
+        });
+    }
+    for (ns, &prev_ver) in &loaded.versions.policy_bundle_versions {
+        match candidate.versions.policy_bundle_versions.get(ns) {
+            Some(&next_ver) if next_ver >= prev_ver => {}
+            Some(&next_ver) => {
+                return Err(TrustReloadError::DecisionVersionRegression {
+                    detail: format!(
+                        "policy bundle {ns} version regressed from {prev_ver} to {next_ver}"
+                    ),
+                });
+            }
+            None => {
+                return Err(TrustReloadError::DecisionVersionRegression {
+                    detail: format!(
+                        "policy bundle {ns} (version {prev_ver}) cannot be dropped on reload"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One loaded generation of trust: the material and the resource server
@@ -379,6 +486,21 @@ impl Authorizer {
         *guard = loaded;
     }
 
+    /// Monotonically replaces the trust material, refusing any trust-domain
+    /// mismatch or rollback of trust roots, entry catalog, or decision versions.
+    ///
+    /// # Errors
+    /// [`TrustReloadError`] when `trust` regresses below the loaded generation.
+    pub fn try_replace_trust(&self, trust: TokenTrust) -> Result<(), TrustReloadError> {
+        let mut current = self
+            .loaded
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        check_monotonic_trust(&current.trust, &trust)?;
+        *current = Arc::new(Loaded::new(&self.resource, trust));
+        Ok(())
+    }
+
     /// Installs the new catalog, roots and decision versions immediately when
     /// the Token Service supplies the signing keys. Only previously loaded
     /// certificates that still verify under the new roots survive. The key
@@ -409,6 +531,35 @@ impl Authorizer {
         let retained = trust.working_certificates.len();
         *current = Arc::new(Loaded::new(&self.resource, trust));
         retained
+    }
+
+    /// Monotonically installs the new catalog, roots, and decision versions
+    /// while retaining working certificates that still verify under the new
+    /// roots, refusing any trust-domain change or version rollback.
+    ///
+    /// # Errors
+    /// [`TrustReloadError`] when `trust` regresses below the loaded generation.
+    pub fn try_replace_trust_retaining_verified_keys(
+        &self,
+        mut trust: TokenTrust,
+        service: &SpiffeId,
+        now: UnixMillis,
+    ) -> Result<usize, TrustReloadError> {
+        let mut current = self
+            .loaded
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        check_monotonic_trust(&current.trust, &trust)?;
+        trust.working_certificates = tatarus_token_api::verified_working_certificates(
+            current.trust.working_certificates.clone(),
+            &trust.roots,
+            service,
+            now,
+        )
+        .unwrap_or_default();
+        let retained = trust.working_certificates.len();
+        *current = Arc::new(Loaded::new(&self.resource, trust));
+        Ok(retained)
     }
 
     /// Verifies a refreshed key list against the current roots and replaces only
@@ -577,6 +728,21 @@ impl Authorizer {
             pending.authorized.resolve_only = true;
         }
         Ok(pending.authorized)
+    }
+
+    pub(crate) fn unspend_if(&self, authorized: &Authorized, after_unspend: impl FnOnce()) {
+        if authorized.resolve_only {
+            return;
+        }
+        if let Ok(mut cache) = self.replay.lock()
+            && cache.unspend(
+                &authorized.jti,
+                authorized.request_digest,
+                authorized.replay_until,
+            )
+        {
+            after_unspend();
+        }
     }
 }
 

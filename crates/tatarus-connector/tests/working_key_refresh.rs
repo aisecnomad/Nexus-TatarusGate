@@ -353,3 +353,43 @@ async fn a_new_issuer_cannot_use_stale_or_file_keys_before_a_verified_refresh() 
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn try_replace_trust_rejects_version_rollback_and_accepts_monotonic_advance() {
+    let world = World::new();
+    let service = world.token_service();
+    let connector = world.connector(&service, backend(world.clock.clone()));
+    let auth = connector.authorizer();
+
+    // Advance registry_version to 2 and platform policy bundle to 3.
+    let mut advanced = world.trust(&service);
+    advanced.versions.registry_version = 2;
+    advanced
+        .versions
+        .policy_bundle_versions
+        .insert(tatarus_core::Namespace::parse("platform").unwrap(), 3);
+    auth.try_replace_trust(advanced.clone()).unwrap();
+
+    // Equal generation reload succeeds (e.g. gateway set update within same generation).
+    auth.try_replace_trust_retaining_verified_keys(advanced.clone(), &world.token_service, T0)
+        .unwrap();
+
+    // Rollback of registry_version (2 -> 1) is refused.
+    let mut regressed_registry = advanced.clone();
+    regressed_registry.versions.registry_version = 1;
+    assert!(matches!(
+        auth.try_replace_trust(regressed_registry),
+        Err(tatarus_connector::TrustReloadError::DecisionVersionRegression { .. })
+    ));
+
+    // Rollback of platform policy bundle (3 -> 2) is refused.
+    let mut regressed_policy = advanced;
+    regressed_policy
+        .versions
+        .policy_bundle_versions
+        .insert(tatarus_core::Namespace::parse("platform").unwrap(), 2);
+    assert!(matches!(
+        auth.try_replace_trust_retaining_verified_keys(regressed_policy, &world.token_service, T0),
+        Err(tatarus_connector::TrustReloadError::DecisionVersionRegression { .. })
+    ));
+}

@@ -10,6 +10,7 @@ use tatarus_core::Subject;
 
 /// Who owns a memory entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryScope {
     /// The owning subject.
     owner: Subject,
@@ -52,6 +53,7 @@ impl MemoryScope {
 
 /// A grant that allows one subject to read another's memory entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReadGrant {
     /// Who may read.
     reader: Subject,
@@ -81,9 +83,9 @@ impl ReadGrant {
 
 /// Checks whether a subject may read an entry in the given scope.
 ///
-/// Returns `true` if the subject owns the entry, or if a matching
-/// [`ReadGrant`] exists in the provided grant set. Cross-tenant reads
-/// are always denied.
+/// Returns `true` if the reader is within the entry's tenant boundary (when
+/// set) and either owns the entry or holds a matching [`ReadGrant`].
+/// Cross-tenant reads are always denied, even for the same subject identifier.
 #[must_use]
 pub fn check_read_access(
     reader: &Subject,
@@ -91,17 +93,17 @@ pub fn check_read_access(
     reader_tenant: Option<&str>,
     grants: &[ReadGrant],
 ) -> bool {
-    // Owner can always read their own entries.
-    if reader == scope.owner() {
-        return true;
-    }
-    // Cross-tenant reads are denied.
+    // Cross-tenant reads are always denied, even when the owning Subject appears
+    // in another tenant or lacks an authenticated tenant context.
     if let Some(entry_tenant) = scope.tenant_id() {
         match reader_tenant {
-            None => return false,
-            Some(rt) if rt != entry_tenant => return false,
-            _ => {}
+            Some(rt) if rt == entry_tenant => {}
+            _ => return false,
         }
+    }
+    // Within the matching tenant (or an unscoped user entry), the owner can read.
+    if reader == scope.owner() {
+        return true;
     }
     // Check for a matching grant.
     grants
@@ -125,6 +127,19 @@ mod tests {
     fn owner_can_always_read() {
         let scope = MemoryScope::user(alice());
         assert!(check_read_access(&alice(), &scope, None, &[]));
+    }
+
+    #[test]
+    fn owner_in_matching_tenant_can_read_own_tenant_scoped_entry() {
+        let scope = MemoryScope::tenant_user(alice(), "tenant-a".to_string());
+        assert!(check_read_access(&alice(), &scope, Some("tenant-a"), &[]));
+    }
+
+    #[test]
+    fn owner_cannot_read_own_entry_across_tenant_boundary_or_without_tenant() {
+        let scope = MemoryScope::tenant_user(alice(), "tenant-a".to_string());
+        assert!(!check_read_access(&alice(), &scope, Some("tenant-b"), &[]));
+        assert!(!check_read_access(&alice(), &scope, None, &[]));
     }
 
     #[test]

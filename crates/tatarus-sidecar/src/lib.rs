@@ -49,7 +49,7 @@ pub use config::{SIDECAR_DEFAULT_LISTEN_PORT, SidecarConfig, SidecarConfigError}
 pub use netfilter::{EgressRule, EgressVerdict};
 pub use proxy::{
     DEFAULT_MAX_CONNECTIONS, DEFAULT_REAUTHORIZE_INTERVAL, MAX_HEADERS, MAX_HOST_BYTES, Proxy,
-    ProxyLimits, ShutdownReport, is_public,
+    ProxyLimits, ShutdownReport, is_allowed_internal, is_public,
 };
 pub use recorder::{DecisionRecord, MemoryRecorder, Outcome, Recorder, TracingRecorder};
 pub use ruleset::{
