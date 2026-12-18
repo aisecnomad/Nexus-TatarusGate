@@ -51,14 +51,25 @@ echo 'recovery=passed' >> "$GITHUB_OUTPUT"
 # signed policy inputs are intentionally absent from this private namespace.
 roots=$(sha256sum tests/fixtures/contracts/tatarus-registry/trust-roots.json)
 chart="$dist/tatarusgate-$version.tgz"
-values=(-f "$dist/image-values.yaml" --set-string "trustRootsSha256=${roots%% *}" --set-string imagePullPolicy=Never
-        --set-string wal.accessVersion=1 --set-string "wal.accessSha256=$(printf '3%.0s' {1..64})")
+values=(
+  -f "$dist/image-values.yaml"
+  --set-string "trustRootsSha256=${roots%% *}"
+  --set walAccess.version=1
+  --set-string "walAccess.sha256=${roots%% *}"
+  --set evaluationAdapters=true
+  --set-string imagePullPolicy=Never
+)
 revision() {
+    "${kube[@]}" get deployments -l "app.kubernetes.io/instance=$release" -o json |
+      jq -e --arg revision "$1" --arg image "$image" '
+        (.items | length) == 1 and .items[0].metadata.name == "'"$release"'-gateway"
+        and .items[0].spec.template.metadata.annotations["tatarusgate.io/input-revision"] == $revision
+        and (.items[0].spec.template.spec.initContainers | map(.image)) == [$image]'
     "${kube[@]}" get statefulsets -l "app.kubernetes.io/instance=$release" -o json |
       jq -e --arg revision "$1" --arg image "$image" '
         (.items | length) == 7 and all(.items[];
           .spec.template.metadata.annotations["tatarusgate.io/input-revision"] == $revision
-          and any(.spec.template.spec.containers[]; .image == $image))'
+          and all(.spec.template.spec.containers[]; .image == $image))'
 }
 
 token_entry() {
@@ -74,9 +85,9 @@ token_entry() {
         }] else [] end)'
 }
 
-# This lifecycle check has no workload identities or signed WAL document.
-# Its placeholder WAL pin is for rendering only. The separate three-node
-# commissioned read generates verified pins and requires processor readiness.
+# Secrets and ConfigMaps are intentionally absent in this uncommissioned
+# lifecycle check; the full commissioned three-node readiness and authenticated
+# read verification runs next in deploy/rehearsal/commission/kind_read.py.
 "${helm[@]}" template "$release" "$chart" "${values[@]}" --set-string inputRevision=first > "$private/resources.yaml"
 "${kube[@]}" apply --dry-run=server --validate=strict -f "$private/resources.yaml"
 mode=(--wait=hookOnly --timeout=60s)
