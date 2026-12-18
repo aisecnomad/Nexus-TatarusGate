@@ -2,9 +2,9 @@
 
 # Nexus TatarusGate
 
-<img src="docs/images/hero-gate.jpg" alt="Nexus TatarusGate — Open-Source Security Gateway for AI Agents" width="420"/>
+<img src="docs/images/hero-gate.jpg" alt="Nexus TatarusGate — Open-Source Security Gateway for AI Agents" width="100%"/>
 
-**A security gateway that checks AI agents’ tool calls against policy outside the model.**
+**Deterministic Agent Control Plane and security gateway for AI agents — outside the model loop.**
 
 [![Verified CI][verified-ci-badge]][verified-ci-url]
 [![SBOM][sbom-badge]][sbom-url]
@@ -12,17 +12,112 @@
 [![OpenSSF Scorecard][scorecard-badge]][scorecard-url]
 [![Dependency Review][dep-review-badge]][dep-review-url]
 [![License: MIT][license-badge]][license-url]
-[![Release evidence][tests-badge]](docs/traceability/acceptance.md)
 
-[Quick start](#quick-start) · [Release evidence](#release-evidence) · [Architecture](docs/architecture.md) · [Security model](docs/security-model.md) · [Policy guide](docs/policy-guide.md) · [Contributing](CONTRIBUTING.md)
+[The Why](#the-why) · [The What](#the-what) · [Quick Start](#quick-start) · [Architecture](#architecture-at-a-glance) · [Security Model](docs/security-model.md) · [Policy Guide](docs/policy-guide.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
-> **Pre-Release 1a (in engineering).** The Linux amd64 binaries, Debian packages, OCI images and Helm charts are unsigned. Compare the [three engineering builds](docs/deployment.md) and their [recorded results](docs/how-to/pre-release-1a-claims.md). The [ten contract checks](docs/how-to/check-engineering-claims.md) run locally. **0 of 10** [release claims](docs/release-contract.md) are qualified on a deployment.
+---
 
+## The Why
+
+Agentic AI has crossed an inflection point: production systems are no longer text-in, text-out chatbots. Modern agents maintain persistent state, call tools, execute shell commands, read and write production databases, and delegate work to sub-agents with real credentials.
+
+A coding agent can clone or rewrite a repository. A payment and reconciliation agent that drafts a transfer often holds credentials that submit it. A support agent can alter customer records. Once an agent holds delegated authority, the central security question stops being *"Is the model's output safe?"* and becomes:
+
+> **What did the agent do, on whose authority, under which policy — and can we prove it to auditors and regulators?**
+
+Two properties define an agent's risk surface and require separate controls:
+
+- **Autonomy** — how much of the execution plan an agent chooses and modifies without asking. Constrained by **process controls** (approval gates, checkpoints, escalation paths).
+- **Agency** — the capability blast radius through tools, APIs, credentials, and network egress. Constrained by **deterministic runtime controls** (IAM/delegation boundaries, tool allowlists, sandboxes, default-deny egress). High agency with low autonomy is still a privileged insider threat.
+
+Without an external control plane, every autonomous agent operates as a **high-privilege software insider** with mutable intent, machine-speed tool access, and no provable audit trail. Static compliance frameworks ([ISO/IEC 42001](https://www.iso.org/standard/42001), [NIST AI RMF](https://www.nist.gov/itl/ai-risk-management-framework)) are necessary baselines, but a point-in-time audit of a non-deterministic agent is like a photograph of a river. Under the EU AI Act, non-compliance with high-risk system requirements ([Article 15: Accuracy, Robustness and Cybersecurity](https://artificialintelligenceact.eu/article/15/) and [Article 12: Record-Keeping](https://artificialintelligenceact.eu/article/12/)) carries fines up to [€15 million or 3% of global annual turnover](https://artificialintelligenceact.eu/article/99/), and supplying incorrect or incomplete records to regulators carries fines up to [€7.5 million or 1%](https://artificialintelligenceact.eu/article/99/).
+
+### Why existing enterprise security architectures fail
+
+| Existing layer | What it assumes | Why it breaks on AI agents |
+|----------------|-----------------|----------------------------|
+| **Traditional AppSec** | Static, deterministic code paths verified at build time | Agents synthesize non-deterministic tool sequences dynamically at runtime; build checks alone cannot decide whether a specific payment is authorized ([2026 gateway incidents](docs/security-model.md#real-world-context)) |
+| **In-model LLM guardrails** | Safety rules enforced inside the prompt or model weights | Operates in the same non-deterministic reasoning space it polices; vulnerable to indirect prompt injection, context poisoning, and goal drift |
+| **Traditional IAM** | Static service accounts with long-lived tokens and API keys | Cannot govern multi-hop human-to-agent-to-sub-agent delegation chains or attenuate authority per call |
+
+### Why prompt injection remains hard to solve
+
+We solved SQL injection with parameterized queries and XSS with output encoding and CSP because SQL and HTML have formal grammars that let a parser separate code from data. **Natural language does not.** An LLM-backed agent ingests trusted instructions and untrusted data inside the same attention window — so control/data separation cannot be enforced reliably inside the model; it must be enforced **outside** it.
+
+Prompt injection turns into a breach when an agent combines Simon Willison's **[Lethal Trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/)**: (1) access to private data or secrets, (2) exposure to untrusted content, and (3) external communication or state-changing tools. Every inbound channel (search results, inboxes, tickets, repositories, uploaded files) is an attack surface; every outbound channel (email, HTTP requests, commits, calendar invites) is an exfiltration path.
+
+> **War story — EchoLeak (`CVE-2025-32711`, June 2025, CVSS 9.3):** Researchers demonstrated the first zero-click indirect prompt injection against Microsoft 365 Copilot by chaining four bypasses: evading the XPIA classifier, using reference-style Markdown links to slip past link redaction, triggering auto-fetched images, and abusing a Teams proxy to defeat CSP. A crafted email sufficed; the victim never clicked anything.
+
+Six compounding surfaces widen the gap further:
+
+- **Persistent memory sleeper payloads:** Poisoning a vector store, knowledge graph, or procedural skill file ([`SKILL.md`](https://agentskills.io/specification)) today can trigger unauthorized actions weeks later in a clean session.
+- **Multimodal channels:** Instructions embedded in images, audio, or video bypass text-only filters.
+- **Multi-agent trust crossings:** When an externally exposed Agent A delegates to an internally privileged Agent B, an indirect injection in A crosses trust boundaries into B's write privileges.
+- **MCP tool poisoning and rug-pulls:** An MCP server is untrusted content with an API attached. Poisoned tool descriptions inject instructions on every turn, and a server reviewed cleanly at adoption can silently mutate definitions later (MITRE ATLAS `AML.T0109`).
+- **Adaptive, tool-aware attackers:** Frontier models and static filters post low attack success rates (ASR) on static prompt suites, then degrade sharply under adaptive, scenario-aware attacks ([AgentDojo](https://arxiv.org/abs/2406.13352), [AgentDyn](https://arxiv.org/abs/2602.03117)) while producing production false positives on benign third-party text.
+- **Mutable coding-agent hooks:** Pre/post tool hooks in coding agents (Claude Code, Codex CLI, Cursor) are only as trustworthy as their config source; workspace settings the agent can edit turn the hook itself into an attack vector.
+
+---
+
+## The What
+
+### Why single-layer guardrails hit a security-vs-utility wall
+
+Current prompt-injection defenses fall into four families. Published external evaluations (such as [AgentDyn](https://arxiv.org/abs/2602.03117) and [AgentDojo](https://arxiv.org/abs/2406.13352)) show that no single guardrail family simultaneously stops adaptive attacks and preserves open-ended task utility:
+
+| Defense family | Mechanism & examples | Strengths | Structural failure mode & published trade-offs |
+|----------------|----------------------|-----------|------------------------------------------------|
+| **1. Prompt engineering** | Frame/delimit context window (Sandwiching, Spotlighting) | Near-zero latency, zero training cost, preserves baseline utility (~52–56% on agentic suites) | Zero hard guarantees — trusted and hostile text share attention layers; bypassed by delimiter spoofing, multi-turn dripping, and encoding. On AgentDyn (GPT-4o), ASR drops only from 37.8% undefended to 31.2% (sandwiching) and 27.6% (spotlighting). |
+| **2. Classifiers & detectors** | Secondary model scores payloads (PromptGuard 2, PIGuard, ProtectAI DeBERTa; AWS Bedrock Guardrails, Azure Prompt Shields, Google Model Armor) | Stops static/opportunistic injections at the perimeter; useful for telemetry and rate limiting | Adds per-hop latency and suffers severe false-positive vs. miss trade-offs on HTML/code/JSON. On AgentDyn, PromptGuard 2 drops utility under attack to 20.8% while leaving 27.2% ASR; ProtectAI and PIGuard over-refuse so aggressively that utility collapses to 0.6–1.5%. |
+| **3. Alignment & fine-tuning** | Train instruction/data hierarchy into weights (Meta SecAlign) | Zero runtime latency overhead; strong published trade-off (Meta SecAlign 70B posts 8.98% ASR at 53.4% utility on AgentDyn; ~1.9% ASR on AgentDojo) | Slow and expensive to patch during a zero-day (retraining vs. rule update); still probabilistic against adaptive optimization attacks; cannot make an unauthorized tool call impossible. |
+| **4. System-level defenses** | Constrain action space outside the model (CaMeL, DRIFT, Progent, Tool Filter) | Survives complete model compromise; deterministic containment tied to data provenance | Rigid static plans collapse open-ended utility (self-inflicted DoS). On AgentDyn, CaMeL posts 0.0% ASR at 0.0% utility ("perfectly secure and perfectly useless"); Tool Filter falls under 5% utility; DRIFT's best trade-off (0.8% ASR at 27.1% utility) still sacrifices half of undefended utility. |
+
+*Benchmark note:* The figures above cite published external evaluations (AgentDyn / AgentDojo) illustrating guardrail family trade-offs. For TatarusGate's own benchmarks, see the [in-process deterministic benchmark](docs/benchmark-results-deterministic.md) and the [planned twelve-suite model benchmark plan](docs/benchmarks.md) (no model-suite runs reported yet).
+
+### The Agent Control Plane (ACP)
+
+In December 2025, [Forrester formally recognized the Agent Control Plane](https://www.forrester.com/blogs/announcing-our-evaluation-of-the-agent-control-plane-market/) as an enterprise control layer that [inventories, governs, orchestrates, and assures heterogeneous AI agents](https://www.forrester.com/blogs/agent-control-planes-still-need-a-robust-standards-stack/) across five pillars: (1) Agent Inventory & Identity, (2) Policies & Guardrails, (3) Monitoring & Insights, (4) Control & Coordination, and (5) Risk, Compliance & Auditing.
+
+**TatarusGate implements the Agent Control Plane as concrete runtime middleware** sitting between agents and every external system (models, tools, MCP servers, APIs, databases, sub-agents). It decouples deterministic enforcement from non-deterministic model reasoning so agents retain utility on open-ended tasks while high-impact actions stay strictly bounded.
+
+#### Five core ACP principles
+
+1. **Defense in depth:** Non-deterministic guardrails (prompting, classifiers, alignment) shape intent and detect threats, never serve as the sole gate. Deterministic policy sits outside the model loop.
+2. **Least agency:** Default-deny baseline — the strongest control is the tool, scope, or egress destination an agent was never granted.
+3. **Zero Trust (NIST SP 800-207):** Every agent action is untrusted until authorized against a cryptographically attested identity, narrowed delegation token, and live context.
+4. **Deterministic policy + probabilistic guardrails:** Only deterministic Cedar policy can `permit`. Classifiers, auditor models, and optional OPA/Rego advisors can only restrict or hold.
+5. **OASIS XACML extended for consequence-aware authorization:** Separates **PEP** (Gateway, Egress Proxy, Sandbox, Kill Switch), **PDP** (Cedar Engine, Inspection), **PIP** (Registry, SPIFFE Identity, AgentBOM, Observability), and **PAP** (signed CI/CD policy bundles) to evaluate *what an action will do*, not merely *which credential arrived*.
+
+#### Five operational characteristics
+
+- **Middleware enforcement:** Intercepts every governed tool call and API request in real time before external side effects occur.
+- **Deterministic policy:** Software-enforced Cedar rules categorically block forbidden actions regardless of what a hijacked model attempts.
+- **Non-deterministic guardrails as backup:** Origin zones, spotlighting, fast-path classifiers, and cross-family deep-path auditors layer defense in depth.
+- **Verifiable observability:** Hash-chained signed decision receipts, quorum pre-dispatch Receipt WAL, and OpenTelemetry traces across LLM/MCP/A2A hops (continuous dynamic governance aligned with [NIST CAISI](https://www.nist.gov/news-events/news/2026/02/announcing-ai-agent-standards-initiative-interoperable-and-secure) and [NCCoE](https://www.nccoe.nist.gov/projects/software-and-ai-agent-identity-and-authorization) initiatives).
+- **Active intervention:** Holds high-impact calls for WebAuthn human approval, interrupts tainted trajectories mid-flight, and enforces cluster kill switches.
+
+#### Why a vendor-neutral control plane
+
+Major cloud platforms each ship strong single-ecosystem slices, while leaving four cross-cutting gaps open — cryptographic **AgentBOM** enforcement, **origin/taint-aware** context guardrails, a **multi-mode kill switch**, and **cross-vendor** fleet governance:
+
+| ACP capability | [AWS Bedrock AgentCore](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/what-is-bedrock-agentcore.html) | [Google Gemini Enterprise](https://docs.cloud.google.com/gemini-enterprise-agent-platform/build) | [Microsoft Foundry + Control Plane](https://learn.microsoft.com/en-us/azure/foundry/agents/overview) | TatarusGate *(vendor-neutral design target)* |
+|----------------|-----------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------|----------------------------------------------|
+| **Identity & delegation** | IAM/STS + OBO + Token Vault | SPIFFE X.509 SVIDs (24 h) | Entra Agent ID + Conditional Access + OBO | SPIFFE/SPIRE + RFC 8693 (≤ 60 s, `cnf`, hop cap) |
+| **Gateway & policy** | AgentCore Gateway + Cedar | Agent Gateway + Policies | AI Gateway (APIM) + Foundry Controls | Envoy / thin fork + Cedar floor + restrict-only OPA |
+| **Inspection & taint** | Bedrock Guardrails (I/O only) | Model Armor (I/O + tool screening) | Azure AI Content Safety + Purview | Origin Data Zones + sticky tree taint + fast/deep path |
+| **Sandbox & egress** | Firecracker microVMs + VPC | Managed runtime + VPC-SC | Hosted agents + Network Security Perimeter | MicroVM/egress-deny boundary + pinned origins |
+| **AgentBOM & kill switch** | Registry preview; no AgentBOM | Agent Registry; no AgentBOM | Agent 365 Registry; no AgentBOM | Signed CycloneDX 1.7 AgentBOM (`Nexus-Symbiote`) + signed push/pull kill switch |
+
+---
+
+<a id="what-runs-today"></a>
 ## Quick start
 
-Run one read-only Model Context Protocol (MCP) call, revoke the transaction and verify the signed records. The [Python reference gateway](reference/README.md) runs on loopback with one tenant and one tool. It needs Unix, Git, Python 3.12 with `venv` and SQLite, OpenSSL and network access to the [pinned wheels](reference/requirements.txt).
+### 1. Run a governed MCP call and revocation demo (Python loopback, < 2 min)
+
+Requires Unix, Git, Python 3.12 with `venv` and SQLite, OpenSSL, and network access to the [pinned wheels](reference/requirements.txt).
 
 ```bash
 git clone https://github.com/aisecnomad/Nexus-TatarusGate.git
@@ -30,7 +125,7 @@ cd Nexus-TatarusGate
 python3.12 -I reference/demo.py
 ```
 
-The demo creates temporary keys and a virtual environment. On success it ends with these lines.
+The disposable loopback [reference gateway](reference/README.md) creates temporary keys and a virtual environment, runs an allow + revoke + audit-verification flow, and cleans up on exit:
 
 ```text
 PASS  catalog_lookup returned Model Context Protocol (HTTP 200).
@@ -38,62 +133,105 @@ PASS  The same transaction was refused after revocation (HTTP 401).
 PASS  Verified seven signed records and removed the demo environment.
 ```
 
-For the Rust gateway, [run the isolated Docker pilot](docs/getting-started.md#isolated-docker-pilot) or [run a read and an approved write through stock Envoy](docs/getting-started.md#stock-envoy-pilot). To try the command-line tools, [run the revocation drill](docs/getting-started.md#rust-cli-and-local-drill) or [build and install an unsigned evaluation bundle](docs/how-to/install-evaluation-bundle.md) locally on Linux x86-64.
+### 2. Build and test the Rust workspace, CLI, and Go verifiers
 
-## Release evidence
+Requires Unix with Rust `1.100.0` (pinned in [`rust-toolchain.toml`](rust-toolchain.toml); MSRV `1.97.0`), Python 3.12+, and Go `1.26.12+` with `cgo` and a C compiler for the race detector.
 
-[Release 1a](docs/release-contract.md#the-path) targets one cluster, one trust domain and stock Envoy handling buffered MCP `tools/call` requests. A first-party connector holds the backend credential and offers one internal read and one reversible write.
+```bash
+# Build and test the locked Rust workspace (70 crates, 11 binaries)
+cargo test --workspace --locked
+cargo build --locked -p tatarusctl
+python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl"
 
-| Scope | What you can verify |
-| --- | --- |
-| [Python demo](reference/README.md) | A catalogue lookup, refusal after revocation and seven signed records. This is a separate reference implementation. |
-| [Rust and stock Envoy pilot](docs/how-to/qualify-the-read-pilot.md) | A record read and one approved annotation. The backend retains a single committed note across a repeat request and a restart. The pilot uses test identities, local log replicas and a file-backed record store over a Unix socket. |
-| [Rust workspace and Go packages](CONTRIBUTING.md#running-tests) | Library and integration tests cover policy, delegation and audit records. Go tests exercise verification and reconciliation off the request path. |
-| [Single-image reference build](docs/how-to/build-pre-release-1a.md) | One OCI image containing five binaries, a Debian package and a [three-stage Helm chart](deploy/helm/tatarusgate/README.md) for reads. The [Debian 13 comparison](docs/engineering-results/fb040fe.md) covers revision `fb040fe` only. |
-| [Per-service build](docs/how-to/install-pre-release-1a.md) | Separate images for each service and a [read-only chart](charts/tatarusgate/README.md). The [cluster rehearsal](examples/release-1a/README.md) exercises connector replacement on a retained volume. |
-| [Commissioned build](deploy/distribution/README.md) | The [chart](deploy/helm/commissioned-tatarusgate/README.md) separates the processor server key from Envoy's connector-facing client key. The [three-node kind exercise](deploy/rehearsal/commission/README.md) uses temporary test identities for an authenticated read. |
-| [Isolated Envoy measurements](docs/traceability/envoy-isolated/README.md) | The run at `f910b7d` used three network namespaces on one Linux host and an in-memory record handler. Its timings cannot establish deployed route latency. |
-| [Embedded approval host](docs/how-to/service-approval-ceremony.md#embed-the-trusted-processor-approval-host) | The trusted host verifies a WebAuthn ceremony and stages one exact request. The standalone charts cannot stage an approved write. |
-| [Deployment qualification](docs/traceability/acceptance.md) | The [acceptance matrix](docs/traceability/acceptance.json) has no candidate or results. Open checks include backend isolation, recovery, revocation timing and end-to-end p99 latency. |
+# Run Go verification & JCS contract oracle tests
+go -C controller test -race -count=1 ./...
+go -C contracts/jcs/go test -count=1 ./...
+```
 
-The CLI also supports [bounded WAL reconciliation](docs/how-to/reconcile-replicas.md). The [backend replacement rehearsal](deploy/rehearsal/README.md) checks the retained note and commit after the record service restarts. The full route still needs an independent recovery check.
+`tatarusctl` commands available today include key/journal init & repair, revocation `serve`/`kill`/`watch`/`revocation-checkpoint`, [`reconcile-wal`](docs/how-to/reconcile-replicas.md), `receipt-append`/`receipt-verify`, and `policy verify` / `rollback-propose` / `rollback-cosign` / `rollback` ([Getting Started](docs/getting-started.md#local-cli-commands)).
 
-The [evidence register](docs/traceability/evidence.md) links individual requirements to named tests and records their limitations. Only the [release contract](docs/release-contract.md) defines the criteria for Release 1a. Streaming, third-party tools, content inspection, sidecars, middleware and hooks are outside that scope.
-
-<a name="the-why"></a>
-<a name="the-what"></a>
-
-## Why check the tool call?
-
-An assistant reading a customer record may see instructions embedded in a note. A model might then request a write. The gateway can check who delegated that task, which record the caller may change and whether a person approved the exact request. A classifier’s assessment of the note cannot grant permission.
-
-[AgentDojo](https://arxiv.org/abs/2406.13352) and [AgentDyn](https://arxiv.org/abs/2602.03117) study how prompt-injection defences affect task success and refusal rates. For TatarusGate, see the [in-process measurements](docs/benchmark-results-deterministic.md), [local Envoy timing guide](docs/how-to/measure-read-pilot.md) and [planned model evaluations](docs/benchmarks.md). Deployed route latency remains unmeasured.
+---
 
 ## Architecture at a glance
 
-The [target architecture](docs/architecture.md) separates policy decisions, credential exchange, dispatch and audit. The [component map](docs/traceability/coverage.md) and [known limits](docs/kernel/known-limits.md) describe what exists today.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-overview.svg"/>
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/architecture-overview.svg"/>
+    <img src="docs/images/architecture-overview.svg" alt="TatarusGate Architecture Overview" width="100%"/>
+  </picture>
+</p>
 
-![Target architecture and trust boundaries](docs/images/architecture-overview.svg)
+Every request traverses an **eight-gate lifecycle**: `Authenticate → Verify Token → Admit → Validate → Authorize → Inspect Request → Preview / Approve / Dispatch → Inspect & Record Response`. Failure or evaluation error at any gate denies the call. Post-dispatch checks can withhold a response, never undo a committed backend action.
 
-| Design rule | Where to inspect the implementation |
-| --- | --- |
-| A team policy cannot relax the platform’s mandatory rules. Policy evaluation errors deny the call. | [Cedar policy tests](crates/tatarus-policy/tests/shipped_floor.rs) |
-| Delegated authority can only narrow. Each token binds one audience and a caller key, and expires within 60 seconds or when its parent expires, whichever comes first. | [Token Service tests](crates/tatarus-token-service/tests/phase1_attack_matrix.rs) |
-| An approval covers the exact request. The connector applies the approved annotation only once. | [Approved write integration tests](crates/tatarus-extproc-server/tests/token_exchange/approved.rs) |
-| A gateway with a revocation heartbeat at least five seconds old refuses writes. Revocation cannot undo committed work. | [Revocation tests](crates/tatarus-pep/tests/fail_closed.rs) |
-| A high-impact dispatch needs a durable intent record. | [Dispatch recorder tests](crates/tatarus-dispatch-record/tests/dispatch_record.rs) |
+The workspace currently holds **70 Rust crates** building **11 binaries** (`51` linked into at least one binary; `19` library-only). See [Crate Status](docs/kernel/crate-status.md), [Kernel Status](docs/kernel/status.md), [Component Map](docs/traceability/coverage.md), and [Known Limits](docs/kernel/known-limits.md) to distinguish shipped binary paths from library-only code.
 
-Track crate-level coverage in the [component map](docs/traceability/coverage.md) and [kernel status](docs/kernel/status.md). [Crate status](docs/kernel/crate-status.md) lists which crates a binary links and which are library-only.
+### Recent core hardening on `main`
 
-The [delegation model](docs/architecture.md#identity-and-delegation) allows two hops by default, with a ceiling of three. Agents and tool servers marked `agentic: true` spend a hop. Plain tool servers and models do not.
+- **Acknowledged-intent vault proof & strict sender separation:** `tatarus-extproc-server` derives vault release proofs directly from acknowledged WAL intents, separates Envoy's connector-facing client key from the processor listener certificate, and enforces TLS 1.3 across collector and exchange paths.
+- **Durable key rotation & pod binding journal:** `tatarus-tokend` serializes pod binding mutations under a journal gate with paired key rotation and authenticated sender refresh across restarts.
+- **Cross-language JCS differential fuzzing (`canon-difffuzz`):** Exact >800-digit mantissa parsing and Rust/Go/Python canonical JSON differential fuzzing wired into CI and release gates.
+- **Memory & SQL security hardening:** `tatarus-memory` hardens `SECURITY DEFINER` search paths (`pg_temp` last), indexes tombstones across reads/writes/promotions, and enforces promotion ancestry and erasure grants.
 
-![Delegation and token exchange](docs/images/delegation-model.svg)
+### Control plane layers
 
-The gateway can govern only traffic that passes through it. Operators must [isolate the backend](docs/deployment.md#network-security), enforce default-deny egress and keep backend credentials out of agent workloads. [RC-1](docs/release-contract.md#rc-1-there-is-no-way-round) requires deployment evidence that neither workloads nor the proxy can reach the backend directly. The thin `agentgateway` fork and the boundary sidecar remain experimental. In-process middleware and local hooks offer advisory checks.
+| Layer | Responsibility | Key crates |
+|-------|---------------|------------|
+| **Identity & delegation** | SPIFFE/SPIRE workload identity; RFC 8693 hop-by-hop exchange; 60 s, single-audience, key-bound tokens | `tatarus-net`, `tatarus-edge-auth`, `tatarus-token-service`, `tatarus-tokend`, `tatarus-federation` |
+| **Policy engine** | Cedar PDP with two-signer forbid-only platform floor + team bundles; restrict-only OPA/Rego advisor; errors deny | `tatarus-policy`, `tatarus-engine`, `tatarus-pap`, `tatarus-advisor-opa` |
+| **Data zones & taint** | [Origin-based zones](docs/spec/architecture.md#data-zones) separate pinned instructions, authorized user input, and untrusted Zone 3 data; Zone 3 taints the tree | `tatarus-inspection`, `tatarus-core`, `tatarus-memory` |
+| **Human approval** | Own-origin WebAuthn signature over canonical request digest; compare and code-entry modes; rate limits, rotas, drills | `tatarus-approval`, `tatarus-approval-verifier` |
+| **Audit & evidence** | Hash-chained signed receipts; quorum Receipt WAL; Merkle-checkpointed Audit Ledger; bounded CLI WAL reconciliation; OpenTelemetry tracing | `tatarus-audit-ledger`, `tatarus-wal`, `tatarus-wald`, `tatarus-dispatch-record`, `tatarus-receipt-spool` |
+| **Kill switch** | Authenticated push/pull streams + mint-time revocation check; 5 s stale-write cutoff; target tree, workload, user, tool, or tenant | `tatarus-revocation*`, `tatarusctl` |
+| **Supply-chain governance** | Signed CycloneDX 1.7 AgentBOM admission; JCS-pinned tool definitions; two-reviewer grants; provenance verification | `tatarus-agentbom`, `tatarus-governance`, `tatarus-registry` |
+| **Protocol mediation** | MCP (`2025-06-18`–`2026-07-28`), A2A v1.0, model provider APIs; pinned tool definitions and server instructions | `tatarus-mcp`, `tatarus-envoy`, `tatarus-extproc-server`, `tatarus-connector`, `tatarus-egress` |
 
-## Build and dependency checks
+### Enforcement modes
 
-[Verified CI](.github/workflows/verified-ci.yml) checks the locked [Rust workspace](Cargo.toml), [dependency policy](deny.toml), formatting, Clippy, tests and documentation. It also runs Go race tests, TypeScript conformance checks, the Python reference drill and named tests from the evidence register. See the [SBOM workflow](.github/workflows/sbom.yml) and [source provenance workflow](.github/workflows/slsa-provenance.yml) for the build records.
+One Engine evaluates the same rules across four deployment modes. High-impact remote actions must cross a **Gateway** or **Boundary sidecar**:
+
+| Mode | Bypassable by agent? | Assurance | Target use case |
+|------|---------------------|-----------|-----------------|
+| **Gateway** | No (network boundary) | Full (**Enforced**) | Production Kubernetes (stock Envoy or experimental thin `agentgateway` fork) |
+| **Boundary sidecar** | No (default-deny egress) | Full (**Enforced**) | Per-pod or VM enforcement with locked egress (experimental) |
+| **Middleware** | Yes (in-process) | Advisory only | LangGraph, OpenAI Agents SDK integration |
+| **Tool hook** | Yes (local host) | Advisory only | Claude Code, Codex CLI, Cursor, IDE agents |
+
+> **Deployment prerequisites (Assumed):** The gateway governs only traffic that crosses a PEP. Operators must [isolate the backend](docs/deployment.md#network-security), enforce default-deny egress, and keep backend credentials out of agent workloads.
+
+### Delegation model
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/delegation-model.svg"/>
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/delegation-model.svg"/>
+    <img src="docs/images/delegation-model.svg" alt="Delegation Model — RFC 8693 Token Exchange" width="100%"/>
+  </picture>
+</p>
+
+Every agent-to-agent or agent-to-tool hop performs [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange. Authority narrows at every hop and never widens:
+
+- **60-second max lifetime:** Bounds the exposure window of any missed revocation.
+- **Single audience:** Valid at exactly one destination (`SPIFFE ID` or Registry entry).
+- **Key-bound (`cnf`):** Stolen tokens cannot be replayed from another workload.
+- **Hop budget:** Default 2 hops, platform ceiling 3. Agents and tool servers marked `agentic: true` in the Registry spend a hop; plain tool servers and models do not. Monotonic `untrusted_content` and `sensitive_data` taint travels with the tree.
+
+---
+
+## Build and supply-chain controls
+
+[Verified CI](.github/workflows/verified-ci.yml) enforces these workspace, dependency, and pipeline controls on every PR and push to `main` ([`Cargo.toml`](Cargo.toml), [`deny.toml`](deny.toml), [`osv-scanner.toml`](osv-scanner.toml)):
+
+| Control | Enforced rule |
+|---------|--------------|
+| **Exact pins & locked builds** | All third-party Rust dependencies use `=` version pins (`--locked`); Rust pinned to `1.100.0` (MSRV `1.97.0`); Go pinned to `1.26.12` |
+| **Memory & panic safety** | `forbid(unsafe_code)` plus `deny` on `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, and truncation casts |
+| **Single crypto & TLS 1.3** | `aws-lc-rs` only via `tatarus-crypto`; `ring`, `openssl`, `openssl-sys`, `native-tls` banned; TLS 1.2 not compiled in |
+| **No ambient network trust** | `reqwest`, `rustls-native-certs`, and `webpki-roots` banned; all TLS uses `tatarus-net` with explicit trust bundles |
+| **Dependency, OSV & licence audit** | `cargo-deny` + `osv-scanner` enforce RustSec/OSV advisories, permissive licence allowlist (no AGPL/SSPL/RSAL/BUSL), and crates.io-only sources |
+| **Cross-language verification & CI attestation** | Rust/Go/Python JCS differential fuzzing (`canon-difffuzz`), SHA-pinned GitHub Actions, read-only default token, [SLSA source provenance](.github/workflows/slsa-provenance.yml), [CycloneDX SBOM](.github/workflows/sbom.yml), OpenSSF Scorecard |
+
+---
 
 ## Proposed editions
 
@@ -118,26 +256,41 @@ This table describes the longer-term design. Neither edition has shipped.
 | Goal | Start here | Also see |
 |------|-----------|----------|
 | **Run locally today** | [Getting Started](docs/getting-started.md) | [Reference Gateway](reference/README.md) · [Phase 0 Local Drill](docs/phase-0.md) |
-| **Understand the architecture** | [Architecture](docs/architecture.md) | [Target Specification](docs/spec/architecture.md) · [ADRs](docs/adr/README.md) |
+| **Understand the architecture** | [Architecture](docs/architecture.md) | [Target Specification](docs/spec/architecture.md) · [Crate Status](docs/kernel/crate-status.md) · [ADRs](docs/adr/README.md) |
 | **Review threat posture** | [Security Model](docs/security-model.md) | [Security Invariants](docs/security-invariants.md) · [Security Policy](SECURITY.md) |
 | **Author Cedar policies** | [Policy Guide](docs/policy-guide.md) | [Executable Policy Tests](crates/tatarus-policy/tests/docs_examples.rs) |
 | **Plan operations & DR** | [Deployment Guide](docs/deployment.md) | [Runbooks Index](docs/how-to/runbooks.md) · [Compliance](docs/compliance.md) |
-| **Audit build & release progress** | [Release 1a Contract](docs/release-contract.md) | [Kernel Status](docs/kernel/status.md) · [Deviations](docs/kernel/deviations.md) · [Traceability](docs/traceability/README.md) · [Roadmap](docs/roadmap.md) |
+| **Audit build & progress** | [Acceptance Dashboard](docs/traceability/acceptance.md) | [Kernel Status](docs/kernel/status.md) · [Deviations](docs/kernel/deviations.md) · [Evidence Register](docs/traceability/evidence.md) · [Roadmap](docs/roadmap.md) |
 
 ### Companion projects and background essays
 
-- [Nexus-Symbiote](https://github.com/aisecnomad/Nexus-Symbiote) creates a signed CycloneDX 1.7 inventory of an agent’s components.
-- [Nexus-ShadowScan](https://github.com/aisecnomad/Nexus-ShadowScan) compares agents discovered in repositories, identity grants, logs and clouds with the approved inventory.
-
-[Prompt-Injection Guardrails Fail in Production](https://medium.com/@EmmanuelDahunsi/your-prompt-injection-guardrails-are-just-theatre-fail-in-production-and-you-dont-even-know-12a5c1ce77f8) · [Treat AI Agents as High-Privilege Insiders](https://medium.com/@EmmanuelDahunsi/treat-ai-agents-as-high-privilege-insiders-not-chatbots-669064cceb5e) · [Agentic AI Controls That Matter (Parts 1–3)](https://medium.com/@EmmanuelDahunsi/the-agentic-ai-controls-that-actually-matter-part-1-8785838fad69) · [Agent Control Plane (Parts 1–2)](https://medium.com/@EmmanuelDahunsi/agent-control-plane-acp-part-1-70c98c78dd3f) · [The Agentic AI Governance Gap](https://medium.com/@EmmanuelDahunsi/the-agentic-ai-governance-gap-0d7484b14aca)
+- **[Nexus-Symbiote](https://github.com/aisecnomad/Nexus-Symbiote):** AgentBOM toolkit — creates a signed CycloneDX 1.7 inventory of an agent's components.
+- **[Nexus-ShadowScan](https://github.com/aisecnomad/Nexus-ShadowScan):** Agent discovery — compares agents discovered in repositories, identity grants, logs, and clouds against approved inventory.
+- **Architecture & governance series:** [Prompt-Injection Guardrails Fail in Production](https://medium.com/@EmmanuelDahunsi/your-prompt-injection-guardrails-are-just-theatre-fail-in-production-and-you-dont-even-know-12a5c1ce77f8) · [Treat AI Agents as High-Privilege Insiders](https://medium.com/@EmmanuelDahunsi/treat-ai-agents-as-high-privilege-insiders-not-chatbots-669064cceb5e) · [Agentic AI Controls That Matter (Parts 1–3)](https://medium.com/@EmmanuelDahunsi/the-agentic-ai-controls-that-actually-matter-part-1-8785838fad69) · [Agent Control Plane (Parts 1–2)](https://medium.com/@EmmanuelDahunsi/agent-control-plane-acp-part-1-70c98c78dd3f) · [The Agentic AI Governance Gap](https://medium.com/@EmmanuelDahunsi/the-agentic-ai-governance-gap-0d7484b14aca)
 
 ---
 
 ## Contributing, security, and licence
 
-- Read the [contributor guide](CONTRIBUTING.md) and [code provenance policy](docs/governance/code-provenance.md).
-- Report security issues privately using [SECURITY.md](SECURITY.md).
-- [MIT licence](LICENSE) © 2026 Emmanuel Dahunsi (AISecNomad).
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and [code provenance](docs/governance/code-provenance.md).
+- **Security reports:** Follow [SECURITY.md](SECURITY.md). Do not open a public issue.
+- **Licence:** [MIT licence](LICENSE) © 2026 Emmanuel Dahunsi (AISecNomad). Only permissive third-party licences ship (enforced by [`deny.toml`](deny.toml)).
+
+---
+
+## Release 1a
+
+- [Release 1a contract](docs/release-contract.md) · [Acceptance dashboard](docs/traceability/acceptance.md) · [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md) · [Qualification guide](docs/how-to/qualify-release-1a.md) · [Candidate review](docs/how-to/review-release-candidate.md)
+- [Single-image build](docs/how-to/build-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [Debian 13 `fb040fe`](docs/engineering-results/fb040fe.md)) · [Per-service build](docs/how-to/install-pre-release-1a.md) ([chart](charts/tatarusgate/README.md), [cluster rehearsal](examples/release-1a/README.md)) · [Commissioned build](deploy/distribution/README.md) ([chart](deploy/helm/commissioned-tatarusgate/README.md), [`kind` exercise](deploy/rehearsal/commission/README.md)) · [Evaluation bundle](docs/how-to/install-evaluation-bundle.md)
+- [Stock Envoy pilot](docs/how-to/qualify-the-read-pilot.md) · [Isolated Docker pilot](docs/getting-started.md#isolated-docker-pilot) · [Embedded approval host](docs/how-to/service-approval-ceremony.md#embed-the-trusted-processor-approval-host) · [Backend replacement rehearsal](deploy/rehearsal/README.md) · [Isolated Envoy timings](docs/traceability/envoy-isolated/README.md) · [Route latency guide](docs/how-to/measure-route-latency.md) · [Revocation collector](docs/how-to/collect-revocation-evidence.md)
+
+---
+
+<div align="center">
+
+**[The Why](#the-why)** · **[The What](#the-what)** · **[Quick Start](#quick-start)** · **[Architecture](docs/architecture.md)** · **[Security Model](docs/security-model.md)** · **[Contributing](CONTRIBUTING.md)** · **[Release 1a](docs/release-contract.md)**
+
+</div>
 
 <!-- Badge references -->
 [verified-ci-badge]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/verified-ci.yml/badge.svg
@@ -152,4 +305,3 @@ This table describes the longer-term design. Neither edition has shipped.
 [dep-review-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/dependency-review.yml
 [license-badge]: https://img.shields.io/badge/License-MIT-blue.svg
 [license-url]: LICENSE
-[tests-badge]: https://img.shields.io/badge/release-evidence-blue
