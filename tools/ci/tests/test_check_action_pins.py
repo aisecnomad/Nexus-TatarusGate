@@ -422,6 +422,107 @@ class CheckActionPins(unittest.TestCase):
         errors, _ = self.check(body)
         self.assertTrue(any("persist-credentials" in e for e in errors), errors)
 
+    def test_bare_dash_step_cannot_inherit_preceding_persist_credentials(self):
+        body = (
+            "permissions: {}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps:\n"
+            f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "      -\n"
+            f"        uses: actions/checkout@{SHA} # v7.0.1\n"
+        )
+        errors, _ = self.check(body)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("persist-credentials", errors[0])
+
+        ok_body = (
+            "permissions: {}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps:\n"
+            "      -\n"
+            f"        uses: actions/checkout@{SHA} # v7.0.1\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+        )
+        self.assertEqual(self.check(ok_body)[0], [])
+
+    def test_local_dot_slash_requires_canonical_path_and_existing_target(self):
+        for ref in ("./", ".//action", "./../escape", "./a/../b", "./.github/actions/local@main", "./action/"):
+            with self.subTest(ref=ref):
+                errors, _ = self.check(f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: {ref}\n")
+                self.assertTrue(any("canonical local path" in e for e in errors), errors)
+
+        # When checked against a repository root, missing ./ or $/ targets fail closed.
+        missing = write_workflow(
+            self.root,
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/missing\n",
+        )
+        errors, _ = cap.check_file(missing, root=self.root)
+        self.assertTrue(any("does not exist in repository" in e for e in errors), errors)
+
+    def test_composite_actions_under_github_actions_are_scanned(self):
+        action_dir = self.root / ".github" / "actions" / "helper"
+        action_dir.mkdir(parents=True, exist_ok=True)
+        (action_dir / "action.yml").write_text(
+            "name: helper\nruns:\n  using: composite\n  steps:\n"
+            "    - uses: actions/checkout@main\n",
+            encoding="utf-8",
+        )
+        write_workflow(
+            self.root,
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/helper\n",
+        )
+        self.assertEqual(cap.main(["check", str(self.root)]), 1)
+
+        # Pinning the composite action's checkout with persist-credentials: false passes.
+        (action_dir / "action.yml").write_text(
+            "name: helper\nruns:\n  using: composite\n  steps:\n"
+            f"    - uses: actions/checkout@{SHA} # v7.0.1\n"
+            "      with:\n"
+            "        persist-credentials: false\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(cap.main(["check", str(self.root)]), 0)
+
+    def test_local_targets_outside_github_and_dockerfile_only_actions_are_rejected(self):
+        outside = self.root / "tools" / "sneaky-action"
+        outside.mkdir(parents=True, exist_ok=True)
+        (outside / "action.yml").write_text("name: sneaky\nruns:\n  using: composite\n  steps: []\n", encoding="utf-8")
+        wf_outside = write_workflow(
+            self.root,
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: ./tools/sneaky-action\n",
+        )
+        errors, _ = cap.check_file(wf_outside, root=self.root)
+        self.assertTrue(any(".github/actions/" in e for e in errors), errors)
+
+        docker_only = self.root / ".github" / "actions" / "docker-only"
+        docker_only.mkdir(parents=True, exist_ok=True)
+        (docker_only / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+        wf_docker = write_workflow(
+            self.root,
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/docker-only\n",
+        )
+        errors, _ = cap.check_file(wf_docker, root=self.root)
+        self.assertTrue(any("action.yml or action.yaml" in e for e in errors), errors)
+
+        outside_wf = self.root / "tools" / "fake.yml"
+        outside_wf.write_text("on: workflow_call\n", encoding="utf-8")
+        wf_caller = write_workflow(
+            self.root,
+            "permissions: {}\njobs:\n  a:\n    uses: ./tools/fake.yml\n",
+        )
+        errors, _ = cap.check_file(wf_caller, root=self.root)
+        self.assertTrue(any(".github/workflows/" in e for e in errors), errors)
+
+        errors, _ = self.check(
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: Actions/Checkout@{SHA} # v7.0.1\n"
+        )
+        self.assertTrue(any("persist-credentials: false" in e for e in errors), errors)
+
     def test_mixed_case_actions_checkout_requires_persist_credentials_false(self):
         for body in (
             f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: Actions/Checkout@{SHA} # v7.0.1\n",

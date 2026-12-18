@@ -113,11 +113,46 @@ def stage(root, dashboard):
                                "capture_sha256": write(root / f"{key}.capture", raw)})
 
 
+class CommitFloorBinding(unittest.TestCase):
+    def test_floor_sha256_for_commit_reads_candidate_git_blob_not_working_tree(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git = lambda *a: subprocess.run(
+                ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@invalid", *a],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            git("init", "--quiet", "--initial-branch=main")
+            floor_path = repo / review.FLOOR_RELPATH
+            floor_path.parent.mkdir(parents=True, exist_ok=True)
+            v1 = b"forbid(principal, action, resource);\n"
+            floor_path.write_bytes(v1)
+            git("add", review.FLOOR_RELPATH)
+            git("commit", "-q", "-m", "v1")
+            c1 = git("rev-parse", "HEAD")
+
+            v2 = b"forbid(principal, action, resource) when { true };\n"
+            floor_path.write_bytes(v2)
+            git("add", review.FLOOR_RELPATH)
+            git("commit", "-q", "-m", "v2")
+            c2 = git("rev-parse", "HEAD")
+
+            self.assertEqual(review.floor_sha256_for_commit(c1, repo=repo), hashlib.sha256(v1).hexdigest())
+            self.assertEqual(review.floor_sha256_for_commit(c2, repo=repo), hashlib.sha256(v2).hexdigest())
+            self.assertNotEqual(review.floor_sha256_for_commit(c1, repo=repo), hashlib.sha256(v2).hexdigest())
+            with self.assertRaises(ValueError):
+                review.floor_sha256_for_commit("HEAD", repo=repo)
+            with self.assertRaises(ValueError):
+                review.floor_sha256_for_commit("0" * 40, repo=repo)
+
+
 class Review(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(release_drills, "DAYS", 1))
         self.enterContext(patch.object(release_drills, "MINUTES", 2))
+        self.enterContext(patch.object(review, "floor_sha256_for_commit", return_value=review.read(review.FLOOR)[1]))
         (self.root / "manifest").write_bytes(b"manifest")
         self.identity = {"commit": "b" * 40, "environment": "lab",
                          "deployment_sha256": hashlib.sha256(b"manifest").hexdigest()}

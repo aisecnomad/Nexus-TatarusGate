@@ -16,8 +16,6 @@ on:
       - 'tools/ci/capability_matrix.py'
       - 'tools/ci/deterministic_benchmark.py'
       - 'tools/ci/reference_rig.py'
-      - 'Cargo.toml'
-      - 'rust-toolchain.toml'
       - 'deploy/devcontainer/**'
   push:
     branches: [main]
@@ -35,8 +33,6 @@ on:
       - 'tools/ci/capability_matrix.py'
       - 'tools/ci/deterministic_benchmark.py'
       - 'tools/ci/reference_rig.py'
-      - 'Cargo.toml'
-      - 'rust-toolchain.toml'
       - 'deploy/devcontainer/**'
 
 permissions:

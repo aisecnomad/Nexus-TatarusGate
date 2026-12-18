@@ -13,7 +13,10 @@ on:
       - 'crates/tatarus-pap/**'
       - 'crates/tatarus-wal/**'
       - 'crates/tatarus-net/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
       - 'examples/envoy-baseline/main.go'
       - 'tools/qualification/isolated-envoy/**'
   push:
@@ -28,7 +31,10 @@ on:
       - 'crates/tatarus-pap/**'
       - 'crates/tatarus-wal/**'
       - 'crates/tatarus-net/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
       - 'examples/envoy-baseline/main.go'
       - 'tools/qualification/isolated-envoy/**'
 

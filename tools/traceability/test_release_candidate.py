@@ -30,7 +30,11 @@ class Review(unittest.TestCase):
         self.manifest.write_bytes(b"manifest")
         self.git("init", "--quiet", "--initial-branch=main")
         self.git("remote", "add", "origin", "https://github.com/aisecnomad/Nexus-TatarusGate.git")
-        self.git("commit", "-q", "--allow-empty", "-m", "test")
+        floor_dest = self.root / candidate.qualify_1a.FLOOR_RELPATH
+        floor_dest.parent.mkdir(parents=True, exist_ok=True)
+        floor_dest.write_bytes(candidate.qualify_1a.FLOOR.read_bytes())
+        self.git("add", candidate.qualify_1a.FLOOR_RELPATH)
+        self.git("commit", "-q", "-m", "test")
         commit = self.git("rev-parse", "HEAD")
         self.git("update-ref", "refs/remotes/origin/main", commit)
         self.git("tag", "-a", "v1.2.3", "-m", "candidate")
@@ -120,6 +124,26 @@ class Review(unittest.TestCase):
             candidate.check(self.args)
         del self.observations["tree"]
         with self.assertRaisesRegex(ValueError, "maintainer-1 signature"):
+            candidate.check(self.args)
+
+    def test_floor_sha256_uses_candidate_commit_not_working_tree(self):
+        # Advance HEAD's release-1a.cedar so the working tree differs from the reviewed commit.
+        floor_dest = self.root / candidate.qualify_1a.FLOOR_RELPATH
+        newer_floor = b"forbid(principal, action, resource) when { true };\n"
+        floor_dest.write_bytes(newer_floor)
+        self.git("add", candidate.qualify_1a.FLOOR_RELPATH)
+        self.git("commit", "-q", "-m", "newer floor on HEAD")
+        # Review of the original commit still succeeds with its own commit's floor digest.
+        record = self.prepare()
+        self.sign("maintainer-2", record, candidate.REVIEW)
+        candidate.check(self.args)
+        # Substituting the newer working-tree floor digest into RC-2 must fail.
+        cap = read(self.root / "RC-2.capture")
+        cap["observations"]["floor_sha256"] = hashlib.sha256(newer_floor).hexdigest()
+        idx = read(self.root / "RC-2")
+        idx["capture_sha256"] = write(self.root / "RC-2.capture", cap)
+        write(self.root / "RC-2", idx)
+        with self.assertRaisesRegex(ValueError, "RC-2"):
             candidate.check(self.args)
 
     def test_no_export_from_the_proofs_or_an_unbounded_file(self):
