@@ -125,7 +125,7 @@ def _read_envoy_pin_stdlib(text: str) -> str:
             continue
         indent = len(raw_line) - len(raw_line.lstrip(" "))
         if indent == 0:
-            if stripped == "images:" or stripped.startswith("images: #"):
+            if re.fullmatch(r"images:\s*(?:#.*)?", stripped):
                 require(not seen_images, "duplicate images map in values.yaml")
                 seen_images = True
                 in_images = True

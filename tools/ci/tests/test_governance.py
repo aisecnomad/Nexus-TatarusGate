@@ -1165,7 +1165,7 @@ class TagRuleset(unittest.TestCase):
                     continue
                 if not re.search(r"\bcurl\b", stripped):
                     continue
-                if re.search(r"(?:^|\s)(?:--location|-L)(?:\s|$)", stripped):
+                if re.search(r"(?:^|\s)(?:--location(?:-trusted)?|-[A-Za-z]*L[A-Za-z]*)(?:\s|$)", stripped):
                     checked += 1
                     with self.subTest(file=str(path.relative_to(ROOT)), line=lineno):
                         self.assertIn("--proto '=https'", stripped)
