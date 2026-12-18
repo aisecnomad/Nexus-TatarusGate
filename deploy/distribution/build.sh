@@ -51,7 +51,7 @@ python3 -I deploy/distribution/build-floor.py --verifier "$stage/out/bin/tatarus
 tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --mode=0644 \
     -cf - crates/tatarus-extproc-server/examples/commission_fixture.rs \
     deploy/rehearsal/commission/README.md deploy/rehearsal/commission/read_smoke.py \
-    deploy/rehearsal/commission/kind_read.py \
+    deploy/rehearsal/commission/kind_read.py deploy/rehearsal/commission/calico.lock.json \
     | gzip -n > "$stage/out/engineering-fixture-source.tar.gz"
 chart=deploy/helm/tatarusgate
 HELM="$helm" bash deploy/helm/tatarusgate/ci/render-check.sh

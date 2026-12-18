@@ -163,7 +163,9 @@ class Server(TLSServer):
         super().__init__(state, port, Handler)
         # The listener and credentials must be ready before existing nodes are fenced.
         try:
-            with evidence.anchored_transaction(self.node.db, self.node.signer, anchor_path=self.node.anchor) as conn:
+            with evidence.anchored_transaction(
+                self.node.db, self.node.signer, anchor_path=self.node.anchor, allow_active_change=True
+            ) as conn:
                 self.node.snapshot.activate_in(conn)
         except BaseException:
             self.server_close()

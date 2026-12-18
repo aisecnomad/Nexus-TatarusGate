@@ -144,9 +144,20 @@ class SessionTrees:
             with evidence.anchored_transaction(self.path, self._anchor_key) as db:
                 if not self._live(db, grant):
                     return "idle"
+                now = self.now()
                 db.execute("UPDATE idp_session SET closed=1 WHERE handle=?", (grant.handle,))
-                db.execute("""INSERT OR IGNORE INTO revoked(txn)
-                              SELECT txn FROM idp_tree WHERE handle=? AND expires>?""", (grant.handle, self.now()))
+                to_revoke = [
+                    row[0]
+                    for row in db.execute(
+                        """SELECT txn FROM idp_tree WHERE handle=? AND expires>?
+                           AND NOT EXISTS (SELECT 1 FROM revoked WHERE revoked.txn=idp_tree.txn)
+                           ORDER BY txn""",
+                        (grant.handle, now),
+                    ).fetchall()
+                ]
+                for txn in to_revoke:
+                    db.execute("INSERT OR IGNORE INTO revoked(txn) VALUES (?)", (txn,))
+                    evidence.append(db, self._anchor_key, {"reason": "idp_revocation", "txn": txn})
                 with self._grants_lock:
                     self._live_grants.pop(grant.handle, None)
             return "inactive"

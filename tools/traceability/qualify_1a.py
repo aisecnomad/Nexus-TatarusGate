@@ -34,6 +34,7 @@ def floor_sha256_for_commit(commit: str, *, repo: Path | None = None) -> str:
     tree_proc = subprocess.run(
         [*base, "ls-tree", f"{commit}^{{commit}}", "--", FLOOR_RELPATH],
         capture_output=True,
+        env=release_rebuild.ENV,
         check=False,
         timeout=30,
     )
@@ -51,6 +52,7 @@ def floor_sha256_for_commit(commit: str, *, repo: Path | None = None) -> str:
     size_proc = subprocess.run(
         [*base, "cat-file", "-s", blob_oid],
         capture_output=True,
+        env=release_rebuild.ENV,
         check=False,
         timeout=30,
     )
@@ -60,6 +62,7 @@ def floor_sha256_for_commit(commit: str, *, repo: Path | None = None) -> str:
     proc = subprocess.run(
         [*base, "cat-file", "blob", blob_oid],
         capture_output=True,
+        env=release_rebuild.ENV,
         check=False,
         timeout=30,
     )

@@ -132,6 +132,30 @@ def _encode_canonical(value: Any, *, max_depth: int = MAX_DEPTH) -> bytes:
     return _encode(value, max_depth=max_depth, sort_keys=True)
 
 
+def _parse_int(token: str) -> int:
+    if token == "-0":
+        raise ProtocolError("json_negative_zero")
+    if len(token) > 20:
+        raise ProtocolError("json_integer_precision")
+    value = int(token)
+    if abs(value) > 2**53 - 1:
+        raise ProtocolError("json_integer_precision")
+    return value
+
+
+def _parse_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ProtocolError("non_finite_json")
+    if value == 0.0:
+        if math.copysign(1.0, value) < 0:
+            raise ProtocolError("json_negative_zero")
+        mantissa = token.split("e", 1)[0].split("E", 1)[0]
+        if any(ch in "123456789" for ch in mantissa):
+            raise ProtocolError("json_number_precision")
+    return value
+
+
 def decode(payload: bytes | str, *, max_depth: int = MAX_DEPTH) -> Any:
     """Strict JSON parsing shared by the native adapters (not RFC 8785 JCS)."""
     try:
@@ -142,9 +166,13 @@ def decode(payload: bytes | str, *, max_depth: int = MAX_DEPTH) -> Any:
             raw.decode("utf-8"),
             object_pairs_hook=_object,
             parse_constant=_bad_constant,
+            parse_int=_parse_int,
+            parse_float=_parse_float,
         )
         _validate(value, max_depth=max_depth)
         return value
+    except ProtocolError:
+        raise
     except (ValueError, UnicodeError, RecursionError):
         raise ProtocolError("invalid_json") from None
 

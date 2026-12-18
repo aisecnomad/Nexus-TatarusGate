@@ -532,6 +532,71 @@ class CheckActionPins(unittest.TestCase):
                 errors, _ = self.check(body)
                 self.assertTrue(any("persist-credentials" in e for e in errors), errors)
 
+    def test_round2_mid_scalar_braces_duplicate_with_nested_persist_and_docker_action(self):
+        # R2-H9: `{}` in a plain scalar `uses:` value must never skip pin verification.
+        errors, _ = self.check(
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: evil/action@v1{}\n"
+        )
+        self.assertTrue(any("40-hex commit SHA" in e for e in errors), errors)
+
+        # R2-M8: duplicate `persist-credentials: true` (any case) or nested/duplicate `WITH:` must be refused.
+        for bad_checkout in (
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@{SHA} # v7.0.1\n"
+            "        with:\n          persist-credentials: false\n          persist-credentials: true\n",
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@{SHA} # v7.0.1\n"
+            "        with:\n          nested:\n            persist-credentials: false\n",
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@{SHA} # v7.0.1\n"
+            "        with:\n          persist-credentials: false\n        with:\n          fetch-depth: 0\n",
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@{SHA} # v7.0.1\n"
+            "        with:\n          persist-credentials: false\n        WITH:\n          fetch-depth: 0\n",
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@{SHA} # v7.0.1\n"
+            "        with: {persist-credentials: false, Persist-Credentials: true}\n",
+            f"permissions: {{}}\njobs:\n  a:\n    steps: [{{uses: \"actions/checkout@{SHA}\", "
+            "with: {persist-credentials: false, persist-credentials: true}}]\n",
+            f"permissions: {{}}\njobs:\n  a:\n    steps: [{{uses: \"actions/checkout@{SHA}\", "
+            "with: {persist-credentials: false, Persist-Credentials: true}}]\n",
+            f"permissions: {{}}\njobs:\n  a:\n    steps: [{{uses: \"actions/checkout@{SHA}\", "
+            "with: {persist-credentials: false}, WITH: {fetch-depth: 0}}]\n",
+        ):
+            with self.subTest(bad_checkout=bad_checkout):
+                errors, _ = self.check(bad_checkout)
+                self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
+        # R2-L8: local Docker action with unpinned docker:// image must be rejected
+        # across block, flow, escaped double-quoted, and multiline scalar forms.
+        for case_name, manifest_body, expected_substr in (
+            (
+                "docker-unpinned",
+                "name: bad-docker\nruns:\n  using: docker\n  image: docker://alpine:latest\n",
+                "@sha256:",
+            ),
+            (
+                "docker-flow",
+                "name: bad-flow\nruns: {using: docker, image: docker://alpine:latest}\n",
+                "@sha256:",
+            ),
+            (
+                "docker-escaped",
+                'name: bad-esc\nruns:\n  using: docker\n  image: "docker://\\x61lpine:latest"\n',
+                "@sha256:",
+            ),
+            (
+                "docker-multiline",
+                "name: bad-multi\nruns:\n  using: docker\n  image: >-\n    docker://alpine:latest\n",
+                "multiline or empty `image:`",
+            ),
+        ):
+            with self.subTest(case_name=case_name):
+                docker_act = self.root / ".github" / "actions" / case_name
+                docker_act.mkdir(parents=True, exist_ok=True)
+                (docker_act / "action.yml").write_text(manifest_body, encoding="utf-8")
+                wf = write_workflow(
+                    self.root,
+                    f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/{case_name}\n",
+                )
+                errors, _ = cap.check_file(wf, root=self.root)
+                self.assertTrue(any(expected_substr in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

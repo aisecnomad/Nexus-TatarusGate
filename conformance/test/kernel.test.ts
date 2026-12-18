@@ -10,7 +10,7 @@ import {
   constantTimeEqual,
   type ApprovalSubjectV2,
 } from "../src/approval.ts";
-import { canonicalize } from "../src/canonical.ts";
+import { CanonicalError, canonicalize, type Json } from "../src/canonical.ts";
 import { exchange, verifyTokenHeader } from "../src/delegation.ts";
 import { evaluatePolicy } from "../src/policy.ts";
 import { GENESIS, reserve, verifyChain } from "../src/receipt.ts";
@@ -885,4 +885,51 @@ test("audit regression: canonicalize bounds, checkApproval expiry validation, an
   assert.equal(floatArgsHeld.decision, "deny");
   assert.equal(floatArgsHeld.reason, "malformed");
   assert.equal(floatArgsHeld.http, 400);
+});
+
+test("Round 2: decide fails closed on NaN exp/bytes/limit and canonicalize rejects sparse arrays, accessors, and DAG blowup", () => {
+  const nanExp = decide(base({
+    presented: {
+      ...base().presented!,
+      exp: Number.NaN,
+    },
+  }));
+  assert.equal(nanExp.decision, "deny");
+  assert.equal(nanExp.reason, "expired");
+  assert.equal(nanExp.http, 401);
+
+  const nanBytes = decide(base({ bytes: Number.NaN }));
+  assert.equal(nanBytes.decision, "deny");
+  assert.equal(nanBytes.reason, "malformed");
+  assert.equal(nanBytes.http, 400);
+
+  const nanLimit = decide(base({ limit: Number.NaN }));
+  assert.equal(nanLimit.decision, "deny");
+  assert.equal(nanLimit.reason, "malformed");
+  assert.equal(nanLimit.http, 400);
+
+  // Sparse array must be rejected.
+  const sparse: unknown[] = new Array(2);
+  sparse[0] = 1;
+  assert.throws(() => canonicalize(sparse as unknown as Json), CanonicalError);
+
+  // Array getter must be rejected without invoking side effects.
+  let invoked = false;
+  const arrWithGetter: unknown[] = [];
+  Object.defineProperty(arrWithGetter, 0, {
+    enumerable: true,
+    get() {
+      invoked = true;
+      return 1;
+    },
+  });
+  assert.throws(() => canonicalize(arrWithGetter as unknown as Json), CanonicalError);
+  assert.equal(invoked, false);
+
+  // Shared DAG exponential blowup must trip the node budget cleanly.
+  let dag: Json = [1, 2];
+  for (let i = 0; i < 25; i += 1) {
+    dag = [dag, dag];
+  }
+  assert.throws(() => canonicalize(dag), CanonicalError);
 });

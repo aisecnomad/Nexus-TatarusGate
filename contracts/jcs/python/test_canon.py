@@ -203,6 +203,10 @@ class UnicodeEscapes(unittest.TestCase):
             with self.subTest(low=low), self.assertRaises(CanonError):
                 canonicalize('["\\ud83d\\u' + low + '"]')
 
+    def test_unpaired_surrogate_str_raises_canon_error(self):
+        with self.assertRaises(CanonError):
+            canonicalize('"\ud800"')
+
 
 if __name__ == "__main__":
     unittest.main()
