@@ -228,63 +228,61 @@ async fn mtls_union_survives_audit_restart_and_rejects_stale_or_replaced_wal_his
 }
 
 #[tokio::test]
-async fn dropping_a_previously_observed_task_grant_is_a_replica_regression() {
+async fn task_grant_removal_triggers_replica_regression_and_historical_rotations_verify() {
+    use tatarus_audit_ledger::{AuditLedger, LedgerError};
     use tatarus_core::{
-        GrantIssuer, GrantProof, PersonId, SignedTaskGrant, Subject, TaskGrant, TicketId,
+        ActionClass, GrantBound, GrantClause, GrantIssuer, GrantProof, GrantSelector, PersonId,
+        SignedTaskGrant, Subject, TaskGrant, TicketId,
     };
-    use tatarus_crypto::sha256;
-    use tatarus_wal::statement::GrantRecord;
+    use tatarus_wal::{StatementKind, statement::GrantRecord};
 
     let world = AuditTestWorld::new();
-    let (gw, gw_key, enrolled) = world.enrol_node("gateway", T0);
-    let grants = WalAccess::new().allow_writer(
-        gw.clone(),
-        [
-            tatarus_wal::StatementKind::DispatchIntent,
-            tatarus_wal::StatementKind::DispatchOutcome,
-            tatarus_wal::StatementKind::TaskGrant,
-        ],
-    );
-    let chain = Arc::new(enrolled.chain);
-    let op_grant = OperationId::from_random([9; 16]);
-    let grant_record = WalRecord::sign(
+    let (gw, gw_key_1, enrolled_1) = world.enrol_node("gateway", T0);
+    let (ts, _ts_key, _token) = world.enrol_node("token-service", T0);
+    let grants = wal_writers(&[&gw], &ts).allow_writer(gw.clone(), [StatementKind::TaskGrant]);
+
+    let op = OperationId::from_random([0x41; 16]);
+    let chain_1 = Arc::new(enrolled_1.chain.clone());
+    let signed_grant = SignedTaskGrant {
+        subject: TaskGrant {
+            txn: Txn::from_random([0x42; 16]),
+            sub: Subject::parse("usr_abcdef0123456789").unwrap(),
+            actor: spiffe("planner"),
+            registry_digest: tatarus_core::Sha256Digest::from_bytes([0x43; 32]),
+            issuer: GrantIssuer::Owner(PersonId::parse("person:alice").unwrap()),
+            issued_at: T0,
+            expires_at: T0.plus(Duration::from_secs(300)),
+            nonce: TicketId::from_random([0x44; 16]),
+            clauses: vec![GrantClause {
+                selector: GrantSelector::Class(ActionClass::InternalRecord),
+                argument: "target".to_owned(),
+                bound: GrantBound::Equals("\"v1\"".to_owned()),
+            }],
+        },
+        proof: GrantProof::Owner {
+            challenge_id: [0x45; 32],
+            credential_id: "cred-1".to_owned(),
+            authenticator_data: vec![0x46; 37],
+            client_data_json: br#"{"type":"webauthn.get"}"#.to_vec(),
+            signature: vec![0x47; 64],
+        },
+    };
+    let grant_rec = WalRecord::sign(
         &Statement::TaskGrant(Box::new(GrantRecord {
-            operation_id: op_grant,
+            operation_id: op.clone(),
             node: gw.clone(),
             time: T0,
-            grant: SignedTaskGrant {
-                subject: TaskGrant {
-                    txn: Txn::from_random([0x44; 16]),
-                    sub: Subject::Service(gw.clone()),
-                    actor: gw.clone(),
-                    registry_digest: sha256(b"registry"),
-                    issuer: GrantIssuer::Owner(PersonId::parse("person:alice").unwrap()),
-                    issued_at: T0,
-                    expires_at: T0.plus(Duration::from_secs(3600)),
-                    nonce: TicketId::from_random([0x55; 16]),
-                    clauses: Vec::new(),
-                },
-                proof: GrantProof::Owner {
-                    challenge_id: [0x66; 32],
-                    credential_id: "cred-1".to_owned(),
-                    authenticator_data: vec![1; 37],
-                    client_data_json: b"{}".to_vec(),
-                    signature: vec![2; 64],
-                },
-            },
+            grant: signed_grant,
         })),
-        &gw_key,
+        &gw_key_1,
     )
     .unwrap()
-    .with_chain(chain.clone());
+    .with_chain(chain_1.clone());
+    let intent_rec = WalRecord::sign(&Statement::Intent(make_intent(&gw, &op, T0)), &gw_key_1)
+        .unwrap()
+        .with_chain(chain_1);
 
-    let replacement_intent = WalRecord::sign(
-        &Statement::Intent(make_intent(&gw, &OperationId::from_random([10; 16]), T0)),
-        &gw_key,
-    )
-    .unwrap()
-    .with_chain(chain.clone());
-
+    let with_grant = [grant_rec, intent_rec.clone()];
     let expected = BTreeSet::from(REPLICAS.map(spiffe));
     let data = TempDir::new().unwrap();
     let head = TempDir::new().unwrap();
@@ -301,21 +299,79 @@ async fn dropping_a_previously_observed_task_grant_is_a_replica_regression() {
         limits: ReplicaLimits::DEFAULT,
     })
     .unwrap();
-    journal.register_node_chain((*chain).clone(), T0).unwrap();
 
-    let with_grant = [grant_record];
-    let first = scan(&world, &grants, [&with_grant; 3]).await;
-    assert_eq!(first.records().task_grants.len(), 1);
-    let at = T0.plus(Duration::from_secs(60));
-    journal.reconcile_union(&first, &expected, at).unwrap();
+    let union_full = scan(&world, &grants, [&with_grant; 3]).await;
+    assert_eq!(union_full.records().task_grants.len(), 1);
+    journal
+        .reconcile_union(&union_full, &expected, T0.plus(Duration::from_secs(30)))
+        .unwrap();
 
-    // Replace the previously observed TaskGrant with a different statement of equal
-    // replica position: observations() must track TaskGrants and refuse the regression.
-    let without_grant = [replacement_intent];
-    let second = scan(&world, &grants, [&without_grant; 3]).await;
-    assert_eq!(second.heads(), first.heads());
+    // Negative (D4-05): Replacing `TaskGrant` with another record while preserving head positions
+    // must be caught as `ReplicaRegression`.
+    let other_op = OperationId::from_random([0x48; 16]);
+    let other_intent = WalRecord::sign(
+        &Statement::Intent(make_intent(&gw, &other_op, T0)),
+        &gw_key_1,
+    )
+    .unwrap()
+    .with_chain(Arc::new(enrolled_1.chain.clone()));
+    let dropped_grant = [other_intent, intent_rec];
+    let union_dropped = scan(&world, &grants, [&dropped_grant; 3]).await;
     assert!(matches!(
-        journal.reconcile_union(&second, &expected, at),
+        journal.reconcile_union(&union_dropped, &expected, T0.plus(Duration::from_secs(60))),
         Err(AuditStorageError::ReplicaRegression)
+    ));
+
+    // Positive + Negative (D4-01): Historical receipt stream replay across expired + rotated
+    // node certificates succeeds at `T0 + 10d` (after both 7-day node certificates and the 12h
+    // enrolment certificate have expired), while live `register_node_chain` and retired-key
+    // post-rotation receipts fail.
+    let rot_at = T0.plus(Duration::from_secs(2 * 3600));
+    let (_, gw_key_2, enrolled_2) = world.enrol_node("gateway", rot_at);
+    let replay_now = T0.plus(Duration::from_secs(10 * 24 * 3600));
+
+    let (r1, link1) = SignedReceipt::sign(
+        sample_receipt_body(&gw, 1, T0.plus(Duration::from_secs(10)), None, None),
+        None,
+        &gw_key_1,
+    )
+    .unwrap();
+    let (r2, link2) = SignedReceipt::sign(
+        sample_receipt_body(&gw, 2, rot_at.plus(Duration::from_secs(10)), None, None),
+        Some(link1),
+        &gw_key_2,
+    )
+    .unwrap();
+
+    let mut replayed = AuditLedger::new(world.ledger_id.clone());
+    assert!(
+        replayed
+            .register_node_chain(enrolled_1.chain.clone(), &world.roots, replay_now)
+            .is_err()
+    );
+    replayed
+        .register_historical_node_chain(enrolled_1.chain, &world.roots, replay_now)
+        .unwrap();
+    replayed
+        .append_historical_receipt(&r1, &world.roots, replay_now)
+        .unwrap();
+    replayed
+        .register_historical_node_chain(enrolled_2.chain, &world.roots, replay_now)
+        .unwrap();
+    replayed
+        .append_historical_receipt(&r2, &world.roots, replay_now)
+        .unwrap();
+    assert_eq!(replayed.chain_len(&gw), 2);
+
+    // Negative: retired `gw_key_1` attempting to sign seq 3 after rotation to `gw_key_2` is refused.
+    let (forged_r3, _) = SignedReceipt::sign(
+        sample_receipt_body(&gw, 3, rot_at.plus(Duration::from_secs(20)), None, None),
+        Some(link2),
+        &gw_key_1,
+    )
+    .unwrap();
+    assert!(matches!(
+        replayed.append_historical_receipt(&forged_r3, &world.roots, replay_now),
+        Err(LedgerError::InvalidSignature(_))
     ));
 }
