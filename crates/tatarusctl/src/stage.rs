@@ -151,7 +151,14 @@ fn create_parents_no_symlink_ancestors(path: &Path) -> Result<()> {
 }
 
 fn ensure_no_parent_dir_component(path: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
     use std::path::Component;
+    let raw = path.as_os_str().as_bytes();
+    ensure!(
+        !(raw.len() > 1 && raw.ends_with(b"/")),
+        "destination path {} must not end with a trailing '/'",
+        path.display()
+    );
     ensure!(
         !path.components().any(|c| matches!(c, Component::ParentDir)),
         "destination path {} must not contain '..'",
@@ -605,6 +612,11 @@ mod tests {
         let link_grandparent = tmp.path().join("link-gp");
         symlink(&victim_root, &link_grandparent).unwrap();
         assert!(stage_directory(&src, &link_grandparent.join("mid/identity")).is_err());
+        assert!(victim_dir.join("keep").is_file());
+
+        // 1b. Trailing-slash symlink must also be rejected (POSIX lstat follows trailing `/`).
+        let trailing_slash_link = PathBuf::from(format!("{}/", link_grandparent.display()));
+        assert!(stage_directory(&src, &trailing_slash_link).is_err());
         assert!(victim_dir.join("keep").is_file());
 
         // 2. Destination containing `..` must be rejected (`R2-M7`).

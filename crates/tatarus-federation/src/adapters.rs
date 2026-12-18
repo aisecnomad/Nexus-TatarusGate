@@ -1143,6 +1143,7 @@ struct AwsStsClaims {
     #[serde(default)]
     scopes: Vec<String>,
     iat: i64,
+    #[serde(default, deserialize_with = "deserialize_opt_i64")]
     nbf: Option<i64>,
     exp: i64,
 }
@@ -1305,6 +1306,7 @@ struct GcpStsClaims {
     #[serde(default)]
     scopes: Vec<String>,
     iat: i64,
+    #[serde(default, deserialize_with = "deserialize_opt_i64")]
     nbf: Option<i64>,
     exp: i64,
 }

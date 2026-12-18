@@ -1579,19 +1579,12 @@ impl AuditLedger {
 
         if matches!(mode, KeyUsageMode::HistoricalStream { .. })
             && let Some(last) = state.receipts.last()
-            && last.signer_key_id != parsed.signer_key_id
-            && let (Some(prev_entry), Some(curr_entry)) = (
-                state.chains_by_kid.get(&last.signer_key_id),
-                state.chains_by_kid.get(&parsed.signer_key_id),
-            )
-            && curr_entry
-                .retired_at
-                .is_some_and(|retired| retired <= prev_entry.activated_at)
         {
-            return Err(LedgerError::InvalidSignature(
-                "historical receipt cannot revert to a key retired before the previous receipt's key"
-                    .to_owned(),
-            ));
+            check_no_key_reversion(
+                &state.chains_by_kid,
+                &last.signer_key_id,
+                &parsed.signer_key_id,
+            )?;
         }
 
         // Checkpoints have nondecreasing sizes. Equal sizes commit to the same
@@ -2356,6 +2349,7 @@ impl AuditLedger {
 
         let mut next_seq = state.chain_len().saturating_add(1);
         let mut prev_link = state.receipts.last().map(|r| r.link_hash);
+        let mut prev_signer_key_id = state.receipts.last().map(|r| &r.signer_key_id);
         let mut candidate_tree = state.merkle.clone();
 
         for item in &verified_batch {
@@ -2371,8 +2365,12 @@ impl AuditLedger {
                     seq: next_seq,
                 });
             }
+            if let Some(prev_kid) = prev_signer_key_id {
+                check_no_key_reversion(&state.chains_by_kid, prev_kid, &item.signer_key_id)?;
+            }
             candidate_tree.push_leaf(&item.canonical_payload_bytes);
             prev_link = Some(item.link_hash);
+            prev_signer_key_id = Some(&item.signer_key_id);
             next_seq = next_seq.saturating_add(1);
         }
 
@@ -2911,6 +2909,26 @@ impl AuditLedger {
             Err(_) => &[],
         }
     }
+}
+
+fn check_no_key_reversion(
+    chains_by_kid: &BTreeMap<KeyId, EnrolledKeyEntry>,
+    prev_kid: &KeyId,
+    curr_kid: &KeyId,
+) -> Result<(), LedgerError> {
+    if prev_kid != curr_kid
+        && let (Some(prev_entry), Some(curr_entry)) =
+            (chains_by_kid.get(prev_kid), chains_by_kid.get(curr_kid))
+        && curr_entry
+            .retired_at
+            .is_some_and(|retired| retired <= prev_entry.activated_at)
+    {
+        return Err(LedgerError::InvalidSignature(
+            "historical receipt cannot revert to a key retired before the previous receipt's key"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn receipt_link_at(
