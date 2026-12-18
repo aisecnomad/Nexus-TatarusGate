@@ -783,12 +783,11 @@ where
                             }
                             Err(error) => {
                                 inputs.commit_registry(&trust.registry)?;
-                                let retained =
-                                    deployment.replace_trust_retaining_verified_keys(trust)?;
+                                let _ = deployment.replace_trust_retaining_verified_keys(trust)?;
                                 eprintln!(
                                     "tatarus-extproc-server: live key refresh failed during \
                                      SIGHUP ({error:#}); installed Registry version {version} \
-                                     retaining {retained} verified working key(s)"
+                                     retaining previously verified working certificates"
                                 );
                                 refresh_now.notify_one();
                             }
