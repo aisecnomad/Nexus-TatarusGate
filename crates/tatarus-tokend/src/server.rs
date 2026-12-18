@@ -167,12 +167,14 @@ pub struct TokenEndpoint {
     refusals: RefusalLimiter,
     admission: Admission,
     bindings: PodBindingJournal,
+    require_gateway_intent: bool,
 }
 
 impl std::fmt::Debug for TokenEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TokenEndpoint")
             .field("proofs", &self.replay.is_some())
+            .field("require_gateway_intent", &self.require_gateway_intent)
             .finish_non_exhaustive()
     }
 }
@@ -224,6 +226,7 @@ impl TokenEndpoint {
             refusals: RefusalLimiter::new(),
             admission: Admission::new(parts.admission),
             bindings: parts.bindings,
+            require_gateway_intent: false,
         }
     }
 
@@ -236,6 +239,15 @@ impl TokenEndpoint {
         let mut endpoint = Self::new(parts);
         endpoint.checks = Some(Arc::new(checks));
         endpoint
+    }
+
+    /// Requires every forwarding-gateway exchange to name an operation and
+    /// WAL-attested `intent_digest`. Enabled whenever an intent feed is active
+    /// so a compromised Envoy holding `envoy-client` cannot mint unbound tokens.
+    #[must_use]
+    pub const fn with_require_gateway_intent(mut self, required: bool) -> Self {
+        self.require_gateway_intent = required;
+        self
     }
 
     pub(crate) fn with_writer(mut self, writer: Writer) -> Self {
@@ -797,7 +809,21 @@ impl TokenEndpoint {
             }
         };
         let (caller, with_proof) = self.caller_of(peer, body.actor.as_ref(), self.clock.now())?;
-        if let Some(binding) = &body.operation
+        if self.require_gateway_intent
+            && matches!(
+                caller,
+                ExchangeCaller::Gateway { .. } | ExchangeCaller::GatewayWithProof { .. }
+            )
+        {
+            let Some(binding) = &body.operation else {
+                return Err(Failure::Malformed);
+            };
+            let Some(digest) = binding.intent_digest else {
+                return Err(Failure::Malformed);
+            };
+            self.wait_for_intent(&binding.operation_id, digest, deadline)
+                .await?;
+        } else if let Some(binding) = &body.operation
             && let Some(digest) = binding.intent_digest
         {
             self.wait_for_intent(&binding.operation_id, digest, deadline)

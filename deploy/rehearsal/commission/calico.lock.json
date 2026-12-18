@@ -1,0 +1,9 @@
+{
+  "url": "https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/calico.yaml",
+  "sha256": "3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495",
+  "images": {
+    "quay.io/calico/calico:v3.33.1": "sha256:fc7c26a079896ada2bea3b0bd7732430e0b095a9af726ed2150fe0894d748d4b",
+    "quay.io/calico/third-party-cni-plugins:v3.33.1": "sha256:3e1f07559df83c36cc3ff6db7d288e8893893ea9517434d5d9cf1e326737b6f3",
+    "quay.io/calico/node:v3.33.1": "sha256:1820b229f4aa6192bd2fc73930fcebd724387e6b8ff944c45061e81529bbd337"
+  }
+}

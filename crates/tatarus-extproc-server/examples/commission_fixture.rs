@@ -453,6 +453,10 @@ fn generate_read_fixture() -> Result<()> {
             "accessSha256": access.digest().to_hex(),
         }))?,
     );
+    write(
+        output.join("wal-access-sha256.txt"),
+        format!("{}\n", access.digest().to_hex()).as_bytes(),
+    );
     let pin = sha256(&fixture.roots_bytes);
     let identity = json!({
         "certificate_chain": "/run/tatarus/identity/tls.crt",
@@ -626,9 +630,9 @@ fn issue_workload_identities() -> Result<()> {
     let pods: BTreeMap<String, PodUid> =
         tatarus_canon::parse_as(&bytes, &tatarus_canon::Limits::new(8192, 3, 64))?;
     let mut names = vec![
-        ("gateway", "gateway-0", spiffe("gateway", "envoy")),
-        ("processor", "gateway-0", engine()),
-        ("envoy-client", "gateway-0", envoy_client()),
+        ("gateway", "gateway", spiffe("gateway", "envoy")),
+        ("processor", "processor-0", engine()),
+        ("envoy-client", "gateway", envoy_client()),
         ("connector", "connector-0", connector()),
         ("tokend", "tokend-0", token_service_id()),
         (
@@ -654,7 +658,7 @@ fn issue_workload_identities() -> Result<()> {
     ensure!(
         pods.keys().cloned().collect::<BTreeSet<_>>() == expected
             && pods.values().collect::<BTreeSet<_>>().len() == expected.len(),
-        "supply the eight distinct observed workload and smoke-client Pod UIDs"
+        "supply the nine distinct observed workload and smoke-client Pod UIDs"
     );
     let output = directory.join("identities");
     fs::DirBuilder::new()

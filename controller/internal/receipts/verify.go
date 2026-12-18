@@ -348,8 +348,12 @@ func validField(name string, value any) bool {
 		if !ok {
 			return false
 		}
-		_, err := n.Int64()
-		return err == nil
+		raw := string(n)
+		if raw == "" || strings.HasPrefix(raw, "-") {
+			return false
+		}
+		parsed, err := strconv.ParseUint(raw, 10, 64)
+		return err == nil && parsed <= jcs.MaxSafeInteger
 	case "trust_signers", "snapshot_signers", "approval_signers":
 		list, ok := value.([]any)
 		if !ok {

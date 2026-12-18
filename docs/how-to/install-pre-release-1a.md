@@ -92,7 +92,7 @@ findings as well: a passing threshold is not a claim of no vulnerabilities.
 The scan describes those exact images and that database snapshot, not a
 future rebuild, a deployment or every external dependency.
 
-The required [disposable cluster rehearsal](../../.github/workflows/deployment-rehearsal.yml)
+The required [disposable cluster rehearsal](../../.github/workflows/engineering-distribution.yml)
 consumes the same verified images and packaged chart. It uses pinned kind,
 Kubernetes and Calico inputs to exercise an authenticated read, missing
 authorization and unapproved-write refusals, selected network-denial cases
@@ -220,7 +220,7 @@ rendered manifests, image layers, logs or artifact archives.
 ## Install the Helm chart
 
 Use the versioned chart from the artifact's `chart/` directory or the
-[`charts/tatarusgate`](../../charts/tatarusgate/README.md) source at the
+[`deploy/helm/tatarusgate`](../../deploy/helm/tatarusgate/README.md) source at the
 same commit. Follow its Secret key inventory and fixed configuration
 paths exactly. Set `CHART` to that chart, `VALUES` to reviewed values
 containing only public configuration and existing Secret references, and
@@ -297,7 +297,7 @@ PVC alone cannot make the old journal belong to a new writer. The chart's
 TCP readiness probes do not authorize traffic.
 Perform the authenticated checks below before opening the route.
 
-Set the [sender and WAL access values](../../charts/tatarusgate/README.md#sender-identity-and-wal-access)
+Set the [sender and WAL access values](../../deploy/helm/tatarusgate/README.md)
 before activation. The processor requires configured security adapters unless
 the isolated evaluation mode is selected explicitly.
 

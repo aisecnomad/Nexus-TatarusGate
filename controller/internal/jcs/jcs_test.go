@@ -881,3 +881,65 @@ func TestApprovalDigestV1GoldenVectors(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalizeStrictNumberGrammarDepthCycleAndHostileLongMantissas(t *testing.T) {
+	// 1. Direct json.Number inputs with non-RFC-8259 Go syntax must be rejected.
+	for _, bad := range []string{
+		"1_000",
+		"0x1p4",
+		"+1",
+		"01",
+		".5",
+		"1.",
+		"1/2",
+		" 1",
+		"1 ",
+		"1" + strings.Repeat("0", 805) + "e-garbage",
+	} {
+		if out, err := jcs.Canonicalize(json.Number(bad)); err == nil {
+			t.Fatalf("Canonicalize(json.Number(%q)) accepted as %q", bad, string(out))
+		}
+	}
+
+	// 2. Hostile 4096-byte mantissas must parse in O(n) without big.Rat GCD blowup.
+	start := time.Now()
+	hostile := "[0." + strings.Repeat("9", 4085) + "e-399]"
+	got, err := jcs.CanonicalizeJSON([]byte(hostile), jcs.ParseOptions{MaxBytes: 1 << 20})
+	if err != nil || string(got) != "[0]" {
+		t.Fatalf("hostile underflow literal failed: got=%q err=%v", string(got), err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("hostile long-mantissa parse too slow: %v", elapsed)
+	}
+
+	// Exact binary64 subnormal midpoint 2^-1075 (rounds to even -> 0) vs +sticky bit (rounds up -> 5e-324).
+	midpoint := "24703282292062327208828439643411068618252990130716238221279284125033775363510437593264991818081799618989828234772285886546332835517796989819938739800539093906315035659515570226392290858392449105184435931802849936536152500319370457678249219365623669863658480757001585769269903706311928279558551332927834338409351978015531246597263579574622766465272827220056374006485499977096599470454020828166226237857393450736339007967761930577506740176324673600968951340535537458516661134223766678604162159680461914467291840300530057530849048765391711386591646239524912623653881879636239373280423891018672348497668235089863388587925628302755995657524455507255189313690836254779186948667994968324049705821028513185451396213837722826145437693412532098591327667236328125"
+	if got, err := jcs.CanonicalizeJSON([]byte("[0."+strings.Repeat("0", 323)+midpoint+"]"), jcs.ParseOptions{MaxBytes: 1 << 20}); err != nil || string(got) != "[0]" {
+		t.Fatalf("exact 2^-1075 midpoint: got=%q err=%v, want [0]", string(got), err)
+	}
+	if got, err := jcs.CanonicalizeJSON([]byte("[0."+strings.Repeat("0", 323)+midpoint+strings.Repeat("0", 100)+"1]"), jcs.ParseOptions{MaxBytes: 1 << 20}); err != nil || string(got) != "[5e-324]" {
+		t.Fatalf("2^-1075 + sticky bit: got=%q err=%v, want [5e-324]", string(got), err)
+	}
+
+	// 3. writeCanonical on map[string]any / []any must enforce depth, cycle, and reserved key checks.
+	cyclicMap := map[string]any{}
+	cyclicMap["self"] = cyclicMap
+	if out, err := jcs.Canonicalize(cyclicMap); !errors.Is(err, jcs.ErrDepthExceeded) || out != nil {
+		t.Fatalf("expected ErrDepthExceeded for cyclic map, got out=%q err=%v", string(out), err)
+	}
+	cyclicSlice := make([]any, 1)
+	cyclicSlice[0] = cyclicSlice
+	if out, err := jcs.Canonicalize(cyclicSlice); !errors.Is(err, jcs.ErrDepthExceeded) || out != nil {
+		t.Fatalf("expected ErrDepthExceeded for cyclic slice, got out=%q err=%v", string(out), err)
+	}
+	var deep any = 1
+	for i := 0; i < jcs.DefaultMaxDepth+2; i++ {
+		deep = []any{deep}
+	}
+	if out, err := jcs.Canonicalize(deep); !errors.Is(err, jcs.ErrDepthExceeded) || out != nil {
+		t.Fatalf("expected ErrDepthExceeded for deep []any, got out=%q err=%v", string(out), err)
+	}
+	if out, err := jcs.Canonicalize(map[string]any{"$serde_json::private::Number": "1"}); !errors.Is(err, jcs.ErrMalformedJSON) || out != nil {
+		t.Fatalf("expected ErrMalformedJSON for reserved serde_json member name, got out=%q err=%v", string(out), err)
+	}
+}

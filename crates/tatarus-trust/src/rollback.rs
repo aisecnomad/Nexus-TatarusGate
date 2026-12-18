@@ -750,6 +750,32 @@ impl VersionGuard {
         })
     }
 
+    /// Checks whether a document of `kind` and `scope` with this `version`
+    /// and `content_digest` would be accepted, without mutating or persisting
+    /// the guard state.
+    ///
+    /// Use this when additional trust inputs (for example working certificates
+    /// or adapter bindings) must verify before advancing the persisted floor;
+    /// call [`Self::accept`] once every check passes.
+    ///
+    /// # Errors
+    /// Returns [`RollbackError::Rollback`] for a lower version,
+    /// [`RollbackError::ConflictingDigest`] for the same version with another
+    /// digest, or [`RollbackError::Unusable`] if the guard has failed.
+    pub fn check(
+        &self,
+        kind: &str,
+        scope: &str,
+        version: u64,
+        content_digest: &Sha256Digest,
+    ) -> Result<Accepted, RollbackError> {
+        let inner = self.inner.lock().map_err(|_| RollbackError::Unusable)?;
+        if inner.failed {
+            return Err(RollbackError::Unusable);
+        }
+        decide(&inner.entries, kind, scope, version, content_digest)
+    }
+
     /// Decides whether a document of `kind` and `scope` with this `version`
     /// and `content_digest` may be acted on, and records the decision.
     ///

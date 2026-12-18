@@ -543,8 +543,10 @@ fn observed_settings(mut settings: StreamSettings, stream: &StreamInput) -> Stre
             body_mode(protocol.response_body_mode, configured.response_body_mode);
     }
     settings.observability_mode = stream.observability_mode;
-    settings.inbound_authorization_stripped =
-        header_value(&stream.headers, "authorization").is_none();
+    settings.inbound_authorization_stripped &= !stream
+        .headers
+        .iter()
+        .any(|(name, _)| tatarus_envoy::is_authorization_alias(name));
     settings
 }
 
@@ -711,10 +713,17 @@ fn addresses(headers: &[(String, Vec<u8>)], resource: &ResourceUri) -> bool {
 /// this server reads as a refusal: a credential was offered and cannot be
 /// checked.
 fn bearer_token(headers: &[(String, Vec<u8>)]) -> Result<Option<String>, ()> {
-    let Some(value) = header_value(headers, "authorization") else {
+    let mut found = headers
+        .iter()
+        .filter(|(k, _)| k == "authorization")
+        .map(|(_, v)| v.as_slice());
+    let Some(value) = found.next() else {
         return Ok(None);
     };
-    let text = std::str::from_utf8(&value).map_err(|_| ())?;
+    if found.next().is_some() {
+        return Err(());
+    }
+    let text = std::str::from_utf8(value).map_err(|_| ())?;
     let (scheme, token) = text.trim().split_once(' ').ok_or(())?;
     if !scheme.eq_ignore_ascii_case("bearer") {
         return Err(());
@@ -898,6 +907,14 @@ mod tests {
             bearer_token(&headers(&[("authorization", "Bearer a b")])),
             Err(())
         );
+        assert_eq!(
+            bearer_token(&headers(&[
+                ("authorization", "Bearer first"),
+                ("authorization", "Bearer second"),
+            ])),
+            Err(()),
+            "duplicate authorization headers must be rejected"
+        );
     }
 
     #[test]
@@ -914,7 +931,7 @@ mod tests {
             }),
             observability_mode: true,
         };
-        let observed = observed_settings(configured, &stream);
+        let observed = observed_settings(configured.clone(), &stream);
         assert_eq!(
             observed.processing_mode.request_body_mode,
             ExtProcBodyMode::Streamed
@@ -926,6 +943,38 @@ mod tests {
         assert!(observed.observability_mode);
         assert!(!observed.inbound_authorization_stripped);
         assert!(tatarus_envoy::audit_stream_settings(&observed).is_err());
+
+        for alias in [
+            "proxy-authorization",
+            "dpop",
+            "authoriza_tion",
+            "http_authorization",
+        ] {
+            let alias_stream = StreamInput {
+                headers: headers(&[(":method", "POST"), (alias, "Bearer leaked")]),
+                body: Vec::new(),
+                protocol: None,
+                observability_mode: false,
+            };
+            let alias_observed = observed_settings(configured.clone(), &alias_stream);
+            assert!(
+                !alias_observed.inbound_authorization_stripped,
+                "surviving credential alias `{alias}` must mark inbound_authorization_stripped false"
+            );
+        }
+
+        let mut unstripped = configured;
+        unstripped.inbound_authorization_stripped = false;
+        let clean_stream = StreamInput {
+            headers: headers(&[(":method", "POST")]),
+            body: Vec::new(),
+            protocol: None,
+            observability_mode: false,
+        };
+        assert!(
+            !observed_settings(unstripped, &clean_stream).inbound_authorization_stripped,
+            "configured false inbound_authorization_stripped must never be overwritten to true"
+        );
     }
 
     #[test]

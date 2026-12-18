@@ -194,13 +194,14 @@ export type ApprovalVerdict =
 const CHALLENGE_FRESH_SECONDS = 5 * 60;
 
 export function checkApproval(check: ApprovalCheck): ApprovalVerdict {
-  const digest = approvalDigest(check.subject);
   if (check.used) return { ok: false, reason: "approval_used" };
   if (
     typeof check.now !== "number" ||
     !Number.isSafeInteger(check.now) ||
+    Object.is(check.now, -0) ||
     typeof check.subject.expiry !== "number" ||
     !Number.isSafeInteger(check.subject.expiry) ||
+    Object.is(check.subject.expiry, -0) ||
     check.subject.expiry <= check.now
   ) {
     return { ok: false, reason: "approval_expired" };
@@ -212,6 +213,12 @@ export function checkApproval(check: ApprovalCheck): ApprovalVerdict {
     check.challengeAgeSeconds > CHALLENGE_FRESH_SECONDS
   ) {
     return { ok: false, reason: "challenge_stale" };
+  }
+  let digest: string;
+  try {
+    digest = approvalDigest(check.subject);
+  } catch {
+    return { ok: false, reason: "approval_mismatch" };
   }
   if (typeof check.presentedDigest !== "string" || !constantTimeEqual(check.presentedDigest, digest)) {
     return { ok: false, reason: "approval_mismatch" };

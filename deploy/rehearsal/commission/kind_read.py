@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Commission a newly created three-node kind cluster and check one ordinary read."""
+"""Commission a newly created three-node kind + Calico cluster, verify NetworkPolicy isolation, and check one ordinary read."""
 
 import argparse
 from contextlib import contextmanager
@@ -19,34 +19,60 @@ REPO = HERE.parents[2]
 RELEASE = "r1a"
 NAMESPACE = "commissioned-read"
 NODE = "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
-ENVOY = "docker.io/envoyproxy/envoy@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb"
+ENVOY = "docker.io/envoyproxy/envoy@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded"
 CLIENT = "docker.io/library/python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
 WALS = tuple(f"wal-{i}" for i in range(3))
-ROLES = ("gateway", "connector", "tokend", "revocation", *WALS)
+STATEFUL_ROLES = ("processor", "connector", "tokend", "revocation", *WALS)
+ROLES = ("gateway", *STATEFUL_ROLES)
 CHECKER = f"{RELEASE}-smoke-client"
+GATEWAY_PROBE = f"{RELEASE}-gateway-network-probe"
+PROCESSOR_PROBE = f"{RELEASE}-processor-network-probe"
 DOMAIN = "spiffe://drill.example/"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
-READ_REASONS = ("stale_freshness", "record_unavailable", "dependency_unavailable", "invalid_token",
-                "unauthenticated", "route_forbidden", "policy_denied", "policy_error", "tool_unavailable",
-                "invalid_target", "insufficient_scope", "overloaded", "rate_limited")
-STAGES = ("authenticate", "verify_tokens", "admit", "validate", "authorize", "inspect_request",
-          "dispatch", "inspect_and_record")
+READ_REASONS = (
+    "stale_freshness",
+    "record_unavailable",
+    "dependency_unavailable",
+    "invalid_token",
+    "unauthenticated",
+    "route_forbidden",
+    "policy_denied",
+    "policy_error",
+    "tool_unavailable",
+    "invalid_target",
+    "insufficient_scope",
+    "overloaded",
+    "rate_limited",
+)
+STAGES = (
+    "authenticate",
+    "verify_tokens",
+    "admit",
+    "validate",
+    "authorize",
+    "inspect_request",
+    "dispatch",
+    "inspect_and_record",
+)
 
 
 def checked(*args, **kwargs):
     return subprocess.run(args, check=True, timeout=kwargs.pop("timeout", 120), **kwargs)
 
 
-def output(*args):
-    return checked(*args, stdout=subprocess.PIPE).stdout
+def output(*args, **kwargs):
+    return checked(*args, stdout=subprocess.PIPE, **kwargs).stdout
 
 
 def public_image(reference):
     """Pull the reviewed OCI index by digest, selecting its unique Linux/amd64 manifest."""
     index = json.loads(output("docker", "buildx", "imagetools", "inspect", "--raw", reference))
-    children = [item["digest"] for item in index["manifests"]
-                if item.get("platform", {}).get("os") == "linux"
-                and item["platform"].get("architecture") == "amd64"]
+    children = [
+        item["digest"]
+        for item in index["manifests"]
+        if item.get("platform", {}).get("os") == "linux"
+        and item["platform"].get("architecture") == "amd64"
+    ]
     if len(children) != 1 or not DIGEST.fullmatch(children[0]):
         raise ValueError("expected exactly one Linux/amd64 manifest in " + reference)
     return reference.split("@")[0] + "@" + children[0]
@@ -73,34 +99,149 @@ def packaged(dist):
     return chart, oci, image
 
 
+def install_calico(kubeconfig, context, private):
+    lock = json.loads((HERE / "calico.lock.json").read_text(encoding="utf-8"))
+    raw_manifest = private / "calico-upstream.yaml"
+    checked(
+        "curl",
+        "--disable",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-time",
+        "180",
+        "--output",
+        str(raw_manifest),
+        lock["url"],
+        timeout=200,
+    )
+    if digest(raw_manifest) != lock["sha256"]:
+        raise ValueError("downloaded Calico manifest SHA-256 mismatch")
+    manifest_text = raw_manifest.read_text(encoding="utf-8")
+    seen_images = set(re.findall(r"^\s*image:\s*(\S+)\s*$", manifest_text, re.MULTILINE))
+    if seen_images != set(lock["images"]):
+        raise ValueError("Calico manifest image set differs from calico.lock.json")
+    for image, pin in lock["images"].items():
+        if not DIGEST.fullmatch(pin):
+            raise ValueError("Calico image missing sha256 digest pin")
+        manifest_text = manifest_text.replace(f"image: {image}\n", f"image: {image}@{pin}\n")
+    pinned_manifest = private / "calico-pinned.yaml"
+    pinned_manifest.write_text(manifest_text, encoding="utf-8")
+
+    kctl = ["kubectl", "--kubeconfig", str(kubeconfig), "--context", context]
+    checked(*kctl, "apply", "--server-side", "-f", str(pinned_manifest), stdout=subprocess.DEVNULL, timeout=240)
+    checked(
+        *kctl,
+        "-n",
+        "kube-system",
+        "rollout",
+        "status",
+        "daemonset/calico-node",
+        "--timeout=300s",
+        stdout=subprocess.DEVNULL,
+        timeout=320,
+    )
+    checked(
+        *kctl,
+        "-n",
+        "kube-system",
+        "rollout",
+        "status",
+        "deployment/calico-kube-controllers",
+        "--timeout=180s",
+        stdout=subprocess.DEVNULL,
+        timeout=200,
+    )
+    checked(
+        *kctl,
+        "wait",
+        "--for=condition=Ready",
+        "nodes",
+        "--all",
+        "--timeout=180s",
+        stdout=subprocess.DEVNULL,
+        timeout=200,
+    )
+    checked(
+        *kctl,
+        "-n",
+        "kube-system",
+        "rollout",
+        "status",
+        "deployment/coredns",
+        "--timeout=180s",
+        stdout=subprocess.DEVNULL,
+        timeout=200,
+    )
+    return lock
+
+
 @contextmanager
 def new_cluster(private):
-    # The random name and dedicated kubeconfig keep this check away from an operator's cluster.
     name = "tg-read-" + secrets.token_hex(8)
     if name in output("kind", "get", "clusters").decode().split():
         raise ValueError("generated cluster name is already in use")
     kubeconfig = private / "kubeconfig"
     topology = private / "cluster.yaml"
-    topology.write_text("kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n"
-                        "- role: control-plane\n- role: worker\n- role: worker\n")
-    # Cleanup also handles a partial creation. All commands constrain their own target.
+    topology.write_text(
+        "kind: Cluster\n"
+        "apiVersion: kind.x-k8s.io/v1alpha4\n"
+        "networking:\n"
+        "  disableDefaultCNI: true\n"
+        "  podSubnet: 192.168.0.0/16\n"
+        "nodes:\n"
+        "  - role: control-plane\n"
+        "  - role: worker\n"
+        "  - role: worker\n",
+        encoding="utf-8",
+    )
     try:
-        checked("kind", "create", "cluster", "--name", name, "--image", NODE, "--config", topology,
-                "--kubeconfig", kubeconfig, "--wait", "4m", timeout=420)
-        yield name, kubeconfig
+        checked(
+            "kind",
+            "create",
+            "cluster",
+            "--name",
+            name,
+            "--image",
+            NODE,
+            "--config",
+            topology,
+            "--kubeconfig",
+            kubeconfig,
+            "--wait",
+            "0s",
+            timeout=300,
+        )
+        calico_lock = install_calico(kubeconfig, "kind-" + name, private)
+        yield name, kubeconfig, calico_lock
     finally:
         checked("kind", "delete", "cluster", "--name", name, "--kubeconfig", kubeconfig, timeout=180)
 
 
-def values(service, envoy, roots, wal_pins):
-    selectors = {"namespaceLabels": {"kubernetes.io/metadata.name": NAMESPACE},
-                 "podLabels": {"tatarusgate.io/commission-caller": "true"}}
+def values(service, envoy, roots, wal_access):
+    selectors = {
+        "namespaceLabels": {"kubernetes.io/metadata.name": NAMESPACE},
+        "podLabels": {"tatarusgate.io/commission-caller": "true"},
+    }
     return {
-        "images": {"services": service, "envoy": envoy}, "imagePullPolicy": "Never",
-        "trustDomain": "drill.example", "trustRootsSha256": roots, "issuer": "https://tokens.dev.example",
-        "resource": "https://records.internal/mcp", "route": "records-v1", "revocationCluster": "local-drill",
+        "images": {"services": service, "envoy": envoy},
+        "imagePullPolicy": "Never",
+        "trustDomain": "drill.example",
+        "trustRootsSha256": roots,
+        "issuer": "https://tokens.dev.example",
+        "resource": "https://records.internal/mcp",
+        "route": "records-v1",
+        "revocationCluster": "local-drill",
+        "walAccess": {"version": 1, "sha256": wal_access},
+        "evaluationAdapters": True,
         "identities": {
-            "agent": DOMAIN + "ns/finance/sa/refund-agent", "gateway": DOMAIN + "ns/gateway/sa/envoy",
+            "agent": DOMAIN + "ns/finance/sa/refund-agent",
+            "gateway": DOMAIN + "ns/gateway/sa/envoy",
             "processor": DOMAIN + "ns/gateway/sa/engine",
             "envoyClient": DOMAIN + "ns/gateway/sa/envoy-client",
             "connector": DOMAIN + "ns/finance/sa/records-connector",
@@ -108,47 +249,164 @@ def values(service, envoy, roots, wal_pins):
             "revocation": DOMAIN + "ns/rehearsal/sa/authority",
             "wal": [DOMAIN + "ns/tatarus-system/sa/" + r for r in WALS],
         },
-        "bootstrap": {"backend": True, "revocation": True}, "storage": {"size": "32Mi"},
-        "adapterMode": "evaluation",
-        "wal": {"accessVersion": wal_pins["accessVersion"], "accessSha256": wal_pins["accessSha256"],
-                "tolerations": [{"key": "node-role.kubernetes.io/control-plane", "operator": "Exists",
-                                 "effect": "NoSchedule"}]},
-        "client": selectors, "tokenEntry": selectors,
+        "bootstrap": {
+            "backend": True,
+            "revocation": True,
+            "notAfter": int((time.time() + 3600) * 1000),
+        },
+        "storage": {"size": "32Mi"},
+        "wal": {
+            "tolerations": [
+                {
+                    "key": "node-role.kubernetes.io/control-plane",
+                    "operator": "Exists",
+                    "effect": "NoSchedule",
+                }
+            ]
+        },
+        "client": selectors,
+        "tokenEntry": selectors,
     }
 
 
 def checker(image):
     return {
-        "apiVersion": "v1", "kind": "Pod",
+        "apiVersion": "v1",
+        "kind": "Pod",
         "metadata": {"name": CHECKER, "labels": {"tatarusgate.io/commission-caller": "true"}},
         "spec": {
-            "automountServiceAccountToken": False, "restartPolicy": "Never", "enableServiceLinks": False,
-            "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532,
-                                "fsGroup": 65532, "seccompProfile": {"type": "RuntimeDefault"}},
-            "containers": [{"name": "client", "image": image, "imagePullPolicy": "Never",
-                            "command": ["python3", "-I", "-B", "-c", "import time; time.sleep(1800)"],
-                            "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
-                                                "capabilities": {"drop": ["ALL"]}},
-                            "resources": {"limits": {"cpu": "250m", "memory": "64Mi"}},
-                            "volumeMounts": [{"name": "identities", "mountPath": "/identities", "readOnly": True}]}],
-            "volumes": [{"name": "identities", "secret": {"secretName": RELEASE + "-client", "defaultMode": 0o440,
-                         "items": [{"key": role + "." + f, "path": role + "/" + f}
-                                   for role in ("edge", "agent") for f in ("ca.crt", "tls.crt", "tls.key")]}}],
+            "automountServiceAccountToken": False,
+            "restartPolicy": "Never",
+            "enableServiceLinks": False,
+            "nodeSelector": {"kubernetes.io/os": "linux", "kubernetes.io/arch": "amd64"},
+            "securityContext": {
+                "runAsNonRoot": True,
+                "runAsUser": 65532,
+                "runAsGroup": 65532,
+                "fsGroup": 65532,
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+            "containers": [
+                {
+                    "name": "client",
+                    "image": image,
+                    "imagePullPolicy": "Never",
+                    "command": ["python3", "-I", "-B", "-c", "import time; time.sleep(1800)"],
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "readOnlyRootFilesystem": True,
+                        "capabilities": {"drop": ["ALL"]},
+                    },
+                    "resources": {"limits": {"cpu": "250m", "memory": "64Mi"}},
+                    "volumeMounts": [{"name": "identities", "mountPath": "/identities", "readOnly": True}],
+                }
+            ],
+            "volumes": [
+                {
+                    "name": "identities",
+                    "secret": {
+                        "secretName": RELEASE + "-client",
+                        "defaultMode": 0o440,
+                        "items": [
+                            {"key": role + "." + f, "path": role + "/" + f}
+                            for role in ("edge", "agent")
+                            for f in ("ca.crt", "tls.crt", "tls.key")
+                        ],
+                    },
+                }
+            ],
         },
     }
 
 
-def pod_name(role):
+def component_probe_pod(name, component, image):
+    """Unready Pod carrying exact component labels to verify live Calico egress/ingress policy."""
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": name,
+            "labels": {
+                "app.kubernetes.io/name": "tatarusgate",
+                "app.kubernetes.io/instance": RELEASE,
+                "app.kubernetes.io/component": component,
+            },
+        },
+        "spec": {
+            "automountServiceAccountToken": False,
+            "restartPolicy": "Never",
+            "enableServiceLinks": False,
+            "nodeSelector": {"kubernetes.io/os": "linux", "kubernetes.io/arch": "amd64"},
+            "securityContext": {
+                "runAsNonRoot": True,
+                "runAsUser": 65532,
+                "runAsGroup": 65532,
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+            "containers": [
+                {
+                    "name": "probe",
+                    "image": image,
+                    "imagePullPolicy": "Never",
+                    "command": ["python3", "-I", "-B", "-c", "import time; time.sleep(600)"],
+                    "readinessProbe": {
+                        "exec": {"command": ["python3", "-I", "-B", "-c", "raise SystemExit(1)"]},
+                        "periodSeconds": 2,
+                    },
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "readOnlyRootFilesystem": True,
+                        "capabilities": {"drop": ["ALL"]},
+                    },
+                    "resources": {"limits": {"cpu": "100m", "memory": "48Mi"}},
+                }
+            ],
+        },
+    }
+
+
+def stateful_pod_name(role):
     return f"{RELEASE}-{role}-0"
 
 
+def resolve_gateway_pod(pods):
+    matches = [
+        pod
+        for pod in pods.values()
+        if pod["metadata"].get("labels", {}).get("app.kubernetes.io/instance") == RELEASE
+        and pod["metadata"].get("labels", {}).get("app.kubernetes.io/component") == "gateway"
+        and pod["metadata"]["name"] != GATEWAY_PROBE
+    ]
+    if len(matches) != 1:
+        raise RuntimeError(f"expected 1 gateway Deployment Pod, found {len(matches)}")
+    return matches[0]
+
+
 def fixtures(mode, directory, service, client):
-    env = dict(os.environ, FIXTURE_OUTPUT=str(directory), FIXTURE_RELEASE=RELEASE,
-               FIXTURE_NAMESPACE=NAMESPACE, FIXTURE_SERVICE_IMAGE=service,
-               FIXTURE_CLIENT_IMAGE_SHA256=client.split("@sha256:")[1],
-               FIXTURE_POD_UIDS=str(directory / "pod-uids.json"))
-    checked("cargo", "run", "--quiet", "--locked", "-p", "tatarus-extproc-server",
-            "--example", "commission_fixture", "--", mode, cwd=REPO, env=env, timeout=1500)
+    env = dict(
+        os.environ,
+        FIXTURE_OUTPUT=str(directory),
+        FIXTURE_RELEASE=RELEASE,
+        FIXTURE_NAMESPACE=NAMESPACE,
+        FIXTURE_SERVICE_IMAGE=service,
+        FIXTURE_CLIENT_IMAGE_SHA256=client.split("@sha256:")[1],
+        FIXTURE_POD_UIDS=str(directory / "pod-uids.json"),
+    )
+    checked(
+        "cargo",
+        "run",
+        "--quiet",
+        "--locked",
+        "-p",
+        "tatarus-extproc-server",
+        "--example",
+        "commission_fixture",
+        "--",
+        mode,
+        cwd=REPO,
+        env=env,
+        timeout=1500,
+    )
 
 
 def files(directory):
@@ -161,43 +419,84 @@ def create_files(kube, kind, name, contents):
         args.append("generic")
     if not contents:
         raise ValueError("empty Kubernetes input: " + name)
-    checked(*kube, *args, f"{RELEASE}-{name}", *[f"--from-file={key}={path}" for key, path in contents.items()],
-            stdout=subprocess.DEVNULL)
+    checked(
+        *kube,
+        *args,
+        f"{RELEASE}-{name}",
+        *[f"--from-file={key}={path}" for key, path in contents.items()],
+        stdout=subprocess.DEVNULL,
+    )
 
 
-def wait_ready(kube, pods):
-    checked(*kube, "wait", "--request-timeout=245s", "--for=condition=Ready", "--timeout=240s", *["pod/" + name for name in pods], timeout=260)
+def wait_ready(kube, pod_names):
+    checked(
+        *kube,
+        "wait",
+        "--request-timeout=245s",
+        "--for=condition=Ready",
+        "--timeout=240s",
+        *["pod/" + name for name in pod_names],
+        timeout=260,
+    )
 
 
 def snapshot(kube):
-    return {pod["metadata"]["name"]: pod for pod in json.loads(output(*kube, "get", "pods", "-o", "json"))["items"]}
+    return {
+        pod["metadata"]["name"]: pod
+        for pod in json.loads(output(*kube, "get", "pods", "-o", "json"))["items"]
+    }
 
 
 def observed_identities(kube):
-    names = {CHECKER, *(pod_name(role) for role in ROLES)}
-    deadline = time.monotonic() + 120
+    expected_stateful = {CHECKER, *(stateful_pod_name(role) for role in STATEFUL_ROLES)}
+    deadline = time.monotonic() + 150
     while time.monotonic() < deadline:
         pods = snapshot(kube)
-        if set(pods) == names:
-            return {name: pods[name]["metadata"]["uid"] for name in sorted(pods)}
+        gw_candidates = [
+            pod
+            for pod in pods.values()
+            if pod["metadata"].get("labels", {}).get("app.kubernetes.io/instance") == RELEASE
+            and pod["metadata"].get("labels", {}).get("app.kubernetes.io/component") == "gateway"
+        ]
+        if len(gw_candidates) == 1 and expected_stateful.issubset(set(pods)):
+            gw_pod = gw_candidates[0]
+            logical_uids = {f"{RELEASE}-gateway": gw_pod["metadata"]["uid"]}
+            for name in sorted(expected_stateful):
+                logical_uids[name] = pods[name]["metadata"]["uid"]
+            return logical_uids, gw_pod["metadata"]["name"]
         time.sleep(1)
-    raise RuntimeError("expected seven workload Pods and one smoke client")
+    raise RuntimeError("expected one gateway Deployment Pod, seven StatefulSet Pods, and one smoke client")
 
 
-def verified_pods(pods, uids, images):
-    if set(pods) != set(uids):
-        raise RuntimeError("Pod inventory changed")
+def verified_pods(pods, logical_uids, gateway_pod_name, images):
+    expected_names = {CHECKER, gateway_pod_name, *(stateful_pod_name(r) for r in STATEFUL_ROLES)}
+    if set(pods) != expected_names:
+        raise RuntimeError(f"Pod inventory changed: expected {sorted(expected_names)}, got {sorted(pods)}")
     receipt = {}
     for role in (*ROLES, "client"):
-        name = CHECKER if role == "client" else pod_name(role)
-        pod = pods[name]
-        if pod["metadata"]["uid"] != uids[name] or not any(
+        if role == "client":
+            actual_name = CHECKER
+            logical_key = CHECKER
+        elif role == "gateway":
+            actual_name = gateway_pod_name
+            logical_key = f"{RELEASE}-gateway"
+        else:
+            actual_name = stateful_pod_name(role)
+            logical_key = actual_name
+        pod = pods[actual_name]
+        if pod["metadata"]["uid"] != logical_uids[logical_key] or not any(
             c["type"] == "Ready" and c["status"] == "True" for c in pod["status"]["conditions"]
         ):
-            raise RuntimeError("Pod identity or readiness changed: " + name)
+            raise RuntimeError("Pod identity or readiness changed: " + actual_name)
         containers = {item["name"]: item for item in pod["status"]["containerStatuses"]}
         if role == "gateway":
-            expected = {"gateway": images["envoy"], "processor": images["services"]}
+            expected = {"gateway": images["envoy"]}
+            if pod["spec"]["serviceAccountName"] != f"{RELEASE}-gateway" or pod["spec"]["securityContext"]["runAsUser"] != 10010:
+                raise RuntimeError("gateway Pod does not run under its dedicated ServiceAccount and UID 10010")
+        elif role == "processor":
+            expected = {"processor": images["services"]}
+            if pod["spec"]["serviceAccountName"] != f"{RELEASE}-processor" or pod["spec"]["securityContext"]["runAsUser"] != 10011:
+                raise RuntimeError("processor Pod does not run under its dedicated ServiceAccount and UID 10011")
         elif role == "client":
             expected = {"client": images["client"]}
         elif role == "connector":
@@ -205,17 +504,172 @@ def verified_pods(pods, uids, images):
         else:
             expected = {"wal" if role in WALS else role: images["services"]}
         if set(containers) != set(expected):
-            raise RuntimeError("unexpected containers: " + name)
+            raise RuntimeError("unexpected containers: " + actual_name)
         ids = {}
         for container, reference in expected.items():
             actual = containers[container]
             if not actual["ready"] or actual["imageID"].split("@")[-1] != reference.split("@")[-1]:
-                raise RuntimeError("container image or readiness mismatch: " + name + "/" + container)
+                raise RuntimeError("container image or readiness mismatch: " + actual_name + "/" + container)
             ids[container] = reference
-        receipt[role] = {"uid": uids[name], "node": pod["spec"]["nodeName"], "images": ids}
+        receipt[role] = {"uid": logical_uids[logical_key], "node": pod["spec"]["nodeName"], "images": ids}
     if len({receipt[role]["node"] for role in WALS}) != 3:
         raise RuntimeError("WAL replicas did not occupy three distinct nodes")
     return receipt
+
+
+def service_ports(kube):
+    """Read each role's live listening TCP port from its Kubernetes Service."""
+    services = {
+        svc["metadata"]["name"]: svc
+        for svc in json.loads(output(*kube, "get", "services", "-o", "json"))["items"]
+    }
+    ports = {}
+    for role in ROLES:
+        svc = services.get(f"{RELEASE}-{role}")
+        if not svc or len(svc["spec"].get("ports") or []) != 1:
+            raise RuntimeError(f"expected single-port Service for {RELEASE}-{role}")
+        port = svc["spec"]["ports"][0]["port"]
+        if type(port) is not int or not (1 <= port <= 65535):
+            raise RuntimeError(f"invalid Service port for {RELEASE}-{role}")
+        ports[role] = port
+    return ports
+
+
+def tcp_probe(kube, from_pod, host, port):
+    """Return one of 'open', 'timeout', 'refused', or 'error' for a live TCP connect."""
+    probe_code = (
+        "import errno, socket, sys\n"
+        "try:\n"
+        "    with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3.0):\n"
+        "        print('TATARUS_TCP_RESULT=open')\n"
+        "except TimeoutError:\n"
+        "    print('TATARUS_TCP_RESULT=timeout')\n"
+        "except ConnectionRefusedError:\n"
+        "    print('TATARUS_TCP_RESULT=refused')\n"
+        "except OSError as exc:\n"
+        "    if exc.errno == errno.ETIMEDOUT:\n"
+        "        print('TATARUS_TCP_RESULT=timeout')\n"
+        "    elif exc.errno == errno.ECONNREFUSED:\n"
+        "        print('TATARUS_TCP_RESULT=refused')\n"
+        "    else:\n"
+        "        print('TATARUS_TCP_RESULT=error')\n"
+    )
+    res = subprocess.run(
+        [*kube, "exec", from_pod, "--", "python3", "-I", "-B", "-c", probe_code, host, str(port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=20,
+        check=False,
+    )
+    markers = re.findall(rb"^TATARUS_TCP_RESULT=(open|timeout|refused|error)$", res.stdout, re.MULTILINE)
+    if res.returncode != 0 or len(markers) != 1:
+        raise RuntimeError(f"TCP probe exec failed in {from_pod} -> {host}:{port}")
+    return markers[0].decode("ascii")
+
+
+def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
+    """Exercise live Calico L3/L4 NetworkPolicy across caller, gateway, and processor pods."""
+    ports = service_ports(kube)
+    ips = {"gateway": pods[gateway_pod_name]["status"]["podIP"]}
+    for role in STATEFUL_ROLES:
+        ips[role] = pods[stateful_pod_name(role)]["status"]["podIP"]
+
+    probe_specs = [
+        (GATEWAY_PROBE, "gateway"),
+        (PROCESSOR_PROBE, "processor"),
+    ]
+    for probe_name, component in probe_specs:
+        checked(
+            *kube,
+            "create",
+            "-f",
+            "-",
+            input=json.dumps(component_probe_pod(probe_name, component, client_image)).encode(),
+            stdout=subprocess.DEVNULL,
+        )
+
+    observed = {}
+    try:
+        for probe_name, _ in probe_specs:
+            checked(
+                *kube,
+                "wait",
+                "--for=jsonpath={.status.phase}=Running",
+                f"pod/{probe_name}",
+                "--timeout=120s",
+                stdout=subprocess.DEVNULL,
+                timeout=130,
+            )
+
+        def expect(label, src_pod, target_role, expected_state):
+            state = tcp_probe(kube, src_pod, ips[target_role], ports[target_role])
+            observed[label] = state
+            if state != expected_state:
+                raise RuntimeError(
+                    f"Calico isolation check {label} ({src_pod} -> {target_role}:{ports[target_role]}) "
+                    f"returned {state!r}, expected {expected_state!r}"
+                )
+
+        # Pre-check positive controls prove every target listener is live and reachable
+        # by its authorized caller (including connector, revocation, and all three WAL replicas).
+        expect("caller_to_gateway", CHECKER, "gateway", "open")
+        expect("caller_to_tokend", CHECKER, "tokend", "open")
+        expect("gateway_to_processor", GATEWAY_PROBE, "processor", "open")
+        expect("gateway_to_connector", GATEWAY_PROBE, "connector", "open")
+        expect("processor_to_connector", PROCESSOR_PROBE, "connector", "open")
+        expect("processor_to_tokend", PROCESSOR_PROBE, "tokend", "open")
+        expect("processor_to_revocation", PROCESSOR_PROBE, "revocation", "open")
+        for wal in WALS:
+            expect(f"processor_to_{wal}", PROCESSOR_PROBE, wal, "open")
+
+        # Negative isolation probes MUST time out (Calico DROP), never connect or ECONNREFUSED.
+        for target in ("processor", "connector", "revocation", *WALS):
+            expect(f"caller_to_{target}_denied", CHECKER, target, "timeout")
+        for target in ("tokend", "revocation", *WALS):
+            expect(f"gateway_to_{target}_denied", GATEWAY_PROBE, target, "timeout")
+        expect("processor_to_gateway_denied", PROCESSOR_PROBE, "gateway", "timeout")
+
+        # Post-check positive controls confirm no listener exited during negative probes.
+        expect("post_caller_to_gateway", CHECKER, "gateway", "open")
+        expect("post_caller_to_tokend", CHECKER, "tokend", "open")
+        expect("post_gateway_to_processor", GATEWAY_PROBE, "processor", "open")
+        expect("post_gateway_to_connector", GATEWAY_PROBE, "connector", "open")
+        expect("post_processor_to_connector", PROCESSOR_PROBE, "connector", "open")
+        expect("post_processor_to_revocation", PROCESSOR_PROBE, "revocation", "open")
+        for wal in WALS:
+            expect(f"post_processor_to_{wal}", PROCESSOR_PROBE, wal, "open")
+    finally:
+        for probe_name, _ in probe_specs:
+            checked(
+                *kube,
+                "delete",
+                "pod",
+                probe_name,
+                "--ignore-not-found",
+                "--wait=true",
+                stdout=subprocess.DEVNULL,
+                timeout=90,
+            )
+
+    return {
+        "cni": "calico-v3.33.1",
+        "ports": ports,
+        "probes": observed,
+        "caller_to_gateway_8443_allowed": True,
+        "caller_to_processor_9443_denied": True,
+        "caller_to_connector_8443_denied": True,
+        "caller_to_revocation_8443_denied": True,
+        "caller_to_all_wal_8443_denied": True,
+        "gateway_to_processor_9443_allowed": True,
+        "gateway_to_connector_8443_allowed": True,
+        "gateway_to_tokend_8443_denied": True,
+        "gateway_to_revocation_8443_denied": True,
+        "gateway_to_all_wal_8443_denied": True,
+        "processor_to_connector_8443_allowed": True,
+        "processor_to_revocation_8443_allowed": True,
+        "processor_to_all_wal_8443_allowed": True,
+        "processor_to_gateway_8443_denied": True,
+    }
 
 
 def read_observation(response):
@@ -240,9 +694,27 @@ def import_images(name, archive, images):
         raise RuntimeError("expected three kind nodes")
     for node in nodes:
         with archive.open("rb") as stream:
-            checked("docker", "exec", "-i", node, "ctr", "--namespace", "k8s.io", "images", "import",
-                    "--local", "--platform", "linux/amd64", "--base-name", "ghcr.io/aisecnomad/tatarusgate",
-                    "--digests", "-", stdin=stream, stdout=subprocess.DEVNULL, timeout=180)
+            checked(
+                "docker",
+                "exec",
+                "-i",
+                node,
+                "ctr",
+                "--namespace",
+                "k8s.io",
+                "images",
+                "import",
+                "--local",
+                "--platform",
+                "linux/amd64",
+                "--base-name",
+                "ghcr.io/aisecnomad/tatarusgate",
+                "--digests",
+                "-",
+                stdin=stream,
+                stdout=subprocess.DEVNULL,
+                timeout=180,
+            )
         for image in (images["envoy"], images["client"]):
             checked("docker", "exec", node, "crictl", "pull", image, stdout=subprocess.DEVNULL, timeout=200)
         for image in images.values():
@@ -251,36 +723,53 @@ def import_images(name, archive, images):
                 raise RuntimeError("image missing on node: " + image)
 
 
-def commission(kube, fixture, images):
-    ids = observed_identities(kube)
-    (fixture / "pod-uids.json").write_text(json.dumps(ids))
+def commission(kube, fixture, images, calico_lock):
+    logical_uids, gateway_pod_name = observed_identities(kube)
+    (fixture / "pod-uids.json").write_text(json.dumps(logical_uids), encoding="utf-8")
     fixtures("issue", fixture, images["services"], images["client"])
     certificates = fixture / "identities"
     if not (certificates / "ca-sha256.txt").is_file():
         raise RuntimeError("identity generation incomplete")
     config = fixture / "inputs/configs"
     secret = fixture / "inputs/secrets"
-    for role in (*ROLES, "processor", "envoy-client"):
+    for role in (*ROLES, "envoy-client"):
         material = files(certificates / role)
         if (secret / role).is_dir():
             material.update(files(secret / role))
         create_files(kube, "secret", role + "-identity", material)
     create_files(kube, "secret", "tokend-keystore", files(secret / "tokend-keystore"))
-    create_files(kube, "secret", "client", {r + "." + key: path for r in ("agent", "edge")
-                                            for key, path in files(certificates / r).items()})
+    create_files(
+        kube,
+        "secret",
+        "client",
+        {r + "." + key: path for r in ("agent", "edge") for key, path in files(certificates / r).items()},
+    )
     credential = fixture / "backend-credential"
-    credential.write_text(secrets.token_hex(32))
+    credential.write_text(secrets.token_hex(32), encoding="utf-8")
     create_files(kube, "secret", "backend-credential", {"credential": credential})
     seed = fixture / "records.json"
     body = secrets.token_hex(32)
-    seed.write_text(json.dumps([{"id": "sample-1", "body": body, "notes": []}]))
+    seed.write_text(json.dumps([{"id": "sample-1", "body": body, "notes": []}]), encoding="utf-8")
     create_files(kube, "configmap", "backend-seed", {"records.json": seed})
     for role in ("tokend", "revocation", *WALS):
         create_files(kube, "configmap", role + "-config", files(config / role))
-    wait_ready(kube, [CHECKER, *(pod_name(role) for role in ("tokend", "revocation", *WALS))])
+    wait_ready(kube, [CHECKER, *(stateful_pod_name(role) for role in ("tokend", "revocation", *WALS))])
     script = (HERE / "read_smoke.py").read_bytes()
-    command = [*kube, "exec", "-i", CHECKER, "--", "python3", "-I", "-B", "-",
-               "--secrets", "/identities", "--token-host", RELEASE + "-tokend"]
+    command = [
+        *kube,
+        "exec",
+        "-i",
+        CHECKER,
+        "--",
+        "python3",
+        "-I",
+        "-B",
+        "-",
+        "--secrets",
+        "/identities",
+        "--token-host",
+        RELEASE + "-tokend",
+    ]
 
     def call(*flags):
         result = subprocess.run([*command, *flags], input=script, stdout=subprocess.PIPE, timeout=45, check=False)
@@ -292,12 +781,21 @@ def commission(kube, fixture, images):
     for role in ("connector", "processor"):
         (config / role / "working-certificates.json").write_bytes(contents)
         create_files(kube, "configmap", role + "-config", files(config / role))
-    wait_ready(kube, list(ids))
-    report = {"release_authorized": False, "observed_utc": datetime.now(timezone.utc).isoformat(),
-              "scope": "one authorized sample read on a disposable, single-host three-node kind cluster",
-              "pods": verified_pods(snapshot(kube), ids, images),
-              "trust_roots_sha256": (fixture / "trust-root-sha256.txt").read_text().strip(),
-              "working_certificates_sha256": hashlib.sha256(contents).hexdigest()}
+    all_pod_names = [CHECKER, gateway_pod_name, *(stateful_pod_name(r) for r in STATEFUL_ROLES)]
+    wait_ready(kube, all_pod_names)
+    current_pods = snapshot(kube)
+    verified = verified_pods(current_pods, logical_uids, gateway_pod_name, images)
+    isolation = verify_network_isolation(kube, current_pods, gateway_pod_name, images["client"])
+    report = {
+        "release_authorized": False,
+        "observed_utc": datetime.now(timezone.utc).isoformat(),
+        "scope": "one authorized sample read and Calico NetworkPolicy isolation check on a disposable three-node kind cluster",
+        "calico": calico_lock,
+        "network_isolation": isolation,
+        "pods": verified,
+        "trust_roots_sha256": (fixture / "trust-root-sha256.txt").read_text(encoding="utf-8").strip(),
+        "working_certificates_sha256": hashlib.sha256(contents).hexdigest(),
+    }
     deadline = time.monotonic() + 45
     health_checks = 0
     while time.monotonic() < deadline:
@@ -311,17 +809,50 @@ def commission(kube, fixture, images):
     report["health_checks"] = health_checks
     health = json.loads(contents)
     key_life = health.get("working_key_valid_secs")
-    if (health.get("revocation_current") is not True or type(health.get("catalog_version")) is not int
-            or health["catalog_version"] != 1 or type(key_life) is not int or key_life < 3600):
+    if (
+        health.get("revocation_current") is not True
+        or type(health.get("catalog_version")) is not int
+        or health["catalog_version"] != 1
+        or type(key_life) is not int
+        or key_life < 3600
+    ):
         raise RuntimeError("invalid authenticated health response")
-    report["health"] = {key: health[key] for key in ("catalog_version", "revocation_current", "working_key_valid_secs")}
-    rc, contents = call("--gateway-host", RELEASE + "-gateway", "--pod-uid", ids[CHECKER], "--record", "sample-1",
-                        "--record-body-sha256", hashlib.sha256(body.encode()).hexdigest())
+    report["health"] = {
+        key: health[key] for key in ("catalog_version", "revocation_current", "working_key_valid_secs")
+    }
+    rc, contents = call(
+        "--gateway-host",
+        RELEASE + "-gateway",
+        "--pod-uid",
+        logical_uids[CHECKER],
+        "--record",
+        "sample-1",
+        "--record-body-sha256",
+        hashlib.sha256(body.encode()).hexdigest(),
+    )
     response = json.loads(contents)
     report["read"] = read_observation(response)
-    report["success"] = not rc and report["read"]["gateway_status"] == 200 and report["read"]["root_status"] == 200 \
-        and report["read"]["record_id_matched"] is True and report["read"]["record_content_matched"] is True
-    verified_pods(snapshot(kube), ids, images)
+    report["success"] = (
+        not rc
+        and report["read"]["gateway_status"] == 200
+        and report["read"]["root_status"] == 200
+        and report["read"]["record_id_matched"] is True
+        and report["read"]["record_content_matched"] is True
+    )
+    if not report["success"]:
+        import sys
+        scrub = re.compile(r"(Bearer\s+\S+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|[0-9a-f]{40,})")
+        for label, pod_name in (("gateway", gateway_pod_name), ("processor", stateful_pod_name("processor")), ("connector", stateful_pod_name("connector"))):
+            logs = subprocess.run(
+                [*kube, "logs", pod_name, "--all-containers=true", "--tail=40"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=15,
+                check=False,
+            )
+            text = scrub.sub("<redacted>", logs.stdout.decode("utf-8", errors="replace"))
+            print(f"--- sanitized {label} diagnostics ---\n{text[:4096]}", file=sys.stderr)
+    verified_pods(snapshot(kube), logical_uids, gateway_pod_name, images)
     return report
 
 
@@ -341,27 +872,50 @@ def main():
         fixture = private / "fixture"
         fixture.mkdir(mode=0o700)
         fixtures("generate", fixture, service, images["client"])
-        roots = (fixture / "trust-root-sha256.txt").read_text().strip()
+        roots = (fixture / "trust-root-sha256.txt").read_text(encoding="utf-8").strip()
+        wal_access = (fixture / "wal-access-sha256.txt").read_text(encoding="utf-8").strip()
         settings = private / "values.json"
-        wal_pins = json.loads((fixture / "wal-pins.json").read_text())
-        settings.write_text(json.dumps(values(service, images["envoy"], roots, wal_pins)))
-        with new_cluster(private) as (name, kubeconfig):
+        settings.write_text(json.dumps(values(service, images["envoy"], roots, wal_access)), encoding="utf-8")
+        with new_cluster(private) as (name, kubeconfig, calico_lock):
             import_images(name, archive, images)
             context = "kind-" + name
-            kube = ["kubectl", "--kubeconfig", str(kubeconfig), "--context", context,
-                    "--namespace", NAMESPACE, "--request-timeout", "30s"]
+            kube = [
+                "kubectl",
+                "--kubeconfig",
+                str(kubeconfig),
+                "--context",
+                context,
+                "--namespace",
+                NAMESPACE,
+                "--request-timeout",
+                "30s",
+            ]
             checked(*kube, "create", "namespace", NAMESPACE)
             checked(*kube, "create", "-f", "-", input=json.dumps(checker(images["client"])).encode())
-            checked(os.environ.get("HELM", "helm"), "install", RELEASE, chart, "--kubeconfig", kubeconfig,
-                    "--kube-context", context, "--namespace", NAMESPACE, "-f", settings, "--wait=hookOnly", "--timeout=2m")
-            receipt = commission(kube, fixture, images)
+            checked(
+                os.environ.get("HELM", "helm"),
+                "install",
+                RELEASE,
+                chart,
+                "--kubeconfig",
+                kubeconfig,
+                "--kube-context",
+                context,
+                "--namespace",
+                NAMESPACE,
+                "-f",
+                settings,
+                "--wait=hookOnly",
+                "--timeout=2m",
+            )
+            receipt = commission(kube, fixture, images, calico_lock)
             receipt.update(chart_sha256=digest(chart), service_image=service)
-            with args.report.open("x") as out:
+            with args.report.open("x", encoding="utf-8") as out:
                 json.dump(receipt, out, indent=2)
                 out.write("\n")
     if not receipt["success"]:
         raise SystemExit("the commissioned read failed; see the sanitized receipt")
-    print("Verified the seeded record through all seven ready workloads.")
+    print("Verified Calico NetworkPolicy isolation and the seeded record across all eight ready workloads.")
 
 
 if __name__ == "__main__":

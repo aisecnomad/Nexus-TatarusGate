@@ -6,18 +6,36 @@
 //! denial, malformed record references, missing task scope, lock poison, or
 //! store outage.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Mutex;
 
 use tatarus_canon::{Object, Value};
 use tatarus_core::{
-    Effect, Namespace, Reason, Refusal, RouteId, Stage, Subject, TraceId, UnixMillis,
+    BackendName, Effect, Namespace, Reason, Refusal, RouteId, Stage, Subject, TraceId, UnixMillis,
 };
 use tatarus_relationship::{
     RecordRef, Relation, RelationshipAdapter, RelationshipOutcome, RelationshipQuery,
     RelationshipStorePort, StoreId, TaskId, TypeError,
 };
+
+use super::LockPoisoned;
+
+/// Why a Registry failed Gate 5 relationship binding checks (`N6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RelationshipRegistryError {
+    /// A configured relationship rule names a route absent from the Registry.
+    MissingRoute(RouteId),
+    /// A Registry route targets a relationship-protected backend without a rule.
+    UncoveredRoute {
+        /// The unguarded route in the Registry.
+        route: RouteId,
+        /// The protected backend it targets.
+        backend: BackendName,
+    },
+    /// The internal protected-backend set lock was poisoned.
+    Poisoned(LockPoisoned),
+}
 
 /// Per-route rule mapping a verified tool argument to an OpenFGA record check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +108,10 @@ pub struct RelationshipGate {
     tenant: Namespace,
     store_id: StoreId,
     routes: BTreeMap<RouteId, RelationshipRouteRule>,
+    /// Backends reached by at least one configured relationship rule. Any
+    /// additional route targeting a protected backend without a rule is refused
+    /// at startup, on Registry reload, and at request time (`N6`).
+    protected_backends: Mutex<BTreeSet<BackendName>>,
 }
 
 impl fmt::Debug for RelationshipGate {
@@ -105,6 +127,7 @@ impl fmt::Debug for RelationshipGate {
 /// Per-call inputs evaluated by [`RelationshipGate::check`].
 pub(crate) struct RelationshipCheckInput<'a> {
     pub(crate) route: &'a RouteId,
+    pub(crate) backend: &'a BackendName,
     pub(crate) subject: &'a Subject,
     pub(crate) task_id_raw: &'a str,
     pub(crate) arguments: &'a Object,
@@ -134,18 +157,91 @@ impl RelationshipGate {
             tenant,
             store_id,
             routes,
+            protected_backends: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    /// Records the protected backends resolved from `registry` and verifies
+    /// that every rule route exists and no sibling route targets a protected
+    /// backend without a rule (`N6`).
+    pub(crate) fn bind_registry(
+        &self,
+        registry: &tatarus_registry::Registry,
+    ) -> Result<(), RelationshipRegistryError> {
+        let mut protected = self
+            .protected_backends
+            .lock()
+            .map_err(|_| RelationshipRegistryError::Poisoned(LockPoisoned))?;
+        let mut missing = None;
+        for route_id in self.routes.keys() {
+            if let Some(entry) = registry.route(route_id) {
+                protected.insert(entry.backend.clone());
+            } else if missing.is_none() {
+                missing = Some(route_id.clone());
+            }
+        }
+        if let Some(route) = missing {
+            return Err(RelationshipRegistryError::MissingRoute(route));
+        }
+        for entry in registry.routes() {
+            if protected.contains(&entry.backend) && !self.routes.contains_key(&entry.id) {
+                return Err(RelationshipRegistryError::UncoveredRoute {
+                    route: entry.id.clone(),
+                    backend: entry.backend.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies that every route bound by this gate exists in `registry` and
+    /// that no route in `registry` targets a protected backend without a rule,
+    /// without mutating `protected_backends` on refusal (`N6`).
+    pub(crate) fn check_registry(
+        &self,
+        registry: &tatarus_registry::Registry,
+    ) -> Result<(), RelationshipRegistryError> {
+        let mut backends = self
+            .protected_backends
+            .lock()
+            .map_err(|_| RelationshipRegistryError::Poisoned(LockPoisoned))?
+            .clone();
+        for route_id in self.routes.keys() {
+            let Some(entry) = registry.route(route_id) else {
+                return Err(RelationshipRegistryError::MissingRoute(route_id.clone()));
+            };
+            backends.insert(entry.backend.clone());
+        }
+        for entry in registry.routes() {
+            if backends.contains(&entry.backend) && !self.routes.contains_key(&entry.id) {
+                return Err(RelationshipRegistryError::UncoveredRoute {
+                    route: entry.id.clone(),
+                    backend: entry.backend.clone(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Evaluates the configured Gate 5 relationship check for `input.route`, if any.
     ///
-    /// Returns `Ok(())` when the route has no rule, when the call has no record
-    /// on an optional-record route (`LIFE-051`), or when OpenFGA confirms both
-    /// user relationship and task-scope membership (`POL-129`). Returns
-    /// `Err(Refusal)` on denial (`403 PolicyDenied`) or outage/poisoned lock
-    /// (`503 DependencyUnavailable`).
+    /// Returns `Ok(())` when the route has no rule and targets an unprotected
+    /// backend, when the call has no record on an optional-record route
+    /// (`LIFE-051`), or when OpenFGA confirms both user relationship and
+    /// task-scope membership (`POL-129`). Returns `Err(Refusal)` on denial
+    /// (`403 PolicyDenied`)—including any unguarded route targeting a protected
+    /// backend (`N6`)—or outage/poisoned lock (`503 DependencyUnavailable`).
     pub(crate) fn check(&self, input: &RelationshipCheckInput<'_>) -> Result<(), Refusal> {
         let Some(rule) = self.routes.get(input.route) else {
+            let protected = self.protected_backends.lock().map_err(|_| {
+                Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
+                    .with_trace(input.trace_id.clone())
+                    .with_retry_after_secs(1)
+            })?;
+            if protected.contains(input.backend) {
+                return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize)
+                    .with_trace(input.trace_id.clone()));
+            }
             return Ok(());
         };
         let record = match input.arguments.get(&rule.record_arg) {
