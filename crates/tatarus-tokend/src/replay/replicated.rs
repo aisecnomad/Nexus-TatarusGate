@@ -276,7 +276,7 @@ async fn expect_reconnected_denial<E: Eq + std::fmt::Debug>(
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires unprivileged PostgreSQL 17+ server and client binaries"]
 async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
     let domain = TrustDomain::parse("replay.test").unwrap();

@@ -98,6 +98,11 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 /// How often the identity files are checked for a renewed certificate.
 const IDENTITY_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long one control-plane working-certificate fetch may take. Startup and
+/// reload calls open a cold mutual-TLS connection to the Token Service rather
+/// than sitting on an Envoy request's 250 ms hot-path exchange budget.
+const WORKING_CERTIFICATE_REFRESH_DEADLINE: Duration = Duration::from_secs(2);
+
 /// The name this gateway gives itself in `_meta` of forwarded calls.
 const IMPLEMENTATION_NAME: &str = "tatarus-gateway";
 
@@ -723,7 +728,7 @@ where
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let Some(deadline) =
-                    tokio::time::Instant::now().checked_add(Duration::from_millis(250))
+                    tokio::time::Instant::now().checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
                 else {
                     eprintln!("tatarus-extproc-server: key refresh deadline overflowed");
                     failed = true;
@@ -903,7 +908,7 @@ async fn fetch_working_certificates(
     clock: &dyn Clock,
 ) -> Result<Vec<tatarus_crypto::dsse::Envelope>> {
     let deadline = tokio::time::Instant::now()
-        .checked_add(Duration::from_millis(250))
+        .checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
         .context("working-certificate refresh deadline")?;
     let response = client.keys(deadline).await?;
     Ok(verified_working_certificates(
