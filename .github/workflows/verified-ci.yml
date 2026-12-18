@@ -201,7 +201,7 @@ jobs:
         # steered by anything outside this checkout. --strict-collection: without
         # it, a workflow zizmor cannot parse is skipped with a warning and the
         # audit passes, so an invalid file would never be audited at all.
-        run: zizmor --offline --no-progress --strict-collection --persona regular --min-severity low --min-confidence medium --format plain .github/workflows
+        run: zizmor --offline --no-progress --strict-collection --persona regular --min-severity low --min-confidence medium --format plain .github
 
   secrets:
     name: Secret scan (full history)

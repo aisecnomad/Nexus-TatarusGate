@@ -10,7 +10,7 @@ updates:
     # A release waits three days before it is proposed: the quarantine the
     # specification asks for, so a compromised release is caught before it is pulled.
     cooldown:
-      default-days: 3
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]
@@ -22,7 +22,7 @@ updates:
     # A release waits three days before it is proposed: the quarantine the
     # specification asks for, so a compromised release is caught before it is pulled.
     cooldown:
-      default-days: 3
+      default-days: 7
     groups:
       reference:
         patterns: ['*']
@@ -33,42 +33,42 @@ updates:
     # A release waits three days before it is proposed: the quarantine the
     # specification asks for, so a compromised release is caught before it is pulled.
     cooldown:
-      default-days: 3
+      default-days: 7
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
     cooldown:
-      default-days: 3
+      default-days: 7
   - package-ecosystem: cargo
     directory: /fuzz
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
     cooldown:
-      default-days: 3
+      default-days: 7
   - package-ecosystem: gomod
     directory: /examples/envoy-baseline
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
     cooldown:
-      default-days: 3
+      default-days: 7
   - package-ecosystem: docker
     directory: /examples/fork-benchmark
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
     cooldown:
-      default-days: 3
+      default-days: 7
   - package-ecosystem: docker
     directory: /examples/revocation-cluster
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
     cooldown:
-      default-days: 3
+      default-days: 7
     # The rehearsal runs on the Python that every lane of Verified CI uses. A
     # patch release of that line is proposed; a new feature release is a
     # decision for a person, with the lanes.
@@ -83,4 +83,4 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     cooldown:
-      default-days: 3
+      default-days: 7

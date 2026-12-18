@@ -16,8 +16,6 @@ on:
       - 'tools/ci/capability_matrix.py'
       - 'tools/ci/deterministic_benchmark.py'
       - 'tools/ci/reference_rig.py'
-      - 'Cargo.toml'
-      - 'rust-toolchain.toml'
       - 'deploy/devcontainer/**'
   push:
     branches: [main]
@@ -35,8 +33,6 @@ on:
       - 'tools/ci/capability_matrix.py'
       - 'tools/ci/deterministic_benchmark.py'
       - 'tools/ci/reference_rig.py'
-      - 'Cargo.toml'
-      - 'rust-toolchain.toml'
       - 'deploy/devcontainer/**'
 
 permissions:
@@ -48,8 +44,8 @@ defaults:
     shell: bash
 
 concurrency:
-  group: envoy-wire-server-${{ github.ref }}
-  cancel-in-progress: true
+  group: envoy-wire-server-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: never

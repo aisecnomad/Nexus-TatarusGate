@@ -28,8 +28,6 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import yaml
-
 import coverage
 import validate
 
@@ -44,6 +42,8 @@ TEST_ID = re.compile(r"^(tatarus-[a-z0-9-]+)::([A-Za-z0-9_]+)::([A-Za-z0-9_:]+)$
 
 
 def load_evidence(path: Path = EVIDENCE) -> dict:
+    import yaml
+
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 

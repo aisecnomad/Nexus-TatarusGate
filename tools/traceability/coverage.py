@@ -17,8 +17,6 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import yaml
-
 import validate
 
 REPO_ROOT = validate.REPO_ROOT
@@ -36,6 +34,8 @@ CLASSES = [NEEDS_UNBUILT, NEEDS_OTHER_BRANCH, PRIMITIVES, LIBRARY]
 
 def load_map(path: Path = COMPONENT_MAP) -> tuple[dict, list[str]]:
     """The component map and the problems with it, checked against the register's vocabulary."""
+    import yaml
+
     errors: list[str] = []
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     components = data.get("components") or {}
@@ -77,6 +77,8 @@ def classify(components: list[str], comp_map: dict) -> str:
 
 
 def load_requirements() -> list[dict]:
+    import yaml
+
     rows = []
     for path in sorted(validate.REGISTER_DIR.glob("*.yaml")):
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))

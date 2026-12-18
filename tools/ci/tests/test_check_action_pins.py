@@ -422,6 +422,72 @@ class CheckActionPins(unittest.TestCase):
         errors, _ = self.check(body)
         self.assertTrue(any("persist-credentials" in e for e in errors), errors)
 
+    def test_bare_dash_step_cannot_inherit_preceding_persist_credentials(self):
+        body = (
+            "permissions: {}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps:\n"
+            f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "      -\n"
+            f"        uses: actions/checkout@{SHA} # v7.0.1\n"
+        )
+        errors, _ = self.check(body)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("persist-credentials", errors[0])
+
+        ok_body = (
+            "permissions: {}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    steps:\n"
+            "      -\n"
+            f"        uses: actions/checkout@{SHA} # v7.0.1\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+        )
+        self.assertEqual(self.check(ok_body)[0], [])
+
+    def test_local_dot_slash_requires_canonical_path_and_existing_target(self):
+        for ref in ("./", ".//action", "./../escape", "./a/../b", "./.github/actions/local@main", "./action/"):
+            with self.subTest(ref=ref):
+                errors, _ = self.check(f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: {ref}\n")
+                self.assertTrue(any("canonical local path" in e for e in errors), errors)
+
+        # When checked against a repository root, missing ./ or $/ targets fail closed.
+        missing = write_workflow(
+            self.root,
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/missing\n",
+        )
+        errors, _ = cap.check_file(missing, root=self.root)
+        self.assertTrue(any("does not exist in repository" in e for e in errors), errors)
+
+    def test_composite_actions_under_github_actions_are_scanned(self):
+        action_dir = self.root / ".github" / "actions" / "helper"
+        action_dir.mkdir(parents=True, exist_ok=True)
+        (action_dir / "action.yml").write_text(
+            "name: helper\nruns:\n  using: composite\n  steps:\n"
+            "    - uses: actions/checkout@main\n",
+            encoding="utf-8",
+        )
+        write_workflow(
+            self.root,
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/helper\n",
+        )
+        self.assertEqual(cap.main(["check", str(self.root)]), 1)
+
+        # Pinning the composite action's checkout with persist-credentials: false passes.
+        (action_dir / "action.yml").write_text(
+            "name: helper\nruns:\n  using: composite\n  steps:\n"
+            f"    - uses: actions/checkout@{SHA} # v7.0.1\n"
+            "      with:\n"
+            "        persist-credentials: false\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(cap.main(["check", str(self.root)]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

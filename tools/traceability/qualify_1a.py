@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
@@ -18,9 +19,24 @@ import route_latency  # noqa: E402
 from reference_rig import MAX_REPORT_BYTES, hex_value, require  # noqa: E402
 from route_latency import count, fields, identifier  # noqa: E402
 
-FLOOR = HERE.parents[1] / "crates/tatarus-policy/floor/release-1a.cedar"
+FLOOR_RELPATH = "crates/tatarus-policy/floor/release-1a.cedar"
+FLOOR = HERE.parents[1] / FLOOR_RELPATH
 MAX_ACTOR_DEPTH = 8  # tatarus-token/src/claims.rs
 HOPS_CEILING = 3  # tatarus-core/src/limits.rs
+
+
+def floor_sha256_for_commit(commit: str, *, repo: Path | None = None) -> str:
+    """Resolve and hash the Release 1a Cedar floor directly from the reviewed candidate commit."""
+    require(hex_value(commit, 40), "candidate commit must be a 40-hex Git object ID")
+    cmd = ["git"]
+    if repo is not None:
+        cmd.extend(["-C", str(repo)])
+    cmd.extend(["cat-file", "blob", f"{commit}:{FLOOR_RELPATH}"])
+    proc = subprocess.run(cmd, capture_output=True, check=False)
+    require(proc.returncode == 0, "unable to read Release 1a floor from candidate commit")
+    blob = proc.stdout
+    require(0 < len(blob) <= MAX_REPORT_BYTES, "invalid Release 1a floor blob size")
+    return hashlib.sha256(blob).hexdigest()
 
 
 def read(path, pin=None):
@@ -175,7 +191,10 @@ def observations(claim, data, candidate, proofs, series):
               refused=("workload", "proxy", "workload_with_credential", "proxy_with_credential"))
     elif claim in ("RC-2", "RC-8"):
         fields(data, {"floor_sha256", "checks"})
-        require(data["floor_sha256"] == read(FLOOR)[1], "installed floor differs from policy")
+        require(
+            data["floor_sha256"] == floor_sha256_for_commit(candidate["commit"]),
+            "installed floor differs from policy at candidate commit",
+        )
         if claim == "RC-2":
             cases(data["checks"], allowed=("permitted",), refused=("floor_denial", "evaluation_error"))
         else:

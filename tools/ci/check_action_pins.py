@@ -47,6 +47,7 @@ from typing import Any
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SELF_REPOSITORY_RE = re.compile(r"^\$/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
+LOCAL_ACTION_RE = re.compile(r"^\./[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 DOCKER_PIN_RE = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-f]{64}$")
 SLSA_BUILDER_RE = re.compile(
     r"^slsa-framework/slsa-github-generator/\.github/workflows/[a-z0-9_]+_slsa3\.yml$"
@@ -62,7 +63,7 @@ BARE_OR_MULTILINE_USES_RE = re.compile(
 USES_ANY_RE = re.compile(
     r"""^\s*(?:-\s+)?(?:![^\s]+\s+)?["']?uses["']?\s*:"""
 )
-STEP_START_RE = re.compile(r"^(\s*)-\s")
+STEP_START_RE = re.compile(r"^(\s*)-(?:\s|$)")
 SEQ_PREFIX_RE = re.compile(r"^(\s*-\s+)")
 JOBS_KEY_RE = re.compile(r"""^["']?jobs["']?\s*:\s*(?P<rest>.*)$""")
 MAPPING_KEY_RE = re.compile(
@@ -308,6 +309,18 @@ def workflow_files(root: Path) -> list[Path]:
     if not directory.is_dir():
         return []
     return sorted(p for p in directory.iterdir() if p.suffix in {".yml", ".yaml"} and p.is_file())
+
+
+def action_files(root: Path) -> list[Path]:
+    """Return composite action manifests under `.github/actions/**/action.{yml,yaml}`."""
+    directory = root / ".github" / "actions"
+    if not directory.is_dir():
+        return []
+    return sorted(
+        p
+        for p in directory.rglob("*")
+        if p.name in {"action.yml", "action.yaml"} and p.is_file()
+    )
 
 
 def yaml_code_mask(lines: list[str]) -> list[bool]:
@@ -776,6 +789,7 @@ def validate_flow_ast(
     raw_lines: list[str],
     errors: list[str],
     warnings: list[str],
+    root: Path | None = None,
 ) -> bool:
     """Validate parsed flow YAML AST recursively. Returns True if top-level `permissions` seen."""
     seen_top_permissions = False
@@ -793,6 +807,7 @@ def validate_flow_ast(
                     raw_lines=raw_lines,
                     errors=errors,
                     warnings=warnings,
+                    root=root,
                 ):
                     seen_top_permissions = True
         return seen_top_permissions
@@ -811,6 +826,7 @@ def validate_flow_ast(
                 raw_lines=raw_lines,
                 errors=errors,
                 warnings=warnings,
+                root=root,
             )
         return False
 
@@ -835,6 +851,7 @@ def validate_flow_ast(
                 raw_lines=raw_lines,
                 errors=errors,
                 warnings=warnings,
+                root=root,
             )
             continue
         if k == "steps":
@@ -846,6 +863,7 @@ def validate_flow_ast(
                 raw_lines=raw_lines,
                 errors=errors,
                 warnings=warnings,
+                root=root,
             )
             continue
         if k == "uses":
@@ -857,7 +875,7 @@ def validate_flow_ast(
             raw_line = raw_lines[ln - 1] if 1 <= ln <= len(raw_lines) else ""
             raw_code = strip_yaml_comment(raw_line)
             comment = raw_line[len(raw_code) :].strip() if len(raw_code) < len(raw_line) else ""
-            action = validate_uses_ref(path, ln, v, comment, errors, warnings)
+            action = validate_uses_ref(path, ln, v, comment, errors, warnings, root=root)
             if action and action.split("/")[:2] == ["actions", "checkout"]:
                 if not _step_has_persist_credentials_false(entries):
                     errors.append(
@@ -874,6 +892,7 @@ def validate_flow_ast(
             raw_lines=raw_lines,
             errors=errors,
             warnings=warnings,
+            root=root,
         )
     return seen_top_permissions
 
@@ -1011,8 +1030,42 @@ def check_permissions(
         )
 
 
+def _validate_repo_local_target(
+    where: str, ref: str, rel_path: str, root: Path, errors: list[str]
+) -> None:
+    root_resolved = root.resolve()
+    target = root / rel_path
+    try:
+        resolved = target.resolve(strict=True)
+    except OSError:
+        errors.append(f"{where}: local reference `{ref}` target does not exist in repository")
+        return
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        errors.append(f"{where}: local reference `{ref}` escapes repository root")
+        return
+    if resolved.is_file():
+        if resolved.suffix not in {".yml", ".yaml"}:
+            errors.append(f"{where}: local reference `{ref}` must target a YAML workflow or action directory")
+        return
+    if resolved.is_dir():
+        has_manifest = any(
+            (resolved / name).is_file() for name in ("action.yml", "action.yaml", "Dockerfile")
+        )
+        if not has_manifest:
+            errors.append(f"{where}: local action directory `{ref}` has no action.yml, action.yaml, or Dockerfile")
+        return
+    errors.append(f"{where}: local reference `{ref}` target is neither a file nor an action directory")
+
+
 def validate_uses_ref(
-    path: Path, line_no: int, ref: str, comment: str, errors: list[str], warnings: list[str]
+    path: Path,
+    line_no: int,
+    ref: str,
+    comment: str,
+    errors: list[str],
+    warnings: list[str],
+    *,
+    root: Path | None = None,
 ) -> str | None:
     """Validate one action reference. Returns canonical `owner/repo` for commit-pinned actions."""
     where = f"{path}:{line_no}"
@@ -1023,8 +1076,14 @@ def validate_uses_ref(
         # strings that happen to start with the self-repository prefix.
         if not SELF_REPOSITORY_RE.fullmatch(ref) or any(part in (".", "..") for part in ref[2:].split("/")):
             errors.append(f"{where}: `{ref}` must name a canonical self-repository path without an @ref")
+        elif root is not None:
+            _validate_repo_local_target(where, ref, ref[2:], root, errors)
         return None
     if ref.startswith("./"):
+        if not LOCAL_ACTION_RE.fullmatch(ref) or any(part in (".", "..") for part in ref[2:].split("/")):
+            errors.append(f"{where}: `{ref}` must name a canonical local path without an @ref")
+        elif root is not None:
+            _validate_repo_local_target(where, ref, ref[2:], root, errors)
         return None
     if ref.startswith("docker://"):
         if not DOCKER_PIN_RE.fullmatch(ref):
@@ -1052,7 +1111,9 @@ def validate_uses_ref(
     return action
 
 
-def check_file(path: Path) -> tuple[list[str], list[str]]:
+def check_file(
+    path: Path, *, is_action: bool = False, root: Path | None = None
+) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
     text = path.read_text(encoding="utf-8")
@@ -1065,7 +1126,8 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
         for idx, line in enumerate(lines)
     ]
 
-    check_permissions(path, lines, decoded_lines, is_yaml, errors)
+    if not is_action:
+        check_permissions(path, lines, decoded_lines, is_yaml, errors)
 
     # Reject YAML anchors/aliases, explicit tags (`!!str`, `!<...>`), and explicit `?`
     # complex mapping keys across every non-`run:` YAML line BEFORE the flow-skipping loop.
@@ -1110,36 +1172,39 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
         line_indent = len(line) - len(line.lstrip(" "))
         is_run_line = RUN_KEY_RE.match(code) is not None
 
-        if line_indent == 0 and JOBS_KEY_RE.match(code):
-            in_jobs = True
-            job_indent = None
-            current_job = None
-            in_on = False
-        elif in_jobs and line_indent == 0:
-            in_jobs = False
-            job_indent = None
-            current_job = None
+        if not is_action:
+            if line_indent == 0 and JOBS_KEY_RE.match(code):
+                in_jobs = True
+                job_indent = None
+                current_job = None
+                in_on = False
+            elif in_jobs and line_indent == 0:
+                in_jobs = False
+                job_indent = None
+                current_job = None
 
-        is_on_header = line_indent == 0 and ON_KEY_RE.match(code) is not None
-        if is_on_header:
-            in_on = True
-        elif not line.startswith(" ") and not line.startswith("-"):
-            in_on = False
+            is_on_header = line_indent == 0 and ON_KEY_RE.match(code) is not None
+            if is_on_header:
+                in_on = True
+            elif not line.startswith(" ") and not line.startswith("-"):
+                in_on = False
 
-        if in_jobs and not PERM_KEY_RE.match(code):
-            km = MAPPING_KEY_RE.match(code)
-            if km and line_indent > 0:
-                if job_indent is None:
-                    job_indent = line_indent
-                if line_indent == job_indent:
-                    current_job = km.group("name")
+            if in_jobs and not PERM_KEY_RE.match(code):
+                km = MAPPING_KEY_RE.match(code)
+                if km and line_indent > 0:
+                    if job_indent is None:
+                        job_indent = line_indent
+                    if line_indent == job_indent:
+                        current_job = km.group("name")
 
-        if in_on or is_on_header:
-            for tm in FORBIDDEN_TRIGGER_RE.finditer(code):
-                trig = tm.group("trig")
-                msg = f"{path}:{number}: `{trig}` workflow trigger is forbidden"
-                if msg not in errors:
-                    errors.append(msg)
+            if in_on or is_on_header:
+                for tm in FORBIDDEN_TRIGGER_RE.finditer(code):
+                    trig = tm.group("trig")
+                    msg = f"{path}:{number}: `{trig}` workflow trigger is forbidden"
+                    if msg not in errors:
+                        errors.append(msg)
+        else:
+            is_on_header = False
 
         # Parse and recursively check any flow collection (`{...}` or `[...]`) outside `run:`.
         if not is_run_line:
@@ -1158,14 +1223,14 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
                         flow_ctx = "other"
                         flow_job = current_job
                         flow_is_top = False
-                        if is_on_header or in_on:
+                        if not is_action and (is_on_header or in_on):
                             flow_ctx = "on"
-                        elif line_indent == 0 and JOBS_KEY_RE.match(code):
+                        elif not is_action and line_indent == 0 and JOBS_KEY_RE.match(code):
                             flow_ctx = "jobs"
-                        elif in_jobs and job_indent == line_indent and MAPPING_KEY_RE.match(code):
+                        elif not is_action and in_jobs and job_indent == line_indent and MAPPING_KEY_RE.match(code):
                             flow_ctx = "job"
                             flow_job = current_job
-                        elif PERM_KEY_RE.match(code):
+                        elif not is_action and PERM_KEY_RE.match(code):
                             flow_ctx = "permissions"
                             flow_is_top = not in_jobs and line_indent == 0
                             if flow_is_top:
@@ -1185,6 +1250,7 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
                                 raw_lines=lines,
                                 errors=errors,
                                 warnings=warnings,
+                                root=root,
                             )
                     except FlowParseError as exc:
                         errors.append(f"{path}:{exc.line_no}: {exc.message}")
@@ -1205,16 +1271,15 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
         if bm:
             ref = bm.group("ref")
             action = validate_uses_ref(
-                path, number, ref, bm.group("comment") or comment, errors, warnings
+                path, number, ref, bm.group("comment") or comment, errors, warnings, root=root
             )
             if action and action.split("/")[:2] == ["actions", "checkout"]:
-                if bm.group("dash"):
-                    step_indent = len(bm.group("indent"))
-                else:
-                    step_indent = len(bm.group("indent")) - 2
-                block = step_block(decoded_lines, is_yaml, idx, step_indent)
+                uses_indent = len(bm.group("indent"))
                 preceding: list[str] = []
-                if not bm.group("dash"):
+                if bm.group("dash"):
+                    step_indent = uses_indent
+                else:
+                    step_indent = max(0, uses_indent - 1)
                     for prev_idx in range(idx - 1, -1, -1):
                         if not is_yaml[prev_idx]:
                             continue
@@ -1222,13 +1287,17 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
                         prev_code = decoded_lines[prev_idx]
                         if not prev_code.strip():
                             continue
-                        if STEP_START_RE.match(prev_raw) and (
-                            len(prev_raw) - len(prev_raw.lstrip(" "))
-                        ) <= step_indent:
-                            if prev_raw.strip().startswith("-"):
+                        prev_indent = len(prev_raw) - len(prev_raw.lstrip(" "))
+                        if STEP_START_RE.match(prev_raw) and prev_indent < uses_indent:
+                            step_indent = prev_indent
+                            if prev_code.strip() != "-":
                                 preceding.append(prev_code)
                             break
+                        if prev_indent < uses_indent:
+                            step_indent = prev_indent
+                            break
                         preceding.append(prev_code)
+                block = step_block(decoded_lines, is_yaml, idx, step_indent)
                 if not _block_step_has_persist_credentials_false(list(reversed(preceding)) + block):
                     errors.append(
                         f"{path}:{number}: actions/checkout without `persist-credentials: false`"
@@ -1244,14 +1313,19 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
 
 def main(argv: list[str]) -> int:
     root = Path(argv[1]) if len(argv) > 1 else Path.cwd()
-    files = workflow_files(root)
-    if not files:
+    workflows = workflow_files(root)
+    actions = action_files(root)
+    if not workflows and not actions:
         print(f"no workflows under {root / '.github' / 'workflows'}")
         return 0
     all_errors: list[str] = []
     all_warnings: list[str] = []
-    for path in files:
-        errors, warnings = check_file(path)
+    for path in workflows:
+        errors, warnings = check_file(path, is_action=False, root=root)
+        all_errors.extend(errors)
+        all_warnings.extend(warnings)
+    for path in actions:
+        errors, warnings = check_file(path, is_action=True, root=root)
         all_errors.extend(errors)
         all_warnings.extend(warnings)
     for warning in all_warnings:
@@ -1259,7 +1333,8 @@ def main(argv: list[str]) -> int:
     for error in all_errors:
         print(f"error: {error}")
     print(
-        f"checked {len(files)} workflow file(s): {len(all_errors)} error(s), {len(all_warnings)} warning(s)"
+        f"checked {len(workflows)} workflow file(s) and {len(actions)} composite action(s): "
+        f"{len(all_errors)} error(s), {len(all_warnings)} warning(s)"
     )
     return 1 if all_errors else 0
 

@@ -18,8 +18,6 @@ import re
 import sys
 from pathlib import Path
 
-import yaml
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REGISTER_DIR = REPO_ROOT / "docs" / "traceability" / "requirements"
 
@@ -75,6 +73,8 @@ def _line_pair(value, where: str, errors: list[str]) -> None:
 
 
 def validate_file(path: Path, seen_ids: dict[str, Path]) -> list[str]:
+    import yaml
+
     errors: list[str] = []
     try:
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -178,6 +178,8 @@ def validate_file(path: Path, seen_ids: dict[str, Path]) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
+    import yaml
+
     paths = [Path(p) for p in argv] if argv else sorted(REGISTER_DIR.glob("*.yaml"))
     if not paths:
         print("no register files found", file=sys.stderr)

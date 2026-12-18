@@ -284,7 +284,13 @@ class TheWorkflowAuditSeesEveryWorkflow(unittest.TestCase):
         runs = [line for line in job if "zizmor " in line and line.strip().startswith("run:")]
         self.assertEqual(len(runs), 1, job)
         self.assertIn(" --strict-collection ", runs[0])
-        self.assertTrue(runs[0].endswith(" .github/workflows"), runs[0])
+        self.assertTrue(runs[0].endswith(" .github"), runs[0])
+
+    def test_no_workflow_cancels_main_runs_unconditionally(self):
+        for wf in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            with self.subTest(workflow=wf.name):
+                code = code_lines(wf.read_text(encoding="utf-8"))
+                self.assertNotIn("  cancel-in-progress: true", code)
 
 
 class TheGatesCannotBeWeakenedQuietly(unittest.TestCase):
@@ -740,7 +746,7 @@ WORKFLOWS = (
         ],
         [
             "      - name: Static audit of every workflow",
-            "        run: zizmor --offline --no-progress --strict-collection --persona regular --min-severity low --min-confidence medium --format plain .github/workflows",
+            "        run: zizmor --offline --no-progress --strict-collection --persona regular --min-severity low --min-confidence medium --format plain .github",
         ],
     ],
 )
