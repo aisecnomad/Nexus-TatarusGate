@@ -481,10 +481,10 @@ mod tests {
                     ) && raw == format!("{{\"class\":{cls:?}}}");
                 }
                 serde_json::Value::Object(inner_map) if inner_map.len() == 1 => {
-                    if let Some(serde_json::Value::String(_)) = inner_map.get("custom") {
-                        return raw.len() >= 23
-                            && raw.starts_with("{\"class\":{\"custom\":\"")
-                            && raw.ends_with("\"}}");
+                    if let Some(serde_json::Value::String(custom)) = inner_map.get("custom") {
+                        return serde_json::to_string(custom).is_ok_and(|encoded| {
+                            raw == format!("{{\"class\":{{\"custom\":{encoded}}}}}")
+                        });
                     }
                 }
                 serde_json::Value::Null
@@ -531,6 +531,8 @@ mod tests {
             r#"{"compartment": "valid-name"}"#,
             r#"{"class":{"custom":"ok","extra":1}}"#,
             r#"{"class":{"custom":"ok" }}"#,
+            r#"{"class":{"custom":"a"},"class":{"custom":"b"}}"#,
+            r#"{"class":{"custom":"a","custom":"b"}}"#,
         ] {
             assert!(
                 !matches_sql_label_grammar(invalid),

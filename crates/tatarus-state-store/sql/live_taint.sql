@@ -136,9 +136,7 @@ BEGIN
                   AND (SELECT count(*) FROM jsonb_object_keys(inner_class)) = 1
                   AND inner_class ? 'custom'
                   AND jsonb_typeof(inner_class -> 'custom') = 'string' THEN
-                IF octet_length(raw_label) < 23
-                   OR left(raw_label, 20) <> '{"class":{"custom":"'
-                   OR right(raw_label, 3) <> '"}}' THEN
+                IF raw_label <> ('{"class":{"custom":' || to_json(inner_class ->> 'custom')::text || '}}') THEN
                     RAISE EXCEPTION 'taint request refused';
                 END IF;
             ELSE

@@ -299,8 +299,8 @@ impl<'a> JsonCursor<'a> {
             return Ok(None);
         }
         let s = self.parse_string()?;
-        if s.is_empty() {
-            return Err("identifier field must not be empty");
+        if s.trim().is_empty() || s.chars().any(char::is_control) {
+            return Err("identifier field must be non-blank without control characters");
         }
         Ok(Some(s))
     }

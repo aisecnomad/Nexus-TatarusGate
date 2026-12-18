@@ -126,6 +126,7 @@ BEGIN
        octet_length(p_source) IS DISTINCT FROM 32 OR octet_length(p_destination) IS DISTINCT FROM 32 OR
        p_source_partition = p_destination_partition OR p_source = p_destination OR
        p_source_key IS NULL OR p_destination_key IS NULL OR
+       char_length(p_destination_key) NOT BETWEEN 1 AND 128 OR
        p_source_ciphertext IS NULL OR p_destination_ciphertext IS NULL OR
        p_tenant IS NULL OR p_owner IS NULL OR p_valid_until IS NULL OR
        NOT tatarus_memory.valid_lineage_addresses(p_origin_partitions, p_origin_entries) THEN
