@@ -349,6 +349,7 @@ spec:
           configMap:
             name: {{ $root.Values.backendSeedConfigMap | default (printf "%s-backend-seed" $root.Release.Name) | quote }}
             items: [{key: records.json, path: records.json}]
+            defaultMode: 0400
         {{- end }}
         {{- end }}
         {{- if eq $roleName "tokend" }}

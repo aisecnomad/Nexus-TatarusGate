@@ -67,7 +67,14 @@ jobs:
           test "$(git -C "$work" write-tree)" = "$expected"
           echo "$TOPIC tree $expected"
       - name: Install the reviewed Rust compiler
-        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
+        run: |
+          set -euo pipefail
+          rustup_home="$RUNNER_TEMP/hook-drafts-rustup"
+          mkdir -m 700 "$rustup_home"
+          printf 'RUSTUP_HOME=%s\n' "$rustup_home" >> "$GITHUB_ENV"
+          export RUSTUP_HOME="$rustup_home"
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          rustup default 1.100.0
       - name: Require every draft regression to run and pass
         shell: bash
         run: |

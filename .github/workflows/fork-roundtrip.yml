@@ -38,7 +38,14 @@ jobs:
           go-version-file: controller/go.mod
           cache: false
       - name: Install the reviewed Rust compiler
-        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
+        run: |
+          set -euo pipefail
+          rustup_home="$RUNNER_TEMP/fork-roundtrip-rustup"
+          mkdir -m 700 "$rustup_home"
+          printf 'RUSTUP_HOME=%s\n' "$rustup_home" >> "$GITHUB_ENV"
+          export RUSTUP_HOME="$rustup_home"
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          rustup default 1.100.0
       - name: Check and exercise the isolated fixture
         run: |
           set -euo pipefail
