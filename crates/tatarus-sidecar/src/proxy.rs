@@ -599,10 +599,9 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
         let eligible: Vec<SocketAddr> = addresses
             .into_iter()
             .filter(|address| {
-                // Never allow the proxy to connect back to its own listener (`R2-L3`).
-                if listen_port.is_some_and(|self_port| {
-                    address.ip().is_loopback() && address.port() == self_port
-                }) {
+                // Never allow the proxy to connect back to its own listener (`R2-L3`),
+                // including IPv4-mapped IPv6 loopback addresses (`::ffff:127.0.0.1`).
+                if is_self_loop(*address, listen_port) {
                     return false;
                 }
                 if internal {
@@ -870,6 +869,12 @@ async fn write_response<W: AsyncWrite + Unpin>(stream: &mut W, status: u16) -> i
     };
     stream.write_all(head.as_bytes()).await?;
     stream.flush().await
+}
+
+fn is_self_loop(address: SocketAddr, listen_port: Option<u16>) -> bool {
+    listen_port.is_some_and(|self_port| {
+        address.ip().to_canonical().is_loopback() && address.port() == self_port
+    })
 }
 
 /// Whether `host` names the RFC 6761 `localhost` domain (`localhost` or
@@ -1182,6 +1187,17 @@ mod tests {
             .connect("localhost", own_port, true, Some(own_port))
             .await;
         assert!(matches!(result, Err(ConnectFailure::AddressRefused)));
+        // IPv4-mapped IPv6 loopback (`::ffff:127.0.0.1`) must also trigger self-loop refusal.
+        let v4_mapped_loopback =
+            SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), own_port);
+        assert!(is_self_loop(v4_mapped_loopback, Some(own_port)));
+        assert!(!is_self_loop(
+            SocketAddr::new(
+                IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+                own_port.wrapping_add(1)
+            ),
+            Some(own_port),
+        ));
         // Connecting to a different loopback port remains allowed.
         let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let other_port = other.local_addr().unwrap().port();

@@ -196,7 +196,12 @@ impl RoutePorts {
         {
             scopes.insert(ns);
         }
-        if let Some(authority) = &self.shared.releases {
+        if let Some(authority) = &self.shared.releases
+            && self
+                .route
+                .as_ref()
+                .is_some_and(|resolved| authority.covers(&resolved.backend.name))
+        {
             scopes.insert(authority.tenant_id().to_owned());
         }
 
