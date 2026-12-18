@@ -57,13 +57,20 @@ pub fn check(
 ) -> Verdict {
     let now = clock.now();
 
-    // Record unconditionally so denied calls still advance counters.
-    // A retry storm must not reset the detector's view of the tree.
-    counters.record_call(now);
+    // Prune and bound sliding-window timestamps up front so denied retry storms
+    // still advance the frequency window without growing `recent_timestamps`
+    // without bound (capped to `max(max_calls_per_window + 1, 64)`).
+    const MIN_RETAINED_WINDOW_TIMESTAMPS: usize = 64;
+    let window_cap = usize::try_from(profile.max_calls_per_window)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1)
+        .max(MIN_RETAINED_WINDOW_TIMESTAMPS);
+    let recent = counters.record_and_count_window(now, profile.frequency_window_ms, window_cap);
     let repetitions = counters.record_tool(&record.tool_name);
-    let loop_count = counters.record_call_signature(&record.call_signature);
 
     // 1. Step budget: has the tree exceeded its lifetime call count?
+    //    Checked before inserting into `call_signatures` so retries with random
+    //    arguments after budget exhaustion cannot grow memory without bound.
     if counters.total_calls >= profile.max_calls_per_tree {
         return Verdict::Deny(Anomaly {
             kind: AnomalyKind::StepBudgetExhausted,
@@ -74,7 +81,6 @@ pub fn check(
     }
 
     // 2. Call frequency: too many calls in the sliding window?
-    let recent = counters.calls_in_window(now, profile.frequency_window_ms);
     if recent > profile.max_calls_per_window {
         return Verdict::Deny(Anomaly {
             kind: AnomalyKind::CallFrequencyExceeded,
@@ -95,6 +101,10 @@ pub fn check(
     }
 
     // 4. Loop detection: same (tool, argument_digest) pair repeated?
+    let sig_cap = usize::try_from(profile.max_calls_per_tree)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
+    let loop_count = counters.preview_call_signature_bounded(&record.call_signature, sig_cap);
     if loop_count > profile.max_identical_calls {
         return Verdict::Deny(Anomaly {
             kind: AnomalyKind::LoopDetected,
@@ -109,10 +119,11 @@ pub fn check(
         return Verdict::Deny(Anomaly {
             kind: AnomalyKind::ConcurrencyExceeded,
             tree: record.tree_id.clone(),
-            detail: counters.in_flight as u64,
+            detail: u64::from(counters.in_flight),
             threshold: profile.max_concurrent_calls,
         });
     }
+    let _ = counters.record_call_signature_bounded(&record.call_signature, sig_cap);
     counters.in_flight = counters.in_flight.saturating_add(1);
 
     counters.total_calls = counters.total_calls.saturating_add(1);
@@ -246,6 +257,45 @@ mod tests {
         assert!(matches!(denied, Verdict::Deny(_)));
         // The denied call's timestamp is in the window.
         assert_eq!(counters.calls_in_window(UnixMillis(100_000), 10_000), 3);
+    }
+
+    #[test]
+    fn denied_retry_storm_bounds_timestamps_and_distinct_signatures() {
+        let profile = Profile {
+            max_calls_per_tree: 3,
+            max_calls_per_window: 2,
+            frequency_window_ms: 1_000,
+            ..DEFAULT_PROFILE
+        };
+        let clock = ManualClock::new(UnixMillis(50_000));
+        let mut counters = TreeCounters::new();
+
+        let mut passes = 0_u32;
+        for i in 0..250_u8 {
+            let r = CallRecord {
+                tree_id: identity(),
+                tool_name: ToolName::parse("read_file").unwrap(),
+                call_signature: Sha256Digest::from_bytes([i; 32]),
+            };
+            if matches!(check(&profile, &mut counters, &r, &clock), Verdict::Pass) {
+                passes = passes.saturating_add(1);
+            }
+            clock.set(UnixMillis(50_000 + i64::from(i) * 10));
+        }
+        assert!(passes <= 3);
+
+        assert!(
+            counters.recent_timestamps.len() <= 64,
+            "recent_timestamps grew to {}",
+            counters.recent_timestamps.len()
+        );
+        assert!(
+            counters.call_signatures.len() <= 4,
+            "call_signatures grew to {}",
+            counters.call_signatures.len()
+        );
+        // Advancing past the 1,000 ms window drains old timestamps cleanly.
+        assert_eq!(counters.calls_in_window(UnixMillis(60_000), 1_000), 0);
     }
 }
 

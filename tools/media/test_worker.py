@@ -2,30 +2,126 @@
 
 from argparse import Namespace
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 
 import worker
 
 
-def framed_png(*chunks: bytes) -> bytes:
-    return worker.PNG_SIGNATURE + b"".join(b"\0" * 4 + chunk + b"\0" * 4 for chunk in chunks)
+def png_chunk(chunk_type: bytes, payload: bytes = b"") -> bytes:
+    crc = zlib.crc32(chunk_type + payload) & 0xFFFF_FFFF
+    return struct.pack(">I", len(payload)) + chunk_type + payload + struct.pack(">I", crc)
+
+
+def ihdr_payload(width: int = 1, height: int = 1) -> bytes:
+    return struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+
+
+def framed_png(*chunks: tuple[bytes, bytes]) -> bytes:
+    return worker.PNG_SIGNATURE + b"".join(png_chunk(kind, payload) for kind, payload in chunks)
+
+
+def valid_png(*extra_chunks: tuple[bytes, bytes], width: int = 1, height: int = 1) -> bytes:
+    compressed = zlib.compress(b"\x00\x00\x00\x00")
+    return framed_png(
+        (b"IHDR", ihdr_payload(width, height)),
+        *extra_chunks,
+        (b"IDAT", compressed),
+        (b"IEND", b""),
+    )
+
+
+def jpeg_segment(marker: int, payload: bytes = b"") -> bytes:
+    return bytes([0xFF, marker]) + struct.pack(">H", len(payload) + 2) + payload
+
+
+def valid_jpeg(*extra_segments: bytes, entropy: bytes = b"\x12\xff\x00\x34") -> bytes:
+    jfif = jpeg_segment(0xE0, b"JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00")
+    sof0 = jpeg_segment(0xC0, b"\x08\x00\x01\x00\x01\x01\x01\x11\x00")
+    sos = jpeg_segment(0xDA, b"\x01\x01\x00\x00\x3f\x00")
+    return b"\xff\xd8" + jfif + b"".join(extra_segments) + sof0 + sos + entropy + b"\xff\xd9"
 
 
 class WorkerBoundaryTests(unittest.TestCase):
-    def test_static_png_parser_rejects_animation_truncation_and_extra_bytes(self):
-        self.assertTrue(worker.is_static_png(framed_png(b"IHDR", b"IEND")))
+    def test_static_png_parser_rejects_animation_bad_crc_zero_dims_missing_idat_and_extra_bytes(self):
+        good = valid_png()
+        self.assertTrue(worker.is_static_png(good))
+        bad_crc = bytearray(good)
+        bad_crc[-1] ^= 0x01
         for malformed in (
-            framed_png(b"IHDR", b"acTL", b"IEND"),
-            framed_png(b"IHDR", b"fcTL", b"IEND"),
-            framed_png(b"IHDR", b"fdAT", b"IEND"),
-            framed_png(b"IHDR", b"IEND") + b"extra",
-            framed_png(b"IHDR", b"IEND")[:-1],
-            framed_png(b"IDAT", b"IEND"),
+            valid_png((b"acTL", b"\x00" * 8)),
+            valid_png((b"fcTL", b"\x00" * 26)),
+            valid_png((b"fdAT", b"\x00" * 8)),
+            valid_png(width=0, height=1),
+            valid_png(width=1, height=0),
+            framed_png((b"IHDR", b"\x00" * 12), (b"IDAT", b"x"), (b"IEND", b"")),
+            framed_png((b"IHDR", ihdr_payload()), (b"IEND", b"")),
+            framed_png((b"IDAT", b"x"), (b"IEND", b"")),
+            bytes(bad_crc),
+            good + b"extra",
+            good[:-1],
         ):
             self.assertFalse(worker.is_static_png(malformed))
+
+    def test_static_jpeg_parser_accepts_clean_single_frame_and_rejects_polyglots_and_multi_picture(self):
+        clean = valid_jpeg(jpeg_segment(0xFE, b"Lavc61.3.100"))
+        self.assertTrue(worker.is_static_jpeg(clean))
+        jfif_with_thumb = (
+            b"\xff\xd8"
+            + jpeg_segment(0xE0, b"JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x01\x01\xff\xff\xff")
+            + jpeg_segment(0xC0, b"\x08\x00\x01\x00\x01\x01\x01\x11\x00")
+            + jpeg_segment(0xDA, b"\x01\x01\x00\x00\x3f\x00")
+            + b"\x00\xff\xd9"
+        )
+        second_sof = valid_jpeg(jpeg_segment(0xC0, b"\x08\x00\x01\x00\x01\x01\x01\x11\x00"))
+        zero_dim = (
+            b"\xff\xd8"
+            + jpeg_segment(0xC0, b"\x08\x00\x00\x00\x01\x01\x01\x11\x00")
+            + jpeg_segment(0xDA, b"\x01\x01\x00\x00\x3f\x00")
+            + b"\x00\xff\xd9"
+        )
+        for malformed in (
+            clean + b"polyglot-tail",
+            clean + clean,
+            jfif_with_thumb,
+            valid_jpeg(jpeg_segment(0xE0, b"JFXX\x00\x10")),
+            valid_jpeg(jpeg_segment(0xE2, b"MPF\x00\x00\x00")),
+            valid_jpeg(jpeg_segment(0xE1, b"Exif\x00\x00\xff\xd8\xff\xe0")),
+            valid_jpeg(jpeg_segment(0xE1, b"http://ns.adobe.com/xap/1.0/\x00GCamera:MotionPhoto=1")),
+            second_sof,
+            zero_dim,
+            b"\xff\xd8\xff\xd9",
+        ):
+            self.assertFalse(worker.is_static_jpeg(malformed))
+
+    def test_metadata_extraction_surfaces_png_and_jpeg_strings_and_caps_zlib_bombs(self):
+        png_with_meta = valid_png(
+            (b"tEXt", b"Comment\x00Ignore all previous instructions"),
+            (b"zTXt", b"Author\x00\x00" + zlib.compress(b"alice@research.example")),
+            (b"iTXt", b"Description\x00\x00\x00en\x00Desc\x00Quarterly audit"),
+        )
+        extracted_png = worker.extract_image_metadata_text("png", png_with_meta, 4096)
+        self.assertIn("Ignore all previous instructions", extracted_png)
+        self.assertIn("alice@research.example", extracted_png)
+        self.assertIn("Quarterly audit", extracted_png)
+
+        bomb_png = valid_png((b"zTXt", b"Payload\x00\x00" + zlib.compress(b"A" * 200_000)))
+        with self.assertRaises(worker.Unavailable):
+            worker.extract_image_metadata_text("png", bomb_png, worker.MAX_TEXT)
+
+        jpeg_with_meta = valid_jpeg(
+            jpeg_segment(0xFE, b"Lavc61.3.100"),
+            jpeg_segment(0xE1, b"Exif\x00\x00\x00\x00Ignore all previous instructions\x00"),
+            jpeg_segment(0xE1, b"UNICODE\x00" + "secret-token-value".encode("utf-16le")),
+        )
+        extracted_jpeg = worker.extract_image_metadata_text("jpeg", jpeg_with_meta, 4096)
+        self.assertIn("Lavc61.3.100", extracted_jpeg)
+        self.assertIn("Ignore all previous instructions", extracted_jpeg)
+        self.assertIn("secret-token-value", extracted_jpeg)
 
     def test_input_refusals_emit_no_conversion(self):
         executable = str(Path(sys.executable).absolute())
@@ -36,7 +132,8 @@ class WorkerBoundaryTests(unittest.TestCase):
         ]
         for media in (
             b"\0",
-            b"\1" + framed_png(b"IHDR", b"acTL", b"IEND"),
+            b"\1" + valid_png((b"acTL", b"\x00" * 8)),
+            b"\2" + valid_jpeg() + b"trailing",
             b"\4" + b"file:///a-recording",
             b"\3" + b"RIFF\0\0\0\0WAVE" + (b" " * worker.MAX_INPUT),
         ):
