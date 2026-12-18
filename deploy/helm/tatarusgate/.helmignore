@@ -1,0 +1,4 @@
+# Exclude CI verification scripts and fixtures from packaged Helm chart archives.
+ci/
+*.log
+.DS_Store
