@@ -145,8 +145,11 @@ impl Registry {
         let index = build(&file)?;
         for workflow in &file.workflows {
             if statement.signers().iter().any(|signer| {
-                workflow.authors.contains(&signer.subject)
-                    || signer.key_id == workflow.public_key.key_id()
+                workflow.authors.iter().any(|author| {
+                    author
+                        .as_str()
+                        .eq_ignore_ascii_case(signer.subject.as_str())
+                }) || signer.key_id == workflow.public_key.key_id()
                     || signer.key_id == workflow.provenance_key.key_id()
             }) {
                 return Err(crate::ValidationError::WorkflowSelfReview.into());
@@ -769,12 +772,12 @@ impl Registry {
         Some((approver, credential))
     }
 
-    /// The approver who is `person`, revoked or not.
+    /// The approver who is `person`, revoked or not (matched without regard to ASCII case).
     #[must_use]
     pub fn approver_by_person(&self, person: &PersonId) -> Option<&ApproverEntry> {
         self.index
             .approvers_by_person
-            .get(person)
+            .get(&crate::rules::canonical_person_key(person))
             .and_then(|position| self.file.approvers.get(*position))
     }
 
@@ -805,21 +808,29 @@ impl Registry {
         else {
             return Vec::new();
         };
-        let scheduled: BTreeSet<&PersonId> = match &entry.schedule {
-            RotaSchedule::AlwaysOn(people) => people.iter().collect(),
-            RotaSchedule::Shifts(shifts) => shifts
-                .iter()
-                .filter(|shift| shift.from <= at && at < shift.until)
-                .map(|shift| &shift.person)
-                .collect(),
+        let mut seen = BTreeSet::new();
+        let mut active: Vec<&PersonId> = Vec::new();
+        let candidates: Box<dyn Iterator<Item = &PersonId>> = match &entry.schedule {
+            RotaSchedule::AlwaysOn(people) => Box::new(people.iter()),
+            RotaSchedule::Shifts(shifts) => Box::new(
+                shifts
+                    .iter()
+                    .filter(|shift| shift.from <= at && at < shift.until)
+                    .map(|shift| &shift.person),
+            ),
         };
-        scheduled
-            .into_iter()
-            .filter(|person| {
-                self.approver_by_person(person)
-                    .is_some_and(|approver| !approver.revoked)
-            })
-            .collect()
+        for candidate in candidates {
+            if !seen.insert(crate::rules::canonical_person_key(candidate)) {
+                continue;
+            }
+            if let Some(approver) = self.approver_by_person(candidate)
+                && !approver.revoked
+            {
+                active.push(&approver.person);
+            }
+        }
+        active.sort();
+        active
     }
 
     /// Whether calling the entry that has this audience spends a hop: an agent does, and so

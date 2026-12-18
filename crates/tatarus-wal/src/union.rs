@@ -215,7 +215,7 @@ impl<'a> UnionReader<'a> {
                     prefix.check(prior, &replica.identity)?;
                     let record = wire.into_stored().map_err(|_| inconsistent())?.record;
                     let chain = record.chain().ok_or_else(inconsistent)?;
-                    match record.verify_with_chain(chain, self.roots, as_of) {
+                    match record.verify_historical_with_chain(chain, self.roots, as_of) {
                         Ok(copy) => match verified.entry(copy.digest()) {
                             Entry::Vacant(slot) => {
                                 slot.insert(copy);

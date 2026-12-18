@@ -42,19 +42,26 @@ pub(super) struct History {
 
 fn attribution<T>(record: &Attested<T>) -> Sha256Digest {
     let writer = record.writer();
+    let (instance_kind, instance_id): (&[u8], &[u8]) = match (writer.pod_uid(), writer.key_id()) {
+        (Some(pod), _) => (b"pod", pod.as_str().as_bytes()),
+        (None, Some(kid)) => (b"key", kid.as_str().as_bytes()),
+        (None, None) => (b"none", b""),
+    };
     sha256(&frame_fields(&[
         b"tatarusgate/audit-wal-writer/v1",
         record.digest().as_bytes(),
         writer.workload().as_str().as_bytes(),
-        writer.pod_uid().map_or("", |pod| pod.as_str()).as_bytes(),
+        instance_kind,
+        instance_id,
     ]))
 }
 
 fn observations(records: &VerifiedRecords) -> BTreeSet<Sha256Digest> {
     records
-        .intents
+        .task_grants
         .iter()
         .map(attribution)
+        .chain(records.intents.iter().map(attribution))
         .chain(records.mints.iter().map(attribution))
         .chain(records.outcomes.iter().map(attribution))
         .chain(records.approval_uses.iter().map(attribution))

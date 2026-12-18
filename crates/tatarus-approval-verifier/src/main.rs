@@ -25,7 +25,7 @@
 )]
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt;
@@ -674,30 +674,228 @@ async fn terminate() {
     }
 }
 
+#[cfg(unix)]
+const fn o_nofollow() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0o100_000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0o400_000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0x20000
+    }
+}
+
+#[cfg(unix)]
+const fn o_nonblock() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        0x0080
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "mips",
+            target_arch = "mips64"
+        ))
+    ))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0x0080
+    }
+}
+
+#[cfg(unix)]
+fn current_euid() -> Result<u32> {
+    if let Ok(meta) = fs::metadata("/proc/self") {
+        return Ok(meta.uid());
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Ok(tatarus_net::PeerCredPolicy::current_process()?.uid);
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .context("build runtime for peer credentials")?;
+    let _guard = rt.enter();
+    Ok(tatarus_net::PeerCredPolicy::current_process()?.uid)
+}
+
 fn read_bounded(path: &Path) -> Result<Vec<u8>> {
-    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let size = file.metadata()?.len();
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).custom_flags(o_nonblock());
+    let file = opts
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    ensure!(
+        metadata.is_file(),
+        "{} is not a regular file",
+        path.display()
+    );
+    let size = metadata.len();
     ensure!(
         size <= MAX_FILE_BYTES,
         "{} is {size} bytes, over the limit of {MAX_FILE_BYTES}",
         path.display()
     );
     let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-    file.read_to_end(&mut bytes)
+    file.take(MAX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
         .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= MAX_FILE_BYTES,
+        "{} grew past the limit of {MAX_FILE_BYTES}",
+        path.display()
+    );
     Ok(bytes)
 }
 
-/// Reads a file that holds private material: it must be readable by its
-/// owner alone.
+/// Reads a file that holds private material: opened via `O_NOFOLLOW | O_NONBLOCK`
+/// with all checks evaluated against the opened descriptor's `fstat` metadata
+/// and read directly into a [`Zeroizing`] buffer.
 fn read_private(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let metadata = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+
+    ensure!(
+        !path.as_os_str().as_bytes().ends_with(b"/"),
+        "{} has a trailing path separator",
+        path.display()
+    );
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).custom_flags(o_nofollow() | o_nonblock());
+    let file = opts
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    ensure!(
+        metadata.is_file(),
+        "{} is not a regular file",
+        path.display()
+    );
     ensure!(
         metadata.mode() & 0o077 == 0,
         "{} is readable by group or others; make it mode 0600",
         path.display()
     );
-    Ok(Zeroizing::new(read_bounded(path)?))
+    let euid = current_euid()?;
+    ensure!(
+        metadata.uid() == euid || metadata.uid() == 0,
+        "{} is owned by uid {}, expected uid {euid} or root",
+        path.display(),
+        metadata.uid()
+    );
+    let size = metadata.len();
+    ensure!(
+        size <= MAX_FILE_BYTES,
+        "{} is {size} bytes, over the limit of {MAX_FILE_BYTES}",
+        path.display()
+    );
+    let mut bytes = Zeroizing::new(Vec::with_capacity(usize::try_from(size).unwrap_or(0)));
+    file.take(MAX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= MAX_FILE_BYTES,
+        "{} grew past the limit of {MAX_FILE_BYTES}",
+        path.display()
+    );
+    Ok(bytes)
 }
 
 fn read_secret(path: &Path) -> Result<Secret<32>> {
@@ -714,6 +912,8 @@ fn read_secret(path: &Path) -> Result<Secret<32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use tempfile::TempDir;
 
     fn ids(names: &[&str]) -> BTreeSet<SpiffeId> {
         names
@@ -757,5 +957,38 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn read_private_accepts_owner_0600_and_rejects_symlinks_permissive_modes_and_directories() {
+        let dir = TempDir::new().unwrap();
+        let secret_path = dir.path().join("key.bin");
+        fs::write(&secret_path, [0x42_u8; 32]).unwrap();
+        fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Positive: regular 0600 file owned by current uid succeeds.
+        let loaded = read_private(&secret_path).unwrap();
+        assert_eq!(loaded.as_slice(), &[0x42_u8; 32]);
+        assert!(read_secret(&secret_path).is_ok());
+
+        // Negative 1: symlink pointing to the 0600 file is rejected by O_NOFOLLOW.
+        let link_path = dir.path().join("key-link.bin");
+        symlink(&secret_path, &link_path).unwrap();
+        assert!(read_private(&link_path).is_err());
+
+        // Negative 2: group-readable (0640) or world-readable (0604) mode is rejected.
+        fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_private(&secret_path).is_err());
+        fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o604)).unwrap();
+        assert!(read_private(&secret_path).is_err());
+
+        // Negative 3: directory (even mode 0700) and trailing slash are rejected.
+        let sub_dir = dir.path().join("subdir");
+        fs::create_dir(&sub_dir).unwrap();
+        fs::set_permissions(&sub_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(read_private(&sub_dir).is_err());
+        fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let with_slash = PathBuf::from(format!("{}/", secret_path.display()));
+        assert!(read_private(&with_slash).is_err());
     }
 }

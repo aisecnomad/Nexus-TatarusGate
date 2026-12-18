@@ -1325,6 +1325,10 @@ enum KeyUsageMode {
     /// previously enrolled historical key of this exact `(node_id, pod_uid)` replica, verified at
     /// the record's signed timestamp (bounded by `<= as_of`).
     AllowHistoricalRotation,
+    /// Historical receipt-stream replay (`tatarusctl reconcile-wal`): accepts active or rotated
+    /// historical keys of this `(node_id, pod_uid)` replica at `body.timestamp.min(now)` while
+    /// permitting up to [`MAX_RECEIPT_CLOCK_SKEW`] ahead of `now`.
+    HistoricalStream { now: UnixMillis },
 }
 
 /// Stateful, fail-closed Audit Ledger (`RMP-036`, `OBS-037..040`, `OBS-064..075`, `OBS-084..087`).
@@ -1446,6 +1450,37 @@ impl AuditLedger {
         Ok(certified)
     }
 
+    /// Registers a [`NodeChain`] from a recorded receipt stream during offline/historical
+    /// reconciliation at `now`, verifying the chain against `roots` at its signed issuance
+    /// instant (bounded by `now + MAX_RECEIPT_CLOCK_SKEW`) so rotated historical certificates
+    /// remain verifiable after their live working window ends.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError`] if the certificate payload is non-canonical, issued beyond
+    /// `now + MAX_RECEIPT_CLOCK_SKEW`, fails [`verify_node_chain`] at its issuance time, or
+    /// violates [`Self::register_node_chain`] rotation rules.
+    pub fn register_historical_node_chain(
+        &mut self,
+        chain: NodeChain,
+        roots: &TrustRoots,
+        now: UnixMillis,
+    ) -> Result<CertifiedKey, LedgerError> {
+        let cert_doc: tatarus_trust::KeyCertificate =
+            parse_as(&chain.node_certificate.payload, &JSON_LIMITS)
+                .map_err(|_| LedgerError::NonCanonicalPayload)?;
+        let skew_ceiling = now.plus(MAX_RECEIPT_CLOCK_SKEW);
+        if cert_doc.issued_at > skew_ceiling {
+            return Err(LedgerError::InvalidNodeChain(
+                CertificateError::IssuedInFuture,
+            ));
+        }
+        if cert_doc.not_before > skew_ceiling {
+            return Err(LedgerError::InvalidNodeChain(CertificateError::NotYetValid));
+        }
+        let check_at = cert_doc.issued_at.max(cert_doc.not_before);
+        self.register_node_chain(chain, roots, check_at)
+    }
+
     fn resolve_single_instance(&self, node_id: &SpiffeId) -> Result<NodeInstanceId, LedgerError> {
         let mut iter = self.nodes.keys().filter(|k| &k.node_id == node_id);
         let Some(first) = iter.next() else {
@@ -1475,12 +1510,33 @@ impl AuditLedger {
         roots: &TrustRoots,
         as_of: UnixMillis,
     ) -> Result<(u64, Sha256Digest), LedgerError> {
-        let parsed = self.verify_receipt_against_enrolled_instance(
-            signed,
-            roots,
-            as_of,
-            KeyUsageMode::LiveActiveOnly,
-        )?;
+        self.append_receipt_with_mode(signed, roots, as_of, KeyUsageMode::LiveActiveOnly)
+    }
+
+    /// Verifies and appends one [`SignedReceipt`] from a historical receipt stream at `now`,
+    /// accepting active or previously rotated keys enrolled for that `(node_id, pod_uid)` replica
+    /// verified at the receipt's signed timestamp (`<= now + MAX_RECEIPT_CLOCK_SKEW`).
+    ///
+    /// # Errors
+    /// Returns [`LedgerError`] on unenrolled replica, future timestamp beyond skew, key window
+    /// violation, sequence or hash-chain mismatch, or checkpoint root disagreement.
+    pub fn append_historical_receipt(
+        &mut self,
+        signed: &SignedReceipt,
+        roots: &TrustRoots,
+        now: UnixMillis,
+    ) -> Result<(u64, Sha256Digest), LedgerError> {
+        self.append_receipt_with_mode(signed, roots, now, KeyUsageMode::HistoricalStream { now })
+    }
+
+    fn append_receipt_with_mode(
+        &mut self,
+        signed: &SignedReceipt,
+        roots: &TrustRoots,
+        as_of: UnixMillis,
+        mode: KeyUsageMode,
+    ) -> Result<(u64, Sha256Digest), LedgerError> {
+        let parsed = self.verify_receipt_against_enrolled_instance(signed, roots, as_of, mode)?;
         let instance = parsed.payload.body.instance_id();
         let node_id = instance.node_id.clone();
         let limits = self.limits;
@@ -1649,7 +1705,7 @@ impl AuditLedger {
             .get(&instance)
             .ok_or_else(|| LedgerError::UnenrolledNode(instance.node_id.clone()))?;
 
-        if mode == KeyUsageMode::LiveActiveOnly {
+        if matches!(mode, KeyUsageMode::LiveActiveOnly) {
             if state.stream_state == NodeStreamState::FlushedClosed {
                 return Err(LedgerError::StreamClosed(instance.node_id.clone()));
             }
@@ -1679,11 +1735,15 @@ impl AuditLedger {
                         CertificateError::IssuedInFuture,
                     ));
                 }
-                if only_sig.keyid == state.active_key_id {
-                    as_of
-                } else {
-                    untrusted_payload.body.timestamp
+                untrusted_payload.body.timestamp
+            }
+            KeyUsageMode::HistoricalStream { now } => {
+                if untrusted_payload.body.timestamp > now.plus(MAX_RECEIPT_CLOCK_SKEW) {
+                    return Err(LedgerError::InvalidNodeChain(
+                        CertificateError::IssuedInFuture,
+                    ));
                 }
+                untrusted_payload.body.timestamp.min(now)
             }
         };
 
