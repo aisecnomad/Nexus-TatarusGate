@@ -28,10 +28,10 @@
 )]
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::net::SocketAddr;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -235,8 +235,13 @@ impl TrustFiles {
     /// least one gateway that could present a credential. The same checks
     /// run at start and at every reload, so a catalog that would leave the
     /// connector unreachable is refused and the loaded one stays.
-    fn load(&self, resource: &ResourceUri, now: tatarus_core::UnixMillis) -> Result<TokenTrust> {
-        let mut trust = self.load_policy(resource, now)?;
+    fn load(
+        &self,
+        trust_domain: &TrustDomain,
+        resource: &ResourceUri,
+        now: tatarus_core::UnixMillis,
+    ) -> Result<TokenTrust> {
+        let mut trust = self.load_policy(trust_domain, resource, now)?;
         let certificates_bytes = read_bounded(&self.working_certificates)?;
         let working_certificates: Vec<Envelope> =
             serde_json::from_slice(&certificates_bytes).context("working certificates")?;
@@ -253,12 +258,18 @@ impl TrustFiles {
     /// Service is unavailable. An empty set cannot verify any credential.
     fn load_policy(
         &self,
+        trust_domain: &TrustDomain,
         resource: &ResourceUri,
         now: tatarus_core::UnixMillis,
     ) -> Result<TokenTrust> {
         let roots_bytes = read_bounded(&self.trust_roots)?;
         let roots =
             TrustRoots::load(&roots_bytes, &self.trust_roots_sha256).context("trust roots")?;
+        ensure!(
+            roots.trust_domain() == trust_domain,
+            "the trust roots belong to {}, not --trust-domain {trust_domain}",
+            roots.trust_domain()
+        );
         let catalog_bytes = read_bounded(&self.entry_catalog)?;
         let catalog =
             SignedEntryCatalog::load_from_bytes(&catalog_bytes, &roots, MIN_ENTRY_REVIEWERS, now)
@@ -295,7 +306,7 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
         decision_versions: args.decision_versions,
         working_certificates: args.working_certificates,
     };
-    let mut trust = files.load(&resource, clock.now())?;
+    let mut trust = files.load(&trust_domain, &resource, clock.now())?;
 
     let identity = IdentitySource::from_files(
         IdentityPaths {
@@ -344,7 +355,7 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
     let tls = server_config(
         identity.clone(),
         ServerTlsPolicy {
-            allowed_trust_domains: BTreeSet::from([trust_domain]),
+            allowed_trust_domains: BTreeSet::from([trust_domain.clone()]),
             require_pod_uid: true,
         },
     )
@@ -455,33 +466,49 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
             };
             while hangup.recv().await.is_some() {
                 let result = if key_client.is_some() {
-                    files.load_policy(&resource, clock.now())
+                    files.load_policy(&trust_domain, &resource, clock.now())
                 } else {
-                    files.load(&resource, clock.now())
+                    files.load(&trust_domain, &resource, clock.now())
                 };
                 match result {
                     Ok(trust) => {
                         let gateways = trust.forwarding_gateways.len();
-                        if key_client.is_some() {
-                            let retained = connector
+                        let applied = if key_client.is_some() {
+                            connector
                                 .authorizer()
-                                .replace_trust_retaining_verified_keys(
+                                .try_replace_trust_retaining_verified_keys(
                                     trust,
                                     &token_service,
                                     clock.now(),
-                                );
-                            if retained == 0 {
+                                )
+                                .map(Some)
+                        } else {
+                            connector
+                                .authorizer()
+                                .try_replace_trust(trust)
+                                .map(|()| None)
+                        };
+                        match applied {
+                            Ok(Some(retained)) => {
+                                if retained == 0 {
+                                    eprintln!(
+                                        "tatarus-connector: no signing keys survived trust reload, refusing credentials until refresh"
+                                    );
+                                }
+                                refresh_requested.notify_one();
                                 eprintln!(
-                                    "tatarus-connector: no signing keys survived trust reload, refusing credentials until refresh"
+                                    "tatarus-connector: trust reloaded, {gateways} forwarding gateway(s)"
                                 );
                             }
-                            refresh_requested.notify_one();
-                        } else {
-                            connector.authorizer().replace_trust(trust);
+                            Ok(None) => {
+                                eprintln!(
+                                    "tatarus-connector: trust reloaded, {gateways} forwarding gateway(s)"
+                                );
+                            }
+                            Err(error) => eprintln!(
+                                "tatarus-connector: trust reload refused, the loaded trust stays in use: {error}"
+                            ),
                         }
-                        eprintln!(
-                            "tatarus-connector: trust reloaded, {gateways} forwarding gateway(s)"
-                        );
                     }
                     Err(error) => eprintln!(
                         "tatarus-connector: trust not reloaded, the loaded trust stays in use: {error:#}"
@@ -639,6 +666,13 @@ async fn terminate() {
 /// rotate it.
 fn read_credential(path: &Path) -> Result<BackendCredential> {
     let (file, metadata) = open_regular(path)?;
+    let own_uid = PeerCredPolicy::current_process()?.uid;
+    ensure!(
+        metadata.uid() == own_uid || metadata.uid() == 0,
+        "{} is owned by UID {}, expected UID {own_uid} or 0",
+        path.display(),
+        metadata.uid()
+    );
     let mode = metadata.mode() & 0o777;
     ensure!(
         mode & 0o077 == 0,
@@ -646,9 +680,11 @@ fn read_credential(path: &Path) -> Result<BackendCredential> {
          (chmod 0600), and a credential that others could read must be rotated",
         path.display()
     );
-    let bytes = Zeroizing::new(read_rest(file, path)?);
+    let bytes = read_rest_zeroizing(file, path)?;
     let text = Zeroizing::new(
-        String::from_utf8(bytes.to_vec()).context("the backend credential is not UTF-8")?,
+        std::str::from_utf8(&bytes)
+            .context("the backend credential is not UTF-8")?
+            .to_owned(),
     );
     BackendCredential::parse(&text).context("backend credential")
 }
@@ -659,10 +695,77 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>> {
     read_rest(file, path)
 }
 
-/// Opens `path` and checks, on the handle, that it is a regular file of at
-/// most [`MAX_FILE_BYTES`].
+#[cfg(unix)]
+const fn o_nonblock() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        0x0080
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "mips",
+            target_arch = "mips64"
+        ))
+    ))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0o4000
+    }
+}
+
+/// Opens `path` with `O_NONBLOCK` (following symlinks for Kubernetes `..data`
+/// volume projections per `N7`) and checks, on the handle, that it is a
+/// regular file of at most [`MAX_FILE_BYTES`].
 fn open_regular(path: &Path) -> Result<(File, fs::Metadata)> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(o_nonblock());
+    let file = opts
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
     let metadata = file
         .metadata()
         .with_context(|| format!("read {}", path.display()))?;
@@ -683,6 +786,21 @@ fn open_regular(path: &Path) -> Result<(File, fs::Metadata)> {
 /// [`MAX_FILE_BYTES`] while it is read.
 fn read_rest(file: File, path: &Path) -> Result<Vec<u8>> {
     let mut contents = Vec::new();
+    file.take(MAX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut contents)
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        u64::try_from(contents.len()).unwrap_or(u64::MAX) <= MAX_FILE_BYTES,
+        "{} is larger than {MAX_FILE_BYTES} bytes",
+        path.display()
+    );
+    Ok(contents)
+}
+
+/// Reads an opened secret file directly into a [`Zeroizing`] buffer so even
+/// partial or oversized reads are zeroized on drop.
+fn read_rest_zeroizing(file: File, path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let mut contents = Zeroizing::new(Vec::new());
     file.take(MAX_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut contents)
         .with_context(|| format!("read {}", path.display()))?;

@@ -262,6 +262,8 @@ impl Writer {
             .checked_add(written)
             .ok_or(SpoolError::Thread)?;
         self.active.last_index = index;
+        self.active.end_receipts = chain.receipts();
+        self.active.end_checkpoints = chain.checkpoints();
         self.chain = chain;
 
         let segment = self.active.clone();

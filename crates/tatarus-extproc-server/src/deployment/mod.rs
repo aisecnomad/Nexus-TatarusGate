@@ -678,12 +678,16 @@ fn arm_release_oracle(
                 Kind::Backend,
                 Kind::Tool,
             ];
-            if scope.selectors.len() != REQUIRED.len()
-                || !REQUIRED.iter().all(|kind| {
-                    scope
-                        .selectors
-                        .iter()
-                        .any(|s| s.tenant == tenant && s.kind == *kind)
+            let scopes: std::collections::BTreeSet<&str> =
+                scope.selectors.iter().map(|s| s.tenant.as_str()).collect();
+            if !scopes.contains(tenant.as_str())
+                || scopes.iter().any(|scope_tenant| {
+                    !REQUIRED.iter().all(|kind| {
+                        scope
+                            .selectors
+                            .iter()
+                            .any(|s| s.tenant == *scope_tenant && s.kind == *kind)
+                    })
                 })
             {
                 return Err(());

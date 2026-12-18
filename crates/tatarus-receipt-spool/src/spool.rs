@@ -19,7 +19,7 @@ use crate::format::{ChainState, Entry};
 use crate::shipper::Shipper;
 use crate::store::{
     Directory, Mode, Recovered, Segment, SegmentReader, compact, create_segment, recover,
-    reopen_for_append,
+    remove_segment, reopen_for_append,
 };
 use crate::writer::{Command, Writer};
 use crate::{
@@ -302,16 +302,24 @@ impl Spool {
             .fold(0, u64::saturating_add);
         if backlog > 0 {
             // After an operator has recovered the ledger's gap from this
-            // spool, the ledger holds every receipt the old key signed, and
-            // the entries are redundant. The old key's checkpoints the ledger
-            // does not hold it will never take: the chain's checkpoints
-            // continue from the ledger's count.
+            // spool, or the shipper already delivered every retired-key entry
+            // before a live key rotation (`SIGHUP`), the ledger holds every
+            // receipt the retired key signed. Any trailing segments already
+            // signed by `signer_id` that the ledger does not yet hold must be
+            // kept and shipped rather than falsely triggering `Backlog` or
+            // being wiped by full compaction.
+            let split = segments
+                .iter()
+                .rposition(|segment| segment.signer != signer_id)
+                .and_then(|idx| idx.checked_add(1))
+                .ok_or(SpoolError::Gap)?;
+            let (retired_receipts, retired_checkpoints) = segments
+                .get(split.saturating_sub(1))
+                .map(|segment| (segment.end_receipts, segment.end_checkpoints))
+                .ok_or(SpoolError::Gap)?;
             let held = link
                 .position()
                 .map_err(|_| SpoolError::LedgerUnavailable { entries: backlog })?;
-            if held.receipts < chain.receipts() {
-                return Err(SpoolError::Backlog { entries: backlog });
-            }
             if held.receipts > chain.receipts() {
                 return Err(SpoolError::Diverged {
                     ledger_receipts: held.receipts,
@@ -324,10 +332,24 @@ impl Spool {
                     spool_checkpoints: chain.checkpoints(),
                 });
             }
-            chain.resume_checkpoints(held.checkpoints, clock.now());
-            if let Some(only) = compact(&dir, &config.stream, &key, &signer_id, &segments, &chain)?
-            {
-                segments = vec![only];
+            if held.receipts < retired_receipts {
+                return Err(SpoolError::Backlog { entries: backlog });
+            }
+            if held.receipts == chain.receipts() {
+                chain.resume_checkpoints(held.checkpoints, clock.now());
+                if let Some(only) =
+                    compact(&dir, &config.stream, &key, &signer_id, &segments, &chain)?
+                {
+                    segments = vec![only];
+                }
+            } else {
+                if held.checkpoints < retired_checkpoints {
+                    return Err(SpoolError::Backlog { entries: backlog });
+                }
+                for old in segments.get(..split).unwrap_or_default() {
+                    remove_segment(&dir, old)?;
+                }
+                segments.drain(..split);
             }
         }
 

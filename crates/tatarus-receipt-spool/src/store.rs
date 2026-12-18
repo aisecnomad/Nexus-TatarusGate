@@ -128,6 +128,10 @@ pub(crate) struct Segment {
     pub(crate) len: u64,
     /// The index of its last durable entry.
     pub(crate) last_index: u64,
+    /// Cumulative receipts in the chain after this segment's last entry.
+    pub(crate) end_receipts: u64,
+    /// Cumulative checkpoints in the chain after this segment's last entry.
+    pub(crate) end_checkpoints: u64,
 }
 
 impl Segment {
@@ -219,7 +223,7 @@ pub(crate) fn recover(
                         .map_err(io_error("syncing a segment after cutting it"))?;
                 }
                 segments.push(segment);
-                chain = Some(end);
+                chain = Some(*end);
             }
             Scanned::NoHeader => {
                 // Only the last segment can lack its header: the writer was
@@ -264,7 +268,7 @@ pub(crate) fn recover(
 enum Scanned {
     Complete {
         segment: Segment,
-        chain: ChainState,
+        chain: Box<ChainState>,
         /// Bytes after the last whole frame, to be cut.
         cut: u64,
     },
@@ -363,8 +367,10 @@ fn scan_segment(
             path: path.to_path_buf(),
             len,
             last_index: index.checked_sub(1).ok_or_else(|| damaged(offset))?,
+            end_receipts: chain.receipts(),
+            end_checkpoints: chain.checkpoints(),
         },
-        chain,
+        chain: Box::new(chain),
         cut: total.saturating_sub(len),
     })
 }
@@ -523,6 +529,8 @@ pub(crate) fn create_segment(
             path,
             len,
             last_index: first_index,
+            end_receipts: chain.receipts(),
+            end_checkpoints: chain.checkpoints(),
         },
     ))
 }

@@ -582,8 +582,9 @@ async fn run(args: ServeArgs) -> Result<()> {
             parts.clock.clone(),
         )
         .context("--security-adapters")?;
-        let (exchange, advisor, relationship, spool, stream) =
-            adapters.wrap_exchange(exchange, parts.clock.clone());
+        let (exchange, advisor, relationship, spool, stream) = adapters
+            .wrap_exchange(exchange, parts.clock.clone())
+            .context("security adapters")?;
         let deployment = Deployment::new(
             config,
             loaded.trust,

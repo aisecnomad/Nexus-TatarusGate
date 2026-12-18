@@ -15,28 +15,24 @@
 //! backend, destination or payload than the exchange request, or has passed
 //! its sealed deadline. No field of the proof is invented here.
 
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use tatarus_core::{BackendName, Clock, EnforcementMode, Sha256Digest, UnixMillis};
+use tatarus_core::{BackendName, Clock, EnforcementMode, Sha256Digest};
 use tatarus_envoy::{ExchangedCredential, TokenExchangePort, TokenExchangeRequest};
 use tatarus_extproc::{AcknowledgedIntent, FactsSlot};
 use tatarus_pep::{Port, PortFailure, TokenFacts};
 use tatarus_registry::Registry;
 use tatarus_vault::{
-    CallerRole, DelegationTokenProof, ExternalVaultPort, ReleaseOutcome, ReleaseProof,
-    ReleaseProofVerifier, RouteKind, VaultBroker, VaultError, VaultSecretRef,
-    VerifiedCredentialReleaseRequest, VerifiedReleaseProof,
+    CallerRole, ExternalVaultPort, ReleaseOutcome, ReleaseProof, ReleaseProofVerifier, RouteKind,
+    VaultBroker, VaultError, VaultSecretRef, VerifiedCredentialReleaseRequest,
+    VerifiedReleaseProof,
 };
 
 use super::exchange::{CallExchange, ExchangeSource};
-
-/// The longest a release proof lives past the moment it is checked. The
-/// proof ends at the call's sealed deadline or after this, whichever is
-/// first, so a release can never outlive the dispatch it is for.
-const PROOF_TTL: Duration = Duration::from_secs(30);
+use super::release::{GatewayReleaseAuthority, ReleaseContext};
 
 /// Per-backend binding naming the external vault secret and route kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +72,7 @@ pub struct VaultBrokerExchange<X: ExchangeSource> {
     broker: Arc<Mutex<VaultBroker>>,
     vault: Arc<Mutex<Box<dyn ExternalVaultPort + Send>>>,
     routes: Arc<BTreeMap<BackendName, VaultRouteBinding>>,
+    releases: Arc<GatewayReleaseAuthority>,
     tenant: Arc<str>,
     clock: Arc<dyn Clock>,
 }
@@ -92,7 +89,10 @@ impl<X: ExchangeSource> fmt::Debug for VaultBrokerExchange<X> {
 impl<X: ExchangeSource> VaultBrokerExchange<X> {
     /// Wraps `fallback` with a [`VaultBroker`] and [`ExternalVaultPort`] for
     /// the named backends.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns [`super::DeploymentError::Randomness`] when the release-proof
+    /// key cannot be drawn.
     pub fn new(
         fallback: X,
         broker: VaultBroker,
@@ -100,15 +100,28 @@ impl<X: ExchangeSource> VaultBrokerExchange<X> {
         routes: BTreeMap<BackendName, VaultRouteBinding>,
         tenant: impl Into<String>,
         clock: Arc<dyn Clock>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, super::DeploymentError> {
+        let tenant = Arc::<str>::from(tenant.into());
+        let backends: BTreeSet<BackendName> = routes.keys().cloned().collect();
+        Ok(Self {
             fallback,
             broker: Arc::new(Mutex::new(broker)),
             vault: Arc::new(Mutex::new(vault)),
             routes: Arc::new(routes),
-            tenant: Arc::from(tenant.into()),
+            releases: Arc::new(GatewayReleaseAuthority::new(
+                Arc::clone(&clock),
+                tenant.as_ref(),
+                backends,
+            )?),
+            tenant,
             clock,
-        }
+        })
+    }
+
+    /// The authority that binds release proofs to Engine allows.
+    #[must_use]
+    pub fn release_authority(&self) -> Arc<GatewayReleaseAuthority> {
+        Arc::clone(&self.releases)
     }
 }
 
@@ -117,6 +130,10 @@ impl<X: ExchangeSource> ExchangeSource for VaultBrokerExchange<X> {
 
     fn sender_key(&self) -> Sha256Digest {
         self.fallback.sender_key()
+    }
+
+    fn release_authority(&self) -> Option<Arc<GatewayReleaseAuthority>> {
+        Some(Arc::clone(&self.releases))
     }
 
     fn port(&self, call: CallExchange<'_>) -> Self::Port {
@@ -129,6 +146,7 @@ impl<X: ExchangeSource> ExchangeSource for VaultBrokerExchange<X> {
             routes: self.routes.clone(),
             tenant: self.tenant.clone(),
             clock: self.clock.clone(),
+            releases: Arc::clone(&self.releases),
         }
     }
 }
@@ -143,6 +161,7 @@ pub struct VaultExchangePort<P: TokenExchangePort> {
     routes: Arc<BTreeMap<BackendName, VaultRouteBinding>>,
     tenant: Arc<str>,
     clock: Arc<dyn Clock>,
+    releases: Arc<GatewayReleaseAuthority>,
 }
 
 impl<P: TokenExchangePort> fmt::Debug for VaultExchangePort<P> {
@@ -153,20 +172,17 @@ impl<P: TokenExchangePort> fmt::Debug for VaultExchangePort<P> {
     }
 }
 
-/// The release proof of one Gate 7 call: the call's acknowledged intent,
-/// checked against the exchange request it is asked for.
-///
-/// The broker's [`ReleaseProofVerifier`] contract names the proof by a
-/// string. Here that string is the operation's identifier, and the proof
-/// behind it is what the slot gave out for that operation and nothing
-/// else. Every field of the resulting [`DelegationTokenProof`] is read from
-/// the intent or the request; none is assumed.
+/// The release proof of one Gate 7 call: both the call's acknowledged intent
+/// and the live [`GatewayReleaseAuthority`] grant checked against the
+/// post-quorum revocation oracle.
 struct GatewayProofVerifier<'a> {
+    authority: &'a GatewayReleaseAuthority,
     intent: &'a AcknowledgedIntent,
     request: &'a TokenExchangeRequest<'a>,
     token: &'a TokenFacts,
     tenant_id: &'a str,
     backend: &'a BackendName,
+    fault: Cell<Option<super::release::ReleaseFault>>,
 }
 
 impl GatewayProofVerifier<'_> {
@@ -190,31 +206,37 @@ impl GatewayProofVerifier<'_> {
 }
 
 impl ReleaseProofVerifier for GatewayProofVerifier<'_> {
-    fn verify_proof(&self, raw_proof: &str, now: UnixMillis) -> Option<ReleaseProof> {
-        if raw_proof != self.intent.operation.to_string() || !self.intent_matches() {
+    fn verify_proof(&self, raw_proof: &str, now: tatarus_core::UnixMillis) -> Option<ReleaseProof> {
+        if !self.intent_matches() {
             return None;
         }
-        // The sealed deadline bounds the dispatch; a release for a call
-        // that may no longer be sent proves nothing.
         if now.0 >= self.intent.call_deadline.0 {
+            self.fault.set(Some(super::release::ReleaseFault::Expired));
             return None;
         }
-        let expires_at = UnixMillis(now.plus(PROOF_TTL).0.min(self.intent.call_deadline.0));
-        Some(ReleaseProof::DelegationToken(DelegationTokenProof {
-            // One intent, one release: the broker's single-use tracking
-            // keys an approved release by this identifier.
-            token_id: self.intent.operation.to_string(),
-            subject: self.intent.subject.clone(),
-            tenant_id: self.tenant_id.to_owned(),
-            audience: self.intent.backend.clone(),
-            expires_at,
-            // The slot is ready only after the pipeline's revocation gate
-            // cleared the tree and the WAL acknowledged the intent, and the
-            // pipeline reads revocation again before dispatch. The port has
-            // no fresher view, so it attests to the one it was reached under.
-            revoked: false,
-            approval_digest: self.intent.approval_h,
-        }))
+        match self.authority.verify_release(
+            raw_proof,
+            ReleaseContext {
+                operation: &self.intent.operation,
+                subject: &self.intent.subject,
+                tenant_id: self.tenant_id,
+                backend: self.backend,
+                request_digest: &self.intent.request_digest,
+            },
+            now,
+        ) {
+            Ok(ReleaseProof::DelegationToken(mut token)) => {
+                // The grant and the sealed call must both still be valid.
+                token.expires_at = token.expires_at.min(self.intent.call_deadline);
+                token.approval_digest = self.intent.approval_h;
+                Some(ReleaseProof::DelegationToken(token))
+            }
+            Ok(ReleaseProof::CallHandle(_)) => None,
+            Err(fault) => {
+                self.fault.set(Some(fault));
+                None
+            }
+        }
     }
 }
 
@@ -249,17 +271,33 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
             .facts
             .take_acknowledged_for(request.operation)
             .ok_or(PortFailure::Malformed)?;
+        // Fixed lock ordering: broker first, vault adapter second. Wait for
+        // both shared locks before reading the clock or consulting the live
+        // revocation replica so a pre-wait check cannot authorize release.
+        let mut broker = self.broker.lock().map_err(|_| PortFailure::Unavailable)?;
+        let mut vault = self.vault.lock().map_err(|_| PortFailure::Unavailable)?;
         let now = self.clock.now();
-        let operation_str = request.operation.to_string();
+        if now >= intent.call_deadline {
+            return Err(PortFailure::DeadlineExceeded);
+        }
+        let raw_proof = self
+            .releases
+            .proof_status(request.operation, now)
+            .map_err(super::release::exchange_failure)?;
         let verifier = GatewayProofVerifier {
+            authority: &self.releases,
             intent: &intent,
             request,
             token,
             tenant_id: &self.tenant,
             backend: &backend.name,
+            fault: Cell::new(None),
         };
-        let verified_proof = VerifiedReleaseProof::verify(&verifier, &operation_str, now)
-            .ok_or(PortFailure::Malformed)?;
+        let verified = VerifiedReleaseProof::verify(&verifier, &raw_proof, now);
+        if let Some(fault) = verifier.fault.get() {
+            return Err(super::release::exchange_failure(fault));
+        }
+        let verified_proof = verified.ok_or(PortFailure::Malformed)?;
 
         let release_request = VerifiedCredentialReleaseRequest {
             caller_role: CallerRole::from_authenticated_egress(Some(EnforcementMode::Gateway)),
@@ -268,16 +306,15 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
             requires_brokered_credential: true,
             secret_ref: Some(binding.secret_ref()),
             proof: Some(&verified_proof),
-            // What the Engine required of the call, the broker requires of
-            // the proof: an approved call releases only against its H.
             required_approval_digest: intent.approval_h,
             action_digest: Some(*request.request_digest),
         };
 
-        // Fixed lock ordering: broker first, vault adapter second.
-        let mut broker = self.broker.lock().map_err(|_| PortFailure::Unavailable)?;
-        let mut vault = self.vault.lock().map_err(|_| PortFailure::Unavailable)?;
-        match broker.release_for_egress_verified(&release_request, &mut **vault, now) {
+        let release_at = self.clock.now();
+        if release_at >= verified_proof.as_proof().expires_at() {
+            return Err(PortFailure::DeadlineExceeded);
+        }
+        match broker.release_for_egress_verified(&release_request, &mut **vault, release_at) {
             ReleaseOutcome::Released { credential, .. } => {
                 if !credential
                     .header_name()
