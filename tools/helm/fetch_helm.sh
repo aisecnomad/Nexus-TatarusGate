@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reviewed Linux amd64 release, with the checksum published at
-# https://github.com/helm/helm/releases/tag/v3.20.0.
+# https://github.com/helm/helm/releases/tag/v4.3.3.
 set -euo pipefail
 umask 077
 [[ $# == 1 ]] || { echo 'usage: fetch_helm.sh NEW_DIRECTORY' >&2; exit 2; }
@@ -11,9 +11,9 @@ staging="$(mktemp -d "${output}.incomplete.XXXXXX")"
 trap 'rm -rf -- "$staging"' EXIT
 archive="$staging/helm.tar.gz"
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-  --max-time 120 --max-filesize 33554432 --retry 2 \
-  --output "$archive" https://get.helm.sh/helm-v3.20.0-linux-amd64.tar.gz
-echo "dbb4c8fc8e19d159d1a63dda8db655f9ffa4aac1b9a6b188b34a40957119b286  $archive" | sha256sum --check --strict
+  --max-time 120 --max-filesize 67108864 --retry 2 \
+  --output "$archive" https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+echo "6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  $archive" | sha256sum --check --strict
 # Copy only the one expected regular member. Never extract a release archive
 # over the caller's filesystem. Failed downloads never become installations.
 python3 -I -B - "$archive" "$staging/helm" <<'PY'
@@ -33,6 +33,6 @@ with tarfile.open(sys.argv[1], "r:gz") as archive:
         output.write(source.read())
     destination.chmod(0o500)
 PY
-[[ "$("$staging/helm" version --template '{{.Version}}')" == v3.20.0 ]]
+[[ "$("$staging/helm" version --template '{{.Version}}')" == v4.3.3 ]]
 mkdir -- "$output"
 mv -- "$staging/helm" "$output/helm"

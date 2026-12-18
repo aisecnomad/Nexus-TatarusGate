@@ -743,3 +743,40 @@ async fn a_root_that_names_an_identity_provider_session_is_refused_while_none_is
     assert_fixed_refusal(&answer);
     assert!(h.records().is_empty());
 }
+
+#[tokio::test]
+async fn forwarding_gateway_requires_attested_intent_digest_when_intent_feed_enforced() {
+    let world = World::with_required_gateway_intent().await;
+    let root = world.self_root().await;
+    let h = &world.harness;
+    let token = root.access_token;
+
+    // Without an operation binding, a forwarding gateway must be refused even when presenting a
+    // valid forwarded actor certificate chain (Finding 4).
+    let (status, body) = h
+        .post(
+            &world.egress,
+            EXCHANGE_PATH,
+            &exchange_body(token.clone(), Some(world.actor_for(&world.specialist))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refusal(&body).reason, Reason::MalformedRequest);
+    assert_fixed_refusal(&body);
+
+    // Naming an operation without `intent_digest` is equally refused.
+    let mut missing_digest = exchange_body(token, Some(world.actor_for(&world.specialist)));
+    missing_digest.operation = Some(tatarus_tokend::wire::OperationBody {
+        operation_id: tatarus_core::OperationId::parse("op-00000000-0000-4000-8000-000000000042")
+            .unwrap(),
+        request_digest: sha256(b"body"),
+        intent_digest: None,
+    });
+    let (status, body) = h.post(&world.egress, EXCHANGE_PATH, &missing_digest).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refusal(&body).reason, Reason::MalformedRequest);
+    assert_fixed_refusal(&body);
+
+    // Only the initial root was minted; neither unbound gateway attempt succeeded.
+    assert_eq!(h.records().len(), 1);
+}
