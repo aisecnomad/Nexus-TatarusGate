@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use tatarus_core::{BackendName, Clock, EnforcementMode, Sha256Digest};
 use tatarus_envoy::{ExchangedCredential, TokenExchangePort, TokenExchangeRequest};
 use tatarus_extproc::{AcknowledgedIntent, FactsSlot};
-use tatarus_pep::{Port, PortFailure, TokenFacts};
+use tatarus_pep::{Caller, Port, PortFailure, TokenFacts};
 use tatarus_registry::Registry;
 use tatarus_vault::{
     CallerRole, ExternalVaultPort, ReleaseOutcome, ReleaseProof, ReleaseProofVerifier, RouteKind,
@@ -199,15 +199,27 @@ struct GatewayProofVerifier<'a> {
 
 impl GatewayProofVerifier<'_> {
     /// Whether the intent is the one this exchange is for: the same
-    /// operation, tree and user as the verified token, the same backend
-    /// and destination as the route, and the same bytes and resolved target
-    /// as the Engine allowed.
+    /// operation, tree, user and actor as the verified token and caller, the
+    /// same backend and destination as the route, and the same bytes and
+    /// resolved target as the Engine allowed.
     fn intent_matches(&self) -> bool {
         let intent = self.intent;
         let request = self.request;
+        let caller_matches = match request.caller {
+            Some(Caller::Workload { id, .. }) => *id == intent.actor,
+            Some(Caller::EdgeUser { .. }) => false,
+            None => true,
+        };
+        let token_actor_matches = self
+            .token
+            .actor
+            .as_ref()
+            .is_none_or(|actor| *actor == intent.actor);
         intent.operation == *request.operation
             && intent.txn == self.token.txn
             && intent.subject == self.token.subject
+            && caller_matches
+            && token_actor_matches
             && intent.backend == *self.backend
             && intent.target == *request.audience
             && intent.request_digest == *request.request_digest
@@ -282,6 +294,11 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
             .facts
             .take_acknowledged_for(request.operation)
             .ok_or(PortFailure::Malformed)?;
+        // Also fail closed on any approval-bearing read so an approval ticket
+        // can never be bypassed or left unredeemed by the vault broker path.
+        if intent.approval_h.is_some() {
+            return Err(PortFailure::Malformed);
+        }
         // Wait for the shared broker and adapter before the final replica
         // check. Never carry a pre-wait revocation decision into release (`G2-04`).
         let mut broker = self.broker.lock().map_err(|_| PortFailure::Unavailable)?;
@@ -411,7 +428,12 @@ mod tests {
                 request_digest: intent.request_digest,
             })
             .unwrap();
-        let token = TokenFacts::new(intent.txn.clone(), intent.subject.clone());
+        let token = TokenFacts::new(intent.txn.clone(), intent.subject.clone())
+            .with_actor(intent.actor.clone());
+        let caller = Caller::Workload {
+            id: intent.actor.clone(),
+            instance: None,
+        };
         let request = TokenExchangeRequest {
             operation: &intent.operation,
             request_digest: &intent.request_digest,
@@ -419,7 +441,7 @@ mod tests {
             registry_version: 3,
             target: &intent.resolved,
             audience: &audience,
-            caller: None,
+            caller: Some(&caller),
             subject_token: None,
             token: Some(&token),
             sender_cnf_thumbprint: &Sha256Digest::from_bytes([10; 32]),
@@ -439,14 +461,17 @@ mod tests {
             (verifier.verify_proof(&grant, at), verifier.fault.get())
         };
 
-        // Every one of the nine fields checked by `intent_matches` must reject
-        // a mismatched acknowledged intent without spending the single-use grant.
+        // Every field checked by `intent_matches` (including caller/token actor)
+        // must reject a mismatched acknowledged intent without spending the single-use grant.
         let mut wrong_op = intent.clone();
         wrong_op.operation = OperationId::parse("op-00000000-0000-4000-8000-000000000002").unwrap();
         let mut wrong_txn = intent.clone();
         wrong_txn.txn = Txn::parse("del-00000000-0000-4000-8000-000000000002").unwrap();
         let mut wrong_sub = intent.clone();
         wrong_sub.subject = Subject::parse("usr_fedcba9876543210").unwrap();
+        let mut wrong_actor = intent.clone();
+        wrong_actor.actor =
+            SpiffeId::parse("spiffe://acme.internal/ns/agents/sa/different-agent").unwrap();
         let mut wrong_backend = intent.clone();
         wrong_backend.backend = BackendName::parse("shipping").unwrap();
         let mut wrong_target = intent.clone();
@@ -466,6 +491,7 @@ mod tests {
             ("operation", &wrong_op),
             ("txn", &wrong_txn),
             ("subject", &wrong_sub),
+            ("actor", &wrong_actor),
             ("backend", &wrong_backend),
             ("target", &wrong_target),
             ("request_digest", &wrong_digest),

@@ -1987,3 +1987,182 @@ fn security_adapters_startup_refuses_missing_or_uncovered_registry_bindings() {
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vault_broker_exchange_refuses_approval_bearing_reads_without_calling_vault() {
+    use tatarus_core::{
+        ActionClasses, Effect, OperationId, ResourceUri, Sha256Digest, TraceId, Txn,
+    };
+    use tatarus_dispatch_record::{DispatchRecorder, IntentFacts, RecorderConfig};
+    use tatarus_envoy::{
+        DispatchIntentPort, DispatchIntentRequest, TokenExchangePort, TokenExchangeRequest,
+    };
+    use tatarus_extproc::{FactsSlot, WalIntentPort};
+    use tatarus_extproc_server::deployment::{CallExchange, ExchangeSource, ReleaseGrant};
+    use tatarus_pep::{Caller, PortFailure, Target, TargetKind, TokenFacts};
+    use tatarus_wal::statement::BundleVersions;
+
+    let world = World::new();
+    let deployment = world.build_deployment_with(
+        Some(600),
+        world.exchange.clone(),
+        world
+            .token_service
+            .published_working_certificates()
+            .to_vec(),
+    );
+    let trust = deployment.trust();
+
+    let vault_calls = Arc::new(AtomicUsize::new(0));
+    let backend_name = BackendName::parse(CONNECTOR_NAME).unwrap();
+    let secret_ref = VaultSecretRef::new(
+        ExternalVaultKind::HashiCorpVault,
+        "acme.internal",
+        "tools/billing/token",
+    )
+    .unwrap();
+    let mut vault_routes = BTreeMap::new();
+    vault_routes.insert(
+        backend_name.clone(),
+        VaultRouteBinding::new(&backend_name, RouteKind::ToolBackend, secret_ref),
+    );
+    let exchange = VaultBrokerExchange::new(
+        world.exchange.clone(),
+        VaultBroker::new(Duration::from_secs(300)),
+        Box::new(ScriptedVault {
+            mode: Arc::new(Mutex::new(Ok((
+                "vault-secret-must-not-release".to_owned(),
+                CredentialKind::ShortLivedAccessToken,
+            )))),
+            calls: vault_calls.clone(),
+            clock: world.clock.clone(),
+        }),
+        vault_routes,
+        "acme.internal",
+        world.clock.clone(),
+    )
+    .expect("vault exchange");
+    exchange
+        .release_authority()
+        .set_oracle(|_, _| Ok(false))
+        .expect("oracle");
+
+    let op = OperationId::parse("op-00000000-0000-4000-8000-0000000000aa").unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-0000000000aa").unwrap();
+    let subject = Subject::parse("usr_0123456789abcdef").unwrap();
+    let actor = common::deployment::agent();
+    let audience = ResourceUri::parse(common::deployment::CONNECTOR_RESOURCE).unwrap();
+    let body = canonical_tools_call(READ_TOOL, "inv-2026-approval", 9);
+    let digest = tatarus_crypto::sha256(&body);
+    let versions =
+        BundleVersions::new(std::iter::once((Namespace::parse("platform").unwrap(), 1)).collect())
+            .unwrap();
+    let policy_version = versions.digest().expect("bundle digest");
+    let read_target = Target {
+        audience: Some(audience.clone()),
+        kind: TargetKind::Tool,
+        classes: ActionClasses::from_recorded(Some(&[])),
+        effect: Effect::ReadOnly,
+    };
+
+    // Put a fully valid ReadOnly intent that carries an approval digest (`approval_h: Some(...)`)
+    // and acknowledge it through a real WAL quorum so `FactsSlot` reaches `Ready`.
+    let slot = FactsSlot::new();
+    let facts = IntentFacts {
+        txn: txn.clone(),
+        sub: subject.clone(),
+        actor: actor.clone(),
+        backend: backend_name.clone(),
+        tool: ToolName::parse(READ_TOOL).unwrap(),
+        target: audience.clone(),
+        idempotency_key_digest: None,
+        tool_pin: Sha256Digest::from_bytes([0x11; 32]),
+        registry_version: 1,
+        policy_bundle_versions: versions,
+        revocation_seq: 1,
+        call_deadline: world.clock.now().plus(Duration::from_secs(30)),
+        approval_h: Some(Sha256Digest::from_bytes([0xAB; 32])),
+        task_grant: None,
+    };
+    slot.put_bound(op.clone(), facts, &read_target, &body)
+        .expect("bind intent");
+
+    let node = world.pki.node(&common::engine());
+    let recorder = DispatchRecorder::new(
+        world.replicas.client(2, Duration::from_secs(1)),
+        world.pki.signer(&node),
+        world.clock.clone(),
+        RecorderConfig::default(),
+    );
+    let mut intent_port = WalIntentPort::new(
+        recorder,
+        tokio::runtime::Handle::current(),
+        Duration::from_secs(2),
+        slot.clone(),
+    );
+    let caller = Caller::Workload {
+        id: actor.clone(),
+        instance: None,
+    };
+    let token_facts = TokenFacts::new(txn, subject.clone()).with_actor(actor);
+    let trace_id = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    intent_port
+        .record_intent(&DispatchIntentRequest {
+            operation: &op,
+            request_digest: &digest,
+            policy_version,
+            registry_version: 1,
+            target: &read_target,
+            audience: &audience,
+            caller: Some(&caller),
+            token: Some(&token_facts),
+            trace_id: &trace_id,
+        })
+        .expect("WAL quorum must acknowledge the approval-bearing read intent");
+
+    // Issue a matching single-use release grant as well; the broker path must still
+    // refuse because `intent.approval_h` is `Some(...)`.
+    exchange
+        .release_authority()
+        .authorize(ReleaseGrant {
+            operation: op.clone(),
+            subject,
+            backend: backend_name,
+            request_digest: digest,
+        })
+        .expect("release grant");
+
+    let mut port = exchange.port(CallExchange {
+        trust: &trust,
+        facts: &slot,
+        peer: None,
+    });
+    let cnf = common::deployment::egress_thumbprint();
+    let req = TokenExchangeRequest {
+        operation: &op,
+        request_digest: &digest,
+        policy_version,
+        registry_version: 1,
+        target: &read_target,
+        audience: &audience,
+        caller: Some(&caller),
+        subject_token: None,
+        token: Some(&token_facts),
+        sender_cnf_thumbprint: &cnf,
+        hops_left: 1,
+        trace_id: &trace_id,
+    };
+    assert!(
+        matches!(port.exchange(&req), Err(PortFailure::Malformed)),
+        "vault broker path must fail closed on any approval_h-bearing read"
+    );
+    assert_eq!(
+        vault_calls.load(Ordering::SeqCst),
+        0,
+        "external vault must never be contacted for an approval-bearing read"
+    );
+    assert!(
+        slot.take_acknowledged_for(&op).is_none(),
+        "acknowledged intent must be consumed even when refused"
+    );
+}
