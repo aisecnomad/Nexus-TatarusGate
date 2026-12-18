@@ -1405,6 +1405,48 @@ fn the_directory_is_locked_and_must_be_private() {
     ));
 }
 
+/// Regression: if a checkpoint already matched `self.chain.receipts()` and one more
+/// receipt arrives in the same writer batch as `Stop`, shutdown must still emit a
+/// closing checkpoint covering the new receipt.
+#[test]
+fn shutdown_emits_closing_checkpoint_covering_final_receipt_in_same_batch() {
+    let ledger = Ledger::new();
+    let mut node = Node::new(&ledger);
+
+    // First session records 1 receipt and shuts down cleanly, persisting checkpoint #1
+    // at tree_size == 1.
+    {
+        let spool = node.open(100);
+        spool.recorder().record(node.receipt(1)).unwrap();
+        let report = spool.shutdown(PATIENCE);
+        assert!(report.flushed, "{report:?}");
+        assert_eq!(report.receipts, 1);
+    }
+    assert_eq!(ledger.checkpoints(&node.stream), 1);
+
+    // Advance the clock and rotate the audit key to resume after a flushed-closed stream.
+    // Reopened state has `self.chain.receipts() == 1` and `last_checkpoint_size == Some(1)`.
+    // Queue receipt #2 and immediately shut down so the writer can drain receipt #2
+    // and Stop in the same batch; the closing checkpoint must cover tree_size == 2.
+    ledger.clock.advance(Duration::from_secs(1));
+    node.rotate_key();
+    let mut config = node.config(100);
+    config.batch_receipts = 64;
+    let spool = node.open_with(config, spool_key(1), Arc::new(NoObserver));
+    spool.recorder().record(node.receipt(2)).unwrap();
+    let report = spool.shutdown(PATIENCE);
+    assert!(report.flushed, "{report:?}");
+    assert_eq!(report.receipts, 2);
+
+    let stored = ledger.ledger.lock().unwrap();
+    let checkpoints = stored.checkpoints_for_instance(&node.stream);
+    let last = checkpoints.last().expect("closing checkpoint must exist");
+    assert_eq!(
+        last.payload.tree_size, 2,
+        "closing checkpoint must cover the final receipt drained with Stop"
+    );
+}
+
 /// How many of the entries are receipts.
 fn receipts_in(spooled: &[Spooled]) -> usize {
     spooled
