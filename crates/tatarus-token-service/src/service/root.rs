@@ -178,6 +178,11 @@ impl TokenService {
         if self.signed_routes.is_some() {
             return Err(MintError::UnauthorizedEdgeInitiator(req.edge_caller));
         }
+        if matches!(req.sub, Subject::User(_)) && req.session_started_at.is_none() {
+            return Err(MintError::InvalidParameter(
+                "user delegation trees must record session_started_at",
+            ));
+        }
         self.open_root(req, roots, revocations, now)
     }
 
@@ -213,11 +218,6 @@ impl TokenService {
         }
         let scope = scope_from_set(&req.requested_scopes)?;
 
-        if matches!(req.sub, Subject::User(_)) && req.session_started_at.is_none() {
-            return Err(MintError::InvalidParameter(
-                "user delegation trees must record session_started_at",
-            ));
-        }
         if let Some(started) = req.session_started_at
             && started > now
         {

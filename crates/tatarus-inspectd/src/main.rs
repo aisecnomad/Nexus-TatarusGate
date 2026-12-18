@@ -119,7 +119,7 @@ fn describe(checked: &Checked) -> String {
 
 async fn run_serve(checked: Checked) -> Result<()> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let identity = IdentitySource::from_files(checked.identity.clone(), clock.clone())
+    let identity = IdentitySource::from_files_pinned(checked.identity.clone(), clock.clone())
         .context("workload identity")?;
     let identity_reloader = identity.spawn_reloader(IDENTITY_RELOAD_INTERVAL);
     let tls =

@@ -11,6 +11,7 @@ use crate::error::{GatewayError, GatewayErrorKind, classify_status};
 
 /// A request to the gateway.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GatewayRequest {
     /// The tool being called.
     tool_name: ToolName,
@@ -57,6 +58,7 @@ pub enum ResponseStatus {
 
 /// A response from the gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GatewayResponse {
     /// The status of the decision.
     status: ResponseStatus,
@@ -122,18 +124,262 @@ impl GatewayResponse {
     }
 }
 
+const MAX_GATEWAY_RESPONSE_BYTES: usize = 64 * 1024;
+
 /// Interprets an HTTP response from the gateway into a typed result.
 ///
-/// This is the core of the "refusal vs outage" distinction. Status 200
-/// means allowed, 403 means denied (do not retry), and 5xx/429 means
-/// outage (retry with backoff).
+/// This is the core of the "refusal vs outage" distinction. Status `200` and
+/// `202` parse a strict JSON [`GatewayResponse`] payload (`202` admits only
+/// [`ResponseStatus::Held`] with a non-empty `approval_ticket_id`), `403` means
+/// denied (do not retry), and `5xx`/`429` means outage (retry with backoff).
+///
+/// # Errors
+/// Returns [`GatewayError`] for non-`200`/`202` HTTP statuses or when a
+/// `200`/`202` payload is malformed, contains unknown or duplicate fields, or
+/// violates [`GatewayResponse`] status/ticket coherence.
 pub fn interpret_http_response(status: u16, body: &str) -> Result<GatewayResponse, GatewayError> {
+    if matches!(status, 200 | 202) {
+        let resp = parse_gateway_response_json(body).map_err(|reason| {
+            GatewayError::server_error(format!("malformed gateway response: {reason}"))
+        })?;
+        let coherent = match (status, resp.status) {
+            (200, ResponseStatus::Allowed | ResponseStatus::Denied) => {
+                resp.approval_ticket_id.is_none()
+            }
+            (200 | 202, ResponseStatus::Held) => resp.approval_ticket_id.is_some(),
+            _ => false,
+        };
+        if !coherent {
+            return Err(GatewayError::server_error(
+                "gateway response status and ticket fields are inconsistent with HTTP status"
+                    .to_string(),
+            ));
+        }
+        return Ok(resp);
+    }
+
     match classify_status(status) {
         GatewayErrorKind::Refusal => Err(GatewayError::refusal(body.to_string())),
         GatewayErrorKind::Outage => Err(GatewayError::outage(body.to_string())),
         GatewayErrorKind::ClientError => Err(GatewayError::client_error(body.to_string(), status)),
         GatewayErrorKind::ServerError => Err(GatewayError::server_error(body.to_string())),
     }
+}
+
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(input: &'a str) -> Result<Self, &'static str> {
+        if input.len() > MAX_GATEWAY_RESPONSE_BYTES {
+            return Err("payload exceeds 64 KiB");
+        }
+        Ok(Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        })
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b' ' | b'\t' | b'\r' | b'\n') = self.bytes.get(self.pos).copied() {
+            self.pos = self.pos.saturating_add(1);
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let b = self.bytes.get(self.pos).copied()?;
+        self.pos = self.pos.saturating_add(1);
+        Some(b)
+    }
+
+    fn consume_exact(&mut self, literal: &[u8]) -> bool {
+        let end = self.pos.saturating_add(literal.len());
+        if self.bytes.get(self.pos..end) == Some(literal) {
+            self.pos = end;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, &'static str> {
+        let mut acc: u16 = 0;
+        for _ in 0..4 {
+            let digit = match self.next_byte().ok_or("truncated unicode escape")? {
+                b @ b'0'..=b'9' => u16::from(b.saturating_sub(b'0')),
+                b @ b'a'..=b'f' => u16::from(b.saturating_sub(b'a')).saturating_add(10),
+                b @ b'A'..=b'F' => u16::from(b.saturating_sub(b'A')).saturating_add(10),
+                _ => return Err("invalid hex digit in unicode escape"),
+            };
+            acc = (acc << 4) | digit;
+        }
+        Ok(acc)
+    }
+
+    fn parse_string(&mut self) -> Result<String, &'static str> {
+        if self.next_byte() != Some(b'"') {
+            return Err("expected JSON string");
+        }
+        let mut out = String::new();
+        loop {
+            let b = self.next_byte().ok_or("unterminated JSON string")?;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = self.next_byte().ok_or("unterminated escape sequence")?;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let unit = self.parse_hex4()?;
+                            let scalar = if (0xD800..=0xDBFF).contains(&unit) {
+                                if !self.consume_exact(b"\\u") {
+                                    return Err("unpaired high surrogate");
+                                }
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err("invalid low surrogate");
+                                }
+                                0x1_0000_u32
+                                    .saturating_add(u32::from(unit).saturating_sub(0xD800) << 10)
+                                    .saturating_add(u32::from(low).saturating_sub(0xDC00))
+                            } else if (0xDC00..=0xDFFF).contains(&unit) {
+                                return Err("unpaired low surrogate");
+                            } else {
+                                u32::from(unit)
+                            };
+                            let ch = char::from_u32(scalar).ok_or("invalid unicode scalar")?;
+                            out.push(ch);
+                        }
+                        _ => return Err("invalid string escape"),
+                    }
+                }
+                0x00..=0x1f => return Err("unescaped control character in JSON string"),
+                ascii @ 0x20..=0x7f => out.push(char::from(ascii)),
+                first => {
+                    // Valid `&str` input guarantees valid UTF-8 starting at `pos - 1`.
+                    let start = self.pos.saturating_sub(1);
+                    let width = if first & 0xE0 == 0xC0 {
+                        2
+                    } else if first & 0xF0 == 0xE0 {
+                        3
+                    } else if first & 0xF8 == 0xF0 {
+                        4
+                    } else {
+                        return Err("invalid UTF-8 lead byte");
+                    };
+                    let end = start.saturating_add(width);
+                    let slice = self
+                        .bytes
+                        .get(start..end)
+                        .ok_or("truncated UTF-8 sequence")?;
+                    let s = core::str::from_utf8(slice).map_err(|_| "invalid UTF-8 sequence")?;
+                    out.push_str(s);
+                    self.pos = end;
+                }
+            }
+        }
+    }
+
+    fn parse_nullable_nonempty_string(&mut self) -> Result<Option<String>, &'static str> {
+        self.skip_ws();
+        if self.consume_exact(b"null") {
+            return Ok(None);
+        }
+        let s = self.parse_string()?;
+        if s.trim().is_empty() || s.chars().any(char::is_control) {
+            return Err("identifier field must be non-blank without control characters");
+        }
+        Ok(Some(s))
+    }
+}
+
+fn parse_gateway_response_json(body: &str) -> Result<GatewayResponse, &'static str> {
+    let mut cur = JsonCursor::new(body)?;
+    cur.skip_ws();
+    if cur.next_byte() != Some(b'{') {
+        return Err("expected JSON object");
+    }
+
+    let mut status: Option<ResponseStatus> = None;
+    let mut receipt_id: Option<Option<String>> = None;
+    let mut approval_ticket_id: Option<Option<String>> = None;
+
+    cur.skip_ws();
+    if cur.peek() == Some(b'}') {
+        return Err("missing required status field");
+    }
+
+    loop {
+        cur.skip_ws();
+        let key = cur.parse_string()?;
+        cur.skip_ws();
+        if cur.next_byte() != Some(b':') {
+            return Err("expected ':' after object key");
+        }
+        cur.skip_ws();
+        match key.as_str() {
+            "status" => {
+                if status.is_some() {
+                    return Err("duplicate status field");
+                }
+                let raw = cur.parse_string()?;
+                status = Some(match raw.as_str() {
+                    "Allowed" => ResponseStatus::Allowed,
+                    "Denied" => ResponseStatus::Denied,
+                    "Held" => ResponseStatus::Held,
+                    _ => return Err("unknown ResponseStatus variant"),
+                });
+            }
+            "receipt_id" => {
+                if receipt_id.is_some() {
+                    return Err("duplicate receipt_id field");
+                }
+                receipt_id = Some(cur.parse_nullable_nonempty_string()?);
+            }
+            "approval_ticket_id" => {
+                if approval_ticket_id.is_some() {
+                    return Err("duplicate approval_ticket_id field");
+                }
+                approval_ticket_id = Some(cur.parse_nullable_nonempty_string()?);
+            }
+            _ => return Err("unknown field in GatewayResponse"),
+        }
+
+        cur.skip_ws();
+        match cur.next_byte() {
+            Some(b',') => {}
+            Some(b'}') => break,
+            _ => return Err("expected ',' or '}' in JSON object"),
+        }
+    }
+
+    cur.skip_ws();
+    if cur.pos != cur.bytes.len() {
+        return Err("trailing characters after JSON object");
+    }
+
+    let Some(status) = status else {
+        return Err("missing required status field");
+    };
+
+    Ok(GatewayResponse {
+        status,
+        receipt_id: receipt_id.flatten(),
+        approval_ticket_id: approval_ticket_id.flatten(),
+    })
 }
 
 #[cfg(test)]
@@ -160,6 +406,57 @@ mod tests {
         let resp = GatewayResponse::held("rcpt-3".to_string(), "tkt-1".to_string());
         assert!(!resp.may_proceed());
         assert_eq!(resp.approval_ticket_id(), Some("tkt-1"));
+    }
+
+    #[test]
+    fn interpret_200_allowed_returns_ok_and_does_not_retry() {
+        let resp = interpret_http_response(
+            200,
+            r#"{"status":"Allowed","receipt_id":"rcpt-1","approval_ticket_id":null}"#,
+        )
+        .expect("200 Allowed should succeed");
+        assert_eq!(resp, GatewayResponse::allowed("rcpt-1".to_string()));
+        assert!(resp.may_proceed());
+    }
+
+    #[test]
+    fn interpret_202_and_200_held_return_ok_with_ticket() {
+        let body = r#"{"status":"Held","receipt_id":"rcpt-3","approval_ticket_id":"apr-123"}"#;
+        let held_202 = interpret_http_response(202, body).expect("202 Held should succeed");
+        assert_eq!(
+            held_202,
+            GatewayResponse::held("rcpt-3".to_string(), "apr-123".to_string())
+        );
+        assert!(!held_202.may_proceed());
+
+        let held_200 = interpret_http_response(200, body).expect("200 Held should succeed");
+        assert_eq!(held_200, held_202);
+    }
+
+    #[test]
+    fn interpret_200_or_202_rejects_malformed_unknown_duplicate_or_inconsistent_bodies() {
+        for (status, bad_body) in [
+            (200, ""),
+            (200, "[]"),
+            (200, r#"{"status":"Allowed","extra":1}"#),
+            (200, r#"{"status":"Allowed","status":"Allowed"}"#),
+            (200, r#"{"status":"Allowed","approval_ticket_id":"apr-1"}"#),
+            (
+                200,
+                r#"{"status":"Held","receipt_id":"rcpt-1","approval_ticket_id":null}"#,
+            ),
+            (200, r#"{"status":"Allowed","receipt_id":""}"#),
+            (200, r#"{"status":"Allowed"} trailing"#),
+            (202, r#"{"status":"Allowed","receipt_id":"rcpt-1"}"#),
+            (202, r#"{"status":"Denied","receipt_id":"rcpt-2"}"#),
+        ] {
+            let err = interpret_http_response(status, bad_body).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                GatewayErrorKind::ServerError,
+                "status={status} body={bad_body}"
+            );
+        }
     }
 
     #[test]

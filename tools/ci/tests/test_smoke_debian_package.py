@@ -86,7 +86,10 @@ class Smoke(unittest.TestCase):
         self.run_fixture()
         elevated = [command for command in self.commands if command[0] == "/usr/bin/sudo"]
         self.assertEqual(len(elevated), 1)
-        self.assertEqual(elevated[0][:4], ["/usr/bin/sudo", "-n", "--", "/usr/bin/dpkg"])
+        self.assertEqual(
+            elevated[0][:7],
+            ["/usr/bin/sudo", "-n", "--", "/usr/bin/timeout", "--kill-after=5", "60", "/usr/bin/dpkg"],
+        )
         self.assertIn("--root=" + str(self.args.root), elevated[0])
         self.assertIn("--admindir=" + str(self.args.root / "var/lib/dpkg"), elevated[0])
         self.assertIn("--unpack", elevated[0])
@@ -174,6 +177,16 @@ class ProcessBounds(unittest.TestCase):
         self.assertNotIn(b"GH_TOKEN", data)
         self.assertNotIn(b"DPKG_ROOT", data)
         self.assertNotIn(b"fixture-secret", data)
+
+    def test_stop_handles_permission_error_from_elevated_child(self):
+        class FakeProcess:
+            pid = 999999
+
+            def wait(self, timeout=None):
+                return 124
+
+        with patch.object(smoke.os, "killpg", side_effect=PermissionError("operation not permitted")):
+            self.assertEqual(smoke.stop(FakeProcess()), 124)
 
 
 if __name__ == "__main__":

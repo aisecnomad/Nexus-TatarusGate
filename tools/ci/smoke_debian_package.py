@@ -37,7 +37,7 @@ def digest(path: Path) -> str:
 def stop(process: subprocess.Popen) -> int:
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
     return process.wait(timeout=5)
 
@@ -152,7 +152,7 @@ def run(args: argparse.Namespace) -> dict:
         command = ["/usr/bin/dpkg", "--root=" + str(root), "--admindir=" + str(admin),
                    "--log=/dev/null", "--unpack", str(staged)]
         if args.sudo:
-            command = ["/usr/bin/sudo", "-n", "--", *command]
+            command = ["/usr/bin/sudo", "-n", "--", "/usr/bin/timeout", "--kill-after=5", "60", *command]
         code, _ = execute(command, output / "dpkg-unpack.log")
         if code:
             raise ValueError("dpkg unpack failed; inspect dpkg-unpack.log")

@@ -12,12 +12,12 @@ pub struct EgressRule {
     domain: String,
     /// The allowed port, or `None` for any port.
     port: Option<u16>,
-    /// Whether the destination is known to resolve to an internal address
-    /// (loopback, private or link-local). Without this mark the proxy
-    /// refuses to connect to such an address even when the name is allowed,
-    /// so a name whose records an attacker controls cannot point the
-    /// sidecar at the pod network. Absent in a serialised rule means
-    /// `false`.
+    /// Whether the destination is known to resolve to a cluster-internal
+    /// address (RFC 1918 private, CGNAT pod CIDR, IPv6 ULA, or loopback when
+    /// the domain is `localhost`). Link-local, cloud instance-metadata
+    /// endpoints, unspecified, multicast, and loopback on non-`localhost`
+    /// names remain unconditionally refused. Absent in a serialised rule
+    /// means `false`.
     #[serde(default)]
     internal: bool,
 }

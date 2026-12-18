@@ -7,7 +7,8 @@ use crate::partition::Partition;
 use crate::scope::MemoryScope;
 
 /// Who wrote a memory entry and under what conditions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Provenance {
     /// The subject (user or service) that authored the entry.
     author: Subject,
@@ -61,8 +62,33 @@ impl Provenance {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMemoryEntry {
+    digest: Sha256Digest,
+    partition: Partition,
+    scope: MemoryScope,
+    provenance: Provenance,
+    ttl_ms: Option<u64>,
+}
+
+impl TryFrom<RawMemoryEntry> for MemoryEntry {
+    type Error = MemoryEntryError;
+
+    fn try_from(raw: RawMemoryEntry) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.digest,
+            raw.partition,
+            raw.scope,
+            raw.provenance,
+            raw.ttl_ms,
+        )
+    }
+}
+
 /// A memory entry with provenance and expiry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawMemoryEntry")]
 pub struct MemoryEntry {
     /// Content-addressed identifier (SHA-256 of the normalised content).
     digest: Sha256Digest,
@@ -281,5 +307,210 @@ mod tests {
         .expect("valid");
         assert!(!entry.is_expired(UnixMillis(i64::MAX)));
         assert_eq!(entry.expires_at(), None);
+    }
+
+    #[test]
+    fn deserialization_enforces_constructor_invariants_and_rejects_unknown_fields() {
+        use serde::de::IntoDeserializer;
+        use serde::de::value::{Error as ValError, MapDeserializer};
+
+        #[derive(Clone)]
+        enum ProvVal {
+            Str(&'static str),
+            U8(u8),
+            I64(i64),
+        }
+
+        impl<'de> IntoDeserializer<'de, ValError> for ProvVal {
+            type Deserializer = ProvValDe;
+            fn into_deserializer(self) -> Self::Deserializer {
+                ProvValDe(self)
+            }
+        }
+
+        struct ProvValDe(ProvVal);
+
+        impl<'de> serde::Deserializer<'de> for ProvValDe {
+            type Error = ValError;
+            fn deserialize_any<Vis: serde::de::Visitor<'de>>(
+                self,
+                vis: Vis,
+            ) -> Result<Vis::Value, Self::Error> {
+                match self.0 {
+                    ProvVal::Str(s) => s.into_deserializer().deserialize_any(vis),
+                    ProvVal::U8(n) => vis.visit_u8(n),
+                    ProvVal::I64(n) => vis.visit_i64(n),
+                }
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        #[derive(Clone)]
+        enum FieldVal {
+            Str(&'static str),
+            OptU64(Option<u64>),
+            Scope {
+                owner: &'static str,
+                tenant: Option<&'static str>,
+            },
+            Prov {
+                author: &'static str,
+                tree_id: &'static str,
+                zone: u8,
+                written_at: i64,
+            },
+        }
+
+        impl<'de> IntoDeserializer<'de, ValError> for FieldVal {
+            type Deserializer = FieldValDe;
+
+            fn into_deserializer(self) -> Self::Deserializer {
+                FieldValDe(self)
+            }
+        }
+
+        struct FieldValDe(FieldVal);
+
+        impl<'de> serde::Deserializer<'de> for FieldValDe {
+            type Error = ValError;
+
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self.0 {
+                    FieldVal::Str(s) => s.into_deserializer().deserialize_any(visitor),
+                    FieldVal::OptU64(None) => visitor.visit_none(),
+                    FieldVal::OptU64(Some(v)) => visitor.visit_u64(v),
+                    FieldVal::Scope { owner, tenant } => {
+                        let fields = [
+                            ("owner", FieldVal::Str(owner)),
+                            (
+                                "tenant_id",
+                                match tenant {
+                                    Some(t) => FieldVal::Str(t),
+                                    None => FieldVal::OptU64(None),
+                                },
+                            ),
+                        ];
+                        let mut map = MapDeserializer::new(fields.into_iter());
+                        let res = visitor.visit_map(&mut map)?;
+                        map.end()?;
+                        Ok(res)
+                    }
+                    FieldVal::Prov {
+                        author,
+                        tree_id,
+                        zone,
+                        written_at,
+                    } => {
+                        let fields = [
+                            ("author", ProvVal::Str(author)),
+                            ("tree_id", ProvVal::Str(tree_id)),
+                            ("source_zone", ProvVal::U8(zone)),
+                            ("written_at", ProvVal::I64(written_at)),
+                        ];
+                        let mut map = MapDeserializer::new(fields.into_iter());
+                        let res = visitor.visit_map(&mut map)?;
+                        map.end()?;
+                        Ok(res)
+                    }
+                }
+            }
+
+            fn deserialize_option<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self.0 {
+                    FieldVal::OptU64(None) => visitor.visit_none(),
+                    FieldVal::OptU64(Some(v)) => visitor.visit_some(v.into_deserializer()),
+                    FieldVal::Str(s) => visitor.visit_some(s.into_deserializer()),
+                    FieldVal::Scope { .. } | FieldVal::Prov { .. } => self.deserialize_any(visitor),
+                }
+            }
+
+            fn deserialize_enum<V: serde::de::Visitor<'de>>(
+                self,
+                name: &'static str,
+                variants: &'static [&'static str],
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                match self.0 {
+                    FieldVal::Str(s) => s
+                        .into_deserializer()
+                        .deserialize_enum(name, variants, visitor),
+                    FieldVal::OptU64(_) | FieldVal::Scope { .. } | FieldVal::Prov { .. } => {
+                        self.deserialize_any(visitor)
+                    }
+                }
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct identifier ignored_any
+            }
+        }
+
+        let decode = |partition: &'static str,
+                      zone: u8,
+                      ttl_ms: Option<u64>,
+                      extra: bool|
+         -> Result<MemoryEntry, ValError> {
+            let mut fields = vec![
+                (
+                    "digest",
+                    FieldVal::Str(
+                        "0101010101010101010101010101010101010101010101010101010101010101",
+                    ),
+                ),
+                ("partition", FieldVal::Str(partition)),
+                (
+                    "scope",
+                    FieldVal::Scope {
+                        owner: "usr_000000000000aa01",
+                        tenant: Some("tenant-a"),
+                    },
+                ),
+                (
+                    "provenance",
+                    FieldVal::Prov {
+                        author: "usr_000000000000aa01",
+                        tree_id: "spiffe://test.example/tree/t1",
+                        zone,
+                        written_at: 100_000,
+                    },
+                ),
+                ("ttl_ms", FieldVal::OptU64(ttl_ms)),
+            ];
+            if extra {
+                fields.push(("unexpected", FieldVal::Str("x")));
+            }
+            MemoryEntry::deserialize(MapDeserializer::new(fields.into_iter()))
+        };
+
+        let expected = MemoryEntry::new(
+            digest(),
+            Partition::Curated,
+            MemoryScope::tenant_user(subject(), "tenant-a".to_owned()),
+            provenance(DataZone::Zone2),
+            Some(60_000),
+        )
+        .expect("valid");
+        assert_eq!(
+            decode("Curated", 2, Some(60_000), false).expect("valid decode"),
+            expected
+        );
+
+        // Negative: Curated + Zone3, Scratchpad + Zone1, TTL < 60,000 ms, and unknown fields all fail.
+        assert!(decode("Curated", 3, Some(60_000), false).is_err());
+        assert!(decode("Scratchpad", 1, Some(60_000), false).is_err());
+        assert!(decode("Scratchpad", 2, Some(1), false).is_err());
+        assert!(decode("Curated", 2, Some(60_000), true).is_err());
     }
 }

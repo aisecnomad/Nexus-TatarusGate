@@ -466,3 +466,139 @@ async fn pre_commit_guard_refusal_does_not_poison_jti_for_valid_retry() {
     assert_eq!(parsed["result"]["structuredContent"]["replayed"], false);
     assert_eq!(mem_backend.journal().len(), 1);
 }
+
+struct FlakyPreSendBackend {
+    inner: Arc<tatarus_connector::MemoryBackend>,
+    read_attempts: std::sync::atomic::AtomicUsize,
+    write_attempts: std::sync::atomic::AtomicUsize,
+}
+
+impl BackendPort for FlakyPreSendBackend {
+    fn read(
+        &self,
+        id: &RecordId,
+    ) -> tatarus_connector::BackendFuture<'_, tatarus_connector::Record> {
+        let attempt = self
+            .read_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if attempt < 2 {
+            let err = if attempt == 0 {
+                tatarus_connector::BackendError::Unavailable
+            } else {
+                tatarus_connector::BackendError::Refused
+            };
+            return Box::pin(async move { Err(err) });
+        }
+        self.inner.read(id)
+    }
+
+    fn annotate(
+        &self,
+        id: &RecordId,
+        text: tatarus_connector::NoteText,
+        key: tatarus_connector::IdempotencyKey,
+        context: &tatarus_connector::WriteContext,
+    ) -> tatarus_connector::BackendFuture<'_, tatarus_connector::Annotation> {
+        let attempt = self
+            .write_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if attempt < 2 {
+            let err = if attempt == 0 {
+                tatarus_connector::BackendError::Unavailable
+            } else {
+                tatarus_connector::BackendError::Refused
+            };
+            return Box::pin(async move { Err(err) });
+        }
+        self.inner.annotate(id, text, key, context)
+    }
+
+    fn resolve(
+        &self,
+        operation: &OperationId,
+    ) -> tatarus_connector::BackendFuture<'_, tatarus_connector::JournalEntry> {
+        self.inner.resolve(operation)
+    }
+}
+
+#[tokio::test]
+async fn pre_send_backend_outage_allows_read_and_commit_guard_write_retries() {
+    let world = World::new();
+    let mut svc = world.token_service();
+    let mem_backend = backend(world.clock.clone());
+    let record = mem_backend
+        .read(&RecordId::parse(RECORD).unwrap())
+        .await
+        .unwrap();
+    let flaky = Arc::new(FlakyPreSendBackend {
+        inner: mem_backend.clone(),
+        read_attempts: std::sync::atomic::AtomicUsize::new(0),
+        write_attempts: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let gateway_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let connector =
+        tatarus_connector::Connector::new(world.authorizer(&svc), flaky, world.clock.clone())
+            .unwrap()
+            .with_commit_guard(Arc::new(CommitGuard::new(
+                vec![gateway_key.public_key()],
+                true,
+            )));
+    let gateway = world.gateway_peer().await;
+    let agent = world.agent_peer().await;
+
+    // 1. GetRecord: pre-send Unavailable and Refused return 503 Retry-After: 1
+    //    without permanently burning the single-use `jti`; the 3rd attempt succeeds,
+    //    and a 4th replay after success is refused with 401.
+    let read_body = common::get_record(10, RECORD);
+    let read_token = world.bound(&mut svc, &gateway, &agent, &read_body, None);
+    for _ in 0..2 {
+        let outage = connector
+            .handle(mcp(&read_body, Some(&read_token.compact_jws)), &gateway)
+            .await;
+        assert_eq!(outage.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(outage.headers().get("retry-after").unwrap(), "1");
+    }
+    let read_ok = connector
+        .handle(mcp(&read_body, Some(&read_token.compact_jws)), &gateway)
+        .await;
+    assert_eq!(read_ok.status(), StatusCode::OK);
+    let read_replay = connector
+        .handle(mcp(&read_body, Some(&read_token.compact_jws)), &gateway)
+        .await;
+    assert_eq!(read_replay.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. AnnotateRecord with CommitGuard: pre-send Unavailable and Refused return
+    //    503 Retry-After: 1 and release both `jti` and `OperationEnvelope` so the
+    //    retry commits cleanly (`replayed: false`) rather than failing with 403/504.
+    let write_body = annotate(11, RECORD, "recovered after UDS restart", "k-0011");
+    let write_token = world.bound(
+        &mut svc,
+        &gateway,
+        &agent,
+        &write_body,
+        Some(record.preview_digest().unwrap()),
+    );
+    let header =
+        mint_signed_envelope_header(&world, &gateway_key, &write_body, &write_token.claims);
+    for _ in 0..2 {
+        let outage = connector
+            .handle(
+                guarded(&write_body, &write_token.compact_jws, &header),
+                &gateway,
+            )
+            .await;
+        assert_eq!(outage.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(outage.headers().get("retry-after").unwrap(), "1");
+        assert!(mem_backend.journal().is_empty());
+    }
+    let committed = connector
+        .handle(
+            guarded(&write_body, &write_token.compact_jws, &header),
+            &gateway,
+        )
+        .await;
+    assert_eq!(committed.status(), StatusCode::OK);
+    let parsed = body_json(committed).await;
+    assert_eq!(parsed["result"]["structuredContent"]["replayed"], false);
+    assert_eq!(mem_backend.journal().len(), 1);
+}

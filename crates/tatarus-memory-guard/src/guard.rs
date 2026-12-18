@@ -201,10 +201,13 @@ pub fn check_read(
     tombstones: &[Tombstone],
     stored_digest: Option<&Sha256Digest>,
 ) -> ReadVerdict {
-    // Tombstone check: a tombstone for the entry's partition or digest
-    // blocks the read.
+    // Tombstone check: a partition tombstone blocks entries owned by that
+    // erased data subject, while an explicit write-digest tombstone blocks
+    // that exact content digest wherever it appears.
     for ts in tombstones {
-        if ts.blocks_partition(entry.partition()) || ts.blocks_digest(entry.digest()) {
+        if (ts.subject() == entry.scope().owner() && ts.blocks_partition(entry.partition()))
+            || ts.blocks_digest(entry.digest())
+        {
             return ReadVerdict::Deny(ReadDeny::TombstoneBlocked);
         }
     }
@@ -570,6 +573,59 @@ mod tests {
         );
         let v = check_read(&read_ctx_alice(), &entry, &[ts], None);
         assert!(matches!(v, ReadVerdict::Deny(ReadDeny::TombstoneBlocked)));
+    }
+
+    #[test]
+    fn another_subjects_partition_tombstone_does_not_block_unrelated_owner() {
+        let alice_entry = make_entry(Partition::Curated, &alice());
+        let bob_partition_ts = Tombstone::new(
+            bob(),
+            vec![Partition::Curated, Partition::Scratchpad],
+            vec![],
+            UnixMillis(90_000),
+        );
+        let v = check_read(&read_ctx_alice(), &alice_entry, &[bob_partition_ts], None);
+        assert!(matches!(
+            v,
+            ReadVerdict::Accept {
+                zone: DataZone::Zone2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn owner_cross_tenant_read_is_denied_in_check_read() {
+        let prov = Provenance::new(alice(), tree(), DataZone::Zone2, UnixMillis(50_000));
+        let entry = MemoryEntry::new(
+            digest_a(),
+            Partition::Curated,
+            MemoryScope::tenant_user(alice(), "tenant-a".to_owned()),
+            prov,
+            None,
+        )
+        .expect("valid");
+        let wrong_tenant_ctx = ReadContext {
+            reader: alice(),
+            reader_tenant: Some("tenant-b".to_owned()),
+            grants: vec![],
+            now: UnixMillis(100_000),
+        };
+        assert!(matches!(
+            check_read(&wrong_tenant_ctx, &entry, &[], None),
+            ReadVerdict::Deny(ReadDeny::AccessDenied)
+        ));
+        let right_tenant_ctx = ReadContext {
+            reader_tenant: Some("tenant-a".to_owned()),
+            ..wrong_tenant_ctx
+        };
+        assert!(matches!(
+            check_read(&right_tenant_ctx, &entry, &[], None),
+            ReadVerdict::Accept {
+                zone: DataZone::Zone2,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -95,10 +95,9 @@ def main():
     elif args.command == "revoke":
         key = serialization.load_pem_private_key((node / "audit.key").read_bytes(), None)
         anchor = node / evidence.ANCHOR_FILENAME
-        with evidence.transaction(node / "evidence.db", write=True) as conn:
+        with evidence.anchored_transaction(node / "evidence.db", key, anchor_path=anchor) as conn:
             conn.execute("INSERT OR IGNORE INTO revoked VALUES (?)", (args.txn,))
             receipt = evidence.append(conn, key, {"reason": "local_revocation", "txn": args.txn})
-        evidence.sync_anchor(node / "evidence.db", key, anchor_path=anchor)
         print(receipt)
     elif args.command in ("export", "verify", "policy-shadow"):
         try:

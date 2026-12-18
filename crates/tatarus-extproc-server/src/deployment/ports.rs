@@ -173,44 +173,68 @@ impl RoutePorts {
     /// The revocation selectors a call is checked against: the caller's
     /// workload and instance, the tree, the subject, the logical agent and
     /// the route's backend; `tool` once the Engine has named one.
+    ///
+    /// Selectors are emitted for every tenant scope the call belongs to: the
+    /// deployment's trust domain as well as the RFC 1123 `Namespace` of the
+    /// resolved backend and calling workload (`spiffe://<td>/ns/<ns>/...`), so
+    /// namespace-scoped `tatarusctl kill --tenant <ns>` (including
+    /// `Kind::Tenant`) and automated IdP user/session-cutoff revocations take
+    /// effect immediately at Gates 2, 6, and 7 (`INV-08`).
     fn selectors(&self, token: Option<&TokenFacts>, tool: Option<&ToolName>) -> Vec<Selector> {
-        let tenant = self.shared.tenant().to_owned();
-        let selector = |kind: Kind, value: String| Selector {
-            tenant: tenant.clone(),
-            kind,
-            value,
-        };
-        let mut selectors = Vec::new();
-        if let Some(peer) = &self.peer {
-            selectors.push(selector(
-                Kind::Workload,
-                peer.spiffe_id().as_str().to_owned(),
-            ));
-            if let Some(pod) = peer.pod_uid() {
-                selectors.push(selector(Kind::Instance, pod.as_str().to_owned()));
-            }
-        }
-        if let Some(token) = token {
-            selectors.push(selector(Kind::Transaction, token.txn.as_str().to_owned()));
-            selectors.push(selector(Kind::User, token.subject.to_string()));
-        }
-        if let Some(verified) = &self.verified {
-            selectors.push(selector(
-                Kind::LogicalAgent,
-                verified.agent.name.as_str().to_owned(),
-            ));
-        }
+        let mut scopes = std::collections::BTreeSet::new();
+        scopes.insert(self.shared.tenant().to_owned());
         if let Some(resolved) = &self.route {
-            selectors.push(selector(
-                Kind::Backend,
-                resolved.backend.name.as_str().to_owned(),
+            scopes.insert(resolved.backend.namespace.as_str().to_owned());
+        }
+        if let Some(verified) = &self.verified
+            && let Some(ns) = spiffe_namespace(&verified.agent.spiffe_id)
+        {
+            scopes.insert(ns);
+        }
+        if let Some(peer) = &self.peer
+            && let Some(ns) = spiffe_namespace(peer.spiffe_id())
+        {
+            scopes.insert(ns);
+        }
+
+        let mut selectors = Vec::new();
+        for tenant in scopes {
+            let selector = |kind: Kind, value: String| Selector {
+                tenant: tenant.clone(),
+                kind,
+                value,
+            };
+            if let Some(peer) = &self.peer {
+                selectors.push(selector(
+                    Kind::Workload,
+                    peer.spiffe_id().as_str().to_owned(),
+                ));
+                if let Some(pod) = peer.pod_uid() {
+                    selectors.push(selector(Kind::Instance, pod.as_str().to_owned()));
+                }
+            }
+            if let Some(token) = token {
+                selectors.push(selector(Kind::Transaction, token.txn.as_str().to_owned()));
+                selectors.push(selector(Kind::User, token.subject.to_string()));
+            }
+            if let Some(verified) = &self.verified {
+                selectors.push(selector(
+                    Kind::LogicalAgent,
+                    verified.agent.name.as_str().to_owned(),
+                ));
+            }
+            if let Some(resolved) = &self.route {
+                selectors.push(selector(
+                    Kind::Backend,
+                    resolved.backend.name.as_str().to_owned(),
+                ));
+            }
+            selectors.extend(tool_selector(
+                &tenant,
+                self.route.as_ref().map(|resolved| &resolved.backend.name),
+                tool,
             ));
         }
-        selectors.extend(tool_selector(
-            &tenant,
-            self.route.as_ref().map(|resolved| &resolved.backend.name),
-            tool,
-        ));
         selectors
     }
 
@@ -877,7 +901,8 @@ impl Ports<Vec<u8>> for RoutePorts {
             agent.resource.clone(),
             config.issuer.clone(),
             config.token_service.clone(),
-        );
+        )
+        .with_resource_spiffe(agent.spiffe_id.clone());
         let binding = PeerBinding {
             spiffe_id: peer.spiffe_id(),
             pod_uid: pod,
@@ -974,6 +999,15 @@ fn tool_selector(
     tool: Option<&ToolName>,
 ) -> Option<Selector> {
     Some(Selector::tool(tenant, backend?, tool?))
+}
+
+fn spiffe_namespace(id: &tatarus_core::SpiffeId) -> Option<String> {
+    let path = id.path();
+    let rest = path.strip_prefix("/ns/")?;
+    let (candidate, _) = rest.split_once('/').unwrap_or((rest, ""));
+    tatarus_core::Namespace::parse(candidate)
+        .ok()
+        .map(|ns| ns.as_str().to_owned())
 }
 
 #[cfg(test)]

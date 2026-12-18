@@ -10,12 +10,16 @@ source "$here/read_lock.sh"
 read_lock "$here/slsa-verifier.lock" SLSA_VERIFIER_
 
 mkdir -p "$dest"
+staging="$(mktemp -d "$dest/.slsa-stage.XXXXXXXX")"
+trap 'rm -rf "$staging"' EXIT
+staged="$staging/slsa-verifier"
 binary="$dest/slsa-verifier"
 url="https://github.com/slsa-framework/slsa-verifier/releases/download/v${SLSA_VERIFIER_VERSION}/${SLSA_VERIFIER_ASSET}"
 
-curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-  --max-time 120 --output "$binary" "$url"
+curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  --max-time 120 --output "$staged" "$url"
 
-echo "${SLSA_VERIFIER_SHA256}  ${binary}" | sha256sum --check --strict
-chmod 0755 "$binary"
+echo "${SLSA_VERIFIER_SHA256}  ${staged}" | sha256sum --check --strict
+chmod 0755 "$staged"
+mv -f "$staged" "$binary"
 "$binary" version

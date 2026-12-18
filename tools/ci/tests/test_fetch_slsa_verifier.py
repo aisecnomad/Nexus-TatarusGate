@@ -107,7 +107,7 @@ class FetchSlsaVerifier(unittest.TestCase):
             "https://github.com/slsa-framework/slsa-verifier/releases/download/v9.9.9/slsa-verifier-linux-amd64",
             args,
         )
-        for flag in ("--fail", "--proto", "=https", "--tlsv1.2"):
+        for flag in ("--fail", "--proto", "--proto-redir", "=https", "--tlsv1.2"):
             with self.subTest(flag=flag):
                 self.assertIn(flag, args)
 
@@ -117,7 +117,7 @@ class FetchSlsaVerifier(unittest.TestCase):
         self.assertIn("FAILED", out)
         self.assertFalse(self.ran.exists(), "the substituted download was run")
         self.assertNotIn("a different program", out)
-        self.assertFalse((self.dest / "slsa-verifier").stat().st_mode & stat.S_IXUSR, "it was made executable")
+        self.assertFalse((self.dest / "slsa-verifier").exists(), "unverified download was placed at destination")
 
     def test_an_empty_download_is_refused_and_never_run(self):
         code, out = self.run_script(b"")

@@ -340,7 +340,7 @@ impl Drop for Envoy {
     }
 }
 
-fn envoy_binary() -> PathBuf {
+fn envoy_binary() -> Vec<u8> {
     let path = std::env::var_os("TATARUS_ENVOY_BIN").expect("set TATARUS_ENVOY_BIN");
     let bytes = fs::read(&path).unwrap();
     let source = include_str!("../../../examples/envoy-baseline/main.go");
@@ -356,13 +356,13 @@ fn envoy_binary() -> PathBuf {
         pinned,
         "Envoy bytes differ from the pin"
     );
-    PathBuf::from(path)
+    bytes
 }
 
 async fn start_envoy(dir: &Path, gate: u16, connector_port: u16) -> Envoy {
-    let source = envoy_binary();
+    let bytes = envoy_binary();
     let executable = dir.join("envoy");
-    fs::copy(&source, &executable).unwrap();
+    fs::write(&executable, &bytes).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o500)).unwrap();
     // The shared template binds an ephemeral loopback port. This harness
     // needs the fixed address the workload namespace is allowed to open.

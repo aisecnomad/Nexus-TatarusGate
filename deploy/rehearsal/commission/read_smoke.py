@@ -22,7 +22,7 @@ def request(host, port, identity, peer, path, body=None, headers=None):
     # The workload SVID names the server by URI. Verify its CA chain during
     # TLS, then check its exact URI before sending any HTTP data.
     context.check_hostname = False
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.set_alpn_protocols(["http/1.1"])
     connection = http.client.HTTPSConnection(host, port, context=context, timeout=10)
     try:

@@ -523,6 +523,15 @@ class CheckActionPins(unittest.TestCase):
         )
         self.assertTrue(any("persist-credentials: false" in e for e in errors), errors)
 
+    def test_mixed_case_actions_checkout_requires_persist_credentials_false(self):
+        for body in (
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: Actions/Checkout@{SHA} # v7.0.1\n",
+            f"permissions: {{}}\njobs:\n  a:\n    steps: [{{uses: \"ACTIONS/CHECKOUT@{SHA}\"}}]\n",
+        ):
+            with self.subTest(body=body):
+                errors, _ = self.check(body)
+                self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

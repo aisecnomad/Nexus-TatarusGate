@@ -128,7 +128,8 @@ impl Writer {
                     .checked_sub(pending.receipts)
                     == Some(0);
             let checkpoint = if done {
-                self.chain.last_checkpoint_size != Some(self.chain.receipts())
+                self.chain.last_checkpoint_size
+                    != Some(self.chain.receipts().saturating_add(pending.receipts))
             } else {
                 self.checkpoint_due()
             };
@@ -262,6 +263,8 @@ impl Writer {
             .checked_add(written)
             .ok_or(SpoolError::Thread)?;
         self.active.last_index = index;
+        self.active.end_receipts = chain.receipts();
+        self.active.end_checkpoints = chain.checkpoints();
         self.chain = chain;
 
         let segment = self.active.clone();

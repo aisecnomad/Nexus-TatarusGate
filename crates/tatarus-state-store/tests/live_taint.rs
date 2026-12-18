@@ -198,6 +198,37 @@ async fn concurrent_read_and_commit_use_one_database_authority() {
     assert!(merged.scope.minimum > release.scope.minimum);
     assert_eq!(world.query("SELECT count(*) FROM tatarus_taint.lease"), "0");
 
+    // Negative (D4-03): Direct SQL caller cannot poison `tree.labels` with non-JSON or
+    // non-canonical `Label` strings even when `p_sensitive = false`.
+    world.db.sql(
+        DATABASE,
+        &format!(
+            "SET SESSION AUTHORIZATION tatarus_writer;
+            DO $$
+            DECLARE
+                bad_label text;
+            BEGIN
+                FOR bad_label IN SELECT unnest(ARRAY[
+                    'not-json',
+                    '{{\"class\":\"unknown_class\"}}',
+                    '{{\"class\": \"secret\"}}',
+                    '{{\"compartment\":\"UPPER_BAD\"}}',
+                    '{{\"class\":\"secret\",\"extra\":1}}',
+                    '{{\"class\":{{\"custom\":\"a\"}},\"class\":{{\"custom\":\"b\"}}}}',
+                    '{{\"class\":{{\"custom\":\"a\",\"custom\":\"b\"}}}}'
+                ]) LOOP
+                    BEGIN
+                        PERFORM tatarus_taint.step('shop', '{}', 1, 'raise', NULL, 0, true, false, ARRAY[bad_label]);
+                        RAISE EXCEPTION 'accepted malformed label: %', bad_label;
+                    EXCEPTION WHEN raise_exception THEN
+                        IF SQLERRM <> 'taint request refused' THEN RAISE; END IF;
+                    END;
+                END LOOP;
+            END $$;",
+            scope.tree.as_str()
+        ),
+    );
+
     check_audit_retries(&reader, &sink, &world).await;
     let fresh = open(&reader, 2).await;
     sink.decide(&fresh, async |state, tx| {

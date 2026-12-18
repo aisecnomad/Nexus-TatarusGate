@@ -717,3 +717,119 @@ async fn an_outcome_from_another_node_than_the_intent_is_refused_and_a_persons_d
     );
     assert!(!store.append(&resolution).await.unwrap().duplicate);
 }
+
+#[tokio::test]
+async fn task_grant_written_by_one_instance_blocks_intent_and_outcome_from_another_instance() {
+    use tatarus_core::{
+        ActionClass, GrantBound, GrantClause, GrantIssuer, GrantProof, GrantSelector, PersonId,
+        SignedTaskGrant, Subject, TaskGrant, TicketId, Txn,
+    };
+    use tatarus_wal::statement::GrantRecord;
+
+    let w = world();
+    let other_id = crate::common::spiffe("gateway", "other-engine");
+    let other_node = w.pki.node(&other_id);
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open(&dir.path().join("wal"));
+
+    let signed_grant = SignedTaskGrant {
+        subject: TaskGrant {
+            txn: Txn::from_random([0x11; 16]),
+            sub: Subject::parse("usr_abcdef0123456789").unwrap(),
+            actor: crate::common::spiffe("agents", "planner"),
+            registry_digest: digest(7),
+            issuer: GrantIssuer::Owner(PersonId::parse("person:alice").unwrap()),
+            issued_at: NOW,
+            expires_at: NOW.plus(std::time::Duration::from_secs(300)),
+            nonce: TicketId::from_random([0x22; 16]),
+            clauses: vec![GrantClause {
+                selector: GrantSelector::Class(ActionClass::InternalRecord),
+                argument: "account".to_owned(),
+                bound: GrantBound::Equals("\"acct-1\"".to_owned()),
+            }],
+        },
+        proof: GrantProof::Owner {
+            challenge_id: [0x33; 32],
+            credential_id: "cred-1".to_owned(),
+            authenticator_data: vec![0x44; 37],
+            client_data_json: br#"{"type":"webauthn.get"}"#.to_vec(),
+            signature: vec![0x55; 64],
+        },
+    };
+    let grant_stmt = Statement::TaskGrant(Box::new(GrantRecord {
+        operation_id: op(1),
+        node: engine(),
+        time: NOW,
+        grant: signed_grant,
+    }));
+    store
+        .append(&w.pki.verified(&w.engine, &grant_stmt))
+        .await
+        .unwrap();
+
+    // Negative: another node/instance cannot append `Intent` or `Outcome` for operation 1.
+    let foreign_intent = w
+        .pki
+        .verified(&other_node, &Statement::Intent(intent(&other_id, 1, NOW)));
+    assert!(matches!(
+        store.append(&foreign_intent).await.unwrap_err(),
+        StoreError::OtherWriter {
+            kind: StatementKind::DispatchIntent
+        }
+    ));
+    let foreign_outcome = w.pki.verified(
+        &other_node,
+        &Statement::Outcome(outcome(&other_id, 1, NOW, Outcome::Committed)),
+    );
+    assert!(matches!(
+        store.append(&foreign_outcome).await.unwrap_err(),
+        StoreError::OtherWriter {
+            kind: StatementKind::DispatchOutcome
+        }
+    ));
+
+    // Positive: the same instance that recorded `TaskGrant` may append `Intent` and `Outcome`.
+    assert!(!store.append(&w.intent(1)).await.unwrap().duplicate);
+    assert!(
+        !store
+            .append(&w.outcome(1, Outcome::Committed))
+            .await
+            .unwrap()
+            .duplicate
+    );
+}
+
+#[test]
+fn verify_historical_with_chain_verifies_rotated_records_and_rejects_future_statements() {
+    use std::time::Duration;
+    use tatarus_wal::RecordError;
+
+    let w = world();
+    let rec = WalRecord::sign(
+        &Statement::Intent(intent(&engine(), 9, NOW)),
+        w.engine.key.as_ref(),
+    )
+    .unwrap()
+    .with_chain(std::sync::Arc::new(w.engine.chain.clone()));
+
+    // After the 24h working certificate expires, live `verify_with_chain` rejects,
+    // while `verify_historical_with_chain` verifies against `statement.time()`.
+    let after_cert_expiry = NOW.plus(Duration::from_secs(25 * 3600));
+    assert!(
+        rec.verify_with_chain(&w.engine.chain, &w.pki.roots, after_cert_expiry)
+            .is_err()
+    );
+    let historical = rec
+        .verify_historical_with_chain(&w.engine.chain, &w.pki.roots, after_cert_expiry)
+        .unwrap();
+    assert_eq!(historical.digest(), rec.digest());
+
+    // Negative: a statement dated more than 60s ahead of `as_of` is refused.
+    let too_early_reader = NOW.minus(Duration::from_secs(61));
+    assert!(matches!(
+        rec.verify_historical_with_chain(&w.engine.chain, &w.pki.roots, too_early_reader),
+        Err(RecordError::Chain(
+            tatarus_trust::CertificateError::IssuedInFuture
+        ))
+    ));
+}

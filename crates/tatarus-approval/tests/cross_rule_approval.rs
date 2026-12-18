@@ -506,3 +506,85 @@ fn registration_matches_people_to_rules_rather_than_counting_them() {
         assert!(register_with(holds, true).is_ok());
     }
 }
+
+#[test]
+fn mixed_case_person_id_cannot_bypass_distinct_person_across_rules() {
+    let world = TestWorld::new();
+    let mut ticket = two_rule_ticket(&world, [ApproverCount::One; 2], true);
+
+    let (ch_a, _) = ticket.issue_challenge(&rule(RULE_A), at(10)).unwrap();
+    assert_eq!(
+        sign_and_record(
+            &world,
+            &mut ticket,
+            "person:bob",
+            &world.keys.bob,
+            ch_a,
+            RULE_A,
+            at(15),
+        )
+        .unwrap(),
+        TicketProgress::StillPending {
+            unsatisfied_rules: 1
+        }
+    );
+
+    // Negative: Same human `person:bob` lookup/assertion under uppercase `"PERSON:BOB"` for
+    // `RULE_B` must be refused with `DuplicateApproverAcrossRules` without consuming `ch_b`.
+    let (ch_b, _) = ticket.issue_challenge(&rule(RULE_B), at(20)).unwrap();
+    let mut bob_upper_entry = world
+        .registry
+        .approver_by_person(&PersonId::parse("PERSON:BOB").unwrap())
+        .unwrap()
+        .clone();
+    bob_upper_entry.person = PersonId::parse("PERSON:BOB").unwrap();
+    let cred = &bob_upper_entry.credentials[0];
+    let claimed_b = rule(RULE_B);
+    let built = build_es256_assertion(&world.rp, &world.keys.bob, &ch_b, ticket.h(), UP_UV, 2);
+    let verified_upper = verify_assertion(
+        &world.rp,
+        &bob_upper_entry,
+        cred,
+        0,
+        &Ceremony {
+            challenge_id: ch_b,
+            h: ticket.h(),
+            rule_id: &claimed_b,
+        },
+        &AssertionResponse {
+            credential_id: cred.credential_id.as_str(),
+            authenticator_data: &built.auth_data,
+            client_data_json: &built.client_data_json,
+            signature: &built.signature_der,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ticket.record_assertion(
+            verified_upper,
+            None,
+            None,
+            &world.registry,
+            &ExclusionContext::default(),
+            at(25),
+        ),
+        Err(ApprovalError::DuplicateApproverAcrossRules)
+    );
+
+    // Positive: Genuinely distinct human `person:alice` (looked up via uppercase `"PERSON:ALICE"`)
+    // reuses the unconsumed `ch_b` and completes approval.
+    assert_eq!(
+        sign_and_record(
+            &world,
+            &mut ticket,
+            "PERSON:ALICE",
+            &world.keys.alice_primary,
+            ch_b,
+            RULE_B,
+            at(30),
+        )
+        .unwrap(),
+        TicketProgress::AllRulesApproved
+    );
+    assert_eq!(ticket.state(), &TicketState::Approved);
+}

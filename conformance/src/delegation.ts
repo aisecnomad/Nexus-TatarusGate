@@ -169,12 +169,23 @@ export function exchange(
     return { ok: false, error: "invalid_target", http: 403 };
   }
 
-  const root = Object.hasOwn(tree.rootScopes, input.newAudience) ? (tree.rootScopes[input.newAudience] ?? []) : [];
-  const max = Object.hasOwn(tree.policyMax, input.newAudience) ? (tree.policyMax[input.newAudience] ?? []) : [];
-  if (input.newAudience === parent.aud && !subset(input.requestedScopes, parent.scope.split(" ").filter(Boolean))) {
+  if (
+    !Array.isArray(input.requestedScopes) ||
+    input.requestedScopes.length === 0 ||
+    input.requestedScopes.some(
+      (s) => typeof s !== "string" || s.length === 0 || /[\s\x00-\x1f\x7f]/.test(s),
+    )
+  ) {
     return { ok: false, error: "widened", http: 403 };
   }
-  if (!subset(input.requestedScopes, root) || !subset(input.requestedScopes, max)) {
+  const canonicalScopes = [...new Set(input.requestedScopes)].sort();
+
+  const root = Object.hasOwn(tree.rootScopes, input.newAudience) ? (tree.rootScopes[input.newAudience] ?? []) : [];
+  const max = Object.hasOwn(tree.policyMax, input.newAudience) ? (tree.policyMax[input.newAudience] ?? []) : [];
+  if (input.newAudience === parent.aud && !subset(canonicalScopes, parent.scope.split(" ").filter(Boolean))) {
+    return { ok: false, error: "widened", http: 403 };
+  }
+  if (!subset(canonicalScopes, root) || !subset(canonicalScopes, max)) {
     return { ok: false, error: "widened", http: 403 };
   }
 
@@ -226,7 +237,7 @@ export function exchange(
     exp: childExp,
     jti: input.jti,
     txn: parent.txn,
-    scope: input.requestedScopes.join(" "),
+    scope: canonicalScopes.join(" "),
     hops_left: hops,
     pod_uid: input.podUid,
     cnf: { "x5t#S256": input.childThumbprint },

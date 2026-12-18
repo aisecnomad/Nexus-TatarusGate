@@ -25,6 +25,7 @@ pub enum ErasureState {
 
 /// A tombstone that blocks reads of erased entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Tombstone {
     /// The data subject whose entries were erased.
     subject: Subject,
@@ -135,6 +136,7 @@ impl Tombstone {
 
 /// A record of a completed erasure for audit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ErasureRecord {
     /// The tombstone that was fulfilled.
     pub tombstone: Tombstone,

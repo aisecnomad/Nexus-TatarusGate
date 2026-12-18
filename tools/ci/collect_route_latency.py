@@ -20,6 +20,7 @@ import socket
 import ssl
 import stat
 import sys
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -109,16 +110,10 @@ class HttpsCaller:
         require(hex_value(peer_pin, 64), "server leaf certificate pin is required")
         require(type(timeout_ms) is int and 1 <= timeout_ms <= 10_000, "invalid deadline")
         bounded_file(key, MAX_BODY, private=True)
-        # Keep the platform's certificate-verification defaults as well as the
-        # explicit protocol bounds for this route measurement client.
-        context = ssl.create_default_context(cafile=str(ca))
-        context.minimum_version = ssl.TLSVersion.TLSv1_3
-        context.maximum_version = ssl.TLSVersion.TLSv1_3
-        # SPIFFE SVIDs need not have DNS SANs. Chain validation PLUS an exact
-        # independently obtained DER leaf pin authenticates this reviewed peer.
-        context.check_hostname = False
-        context.load_cert_chain(str(certificate), str(key))
-        self.context = context
+        self._tls_params = (str(ca), str(certificate), str(key))
+        self._tls_local = threading.local()
+        # Validate TLS materials eagerly on the main thread before sampling begins.
+        self._thread_context()
         self.peer_pin = peer_pin
         self.timeout = timeout_ms / 1000
         self.headers = {"Content-Type": "application/json", "Accept": "application/json",
@@ -134,6 +129,27 @@ class HttpsCaller:
                     "invalid bearer token file")
             self.headers["Authorization"] = "Bearer " + token
 
+    def _thread_context(self):
+        context = getattr(self._tls_local, "context", None)
+        if context is None:
+            ca, certificate, key = self._tls_params
+            # Keep the platform's certificate-verification defaults as well as
+            # explicit TLS 1.3 bounds on a per-thread SSLContext (never mutated
+            # concurrently across worker threads).
+            context = ssl.create_default_context(cafile=ca)
+            context.minimum_version = ssl.TLSVersion.TLSv1_3
+            context.maximum_version = ssl.TLSVersion.TLSv1_3
+            # SPIFFE SVIDs need not have DNS SANs. Chain validation PLUS an exact
+            # independently obtained DER leaf pin authenticates this reviewed peer.
+            context.check_hostname = False
+            context.load_cert_chain(certificate, key)
+            self._tls_local.context = context
+        return context
+
+    @property
+    def context(self):
+        return self._thread_context()
+
     def __call__(self, body):
         connection = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
         deadline = time.monotonic() + self.timeout
@@ -144,14 +160,11 @@ class HttpsCaller:
             raw.settimeout(self.timeout)
             raw.connect(address)
             raw.settimeout(max(0.000001, deadline - time.monotonic()))
-            # Re-state the floor on the context this call wraps. TLS 1.0 and
-            # 1.1 stay disabled even if an earlier holder of the context did
-            # not, and the negotiated version cannot be below TLS 1.3.
-            context = self.context
-            context.minimum_version = ssl.TLSVersion.TLSv1_3
+            context = self._thread_context()
             connection.sock = context.wrap_socket(raw, server_hostname=self.host)
             raw = None  # TLS socket owns the descriptor from here.
             tls = connection.sock
+            require(tls.version() == "TLSv1.3", "server did not negotiate TLS 1.3")
             require(sha(tls.getpeercert(binary_form=True)) == self.peer_pin,
                     "server leaf certificate mismatch")
             tls.settimeout(max(0.000001, deadline - time.monotonic()))

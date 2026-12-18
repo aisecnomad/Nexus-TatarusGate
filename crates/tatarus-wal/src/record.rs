@@ -168,6 +168,16 @@ impl Writer {
             Instance::Key(_) => None,
         }
     }
+
+    /// The key identifier distinguishing an unbound writer instance when its
+    /// certificate names no pod.
+    #[must_use]
+    pub fn key_id(&self) -> Option<&KeyId> {
+        match &self.instance {
+            Instance::Pod(_) => None,
+            Instance::Key(id) => Some(id),
+        }
+    }
 }
 
 /// A signed statement in its envelope, with the digest that identifies it.
@@ -405,6 +415,44 @@ impl WalRecord {
     ) -> Result<VerifiedRecord, RecordError> {
         let key = verify_node_chain(chain, roots, as_of)?;
         let mut verified = self.verify(&key)?;
+        if verified.record.chain.as_deref() != Some(chain) {
+            verified.record.chain = Some(Arc::new(chain.clone()));
+        }
+        Ok(verified)
+    }
+
+    /// Verifies a stored historical record and its attached [`NodeChain`]
+    /// during replica-union reconciliation at `as_of`.
+    ///
+    /// Stored records outlive the short-lived working certificates that signed
+    /// them, so the chain is verified against `roots` at the statement's signed
+    /// timestamp (clamped to `as_of` within a 60-second clock-skew allowance,
+    /// refusing statements dated further in the future). The DSSE signature
+    /// over that exact payload and `key.is_valid_at(statement.time())` are then
+    /// verified, binding the timestamp cryptographically.
+    ///
+    /// # Errors
+    /// Returns [`RecordError::Chain`] if the statement timestamp is more than
+    /// 60 seconds ahead of `as_of` or the chain was not valid when the record
+    /// was signed, and every error of [`WalRecord::verify`].
+    pub fn verify_historical_with_chain(
+        &self,
+        chain: &NodeChain,
+        roots: &TrustRoots,
+        as_of: UnixMillis,
+    ) -> Result<VerifiedRecord, RecordError> {
+        let pre = Statement::parse(self.kind, &self.envelope.payload)?;
+        let statement_time = pre.time();
+        if statement_time > as_of.plus(std::time::Duration::from_secs(60)) {
+            return Err(RecordError::Chain(
+                tatarus_trust::CertificateError::IssuedInFuture,
+            ));
+        }
+        let key = verify_node_chain(chain, roots, statement_time)?;
+        let mut verified = self.verify(&key)?;
+        if verified.statement.time() != statement_time {
+            return Err(RecordError::BadSignature);
+        }
         if verified.record.chain.as_deref() != Some(chain) {
             verified.record.chain = Some(Arc::new(chain.clone()));
         }

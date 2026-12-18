@@ -64,6 +64,35 @@ impl<'a> ExchangeRequest<'a> {
     }
 }
 
+fn object_only<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct ObjectOnly<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectOnly<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(ObjectOnly(std::marker::PhantomData))
+}
+
+fn parse_json_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ProofError> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let val = object_only(&mut de).map_err(|_| ProofError::Invalid)?;
+    de.end().map_err(|_| ProofError::Invalid)?;
+    Ok(val)
+}
+
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct PublicJwk {
@@ -78,7 +107,7 @@ impl PublicJwk {
         if key.algorithm() != SignatureAlgorithm::Es256 {
             return Err(ProofError::Key);
         }
-        serde_json::from_str(&key.to_jwk()).map_err(|_| ProofError::Key)
+        parse_json_object(key.to_jwk().as_bytes()).map_err(|_| ProofError::Key)
     }
 }
 
@@ -87,6 +116,7 @@ impl PublicJwk {
 struct Header {
     typ: String,
     alg: String,
+    #[serde(deserialize_with = "object_only")]
     jwk: PublicJwk,
     #[serde(rename = "x5t#S256")]
     leaf: String,
@@ -285,8 +315,7 @@ fn check(
         .map_err(|_| ProofError::Binding)?;
     let expected_jwk = PublicJwk::from_key(svid.key())?;
     let verified = verify_compact_pinned(&parts, svid.key()).map_err(|_| ProofError::Binding)?;
-    let header: Header =
-        serde_json::from_slice(verified.header()).map_err(|_| ProofError::Invalid)?;
+    let header: Header = parse_json_object(verified.header())?;
     if header.typ != "dpop+jwt"
         || header.alg != "ES256"
         || header.jwk != expected_jwk
@@ -294,8 +323,7 @@ fn check(
     {
         return Err(ProofError::Binding);
     }
-    let claims: Claims =
-        serde_json::from_slice(verified.payload()).map_err(|_| ProofError::Invalid)?;
+    let claims: Claims = parse_json_object(verified.payload())?;
     if claims.htu != request.target.as_str()
         || claims.htm != request.method.as_str()
         || !constant_time_eq(

@@ -88,7 +88,10 @@ def authenticate(authorization, der, issuer_key, *, leaf=False):
         for part in (header_part, claims_part):
             if not re.fullmatch("[A-Za-z0-9_-]+", part):
                 raise ValueError()
-            parse(_unb64url(part))
+            decoded = _unb64url(part)
+            if base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") != part:
+                raise ValueError()
+            parse(decoded)
         header = jwt.get_unverified_header(token)
         if header != {"typ": "at+jwt", "alg": "ES256", "kid": kid}:
             raise ValueError()

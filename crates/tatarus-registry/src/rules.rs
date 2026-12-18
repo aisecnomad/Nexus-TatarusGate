@@ -65,11 +65,15 @@ pub(crate) struct Index {
     /// For each `remote_saas_mcp` entry, in the file's order: the positions of the tools of each scope.
     pub(crate) remote_scopes: Vec<BTreeMap<ScopeName, Vec<usize>>>,
     pub(crate) routes: BTreeMap<RouteId, usize>,
-    pub(crate) approvers_by_person: BTreeMap<PersonId, usize>,
+    pub(crate) approvers_by_person: BTreeMap<String, usize>,
     /// The position of the approver and of the credential within the approver.
     pub(crate) credentials: BTreeMap<CredentialId, (usize, usize)>,
     pub(crate) groups: BTreeMap<GroupName, usize>,
     pub(crate) rotas: BTreeMap<GroupName, usize>,
+}
+
+pub(crate) fn canonical_person_key(person: &PersonId) -> String {
+    person.as_str().to_ascii_lowercase()
 }
 
 /// Checks a file against every rule of the Registry.
@@ -216,7 +220,7 @@ fn names(file: &RegistryFile, index: &mut Index) -> Result<(), ValidationError> 
     for (position, approver) in file.approvers.iter().enumerate() {
         if !first_use(
             &mut index.approvers_by_person,
-            approver.person.clone(),
+            canonical_person_key(&approver.person),
             position,
         ) {
             return Err(duplicate(EntryKind::Approver, approver.person.as_str()));
@@ -1035,13 +1039,14 @@ fn groups_and_rotas(file: &RegistryFile, index: &Index) -> Result<(), Validation
     for group in &file.groups {
         let mut seen = BTreeSet::new();
         for person in &group.members {
-            if !index.approvers_by_person.contains_key(person) {
+            let key = canonical_person_key(person);
+            if !index.approvers_by_person.contains_key(&key) {
                 return Err(ValidationError::GroupUnknownPerson {
                     group: group.name.as_str().to_owned(),
                     person: person.as_str().to_owned(),
                 });
             }
-            if !seen.insert(person) {
+            if !seen.insert(key) {
                 return Err(ValidationError::GroupDuplicateMember {
                     group: group.name.as_str().to_owned(),
                     person: person.as_str().to_owned(),
@@ -1056,16 +1061,20 @@ fn groups_and_rotas(file: &RegistryFile, index: &Index) -> Result<(), Validation
         };
         match &rota.schedule {
             RotaSchedule::AlwaysOn(people) => {
-                if let Some(person) = people
-                    .iter()
-                    .find(|person| !index.approvers_by_person.contains_key(*person))
-                {
+                if let Some(person) = people.iter().find(|person| {
+                    !index
+                        .approvers_by_person
+                        .contains_key(&canonical_person_key(person))
+                }) {
                     return Err(unknown(person));
                 }
             }
             RotaSchedule::Shifts(shifts) => {
                 for shift in shifts {
-                    if !index.approvers_by_person.contains_key(&shift.person) {
+                    if !index
+                        .approvers_by_person
+                        .contains_key(&canonical_person_key(&shift.person))
+                    {
                         return Err(unknown(&shift.person));
                     }
                     if shift.from >= shift.until {
