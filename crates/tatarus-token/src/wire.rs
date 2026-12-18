@@ -95,7 +95,9 @@ impl DelegationClaims {
     /// token's members, [`ClaimsError::Missing`] for an absent claim and
     /// [`ClaimsError::Malformed`] for a value of the wrong form.
     pub fn from_json(payload: &[u8]) -> Result<Self, ClaimsError> {
-        let wire: PayloadIn = serde_json::from_slice(payload).map_err(|_| ClaimsError::Shape)?;
+        let mut de = serde_json::Deserializer::from_slice(payload);
+        let wire: PayloadIn = object_only(&mut de).map_err(|_| ClaimsError::Shape)?;
+        de.end().map_err(|_| ClaimsError::Shape)?;
         let iss = parsed("iss", wire.iss, ResourceUri::parse)?;
         let aud = parsed("aud", wire.aud, ResourceUri::parse)?;
         let sub = parsed("sub", wire.sub, Subject::parse)?;
@@ -192,6 +194,31 @@ fn thumbprint(text: &str) -> Result<Sha256Digest, ClaimsError> {
     Ok(Sha256Digest::from_bytes(bytes))
 }
 
+/// Reads `T` exclusively from a JSON object, refusing positional JSON arrays
+/// (`visit_seq`) that a derived `Deserialize` struct implementation would
+/// otherwise accept.
+pub(crate) fn object_only<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct ObjectOnly<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectOnly<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(ObjectOnly(std::marker::PhantomData))
+}
+
 /// Reads a member that is present. A `null` is refused, so an absent claim has
 /// one spelling: absence.
 pub(crate) fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -200,6 +227,20 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+fn present_object<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    object_only(deserializer).map(Some)
+}
+
+fn present_boxed_actor<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<ActorIn>>, D::Error> {
+    object_only::<D, ActorIn>(deserializer).map(|actor| Some(Box::new(actor)))
 }
 
 /// A map decoded directly into a BTreeMap would silently use the last
@@ -259,9 +300,9 @@ struct PayloadIn {
     hops_left: Option<u8>,
     #[serde(default, deserialize_with = "present")]
     pod_uid: Option<String>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_object")]
     act: Option<ActorIn>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_object")]
     cnf: Option<ConfirmationIn>,
     #[serde(default, deserialize_with = "present")]
     approval: Option<String>,
@@ -276,7 +317,7 @@ struct PayloadIn {
 struct ActorIn {
     #[serde(default, deserialize_with = "present")]
     sub: Option<String>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_boxed_actor")]
     act: Option<Box<ActorIn>>,
 }
 

@@ -19,7 +19,7 @@ SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     IF current_setting('fsync') <> 'on'
        OR current_setting('synchronous_commit') <> 'remote_apply'
-       OR current_setting('synchronous_standby_names') = '' THEN
+       OR btrim(current_setting('synchronous_standby_names')) = '' THEN
         RAISE EXCEPTION 'durable mint unavailable' USING ERRCODE = '55000';
     END IF;
     RETURN NEW;
@@ -43,7 +43,7 @@ BEGIN
     -- The SELECTs following the lock waits must see commits by earlier writers.
     IF current_setting('transaction_isolation') <> 'read committed'
        OR current_setting('synchronous_commit') <> 'remote_apply'
-       OR current_setting('synchronous_standby_names') = ''
+       OR btrim(current_setting('synchronous_standby_names')) = ''
        OR current_setting('fsync') <> 'on' THEN
         RAISE EXCEPTION 'unsupported mint session' USING ERRCODE = '55000';
     END IF;

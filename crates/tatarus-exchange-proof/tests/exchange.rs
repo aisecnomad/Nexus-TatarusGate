@@ -635,3 +635,112 @@ fn high_assurance_cost() {
         );
     }
 }
+
+#[test]
+fn positional_json_arrays_in_header_jwk_or_claims_are_rejected() {
+    let lab = Lab::new();
+    let nonces = Nonces::default();
+    let req = lab.request();
+
+    // Baseline valid proof verifies.
+    let valid = sign(&lab.signer, &lab.leaf, &req, NOW).unwrap();
+    assert_eq!(lab.check(&valid, &req, &nonces), Ok(()));
+
+    let jwk_val: Value = serde_json::from_str(&lab.signer.public_key().to_jwk()).unwrap();
+    let leaf_b64 =
+        tatarus_crypto::jws::b64url_encode(tatarus_crypto::sha256(lab.leaf.as_ref()).as_bytes());
+    let valid_header = serde_json::json!({
+        "typ": "dpop+jwt",
+        "alg": "ES256",
+        "jwk": jwk_val,
+        "x5t#S256": leaf_b64,
+    });
+    let valid_claims = serde_json::json!({
+        "htu": lab.target.as_str(),
+        "htm": lab.method.as_str(),
+        "ath": tatarus_crypto::jws::b64url_encode(tatarus_crypto::sha256(TOKEN.as_bytes()).as_bytes()),
+        "body_hash": tatarus_crypto::jws::b64url_encode(tatarus_crypto::sha256(BODY).as_bytes()),
+        "iat": NOW.as_secs(),
+        "jti": Jti::from_random([42; 16]).as_str(),
+    });
+
+    // 1. Header serialized as a positional JSON array -> rejected.
+    let array_header = serde_json::json!(["dpop+jwt", "ES256", jwk_val, leaf_b64,]);
+    let forged_hdr = tatarus_crypto::jws::sign_compact(
+        &serde_json::to_vec(&array_header).unwrap(),
+        &serde_json::to_vec(&valid_claims).unwrap(),
+        &lab.signer,
+    )
+    .unwrap();
+    assert_eq!(
+        lab.check(&forged_hdr, &req, &nonces),
+        Err(ProofError::Binding)
+    );
+
+    // 2. Nested `header.jwk` serialized as a positional JSON array -> rejected.
+    let mut array_jwk_hdr = valid_header.clone();
+    array_jwk_hdr["jwk"] =
+        serde_json::json!([jwk_val["kty"], jwk_val["crv"], jwk_val["x"], jwk_val["y"],]);
+    let forged_jwk = tatarus_crypto::jws::sign_compact(
+        &serde_json::to_vec(&array_jwk_hdr).unwrap(),
+        &serde_json::to_vec(&valid_claims).unwrap(),
+        &lab.signer,
+    )
+    .unwrap();
+    assert_eq!(
+        lab.check(&forged_jwk, &req, &nonces),
+        Err(ProofError::Invalid)
+    );
+
+    // 3. Claims payload serialized as a positional JSON array -> rejected.
+    let array_claims = serde_json::json!([
+        valid_claims["htu"],
+        valid_claims["htm"],
+        valid_claims["ath"],
+        valid_claims["body_hash"],
+        valid_claims["iat"],
+        Jti::from_random([43; 16]).as_str(),
+    ]);
+    let forged_claims = tatarus_crypto::jws::sign_compact(
+        &serde_json::to_vec(&valid_header).unwrap(),
+        &serde_json::to_vec(&array_claims).unwrap(),
+        &lab.signer,
+    )
+    .unwrap();
+    assert_eq!(
+        lab.check(&forged_claims, &req, &nonces),
+        Err(ProofError::Invalid)
+    );
+}
+
+#[test]
+fn sql_migrations_enforce_non_blank_standbys_and_federation_commit_trigger() {
+    const REPLAY_SQL: &str = include_str!("../sql/replay.sql");
+    const FEDERATION_SQL: &str = include_str!("../sql/federation.sql");
+    const CUMULATIVE_SQL: &str = include_str!("../sql/cumulative.sql");
+
+    // Every `remote_apply` check in replay.sql, federation.sql, and cumulative.sql
+    // must guard against blank/whitespace `synchronous_standby_names`.
+    assert_eq!(
+        REPLAY_SQL
+            .matches("btrim(current_setting('synchronous_standby_names')) = ''")
+            .count(),
+        3
+    );
+    assert_eq!(
+        FEDERATION_SQL
+            .matches("btrim(current_setting('synchronous_standby_names')) = ''")
+            .count(),
+        2
+    );
+    assert!(
+        FEDERATION_SQL.contains("CREATE CONSTRAINT TRIGGER enforce_federation_commit_durability")
+    );
+    assert!(FEDERATION_SQL.contains("DEFERRABLE INITIALLY DEFERRED"));
+    assert_eq!(
+        CUMULATIVE_SQL
+            .matches("btrim(current_setting('synchronous_standby_names')) = ''")
+            .count(),
+        2
+    );
+}

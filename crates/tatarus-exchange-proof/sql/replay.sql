@@ -59,7 +59,9 @@ RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     IF current_setting('fsync') <> 'on'
-        OR current_setting('synchronous_commit') NOT IN ('on', 'remote_apply') THEN
+        OR current_setting('synchronous_commit') NOT IN ('on', 'remote_apply')
+        OR (current_setting('synchronous_commit') = 'remote_apply'
+            AND btrim(current_setting('synchronous_standby_names')) = '') THEN
         RAISE EXCEPTION 'durable proof replay commit unavailable' USING ERRCODE = '55000';
     END IF;
     RETURN NEW;
@@ -78,7 +80,9 @@ DECLARE
     watermark bigint;
 BEGIN
     IF current_setting('fsync') <> 'on'
-        OR current_setting('synchronous_commit') NOT IN ('on', 'remote_apply') THEN
+        OR current_setting('synchronous_commit') NOT IN ('on', 'remote_apply')
+        OR (current_setting('synchronous_commit') = 'remote_apply'
+            AND btrim(current_setting('synchronous_standby_names')) = '') THEN
         RAISE EXCEPTION 'durable proof replay admission unavailable' USING ERRCODE = '55000';
     END IF;
     IF octet_length(actor) NOT BETWEEN 1 AND 2048 OR expiry < 0 THEN
@@ -116,7 +120,9 @@ DECLARE
     removed bigint;
 BEGIN
     IF current_setting('fsync') <> 'on'
-        OR current_setting('synchronous_commit') NOT IN ('on', 'remote_apply') THEN
+        OR current_setting('synchronous_commit') NOT IN ('on', 'remote_apply')
+        OR (current_setting('synchronous_commit') = 'remote_apply'
+            AND btrim(current_setting('synchronous_standby_names')) = '') THEN
         RAISE EXCEPTION 'durable proof replay collection unavailable' USING ERRCODE = '55000';
     END IF;
     now_ms := (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint;

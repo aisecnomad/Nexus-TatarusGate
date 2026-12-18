@@ -196,14 +196,12 @@ fn a_persons_credential_opens_a_tree_for_their_handle_under_their_session() {
         "https://specialist.internal/a2a"
     );
 
-    // The tree ends with the credential, not with the default lifetime, and started no later
-    // than the credential was issued.
+    // The tree ends with the credential, not with the default lifetime; without an attested
+    // `auth_time` claim or edge-supplied `session_started_at`, no synthetic sign-in time is
+    // fabricated from `iat`.
     let record = fed.svc.txn_record(&minted.token.claims.txn).unwrap();
     assert_eq!(record.expires_at, T0.plus(CREDENTIAL_LIFE));
-    assert_eq!(
-        record.session_started_at,
-        Some(T0.minus(Duration::from_secs(60)))
-    );
+    assert_eq!(record.session_started_at, None);
 
     // The receipt gets the identity, with the credential's digest and never the credential.
     assert_eq!(
@@ -634,4 +632,259 @@ fn pending_roots_are_single_instance_and_recheck_expiry_and_revocation_after_wai
         .svc
         .complete_federated_root(valid, &first.world.roots, &RevocationSet::new(), T0)
         .unwrap();
+}
+
+#[test]
+fn federated_router_enforces_session_cutoff_on_omitted_or_stale_auth_time_and_admits_fresh_auth_time()
+ {
+    use tatarus_token_service::RevocationSelector;
+
+    let mut fed = Federated::new();
+    let handle = fed
+        .svc
+        .derive_user_handle(&fed.world.km, &ns("finance"), REALM, ALICE)
+        .unwrap();
+
+    // Active logout / session cutoff at T0 - 30s.
+    let mut rev = RevocationSet::new();
+    rev.insert(RevocationSelector::SessionCutoff {
+        sub: Subject::User(handle),
+        cutoff: T0.minus(Duration::from_secs(30)),
+    });
+
+    // 1. Negative: Refreshed access token issued AFTER cutoff (`iat = T0 - 10s > cutoff`)
+    //    that omits `auth_time` must NOT fabricate `session_started_at = Some(iat)` and
+    //    must fail closed against the active SessionCutoff.
+    let refreshed_no_auth = sign(
+        &fed.key,
+        &json!({
+            "iss": REALM,
+            "aud": AUDIENCE,
+            "sub": ALICE,
+            "azp": EDGE_APP,
+            "sid": SID,
+            "jti": "refresh-no-auth",
+            "scope": "openid profile",
+            "iat": T0.minus(Duration::from_secs(10)).as_secs(),
+            "exp": T0.plus(CREDENTIAL_LIFE).as_secs(),
+        }),
+    );
+    let mut req_no_auth = fed.request(refreshed_no_auth);
+    req_no_auth.agent_pod_uid = pod(10);
+    assert!(matches!(
+        fed.svc
+            .mint_root_federated(req_no_auth, &fed.world.km, &fed.world.roots, &rev, T0,),
+        Err(MintError::Revoked {
+            kind: "idp_session_cutoff",
+            advisory: false
+        })
+    ));
+
+    // 2. Negative: Refreshed access token issued AFTER cutoff (`iat = T0 - 10s`) carrying
+    //    pre-cutoff `auth_time = T0 - 60s` is refused even if edge asserts `session_started_at = Some(T0)`.
+    let refreshed_stale_auth = sign(
+        &fed.key,
+        &json!({
+            "iss": REALM,
+            "aud": AUDIENCE,
+            "sub": ALICE,
+            "azp": EDGE_APP,
+            "sid": SID,
+            "jti": "refresh-stale-auth",
+            "scope": "openid profile",
+            "auth_time": T0.minus(Duration::from_secs(60)).as_secs(),
+            "iat": T0.minus(Duration::from_secs(10)).as_secs(),
+            "exp": T0.plus(CREDENTIAL_LIFE).as_secs(),
+        }),
+    );
+    let mut req_stale = fed.request(refreshed_stale_auth);
+    req_stale.session_started_at = Some(T0);
+    req_stale.agent_pod_uid = pod(11);
+    assert!(matches!(
+        fed.svc
+            .mint_root_federated(req_stale, &fed.world.km, &fed.world.roots, &rev, T0,),
+        Err(MintError::Revoked {
+            kind: "idp_session_cutoff",
+            advisory: false
+        })
+    ));
+
+    // 3. Positive: Fresh re-authentication after cutoff (`auth_time = T0 - 20s > cutoff`)
+    //    opens a delegation tree recording `session_started_at == Some(auth_time)`.
+    let fresh_auth_time = T0.minus(Duration::from_secs(20));
+    let fresh_signin = sign(
+        &fed.key,
+        &json!({
+            "iss": REALM,
+            "aud": AUDIENCE,
+            "sub": ALICE,
+            "azp": EDGE_APP,
+            "sid": "kc-sess-78",
+            "jti": "fresh-signin",
+            "scope": "openid profile",
+            "auth_time": fresh_auth_time.as_secs(),
+            "iat": T0.minus(Duration::from_secs(10)).as_secs(),
+            "exp": T0.plus(CREDENTIAL_LIFE).as_secs(),
+        }),
+    );
+    let mut req_fresh = fed.request(fresh_signin);
+    req_fresh.agent_pod_uid = pod(12);
+    let minted = fed
+        .svc
+        .mint_root_federated(req_fresh, &fed.world.km, &fed.world.roots, &rev, T0)
+        .unwrap();
+    let record = fed.svc.txn_record(&minted.token.claims.txn).unwrap();
+    assert_eq!(record.session_started_at, Some(fresh_auth_time));
+}
+
+#[test]
+fn oauth_resource_server_binds_self_entry_tokens_without_actor_chain_to_owning_workload_only() {
+    use tatarus_core::{ResourceUri, ScopeName};
+    use tatarus_token_service::{
+        OAuthResourceServer, PeerBinding, ResourceVerifyError, RootMintRequest,
+    };
+
+    let world = Phase1World::new();
+    let mut doc = world.default_catalog_doc();
+    doc.version = 2;
+    let invoke = ScopeName::parse("a2a:invoke").unwrap();
+    let specialist_name = name("specialist-agent");
+    doc.agents
+        .iter_mut()
+        .find(|a| a.name == specialist_name)
+        .unwrap()
+        .allowed_targets
+        .insert(specialist_name.clone(), BTreeSet::from([invoke.clone()]));
+    let (_, catalog) = world.sign_and_load_catalog(&doc);
+    let mut svc = world.new_service();
+    svc.update_catalog(catalog).unwrap();
+
+    let specialist_pod = pod(42);
+    let gateway_cnf = cnf_for(b"shared-dpop-or-cert");
+    let self_root = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                edge_pod: None,
+                client_id: "edge-cli".to_owned(),
+                sub: Subject::Service(spiffe("finance", "batch")),
+                session_started_at: None,
+                session_ends_at: Some(T0.plus(CREDENTIAL_LIFE)),
+                entry_agent: specialist_name.clone(),
+                agent_pod_uid: specialist_pod.clone(),
+                agent_cnf: gateway_cnf,
+                target_backend: specialist_name,
+                target_tool: None,
+                requested_scopes: BTreeSet::from([invoke.clone()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+                session: None,
+            },
+            &world.roots,
+            &RevocationSet::new(),
+            T0,
+        )
+        .unwrap();
+    assert!(self_root.claims.act.is_none());
+
+    let specialist_uri = ResourceUri::parse("https://specialist.internal/a2a").unwrap();
+    let specialist_spiffe = spiffe("finance", "specialist-agent");
+    let planner_spiffe = spiffe("finance", "planner-agent");
+    let forwarder_spiffe = spiffe("tatarus-system", "gateway-egress");
+
+    let rs_catalog = OAuthResourceServer::new(
+        specialist_uri.clone(),
+        world.issuer_uri.clone(),
+        world.token_svc_spiffe.clone(),
+    )
+    .with_catalog(svc.catalog());
+
+    // 1. Positive: Owning entry workload itself presenting its self-entry token succeeds.
+    let owner_peer = PeerBinding {
+        spiffe_id: &specialist_spiffe,
+        pod_uid: &specialist_pod,
+        cnf: gateway_cnf,
+    };
+    rs_catalog
+        .verify_access_token(
+            Some(&self_root.compact_jws),
+            svc.published_working_certificates(),
+            &world.roots,
+            &owner_peer,
+            Some(&invoke),
+            T0,
+        )
+        .unwrap();
+
+    // 2. Negative: Another workload (`planner-agent`) presenting `act: None` token is refused
+    //    with `CallerActorMismatch` even when `pod_uid` and `cnf` match.
+    let other_agent_peer = PeerBinding {
+        spiffe_id: &planner_spiffe,
+        pod_uid: &specialist_pod,
+        cnf: gateway_cnf,
+    };
+    assert_eq!(
+        rs_catalog
+            .verify_access_token(
+                Some(&self_root.compact_jws),
+                svc.published_working_certificates(),
+                &world.roots,
+                &other_agent_peer,
+                Some(&invoke),
+                T0,
+            )
+            .unwrap_err(),
+        ResourceVerifyError::CallerActorMismatch {
+            peer: planner_spiffe,
+            token_actor: specialist_spiffe.clone(),
+        }
+    );
+
+    // 3. Negative: An authorized forwarding gateway presenting an `act: None` token is refused
+    //    both when `with_catalog` pinned `resource_spiffe` and when only `with_forwarding_gateways`
+    //    was configured.
+    let forwarder_peer = PeerBinding {
+        spiffe_id: &forwarder_spiffe,
+        pod_uid: &pod(99),
+        cnf: gateway_cnf,
+    };
+    assert_eq!(
+        rs_catalog
+            .verify_access_token(
+                Some(&self_root.compact_jws),
+                svc.published_working_certificates(),
+                &world.roots,
+                &forwarder_peer,
+                Some(&invoke),
+                T0,
+            )
+            .unwrap_err(),
+        ResourceVerifyError::CallerActorMismatch {
+            peer: forwarder_spiffe.clone(),
+            token_actor: specialist_spiffe,
+        }
+    );
+
+    let rs_gateways_only = OAuthResourceServer::new(
+        specialist_uri,
+        world.issuer_uri.clone(),
+        world.token_svc_spiffe.clone(),
+    )
+    .with_forwarding_gateways([forwarder_spiffe.clone()]);
+    assert_eq!(
+        rs_gateways_only
+            .verify_access_token(
+                Some(&self_root.compact_jws),
+                svc.published_working_certificates(),
+                &world.roots,
+                &forwarder_peer,
+                Some(&invoke),
+                T0,
+            )
+            .unwrap_err(),
+        ResourceVerifyError::SenderConstraintMismatch
+    );
 }
