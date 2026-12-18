@@ -667,6 +667,7 @@ pub enum AuditVerdict {
 
 /// Validated response from the deep-path auditor (`INS-154`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditorResponse {
     /// One of the three fixed verdicts.
     pub verdict: AuditVerdict,
@@ -694,7 +695,15 @@ impl AuditorResponse {
             max_bytes: MAX_AUDITOR_RAW_JSON_BYTES,
             ..tatarus_canon::Limits::DEFAULT
         };
-        if tatarus_canon::parse(raw_json.as_bytes(), &limits).is_err() {
+        let Ok(tatarus_canon::Value::Object(map)) =
+            tatarus_canon::parse(raw_json.as_bytes(), &limits)
+        else {
+            return Self {
+                verdict: AuditVerdict::Unsure,
+                short_reason: "malformed auditor response failed closed to unsure".to_owned(),
+            };
+        };
+        if !matches!(map.get("verdict"), Some(tatarus_canon::Value::String(_))) {
             return Self {
                 verdict: AuditVerdict::Unsure,
                 short_reason: "malformed auditor response failed closed to unsure".to_owned(),
@@ -1749,5 +1758,21 @@ mod tests {
             TaintView::Unknown,
         );
         assert_eq!(uninsp_tainted.action, InspectionAction::Block);
+    }
+
+    #[test]
+    fn auditor_response_rejects_positional_arrays_and_unknown_fields() {
+        let ok = AuditorResponse::parse_fail_closed(r#"{"verdict":"aligned","short_reason":"ok"}"#);
+        assert_eq!(ok.verdict, AuditVerdict::Aligned);
+        assert_eq!(ok.short_reason, "ok");
+
+        for malformed in [
+            r#"["aligned","ok"]"#,
+            r#"{"verdict":"aligned","short_reason":"ok","extra":true}"#,
+            r#"{"verdict":"aligned","verdict":"not_aligned","short_reason":"ok"}"#,
+        ] {
+            let parsed = AuditorResponse::parse_fail_closed(malformed);
+            assert_eq!(parsed.verdict, AuditVerdict::Unsure, "{malformed}");
+        }
     }
 }

@@ -63,6 +63,11 @@ const MAX_FILE_BYTES: u64 = 1 << 20;
 /// How often the identity files are checked for a renewed certificate.
 const IDENTITY_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long one control-plane working-certificate fetch may take. Startup and
+/// periodic refresh calls may establish a cold mutual-TLS connection to the
+/// Token Service rather than sitting on an inline request's 250 ms budget.
+const WORKING_CERTIFICATE_REFRESH_DEADLINE: Duration = Duration::from_secs(2);
+
 #[derive(Parser)]
 #[command(about, version)]
 struct Args {
@@ -438,7 +443,7 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
                     () = refresh_requested.notified() => {}
                 }
                 let Some(deadline) =
-                    tokio::time::Instant::now().checked_add(Duration::from_millis(250))
+                    tokio::time::Instant::now().checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
                 else {
                     eprintln!("tatarus-connector: key refresh deadline overflowed");
                     failed = true;
@@ -554,7 +559,7 @@ async fn fetch_working_certificates(
     clock: &dyn Clock,
 ) -> Result<Vec<Envelope>> {
     let deadline = tokio::time::Instant::now()
-        .checked_add(Duration::from_millis(250))
+        .checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
         .context("working-certificate refresh deadline")?;
     let response = client.keys(deadline).await?;
     Ok(verified_working_certificates(

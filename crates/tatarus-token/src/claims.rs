@@ -100,8 +100,7 @@ impl ActorChain {
 /// The single dispatch this token authorizes. This is a member of the signed
 /// payload alongside the resource (`aud`), principal, actor chain, tree,
 /// expiry and sender constraint. Only a verified token authenticates it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OperationEnvelope {
     /// One operation for the entire lifetime of this credential.
     pub operation_id: OperationId,
@@ -118,15 +117,43 @@ pub struct OperationEnvelope {
     /// Registry version used at the decision.
     pub registry_version: u64,
     /// Namespace and version of each bundle used at the decision.
-    #[serde(deserialize_with = "crate::wire::bundle_versions")]
     pub policy_bundle_versions: BTreeMap<Namespace, u64>,
     /// Optimistic concurrency precondition from the redeemed approval.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_preview: Option<Sha256Digest>,
+}
+
+impl<'de> Deserialize<'de> for OperationEnvelope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OperationEnvelopeIn {
+            operation_id: OperationId,
+            request_digest: Sha256Digest,
+            intent_digest: Sha256Digest,
+            backend: BackendName,
+            tool: ToolName,
+            tool_pin: Sha256Digest,
+            registry_version: u64,
+            #[serde(deserialize_with = "crate::wire::bundle_versions")]
+            policy_bundle_versions: BTreeMap<Namespace, u64>,
+            #[serde(default, deserialize_with = "crate::wire::present")]
+            expected_preview: Option<Sha256Digest>,
+        }
+
+        let raw: OperationEnvelopeIn = crate::wire::object_only(deserializer)?;
+        Ok(Self {
+            operation_id: raw.operation_id,
+            request_digest: raw.request_digest,
+            intent_digest: raw.intent_digest,
+            backend: raw.backend,
+            tool: raw.tool,
+            tool_pin: raw.tool_pin,
+            registry_version: raw.registry_version,
+            policy_bundle_versions: raw.policy_bundle_versions,
+            expected_preview: raw.expected_preview,
+        })
+    }
 }
 
 /// The claims of a delegation token: a JWT access token of type `at+jwt`

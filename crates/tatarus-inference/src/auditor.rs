@@ -553,8 +553,9 @@ fn interpret(
     let parsed = AuditorResponse::parse_fail_closed(&audit_json);
     // The fail-closed parser maps anything outside the schema to `Unsure`;
     // the reason tells an honest `unsure` apart from a malformed answer.
-    let well_formed = serde_json::from_value::<AuditorResponse>(envelope.audit)
-        .is_ok_and(|decoded| decoded.verdict == parsed.verdict);
+    let well_formed = envelope.audit.is_object()
+        && serde_json::from_value::<AuditorResponse>(envelope.audit)
+            .is_ok_and(|decoded| decoded.verdict == parsed.verdict);
     AuditDecision {
         reason: if well_formed {
             AuditReason::Verdict(parsed.verdict)
@@ -562,5 +563,60 @@ fn interpret(
             AuditReason::Malformed
         },
         outcome: apply_audit_verdict(parsed.verdict),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tatarus_core::{Sha256Digest, SpiffeId};
+    use tatarus_net::{Address, Destination, ExpectedServer};
+
+    fn test_endpoint() -> AuditorEndpoint {
+        let digest = Sha256Digest::from_bytes([7; 32]);
+        let pin = ModelPin::new("granite-guardian-3.2-5b", digest, digest, "ibm-granite").unwrap();
+        AuditorEndpoint {
+            destination: Destination {
+                address: Address::new("127.0.0.1", 8443).unwrap(),
+                expected: ExpectedServer::Exact(
+                    SpiffeId::parse("spiffe://prod.example/ns/system/sa/inspectd").unwrap(),
+                ),
+            },
+            pin,
+            proposer_family: "claude-3-7-sonnet".to_owned(),
+        }
+    }
+
+    #[test]
+    fn interpret_rejects_positional_array_and_unknown_audit_fields_as_malformed() {
+        let endpoint = test_endpoint();
+        let pin_json = serde_json::to_string(&endpoint.pin).unwrap();
+        let ctx = FailureContext {
+            mode: DeepPathMode::Inline,
+            approver: ApproverAvailability {
+                configured: false,
+                queue_has_capacity: false,
+            },
+        };
+
+        let valid = format!(
+            r#"{{"pin":{pin_json},"audit":{{"verdict":"aligned","short_reason":"goal matches"}}}}"#
+        );
+        let ok = interpret(StatusCode::OK, valid.as_bytes(), &endpoint, ctx);
+        assert_eq!(ok.reason, AuditReason::Verdict(AuditVerdict::Aligned));
+
+        for bad_audit in [
+            r#"["aligned","goal matches"]"#,
+            r#"{"verdict":"aligned","short_reason":"goal matches","extra":1}"#,
+        ] {
+            let wire = format!(r#"{{"pin":{pin_json},"audit":{bad_audit}}}"#);
+            let decision = interpret(StatusCode::OK, wire.as_bytes(), &endpoint, ctx);
+            assert_eq!(decision.reason, AuditReason::Malformed, "{bad_audit}");
+            assert_eq!(
+                decision.outcome,
+                apply_audit_verdict(AuditVerdict::Unsure),
+                "{bad_audit}"
+            );
+        }
     }
 }

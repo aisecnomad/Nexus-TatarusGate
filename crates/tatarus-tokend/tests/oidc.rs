@@ -355,6 +355,17 @@ async fn an_edge_cannot_move_a_session_beyond_the_signed_authentication_time() {
     refresh.agent_pod_uid = pod(2);
     denied(&h, &edge, &refresh, Reason::Revoked).await;
 
+    // A refreshed access token that omits `auth_time` completely cannot use an
+    // edge-supplied `session_started_at` or fresh `iat` to bypass the cutoff either.
+    let mut no_auth_time = token.clone();
+    no_auth_time.as_object_mut().unwrap().remove("auth_time");
+    no_auth_time["jti"] = json!("refresh-no-auth-time");
+    no_auth_time["iat"] = json!(T0.as_secs());
+    let mut refresh_without_auth = request(provider, &key, &no_auth_time, "at+jwt");
+    refresh_without_auth.session_started_at = Some(T0);
+    refresh_without_auth.agent_pod_uid = pod(2);
+    denied(&h, &edge, &refresh_without_auth, Reason::Revoked).await;
+
     // A new sign-in after the cutoff is still allowed for the same person.
     token["jti"] = json!("next");
     token["sid"] = json!("different-session");
