@@ -64,6 +64,9 @@ struct TrackedTree {
     seq: u64,
 }
 
+/// Per-tenant delegation-tree key (`(tenant_id, Txn)`).
+type TreeKey = (String, Txn);
+
 /// Per-tree behaviour counters bounded by count and by idle time.
 #[derive(Debug)]
 pub struct BehaviourMonitor {
@@ -71,9 +74,9 @@ pub struct BehaviourMonitor {
     max_trees: usize,
     idle: Duration,
     next_seq: u64,
-    trees: BTreeMap<Txn, TrackedTree>,
+    trees: BTreeMap<TreeKey, TrackedTree>,
     /// Access order: the smallest key is the least recently seen tree.
-    recency: BTreeMap<u64, Txn>,
+    recency: BTreeMap<u64, TreeKey>,
 }
 
 impl BehaviourMonitor {
@@ -147,10 +150,28 @@ impl BehaviourMonitor {
         self.trees.len()
     }
 
-    /// The counters of `tree`, if it is tracked.
+    /// The counters of `tree` in `tenant_id`, if tracked.
+    #[must_use]
+    pub fn counters_for_tenant(&self, tenant_id: &str, tree: &Txn) -> Option<&TreeCounters> {
+        self.trees
+            .get(&(tenant_id.to_owned(), tree.clone()))
+            .map(|t| &t.counters)
+    }
+
+    /// The counters of `tree`, if it is tracked under the default empty tenant
+    /// or uniquely tracked across tenants.
     #[must_use]
     pub fn counters(&self, tree: &Txn) -> Option<&TreeCounters> {
-        self.trees.get(tree).map(|t| &t.counters)
+        if let Some(exact) = self.counters_for_tenant("", tree) {
+            return Some(exact);
+        }
+        let mut matches = self
+            .trees
+            .iter()
+            .filter(|((_, t), _)| t == tree)
+            .map(|(_, entry)| &entry.counters);
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     }
 
     /// Checks one call of `tree` against the profile.
@@ -160,12 +181,14 @@ impl BehaviourMonitor {
     /// even when the verdict is a deny: a retry storm cannot reset the detector.
     #[must_use]
     pub fn check(&mut self, tree: &Txn, record: &CallRecord, clock: &dyn Clock) -> Verdict {
-        self.check_with_open_calls(tree, record, clock, 0)
+        self.check_with_open_calls_for_tenant("", tree, record, clock, 0)
     }
 
-    /// Keep the Engine's open operations independent of history eviction.
-    pub(crate) fn check_with_open_calls(
+    /// Keep the Engine's open operations independent of history eviction and
+    /// isolated per `(tenant_id, tree)`.
+    pub(crate) fn check_with_open_calls_for_tenant(
         &mut self,
+        tenant_id: &str,
         tree: &Txn,
         record: &CallRecord,
         clock: &dyn Clock,
@@ -173,7 +196,8 @@ impl BehaviourMonitor {
     ) -> Verdict {
         let now = clock.now();
         self.evict_idle(now);
-        if !self.trees.contains_key(tree) {
+        let key = (tenant_id.to_owned(), tree.clone());
+        if !self.trees.contains_key(&key) {
             while self.trees.len() >= self.max_trees {
                 if !self.evict_least_recent() {
                     break;
@@ -183,7 +207,7 @@ impl BehaviourMonitor {
         let seq = self.allocate_seq();
         let entry = self
             .trees
-            .entry(tree.clone())
+            .entry(key.clone())
             .or_insert_with(|| TrackedTree {
                 counters: TreeCounters::new(),
                 last_seen: now,
@@ -194,40 +218,61 @@ impl BehaviourMonitor {
             entry.seq = seq;
         }
         entry.last_seen = now;
-        self.recency.insert(seq, tree.clone());
+        self.recency.insert(seq, key);
         entry.counters.in_flight = entry.counters.in_flight.max(open);
         check(&self.profile, &mut entry.counters, record, clock)
+    }
+
+    /// Records that a call of `tree` in `tenant_id` has ended.
+    pub fn complete_for_tenant(&mut self, tenant_id: &str, tree: &Txn) {
+        if let Some(entry) = self.trees.get_mut(&(tenant_id.to_owned(), tree.clone())) {
+            complete(&mut entry.counters);
+        }
     }
 
     /// Records that a call of `tree` has ended, so its in-flight count comes back
     /// down. A tree that is no longer tracked has nothing to release.
     pub fn complete(&mut self, tree: &Txn) {
-        if let Some(entry) = self.trees.get_mut(tree) {
+        let default_key = (String::new(), tree.clone());
+        if let Some(entry) = self.trees.get_mut(&default_key) {
+            complete(&mut entry.counters);
+            return;
+        }
+        let mut matching: Vec<TreeKey> = self
+            .trees
+            .keys()
+            .filter(|(_, t)| t == tree)
+            .cloned()
+            .collect();
+        if matching.len() == 1
+            && let Some(only) = matching.pop()
+            && let Some(entry) = self.trees.get_mut(&only)
+        {
             complete(&mut entry.counters);
         }
     }
 
     /// Drops every tree whose last call is at least `idle` ago.
     fn evict_idle(&mut self, now: UnixMillis) {
-        while let Some((&seq, txn)) = self.recency.first_key_value() {
-            let stale = match self.trees.get(txn) {
+        while let Some((&seq, key)) = self.recency.first_key_value() {
+            let stale = match self.trees.get(key) {
                 Some(t) => now.since(t.last_seen) >= self.idle,
                 None => true,
             };
             if !stale {
                 break;
             }
-            let txn = txn.clone();
+            let key = key.clone();
             self.recency.remove(&seq);
-            self.trees.remove(&txn);
+            self.trees.remove(&key);
         }
     }
 
     /// Drops the least recently seen tree. Returns `false` when nothing is tracked.
     fn evict_least_recent(&mut self) -> bool {
         match self.recency.pop_first() {
-            Some((_, txn)) => {
-                self.trees.remove(&txn);
+            Some((_, key)) => {
+                self.trees.remove(&key);
                 true
             }
             None => false,
@@ -241,10 +286,10 @@ impl BehaviourMonitor {
         if self.next_seq == u64::MAX {
             let old = std::mem::take(&mut self.recency);
             let mut next = 0_u64;
-            for (_, txn) in old {
-                if let Some(t) = self.trees.get_mut(&txn) {
+            for (_, key) in old {
+                if let Some(t) = self.trees.get_mut(&key) {
                     t.seq = next;
-                    self.recency.insert(next, txn);
+                    self.recency.insert(next, key);
                     next = next.saturating_add(1);
                 }
             }

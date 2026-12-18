@@ -11,13 +11,32 @@ use tatarus_policy::{PolicySchema, SchemaError};
 use tatarus_registry::{BackendEntry, Registry, ToolEntry};
 
 /// Maximum nesting depth permitted for nested JSON Schema object properties when
-/// generating a Cedar record type.
-pub const MAX_SCHEMA_OBJECT_DEPTH: usize = 8;
+/// generating a Cedar record type (aligned with `tatarus-schema` `MAX_RECORD_NESTING`).
+pub const MAX_SCHEMA_OBJECT_DEPTH: usize = 3;
 
-/// Words reserved by Cedar's schema grammar that cannot appear bare as unquoted
-/// record attribute identifiers without quoting or rejection.
-const CEDAR_RESERVED_IDENTIFIERS: [&str; 9] = [
-    "true", "false", "if", "then", "else", "in", "is", "like", "has",
+/// Maximum local `$ref` hops resolved within one tool `inputSchema`.
+const MAX_LOCAL_REF_HOPS: usize = 16;
+
+/// Words reserved by Cedar's grammar that cannot appear bare as record attribute
+/// identifiers after a dot in a policy (aligned with `tatarus-schema`).
+const CEDAR_RESERVED_IDENTIFIERS: [&str; 17] = [
+    "true",
+    "false",
+    "if",
+    "then",
+    "else",
+    "in",
+    "is",
+    "like",
+    "has",
+    "permit",
+    "forbid",
+    "when",
+    "unless",
+    "principal",
+    "action",
+    "resource",
+    "context",
 ];
 
 /// A Cedar attribute type synthesized from an approved JSON Schema property.
@@ -355,26 +374,56 @@ fn extract_tool_arguments(
         });
     };
 
-    parse_object_properties(backend, tool.name.as_str(), schema_obj, 0)
+    let Some(fields) =
+        parse_object_properties(backend, tool.name.as_str(), schema_obj, schema_obj, 0)?
+    else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(fields)
+}
+
+fn resolve_local_ref<'a>(root: &'a Object, mut cur: &'a Object) -> Option<&'a Object> {
+    for _ in 0..MAX_LOCAL_REF_HOPS {
+        let Some(Value::String(target)) = cur.get("$ref") else {
+            return Some(cur);
+        };
+        let (container, def_name) = if let Some(rest) = target.strip_prefix("#/$defs/") {
+            ("$defs", rest)
+        } else {
+            let rest = target.strip_prefix("#/definitions/")?;
+            ("definitions", rest)
+        };
+        if def_name.is_empty() || def_name.contains('/') {
+            return None;
+        }
+        let Some(Value::Object(defs)) = root.get(container) else {
+            return None;
+        };
+        let Some(Value::Object(next)) = defs.get(def_name) else {
+            return None;
+        };
+        cur = next;
+    }
+    None
 }
 
 fn parse_object_properties(
     backend: &str,
     tool: &str,
+    root: &Object,
     schema_obj: &Object,
     depth: usize,
-) -> Result<BTreeMap<String, DeclaredToolArgument>, SchemaGenError> {
+) -> Result<Option<BTreeMap<String, DeclaredToolArgument>>, SchemaGenError> {
     if depth > MAX_SCHEMA_OBJECT_DEPTH {
-        return Err(SchemaGenError::ObjectTooDeep {
-            backend: backend.to_owned(),
-            tool: tool.to_owned(),
-            argument: "<root>".to_owned(),
-        });
+        return Ok(None);
     }
+    let Some(resolved) = resolve_local_ref(root, schema_obj) else {
+        return Ok(None);
+    };
 
-    let required_names = extract_required_set(backend, tool, schema_obj)?;
-    let Some(props_val) = schema_obj.get("properties") else {
-        return Ok(BTreeMap::new());
+    let required_names = extract_required_set(backend, tool, resolved)?;
+    let Some(props_val) = resolved.get("properties") else {
+        return Ok(Some(BTreeMap::new()));
     };
     let Value::Object(props_obj) = props_val else {
         return Err(SchemaGenError::InvalidInputSchema {
@@ -385,23 +434,26 @@ fn parse_object_properties(
 
     let mut out = BTreeMap::new();
     for (prop_name, prop_schema) in props_obj {
+        // Properties whose names are not valid Cedar identifiers or are reserved
+        // (e.g. `"dry-run"`, `"context"`, `"__extn"`) are opaque to `tatarus-schema`
+        // projection and omitted from Cedar's view rather than failing schema build.
         if !is_valid_cedar_identifier(prop_name) {
-            return Err(SchemaGenError::InvalidArgumentIdentifier {
-                backend: backend.to_owned(),
-                tool: tool.to_owned(),
-                argument: prop_name.to_owned(),
-            });
+            continue;
         }
-        let attr_type = parse_property_type(backend, tool, prop_name, prop_schema, depth)?;
+        let Some((attr_type, nullable)) =
+            parse_property_type(backend, tool, root, prop_schema, depth)?
+        else {
+            continue;
+        };
         out.insert(
             prop_name.to_owned(),
             DeclaredToolArgument {
                 attr_type,
-                required: required_names.contains(prop_name),
+                required: required_names.contains(prop_name) && !nullable,
             },
         );
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn extract_required_set(
@@ -431,81 +483,149 @@ fn extract_required_set(
     Ok(set)
 }
 
+fn extract_type_and_nullable(obj: &Object) -> Option<(&str, bool)> {
+    match obj.get("type")? {
+        Value::String(kind) => Some((kind.as_str(), false)),
+        Value::Array(items) => {
+            let mut non_null: Option<&str> = None;
+            let mut saw_null = false;
+            for item in items {
+                let Value::String(s) = item else {
+                    return None;
+                };
+                if s == "null" {
+                    saw_null = true;
+                } else if non_null.is_none() {
+                    non_null = Some(s.as_str());
+                } else if non_null != Some(s.as_str()) {
+                    return None;
+                }
+            }
+            non_null.map(|kind| (kind, saw_null))
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => None,
+    }
+}
+
+fn is_null_only_branch(root: &Object, schema: &Value) -> bool {
+    let Value::Object(raw) = schema else {
+        return false;
+    };
+    let Some(obj) = resolve_local_ref(root, raw) else {
+        return false;
+    };
+    matches!(obj.get("type"), Some(Value::String(s)) if s == "null")
+}
+
+fn nullable_any_of_branch<'a>(root: &'a Object, obj: &'a Object) -> Option<&'a Value> {
+    if obj.contains_key("properties")
+        || obj.contains_key("allOf")
+        || obj.contains_key("oneOf")
+        || obj.contains_key("$ref")
+    {
+        return None;
+    }
+    let Value::Array(branches) = obj.get("anyOf")? else {
+        return None;
+    };
+    let [first, second] = branches.as_slice() else {
+        return None;
+    };
+    let first_null = is_null_only_branch(root, first);
+    let second_null = is_null_only_branch(root, second);
+    match (first_null, second_null) {
+        (true, false) => Some(second),
+        (false, true) => Some(first),
+        _ => None,
+    }
+}
+
+fn all_string_enum(obj: &Object) -> bool {
+    matches!(
+        obj.get("enum"),
+        Some(Value::Array(items)) if !items.is_empty() && items.iter().all(|v| matches!(v, Value::String(_)))
+    )
+}
+
 fn parse_property_type(
     backend: &str,
     tool: &str,
-    argument: &str,
+    root: &Object,
     prop_schema: &Value,
     depth: usize,
-) -> Result<CedarAttrType, SchemaGenError> {
-    if depth >= MAX_SCHEMA_OBJECT_DEPTH {
-        return Err(SchemaGenError::ObjectTooDeep {
-            backend: backend.to_owned(),
-            tool: tool.to_owned(),
-            argument: argument.to_owned(),
-        });
+) -> Result<Option<(CedarAttrType, bool)>, SchemaGenError> {
+    if depth > MAX_SCHEMA_OBJECT_DEPTH {
+        return Ok(None);
     }
-    let Value::Object(obj) = prop_schema else {
-        return Err(SchemaGenError::UnsupportedPropertyType {
-            backend: backend.to_owned(),
-            tool: tool.to_owned(),
-            argument: argument.to_owned(),
-        });
+    let Value::Object(raw_obj) = prop_schema else {
+        return Ok(None);
     };
-    let Some(Value::String(kind)) = obj.get("type") else {
-        return Err(SchemaGenError::UnsupportedPropertyType {
-            backend: backend.to_owned(),
-            tool: tool.to_owned(),
-            argument: argument.to_owned(),
-        });
+    let Some(obj) = resolve_local_ref(root, raw_obj) else {
+        return Ok(None);
+    };
+    // Mirror `tatarus-schema/src/policy.rs`: explicit `type` is enforced on
+    // every value (other keywords only narrow it); otherwise check string-only
+    // `enum` or `anyOf: [T, {"type": "null"}]`.
+    let Some((kind, nullable)) = extract_type_and_nullable(obj) else {
+        if all_string_enum(obj) {
+            return Ok(Some((CedarAttrType::String, false)));
+        }
+        if let Some(inner) = nullable_any_of_branch(root, obj) {
+            return Ok(
+                parse_property_type(backend, tool, root, inner, depth)?.map(|(ty, _)| (ty, true))
+            );
+        }
+        return Ok(None);
     };
 
-    match kind.as_str() {
-        "string" => Ok(CedarAttrType::String),
-        "integer" => Ok(CedarAttrType::Long),
-        "boolean" => Ok(CedarAttrType::Bool),
-        "number" => Ok(CedarAttrType::Decimal),
+    let parsed = match kind {
+        "string" => CedarAttrType::String,
+        "integer" => CedarAttrType::Long,
+        "boolean" => CedarAttrType::Bool,
+        "number" => CedarAttrType::Decimal,
         "array" => {
+            if obj
+                .get("prefixItems")
+                .is_some_and(|v| matches!(v, Value::Array(items) if !items.is_empty()))
+            {
+                return Ok(None);
+            }
             let Some(items_val) = obj.get("items") else {
-                return Err(SchemaGenError::UnsupportedPropertyType {
-                    backend: backend.to_owned(),
-                    tool: tool.to_owned(),
-                    argument: argument.to_owned(),
-                });
+                return Ok(None);
             };
-            let item_type =
-                parse_property_type(backend, tool, argument, items_val, depth.saturating_add(1))?;
+            let Some((item_type, item_nullable)) =
+                parse_property_type(backend, tool, root, items_val, depth)?
+            else {
+                return Ok(None);
+            };
+            if item_nullable {
+                return Ok(None);
+            }
             match item_type {
                 CedarAttrType::String
                 | CedarAttrType::Long
                 | CedarAttrType::Bool
-                | CedarAttrType::Decimal => Ok(CedarAttrType::Set(Box::new(item_type))),
-                CedarAttrType::Set(_) | CedarAttrType::Record(_) => {
-                    Err(SchemaGenError::UnsupportedPropertyType {
-                        backend: backend.to_owned(),
-                        tool: tool.to_owned(),
-                        argument: argument.to_owned(),
-                    })
-                }
+                | CedarAttrType::Decimal => CedarAttrType::Set(Box::new(item_type)),
+                CedarAttrType::Set(_) | CedarAttrType::Record(_) => return Ok(None),
             }
         }
         "object" => {
-            let fields = parse_object_properties(backend, tool, obj, depth.saturating_add(1))?;
-            if fields.is_empty() {
-                return Err(SchemaGenError::UnsupportedPropertyType {
-                    backend: backend.to_owned(),
-                    tool: tool.to_owned(),
-                    argument: argument.to_owned(),
-                });
+            if depth >= MAX_SCHEMA_OBJECT_DEPTH {
+                return Ok(None);
             }
-            Ok(CedarAttrType::Record(fields))
+            let Some(fields) =
+                parse_object_properties(backend, tool, root, obj, depth.saturating_add(1))?
+            else {
+                return Ok(None);
+            };
+            if fields.is_empty() {
+                return Ok(None);
+            }
+            CedarAttrType::Record(fields)
         }
-        _ => Err(SchemaGenError::UnsupportedPropertyType {
-            backend: backend.to_owned(),
-            tool: tool.to_owned(),
-            argument: argument.to_owned(),
-        }),
-    }
+        _ => return Ok(None),
+    };
+    Ok(Some((parsed, nullable)))
 }
 
 fn merge_attr_types(
@@ -574,7 +694,7 @@ fn is_valid_cedar_identifier(name: &str) -> bool {
     let Some(first) = bytes.next() else {
         return false;
     };
-    if name.len() > 128 || CEDAR_RESERVED_IDENTIFIERS.contains(&name) {
+    if name.len() > 128 || name.starts_with("__") || CEDAR_RESERVED_IDENTIFIERS.contains(&name) {
         return false;
     }
     (first.is_ascii_alphabetic() || first == b'_')
@@ -599,4 +719,108 @@ fn render_record_fields(fields: &BTreeMap<String, DeclaredToolArgument>) -> Stri
     }
     buf.push_str(" }");
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tatarus_policy::BASE_SCHEMA;
+
+    #[test]
+    fn schema_gen_handles_local_refs_nullable_opaque_reserved_and_depth_cap() {
+        let raw_schema: tatarus_canon::Value = tatarus_canon::parse(
+            br##"{
+                "type": "object",
+                "required": ["order_id", "nullable_note", "opaque_union", "context", "__extn"],
+                "$defs": {
+                    "OrderId": { "type": "string" }
+                },
+                "properties": {
+                    "order_id": { "$ref": "#/$defs/OrderId" },
+                    "nullable_note": { "type": ["string", "null"] },
+                    "opaque_union": { "oneOf": [{ "type": "string" }, { "type": "integer" }] },
+                    "context": { "type": "string" },
+                    "__extn": { "type": "string" },
+                    "d1": {
+                        "type": "object",
+                        "properties": {
+                            "d2": {
+                                "type": "object",
+                                "properties": {
+                                    "d3": {
+                                        "type": "object",
+                                        "properties": {
+                                            "d4": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "too_deep": { "type": "string" }
+                                                }
+                                            },
+                                            "leaf": { "type": "integer" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }"##,
+            &tatarus_canon::Limits::DEFAULT,
+        )
+        .unwrap();
+
+        let Value::Object(schema_obj) = &raw_schema else {
+            panic!("expected object");
+        };
+        let args = parse_object_properties("orders", "create_order", schema_obj, schema_obj, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            args.get("order_id"),
+            Some(&DeclaredToolArgument {
+                attr_type: CedarAttrType::String,
+                required: true,
+            })
+        );
+        // Required but nullable in JSON Schema must be optional in Cedar because null is omitted.
+        assert_eq!(
+            args.get("nullable_note"),
+            Some(&DeclaredToolArgument {
+                attr_type: CedarAttrType::String,
+                required: false,
+            })
+        );
+        // Opaque and reserved identifiers are omitted cleanly instead of failing schema generation.
+        assert!(!args.contains_key("opaque_union"));
+        assert!(!args.contains_key("context"));
+        assert!(!args.contains_key("__extn"));
+        // Depth 3 (`d1.d2.d3.leaf`) is projected while depth 4 (`d1.d2.d3.d4`) is omitted cleanly.
+        let Some(DeclaredToolArgument {
+            attr_type: CedarAttrType::Record(d1),
+            ..
+        }) = args.get("d1")
+        else {
+            panic!("expected d1 record");
+        };
+        let Some(DeclaredToolArgument {
+            attr_type: CedarAttrType::Record(d2),
+            ..
+        }) = d1.get("d2")
+        else {
+            panic!("expected d2 record");
+        };
+        let Some(DeclaredToolArgument {
+            attr_type: CedarAttrType::Record(d3),
+            ..
+        }) = d2.get("d3")
+        else {
+            panic!("expected d3 record");
+        };
+        assert!(d3.contains_key("leaf"));
+        assert!(!d3.contains_key("d4"));
+
+        let rendered = render_record_fields(&args);
+        let schema_text = BASE_SCHEMA.replace("input: {},", &format!("input: {rendered},"));
+        assert!(PolicySchema::parse(&schema_text).is_ok());
+    }
 }
