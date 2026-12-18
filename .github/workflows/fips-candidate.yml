@@ -39,7 +39,13 @@ jobs:
         run: bash tools/ci/phase5-fixtures.sh
       - name: Check the Linux build tools
         run: |
-          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          set -euo pipefail
+          rustup_home="$RUNNER_TEMP/fips-rustup"
+          mkdir -m 700 "$rustup_home"
+          printf 'RUSTUP_HOME=%s\n' "$rustup_home" >> "$GITHUB_ENV"
+          export RUSTUP_HOME="$rustup_home"
+          rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt --no-self-update
+          rustup default 1.100.0
           cmake --version
           clang --version
           go version
