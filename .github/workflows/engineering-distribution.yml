@@ -2,9 +2,14 @@ name: Pre-Release 1a engineering distribution
 
 # These are unsigned engineering artifacts, never a protected release. The
 # qualified distribution and SLSA workflows retain their independent gates.
+# Both jobs run inside this workflow so Verified CI gates the per-service build,
+# unified distroless build, dual-image Trivy scan gate, composite Helm chart,
+# and live three-node Calico isolation + commissioned-read rehearsal.
 on:
   workflow_call:
   workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * *'
 
 permissions:
   contents: read
@@ -71,28 +76,59 @@ jobs:
           "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/ci/smoke_debian_package.py \
             --distribution "$RUNNER_TEMP/distribution" --root "$RUNNER_TEMP/package-root" \
             --output "$RUNNER_TEMP/package-smoke" --sudo
-      - name: Scan exact images with a current vulnerability database
+      - name: Scan exact service and pinned Envoy images with zero suppressions
         run: |
+          set -euo pipefail
+          if env | grep -q '^TRIVY_'; then
+            echo 'refusing inherited TRIVY_* environment variables' >&2
+            exit 1
+          fi
           bash tools/ci/fetch_trivy.sh "$RUNNER_TEMP/trivy"
-          mkdir "$RUNNER_TEMP/image-scans"
-          "$RUNNER_TEMP/trivy/trivy" image --download-db-only \
-            --db-repository ghcr.io/aquasecurity/trivy-db:2 --cache-dir "$RUNNER_TEMP/trivy-cache"
-          cp "$RUNNER_TEMP/trivy-cache/db/metadata.json" "$RUNNER_TEMP/image-scans/database.json"
-          for service in tatarus-connector tatarus-extproc-server tatarus-tokend tatarus-wald tatarusctl; do
+          mkdir -m 700 "$RUNNER_TEMP/image-scans"
+          scan_cwd=$(mktemp -d "$RUNNER_TEMP/trivy-cwd.XXXXXXXX")
+          envoy_ref=$("$RUNNER_TEMP/distribution-python/bin/python" -I -B -c \
+            'import yaml, pathlib; print(yaml.safe_load(pathlib.Path("deploy/helm/tatarusgate/values.yaml").read_text())["images"]["envoy"])')
+          envoy_repo=${envoy_ref%@*}
+          envoy_amd64_digest=$(docker buildx imagetools inspect --raw "$envoy_ref" \
+            | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else error("expected unique linux/amd64 Envoy manifest") end')
+          envoy_amd64_ref="${envoy_repo}@${envoy_amd64_digest}"
+          docker pull --platform linux/amd64 "$envoy_amd64_ref"
+          envoy_config_digest=$(docker image inspect --format '{{.Id}}' "$envoy_amd64_ref")
+          (
+            cd "$scan_cwd"
+            "$RUNNER_TEMP/trivy/trivy" image --download-db-only \
+              --db-repository ghcr.io/aquasecurity/trivy-db:2 --cache-dir "$RUNNER_TEMP/trivy-cache"
+            cp "$RUNNER_TEMP/trivy-cache/db/metadata.json" "$RUNNER_TEMP/image-scans/database.json"
+            for service in tatarus-connector tatarus-extproc-server tatarus-tokend tatarus-wald tatarusctl; do
+              "$RUNNER_TEMP/trivy/trivy" image --skip-db-update --cache-dir "$RUNNER_TEMP/trivy-cache" \
+                --config "" --ignorefile "" --show-suppressed \
+                --scanners vuln --format json --timeout 5m \
+                --input "$RUNNER_TEMP/distribution/images/$service.docker.tar.gz" \
+                --output "$RUNNER_TEMP/image-scans/$service.json"
+            done
             "$RUNNER_TEMP/trivy/trivy" image --skip-db-update --cache-dir "$RUNNER_TEMP/trivy-cache" \
-              --scanners vuln --format json --timeout 5m \
-              --input "$RUNNER_TEMP/distribution/images/$service.docker.tar.gz" \
-              --output "$RUNNER_TEMP/image-scans/$service.json"
-          done
-          "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/ci/check_image_scan.py --distribution "$RUNNER_TEMP/distribution" \
-            --scans "$RUNNER_TEMP/image-scans" --database-metadata "$RUNNER_TEMP/image-scans/database.json" \
+              --config "" --ignorefile "" --show-suppressed \
+              --image-src docker --scanners vuln --format json --timeout 5m \
+              --output "$RUNNER_TEMP/image-scans/envoy.json" "$envoy_amd64_ref"
+          )
+          "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/ci/check_image_scan.py \
+            --distribution "$RUNNER_TEMP/distribution" \
+            --scans "$RUNNER_TEMP/image-scans" \
+            --database-metadata "$RUNNER_TEMP/image-scans/database.json" \
+            --envoy-scan "$RUNNER_TEMP/image-scans/envoy.json" \
+            --envoy-values deploy/helm/tatarusgate/values.yaml \
+            --envoy-manifest-digest "$envoy_amd64_digest" \
+            --envoy-config-digest "$envoy_config_digest" \
+            --exceptions tools/ci/image-scan-exceptions.json \
             --output "$RUNNER_TEMP/image-scans/summary.json"
-      - name: Validate and package the Helm chart
+      - name: Validate and package the composite Helm chart
         run: |
           bash tools/helm/fetch_helm.sh "$RUNNER_TEMP/helm"
+          HELM="$RUNNER_TEMP/helm/helm" CHART_PYTHON="$RUNNER_TEMP/distribution-python/bin/python" \
+            bash deploy/helm/tatarusgate/ci/render-check.sh
           "$RUNNER_TEMP/distribution-python/bin/python" -B tools/helm/test_chart.py --helm "$RUNNER_TEMP/helm/helm"
           mkdir "$RUNNER_TEMP/chart"
-          "$RUNNER_TEMP/helm/helm" package charts/tatarusgate \
+          "$RUNNER_TEMP/helm/helm" package deploy/helm/tatarusgate \
             --destination "$RUNNER_TEMP/chart" \
             --version "0.1.0-pre.1a.${GITHUB_SHA:0:12}" --app-version "$GITHUB_SHA"
           (cd "$RUNNER_TEMP/chart" && sha256sum -- *.tgz > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
@@ -128,7 +164,152 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  deployment-rehearsal:
-    name: Rehearse the verified packages on disposable Kubernetes
-    needs: distribution
-    uses: $/.github/workflows/deployment-rehearsal.yml
+  commissioned-rehearsal:
+    name: Distroless composite chart, Trivy gate, and Calico isolation rehearsal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    env:
+      CARGO_INCREMENTAL: '0'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare isolated Rust toolchain and Debian packaging tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends binutils build-essential cmake dpkg-dev pkg-config
+          cargo_cache="$RUNNER_TEMP/commissioned-cargo"
+          rustup_home="$RUNNER_TEMP/commissioned-rustup"
+          mkdir -m 700 "$cargo_cache" "$rustup_home"
+          printf 'CARGO_HOME=%s\n' "$cargo_cache" >> "$GITHUB_ENV"
+          printf 'RUSTUP_HOME=%s\n' "$rustup_home" >> "$GITHUB_ENV"
+          export CARGO_HOME="$cargo_cache" RUSTUP_HOME="$rustup_home"
+          rustup toolchain install 1.100.0 --profile minimal --component rust-docs --component clippy --component rustfmt --no-self-update
+          rustc +1.100.0 -vV
+          cargo +1.100.0 -V
+          test -s "$(rustc +1.100.0 --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install hash-pinned YAML parser and pinned Helm v4.3.3
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/chart-validation"
+          "$RUNNER_TEMP/chart-validation/bin/python" -I -m pip install --isolated --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
+          bash tools/helm/fetch_helm.sh "$RUNNER_TEMP/helm"
+      - name: Select the Docker image store used for the OCI export
+        run: |
+          set -euo pipefail
+          if [[ $(docker info --format '{{json .DriverStatus}}') == *io.containerd.snapshotter.v1* ]]; then
+            config=/etc/docker/daemon.json
+            if sudo test -f "$config"; then sudo cat "$config"; else echo '{}'; fi > "$RUNNER_TEMP/docker-existing.json"
+            jq '.features["containerd-snapshotter"] = false' "$RUNNER_TEMP/docker-existing.json" > "$RUNNER_TEMP/docker-classic.json"
+            sudo dockerd --validate --config-file "$RUNNER_TEMP/docker-classic.json"
+            sudo install -D -m 0600 "$RUNNER_TEMP/docker-classic.json" "$config"
+            sudo systemctl restart docker
+          fi
+          docker version
+          docker buildx inspect --bootstrap
+          status=$(docker info --format '{{json .DriverStatus}}')
+          [[ $status != *io.containerd.snapshotter.v1* ]]
+      - name: Build and verify the unified distroless distribution
+        env:
+          HELM: ${{ runner.temp }}/helm/helm
+          CHART_PYTHON: ${{ runner.temp }}/chart-validation/bin/python
+        run: bash deploy/distribution/build.sh "$RUNNER_TEMP/engineering-distribution"
+      - name: Scan unified distroless service and pinned Envoy images with zero suppressions
+        run: |
+          set -euo pipefail
+          if env | grep -q '^TRIVY_'; then
+            echo 'refusing inherited TRIVY_* environment variables' >&2
+            exit 1
+          fi
+          bash tools/ci/fetch_trivy.sh "$RUNNER_TEMP/trivy"
+          mkdir -m 700 "$RUNNER_TEMP/commissioned-scans"
+          scan_cwd=$(mktemp -d "$RUNNER_TEMP/commissioned-trivy-cwd.XXXXXXXX")
+          version=$(jq -er '.version' "$RUNNER_TEMP/engineering-distribution/distribution.json")
+          oci_tar="$RUNNER_TEMP/engineering-distribution/tatarusgate-${version}-linux-amd64.oci.tar"
+          envoy_ref=$("$RUNNER_TEMP/chart-validation/bin/python" -I -B -c \
+            'import yaml, pathlib; print(yaml.safe_load(pathlib.Path("deploy/helm/tatarusgate/values.yaml").read_text())["images"]["envoy"])')
+          envoy_repo=${envoy_ref%@*}
+          envoy_amd64_digest=$(docker buildx imagetools inspect --raw "$envoy_ref" \
+            | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else error("expected unique linux/amd64 Envoy manifest") end')
+          envoy_amd64_ref="${envoy_repo}@${envoy_amd64_digest}"
+          docker pull --platform linux/amd64 "$envoy_amd64_ref"
+          envoy_config_digest=$(docker image inspect --format '{{.Id}}' "$envoy_amd64_ref")
+          (
+            cd "$scan_cwd"
+            "$RUNNER_TEMP/trivy/trivy" image --download-db-only \
+              --db-repository ghcr.io/aquasecurity/trivy-db:2 --cache-dir "$RUNNER_TEMP/trivy-cache"
+            cp "$RUNNER_TEMP/trivy-cache/db/metadata.json" "$RUNNER_TEMP/commissioned-scans/database.json"
+            "$RUNNER_TEMP/trivy/trivy" image --skip-db-update --cache-dir "$RUNNER_TEMP/trivy-cache" \
+              --config "" --ignorefile "" --show-suppressed \
+              --scanners vuln --format json --timeout 5m \
+              --input "$oci_tar" \
+              --output "$RUNNER_TEMP/commissioned-scans/services.json"
+            "$RUNNER_TEMP/trivy/trivy" image --skip-db-update --cache-dir "$RUNNER_TEMP/trivy-cache" \
+              --config "" --ignorefile "" --show-suppressed \
+              --image-src docker --scanners vuln --format json --timeout 5m \
+              --output "$RUNNER_TEMP/commissioned-scans/envoy.json" "$envoy_amd64_ref"
+          )
+          "$RUNNER_TEMP/chart-validation/bin/python" -I -B tools/ci/check_image_scan.py \
+            --distribution "$RUNNER_TEMP/engineering-distribution" \
+            --scan "$RUNNER_TEMP/commissioned-scans/services.json" \
+            --database-metadata "$RUNNER_TEMP/commissioned-scans/database.json" \
+            --envoy-scan "$RUNNER_TEMP/commissioned-scans/envoy.json" \
+            --envoy-values deploy/helm/tatarusgate/values.yaml \
+            --envoy-manifest-digest "$envoy_amd64_digest" \
+            --envoy-config-digest "$envoy_config_digest" \
+            --exceptions tools/ci/image-scan-exceptions.json \
+            --output "$RUNNER_TEMP/commissioned-scans/summary.json"
+      - name: Preserve executable modes in the downloadable artifact
+        id: bundle
+        run: |
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --format=%ct HEAD)" \
+            -cf "$RUNNER_TEMP/engineering-distribution.tar" -C "$RUNNER_TEMP" engineering-distribution
+      - name: Install pinned kind v0.33.0 and kubectl v1.37.0
+        id: clients
+        run: |
+          set -euo pipefail
+          clients=$(mktemp -d "$RUNNER_TEMP/chart-tools.XXXXXXXX")
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 90 \
+            --output "$clients/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 90 \
+            --output "$clients/kubectl" https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl
+          printf '%s  %s\n' aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "$clients/kind" \
+            6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f "$clients/kubectl" | sha256sum --check --strict
+          chmod 0500 "$clients/kind" "$clients/kubectl"
+          printf '%s\n' "$clients" >> "$GITHUB_PATH"
+      - name: Exercise packaged distroless image, connector recovery, and chart lifecycle on kind
+        id: integration
+        timeout-minutes: 25
+        env:
+          HELM: ${{ runner.temp }}/helm/helm
+        run: bash deploy/distribution/ci/check-chart.sh "$RUNNER_TEMP/engineering-distribution"
+      - name: Verify Calico NetworkPolicy isolation and commissioned read on three-node kind cluster
+        id: commissioned
+        timeout-minutes: 40
+        env:
+          HELM: ${{ runner.temp }}/helm/helm
+          CARGO_TARGET_DIR: ${{ runner.temp }}/commission-cargo-target
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          python3 -I -B deploy/rehearsal/commission/kind_read.py "$RUNNER_TEMP/engineering-distribution" \
+            --report "$RUNNER_TEMP/commissioned-read.json"
+      - name: Retain commissioned engineering distribution, scan summary, and public receipts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: commissioned-engineering-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/engineering-distribution.tar
+            ${{ runner.temp }}/commissioned-scans
+            ${{ runner.temp }}/backend-recovery.json
+            ${{ runner.temp }}/commissioned-read.json
+          if-no-files-found: ignore
+          retention-days: 14
+          compression-level: 1

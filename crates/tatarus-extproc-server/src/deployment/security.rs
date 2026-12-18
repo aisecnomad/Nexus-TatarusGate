@@ -143,13 +143,27 @@ fn default_kind() -> String {
 impl File {
     /// Bind only the rules the operator selected. An unrelated Registry
     /// entry may use the ordinary path, but a misspelled rule must never
-    /// silently leave its intended route or backend on that path.
+    /// silently leave its intended route or backend on that path, and every
+    /// route targeting a relationship-protected backend must carry a rule (`N6`).
     fn check_bindings(&self, registry: &Registry) -> Result<(), SecurityAdapterError> {
+        let mut configured_routes = std::collections::BTreeSet::new();
+        let mut protected_backends = std::collections::BTreeSet::new();
         for rule in &self.relationship.routes {
-            if registry.route(&rule.route).is_none() {
+            let Some(entry) = registry.route(&rule.route) else {
                 return Err(SecurityAdapterError::Refused(format!(
                     "relationship route {} is absent from the signed Registry",
                     rule.route
+                )));
+            };
+            configured_routes.insert(rule.route.clone());
+            protected_backends.insert(entry.backend.clone());
+        }
+        for entry in registry.routes() {
+            if protected_backends.contains(&entry.backend) && !configured_routes.contains(&entry.id)
+            {
+                return Err(SecurityAdapterError::Refused(format!(
+                    "route {} targets relationship-protected backend {} without a relationship rule",
+                    entry.id, entry.backend
                 )));
             }
         }
@@ -357,16 +371,16 @@ impl SecurityAdapters {
         })
     }
 
-    /// Wraps `fallback` so configured backends broker credentials.
+    /// Wraps `fallback` so configured backends broker credentials, and fails
+    /// closed when the release authority cannot be created.
     ///
     /// # Errors
-    /// Returns [`DeploymentError`] when the release authority cannot draw its
-    /// random key.
+    /// [`SecurityAdapterError::Deployment`] when the proof key cannot be drawn.
     pub fn wrap_exchange<X: ExchangeSource>(
         self,
         fallback: X,
         clock: Arc<dyn Clock>,
-    ) -> Result<ArmedExchange<X>, DeploymentError> {
+    ) -> Result<ArmedExchange<X>, SecurityAdapterError> {
         let exchange = VaultBrokerExchange::new(
             fallback,
             self.vault_broker,

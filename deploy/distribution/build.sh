@@ -41,7 +41,8 @@ for service in "${services[@]}"; do
     ln "$stage/out/bin/$service" "$stage/input/$service"
 done
 python3 -I deploy/distribution/notices.py --output "$stage/input/THIRD-PARTY-NOTICES.txt" \
-    --inventory "$stage/out/cargo-inventory.json"
+    --inventory "$stage/out/cargo-inventory.json" \
+    --cyclonedx "$stage/input/cargo.cdx.json"
 python3 -I deploy/distribution/build-packages.py --bin-dir "$stage/input" \
     --output-dir "$stage/out" --source-commit "$SOURCE_COMMIT"
 bash deploy/distribution/build-image.sh "$stage/input" "$stage/out"
@@ -52,8 +53,8 @@ tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EP
     deploy/rehearsal/commission/README.md deploy/rehearsal/commission/read_smoke.py \
     deploy/rehearsal/commission/kind_read.py \
     | gzip -n > "$stage/out/engineering-fixture-source.tar.gz"
-chart=deploy/helm/commissioned-tatarusgate
-HELM="$helm" bash deploy/helm/commissioned-tatarusgate/ci/render-check.sh
+chart=deploy/helm/tatarusgate
+HELM="$helm" bash deploy/helm/tatarusgate/ci/render-check.sh
 "$helm" package "$chart" --destination "$stage/out"
 python3 -I deploy/distribution/manifest.py "$stage/out" --binary-source "$SOURCE_COMMIT" \
     --packaging-source "$SOURCE_COMMIT"

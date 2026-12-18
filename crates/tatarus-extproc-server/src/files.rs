@@ -563,10 +563,10 @@ impl Inputs {
 
     /// Reads and checks the signed state, for a server in `trust_domain`.
     ///
-    /// The Registry's guard accepts the Registry as soon as it verifies; the
-    /// policy loader's guard and floor record accept the bundle only once the
-    /// bundle has been checked against the Registry's schema and its policy
-    /// store has been built.
+    /// Both the Registry's guard and the policy loader's guard and floor record
+    /// advance only after the working certificates, generated Cedar schema, and
+    /// policy store have all been verified, so a failed startup never advances
+    /// persisted rollback state (`N1`).
     ///
     /// # Errors
     /// Returns [`LoadError`] for the first file or check that fails.
@@ -580,7 +580,7 @@ impl Inputs {
         let policy_state = paths.state_directory.join(POLICY_VERSION_FILE);
         let mut policy =
             EngineBundleLoader::open(trust_domain.clone(), roots.clone(), &policy_state)?;
-        let trust = load_trust(&paths, roots, &registry_guard, now)?;
+        let trust = load_trust_staged(&paths, roots, &registry_guard, now)?;
         let schema = registry_schema(&trust.registry)?;
 
         let bytes = read_file(
@@ -590,10 +590,9 @@ impl Inputs {
         let envelope: Envelope =
             parse_as(&bytes, &BUNDLE_ENVELOPE_LIMITS).map_err(LoadError::BundleEnvelope)?;
         let (store, digest) = build_policy_store(&envelope, &trust, &schema, &trust_domain, now)?;
-        // Only now does the bundle reach the loader, which advances its guard
-        // and floor record: everything this server needs from the bundle is
-        // already in hand, so a refusal from here on leaves nothing half
-        // accepted that the server would run.
+        // Only now do the guards advance: everything this server needs from the
+        // Registry, working certificates and policy bundle is already in hand,
+        // so a refusal leaves nothing half accepted that the server would run.
         policy.apply_envelope(&envelope, now)?;
         if policy
             .active()
@@ -602,6 +601,7 @@ impl Inputs {
         {
             return Err(LoadError::PolicyDigest);
         }
+        trust.registry.commit(&registry_guard)?;
         Ok((
             Self {
                 paths,
@@ -617,19 +617,19 @@ impl Inputs {
         ))
     }
 
-    /// Reads the trust roots, the Registry and the working certificates
-    /// again, with the checks [`Self::open`] applies, for `SIGHUP`.
+    /// Reads and verifies the trust roots, Registry and working certificates
+    /// for `SIGHUP` without advancing the persisted Registry version guard.
     ///
-    /// The policy bundle is not read again: the running bundle stays, and a
-    /// Registry whose tools need another schema than the one it was proved
-    /// against is refused. The Registry's guard has then accepted its
-    /// version, so the next start needs a bundle signed for its tools.
+    /// Callers that run additional deployment checks (such as live working-key
+    /// refresh or security-adapter Registry binding checks) must validate the
+    /// returned [`TrustState`] and then call [`Self::commit_registry`] only
+    /// once every check has succeeded (`N1`).
     ///
     /// # Errors
     /// Returns [`LoadError`] for the first file or check that fails.
-    pub fn reload_trust(&self, now: UnixMillis) -> Result<TrustState, LoadError> {
+    pub fn reload_trust_staged(&self, now: UnixMillis) -> Result<TrustState, LoadError> {
         let roots = load_roots(&self.paths, &self.trust_domain)?;
-        let trust = load_trust(&self.paths, roots, &self.registry_guard, now)?;
+        let trust = load_trust_staged(&self.paths, roots, &self.registry_guard, now)?;
         let schema = registry_schema(&trust.registry)?;
         if schema.text() != self.policy_schema {
             return Err(LoadError::SchemaMismatch {
@@ -637,6 +637,32 @@ impl Inputs {
                 bundle_version: self.policy_version().map_or(0, |version| version.0),
             });
         }
+        Ok(trust)
+    }
+
+    /// Persists a staged [`Registry`] version in the Registry version guard.
+    ///
+    /// # Errors
+    /// Returns [`LoadError::Registry`] if the guard rejects or cannot persist
+    /// the version.
+    pub fn commit_registry(&self, registry: &Registry) -> Result<(), LoadError> {
+        registry.commit(&self.registry_guard)?;
+        Ok(())
+    }
+
+    /// Reads the trust roots, the Registry and the working certificates
+    /// again, with the checks [`Self::open`] applies, for `SIGHUP`.
+    ///
+    /// The policy bundle is not read again: the running bundle stays, and a
+    /// Registry whose tools need another schema than the one it was proved
+    /// against—or whose working-certificate set is missing or invalid—is
+    /// refused before the Registry version guard advances (`N1`).
+    ///
+    /// # Errors
+    /// Returns [`LoadError`] for the first file or check that fails.
+    pub fn reload_trust(&self, now: UnixMillis) -> Result<TrustState, LoadError> {
+        let trust = self.reload_trust_staged(now)?;
+        self.commit_registry(&trust.registry)?;
         Ok(trust)
     }
 
@@ -672,7 +698,7 @@ fn load_roots(paths: &InputPaths, trust_domain: &TrustDomain) -> Result<TrustRoo
     Ok(roots)
 }
 
-fn load_trust(
+fn load_trust_staged(
     paths: &InputPaths,
     roots: TrustRoots,
     guard: &VersionGuard,
@@ -682,7 +708,7 @@ fn load_trust(
         &paths.registry,
         u64::try_from(MAX_ENVELOPE_BYTES).unwrap_or(u64::MAX),
     )?;
-    let registry = Registry::load(&bytes, &roots, guard, now)?;
+    let registry = Registry::load_staged(&bytes, &roots, guard, now)?;
     let bytes = read_file(&paths.working_certificates, MAX_SMALL_FILE_BYTES)?;
     let working_certificates: Vec<Envelope> =
         serde_json::from_slice(&bytes).map_err(LoadError::WorkingCertificates)?;

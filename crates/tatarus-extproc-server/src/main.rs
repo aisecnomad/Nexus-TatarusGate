@@ -584,7 +584,7 @@ async fn run(args: ServeArgs) -> Result<()> {
         .context("--security-adapters")?;
         let (exchange, advisor, relationship, spool, stream) = adapters
             .wrap_exchange(exchange, parts.clock.clone())
-            .context("security adapters")?;
+            .context("--security-adapters")?;
         let deployment = Deployment::new(
             config,
             loaded.trust,
@@ -752,7 +752,7 @@ where
         async move {
             while hangup.recv().await.is_some() {
                 let result = async {
-                    let mut trust = inputs.reload_trust(clock.now())?;
+                    let mut trust = inputs.reload_trust_staged(clock.now())?;
                     if let Some(client) = &key_client {
                         trust.working_certificates = fetch_working_certificates(
                             client,
@@ -762,6 +762,8 @@ where
                         )
                         .await?;
                     }
+                    deployment.check_trust(&trust)?;
+                    inputs.commit_registry(&trust.registry)?;
                     let version = trust.registry.version();
                     let next_roots = trust.roots.clone();
                     deployment.replace_trust(trust)?;

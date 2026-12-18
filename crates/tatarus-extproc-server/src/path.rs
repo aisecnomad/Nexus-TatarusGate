@@ -716,7 +716,7 @@ fn bearer_token(headers: &[(String, Vec<u8>)]) -> Result<Option<String>, ()> {
     let mut found = headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-        .map(|(_, v)| v);
+        .map(|(_, v)| v.as_slice());
     let Some(value) = found.next() else {
         return Ok(None);
     };
@@ -907,6 +907,14 @@ mod tests {
             bearer_token(&headers(&[("authorization", "Bearer a b")])),
             Err(())
         );
+        assert_eq!(
+            bearer_token(&headers(&[
+                ("authorization", "Bearer first"),
+                ("authorization", "Bearer second"),
+            ])),
+            Err(()),
+            "duplicate authorization headers must be rejected"
+        );
     }
 
     #[test]
@@ -923,7 +931,7 @@ mod tests {
             }),
             observability_mode: true,
         };
-        let observed = observed_settings(configured, &stream);
+        let observed = observed_settings(configured.clone(), &stream);
         assert_eq!(
             observed.processing_mode.request_body_mode,
             ExtProcBodyMode::Streamed
@@ -935,6 +943,38 @@ mod tests {
         assert!(observed.observability_mode);
         assert!(!observed.inbound_authorization_stripped);
         assert!(tatarus_envoy::audit_stream_settings(&observed).is_err());
+
+        for alias in [
+            "proxy-authorization",
+            "dpop",
+            "authoriza_tion",
+            "http_authorization",
+        ] {
+            let alias_stream = StreamInput {
+                headers: headers(&[(":method", "POST"), (alias, "Bearer leaked")]),
+                body: Vec::new(),
+                protocol: None,
+                observability_mode: false,
+            };
+            let alias_observed = observed_settings(configured.clone(), &alias_stream);
+            assert!(
+                !alias_observed.inbound_authorization_stripped,
+                "surviving credential alias `{alias}` must mark inbound_authorization_stripped false"
+            );
+        }
+
+        let mut unstripped = configured;
+        unstripped.inbound_authorization_stripped = false;
+        let clean_stream = StreamInput {
+            headers: headers(&[(":method", "POST")]),
+            body: Vec::new(),
+            protocol: None,
+            observability_mode: false,
+        };
+        assert!(
+            !observed_settings(unstripped, &clean_stream).inbound_authorization_stripped,
+            "configured false inbound_authorization_stripped must never be overwritten to true"
+        );
     }
 
     #[test]

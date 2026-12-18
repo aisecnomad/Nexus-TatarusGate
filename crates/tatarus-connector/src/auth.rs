@@ -395,15 +395,23 @@ fn check_monotonic_trust(
             ),
         });
     }
-    for (ns, &next_ver) in &candidate.versions.policy_bundle_versions {
-        if let Some(&prev_ver) = loaded.versions.policy_bundle_versions.get(ns)
-            && next_ver < prev_ver
-        {
-            return Err(TrustReloadError::DecisionVersionRegression {
-                detail: format!(
-                    "policy bundle {ns} version regressed from {prev_ver} to {next_ver}"
-                ),
-            });
+    for (ns, &prev_ver) in &loaded.versions.policy_bundle_versions {
+        match candidate.versions.policy_bundle_versions.get(ns) {
+            Some(&next_ver) if next_ver >= prev_ver => {}
+            Some(&next_ver) => {
+                return Err(TrustReloadError::DecisionVersionRegression {
+                    detail: format!(
+                        "policy bundle {ns} version regressed from {prev_ver} to {next_ver}"
+                    ),
+                });
+            }
+            None => {
+                return Err(TrustReloadError::DecisionVersionRegression {
+                    detail: format!(
+                        "policy bundle {ns} (version {prev_ver}) cannot be dropped on reload"
+                    ),
+                });
+            }
         }
     }
     Ok(())
