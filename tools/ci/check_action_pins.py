@@ -83,9 +83,8 @@ FORBIDDEN_TRIGGER_RE = re.compile(
 ANCHOR_OR_ALIAS_RE = re.compile(r"""(?:^|[\s:\[,{]|-\s+)(?P<tok>[&*][A-Za-z0-9_-]+)""")
 YAML_TAG_RE = re.compile(r"""(?:^|[\s:\[,{]|-\s+)(?P<tok>!(?:![A-Za-z0-9_/-]+|<[^>]+>))""")
 EXPLICIT_KEY_RE = re.compile(r"""^\s*(?:-\s+)?\?(?:\s|$)""")
-WITH_KEY_RE = re.compile(r"""^(?P<indent>\s*)(?P<dash>-\s+)?["']?with["']?\s*:\s*(?P<rest>.*)$""")
-PERSIST_CRED_FALSE_RE = re.compile(
-    r"""^\s*["']?persist-credentials["']?\s*:\s*["']?false["']?\s*$""",
+WITH_KEY_RE = re.compile(
+    r"""^(?P<indent>\s*)(?P<dash>-\s+)?["']?with["']?\s*:\s*(?P<rest>.*)$""",
     re.IGNORECASE,
 )
 BLOCK_SCALAR_START_RE = re.compile(r":\s*[|>][+-0-9]*\s*$")
@@ -725,13 +724,13 @@ def validate_flow_permissions(
 
 def _step_has_persist_credentials_false(entries: list[tuple[str, Any, int]]) -> bool:
     """Return True only when the effective `with.persist-credentials` is strictly `false` (`R2-M8`)."""
-    with_maps = [v for k, v, _ in entries if k == "with"]
+    with_maps = [v for k, v, _ in entries if k.lower() == "with"]
     if len(with_maps) != 1:
         return False
     w = with_maps[0]
     if not (isinstance(w, tuple) and w[0] == "map"):
         return False
-    persist_vals = [wv for wk, wv, _ in w[1] if wk == "persist-credentials"]
+    persist_vals = [wv for wk, wv, _ in w[1] if wk.lower() == "persist-credentials"]
     return (
         len(persist_vals) == 1
         and isinstance(persist_vals[0], str)
@@ -769,7 +768,7 @@ def _block_step_has_persist_credentials_false(step_lines: list[str]) -> bool:
             if not (isinstance(parsed, tuple) and parsed[0] == "map"):
                 return False
             for wk, wv, _ in parsed[1]:
-                if wk == "persist-credentials":
+                if wk.lower() == "persist-credentials":
                     if not isinstance(wv, str):
                         return False
                     persist_values.append(wv.lower())
@@ -1106,8 +1105,37 @@ def _validate_repo_local_target(
 
 
 RUNS_IMAGE_RE = re.compile(
-    r"""^\s*["']?image["']?\s*:\s*(?P<quote>["']?)(?P<image>[^\s"'#]+)(?P=quote)\s*(?:#.*)?$"""
+    r"""^\s*["']?image["']?\s*:\s*(?P<quote>["']?)(?P<image>[^\s"'#]+)(?P=quote)\s*(?:#.*)?$""",
+    re.IGNORECASE,
 )
+BARE_OR_MULTILINE_IMAGE_RE = re.compile(
+    r"""^\s*["']?image["']?\s*:\s*(?:[|>][+-0-9]*\s*)?$""",
+    re.IGNORECASE,
+)
+
+
+def _check_flow_docker_images(manifest_path: Path, node: Any, errors: list[str]) -> None:
+    if not isinstance(node, tuple):
+        return
+    kind, items = node
+    if kind == "seq":
+        for elem in items:
+            _check_flow_docker_images(manifest_path, elem, errors)
+        return
+    if kind != "map":
+        return
+    for k, v, ln in items:
+        if k.lower() == "image":
+            if not isinstance(v, str) or not v:
+                errors.append(
+                    f"{manifest_path}:{ln}: local Docker action `image:` must be a single-line string"
+                )
+            elif v.lower().startswith("docker://") and not DOCKER_PIN_RE.fullmatch(v):
+                errors.append(
+                    f"{manifest_path}:{ln}: local Docker action image `{v}` is not pinned by a full @sha256:<64-hex> digest"
+                )
+        else:
+            _check_flow_docker_images(manifest_path, v, errors)
 
 
 def _check_action_manifest_docker_image(manifest_path: Path, errors: list[str]) -> None:
@@ -1117,16 +1145,59 @@ def _check_action_manifest_docker_image(manifest_path: Path, errors: list[str]) 
     except OSError:
         errors.append(f"{manifest_path}: unable to read local action manifest")
         return
-    for line_no, raw in enumerate(manifest_lines, start=1):
-        code = strip_yaml_comment(raw)
-        im = RUNS_IMAGE_RE.match(code)
-        if not im:
+    is_yaml = yaml_code_mask(manifest_lines)
+    decode_errors: list[str] = []
+    decoded_lines = [
+        scan_double_quoted_keys_and_decode(
+            manifest_path, idx + 1, strip_yaml_comment(raw), decode_errors
+        )
+        if is_yaml[idx]
+        else strip_yaml_comment(raw)
+        for idx, raw in enumerate(manifest_lines)
+    ]
+    errors.extend(decode_errors)
+
+    idx = 0
+    total = len(decoded_lines)
+    while idx < total:
+        if not is_yaml[idx]:
+            idx += 1
             continue
-        image = im.group("image")
-        if image.startswith("docker://") and not DOCKER_PIN_RE.fullmatch(image):
+        code = decoded_lines[idx]
+        line_no = idx + 1
+        masked = mask_quoted_and_expressions(code)
+        flow_start = _find_flow_start(masked)
+        if flow_start != -1:
+            extracted = extract_flow_spans(decoded_lines, is_yaml, idx, flow_start)
+            if extracted is None:
+                errors.append(
+                    f"{manifest_path}:{line_no}: unterminated flow collection in action manifest"
+                )
+                idx += 1
+                continue
+            chars, end_idx, _ = extracted
+            try:
+                ast, _ = FlowParser(chars).parse()
+            except FlowParseError as exc:
+                errors.append(f"{manifest_path}:{line_no}: malformed flow syntax in action manifest: {exc}")
+            else:
+                _check_flow_docker_images(manifest_path, ast, errors)
+            idx = end_idx + 1
+            continue
+        if BARE_OR_MULTILINE_IMAGE_RE.match(code):
             errors.append(
-                f"{manifest_path}:{line_no}: local Docker action image `{image}` is not pinned by a full @sha256:<64-hex> digest"
+                f"{manifest_path}:{line_no}: multiline or empty `image:` in local action manifest is forbidden"
             )
+            idx += 1
+            continue
+        im = RUNS_IMAGE_RE.match(code)
+        if im:
+            image = im.group("image")
+            if image.lower().startswith("docker://") and not DOCKER_PIN_RE.fullmatch(image):
+                errors.append(
+                    f"{manifest_path}:{line_no}: local Docker action image `{image}` is not pinned by a full @sha256:<64-hex> digest"
+                )
+        idx += 1
 
 
 def _find_flow_start(masked: str) -> int:
@@ -1143,13 +1214,11 @@ def _find_flow_start(masked: str) -> int:
             val = after_dash.lstrip(" \t")
             if val and val[0] in ("{", "["):
                 return lead + 1 + (len(after_dash) - len(val))
-    colon_idx = masked.find(":")
-    if colon_idx != -1:
-        after_colon = masked[colon_idx + 1 :]
-        if after_colon and after_colon[0] in (" ", "\t"):
-            val = after_colon.lstrip(" \t")
-            if val and val[0] in ("{", "["):
-                return colon_idx + 1 + (len(after_colon) - len(val))
+    m = re.search(r":[ \t]+", masked)
+    if m is not None:
+        rest = masked[m.end() :]
+        if rest and rest[0] in ("{", "["):
+            return m.end()
     return -1
 
 

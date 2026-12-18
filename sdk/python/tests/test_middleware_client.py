@@ -414,6 +414,20 @@ class JsonTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 EngineClient(path, uid, timeout)
 
+    def test_decode_rejects_noncanonical_and_oversized_numbers(self):
+        for raw_num in (
+            b"-0",
+            b"-0.0",
+            b"1e-400",
+            b"-1e-400",
+            b"1e400",
+            b"9007199254740993",
+            b"1" + b"0" * 25,
+        ):
+            with self.subTest(raw_num=raw_num):
+                with self.assertRaises(ProtocolError):
+                    decode(b'{"v":' + raw_num + b"}")
+
 
 if __name__ == "__main__":
     unittest.main()
