@@ -10,7 +10,6 @@ mod ledger;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::Deserialize;
 use tatarus_advisor_opa::{DecisionPath, OpaAdvisor, OpaConfig};
@@ -169,10 +168,18 @@ impl File {
             }
         }
         for route in &self.vault.routes {
-            if registry.backend_by_name(&route.backend).is_none() {
+            let Some(backend) = registry.backend_by_name(&route.backend) else {
                 return Err(SecurityAdapterError::Refused(format!(
                     "vault backend {} is absent from the signed Registry",
                     route.backend
+                )));
+            };
+            let vault_tenant = Namespace::parse(&self.vault.tenant)
+                .map_err(|error| SecurityAdapterError::Refused(format!("vault tenant: {error}")))?;
+            if backend.namespace != vault_tenant {
+                return Err(SecurityAdapterError::Refused(format!(
+                    "vault backend {} belongs to namespace {}, not {}",
+                    route.backend, backend.namespace, vault_tenant
                 )));
             }
         }
@@ -357,7 +364,7 @@ impl SecurityAdapters {
             relationship,
             spool,
             stream: node,
-            vault_broker: VaultBroker::new(Duration::from_millis(250)),
+            vault_broker: VaultBroker::default(),
             vault,
             vault_routes,
             tenant: file.vault.tenant,

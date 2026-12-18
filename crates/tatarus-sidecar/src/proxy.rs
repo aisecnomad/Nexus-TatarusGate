@@ -577,9 +577,16 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
                 "the name has no address".to_owned(),
             ));
         }
+        let allow_loopback = is_localhost_domain(host);
         let eligible: Vec<SocketAddr> = addresses
             .into_iter()
-            .filter(|address| internal || is_public(address.ip()))
+            .filter(|address| {
+                if internal {
+                    is_allowed_internal(address.ip(), allow_loopback)
+                } else {
+                    is_public(address.ip())
+                }
+            })
             .take(MAX_CONNECT_ATTEMPTS)
             .collect();
         if eligible.is_empty() {
@@ -828,11 +835,72 @@ async fn write_response<W: AsyncWrite + Unpin>(stream: &mut W, status: u16) -> i
     stream.flush().await
 }
 
+/// Whether `host` names the RFC 6761 `localhost` domain (`localhost` or
+/// `*.localhost`, with or without a trailing dot), the only domain for which
+/// an `internal: true` rule may connect to a loopback address.
+fn is_localhost_domain(host: &str) -> bool {
+    let trimmed = host.trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .rsplit_once('.')
+            .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("localhost"))
+}
+
+/// Whether an address is eligible when the matching rule marks the destination
+/// `internal: true`.
+///
+/// Cluster-internal private/CGNAT/ULA addresses and public addresses are
+/// allowed, and loopback is allowed only when `allow_loopback` is true
+/// (`localhost`). Cloud instance-metadata endpoints (`169.254.0.0/16`,
+/// `100.100.100.200`, `fd00:ec2::254`), link-local, unspecified, multicast,
+/// broadcast, reserved, and IPv4-embedding transition prefixes remain
+/// unconditionally refused to block DNS-rebinding SSRF.
+#[must_use]
+pub fn is_allowed_internal(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_allowed_internal_v4(v4, allow_loopback),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_allowed_internal_v4(v4, allow_loopback),
+            None => is_allowed_internal_v6(v6, allow_loopback),
+        },
+    }
+}
+
+fn is_allowed_internal_v4(ip: Ipv4Addr, allow_loopback: bool) -> bool {
+    if is_public_v4(ip) {
+        return true;
+    }
+    if ip.is_loopback() {
+        return allow_loopback;
+    }
+    if ip.is_private() {
+        return true;
+    }
+    let [a, b, c, d] = ip.octets();
+    // Shared/CGNAT space (100.64.0.0/10) is used for cluster pod CIDRs, except
+    // Alibaba Cloud's IMDS endpoint (100.100.100.200).
+    a == 100 && (b & 0xc0) == 64 && [a, b, c, d] != [100, 100, 100, 200]
+}
+
+fn is_allowed_internal_v6(ip: Ipv6Addr, allow_loopback: bool) -> bool {
+    if is_public_v6(ip) {
+        return true;
+    }
+    if ip.is_loopback() {
+        return allow_loopback;
+    }
+    let segments = ip.segments();
+    let first = segments.first().copied().unwrap_or(0);
+    // Unique-local unicast (fc00::/7), except AWS EC2 IPv6 IMDS (fd00:ec2::254).
+    (first & 0xfe00) == 0xfc00 && segments != [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+}
+
 /// Whether an address is one the proxy may connect to without the rule
 /// marking the destination internal: not loopback, not private, not
 /// link-local, not multicast, not unspecified, not a documentation or
-/// benchmarking range, and for IPv6 not unique-local. A v4-mapped v6
-/// address is judged as its v4 address.
+/// benchmarking range, and for IPv6 strictly global unicast (`2000::/3`)
+/// excluding special-purpose prefixes. A v4-mapped v6 address is judged as
+/// its v4 address.
 #[must_use]
 pub fn is_public(ip: IpAddr) -> bool {
     match ip {
@@ -845,7 +913,7 @@ pub fn is_public(ip: IpAddr) -> bool {
 }
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     !(ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_private()
@@ -862,28 +930,33 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         // Reserved (240.0.0.0/4).
         || a >= 240
         // IETF protocol assignments (192.0.0.0/24).
-        || (ip.octets()[..3] == [192, 0, 0]))
+        || [a, b, c] == [192, 0, 0]
+        // Deprecated 6to4 relay anycast (192.88.99.0/24, RFC 7526).
+        || [a, b, c] == [192, 88, 99])
 }
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
     let segments = ip.segments();
     let first = segments.first().copied().unwrap_or(0);
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        // Unique local (fc00::/7).
-        || (first & 0xfe00) == 0xfc00
-        // Link-local unicast (fe80::/10).
-        || (first & 0xffc0) == 0xfe80
-        // Documentation (2001:db8::/32).
-        || (first == 0x2001 && segments.get(1).copied().unwrap_or(0) == 0x0db8)
-        // NAT64 well-known prefix (64:ff9b::/96): it carries an IPv4 address
-        // that is not judged here, so it is refused.
-        || (first == 0x0064 && segments.get(1).copied().unwrap_or(0) == 0xff9b)
-        // 6to4 (2002::/16), which embeds an IPv4 address the same way.
+    let second = segments.get(1).copied().unwrap_or(0);
+    // Only IANA Global Unicast (2000::/3) can be public IPv6; this excludes
+    // unspecified, loopback, ::/8, 64:ff9b::/96, 100::/64, ULA (fc00::/7),
+    // link-local (fe80::/10), deprecated site-local (fec0::/10), SRv6
+    // (5f00::/16), and multicast (ff00::/8).
+    if (first & 0xe000) != 0x2000 {
+        return false;
+    }
+    !(
+        // IETF Protocol Assignments (2001::/23), including Teredo (2001::/32),
+        // Benchmarking (2001:2::/48), ORCHID (2001:10::/28), and ORCHIDv2 (2001:20::/28).
+        (first == 0x2001 && (second & 0xfe00) == 0x0000)
+        // Documentation (2001:db8::/32, RFC 3849).
+        || (first == 0x2001 && second == 0x0db8)
+        // 6to4 (2002::/16), which embeds an unscreened IPv4 address.
         || first == 0x2002
-        // IPv4-compatible and other reserved space under ::/8.
-        || first == 0)
+        // Documentation (3fff::/20, RFC 9637: 3fff:0000:: through 3fff:0fff::).
+        || (first == 0x3fff && (second & 0xf000) == 0x0000)
+    )
 }
 
 #[cfg(test)]
@@ -918,17 +991,99 @@ mod tests {
             "::ffff:10.0.0.1",
             "::ffff:127.0.0.1",
             "192.0.0.8",
+            "192.88.99.1",
             "64:ff9b::7f00:1",
             "2002:7f00:1::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "3fff::1",
+            "3fff:0fff::1",
+            "fec0::1",
+            "100::1",
+            "5f00::1",
         ];
         for text in refused {
             let ip: IpAddr = text.parse().unwrap();
             assert!(!is_public(ip), "{text} must be refused");
         }
-        let allowed = ["93.184.216.34", "8.8.8.8", "100.128.0.1", "2606:4700::1111"];
+        let allowed = [
+            "93.184.216.34",
+            "8.8.8.8",
+            "100.128.0.1",
+            "2606:4700::1111",
+            "2001:4860:4860::8888",
+            "3fff:1000::1",
+        ];
         for text in allowed {
             let ip: IpAddr = text.parse().unwrap();
             assert!(is_public(ip), "{text} must be allowed");
+        }
+    }
+
+    #[test]
+    fn internal_address_guard_blocks_imds_and_non_localhost_loopback() {
+        assert!(is_localhost_domain("localhost"));
+        assert!(is_localhost_domain("LOCALHOST."));
+        assert!(is_localhost_domain("api.localhost"));
+        assert!(!is_localhost_domain("registry.internal.example"));
+        assert!(!is_localhost_domain("notlocalhost"));
+
+        // Unconditionally refused even on `internal: true` (including `localhost`).
+        for always_refused in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "169.254.169.254",
+            "169.254.170.2",
+            "100.100.100.200",
+            "224.0.0.1",
+            "255.255.255.255",
+            "240.0.0.1",
+            "::",
+            "fe80::1",
+            "fd00:ec2::254",
+            "ff02::1",
+            "::ffff:169.254.169.254",
+            "::ffff:100.100.100.200",
+            "64:ff9b::a9fe:a9fe",
+            "2001::1",
+            "2002:a9fe:a9fe::1",
+        ] {
+            let ip: IpAddr = always_refused.parse().unwrap();
+            assert!(
+                !is_allowed_internal(ip, false) && !is_allowed_internal(ip, true),
+                "{always_refused} must be unconditionally refused"
+            );
+        }
+
+        // Loopback is allowed only when the domain is `localhost` (blocking DNS rebinding).
+        for loopback in ["127.0.0.1", "127.0.0.53", "::1", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = loopback.parse().unwrap();
+            assert!(
+                !is_allowed_internal(ip, false),
+                "{loopback} must be refused for non-localhost internal domains"
+            );
+            assert!(
+                is_allowed_internal(ip, true),
+                "{loopback} must be allowed for localhost internal rules"
+            );
+        }
+
+        // Cluster-internal private/CGNAT/ULA and public addresses are allowed on internal rules.
+        for cluster_ip in [
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "fd12::1",
+            "93.184.216.34",
+        ] {
+            let ip: IpAddr = cluster_ip.parse().unwrap();
+            assert!(
+                is_allowed_internal(ip, false),
+                "{cluster_ip} must be allowed for internal rules"
+            );
         }
     }
 

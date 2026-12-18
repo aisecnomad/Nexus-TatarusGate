@@ -103,6 +103,83 @@ fn a_rotated_signer_signs_later_receipts_with_the_new_key() {
     );
 }
 
+#[test]
+fn reopen_after_live_signer_rotation_preserves_undelivered_active_key_receipts() {
+    let ledger = Ledger::new();
+    ledger.set_down(true);
+    let node = Node::new(&ledger);
+    let (second_raw, second_enrolled) = ledger.world.enrol(
+        &node.sa_name,
+        node.stream.pod_uid.clone(),
+        T0.plus(Duration::from_secs(1)),
+    );
+    let second: Arc<dyn Signer> = Arc::new(second_raw);
+
+    {
+        let spool = node.open(32);
+        let recorder = spool.recorder();
+
+        // 1. Record 2 receipts under the initial key while ledger delivery is paused.
+        recorder.record(node.receipt(1)).unwrap();
+        recorder.record(node.receipt(2)).unwrap();
+        wait_until("initial key receipts durable in spool", || {
+            spool.status().receipts == 2
+        });
+
+        // 2. Rotate the live spool signer (`SIGHUP`) to `second` and record 2
+        //    more receipts under `second`, then crash (`drop`) leaving both
+        //    `[Segment(K_old), Segment(K_active)]` on disk.
+        ledger.clock.advance(Duration::from_secs(1));
+        recorder.rotate_signer(Arc::clone(&second)).unwrap();
+        recorder.record(node.receipt(3)).unwrap();
+        recorder.record(node.receipt(4)).unwrap();
+        wait_until("active key receipts durable in spool", || {
+            spool.status().receipts == 4
+        });
+    }
+    assert_eq!(
+        node.segments().len(),
+        2,
+        "both retired-key and active-key segments remain on disk before reopen"
+    );
+
+    // 3. Deliver K_old's 2 receipts to the ledger (simulating either a crash
+    //    between `link.deliver` and `acknowledge` or operator gap recovery of
+    //    the retired key) and register `second`'s NodeChain at the ledger.
+    let on_disk = read_spool(&node.directory, &node.stream, &spool_key(1)).unwrap();
+    ledger.set_down(false);
+    ledger.link(&node.stream).deliver(&on_disk[..2]).unwrap();
+    assert_eq!(ledger.chain_len(&node.stream), 2);
+    ledger
+        .ledger
+        .lock()
+        .unwrap()
+        .register_node_chain(second_enrolled.chain, &ledger.world.roots, ledger.now())
+        .unwrap();
+
+    // 4. Reopening under `second` must NOT report a false Backlog (all K_old
+    //    receipts are already in the ledger) and must NOT wipe `second`'s
+    //    undelivered receipts 3..=4 during retired-prefix cleanup.
+    let reopened = node
+        .try_open_with(
+            node.config(32),
+            spool_key(1),
+            Arc::clone(&second),
+            Arc::new(NoObserver),
+        )
+        .unwrap();
+    wait_until("active key receipts 3..=4 shipped after reopen", || {
+        ledger.chain_len(&node.stream) == 4
+    });
+    reopened.recorder().record(node.receipt(5)).unwrap();
+    wait_until("post-reopen receipt 5 shipped", || {
+        ledger.chain_len(&node.stream) == 5
+    });
+    let report = reopened.shutdown(PATIENCE);
+    assert!(report.flushed);
+    assert_eq!(report.receipts, 5);
+}
+
 /// `OBS-059`, `DEP-162`: with the ledger reachable, receipts are shipped as
 /// they are written and the spool stays near empty; the ledger verifies every
 /// one, in order, and records no gap.
