@@ -396,7 +396,18 @@ RUST_HEADER = [
 # The gates the rust job runs, pinned whole so no tail step can be dropped.
 RUST_GATES = [
     CHECKOUT,
-    ["      - run: rustup show active-toolchain && cargo --version"],
+    [
+        "      - name: Install the reviewed toolchain",
+        "        run: |",
+        "          set -euo pipefail",
+        '          rustup_home="$RUNNER_TEMP/rust-rustup"',
+        '          mkdir -m 700 "$rustup_home"',
+        """          printf 'RUSTUP_HOME=%s\\n' "$rustup_home" >> "$GITHUB_ENV\"""",
+        '          export RUSTUP_HOME="$rustup_home"',
+        "          rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt --no-self-update",
+        "          rustup default 1.100.0",
+        "          rustup show active-toolchain && cargo --version",
+    ],
     ["      - run: cargo fmt --all --check"],
     ["      - run: cargo clippy --workspace --all-targets --locked -- -D warnings"],
     ["      - run: cargo test --workspace --locked"],
@@ -547,6 +558,9 @@ MSRV = (
             "      - name: Check on the declared rust-version",
             "        run: |",
             "          set -euo pipefail",
+            '          rustup_home="$RUNNER_TEMP/msrv-rustup"',
+            '          mkdir -m 700 "$rustup_home"',
+            '          export RUSTUP_HOME="$rustup_home"',
             """          msrv="$(sed -n 's/^rust-version = "\\([0-9][0-9.]*\\)"$/\\1/p' Cargo.toml)\"""",
             '          if [ -z "$msrv" ]; then echo "::error::no rust-version in the root Cargo.toml"; exit 1; fi',
             '          case "$msrv" in *.*.*) ;; *) msrv="$msrv.0" ;; esac',
@@ -690,7 +704,13 @@ CONTRACTS_GATES = [
     ],
     [
         "      - name: Install the reviewed toolchain",
-        "        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update",
+        "        run: |",
+        "          set -euo pipefail",
+        '          rustup_home="$RUNNER_TEMP/contracts-rustup"',
+        '          mkdir -m 700 "$rustup_home"',
+        """          printf 'RUSTUP_HOME=%s\\n' "$rustup_home" >> "$GITHUB_ENV\"""",
+        '          export RUSTUP_HOME="$rustup_home"',
+        "          rustup toolchain install 1.100.0 --profile minimal --no-self-update",
     ],
     [
         "      - name: JCS differential fuzz (seeded, 10,000 cases)",
@@ -1148,6 +1168,29 @@ class TagRuleset(unittest.TestCase):
         for tag in ("v0.0.0", "v1.2.3", "v10.20.30"):
             self.assertTrue(release_gate.TAG_RE.fullmatch(tag), tag)
             self.assertTrue(fnmatch.fnmatchcase(f"refs/tags/{tag}", pattern), tag)
+
+    def test_all_curl_location_downloads_enforce_https_redirects(self):
+        # Every `curl` invocation following redirects (`--location` / `-L`) in
+        # workflows and shell scripts must pin both `--proto '=https'` and
+        # `--proto-redir '=https'` to prevent HTTPS-to-HTTP redirect downgrades.
+        candidates = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+        candidates += sorted((ROOT / ".github" / "workflows").glob("*.yaml"))
+        candidates += sorted((ROOT / "tools").rglob("*.sh"))
+        checked = 0
+        for path in candidates:
+            joined = re.sub(r"\\\n\s*", " ", path.read_text(encoding="utf-8"))
+            for lineno, line in enumerate(joined.splitlines(), 1):
+                stripped = line.lstrip()
+                if stripped.startswith("#"):
+                    continue
+                if not re.search(r"\bcurl\b", stripped):
+                    continue
+                if re.search(r"(?:^|\s)(?:--location(?:-trusted)?|-[A-Za-z]*L[A-Za-z]*)(?:\s|$)", stripped):
+                    checked += 1
+                    with self.subTest(file=str(path.relative_to(ROOT)), line=lineno):
+                        self.assertIn("--proto '=https'", stripped)
+                        self.assertIn("--proto-redir '=https'", stripped)
+        self.assertGreater(checked, 0, "expected at least one curl --location invocation")
 
 
 if __name__ == "__main__":
