@@ -553,6 +553,7 @@ pub fn verify_task_grant(
 /// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct TaskGrantReservation {
+    tenant_id: String,
     txn: Txn,
     amount_charged: i64,
 }
@@ -564,10 +565,13 @@ struct TrackedGrant {
     amount_used: i64,
 }
 
-/// Bounded in-memory tracker enforcing registered [`VerifiedTaskGrant`]s per `Txn`.
+/// Per-tenant bound on live task grants so one tenant cannot exhaust the global table.
+const MAX_TRACKED_GRANTS_PER_TENANT: usize = 4_096;
+
+/// Bounded in-memory tracker enforcing registered [`VerifiedTaskGrant`]s per `(tenant_id, Txn)`.
 #[derive(Debug, Default)]
 pub struct TaskGrantTracker {
-    grants: BTreeMap<Txn, TrackedGrant>,
+    grants: BTreeMap<(String, Txn), TrackedGrant>,
     require_grants: bool,
 }
 
@@ -595,9 +599,9 @@ impl TaskGrantTracker {
         self.require_grants
     }
 
-    /// Registers a [`VerifiedTaskGrant`] for its `txn`.
+    /// Registers a [`VerifiedTaskGrant`] for its `(tenant_id, txn)`.
     ///
-    /// If a grant already exists for `txn`, the replacement is accepted ONLY
+    /// If a grant already exists for `(tenant_id, txn)`, the replacement is accepted ONLY
     /// when it strictly narrows the existing grant ([`TaskGrant::can_narrow_to`])
     /// and retains previously consumed usage counters.
     ///
@@ -612,22 +616,35 @@ impl TaskGrantTracker {
         if now >= verified.grant.expires_at {
             return Err(TaskGrantError::Expired);
         }
-        let txn = verified.grant.txn.clone();
-        if let Some(existing) = self.grants.get_mut(&txn) {
+        let key = (verified.grant.tenant_id.clone(), verified.grant.txn.clone());
+        if let Some(existing) = self.grants.get_mut(&key) {
             existing.verified.grant.can_narrow_to(&verified.grant)?;
             // Preserve already-consumed calls/amount so re-registering a narrower
             // child grant cannot reset cumulative usage.
             existing.verified = Arc::new(verified);
             return Ok(());
         }
-        if self.grants.len() >= MAX_TRACKED_GRANTS {
+        let tenant_count = self
+            .grants
+            .keys()
+            .filter(|(tenant, _)| tenant == &key.0)
+            .count();
+        if tenant_count >= MAX_TRACKED_GRANTS_PER_TENANT || self.grants.len() >= MAX_TRACKED_GRANTS
+        {
             self.grants.retain(|_, g| now < g.verified.grant.expires_at);
-            if self.grants.len() >= MAX_TRACKED_GRANTS {
+            let tenant_count_after = self
+                .grants
+                .keys()
+                .filter(|(tenant, _)| tenant == &key.0)
+                .count();
+            if tenant_count_after >= MAX_TRACKED_GRANTS_PER_TENANT
+                || self.grants.len() >= MAX_TRACKED_GRANTS
+            {
                 return Err(TaskGrantError::TrackerFull);
             }
         }
         self.grants.insert(
-            txn,
+            key,
             TrackedGrant {
                 verified: Arc::new(verified),
                 calls_used: 0,
@@ -637,15 +654,36 @@ impl TaskGrantTracker {
         Ok(())
     }
 
-    /// Returns the registered grant for `txn`, if any.
+    /// Returns the registered grant for `(tenant_id, txn)`, if any.
+    #[must_use]
+    pub fn get_for_tenant(&self, tenant_id: &str, txn: &Txn) -> Option<&VerifiedTaskGrant> {
+        self.grants
+            .get(&(tenant_id.to_owned(), txn.clone()))
+            .map(|entry| entry.verified.as_ref())
+    }
+
+    /// Returns the registered grant for `txn` when uniquely present across tenants.
     #[must_use]
     pub fn get(&self, txn: &Txn) -> Option<&VerifiedTaskGrant> {
-        self.grants.get(txn).map(|entry| entry.verified.as_ref())
+        let mut matches = self
+            .grants
+            .iter()
+            .filter(|((_, entry_txn), _)| entry_txn == txn)
+            .map(|(_, entry)| entry.verified.as_ref());
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first)
     }
 
     // Preserve the evaluated grant for the audience and expiry checks at sealing.
-    pub(crate) fn for_dispatch(&self, txn: &Txn) -> Option<Arc<VerifiedTaskGrant>> {
-        let entry = self.grants.get(txn)?;
+    pub(crate) fn for_dispatch(
+        &self,
+        tenant_id: &str,
+        txn: &Txn,
+    ) -> Option<Arc<VerifiedTaskGrant>> {
+        let entry = self.grants.get(&(tenant_id.to_owned(), txn.clone()))?;
         Some(Arc::clone(&entry.verified))
     }
 
@@ -670,7 +708,8 @@ impl TaskGrantTracker {
         canonical_args: &Value,
         now: UnixMillis,
     ) -> Result<Option<TaskGrantReservation>, TaskGrantDenyReason> {
-        let Some(entry) = self.grants.get_mut(txn) else {
+        let key = (tenant_id.to_owned(), txn.clone());
+        let Some(entry) = self.grants.get_mut(&key) else {
             return if self.require_grants {
                 Err(TaskGrantDenyReason::MissingGrant)
             } else {
@@ -737,6 +776,7 @@ impl TaskGrantTracker {
         entry.calls_used = next_calls;
         entry.amount_used = entry.amount_used.saturating_add(amount_charged);
         Ok(Some(TaskGrantReservation {
+            tenant_id: tenant_id.to_owned(),
             txn: txn.clone(),
             amount_charged,
         }))
@@ -744,7 +784,10 @@ impl TaskGrantTracker {
 
     /// Releases a prior [`TaskGrantReservation`] when a later gate refuses the call.
     pub fn release(&mut self, reservation: TaskGrantReservation) {
-        if let Some(entry) = self.grants.get_mut(&reservation.txn) {
+        if let Some(entry) = self
+            .grants
+            .get_mut(&(reservation.tenant_id, reservation.txn))
+        {
             entry.calls_used = entry.calls_used.saturating_sub(1);
             entry.amount_used = entry.amount_used.saturating_sub(reservation.amount_charged);
         }
@@ -954,5 +997,73 @@ mod tests {
             max_total: 2_500,
         });
         assert!(parent.can_narrow_to(&narrower).is_ok());
+    }
+
+    #[test]
+    fn task_grant_tracker_isolates_same_txn_across_tenants() {
+        let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let mut tracker = TaskGrantTracker::new();
+        let now = UnixMillis(1_100_000);
+
+        let mut grant_a = sample_grant();
+        grant_a.tenant_id = "tenant-a".to_owned();
+        let verified_a =
+            verify_task_grant(&grant_a.sign(&key).unwrap(), &[key.public_key()], now).unwrap();
+        tracker.register(verified_a, now).unwrap();
+
+        let args = tatarus_canon::parse(
+            br#"{"order_id":"184","destination":"original_payment_method","amount_cents":1000}"#,
+            &CanonLimits::DEFAULT,
+        )
+        .unwrap();
+        let txn = grant_a.txn.clone();
+        let sub = grant_a.subject.clone();
+        let backend = BackendName::parse("payments").unwrap();
+        let tool = ToolName::parse("refund").unwrap();
+        let aud = ResourceUri::parse("https://payments.prod.example/mcp").unwrap();
+
+        // Tenant B without a grant must NOT be blocked by Tenant A's grant on the same Txn.
+        assert_eq!(
+            tracker
+                .check_and_reserve(
+                    &txn,
+                    "tenant-b",
+                    &sub,
+                    &backend,
+                    &tool,
+                    Some(&aud),
+                    &args,
+                    now
+                )
+                .unwrap(),
+            None
+        );
+
+        // Tenant B can independently register its own grant for the same Txn.
+        let mut grant_b = sample_grant();
+        grant_b.tenant_id = "tenant-b".to_owned();
+        grant_b.grant_id = "grant-b-184".to_owned();
+        let verified_b =
+            verify_task_grant(&grant_b.sign(&key).unwrap(), &[key.public_key()], now).unwrap();
+        tracker.register(verified_b, now).unwrap();
+
+        assert_eq!(
+            tracker
+                .get_for_tenant("tenant-a", &txn)
+                .unwrap()
+                .grant
+                .grant_id,
+            "grant-refund-184"
+        );
+        assert_eq!(
+            tracker
+                .get_for_tenant("tenant-b", &txn)
+                .unwrap()
+                .grant
+                .grant_id,
+            "grant-b-184"
+        );
+        assert!(tracker.for_dispatch("tenant-a", &txn).is_some());
+        assert!(tracker.for_dispatch("tenant-b", &txn).is_some());
     }
 }

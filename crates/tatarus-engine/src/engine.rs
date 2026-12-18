@@ -67,42 +67,100 @@ pub fn derive_arg_zones(
     Ok(JsonValue::Object(out))
 }
 
+fn resolve_string_zone(raw: &str, index: &ArgZoneIndex, key: &HmacKey) -> DataZone {
+    let generic = index.resolve(key, raw, ValueKind::Generic);
+    let mut worst = generic.effective_zone;
+    let generic_matched = !generic.all_seen_zones.is_empty();
+    for kind in [ValueKind::Identifier, ValueKind::Url, ValueKind::Path] {
+        let res = index.resolve(key, raw, kind);
+        if res.forced_zone3
+            || !res.all_seen_zones.is_empty()
+            || (!generic_matched && res.confusable_of_trusted_value)
+        {
+            worst = worst.combine(res.effective_zone);
+        }
+    }
+    worst
+}
+
+/// Checks whether `raw` matches any observed Zone 3 entry, confusable skeleton,
+/// or `tenant_forced_zone3` entry across all `ValueKind`s without forcing
+/// short schema keys (e.g. `"id"`) or benign numeric literals (e.g. `10`) to
+/// Zone 3 on an untainted ephemeral tree.
+fn resolve_matched_or_unmatched_zone(raw: &str, index: &ArgZoneIndex, key: &HmacKey) -> DataZone {
+    let mut worst = index.unmatched_zone();
+    let generic = index.resolve(key, raw, ValueKind::Generic);
+    let generic_matched = !generic.all_seen_zones.is_empty();
+    if generic.forced_zone3 || generic_matched || generic.confusable_of_trusted_value {
+        worst = worst.combine(generic.effective_zone);
+    }
+    for kind in [ValueKind::Identifier, ValueKind::Url, ValueKind::Path] {
+        let res = index.resolve(key, raw, kind);
+        if res.forced_zone3
+            || !res.all_seen_zones.is_empty()
+            || (!generic_matched && res.confusable_of_trusted_value)
+        {
+            worst = worst.combine(res.effective_zone);
+        }
+    }
+    worst
+}
+
 fn resolve_canon_value_zone(
     value: &tatarus_canon::Value,
     index: &ArgZoneIndex,
     key: &HmacKey,
 ) -> DataZone {
     let mut worst: Option<DataZone> = None;
-    let mut stack = vec![value];
-    while let Some(cur) = stack.pop() {
-        let z = match cur {
-            tatarus_canon::Value::String(s) => {
-                index.resolve(key, s, ValueKind::Generic).effective_zone
-            }
-            tatarus_canon::Value::Null
-            | tatarus_canon::Value::Bool(_)
-            | tatarus_canon::Value::Number(_) => index.unmatched_zone(),
-            tatarus_canon::Value::Array(items) => {
-                if items.is_empty() {
-                    index.unmatched_zone()
-                } else {
-                    stack.extend(items.iter());
-                    continue;
-                }
-            }
-            tatarus_canon::Value::Object(fields) => {
-                if fields.is_empty() {
-                    index.unmatched_zone()
-                } else {
-                    stack.extend(fields.iter().map(|(_, v)| v));
-                    continue;
-                }
-            }
-        };
+    let mut fold = |z: DataZone| {
         worst = Some(match worst {
             Some(prev) => prev.combine(z),
             None => z,
         });
+    };
+    let mut stack = vec![value];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            tatarus_canon::Value::String(s) => {
+                fold(resolve_string_zone(s, index, key));
+            }
+            tatarus_canon::Value::Null => {
+                fold(resolve_matched_or_unmatched_zone("null", index, key));
+            }
+            tatarus_canon::Value::Bool(b) => {
+                fold(resolve_matched_or_unmatched_zone(
+                    if *b { "true" } else { "false" },
+                    index,
+                    key,
+                ));
+            }
+            tatarus_canon::Value::Number(_) => {
+                let text = tatarus_canon::canonical_bytes_of(cur)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok());
+                match text {
+                    Some(s) => fold(resolve_matched_or_unmatched_zone(&s, index, key)),
+                    None => fold(DataZone::Zone3),
+                }
+            }
+            tatarus_canon::Value::Array(items) => {
+                if items.is_empty() {
+                    fold(index.unmatched_zone());
+                } else {
+                    stack.extend(items.iter());
+                }
+            }
+            tatarus_canon::Value::Object(fields) => {
+                if fields.is_empty() {
+                    fold(index.unmatched_zone());
+                } else {
+                    for (k, v) in fields {
+                        fold(resolve_matched_or_unmatched_zone(k, index, key));
+                        stack.push(v);
+                    }
+                }
+            }
+        }
     }
     worst.unwrap_or_else(|| index.unmatched_zone())
 }
@@ -701,9 +759,39 @@ impl ValidatedCall {
     }
 }
 
-/// Maximum finalized `(tenant_id, OperationId)` tombstones retained by
-/// [`DecisionEngine`] so settled/released/closed operations cannot be re-opened.
-const MAX_FINALIZED_OPERATIONS: usize = 65_536;
+/// Maximum finalized `OperationId` tombstones retained per tenant by
+/// [`DecisionEngine`] so one tenant cannot evict another tenant's replay tombstones.
+const MAX_FINALIZED_OPERATIONS_PER_TENANT: usize = 16_384;
+
+/// Maximum distinct tenants tracked in the finalized-operation tombstone map.
+const MAX_FINALIZED_TENANTS: usize = 1_024;
+
+#[derive(Debug, Default)]
+struct TenantFinalized {
+    entries: BTreeSet<(Txn, OperationId)>,
+    order: std::collections::VecDeque<(Txn, OperationId)>,
+}
+
+impl TenantFinalized {
+    fn contains(&self, tree: &Txn, operation: &OperationId) -> bool {
+        self.entries.contains(&(tree.clone(), operation.clone()))
+    }
+
+    fn insert(&mut self, tree: Txn, operation: OperationId) {
+        let key = (tree, operation);
+        if self.entries.contains(&key) {
+            return;
+        }
+        while self.entries.len() >= MAX_FINALIZED_OPERATIONS_PER_TENANT {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key.clone());
+        self.order.push_back(key);
+    }
+}
 
 /// One allowed call that has not been closed: its tenant, budget reservation,
 /// optional task-grant reservation, and the delegation tree whose in-flight
@@ -722,17 +810,16 @@ pub struct DecisionEngine {
     open_operations: BTreeMap<(String, OperationId), OpenOperation>,
     // Index only trees with open operations, isolated per `(tenant_id, Txn)`.
     open_by_tree: BTreeMap<(String, Txn), u32>,
-    // Bounded FIFO tombstones of finalized `(tenant_id, Txn, OperationId)` entries
-    // preventing replay/re-allowance of committed or rejected operations in a tree.
-    finalized_operations: BTreeSet<(String, Txn, OperationId)>,
-    finalized_order: std::collections::VecDeque<(String, Txn, OperationId)>,
+    // Per-tenant bounded FIFO tombstones of finalized `(Txn, OperationId)` entries
+    // preventing replay/re-allowance in a tree and preventing cross-tenant eviction.
+    finalized_operations: BTreeMap<String, TenantFinalized>,
     /// Whether Gate 5b consults the advisor. This is deployment configuration.
     /// [`EngineCallRequest::consult_advisor`] does not turn it on or off.
     advisor_required: bool,
     /// Fixed-threshold behaviour detector, always on (`THR-050`). Its profile is
     /// deployment configuration; a request cannot choose it.
     behaviour: BehaviourMonitor,
-    /// Explicit bounded task grants per delegation tree (`#238`, `RC-4`).
+    /// Explicit bounded task grants per `(tenant_id, Txn)` (`#238`, `RC-4`).
     task_grants: TaskGrantTracker,
     grant_counter: Option<Arc<dyn GrantCounter>>,
     record_check: Option<Arc<dyn RecordCheck>>,
@@ -747,8 +834,7 @@ impl DecisionEngine {
             budgets,
             open_operations: BTreeMap::new(),
             open_by_tree: BTreeMap::new(),
-            finalized_operations: BTreeSet::new(),
-            finalized_order: std::collections::VecDeque::new(),
+            finalized_operations: BTreeMap::new(),
             advisor_required: false,
             behaviour: BehaviourMonitor::with_default_profile(),
             task_grants: TaskGrantTracker::new(),
@@ -757,19 +843,23 @@ impl DecisionEngine {
         }
     }
 
+    fn is_finalized(&self, tenant_id: &str, tree: &Txn, operation: &OperationId) -> bool {
+        self.finalized_operations
+            .get(tenant_id)
+            .is_some_and(|bucket| bucket.contains(tree, operation))
+    }
+
     fn record_finalized(&mut self, tenant_id: String, tree: Txn, operation: OperationId) {
-        let key = (tenant_id, tree, operation);
-        if self.finalized_operations.contains(&key) {
-            return;
+        if !self.finalized_operations.contains_key(&tenant_id)
+            && self.finalized_operations.len() >= MAX_FINALIZED_TENANTS
+            && let Some(first_key) = self.finalized_operations.keys().next().cloned()
+        {
+            self.finalized_operations.remove(&first_key);
         }
-        while self.finalized_operations.len() >= MAX_FINALIZED_OPERATIONS {
-            let Some(oldest) = self.finalized_order.pop_front() else {
-                break;
-            };
-            self.finalized_operations.remove(&oldest);
-        }
-        self.finalized_operations.insert(key.clone());
-        self.finalized_order.push_back(key);
+        self.finalized_operations
+            .entry(tenant_id)
+            .or_default()
+            .insert(tree, operation);
     }
 
     /// Register an additional limit on a delegation tree (`#238`, `RC-4`).
@@ -986,7 +1076,7 @@ impl DecisionEngine {
             binding: call.binding,
             payload: req.request_payload.to_vec(),
             target: call.target,
-            dispatch_grant: self.task_grants.for_dispatch(req.txn),
+            dispatch_grant: self.task_grants.for_dispatch(req.tenant_id, req.txn),
             authority_deadline: req
                 .task_grant
                 .as_ref()
@@ -1029,15 +1119,11 @@ impl DecisionEngine {
             .ok_or(Reason::PolicyError)?;
 
         // One live reservation per `(tenant_id, OperationId)` (CCA-044), and no
-        // re-evaluation of an operation already finalized in this tree (`H7`).
+        // re-evaluation of an operation already finalized for this tenant (`H7`).
         if self
             .open_operations
             .contains_key(&(req.tenant_id.to_owned(), req.operation_id.clone()))
-            || self.finalized_operations.contains(&(
-                req.tenant_id.to_owned(),
-                req.txn.clone(),
-                req.operation_id.clone(),
-            ))
+            || self.is_finalized(req.tenant_id, req.txn, &req.operation_id)
         {
             return Err(Reason::PolicyError);
         }
@@ -1258,23 +1344,30 @@ impl DecisionEngine {
         self.behaviour.complete_for_tenant(tenant_id, tree);
     }
 
-    /// Drops every operation mapped to `reservation` and tells the behaviour detector
-    /// that each one's call has ended, so the tree's in-flight count comes back down.
+    /// Drops every operation mapped to `reservation`, records its finalized
+    /// tombstone so the `OperationId` cannot be replayed, and tells the
+    /// behaviour detector that each one's call has ended.
     fn forget_operations_of(&mut self, reservation: Reservation, release_task_grant: bool) {
-        let mut ended: Vec<(String, Txn, Option<TaskGrantReservation>)> = Vec::new();
-        self.open_operations.retain(|(tenant_id, _), open| {
+        let mut ended: Vec<(String, OperationId, Txn, Option<TaskGrantReservation>)> = Vec::new();
+        self.open_operations.retain(|(tenant_id, op_id), open| {
             if open.reservation == reservation {
-                ended.push((tenant_id.clone(), open.tree.clone(), open.task_grant.take()));
+                ended.push((
+                    tenant_id.clone(),
+                    op_id.clone(),
+                    open.tree.clone(),
+                    open.task_grant.take(),
+                ));
                 false
             } else {
                 true
             }
         });
-        for (tenant_id, tree, tg) in ended {
+        for (tenant_id, op_id, tree, tg) in ended {
             if release_task_grant && let Some(res) = tg {
                 self.task_grants.release(res);
             }
             self.end_call(&tenant_id, &tree);
+            self.record_finalized(tenant_id, tree, op_id);
         }
     }
 

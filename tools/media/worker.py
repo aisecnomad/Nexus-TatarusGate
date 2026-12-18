@@ -48,8 +48,23 @@ class Unavailable(Exception):
     """The job failed to produce complete inspection evidence."""
 
 
+PNG_ALLOWED_STATIC_CHUNKS = frozenset({
+    b"IHDR", b"PLTE", b"IDAT", b"IEND",
+    b"tRNS", b"cHRM", b"gAMA", b"sBIT", b"sRGB",
+    b"bKGD", b"hIST", b"pHYs", b"sPLT", b"tIME",
+    b"tEXt", b"zTXt", b"iTXt", b"eXIf",
+    b"cICP", b"mDCv", b"cLLi",
+})
+JPEG_ALLOWED_NON_META_MARKERS = frozenset({
+    0xC4,  # DHT
+    0xDB,  # DQT
+    0xDD,  # DRI
+}) | JPEG_SOF_MARKERS
+JPEG_POLYGLOT_MARKERS_LOWER = tuple(tag.lower() for tag in JPEG_POLYGLOT_MARKERS)
+
+
 def is_static_png(data: bytes) -> bool:
-    """Refuse PNG animation, bad chunk CRCs, zero dimensions, and ambiguous framing."""
+    """Refuse PNG animation, unknown/private chunks, bad CRCs, zero dims, and ambiguous framing."""
     if not data.startswith(PNG_SIGNATURE):
         return False
     offset = len(PNG_SIGNATURE)
@@ -62,11 +77,11 @@ def is_static_png(data: bytes) -> bool:
         if length > PNG_MAX_CHUNK:
             return False
         chunk = data[offset + 4 : offset + 8]
-        if not all((65 <= b <= 90) or (97 <= b <= 122) for b in chunk):
+        if chunk not in PNG_ALLOWED_STATIC_CHUNKS:
             return False
         end_payload = offset + 8 + length
         end_chunk = end_payload + 4
-        if end_chunk > len(data) or chunk in (b"acTL", b"fcTL", b"fdAT"):
+        if end_chunk > len(data):
             return False
         expected_crc = int.from_bytes(data[end_payload:end_chunk], "big")
         if (zlib.crc32(data[offset + 4 : end_payload]) & 0xFFFF_FFFF) != expected_crc:
@@ -112,8 +127,15 @@ def _scan_jpeg_entropy(data: bytes, offset: int) -> int:
     return -1
 
 
+def _has_jpeg_polyglot_payload(payload: bytes) -> bool:
+    if b"\xff\xd8\xff" in payload:
+        return True
+    lowered = payload.lower()
+    return any(tag in lowered for tag in JPEG_POLYGLOT_MARKERS_LOWER)
+
+
 def is_static_jpeg(data: bytes) -> bool:
-    """Refuse multi-picture JPEGs, embedded thumbnails, and trailing polyglot bytes."""
+    """Refuse multi-picture JPEGs, embedded thumbnails, unknown extensions, and trailing polyglots."""
     if len(data) < 4 or data[0:2] != b"\xff\xd8":
         return False
     offset = 2
@@ -143,22 +165,21 @@ def is_static_jpeg(data: bytes) -> bool:
         payload = data[offset + 2 : offset + seg_len]
         offset += seg_len
         if marker == 0xE0:
-            if payload.startswith(b"JFXX\x00"):
-                return False
-            if payload.startswith(b"JFIF\x00"):
-                if len(payload) != 14 or payload[12] != 0 or payload[13] != 0:
-                    return False
-        elif marker == 0xE1:
-            if b"\xff\xd8\xff" in payload or any(tag in payload for tag in JPEG_POLYGLOT_MARKERS):
+            # Only thumbnail-free JFIF APP0 is allowed; JFXX or arbitrary APP0
+            # segments could carry unscreened thumbnails or prompt payloads.
+            if (
+                not payload.startswith(b"JFIF\x00")
+                or len(payload) != 14
+                or payload[12] != 0
+                or payload[13] != 0
+            ):
                 return False
         elif marker == 0xE2:
-            if payload.startswith(b"MPF\x00") or b"\xff\xd8\xff" in payload:
+            if payload.startswith(b"MPF\x00") or _has_jpeg_polyglot_payload(payload):
                 return False
-        elif marker == 0xFE or 0xE3 <= marker <= 0xEF:
-            if b"\xff\xd8\xff" in payload:
+        elif marker == 0xFE or 0xE1 <= marker <= 0xEF:
+            if _has_jpeg_polyglot_payload(payload):
                 return False
-        elif marker == 0xDC:
-            return False
         elif marker in JPEG_SOF_MARKERS:
             if seen_sof or len(payload) < 5:
                 return False
@@ -174,6 +195,10 @@ def is_static_jpeg(data: bytes) -> bool:
             offset = _scan_jpeg_entropy(data, offset)
             if offset < 0:
                 return False
+        elif marker not in JPEG_ALLOWED_NON_META_MARKERS:
+            # Refuse DNL (0xDC), extension markers (0xF0..0xFD), and unknown
+            # JPEG segments that could carry unscreened payloads or polyglots.
+            return False
     return False
 
 
@@ -188,6 +213,8 @@ def _bounded_zlib_inflate(compressed: bytes, max_bytes: int) -> bytes:
         tail = inflater.flush(max_bytes + 1 - len(out))
     except zlib.error as err:
         raise Unavailable from err
+    if not inflater.eof or inflater.unused_data:
+        raise Unavailable
     out += tail
     if len(out) > max_bytes:
         raise Unavailable
@@ -304,14 +331,26 @@ def extract_png_metadata_text(data: bytes, max_bytes: int) -> str:
             trans_end = payload.find(b"\x00", lang_end + 1)
             if trans_end < 0:
                 raise Unavailable
+            raw_lang = payload[sep + 3 : lang_end]
+            raw_trans = payload[lang_end + 1 : trans_end]
+            if len(raw_lang) + len(raw_trans) > remaining:
+                raise Unavailable
             raw_text = payload[trans_end + 1 :]
             if comp_flag == 1:
-                raw_text = _bounded_zlib_inflate(raw_text, remaining)
+                raw_text = _bounded_zlib_inflate(
+                    raw_text, remaining - len(raw_lang) - len(raw_trans)
+                )
             try:
+                lang = raw_lang.decode("ascii")
+                translated = raw_trans.decode("utf-8")
                 body = raw_text.decode("utf-8")
             except UnicodeDecodeError as err:
                 raise Unavailable from err
-            text = f"{payload[:sep].decode('latin-1')}: {body}".strip()
+            header = payload[:sep].decode("latin-1")
+            meta_parts = [part for part in (lang, translated) if part]
+            if meta_parts:
+                header = f"{header} ({', '.join(meta_parts)})"
+            text = f"{header}: {body}".strip()
             if text:
                 used += len(text.encode("utf-8")) + 1
                 if used > max_bytes:
