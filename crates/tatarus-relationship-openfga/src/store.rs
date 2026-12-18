@@ -136,7 +136,42 @@ impl BearerToken {
             }
             #[cfg(all(
                 any(target_os = "linux", target_os = "android"),
+                any(
+                    target_arch = "aarch64",
+                    target_arch = "arm",
+                    target_arch = "m68k",
+                    target_arch = "powerpc",
+                    target_arch = "powerpc64"
+                )
+            ))]
+            {
+                // O_NOFOLLOW (0o100_000) | O_NONBLOCK (0o4000)
+                0o100_000 | 0o4000
+            }
+            #[cfg(all(
+                any(target_os = "linux", target_os = "android"),
+                any(target_arch = "sparc", target_arch = "sparc64")
+            ))]
+            {
+                // O_NOFOLLOW (0x20000) | O_NONBLOCK (0x4000)
+                0x20000 | 0x4000
+            }
+            #[cfg(all(
+                any(target_os = "linux", target_os = "android"),
+                any(target_arch = "mips", target_arch = "mips64")
+            ))]
+            {
+                // O_NOFOLLOW (0x20000) | O_NONBLOCK (0x0080)
+                0x20000 | 0x0080
+            }
+            #[cfg(all(
+                any(target_os = "linux", target_os = "android"),
                 not(any(
+                    target_arch = "aarch64",
+                    target_arch = "arm",
+                    target_arch = "m68k",
+                    target_arch = "powerpc",
+                    target_arch = "powerpc64",
                     target_arch = "sparc",
                     target_arch = "sparc64",
                     target_arch = "mips",
@@ -144,6 +179,7 @@ impl BearerToken {
                 ))
             ))]
             {
+                // O_NOFOLLOW (0o400_000) | O_NONBLOCK (0o4000)
                 0o400_000 | 0o4000
             }
             #[cfg(not(any(
@@ -156,15 +192,8 @@ impl BearerToken {
                 target_os = "dragonfly",
                 target_os = "netbsd",
                 target_os = "openbsd",
-                all(
-                    any(target_os = "linux", target_os = "android"),
-                    not(any(
-                        target_arch = "sparc",
-                        target_arch = "sparc64",
-                        target_arch = "mips",
-                        target_arch = "mips64"
-                    ))
-                )
+                target_os = "linux",
+                target_os = "android"
             )))]
             {
                 0

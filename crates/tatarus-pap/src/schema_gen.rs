@@ -507,6 +507,46 @@ fn extract_type_and_nullable(obj: &Object) -> Option<(&str, bool)> {
     }
 }
 
+fn is_null_only_branch(root: &Object, schema: &Value) -> bool {
+    let Value::Object(raw) = schema else {
+        return false;
+    };
+    let Some(obj) = resolve_local_ref(root, raw) else {
+        return false;
+    };
+    matches!(obj.get("type"), Some(Value::String(s)) if s == "null")
+}
+
+fn nullable_any_of_branch<'a>(root: &'a Object, obj: &'a Object) -> Option<&'a Value> {
+    if obj.contains_key("properties")
+        || obj.contains_key("allOf")
+        || obj.contains_key("oneOf")
+        || obj.contains_key("$ref")
+    {
+        return None;
+    }
+    let Value::Array(branches) = obj.get("anyOf")? else {
+        return None;
+    };
+    let [first, second] = branches.as_slice() else {
+        return None;
+    };
+    let first_null = is_null_only_branch(root, first);
+    let second_null = is_null_only_branch(root, second);
+    match (first_null, second_null) {
+        (true, false) => Some(second),
+        (false, true) => Some(first),
+        _ => None,
+    }
+}
+
+fn all_string_enum(obj: &Object) -> bool {
+    matches!(
+        obj.get("enum"),
+        Some(Value::Array(items)) if !items.is_empty() && items.iter().all(|v| matches!(v, Value::String(_)))
+    )
+}
+
 fn parse_property_type(
     backend: &str,
     tool: &str,
@@ -523,10 +563,18 @@ fn parse_property_type(
     let Some(obj) = resolve_local_ref(root, raw_obj) else {
         return Ok(None);
     };
-    if obj.contains_key("oneOf") || obj.contains_key("anyOf") || obj.contains_key("not") {
-        return Ok(None);
-    }
+    // Mirror `tatarus-schema/src/policy.rs`: explicit `type` is enforced on
+    // every value (other keywords only narrow it); otherwise check string-only
+    // `enum` or `anyOf: [T, {"type": "null"}]`.
     let Some((kind, nullable)) = extract_type_and_nullable(obj) else {
+        if all_string_enum(obj) {
+            return Ok(Some((CedarAttrType::String, false)));
+        }
+        if let Some(inner) = nullable_any_of_branch(root, obj) {
+            return Ok(
+                parse_property_type(backend, tool, root, inner, depth)?.map(|(ty, _)| (ty, true))
+            );
+        }
         return Ok(None);
     };
 
@@ -536,6 +584,12 @@ fn parse_property_type(
         "boolean" => CedarAttrType::Bool,
         "number" => CedarAttrType::Decimal,
         "array" => {
+            if obj
+                .get("prefixItems")
+                .is_some_and(|v| matches!(v, Value::Array(items) if !items.is_empty()))
+            {
+                return Ok(None);
+            }
             let Some(items_val) = obj.get("items") else {
                 return Ok(None);
             };

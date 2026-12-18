@@ -104,6 +104,24 @@ impl TreeCounters {
         }
     }
 
+    /// Previews what the call signature count would be without mutating
+    /// `call_signatures`, returning `u64::MAX` if inserting a new key would
+    /// exceed `max_signatures`.
+    #[must_use]
+    pub(crate) fn preview_call_signature_bounded(
+        &self,
+        signature: &Sha256Digest,
+        max_signatures: usize,
+    ) -> u64 {
+        if let Some(&count) = self.call_signatures.get(signature) {
+            return count.saturating_add(1);
+        }
+        if self.call_signatures.len() >= max_signatures.max(1) {
+            return u64::MAX;
+        }
+        1
+    }
+
     /// Records a call signature and returns how many times it has been seen,
     /// refusing to grow `call_signatures` past `max_signatures` distinct keys.
     pub(crate) fn record_call_signature_bounded(

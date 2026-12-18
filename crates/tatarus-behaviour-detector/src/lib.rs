@@ -104,7 +104,7 @@ pub fn check(
     let sig_cap = usize::try_from(profile.max_calls_per_tree)
         .unwrap_or(usize::MAX)
         .saturating_add(1);
-    let loop_count = counters.record_call_signature_bounded(&record.call_signature, sig_cap);
+    let loop_count = counters.preview_call_signature_bounded(&record.call_signature, sig_cap);
     if loop_count > profile.max_identical_calls {
         return Verdict::Deny(Anomaly {
             kind: AnomalyKind::LoopDetected,
@@ -123,6 +123,7 @@ pub fn check(
             threshold: profile.max_concurrent_calls,
         });
     }
+    let _ = counters.record_call_signature_bounded(&record.call_signature, sig_cap);
     counters.in_flight = counters.in_flight.saturating_add(1);
 
     counters.total_calls = counters.total_calls.saturating_add(1);

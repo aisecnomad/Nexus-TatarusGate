@@ -39,7 +39,6 @@ JPEG_POLYGLOT_MARKERS = (
     b"MicroVideo",
     b"Container:Directory",
 )
-ASCII_RUN_RE = re.compile(rb"[\x20-\x7e\t\r\n]{4,}")
 UTF16LE_ASCII_RUN_RE = re.compile(rb"(?:[\x20-\x7e]\x00){4,}")
 UTF16BE_ASCII_RUN_RE = re.compile(rb"(?:\x00[\x20-\x7e]){4,}")
 CHILD_ENV = {"LANG": "C.UTF-8", "OMP_THREAD_LIMIT": "1", "OPENBLAS_NUM_THREADS": "1"}
@@ -153,7 +152,10 @@ def is_static_jpeg(data: bytes) -> bool:
             if b"\xff\xd8\xff" in payload or any(tag in payload for tag in JPEG_POLYGLOT_MARKERS):
                 return False
         elif marker == 0xE2:
-            if payload.startswith(b"MPF\x00"):
+            if payload.startswith(b"MPF\x00") or b"\xff\xd8\xff" in payload:
+                return False
+        elif marker == 0xFE or 0xE3 <= marker <= 0xEF:
+            if b"\xff\xd8\xff" in payload:
                 return False
         elif marker == 0xDC:
             return False
@@ -192,38 +194,66 @@ def _bounded_zlib_inflate(compressed: bytes, max_bytes: int) -> bytes:
     return out
 
 
+_CTRL_SPLIT_RE = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
+
+
 def _extract_printable_strings(raw: bytes, max_bytes: int) -> list[str]:
     found: list[str] = []
     budget = max_bytes
     try:
         decoded = raw.decode("utf-8")
         if decoded and all(ch.isprintable() or ch in "\t\r\n" for ch in decoded):
-            encoded_len = len(decoded.encode("utf-8"))
+            stripped = decoded.strip()
+            if not stripped:
+                return []
+            encoded_len = len(stripped.encode("utf-8"))
             if encoded_len > budget:
                 raise Unavailable
-            return [decoded.strip()] if decoded.strip() else []
+            return [stripped]
     except UnicodeDecodeError:
         pass
-    for match in ASCII_RUN_RE.finditer(raw):
-        piece = match.group(0).decode("ascii").strip()
-        if piece:
-            budget -= len(piece) + 1
-            if budget < 0:
-                raise Unavailable
-            found.append(piece)
+    seen: set[str] = set()
+    for segment in _CTRL_SPLIT_RE.split(raw):
+        if len(segment) < 4:
+            continue
+        text = segment.decode("utf-8", errors="ignore")
+        buf: list[str] = []
+        for ch in text:
+            if ch.isprintable() or ch in "\t\r\n":
+                buf.append(ch)
+            else:
+                if len(buf) >= 4:
+                    piece = "".join(buf).strip()
+                    if len(piece) >= 4 and piece not in seen:
+                        budget -= len(piece.encode("utf-8")) + 1
+                        if budget < 0:
+                            raise Unavailable
+                        seen.add(piece)
+                        found.append(piece)
+                buf.clear()
+        if len(buf) >= 4:
+            piece = "".join(buf).strip()
+            if len(piece) >= 4 and piece not in seen:
+                budget -= len(piece.encode("utf-8")) + 1
+                if budget < 0:
+                    raise Unavailable
+                seen.add(piece)
+                found.append(piece)
     for match in UTF16LE_ASCII_RUN_RE.finditer(raw):
         piece = match.group(0)[0::2].decode("ascii").strip()
-        if piece:
+        if piece and piece not in seen:
             budget -= len(piece) + 1
             if budget < 0:
                 raise Unavailable
+            seen.add(piece)
             found.append(piece)
     for match in UTF16BE_ASCII_RUN_RE.finditer(raw):
         piece = match.group(0)[1::2].decode("ascii").strip()
-        if piece:
+        if piece and piece not in seen:
             budget -= len(piece) + 1
             if budget < 0:
                 raise Unavailable
+            seen.add(piece)
             found.append(piece)
     return found
 
@@ -313,7 +343,11 @@ def extract_jpeg_metadata_text(data: bytes, max_bytes: int) -> str:
             break
         if marker == 0x01:
             continue
+        if offset + 2 > size:
+            raise Unavailable
         seg_len = int.from_bytes(data[offset : offset + 2], "big")
+        if seg_len < 2 or offset + seg_len > size:
+            raise Unavailable
         payload = data[offset + 2 : offset + seg_len]
         offset += seg_len
         if marker == 0xFE or 0xE1 <= marker <= 0xEF:
@@ -483,7 +517,7 @@ class Job:
             (text,) = self.extract_frames(path, format_name)
             source_bytes = path.read_bytes() if data is None else data
             metadata_text = extract_image_metadata_text(
-                format_name, source_bytes, MAX_TEXT - self.text_bytes - 1
+                format_name, source_bytes, max(0, MAX_TEXT - self.text_bytes - 1)
             )
             if metadata_text:
                 self.reserve_text(metadata_text)

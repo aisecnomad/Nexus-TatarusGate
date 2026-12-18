@@ -695,10 +695,15 @@ impl AuditorResponse {
             max_bytes: MAX_AUDITOR_RAW_JSON_BYTES,
             ..tatarus_canon::Limits::DEFAULT
         };
-        if !matches!(
-            tatarus_canon::parse(raw_json.as_bytes(), &limits),
-            Ok(tatarus_canon::Value::Object(_))
-        ) {
+        let Ok(tatarus_canon::Value::Object(map)) =
+            tatarus_canon::parse(raw_json.as_bytes(), &limits)
+        else {
+            return Self {
+                verdict: AuditVerdict::Unsure,
+                short_reason: "malformed auditor response failed closed to unsure".to_owned(),
+            };
+        };
+        if !matches!(map.get("verdict"), Some(tatarus_canon::Value::String(_))) {
             return Self {
                 verdict: AuditVerdict::Unsure,
                 short_reason: "malformed auditor response failed closed to unsure".to_owned(),

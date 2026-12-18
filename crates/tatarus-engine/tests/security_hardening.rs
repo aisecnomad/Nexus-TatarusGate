@@ -618,7 +618,20 @@ when {
         "extra_field": 2
     });
     let out_clean = engine.evaluate_call(&req_clean, &mut NoOpAdvisor, now);
-    assert!(matches!(out_clean.decision, EngineDecision::Allow(_)));
+    match out_clean.decision {
+        EngineDecision::Allow(allowed) => {
+            assert!(
+                allowed.covers(&req_clean),
+                "EngineAllowed::covers must accept requests with projected arg_zones"
+            );
+        }
+        EngineDecision::Deny { .. }
+        | EngineDecision::Hold { .. }
+        | EngineDecision::BudgetDenied { .. }
+        | EngineDecision::Outage { .. } => {
+            panic!("expected Allow for clean omitted args")
+        }
+    }
     assert!(engine.close_operation(&op_clean, tatarus_core::Outcome::NotSent, None));
 
     // Negative: Zone 3 taint on an omitted/unprojected `extra_field` folds into `context.tree.untrusted_content` (`INV-10`).

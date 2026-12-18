@@ -147,6 +147,11 @@ fn validate_and_project_arg_zones(
             omitted_zone3 = true;
         }
     }
+    // Fail closed if a raw argument key was omitted from both the projected
+    // Cedar input and `arg_zones`: treat unclassified omitted data as Zone 3.
+    if raw_map.iter().any(|(k, _)| !zone_obj.contains_key(k)) {
+        omitted_zone3 = true;
+    }
     Some((JsonValue::Object(projected_zones), omitted_zone3))
 }
 
@@ -413,7 +418,8 @@ impl EngineAllowed {
         let ctx = &self.decision_input.context;
         self.operation() == &req.operation_id
             && self.binding.txn == *req.txn
-            && self.target == req.target
+            && validate_and_merge_target(&req.tool, &req.target)
+                .is_some_and(|merged| self.target == merged)
             && self.registry_version() == req.registry.version()
             && self.binding.registry_digest == *req.registry.digest()
             && self.payload == req.request_payload
@@ -422,8 +428,6 @@ impl EngineAllowed {
             && self.decision_input.action == req.action
             && ctx.sub == req.sub
             && ctx.scope == req.scope
-            && ctx.tree == req.tree_taint
-            && ctx.arg_zones == req.arg_zones
             && ctx.mode == req.mode
             && ctx.high_assurance == req.high_assurance
             && ctx.hops_left == req.hops_left
@@ -436,8 +440,26 @@ impl EngineAllowed {
             && tatarus_canon::parse(req.raw_arguments_json, &tatarus_canon::Limits::DEFAULT)
                 .is_ok_and(|value| {
                     payload_matches(req, &value)
-                        && project(req.schema, &value)
-                            .is_ok_and(|projected| projected.into_json() == ctx.input)
+                        && project(req.schema, &value).is_ok_and(|projected| {
+                            let projected_json = projected.into_json();
+                            projected_json == ctx.input
+                                && validate_and_project_arg_zones(
+                                    &req.arg_zones,
+                                    &value,
+                                    &projected_json,
+                                )
+                                .is_some_and(
+                                    |(cedar_arg_zones, omitted_zone3)| {
+                                        let effective_tree = if omitted_zone3 {
+                                            raise_untrusted_taint(req.tree_taint)
+                                        } else {
+                                            req.tree_taint
+                                        };
+                                        ctx.tree == effective_tree
+                                            && ctx.arg_zones == cedar_arg_zones
+                                    },
+                                )
+                        })
                 })
             && self.permit.covers(&self.decision_input)
     }
