@@ -168,13 +168,6 @@ Every request traverses an **eight-gate lifecycle**: `Authenticate → Verify To
 
 The workspace currently holds **70 Rust crates** building **11 binaries** (`51` linked into at least one binary; `19` library-only). See [Crate Status](docs/kernel/crate-status.md), [Kernel Status](docs/kernel/status.md), [Component Map](docs/traceability/coverage.md), and [Known Limits](docs/kernel/known-limits.md) to distinguish shipped binary paths from library-only code.
 
-### Recent core hardening on `main`
-
-- **Acknowledged-intent vault proof & strict sender separation:** `tatarus-extproc-server` derives vault release proofs directly from acknowledged WAL intents, separates Envoy's connector-facing client key from the processor listener certificate, and enforces TLS 1.3 across collector and exchange paths.
-- **Durable key rotation & pod binding journal:** `tatarus-tokend` serializes pod binding mutations under a journal gate with paired key rotation and authenticated sender refresh across restarts.
-- **Cross-language JCS differential fuzzing (`canon-difffuzz`):** Exact >800-digit mantissa parsing and Rust/Go/Python canonical JSON differential fuzzing wired into CI and release gates.
-- **Memory & SQL security hardening:** `tatarus-memory` hardens `SECURITY DEFINER` search paths (`pg_temp` last), indexes tombstones across reads/writes/promotions, and enforces promotion ancestry and erasure grants.
-
 ### Control plane layers
 
 | Layer | Responsibility | Key crates |
