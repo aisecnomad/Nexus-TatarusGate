@@ -404,6 +404,88 @@ class ImageScanTests(unittest.TestCase):
         cargo_fail = self.check(exceptions_path=self.root / "base-exc.json")
         self.assertIs(cargo_fail["passes"], False)
 
+    def test_envoy_exception_enforces_os_pkgs_unfixed_only_and_rejects_unknown_fields(self):
+        # 1. Envoy OS-package exception must NEVER suppress a lang-pkgs finding.
+        envoy_lang = json.loads((self.root / "envoy.json").read_text(encoding="utf-8"))
+        envoy_lang["Results"].append(
+            {
+                "Class": "lang-pkgs",
+                "Type": "gobinary",
+                "Vulnerabilities": [
+                    {
+                        "VulnerabilityID": "CVE-2026-136270",
+                        "PkgName": "libc6",
+                        "Severity": "HIGH",
+                    }
+                ],
+            }
+        )
+        self.write("envoy-lang.json", envoy_lang)
+        lang_fail = self.check(
+            envoy_scan=self.root / "envoy-lang.json",
+            envoy_values=self.values,
+            envoy_manifest_digest=ENVOY_AMD64_DIGEST,
+            exceptions_path=self.root / "exceptions.json",
+        )
+        self.assertIs(lang_fail["passes"], False)
+
+        # 2. Envoy unfixed_only=true exception passes when FixedVersion is absent
+        #    and auto-invalidates as soon as a FixedVersion appears.
+        unfixed_exc = {
+            "schema": "tatarusgate/image-scan-exceptions/v1",
+            "exceptions": [
+                {
+                    **self.exceptions["exceptions"][0],
+                    "unfixed_only": True,
+                }
+            ],
+        }
+        self.write("unfixed-exc.json", unfixed_exc)
+        ok = self.check(
+            envoy_scan=self.root / "envoy.json",
+            envoy_values=self.values,
+            envoy_manifest_digest=ENVOY_AMD64_DIGEST,
+            exceptions_path=self.root / "unfixed-exc.json",
+        )
+        self.assertIs(ok["passes"], True)
+
+        envoy_fixed = json.loads((self.root / "envoy.json").read_text(encoding="utf-8"))
+        envoy_fixed["Results"][0]["Vulnerabilities"][0]["FixedVersion"] = "2.41-12+deb13u7"
+        self.write("envoy-fixed.json", envoy_fixed)
+        fixed_fail = self.check(
+            envoy_scan=self.root / "envoy-fixed.json",
+            envoy_values=self.values,
+            envoy_manifest_digest=ENVOY_AMD64_DIGEST,
+            exceptions_path=self.root / "unfixed-exc.json",
+        )
+        self.assertIs(fixed_fail["passes"], False)
+
+        # 3. Unknown fields or distroless-base unfixed_only=False are refused.
+        for bad_entry in (
+            {**self.exceptions["exceptions"][0], "unexpected": True},
+            {**self.exceptions["exceptions"][0], "image": "distroless-base", "unfixed_only": False},
+        ):
+            self.write(
+                "bad-extra.json",
+                {"schema": "tatarusgate/image-scan-exceptions/v1", "exceptions": [bad_entry]},
+            )
+            with self.subTest(bad_entry=bad_entry), self.assertRaises(ValueError):
+                self.check(
+                    envoy_scan=self.root / "envoy.json",
+                    envoy_values=self.values,
+                    exceptions_path=self.root / "bad-extra.json",
+                )
+
+        # 4. Stdlib fallback parses real chart values.yaml and rejects duplicates.
+        self.assertEqual(
+            scan._read_envoy_pin_stdlib(f"images:\n  envoy: \"{ENVOY_PIN}\" # pinned\n"),
+            ENVOY_PIN,
+        )
+        with self.assertRaises(ValueError):
+            scan._read_envoy_pin_stdlib(
+                f"images:\n  envoy: {ENVOY_PIN}\n  envoy: {ENVOY_PIN}\n"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

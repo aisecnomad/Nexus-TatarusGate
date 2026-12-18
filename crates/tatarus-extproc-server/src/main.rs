@@ -716,9 +716,11 @@ where
     let envoy_client_reloader = envoy_client
         .as_ref()
         .map(|client| client.spawn_reloader(IDENTITY_RELOAD_INTERVAL));
+    let refresh_now = Arc::new(tokio::sync::Notify::new());
     let key_refresh = {
         let deployment = deployment.clone();
         let client = key_client.clone();
+        let refresh_now = refresh_now.clone();
         async move {
             let Some(client) = client else {
                 std::future::pending::<()>().await;
@@ -726,7 +728,10 @@ where
             };
             let mut failed = false;
             loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    () = refresh_now.notified() => {}
+                }
                 let Some(deadline) =
                     tokio::time::Instant::now().checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
                 else {
@@ -754,26 +759,51 @@ where
     let reloads = {
         let clock = clock.clone();
         let reload_journal = journal.clone();
+        let refresh_now = refresh_now.clone();
         async move {
             while hangup.recv().await.is_some() {
                 let result = async {
-                    let mut trust = inputs.reload_trust_staged(clock.now())?;
                     if let Some(client) = &key_client {
-                        trust.working_certificates = fetch_working_certificates(
+                        let mut trust = inputs.reload_trust_policy_staged(clock.now())?;
+                        deployment.check_trust(&trust)?;
+                        let version = trust.registry.version();
+                        let next_roots = trust.roots.clone();
+                        match fetch_working_certificates(
                             client,
                             &trust.roots,
                             &token_service,
                             clock.as_ref(),
                         )
-                        .await?;
+                        .await
+                        {
+                            Ok(certificates) => {
+                                trust.working_certificates = certificates;
+                                inputs.commit_registry(&trust.registry)?;
+                                deployment.replace_trust(trust)?;
+                            }
+                            Err(error) => {
+                                inputs.commit_registry(&trust.registry)?;
+                                let _ = deployment.replace_trust_retaining_verified_keys(trust)?;
+                                eprintln!(
+                                    "tatarus-extproc-server: live key refresh failed during \
+                                     SIGHUP ({error:#}); installed Registry version {version} \
+                                     retaining previously verified working certificates"
+                                );
+                                refresh_now.notify_one();
+                            }
+                        }
+                        reload_journal.replace_roots(next_roots);
+                        Ok::<_, anyhow::Error>(version)
+                    } else {
+                        let trust = inputs.reload_trust_staged(clock.now())?;
+                        deployment.check_trust(&trust)?;
+                        inputs.commit_registry(&trust.registry)?;
+                        let version = trust.registry.version();
+                        let next_roots = trust.roots.clone();
+                        deployment.replace_trust(trust)?;
+                        reload_journal.replace_roots(next_roots);
+                        Ok::<_, anyhow::Error>(version)
                     }
-                    deployment.check_trust(&trust)?;
-                    inputs.commit_registry(&trust.registry)?;
-                    let version = trust.registry.version();
-                    let next_roots = trust.roots.clone();
-                    deployment.replace_trust(trust)?;
-                    reload_journal.replace_roots(next_roots);
-                    Ok::<_, anyhow::Error>(version)
                 }
                 .await;
                 match result {

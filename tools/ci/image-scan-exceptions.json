@@ -14,6 +14,7 @@
       "cve": "CVE-2026-146838",
       "package": "libc6",
       "severity": "HIGH",
+      "unfixed_only": true,
       "expires_at": "2027-01-17T00:00:00Z",
       "justification": "Unfixed upstream Debian 13 glibc CP1255/yi_US locale MB_CUR_MAX wcrtomb/wcsrtombs overflow (GLIBC-SA-2026-0036, FixedVersion: null); non-reachable in distroless Envoy (no yi_US locale installed, no user-controlled locale/wcrtomb calls). Auto-invalidates once Debian ships a fixed libc6."
     },

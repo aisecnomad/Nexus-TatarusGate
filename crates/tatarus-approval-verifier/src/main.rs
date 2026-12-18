@@ -873,6 +873,12 @@ fn read_private(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
         path.display()
     );
     ensure!(
+        metadata.nlink() == 1,
+        "{} has {} hard links; expected a single private link",
+        path.display(),
+        metadata.nlink()
+    );
+    ensure!(
         metadata.mode() & 0o077 == 0,
         "{} is readable by group or others; make it mode 0600",
         path.display()
@@ -902,15 +908,39 @@ fn read_private(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
+        b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
+        b'A'..=b'F' => Some(byte.saturating_sub(b'A').saturating_add(10)),
+        _ => None,
+    }
+}
+
+fn decode_hex_32(hex: &str) -> Option<Zeroizing<[u8; 32]>> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    let mut iter = bytes.iter().copied();
+    for slot in out.iter_mut() {
+        let hi = hex_nibble(iter.next()?)?;
+        let lo = hex_nibble(iter.next()?)?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
 fn read_secret(path: &Path) -> Result<Secret<32>> {
     let bytes = read_private(path)?;
     if bytes.len() == 32 {
         return Secret::from_slice(&bytes).context("secret");
     }
     let text = std::str::from_utf8(&bytes).context("the secret is neither 32 bytes nor hex")?;
-    let digest = Sha256Digest::from_hex(text.trim())
+    let raw = decode_hex_32(text.trim())
         .context("the secret is neither 32 bytes nor 64 hex characters")?;
-    Ok(Secret::new(digest.as_bytes()))
+    Ok(Secret::new(&raw))
 }
 
 #[cfg(test)]

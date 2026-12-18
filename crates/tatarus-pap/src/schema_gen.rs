@@ -115,6 +115,14 @@ pub enum SchemaGenError {
         /// Property name.
         argument: String,
     },
+    /// A tool's `inputSchema` exceeds the maximum number of projected properties (`MAX_SCHEMA_PROPERTIES`).
+    #[error("tool `{backend}/{tool}` `inputSchema` exceeds maximum projected properties")]
+    SchemaTooLarge {
+        /// Backend owning the tool.
+        backend: String,
+        /// Tool name.
+        tool: String,
+    },
     /// A JSON Schema property lacks a supported `"type"` declaration.
     #[error("tool `{backend}/{tool}` argument `{argument}` has unsupported JSON Schema type")]
     UnsupportedPropertyType {
@@ -349,6 +357,8 @@ fn make_record_fields_optional(attr_type: CedarAttrType) -> CedarAttrType {
     }
 }
 
+const MAX_SCHEMA_PROPERTIES: usize = 4_096;
+
 fn extract_tool_arguments(
     backend: &str,
     tool: &ToolEntry,
@@ -374,51 +384,135 @@ fn extract_tool_arguments(
         });
     };
 
-    let Some(fields) =
-        parse_object_properties(backend, tool.name.as_str(), schema_obj, schema_obj, 0)?
+    let mut property_budget = 0usize;
+    let Some(fields) = parse_object_properties(
+        backend,
+        tool.name.as_str(),
+        schema_obj,
+        schema_obj,
+        0,
+        0,
+        true,
+        &mut property_budget,
+    )?
     else {
         return Ok(BTreeMap::new());
     };
     Ok(fields)
 }
 
-fn resolve_local_ref<'a>(root: &'a Object, mut cur: &'a Object) -> Option<&'a Object> {
-    for _ in 0..MAX_LOCAL_REF_HOPS {
-        let Some(Value::String(target)) = cur.get("$ref") else {
-            return Some(cur);
-        };
-        let (container, def_name) = if let Some(rest) = target.strip_prefix("#/$defs/") {
-            ("$defs", rest)
-        } else {
-            let rest = target.strip_prefix("#/definitions/")?;
-            ("definitions", rest)
-        };
-        if def_name.is_empty() || def_name.contains('/') {
-            return None;
-        }
-        let Some(Value::Object(defs)) = root.get(container) else {
-            return None;
-        };
-        let Some(Value::Object(next)) = defs.get(def_name) else {
-            return None;
-        };
-        cur = next;
+/// Resolves one local JSON Pointer `$ref` (`#`, `#/$defs/<name>`, or
+/// `#/definitions/<name>` with RFC 6901 §6 percent-decoding before `/` splitting),
+/// matching `tatarus-schema/src/compile.rs`.
+fn resolve_single_local_ref<'a>(root: &'a Object, target: &str) -> Option<&'a Object> {
+    let fragment = target.strip_prefix('#')?;
+    if fragment.is_empty() {
+        return Some(root);
     }
-    None
+    let decoded = percent_decode(fragment)?;
+    let pointer = decoded.strip_prefix('/')?;
+    let mut tokens = pointer.split('/');
+    let (Some(table), Some(raw_name), None) = (tokens.next(), tokens.next(), tokens.next()) else {
+        return None;
+    };
+    if table != "$defs" && table != "definitions" {
+        return None;
+    }
+    let name = unescape_pointer_token(raw_name)?;
+    let Value::Object(defs) = root.get(table)? else {
+        return None;
+    };
+    match defs.get(&name) {
+        Some(Value::Object(obj)) => Some(obj),
+        _ => None,
+    }
 }
 
+fn percent_decode(raw: &str) -> Option<String> {
+    let mut bytes = raw.as_bytes().iter().copied();
+    let mut decoded = Vec::with_capacity(raw.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let hi = hex_nibble(bytes.next()?)?;
+            let lo = hex_nibble(bytes.next()?)?;
+            decoded.push((hi << 4) | lo);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn unescape_pointer_token(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '~' {
+            match chars.next() {
+                Some('0') => out.push('~'),
+                Some('1') => out.push('/'),
+                _ => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
+        b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
+        b'A'..=b'F' => Some(byte.saturating_sub(b'A').saturating_add(10)),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_object_properties(
     backend: &str,
     tool: &str,
     root: &Object,
     schema_obj: &Object,
     depth: usize,
+    hops: usize,
+    follow_ref: bool,
+    property_budget: &mut usize,
 ) -> Result<Option<BTreeMap<String, DeclaredToolArgument>>, SchemaGenError> {
     if depth > MAX_SCHEMA_OBJECT_DEPTH {
         return Ok(None);
     }
-    let Some(resolved) = resolve_local_ref(root, schema_obj) else {
-        return Ok(None);
+    // Mirror `tatarus-schema/src/policy.rs`: explicit sibling `properties` take
+    // precedence over `$ref`; only root schemas without combinators follow `$ref`
+    // here (nested `{"type": "object", "$ref": ...}` stays opaque like `tatarus-schema`).
+    let has_combinator = schema_obj.contains_key("allOf")
+        || schema_obj.contains_key("anyOf")
+        || schema_obj.contains_key("oneOf");
+    let resolved = if schema_obj.contains_key("properties") {
+        schema_obj
+    } else if follow_ref
+        && !has_combinator
+        && let Some(Value::String(target)) = schema_obj.get("$ref")
+    {
+        if hops >= MAX_LOCAL_REF_HOPS {
+            return Ok(None);
+        }
+        let Some(next) = resolve_single_local_ref(root, target) else {
+            return Ok(None);
+        };
+        return parse_object_properties(
+            backend,
+            tool,
+            root,
+            next,
+            depth,
+            hops.saturating_add(1),
+            true,
+            property_budget,
+        );
+    } else {
+        schema_obj
     };
 
     let required_names = extract_required_set(backend, tool, resolved)?;
@@ -434,6 +528,13 @@ fn parse_object_properties(
 
     let mut out = BTreeMap::new();
     for (prop_name, prop_schema) in props_obj {
+        if *property_budget >= MAX_SCHEMA_PROPERTIES {
+            return Err(SchemaGenError::SchemaTooLarge {
+                backend: backend.to_owned(),
+                tool: tool.to_owned(),
+            });
+        }
+        *property_budget = property_budget.saturating_add(1);
         // Properties whose names are not valid Cedar identifiers or are reserved
         // (e.g. `"dry-run"`, `"context"`, `"__extn"`) are opaque to `tatarus-schema`
         // projection and omitted from Cedar's view rather than failing schema build.
@@ -441,7 +542,7 @@ fn parse_object_properties(
             continue;
         }
         let Some((attr_type, nullable)) =
-            parse_property_type(backend, tool, root, prop_schema, depth)?
+            parse_property_type(backend, tool, root, prop_schema, depth, 0, property_budget)?
         else {
             continue;
         };
@@ -507,17 +608,16 @@ fn extract_type_and_nullable(obj: &Object) -> Option<(&str, bool)> {
     }
 }
 
-fn is_null_only_branch(root: &Object, schema: &Value) -> bool {
-    let Value::Object(raw) = schema else {
+/// Mirror `tatarus-schema/src/policy.rs::is_null_only`: the null branch must be
+/// strictly `{"type": "null"}` with no `$ref` and no sibling keywords.
+fn is_null_only_branch(schema: &Value) -> bool {
+    let Value::Object(obj) = schema else {
         return false;
     };
-    let Some(obj) = resolve_local_ref(root, raw) else {
-        return false;
-    };
-    matches!(obj.get("type"), Some(Value::String(s)) if s == "null")
+    obj.len() == 1 && matches!(obj.get("type"), Some(Value::String(s)) if s == "null")
 }
 
-fn nullable_any_of_branch<'a>(root: &'a Object, obj: &'a Object) -> Option<&'a Value> {
+fn nullable_any_of_branch(obj: &Object) -> Option<&Value> {
     if obj.contains_key("properties")
         || obj.contains_key("allOf")
         || obj.contains_key("oneOf")
@@ -531,8 +631,8 @@ fn nullable_any_of_branch<'a>(root: &'a Object, obj: &'a Object) -> Option<&'a V
     let [first, second] = branches.as_slice() else {
         return None;
     };
-    let first_null = is_null_only_branch(root, first);
-    let second_null = is_null_only_branch(root, second);
+    let first_null = is_null_only_branch(first);
+    let second_null = is_null_only_branch(second);
     match (first_null, second_null) {
         (true, false) => Some(second),
         (false, true) => Some(first),
@@ -547,32 +647,105 @@ fn all_string_enum(obj: &Object) -> bool {
     )
 }
 
+/// Non-recursive scalar type classifier for array `items`, mirroring
+/// `tatarus-schema/src/policy.rs::scalar` (cannot recurse into arrays, objects, or `anyOf`).
+fn parse_scalar_type(root: &Object, schema: &Value, hops: usize) -> Option<CedarAttrType> {
+    let Value::Object(obj) = schema else {
+        return None;
+    };
+    parse_scalar_object(root, obj, hops)
+}
+
+fn parse_scalar_object(root: &Object, obj: &Object, hops: usize) -> Option<CedarAttrType> {
+    if let Some((kind, nullable)) = extract_type_and_nullable(obj) {
+        if nullable {
+            return None;
+        }
+        return match kind {
+            "string" => Some(CedarAttrType::String),
+            "integer" => Some(CedarAttrType::Long),
+            "boolean" => Some(CedarAttrType::Bool),
+            "number" => Some(CedarAttrType::Decimal),
+            _ => None,
+        };
+    }
+    if all_string_enum(obj) {
+        return Some(CedarAttrType::String);
+    }
+    if let Some(Value::String(target)) = obj.get("$ref")
+        && hops < MAX_LOCAL_REF_HOPS
+    {
+        let next = resolve_single_local_ref(root, target)?;
+        return parse_scalar_object(root, next, hops.saturating_add(1));
+    }
+    None
+}
+
 fn parse_property_type(
     backend: &str,
     tool: &str,
     root: &Object,
     prop_schema: &Value,
     depth: usize,
+    hops: usize,
+    property_budget: &mut usize,
+) -> Result<Option<(CedarAttrType, bool)>, SchemaGenError> {
+    let Value::Object(obj) = prop_schema else {
+        return Ok(None);
+    };
+    parse_property_object(backend, tool, root, obj, depth, hops, property_budget)
+}
+
+fn parse_property_object(
+    backend: &str,
+    tool: &str,
+    root: &Object,
+    obj: &Object,
+    depth: usize,
+    hops: usize,
+    property_budget: &mut usize,
 ) -> Result<Option<(CedarAttrType, bool)>, SchemaGenError> {
     if depth > MAX_SCHEMA_OBJECT_DEPTH {
         return Ok(None);
     }
-    let Value::Object(raw_obj) = prop_schema else {
-        return Ok(None);
-    };
-    let Some(obj) = resolve_local_ref(root, raw_obj) else {
-        return Ok(None);
-    };
-    // Mirror `tatarus-schema/src/policy.rs`: explicit `type` is enforced on
-    // every value (other keywords only narrow it); otherwise check string-only
-    // `enum` or `anyOf: [T, {"type": "null"}]`.
+    // Mirror `tatarus-schema/src/policy.rs::classify`:
+    // 1. Explicit `type` on the referencing object wins over `$ref`.
+    // 2. String-only `enum` wins over `$ref`.
+    // 3. `anyOf: [T, {"type": "null"}]` (counted against `hops` to block cycles).
+    // 4. Local `$ref` fallback bounded by `MAX_LOCAL_REF_HOPS`.
     let Some((kind, nullable)) = extract_type_and_nullable(obj) else {
         if all_string_enum(obj) {
             return Ok(Some((CedarAttrType::String, false)));
         }
-        if let Some(inner) = nullable_any_of_branch(root, obj) {
-            return Ok(
-                parse_property_type(backend, tool, root, inner, depth)?.map(|(ty, _)| (ty, true))
+        if let Some(inner) = nullable_any_of_branch(obj) {
+            if hops >= MAX_LOCAL_REF_HOPS {
+                return Ok(None);
+            }
+            return Ok(parse_property_type(
+                backend,
+                tool,
+                root,
+                inner,
+                depth,
+                hops.saturating_add(1),
+                property_budget,
+            )?
+            .map(|(ty, _)| (ty, true)));
+        }
+        if let Some(Value::String(target)) = obj.get("$ref")
+            && hops < MAX_LOCAL_REF_HOPS
+        {
+            let Some(next) = resolve_single_local_ref(root, target) else {
+                return Ok(None);
+            };
+            return parse_property_object(
+                backend,
+                tool,
+                root,
+                next,
+                depth,
+                hops.saturating_add(1),
+                property_budget,
             );
         }
         return Ok(None);
@@ -593,28 +766,25 @@ fn parse_property_type(
             let Some(items_val) = obj.get("items") else {
                 return Ok(None);
             };
-            let Some((item_type, item_nullable)) =
-                parse_property_type(backend, tool, root, items_val, depth)?
-            else {
+            let Some(item_type) = parse_scalar_type(root, items_val, 0) else {
                 return Ok(None);
             };
-            if item_nullable {
-                return Ok(None);
-            }
-            match item_type {
-                CedarAttrType::String
-                | CedarAttrType::Long
-                | CedarAttrType::Bool
-                | CedarAttrType::Decimal => CedarAttrType::Set(Box::new(item_type)),
-                CedarAttrType::Set(_) | CedarAttrType::Record(_) => return Ok(None),
-            }
+            CedarAttrType::Set(Box::new(item_type))
         }
         "object" => {
             if depth >= MAX_SCHEMA_OBJECT_DEPTH {
                 return Ok(None);
             }
-            let Some(fields) =
-                parse_object_properties(backend, tool, root, obj, depth.saturating_add(1))?
+            let Some(fields) = parse_object_properties(
+                backend,
+                tool,
+                root,
+                obj,
+                depth.saturating_add(1),
+                0,
+                false,
+                property_budget,
+            )?
             else {
                 return Ok(None);
             };
@@ -694,7 +864,7 @@ fn is_valid_cedar_identifier(name: &str) -> bool {
     let Some(first) = bytes.next() else {
         return false;
     };
-    if name.len() > 128 || name.starts_with("__") || CEDAR_RESERVED_IDENTIFIERS.contains(&name) {
+    if name.starts_with("__") || CEDAR_RESERVED_IDENTIFIERS.contains(&name) {
         return false;
     }
     (first.is_ascii_alphabetic() || first == b'_')
@@ -772,9 +942,19 @@ mod tests {
         let Value::Object(schema_obj) = &raw_schema else {
             panic!("expected object");
         };
-        let args = parse_object_properties("orders", "create_order", schema_obj, schema_obj, 0)
-            .unwrap()
-            .unwrap();
+        let mut budget = 0usize;
+        let args = parse_object_properties(
+            "orders",
+            "create_order",
+            schema_obj,
+            schema_obj,
+            0,
+            0,
+            true,
+            &mut budget,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             args.get("order_id"),
             Some(&DeclaredToolArgument {
@@ -822,5 +1002,92 @@ mod tests {
         let rendered = render_record_fields(&args);
         let schema_text = BASE_SCHEMA.replace("input: {},", &format!("input: {rendered},"));
         assert!(PolicySchema::parse(&schema_text).is_ok());
+    }
+
+    #[test]
+    fn schema_gen_stops_cyclic_refs_exponential_dags_and_matches_tatarus_schema_semantics() {
+        // 1. Cyclic array `$ref` and cyclic `anyOf` + `$ref` must terminate without stack overflow.
+        let cyclic_raw = tatarus_canon::parse(
+            br##"{
+                "type": "object",
+                "$defs": {
+                    "RecArr": { "type": "array", "items": { "$ref": "#/$defs/RecArr" } },
+                    "RecAny": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/RecAny" }] },
+                    "NullDef": { "type": "null" },
+                    "Base": { "type": "object", "properties": { "from_base": { "type": "string" } } },
+                    "slash/key~name": { "type": "integer" }
+                },
+                "properties": {
+                    "rec_arr": { "$ref": "#/$defs/RecArr" },
+                    "rec_any": { "$ref": "#/$defs/RecAny" },
+                    "ref_null_anyof": { "anyOf": [{ "$ref": "#/$defs/NullDef" }, { "type": "string" }] },
+                    "dirty_null_anyof": { "anyOf": [{ "type": "null", "const": "x" }, { "type": "string" }] },
+                    "sibling_wins": { "$ref": "#/$defs/Base", "type": "object", "properties": { "amount": { "type": "integer" } } },
+                    "typed_object_ref": { "type": "object", "$ref": "#/$defs/Base" },
+                    "non_defs_ptr": { "$ref": "#/properties/escaped_ptr" },
+                    "escaped_ptr": { "$ref": "#/$defs/slash~1key~0name" }
+                }
+            }"##,
+            &tatarus_canon::Limits::DEFAULT,
+        )
+        .unwrap();
+        let Value::Object(cyclic_obj) = &cyclic_raw else {
+            panic!("expected object");
+        };
+        let mut budget = 0usize;
+        let args =
+            parse_object_properties("b", "t", cyclic_obj, cyclic_obj, 0, 0, true, &mut budget)
+                .unwrap()
+                .unwrap();
+        assert!(!args.contains_key("rec_arr"));
+        assert!(!args.contains_key("rec_any"));
+        // Strict null-only branch matching tatarus-schema: `$ref` or sibling keywords make it opaque.
+        assert!(!args.contains_key("ref_null_anyof"));
+        assert!(!args.contains_key("dirty_null_anyof"));
+        // Sibling `properties` win over `$ref`, matching tatarus-schema.
+        let Some(DeclaredToolArgument {
+            attr_type: CedarAttrType::Record(sib),
+            ..
+        }) = args.get("sibling_wins")
+        else {
+            panic!("expected sibling_wins record");
+        };
+        assert!(sib.contains_key("amount"));
+        assert!(!sib.contains_key("from_base"));
+        // `{"type": "object", "$ref": ...}` without sibling `properties` stays opaque, and
+        // pointers outside `#/$defs`/`#/definitions` are not resolved (matching tatarus-schema).
+        assert!(!args.contains_key("typed_object_ref"));
+        assert!(!args.contains_key("non_defs_ptr"));
+        // RFC 6901 `~1`/`~0` JSON Pointer resolves cleanly.
+        assert_eq!(
+            args.get("escaped_ptr").map(|d| &d.attr_type),
+            Some(&CedarAttrType::Long)
+        );
+
+        // 2. Exponential `$ref` DAG must fail closed with `SchemaTooLarge` without OOM.
+        let mut dag_props = String::new();
+        for i in 0..40 {
+            if i > 0 {
+                dag_props.push(',');
+            }
+            dag_props.push_str(&format!(r##""p{i}":{{"$ref":"#/$defs/Node"}}"##));
+        }
+        let dag_json = format!(
+            r##"{{"type":"object","$defs":{{"Node":{{"type":"object","properties":{{{dag_props}}}}}}},"properties":{{"root":{{"$ref":"#/$defs/Node"}}}}}}"##
+        );
+        let dag_raw =
+            tatarus_canon::parse(dag_json.as_bytes(), &tatarus_canon::Limits::DEFAULT).unwrap();
+        let Value::Object(dag_obj) = &dag_raw else {
+            panic!("expected object");
+        };
+        let mut dag_budget = 0usize;
+        let err =
+            parse_object_properties("b", "dag", dag_obj, dag_obj, 0, 0, true, &mut dag_budget)
+                .expect_err("exponential $ref DAG must fail closed with SchemaTooLarge");
+        assert!(
+            matches!(err, SchemaGenError::SchemaTooLarge { .. }),
+            "{err:?}"
+        );
+        assert!(dag_budget <= MAX_SCHEMA_PROPERTIES);
     }
 }

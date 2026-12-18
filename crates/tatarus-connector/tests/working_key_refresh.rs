@@ -392,4 +392,18 @@ async fn try_replace_trust_rejects_version_rollback_and_accepts_monotonic_advanc
         auth.try_replace_trust_retaining_verified_keys(regressed_policy, &world.token_service, T0),
         Err(tatarus_connector::TrustReloadError::DecisionVersionRegression { .. })
     ));
+
+    // Same-version differing-content roots (version equivocation) must fail closed (`R2-L4`).
+    let other_world = World::new();
+    let other_service = other_world.token_service();
+    let mut equivocating = other_world.trust(&other_service);
+    equivocating.versions.registry_version = 2;
+    equivocating
+        .versions
+        .policy_bundle_versions
+        .insert(tatarus_core::Namespace::parse("platform").unwrap(), 3);
+    assert!(matches!(
+        auth.try_replace_trust(equivocating),
+        Err(tatarus_connector::TrustReloadError::RootsEquivocation { .. })
+    ));
 }

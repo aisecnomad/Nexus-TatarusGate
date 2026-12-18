@@ -172,7 +172,12 @@ impl PaymentConfirmation {
     pub(crate) fn accepts(&self, verified: &VerifiedAssertion) -> bool {
         self.credentials
             .get(verified.credential_id())
-            .is_some_and(|(person, key)| person == verified.person() && key == verified.key_id())
+            .is_some_and(|(person, key)| {
+                person
+                    .as_str()
+                    .eq_ignore_ascii_case(verified.person().as_str())
+                    && key == verified.key_id()
+            })
     }
 
     pub(crate) fn binding(&self) -> Sha256Digest {
@@ -241,7 +246,12 @@ impl PaymentConfirmation {
         let (approver, credential) = registry
             .approver_by_credential_id(&id)
             .ok_or(AssertionError::UnknownCredential)?;
-        if &approver.person != person || credential.public_key.key_id() != *key {
+        if !approver
+            .person
+            .as_str()
+            .eq_ignore_ascii_case(person.as_str())
+            || credential.public_key.key_id() != *key
+        {
             return Err(AssertionError::UnknownCredential);
         }
         verify_bound(
