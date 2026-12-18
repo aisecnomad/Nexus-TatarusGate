@@ -103,7 +103,68 @@ fn split_pair<'a>(spec: &'a str, flag: &str) -> Result<(&'a str, &'a str)> {
     Ok((left, right))
 }
 
+/// Rejects `..` path components and verifies every existing ancestor component
+/// of `path` is a real directory (not a symlink), creating missing directory
+/// components along the way (`R2-M7`).
+fn create_parents_no_symlink_ancestors(path: &Path) -> Result<()> {
+    use std::path::Component;
+
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                bail!("destination path {} must not contain '..'", path.display());
+            }
+            Component::CurDir => continue,
+            Component::RootDir | Component::Prefix(_) => {
+                prefix.push(component.as_os_str());
+                continue;
+            }
+            Component::Normal(part) => {
+                prefix.push(part);
+                match fs::symlink_metadata(&prefix) {
+                    Ok(meta) => {
+                        ensure!(
+                            !meta.file_type().is_symlink() && meta.is_dir(),
+                            "ancestor {} of {} is not a real directory",
+                            prefix.display(),
+                            path.display()
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        DirBuilder::new()
+                            .mode(0o700)
+                            .create(&prefix)
+                            .with_context(|| {
+                                format!("create ancestor directory {}", prefix.display())
+                            })?;
+                    }
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("inspect ancestor {}", prefix.display()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_parent_dir_component(path: &Path) -> Result<()> {
+    use std::path::Component;
+    ensure!(
+        !path.components().any(|c| matches!(c, Component::ParentDir)),
+        "destination path {} must not contain '..'",
+        path.display()
+    );
+    Ok(())
+}
+
 fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
+    ensure_no_parent_dir_component(path)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_parents_no_symlink_ancestors(parent)?;
+    }
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure!(
@@ -113,9 +174,6 @@ fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
             );
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                create_parents_no_leaf_symlink(parent)?;
-            }
             DirBuilder::new()
                 .mode(mode)
                 .create(path)
@@ -138,32 +196,13 @@ fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
-fn create_parents_no_leaf_symlink(path: &Path) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        ensure!(
-            !meta.file_type().is_symlink() && meta.is_dir(),
-            "parent {} is not a real directory",
-            path.display()
-        );
-        return Ok(());
-    }
-    fs::create_dir_all(path)
-        .with_context(|| format!("create parent directories for {}", path.display()))?;
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        !meta.file_type().is_symlink() && meta.is_dir(),
-        "parent {} is not a real directory",
-        path.display()
-    );
-    Ok(())
-}
-
 /// Checks every ancestor of `destination` BEFORE removing any existing
-/// directory so a symlinked parent can never cause `remove_dir_all` to delete
-/// files outside the staging mount (Low #10).
+/// directory so a symlinked parent or grandparent can never cause
+/// `remove_dir_all` to delete files outside the staging mount (Low #10, `R2-M7`).
 fn reset_private_dir(destination: &Path) -> Result<()> {
+    ensure_no_parent_dir_component(destination)?;
     if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
-        create_parents_no_leaf_symlink(parent)?;
+        create_parents_no_symlink_ancestors(parent)?;
     }
     match fs::symlink_metadata(destination) {
         Ok(meta) => {
@@ -265,6 +304,7 @@ fn stage_directory(source: &Path, destination: &Path) -> Result<()> {
 }
 
 fn stage_single_file(source: &Path, destination: &Path) -> Result<()> {
+    ensure_no_parent_dir_component(destination)?;
     let source_parent = source
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -279,16 +319,14 @@ fn stage_single_file(source: &Path, destination: &Path) -> Result<()> {
         source.display(),
         source_parent.display()
     );
-    let meta = fs::symlink_metadata(&resolved)?;
-    ensure!(
-        meta.is_file(),
-        "expected regular file at {}",
-        resolved.display()
-    );
+    // Read and validate source bytes BEFORE touching any existing destination (`R2-L5`).
+    let bytes = read_regular_bounded(&resolved)?;
 
-    if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
-        ensure_dir_mode(parent, 0o700)?;
-    }
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("destination file path must have a parent directory")?;
+    ensure_dir_mode(parent, 0o700)?;
     match fs::symlink_metadata(destination) {
         Ok(existing) => {
             ensure!(
@@ -296,8 +334,6 @@ fn stage_single_file(source: &Path, destination: &Path) -> Result<()> {
                 "destination {} is not a regular file",
                 destination.display()
             );
-            fs::remove_file(destination)
-                .with_context(|| format!("replace staged file {}", destination.display()))?;
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
@@ -305,15 +341,41 @@ fn stage_single_file(source: &Path, destination: &Path) -> Result<()> {
                 .with_context(|| format!("inspect destination {}", destination.display()));
         }
     }
-    copy_readonly_0400(&resolved, destination)
+
+    let file_name = destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("destination file path must name a UTF-8 file")?;
+    let temp = parent.join(format!(".{file_name}.stage.{}", std::process::id()));
+    drop(fs::remove_file(&temp));
+    write_readonly_0400(&temp, &bytes)?;
+    if let Err(err) = fs::rename(&temp, destination) {
+        drop(fs::remove_file(&temp));
+        return Err(err).with_context(|| format!("atomically install {}", destination.display()));
+    }
+    sync_dir(parent)?;
+    Ok(())
 }
 
-fn copy_readonly_0400(source: &Path, destination: &Path) -> Result<()> {
-    let reader =
-        File::open(source).with_context(|| format!("open staged input {}", source.display()))?;
+fn read_regular_bounded(source: &Path) -> Result<Vec<u8>> {
+    let fd = rustix::fs::open(
+        source,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("open staged input {}", source.display()))?;
+    let reader = File::from(fd);
+    let meta = reader
+        .metadata()
+        .with_context(|| format!("stat staged input {}", source.display()))?;
+    ensure!(
+        meta.is_file(),
+        "expected regular file at {}, found non-regular entry",
+        source.display()
+    );
     let mut bytes = Vec::new();
     reader
-        .take(MAX_STAGED_FILE_BYTES + 1)
+        .take(MAX_STAGED_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
         .with_context(|| format!("read staged input {}", source.display()))?;
     ensure!(
@@ -322,7 +384,10 @@ fn copy_readonly_0400(source: &Path, destination: &Path) -> Result<()> {
         source.display(),
         MAX_STAGED_FILE_BYTES
     );
+    Ok(bytes)
+}
 
+fn write_readonly_0400(destination: &Path, bytes: &[u8]) -> Result<()> {
     let fd = rustix::fs::open(
         destination,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -331,11 +396,16 @@ fn copy_readonly_0400(source: &Path, destination: &Path) -> Result<()> {
     .with_context(|| format!("create {}", destination.display()))?;
     let mut writer = File::from(fd);
     writer
-        .write_all(&bytes)
+        .write_all(bytes)
         .with_context(|| format!("write {}", destination.display()))?;
     writer.set_permissions(Permissions::from_mode(0o400))?;
     writer.sync_all()?;
     Ok(())
+}
+
+fn copy_readonly_0400(source: &Path, destination: &Path) -> Result<()> {
+    let bytes = read_regular_bounded(source)?;
+    write_readonly_0400(destination, &bytes)
 }
 
 fn bootstrap_journal_once(target: &Path, not_after: UnixMillis, now: UnixMillis) -> Result<()> {
@@ -518,5 +588,34 @@ mod tests {
         let regular = tmp.path().join("not-a-socket");
         fs::write(&regular, b"").unwrap();
         assert!(check_socket(&regular).is_err());
+    }
+
+    #[test]
+    fn grandparent_symlink_parentdir_and_atomic_single_file_staging_are_hardened() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a"), b"ok").unwrap();
+
+        // 1. Symlinked grandparent must be rejected before deleting target (`R2-M7`).
+        let victim_root = tmp.path().join("victim-root");
+        let victim_dir = victim_root.join("mid/identity");
+        fs::create_dir_all(&victim_dir).unwrap();
+        fs::write(victim_dir.join("keep"), b"precious").unwrap();
+        let link_grandparent = tmp.path().join("link-gp");
+        symlink(&victim_root, &link_grandparent).unwrap();
+        assert!(stage_directory(&src, &link_grandparent.join("mid/identity")).is_err());
+        assert!(victim_dir.join("keep").is_file());
+
+        // 2. Destination containing `..` must be rejected (`R2-M7`).
+        let dotdot = tmp.path().join("work/../escape");
+        assert!(stage_directory(&src, &dotdot).is_err());
+
+        // 3. stage_single_file preserves existing destination when source is missing (`R2-L5`).
+        let dst_file = tmp.path().join("single/token");
+        stage_single_file(&src.join("a"), &dst_file).unwrap();
+        assert_eq!(fs::read(&dst_file).unwrap(), b"ok");
+        assert!(stage_single_file(&src.join("missing"), &dst_file).is_err());
+        assert_eq!(fs::read(&dst_file).unwrap(), b"ok");
     }
 }

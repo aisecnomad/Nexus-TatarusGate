@@ -1232,6 +1232,7 @@ impl EnrolledKeyEntry {
 #[derive(Debug, Clone)]
 struct VerifiedStoredReceipt {
     writer: tatarus_wal::Writer,
+    signer_key_id: KeyId,
     payload: ReceiptEnvelopePayload,
     canonical_payload_bytes: Vec<u8>,
     link_hash: Sha256Digest,
@@ -1578,11 +1579,10 @@ impl AuditLedger {
 
         if matches!(mode, KeyUsageMode::HistoricalStream { .. })
             && let Some(last) = state.receipts.last()
-            && let (Some(prev_kid), Some(curr_kid)) = (last.writer.key_id(), parsed.writer.key_id())
-            && prev_kid != curr_kid
+            && last.signer_key_id != parsed.signer_key_id
             && let (Some(prev_entry), Some(curr_entry)) = (
-                state.chains_by_kid.get(prev_kid),
-                state.chains_by_kid.get(curr_kid),
+                state.chains_by_kid.get(&last.signer_key_id),
+                state.chains_by_kid.get(&parsed.signer_key_id),
             )
             && curr_entry
                 .retired_at
@@ -1766,7 +1766,7 @@ impl AuditLedger {
                         CertificateError::IssuedInFuture,
                     ));
                 }
-                untrusted_payload.body.timestamp.min(now)
+                untrusted_payload.body.timestamp
             }
         };
 
@@ -1790,7 +1790,9 @@ impl AuditLedger {
             return Err(LedgerError::NonCanonicalPayload);
         }
 
-        if !entry.is_valid_at(untrusted_payload.body.timestamp) {
+        if !entry.is_valid_at(untrusted_payload.body.timestamp)
+            || !certified.is_valid_at(untrusted_payload.body.timestamp)
+        {
             return Err(LedgerError::InvalidSignature(
                 "receipt timestamp is outside key active validity window".to_owned(),
             ));
@@ -1807,6 +1809,7 @@ impl AuditLedger {
         let link_hash = sha256(&reencoded);
         Ok(VerifiedStoredReceipt {
             writer: tatarus_wal::Writer::of_certified(&certified),
+            signer_key_id: expected_kid,
             payload: untrusted_payload,
             canonical_payload_bytes: reencoded,
             link_hash,

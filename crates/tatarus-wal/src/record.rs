@@ -426,10 +426,10 @@ impl WalRecord {
     ///
     /// Stored records outlive the short-lived working certificates that signed
     /// them, so the chain is verified against `roots` at the statement's signed
-    /// timestamp (clamped to `as_of` within a 60-second clock-skew allowance,
-    /// refusing statements dated further in the future). The DSSE signature
-    /// over that exact payload and `key.is_valid_at(statement.time())` are then
-    /// verified, binding the timestamp cryptographically.
+    /// timestamp (refusing statements dated more than 60 seconds ahead of
+    /// `as_of`). The DSSE signature over that exact payload and
+    /// `key.is_valid_at(statement.time())` are then verified, binding the
+    /// timestamp cryptographically.
     ///
     /// # Errors
     /// Returns [`RecordError::Chain`] if the statement timestamp is more than
