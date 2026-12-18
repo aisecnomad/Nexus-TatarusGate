@@ -217,6 +217,15 @@ def recover_anchor_if_forward(db_path, key, *, anchor_path=None):
                 raise ValueError("active route differs from signed external anchor")
             if count <= prev["seq"]:
                 raise ValueError("evidence database differs from signed external anchor")
+            if current["revoked_digest"] != prev["revoked_digest"]:
+                new_rows = conn.execute(
+                    "SELECT body FROM receipt WHERE seq > ?", (prev["seq"],)
+                ).fetchall()
+                has_new_local_revocation = any(
+                    parse(r[0]).get("reason") == "local_revocation" for r in new_rows
+                )
+                if not has_new_local_revocation:
+                    raise ValueError("revoked set differs from signed external anchor")
             write_anchor(target, key, current)
             return count, head
 

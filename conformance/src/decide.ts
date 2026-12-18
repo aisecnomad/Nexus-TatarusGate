@@ -300,8 +300,16 @@ function hasMalformedReceiptFields(call: Call): boolean {
   return false;
 }
 
-function hasMalformedArgValue(value: unknown, depth: number, seen: Set<object>): boolean {
-  if (depth > 32) return true;
+const MAX_ARG_NODES = 200_000;
+
+function hasMalformedArgValue(
+  value: unknown,
+  depth: number,
+  seen: Set<object>,
+  budget: { remaining: number },
+): boolean {
+  if (depth > 32 || budget.remaining <= 0) return true;
+  budget.remaining -= 1;
   if (value === null || typeof value === "boolean") return false;
   if (typeof value === "number") return !isSafeCanonicalInt(value);
   if (typeof value === "string") return !value.isWellFormed();
@@ -311,18 +319,19 @@ function hasMalformedArgValue(value: unknown, depth: number, seen: Set<object>):
   try {
     if (Array.isArray(value)) {
       for (let i = 0; i < value.length; i += 1) {
-        if (!Object.hasOwn(value, i)) return true;
-        if (hasMalformedArgValue(value[i], depth + 1, seen)) return true;
+        const desc = Object.getOwnPropertyDescriptor(value, i);
+        if (!desc || !Object.hasOwn(desc, "value")) return true;
+        if (hasMalformedArgValue(desc.value, depth + 1, seen, budget)) return true;
       }
       return false;
     }
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) return true;
     for (const key of Object.keys(value)) {
-      if (!key.isWellFormed()) return true;
+      if (!key.isWellFormed() || key === "$serde_json::private::Number") return true;
       const desc = Object.getOwnPropertyDescriptor(value, key);
       if (!desc || !Object.hasOwn(desc, "value")) return true;
-      if (hasMalformedArgValue(desc.value, depth + 1, seen)) return true;
+      if (hasMalformedArgValue(desc.value, depth + 1, seen, budget)) return true;
     }
     return false;
   } finally {
@@ -332,7 +341,7 @@ function hasMalformedArgValue(value: unknown, depth: number, seen: Set<object>):
 
 function hasMalformedArguments(args: unknown): boolean {
   if (typeof args !== "object" || args === null || Array.isArray(args)) return true;
-  return hasMalformedArgValue(args, 0, new Set());
+  return hasMalformedArgValue(args, 0, new Set(), { remaining: MAX_ARG_NODES });
 }
 
 function criticalInspection(call: Call): boolean {

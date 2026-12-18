@@ -97,6 +97,8 @@ def _validate(value: Any, *, max_depth: int = MAX_DEPTH) -> None:
         elif kind is float:
             if not math.isfinite(current):
                 raise ProtocolError("non_finite_json")
+            if current == 0.0 and math.copysign(1.0, current) < 0:
+                raise ProtocolError("json_negative_zero")
             if 2**53 <= abs(current) < 1e21:
                 raise ProtocolError("json_number_precision")
         elif kind is int:
