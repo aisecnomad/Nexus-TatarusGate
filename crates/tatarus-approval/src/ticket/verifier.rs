@@ -208,21 +208,26 @@ impl Handler {
         {
             return Err(ApprovalError::ApproverUnavailable);
         }
+        let login_person_folded = super::canonical_person_id(login.person);
         if self
             .ticket
             .approvals_by_rule
             .get(rule)
-            .is_some_and(|people| people.contains_key(login.person))
+            .is_some_and(|people| {
+                people
+                    .keys()
+                    .any(|existing| super::canonical_person_id(existing) == login_person_folded)
+            })
         {
             return Err(ApprovalError::DuplicateApproverForRule);
         }
         if self.ticket.distinct_person_across_rules
             && matches!(hold.approvers, Approvers::Group { .. })
-            && self
-                .ticket
-                .approvals_by_rule
-                .values()
-                .any(|people| people.contains_key(login.person))
+            && self.ticket.approvals_by_rule.values().any(|people| {
+                people
+                    .keys()
+                    .any(|existing| super::canonical_person_id(existing) == login_person_folded)
+            })
         {
             return Err(ApprovalError::DuplicateApproverAcrossRules);
         }

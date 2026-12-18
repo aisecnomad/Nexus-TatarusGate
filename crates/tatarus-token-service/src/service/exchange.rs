@@ -855,7 +855,7 @@ impl TokenService {
         let actor_pod = peer.actor_pod;
         let actor_proof = peer.actor_proof;
         let caller_isolation = tree.caller_agent.effective_isolation();
-        self.enforce_pod_state_isolation(
+        let pod_binding = self.pod_binding(
             actor_spiffe,
             actor_pod,
             caller_isolation,
@@ -1009,6 +1009,10 @@ impl TokenService {
         let mint_record = session
             .recorded
             .ok_or(MintError::InvalidParameter("missing recorded mint entry"))?;
+        let approval_use = session.approval_use;
+        if let Some((pod, state)) = pod_binding {
+            self.bind_pod(pod, state);
+        }
 
         Ok(MintedToken {
             compact_jws: issued.token,
@@ -1016,7 +1020,7 @@ impl TokenService {
             mint_record,
             charge: budget.charge,
             takeback: Takeback::Exchange,
-            approval_use: session.approval_use,
+            approval_use,
         })
     }
 }

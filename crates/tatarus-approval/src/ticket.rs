@@ -312,10 +312,14 @@ pub fn check_on_duty_availability(
 /// enough: two seats that only one person can fill stay unfillable however many others
 /// are on duty for a third.
 fn every_seat_gets_a_different_person(seats: &[Vec<&PersonId>]) -> bool {
-    let mut holder: BTreeMap<&PersonId, usize> = BTreeMap::new();
-    (0..seats.len()).all(|seat| {
+    let folded_seats: Vec<Vec<String>> = seats
+        .iter()
+        .map(|people| people.iter().map(|p| canonical_person_id(p)).collect())
+        .collect();
+    let mut holder: BTreeMap<&str, usize> = BTreeMap::new();
+    (0..folded_seats.len()).all(|seat| {
         let mut tried = BTreeSet::new();
-        seat_by_augmenting_path(seat, seats, &mut holder, &mut tried)
+        seat_by_augmenting_path(seat, &folded_seats, &mut holder, &mut tried)
     })
 }
 
@@ -324,14 +328,15 @@ fn every_seat_gets_a_different_person(seats: &[Vec<&PersonId>]) -> bool {
 /// most as deep as the number of seats.
 fn seat_by_augmenting_path<'a>(
     seat: usize,
-    seats: &[Vec<&'a PersonId>],
-    holder: &mut BTreeMap<&'a PersonId, usize>,
-    tried: &mut BTreeSet<&'a PersonId>,
+    seats: &'a [Vec<String>],
+    holder: &mut BTreeMap<&'a str, usize>,
+    tried: &mut BTreeSet<&'a str>,
 ) -> bool {
     let Some(people) = seats.get(seat) else {
         return false;
     };
-    for &person in people {
+    for person in people {
+        let person = person.as_str();
         if !tried.insert(person) {
             continue;
         }
@@ -1072,10 +1077,10 @@ impl Ticket {
         };
         if self.distinct_person_across_rules
             && competes_across_rules
-            && self
-                .approvals_by_rule
-                .values()
-                .any(|m| m.contains_key(verified.person()))
+            && self.approvals_by_rule.values().any(|m| {
+                m.keys()
+                    .any(|existing| canonical_person_id(existing) == verified_person_folded)
+            })
         {
             return Err(ApprovalError::DuplicateApproverAcrossRules);
         }
