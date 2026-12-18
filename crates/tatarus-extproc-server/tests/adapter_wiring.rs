@@ -799,7 +799,7 @@ async fn vault_broker_exchange_injects_short_lived_secret_outbound_only_and_fail
     let backend_name = BackendName::parse(CONNECTOR_NAME).unwrap();
     let secret_ref = VaultSecretRef::new(
         ExternalVaultKind::HashiCorpVault,
-        "acme.internal",
+        "finance",
         "tools/billing/token",
     )
     .unwrap();
@@ -817,7 +817,7 @@ async fn vault_broker_exchange_injects_short_lived_secret_outbound_only_and_fail
             clock: world.clock.clone(),
         }),
         vault_routes,
-        "acme.internal",
+        "finance",
         world.clock.clone(),
     )
     .expect("vault broker exchange");
@@ -963,7 +963,7 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
     let backend_name = BackendName::parse(CONNECTOR_NAME).unwrap();
     let secret_ref = VaultSecretRef::new(
         ExternalVaultKind::HashiCorpVault,
-        "acme.internal",
+        "finance",
         "tools/billing/token",
     )
     .unwrap();
@@ -984,7 +984,7 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
             clock: world.clock.clone(),
         }),
         vault_routes,
-        "acme.internal",
+        "finance",
         world.clock.clone(),
     )
     .expect("vault broker exchange");
@@ -1011,7 +1011,7 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
     let trace_id = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
     let subject = Subject::parse("usr_0123456789abcdef").unwrap();
     let txn = Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap();
-    let token_facts = TokenFacts::new(txn.clone(), subject.clone());
+    let token_facts = TokenFacts::new(txn.clone(), subject.clone()).with_actor(agent());
     let caller = Caller::Workload {
         id: agent(),
         instance: None,
@@ -1277,7 +1277,7 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
 
     let fresh_secret_ref = VaultSecretRef::new(
         ExternalVaultKind::HashiCorpVault,
-        "acme.internal",
+        "finance",
         "tools/billing/token",
     )
     .unwrap();
@@ -1298,7 +1298,7 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
             clock: world.clock.clone(),
         }),
         fresh_routes,
-        "acme.internal",
+        "finance",
         world.clock.clone(),
     )
     .expect("fresh vault exchange");
@@ -1487,7 +1487,7 @@ async fn queued_vault_release_is_refused_if_revoked_while_waiting_on_broker_lock
     let backend_name = BackendName::parse(CONNECTOR_NAME).unwrap();
     let secret_ref = VaultSecretRef::new(
         ExternalVaultKind::HashiCorpVault,
-        "acme.internal",
+        "finance",
         "tools/billing/token",
     )
     .unwrap();
@@ -1507,7 +1507,7 @@ async fn queued_vault_release_is_refused_if_revoked_while_waiting_on_broker_lock
                 clock: world.clock.clone(),
             }),
             vault_routes,
-            "acme.internal",
+            "finance",
             world.clock.clone(),
         )
         .unwrap(),
@@ -1537,7 +1537,7 @@ async fn queued_vault_release_is_refused_if_revoked_while_waiting_on_broker_lock
     let trace_id = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
     let subject = Subject::parse("usr_0123456789abcdef").unwrap();
     let txn = Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap();
-    let token_facts = TokenFacts::new(txn.clone(), subject.clone());
+    let token_facts = TokenFacts::new(txn.clone(), subject.clone()).with_actor(agent());
     let caller = Caller::Workload {
         id: agent(),
         instance: None,
@@ -1697,7 +1697,7 @@ async fn elapsed_release_deadline_after_oracle_check_returns_deadline_exceeded()
     let backend_name = BackendName::parse(CONNECTOR_NAME).unwrap();
     let secret_ref = VaultSecretRef::new(
         ExternalVaultKind::HashiCorpVault,
-        "acme.internal",
+        "finance",
         "tools/billing/token",
     )
     .unwrap();
@@ -1718,7 +1718,7 @@ async fn elapsed_release_deadline_after_oracle_check_returns_deadline_exceeded()
             clock: world.clock.clone(),
         }),
         vault_routes,
-        "acme.internal",
+        "finance",
         world.clock.clone(),
     )
     .unwrap();
@@ -1755,7 +1755,7 @@ async fn elapsed_release_deadline_after_oracle_check_returns_deadline_exceeded()
     let trace_id = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
     let subject = Subject::parse("usr_0123456789abcdef").unwrap();
     let txn = Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap();
-    let token_facts = TokenFacts::new(txn.clone(), subject.clone());
+    let token_facts = TokenFacts::new(txn.clone(), subject.clone()).with_actor(agent());
     let caller = Caller::Workload {
         id: agent(),
         instance: None,
@@ -2017,7 +2017,7 @@ async fn vault_broker_exchange_refuses_approval_bearing_reads_without_calling_va
     let backend_name = BackendName::parse(CONNECTOR_NAME).unwrap();
     let secret_ref = VaultSecretRef::new(
         ExternalVaultKind::HashiCorpVault,
-        "acme.internal",
+        "finance",
         "tools/billing/token",
     )
     .unwrap();
@@ -2038,7 +2038,7 @@ async fn vault_broker_exchange_refuses_approval_bearing_reads_without_calling_va
             clock: world.clock.clone(),
         }),
         vault_routes,
-        "acme.internal",
+        "finance",
         world.clock.clone(),
     )
     .expect("vault exchange");
@@ -2279,4 +2279,106 @@ async fn namespace_tenant_kill_blocks_admitted_call_and_vault_credential_release
         ),
         "Gate 2 ext_authz must also deny calls in the revoked namespace"
     );
+}
+
+#[tokio::test]
+async fn vault_tenant_namespace_mismatch_fails_closed_on_check_registry_and_exchange() {
+    use tatarus_core::{ActionClasses, Effect, OperationId, ResourceUri};
+    use tatarus_envoy::{TokenExchangePort, TokenExchangeRequest};
+    use tatarus_extproc::FactsSlot;
+    use tatarus_extproc_server::deployment::{CallExchange, ExchangeSource};
+    use tatarus_pep::{Caller, PortFailure, Target, TargetKind, TokenFacts};
+
+    let world = World::new();
+    let deployment = world.build_deployment_with(
+        Some(600),
+        world.exchange.clone(),
+        world
+            .token_service
+            .published_working_certificates()
+            .to_vec(),
+    );
+    let trust = deployment.trust();
+    let backend_name = BackendName::parse(CONNECTOR_NAME).unwrap();
+    let secret_ref = VaultSecretRef::new(
+        ExternalVaultKind::HashiCorpVault,
+        "other-tenant",
+        "tools/billing/token",
+    )
+    .unwrap();
+    let mut vault_routes = BTreeMap::new();
+    vault_routes.insert(
+        backend_name.clone(),
+        VaultRouteBinding::new(&backend_name, RouteKind::ToolBackend, secret_ref),
+    );
+    let vault_calls = Arc::new(AtomicUsize::new(0));
+    let exchange = VaultBrokerExchange::new(
+        world.exchange.clone(),
+        VaultBroker::default(),
+        Box::new(ScriptedVault {
+            mode: Arc::new(Mutex::new(Ok((
+                "vault-secret-must-not-cross-tenant".to_owned(),
+                CredentialKind::ShortLivedAccessToken,
+            )))),
+            calls: vault_calls.clone(),
+            clock: world.clock.clone(),
+        }),
+        vault_routes,
+        "other-tenant",
+        world.clock.clone(),
+    )
+    .expect("vault broker exchange");
+
+    // 1. SIGHUP / check_registry must reject a Registry whose vault backend belongs
+    //    to a different namespace ("finance") than the vault tenant ("other-tenant").
+    let err = exchange
+        .check_registry(&trust.registry)
+        .expect_err("mismatched backend namespace must fail check_registry");
+    assert_eq!(err, backend_name);
+
+    // 2. Even if check_registry was bypassed programmatically, Gate 7 exchange must
+    //    fail closed before touching the external vault.
+    let op = OperationId::parse("op-00000000-0000-4000-8000-000000000099").unwrap();
+    let slot = FactsSlot::new();
+    let audience = ResourceUri::parse(CONNECTOR_RESOURCE).unwrap();
+    let digest = tatarus_crypto::sha256(b"body");
+    let target = Target {
+        audience: Some(audience.clone()),
+        kind: TargetKind::Tool,
+        classes: ActionClasses::from_recorded(Some(&[])),
+        effect: Effect::ReadOnly,
+    };
+    let mut port = exchange.port(CallExchange {
+        trust: &trust,
+        facts: &slot,
+        peer: None,
+    });
+    let caller = Caller::Workload {
+        id: agent(),
+        instance: None,
+    };
+    let token_facts = TokenFacts::new(
+        Txn::parse("del-00000000-0000-4000-8000-000000000099").unwrap(),
+        Subject::parse("usr_0123456789abcdef").unwrap(),
+    )
+    .with_actor(agent());
+    let req = TokenExchangeRequest {
+        operation: &op,
+        request_digest: &digest,
+        policy_version: Sha256Digest::from_bytes([1; 32]),
+        registry_version: 1,
+        target: &target,
+        audience: &audience,
+        caller: Some(&caller),
+        subject_token: None,
+        token: Some(&token_facts),
+        sender_cnf_thumbprint: &common::deployment::egress_thumbprint(),
+        hops_left: 1,
+        trace_id: &TraceId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+    };
+    assert!(
+        matches!(port.exchange(&req), Err(PortFailure::Malformed)),
+        "Gate 7 vault exchange must fail closed on backend namespace != vault tenant"
+    );
+    assert_eq!(vault_calls.load(Ordering::SeqCst), 0);
 }
