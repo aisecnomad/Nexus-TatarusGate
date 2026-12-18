@@ -531,6 +531,10 @@ impl Config {
                     .any(|backend| !backend.cumulative_limits.is_empty()),
             "signed cumulative limits require replay.postgres"
         );
+        ensure!(
+            !matches!(self.replay, ReplayMode::None) || catalog.federation().is_empty(),
+            "signed federation routes require a replay store (replay.postgres or single_replica_memory)"
+        );
         Ok((roots, catalog))
     }
 
@@ -766,7 +770,8 @@ impl Config {
         let endpoint = match checks {
             Some(checks) => TokenEndpoint::new_with_session_checks(parts, checks),
             None => TokenEndpoint::new(parts),
-        };
+        }
+        .with_require_gateway_intent(self.intent_feed.is_some());
         let endpoint = Arc::new(match writer {
             Some(writer) => endpoint.with_writer(writer),
             None => endpoint,

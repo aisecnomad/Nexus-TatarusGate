@@ -320,6 +320,18 @@ func (r *ControlPlaneReconciler) currentTime() time.Time {
 // ParentDigestHex CAS matching the active digest. Trust pinning is once-only
 // and refuses to enable trust after unsigned snapshots were applied or to
 // silently replace already-pinned trust roots.
+func normalizeReviewerPersonID(raw string) (string, error) {
+	if raw == "" || len(raw) > 128 {
+		return "", fmt.Errorf("%w: reviewer person id must be 1..128 printable ASCII bytes", ErrInvalidSnapshotSignature)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x21 || raw[i] > 0x7e {
+			return "", fmt.Errorf("%w: reviewer person id contains invalid byte", ErrInvalidSnapshotSignature)
+		}
+	}
+	return strings.ToLower(raw), nil
+}
+
 func (r *ControlPlaneReconciler) ConfigureRegistryTrust(reviewers []RegistryReviewerKey) error {
 	if len(reviewers) < MinRegistryReviewers {
 		return ErrInsufficientReviewers
@@ -339,9 +351,9 @@ func (r *ControlPlaneReconciler) ConfigureRegistryTrust(reviewers []RegistryRevi
 			return fmt.Errorf("%w: duplicate reviewer public key", ErrInvalidSnapshotSignature)
 		}
 		seenKeys[rawHex] = true
-		personID := rev.PersonID
-		if personID == "" {
-			personID = rev.KeyID
+		personID, err := normalizeReviewerPersonID(rev.PersonID)
+		if err != nil {
+			return err
 		}
 		seenPersons[personID] = true
 		cp := make(ed25519.PublicKey, ed25519.PublicKeySize)

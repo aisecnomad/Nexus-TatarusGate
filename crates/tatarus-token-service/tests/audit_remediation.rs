@@ -1090,3 +1090,96 @@ fn an_ended_tree_is_dropped_with_the_lineage_records_of_its_tokens() {
     // serve another.
     assert_eq!(held.pod_bindings, 3);
 }
+
+#[test]
+fn refused_exchange_and_renewal_do_not_bind_pod() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let rev = RevocationSet::new();
+
+    // Open a legitimate root on planner pod 70.
+    let root = support::mint_root(
+        &mut svc,
+        &world,
+        service_root(
+            &world,
+            "planner-agent",
+            &pod(70),
+            cnf_for(b"pod-70"),
+            "ledger-mcp",
+            &["ledger:read"],
+        ),
+        &rev,
+        T0,
+    )
+    .unwrap();
+    assert_eq!(svc.store_size().pod_bindings, 1);
+
+    // 1. A refused exchange from an unbound PerTxnPod planner pod (pod 71) asking for an
+    // unauthorized scope must NOT bind pod 71.
+    let planner_71 = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "planner-agent"),
+        &pod(71),
+    );
+    let bad_exchange = svc.exchange(
+        exchange_to(
+            &root.compact_jws,
+            ExchangeCaller::Direct(planner_71.clone()),
+            "ledger-mcp",
+            &["ledger:write"],
+        ),
+        &world.roots,
+        &rev,
+        T0.plus(Duration::from_secs(1)),
+    );
+    assert!(bad_exchange.is_err());
+    assert_eq!(
+        svc.store_size().pod_bindings,
+        1,
+        "refused exchange must not bind an unbound PerTxnPod"
+    );
+
+    // 2. A refused renewal from an unbound PerTxnPod planner pod (pod 72) for the wrong target
+    // must NOT bind pod 72.
+    let planner_72 = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "planner-agent"),
+        &pod(72),
+    );
+    let bad_renewal = svc.renew(
+        renewal(&root.compact_jws, "payments-mcp", &planner_72),
+        &world.roots,
+        &rev,
+        T0.plus(Duration::from_secs(2)),
+    );
+    assert!(bad_renewal.is_err());
+    assert_eq!(
+        svc.store_size().pod_bindings,
+        1,
+        "refused renewal must not bind an unbound PerTxnPod"
+    );
+
+    // Both pods remain free to serve legitimate trees.
+    for (n, tag) in [(71, b"pod-71".as_slice()), (72, b"pod-72".as_slice())] {
+        assert!(
+            support::mint_root(
+                &mut svc,
+                &world,
+                service_root(
+                    &world,
+                    "planner-agent",
+                    &pod(n),
+                    cnf_for(tag),
+                    "ledger-mcp",
+                    &["ledger:read"],
+                ),
+                &rev,
+                T0.plus(Duration::from_secs(3)),
+            )
+            .is_ok(),
+            "pod {n} should still be free after refused calls"
+        );
+    }
+    assert_eq!(svc.store_size().pod_bindings, 3);
+}

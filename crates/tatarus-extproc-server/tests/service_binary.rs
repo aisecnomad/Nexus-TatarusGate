@@ -716,14 +716,49 @@ fn adapter_names_must_resolve_before_any_adapter_starts() {
     use common::deployment::{AGENT_NAME, CONNECTOR_NAME, ROUTE};
     use serde_json::json;
 
-    // A second registered route is deliberately outside the relationship
-    // rules. The valid subset must advance to the next configuration check.
+    // A second registered route on a distinct, unprotected backend is
+    // deliberately outside the relationship rules and must advance to the next
+    // configuration check, whereas an unguarded sibling route targeting the
+    // relationship-protected backend must be refused (`N6`).
     let files = Files::new();
     let mut registry = files.world.registry_file_at(1);
+    let mut other_backend = registry.backends.first().unwrap().clone();
+    other_backend.name = tatarus_core::BackendName::parse("public-connector").unwrap();
+    other_backend.spiffe_id = common::spiffe(other_backend.namespace.as_str(), "public-connector");
+    other_backend.resource =
+        tatarus_core::ResourceUri::parse("https://public.acme.internal/mcp").unwrap();
+    registry.backends.push(other_backend);
     let mut other = registry.routes.first().unwrap().clone();
     other.id = tatarus_core::RouteId::parse("unselected-route").unwrap();
+    other.backend = tatarus_core::BackendName::parse("public-connector").unwrap();
     registry.routes.push(other);
     files.write_registry(&registry);
+    files.write(
+        "policy-bundle.json",
+        &serde_json::to_vec(
+            &files
+                .world
+                .policy_bundle(&files.world.schema_of(&registry), 1),
+        )
+        .unwrap(),
+    );
+    let make_config = |route: &str, backend: &str| {
+        json!({
+            "opa": {"socket":"/unused", "uid":1, "decision_path":"invalid", "rule_owner":"finance"},
+            "relationship": {
+                "host":"localhost", "port":443, "server_spiffe_id":"unused",
+                "store_id":"unused", "model_id":"unused", "tenant":"finance",
+                "routes":[{"route":route, "relation":"reader", "record_arg":"id",
+                           "record_type":"invoice", "require_record":true}]
+            },
+            "receipt_spool":{"directory":files.path("unused-spool"), "capacity":1024, "sealing_key":"unused", "ledger_socket":"/unused", "ledger_uid":2},
+            "vault":{
+                "host":"localhost", "port":443, "server_spiffe_id":"unused", "login_role":"unused",
+                "tenant":"finance", "routes":[{"backend":backend, "reference":"unused",
+                    "vault_path":"unused", "engine":"unused", "field":"unused"}]
+            }
+        })
+    };
     for (route, backend, expected) in [
         (
             "records-typo",
@@ -740,22 +775,10 @@ fn adapter_names_must_resolve_before_any_adapter_starts() {
     ] {
         // The deliberately invalid OPA path stops the control case before
         // it needs any external service or spool key.
-        let config = json!({
-            "opa": {"socket":"/unused", "uid":1, "decision_path":"invalid", "rule_owner":"finance"},
-            "relationship": {
-                "host":"localhost", "port":443, "server_spiffe_id":"unused",
-                "store_id":"unused", "model_id":"unused", "tenant":"finance",
-                "routes":[{"route":route, "relation":"reader", "record_arg":"id",
-                           "record_type":"invoice", "require_record":true}]
-            },
-            "receipt_spool":{"directory":files.path("unused-spool"), "capacity":1024, "sealing_key":"unused", "ledger_socket":"/unused", "ledger_uid":2},
-            "vault":{
-                "host":"localhost", "port":443, "server_spiffe_id":"unused", "login_role":"unused",
-                "tenant":"finance", "routes":[{"backend":backend, "reference":"unused",
-                    "vault_path":"unused", "engine":"unused", "field":"unused"}]
-            }
-        });
-        files.write_private("security.json", &serde_json::to_vec(&config).unwrap());
+        files.write_private(
+            "security.json",
+            &serde_json::to_vec(&make_config(route, backend)).unwrap(),
+        );
         let mut command = files.serve_without_adapters(NOWHERE);
         command
             .arg("--security-adapters")
@@ -767,6 +790,29 @@ fn adapter_names_must_resolve_before_any_adapter_starts() {
         assert!(!said.contains("serving on"), "{said}");
         assert!(!files.path("unused-spool").exists());
     }
+
+    // Adding an unguarded sibling route targeting the same relationship-protected
+    // backend must be refused before any adapter starts (`N6`).
+    registry.version = 2;
+    let mut sibling = registry.routes.first().unwrap().clone();
+    sibling.id = tatarus_core::RouteId::parse("unguarded-sibling").unwrap();
+    registry.routes.push(sibling);
+    files.write_registry(&registry);
+    files.write_private(
+        "security.json",
+        &serde_json::to_vec(&make_config(ROUTE, CONNECTOR_NAME)).unwrap(),
+    );
+    let mut command = files.serve_without_adapters(NOWHERE);
+    command
+        .arg("--security-adapters")
+        .arg(files.path("security.json"));
+    let (succeeded, said) = Running::start(command).exit();
+    assert!(!succeeded, "{said}");
+    assert!(
+        said.contains("route unguarded-sibling targets relationship-protected backend"),
+        "{said}"
+    );
+    assert!(!files.path("unused-spool").exists());
 }
 
 #[test]

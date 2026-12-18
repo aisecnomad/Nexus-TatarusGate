@@ -9,6 +9,7 @@
 mod network;
 mod policy;
 mod reconcile;
+mod stage;
 mod transport;
 mod watch;
 
@@ -43,6 +44,13 @@ struct Args {
 enum Command {
     /// Read every authenticated WAL replica and reconcile signed receipt chains.
     ReconcileWal(reconcile::Args),
+    /// Stage read-only runtime files and optional time-bounded first-start journal bootstrap.
+    StageRuntime(stage::StageArgs),
+    /// Verify that a path is a Unix domain socket (used by distroless readiness probes).
+    CheckSocket {
+        #[arg(long)]
+        path: PathBuf,
+    },
     /// Print the verified AWS-LC module version and startup self-test status.
     #[cfg(feature = "fips")]
     FipsStatus,
@@ -486,6 +494,8 @@ async fn main() -> Result<()> {
         }
         Command::Policy { action } => policy::run(action)?,
         Command::ReconcileWal(args) => reconcile::run(args).await?,
+        Command::StageRuntime(args) => stage::run_stage(args)?,
+        Command::CheckSocket { path } => stage::check_socket(&path)?,
     }
     Ok(())
 }

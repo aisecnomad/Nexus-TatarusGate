@@ -128,7 +128,8 @@ impl Writer {
                     .checked_sub(pending.receipts)
                     == Some(0);
             let checkpoint = if done {
-                self.chain.last_checkpoint_size != Some(self.chain.receipts())
+                self.chain.last_checkpoint_size
+                    != Some(self.chain.receipts().saturating_add(pending.receipts))
             } else {
                 self.checkpoint_due()
             };

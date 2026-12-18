@@ -183,3 +183,66 @@ async fn an_exchange_whose_record_was_refused_stays_charged_and_the_log_says_so(
     let (status, body) = exchange(&world, &root).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 }
+
+#[tokio::test]
+async fn revocation_during_wal_withholds_non_cumulative_root_and_exchange() {
+    use tatarus_core::Subject;
+    use tatarus_token_service::{RevocationSelector, RevocationSet};
+
+    let world = World::start().await;
+
+    // 1. Non-cumulative root mint: a revocation arrives while the WAL write is in flight.
+    // Even though the WAL acknowledges the record, the post-WAL currency check must
+    // withhold the token and release the pod binding.
+    let (arrived, ack) = world.harness.log.hold_next();
+    let root_call = root(&world, 25);
+    let revoke_task = async {
+        arrived.await.unwrap();
+        world
+            .harness
+            .revocation
+            .set
+            .lock()
+            .unwrap()
+            .insert(RevocationSelector::Subject(Subject::Service(spiffe(
+                "finance",
+                "scheduler",
+            ))));
+        ack.send(()).unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(root_call, revoke_task);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refusal(&body).reason, Reason::DependencyUnavailable);
+    assert_fixed_refusal(&body);
+    assert!(!String::from_utf8_lossy(&body).contains("access_token"));
+
+    // Clear the revocation: because the root was withheld and withdrawn, pod 25 is free.
+    *world.harness.revocation.set.lock().unwrap() = RevocationSet::new();
+    let (status, body) = root(&world, 25).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let minted_root: TokenResponse = serde_json::from_slice(&body).unwrap();
+
+    // 2. Non-cumulative exchange: a revocation arrives while the WAL write is in flight.
+    // The token must be withheld even though the backend has no cumulative limits.
+    let (arrived, ack) = world.harness.log.hold_next();
+    let ex_call = exchange(&world, &minted_root);
+    let revoke_task = async {
+        arrived.await.unwrap();
+        world
+            .harness
+            .revocation
+            .set
+            .lock()
+            .unwrap()
+            .insert(RevocationSelector::Subject(Subject::Service(spiffe(
+                "finance",
+                "scheduler",
+            ))));
+        ack.send(()).unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(ex_call, revoke_task);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refusal(&body).reason, Reason::DependencyUnavailable);
+    assert_fixed_refusal(&body);
+    assert!(!String::from_utf8_lossy(&body).contains("access_token"));
+}
