@@ -15,6 +15,8 @@
 
 [The Why](#the-why) · [The What](#the-what) · [Quick Start](#quick-start) · [Architecture](#architecture-at-a-glance) · [Security Model](docs/security-model.md) · [Policy Guide](docs/policy-guide.md) · [Contributing](CONTRIBUTING.md)
 
+**Pre-Release 1a (in engineering).** Distributed artifacts are unsigned; **0 of 10** [release claims](docs/release-contract.md) are qualified on a deployment. [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md).
+
 </div>
 
 ---
