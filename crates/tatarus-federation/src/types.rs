@@ -182,6 +182,9 @@ pub struct FederatedIdentity {
     pub subject: String,
     /// When the provider issued the credential (`iat`). A session started no later than this.
     pub issued_at: UnixMillis,
+    /// When the user authenticated (`auth_time`), if attested on a three-legged credential.
+    /// Always `None` on two-legged credentials or when the provider omitted `auth_time`.
+    pub auth_time: Option<UnixMillis>,
     /// Optional client/agent application identifier (`azp`, `cid`, `client_id`, role name).
     pub client_id: Option<String>,
     /// Optional IdP session identifier (`sid`, mandatory for 3-legged flows).

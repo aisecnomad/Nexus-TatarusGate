@@ -271,6 +271,20 @@ struct Running {
     seen: Vec<String>,
 }
 
+/// Runs a blocking wait off the Tokio worker thread when called inside a
+/// multi-threaded async test so in-process servers (KeyService, Authority)
+/// are never starved while waiting for child stderr or exit.
+fn run_blocking<T>(operation: impl FnOnce() -> T) -> T {
+    if matches!(
+        tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()),
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+    ) {
+        tokio::task::block_in_place(operation)
+    } else {
+        operation()
+    }
+}
+
 impl Running {
     fn start(mut command: Command) -> Self {
         let mut child = command.spawn().unwrap();
@@ -301,24 +315,26 @@ impl Running {
 
     /// Waits for a line that contains `text`, and returns it.
     fn wait_for(&mut self, text: &str) -> String {
-        let deadline = Instant::now().checked_add(PATIENCE).unwrap();
-        loop {
-            match self
-                .lines
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
-                Ok(line) => {
-                    self.seen.push(line.clone());
-                    if line.contains(text) {
-                        return line;
+        run_blocking(|| {
+            let deadline = Instant::now().checked_add(PATIENCE).unwrap();
+            loop {
+                match self
+                    .lines
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                {
+                    Ok(line) => {
+                        self.seen.push(line.clone());
+                        if line.contains(text) {
+                            return line;
+                        }
                     }
+                    Err(error) => panic!(
+                        "no line with {text:?} ({error:?}); the binary said:\n{}",
+                        self.seen.join("\n")
+                    ),
                 }
-                Err(error) => panic!(
-                    "no line with {text:?} ({error:?}); the binary said:\n{}",
-                    self.seen.join("\n")
-                ),
             }
-        }
+        })
     }
 
     fn signal(&self, signal: Signal) {
@@ -327,26 +343,28 @@ impl Running {
 
     /// Waits for the binary to exit: whether it succeeded, and all it said.
     fn exit(mut self) -> (bool, String) {
-        let deadline = Instant::now().checked_add(PATIENCE).unwrap();
-        let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                break status;
+        run_blocking(|| {
+            let deadline = Instant::now().checked_add(PATIENCE).unwrap();
+            let status = loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the binary did not exit; it said:\n{}",
+                    self.seen.join("\n")
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            loop {
+                match self.lines.recv_timeout(PATIENCE) {
+                    Ok(line) => self.seen.push(line),
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => panic!("stderr stayed open after exit"),
+                }
             }
-            assert!(
-                Instant::now() < deadline,
-                "the binary did not exit; it said:\n{}",
-                self.seen.join("\n")
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        loop {
-            match self.lines.recv_timeout(PATIENCE) {
-                Ok(line) => self.seen.push(line),
-                Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => panic!("stderr stayed open after exit"),
-            }
-        }
-        (status.success(), self.seen.join("\n"))
+            (status.success(), self.seen.join("\n"))
+        })
     }
 }
 

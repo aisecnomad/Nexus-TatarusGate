@@ -877,7 +877,8 @@ impl Ports<Vec<u8>> for RoutePorts {
             agent.resource.clone(),
             config.issuer.clone(),
             config.token_service.clone(),
-        );
+        )
+        .with_resource_spiffe(agent.spiffe_id.clone());
         let binding = PeerBinding {
             spiffe_id: peer.spiffe_id(),
             pod_uid: pod,

@@ -64,7 +64,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{EncodeError, Limits, ParseAsError, canonical_bytes_of, parse_as};
@@ -364,11 +364,62 @@ pub struct StateSummary {
     pub freshness: Freshness,
 }
 
+/// Monotonic timestamp source so unit tests can advance monotonic elapsed time
+/// deterministically without sleeping or risking `Instant::checked_sub` underflow.
+#[derive(Debug, Clone)]
+enum MonotonicOrigin {
+    System(Instant),
+    #[cfg(test)]
+    Manual {
+        clock: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        loaded_ms: u64,
+    },
+}
+
+impl MonotonicOrigin {
+    fn elapsed(&self) -> Duration {
+        match self {
+            Self::System(instant) => instant.elapsed(),
+            #[cfg(test)]
+            Self::Manual { clock, loaded_ms } => Duration::from_millis(
+                clock
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .saturating_sub(*loaded_ms),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+enum MonotonicSource {
+    #[default]
+    System,
+    #[cfg(test)]
+    Manual(std::sync::Arc<std::sync::atomic::AtomicU64>),
+}
+
+impl MonotonicSource {
+    fn now(&self) -> MonotonicOrigin {
+        match self {
+            Self::System => MonotonicOrigin::System(Instant::now()),
+            #[cfg(test)]
+            Self::Manual(clock) => MonotonicOrigin::Manual {
+                loaded_ms: clock.load(std::sync::atomic::Ordering::Relaxed),
+                clock: std::sync::Arc::clone(clock),
+            },
+        }
+    }
+}
+
 /// A verified document, ready to be read.
 #[derive(Debug, Clone)]
 struct Snapshot {
     trees: BTreeMap<u32, TreeState>,
     heartbeat: UnixMillis,
+    loaded_at: MonotonicOrigin,
+    initial_age: Duration,
+    future_lead: Duration,
+    unverified_at_load: bool,
 }
 
 /// The [`EgressState`] read from a document on disk.
@@ -378,6 +429,7 @@ pub struct FileEgressState {
     verifier: Verifier,
     max_future_skew: Duration,
     clock: Box<dyn Clock>,
+    monotonic: MonotonicSource,
     // Serialize the timer and SIGHUP readers from open through publication.
     // Decisions only take the snapshot lock and never wait on file I/O.
     last_heartbeat: Mutex<Option<UnixMillis>>,
@@ -396,6 +448,7 @@ impl FileEgressState {
             verifier,
             max_future_skew: max_future_skew.min(MAX_FUTURE_SKEW),
             clock: Box::new(SystemClock),
+            monotonic: MonotonicSource::System,
             last_heartbeat: Mutex::new(None),
             snapshot: RwLock::new(None),
         }
@@ -405,6 +458,16 @@ impl FileEgressState {
     #[must_use]
     pub fn with_clock(mut self, clock: Box<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_manual_monotonic(
+        mut self,
+        monotonic: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        self.monotonic = MonotonicSource::Manual(monotonic);
         self
     }
 
@@ -487,7 +550,22 @@ impl FileEgressState {
                 });
             }
         }
-        Ok(Snapshot { trees, heartbeat })
+        let wall_now = self.clock.now();
+        let loaded_at = self.monotonic.now();
+        let unverified_at_load = heartbeat > wall_now.plus(self.max_future_skew);
+        let (initial_age, future_lead) = if heartbeat > wall_now {
+            (Duration::ZERO, heartbeat.since(wall_now))
+        } else {
+            (wall_now.since(heartbeat), Duration::ZERO)
+        };
+        Ok(Snapshot {
+            trees,
+            heartbeat,
+            loaded_at,
+            initial_age,
+            future_lead,
+            unverified_at_load,
+        })
     }
 
     /// Opens the file and checks the handle, not the path: what is checked is
@@ -584,13 +662,20 @@ impl FileEgressState {
 
     fn freshness_of(&self, snapshot: &Snapshot) -> Freshness {
         let now = self.clock.now();
-        if snapshot.heartbeat > now.plus(self.max_future_skew) {
+        if snapshot.unverified_at_load || snapshot.heartbeat > now.plus(self.max_future_skew) {
             // A heartbeat from the future is not one this clock can age. A
             // writer with a clock that far ahead, or a replayed document
             // meant for later, gets no credit for it.
             return Freshness::Unverified;
         }
-        Freshness::at_gateway(Some(now.since(snapshot.heartbeat)))
+        let wall_age = now.since(snapshot.heartbeat);
+        let mono_age = snapshot.initial_age.saturating_add(
+            snapshot
+                .loaded_at
+                .elapsed()
+                .saturating_sub(snapshot.future_lead),
+        );
+        Freshness::at_gateway(Some(wall_age.max(mono_age)))
     }
 }
 
@@ -1087,5 +1172,42 @@ mod tests {
         let signed = signed_state(dir.path(), &key, body(), heartbeat_ms());
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
         assert_eq!(signed.reload().unwrap().trees, 2);
+    }
+
+    #[test]
+    fn monotonic_elapsed_time_prevents_backward_clock_step_from_rejuvenating_snapshot() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+        #[derive(Debug)]
+        struct SharedClock(Arc<AtomicI64>);
+
+        impl Clock for SharedClock {
+            fn now(&self) -> UnixMillis {
+                UnixMillis(self.0.load(Ordering::Relaxed))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = new_key();
+        let path = write(dir.path(), &StateDocument::sign(body(), &key).unwrap());
+        let wall = Arc::new(AtomicI64::new(heartbeat_ms().saturating_add(100)));
+        let mono = Arc::new(AtomicU64::new(1_000));
+        let verifier = Verifier::from_hex_key(&hex::encode(key.public_key().as_bytes())).unwrap();
+
+        let state = FileEgressState::new(path, verifier, MAX_FUTURE_SKEW)
+            .with_clock(Box::new(SharedClock(Arc::clone(&wall))))
+            .with_manual_monotonic(Arc::clone(&mono));
+        assert_eq!(state.reload().unwrap().freshness, Freshness::Fresh);
+
+        // 6 seconds of monotonic time elapse, while NTP steps the wall clock backward
+        // to `heartbeat + 200 ms`. Monotonic age is 100 + 6,000 = 6,100 ms -> Restricted.
+        mono.store(7_000, Ordering::Relaxed);
+        wall.store(heartbeat_ms().saturating_add(200), Ordering::Relaxed);
+        assert_eq!(state.freshness(), Freshness::Restricted);
+
+        // Stepping wall clock backward past `heartbeat - 501 ms` fails closed to Unverified.
+        wall.store(heartbeat_ms().saturating_sub(501), Ordering::Relaxed);
+        assert_eq!(state.freshness(), Freshness::Unverified);
     }
 }

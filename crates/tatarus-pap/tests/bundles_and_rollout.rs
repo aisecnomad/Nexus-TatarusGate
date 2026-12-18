@@ -833,3 +833,64 @@ fn engine_hot_reload_enforces_floor_monotonicity_rollback_computes_weakened_exce
         }
     );
 }
+
+#[test]
+fn freshness_boundaries_enforce_inclusive_cutoffs_and_reject_future_skew() {
+    use tatarus_pap::{
+        EngineBundleFreshness, FreshnessTimestampBundle, MAX_FRESHNESS_FUTURE_SKEW_MS,
+        MAX_FRESHNESS_STATEMENT_AGE_MS, ROLLOUT_WINDOW_MS, check_engine_bundle_freshness,
+    };
+
+    let base_ms: i64 = 1_765_500_000_000;
+    let mk_ts = |published_at: i64, issued_at: i64| FreshnessTimestampBundle {
+        newest_revocation_list: 1,
+        issued_at: UnixMillis(issued_at),
+        newest_bundle_version: BundleVersion(2),
+        bundle_published_at: UnixMillis(published_at),
+    };
+
+    // 4,999 ms statement age is usable; 5,000 ms inclusive is stale.
+    let ts_age = mk_ts(base_ms, base_ms);
+    assert!(matches!(
+        check_engine_bundle_freshness(
+            BundleVersion(1),
+            &ts_age,
+            UnixMillis(base_ms + i64::try_from(MAX_FRESHNESS_STATEMENT_AGE_MS - 1).unwrap()),
+        ),
+        EngineBundleFreshness::InRolloutWindow { .. }
+    ));
+    assert!(matches!(
+        check_engine_bundle_freshness(
+            BundleVersion(1),
+            &ts_age,
+            UnixMillis(base_ms + i64::try_from(MAX_FRESHNESS_STATEMENT_AGE_MS).unwrap()),
+        ),
+        EngineBundleFreshness::StaleRestrictHighImpactAndDelegations { .. }
+    ));
+
+    // 899,999 ms elapsed is LagAlert; 900,000 ms inclusive is StaleRestrictHighImpactAndDelegations.
+    let now_899 = base_ms + i64::try_from(ROLLOUT_WINDOW_MS - 1).unwrap();
+    let ts_899 = mk_ts(base_ms, now_899);
+    assert!(matches!(
+        check_engine_bundle_freshness(BundleVersion(1), &ts_899, UnixMillis(now_899)),
+        EngineBundleFreshness::LagAlert { .. }
+    ));
+    let now_900 = base_ms + i64::try_from(ROLLOUT_WINDOW_MS).unwrap();
+    let ts_900 = mk_ts(base_ms, now_900);
+    assert!(matches!(
+        check_engine_bundle_freshness(BundleVersion(1), &ts_900, UnixMillis(now_900)),
+        EngineBundleFreshness::StaleRestrictHighImpactAndDelegations { .. }
+    ));
+
+    // Future-dated `issued_at > now + 500 ms` or `bundle_published_at > issued_at` fails closed even if running_version >= target.
+    let future_ts = mk_ts(base_ms, base_ms + MAX_FRESHNESS_FUTURE_SKEW_MS + 1);
+    assert!(matches!(
+        check_engine_bundle_freshness(BundleVersion(2), &future_ts, UnixMillis(base_ms)),
+        EngineBundleFreshness::StaleRestrictHighImpactAndDelegations { .. }
+    ));
+    let inverted_ts = mk_ts(base_ms + 10, base_ms);
+    assert!(matches!(
+        check_engine_bundle_freshness(BundleVersion(2), &inverted_ts, UnixMillis(base_ms + 100)),
+        EngineBundleFreshness::StaleRestrictHighImpactAndDelegations { .. }
+    ));
+}

@@ -305,11 +305,24 @@ impl TokenService {
                 })
             }
         };
-        let session_started_at = req
-            .session_started_at
-            .map_or(identity.issued_at, |started| {
-                started.min(identity.issued_at)
-            });
+        if identity.flow == AuthFlow::TwoLegged && req.session_started_at.is_some() {
+            return Err(tatarus_federation::FederationError::FlowMismatch.into());
+        }
+        let session_started_at = match identity.flow {
+            AuthFlow::TwoLegged => None,
+            AuthFlow::ThreeLegged => match identity.auth_time {
+                Some(auth_time) => {
+                    let verified_start = auth_time.min(identity.issued_at).min(now);
+                    Some(
+                        req.session_started_at
+                            .map_or(verified_start, |edge_start| edge_start.min(verified_start)),
+                    )
+                }
+                // An unverified edge assertion cannot manufacture a post-cutoff sign-in
+                // timestamp when the signed IdP token omitted `auth_time`.
+                None => None,
+            },
+        };
         Ok(PendingFederatedRoot {
             service: Arc::clone(&self.federation_instance),
             catalog: *self.catalog.digest(),
@@ -320,7 +333,7 @@ impl TokenService {
                 edge_pod: req.edge_pod,
                 client_id: req.client_id,
                 sub,
-                session_started_at: Some(session_started_at),
+                session_started_at,
                 session_ends_at: Some(bootstrap.max_tree_ends_at),
                 entry_agent: req.entry_agent,
                 agent_pod_uid: req.agent_pod_uid,
