@@ -763,6 +763,9 @@ pub enum EngineBundleFreshness {
     },
 }
 
+/// Maximum forward clock skew tolerated on a freshness statement (`500 ms`, `MODE-182`).
+pub const MAX_FRESHNESS_FUTURE_SKEW_MS: i64 = 500;
+
 /// Evaluates an Engine's bundle freshness strictly from `timestamp.bundle_published_at`
 /// (`MODE-165`, `MODE-166`, `MODE-167`, `MODE-181`, `MODE-182`).
 ///
@@ -774,17 +777,27 @@ pub fn check_engine_bundle_freshness(
     timestamp: &FreshnessTimestampBundle,
     now: UnixMillis,
 ) -> EngineBundleFreshness {
-    let statement_age = now
-        .as_millis()
-        .saturating_sub(timestamp.issued_at.as_millis())
-        .max(0);
-    if u64::try_from(statement_age).unwrap_or(u64::MAX) > MAX_FRESHNESS_STATEMENT_AGE_MS {
-        let retry_after_secs =
-            NonZeroU32::new(DEFAULT_STALE_BUNDLE_RETRY_AFTER_SECS).unwrap_or(NonZeroU32::MIN);
+    let retry_after_secs =
+        NonZeroU32::new(DEFAULT_STALE_BUNDLE_RETRY_AFTER_SECS).unwrap_or(NonZeroU32::MIN);
+    let raw_statement_delta = now.as_millis().checked_sub(timestamp.issued_at.as_millis());
+    // Refuse statements issued too far in the future or whose `bundle_published_at`
+    // postdates `issued_at`, and enforce inclusive `>= 5_000 ms` age cutoff.
+    if timestamp.bundle_published_at > timestamp.issued_at
+        || raw_statement_delta.is_none_or(|delta| delta < -MAX_FRESHNESS_FUTURE_SKEW_MS)
+    {
         return EngineBundleFreshness::StaleRestrictHighImpactAndDelegations {
             running_version,
             target_version: timestamp.newest_bundle_version,
-            elapsed_ms: u64::try_from(statement_age).unwrap_or(u64::MAX),
+            elapsed_ms: u64::MAX,
+            retry_after_secs,
+        };
+    }
+    let statement_age = u64::try_from(raw_statement_delta.unwrap_or(0).max(0)).unwrap_or(u64::MAX);
+    if statement_age >= MAX_FRESHNESS_STATEMENT_AGE_MS {
+        return EngineBundleFreshness::StaleRestrictHighImpactAndDelegations {
+            running_version,
+            target_version: timestamp.newest_bundle_version,
+            elapsed_ms: statement_age,
             retry_after_secs,
         };
     }
@@ -798,9 +811,7 @@ pub fn check_engine_bundle_freshness(
         .max(0);
     let elapsed_ms = u64::try_from(delta_i64).unwrap_or(0);
 
-    if elapsed_ms > ROLLOUT_WINDOW_MS {
-        let retry_after_secs =
-            NonZeroU32::new(DEFAULT_STALE_BUNDLE_RETRY_AFTER_SECS).unwrap_or(NonZeroU32::MIN);
+    if elapsed_ms >= ROLLOUT_WINDOW_MS {
         EngineBundleFreshness::StaleRestrictHighImpactAndDelegations {
             running_version,
             target_version: timestamp.newest_bundle_version,

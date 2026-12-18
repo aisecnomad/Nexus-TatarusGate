@@ -8,6 +8,22 @@
       "severity": "HIGH",
       "expires_at": "2027-01-17T00:00:00Z",
       "justification": "Debian 13.7 glibc AT_SECURE setuid/setgid OUTPUT_CHARSET privilege escalation (fixed in 2.41-12+deb13u6); non-applicable in the non-root distroless Envoy pod (runAsNonRoot: true, runAsUser: 10010, allowPrivilegeEscalation: false, capabilities.drop: [ALL], readOnlyRootFilesystem: true, zero setuid binaries). Remove once upstream envoyproxy/envoy publishes a Debian 13.8+ distroless image."
+    },
+    {
+      "image": "envoy",
+      "cve": "CVE-2026-146838",
+      "package": "libc6",
+      "severity": "HIGH",
+      "expires_at": "2027-01-17T00:00:00Z",
+      "justification": "Unfixed upstream Debian 13 glibc CP1255/yi_US locale MB_CUR_MAX wcrtomb/wcsrtombs overflow (GLIBC-SA-2026-0036, FixedVersion: null); non-reachable in distroless Envoy (no yi_US locale installed, no user-controlled locale/wcrtomb calls). Auto-invalidates once Debian ships a fixed libc6."
+    },
+    {
+      "image": "distroless-base",
+      "cve": "CVE-2026-146838",
+      "package": "libc6",
+      "severity": "HIGH",
+      "expires_at": "2027-01-17T00:00:00Z",
+      "justification": "Unfixed upstream Debian 13.8 glibc CP1255/yi_US locale MB_CUR_MAX wcrtomb/wcsrtombs overflow (GLIBC-SA-2026-0036, FixedVersion: null in 2.41-12+deb13u6); non-reachable in gcr.io/distroless/cc-debian13:nonroot UTF-8 Rust binaries (no yi_US locale installed, zero wcrtomb/wcsrtombs calls). Auto-invalidates the moment Debian publishes a FixedVersion."
     }
   ]
 }

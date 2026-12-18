@@ -715,7 +715,7 @@ fn addresses(headers: &[(String, Vec<u8>)], resource: &ResourceUri) -> bool {
 fn bearer_token(headers: &[(String, Vec<u8>)]) -> Result<Option<String>, ()> {
     let mut found = headers
         .iter()
-        .filter(|(k, _)| k == "authorization")
+        .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
         .map(|(_, v)| v.as_slice());
     let Some(value) = found.next() else {
         return Ok(None);
@@ -997,6 +997,54 @@ mod tests {
             "a repeat stays a repeat, for gate 4 to refuse"
         );
         assert!(caller_mcp_headers(&headers(&[(":path", "/mcp")])).is_empty());
+    }
+
+    #[test]
+    fn duplicate_authorization_headers_are_refused() {
+        assert_eq!(
+            bearer_token(&headers(&[
+                ("authorization", "Bearer first.token"),
+                ("authorization", "Bearer second.token"),
+            ])),
+            Err(())
+        );
+    }
+
+    #[test]
+    fn observed_settings_never_promote_unstripped_config_to_stripped() {
+        let mut configured =
+            crate::gateway::RouteSettings::conformant(Duration::from_secs(5)).configured;
+        configured.inbound_authorization_stripped = false;
+        let stream_without_auth = StreamInput {
+            headers: headers(&[(":method", "POST"), (":path", "/mcp")]),
+            body: Vec::new(),
+            protocol: None,
+            observability_mode: false,
+        };
+        let observed = observed_settings(configured, &stream_without_auth);
+        assert!(
+            !observed.inbound_authorization_stripped,
+            "an omission of Authorization by the client must not mask a misconfigured route"
+        );
+        assert!(tatarus_envoy::audit_stream_settings(&observed).is_err());
+
+        let configured_ok =
+            crate::gateway::RouteSettings::conformant(Duration::from_secs(5)).configured;
+        let stream_with_proxy_auth = StreamInput {
+            headers: headers(&[
+                (":method", "POST"),
+                (":path", "/mcp"),
+                ("proxy-authorization", "Bearer leaked"),
+            ]),
+            body: Vec::new(),
+            protocol: None,
+            observability_mode: false,
+        };
+        let observed_alias = observed_settings(configured_ok, &stream_with_proxy_auth);
+        assert!(
+            !observed_alias.inbound_authorization_stripped,
+            "any authorization alias surviving on the stream invalidates edge stripping"
+        );
     }
 
     #[test]

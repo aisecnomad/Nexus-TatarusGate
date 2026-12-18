@@ -263,3 +263,202 @@ fn keycloak_three_legged_sessions_are_unaffected_by_absent_or_agreeing_user_gran
         }
     }
 }
+
+#[test]
+fn three_legged_adapters_extract_and_bound_auth_time_and_reject_it_on_two_legged() {
+    use std::time::Duration;
+    use tatarus_crypto::jws::sign_compact;
+    use tatarus_federation::{EntraAdapter, EntraConfig, OktaAdapter, OktaConfig};
+
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let mut keys = PinnedKeySet::new();
+    keys.insert("k1", key.public_key()).unwrap();
+    let sign_jwt = |claims: serde_json::Value| -> String {
+        let hdr = serde_json::to_vec(&serde_json::json!({
+            "alg": "ES256",
+            "kid": "k1",
+            "typ": "JWT"
+        }))
+        .unwrap();
+        sign_compact(&hdr, &serde_json::to_vec(&claims).unwrap(), &key).unwrap()
+    };
+
+    let iat_s = NOW.minus(Duration::from_secs(10)).as_secs();
+    let exp_s = NOW.plus(Duration::from_secs(300)).as_secs();
+    let auth_s = NOW.minus(Duration::from_secs(120)).as_secs();
+
+    // 1. Keycloak: omitted -> None, valid -> Some(auth_time), > iat + skew -> TimeWindow.
+    let (kc, kc_key) = realm();
+    let kc_no_auth = credential(
+        &kc_key,
+        AuthFlow::ThreeLegged,
+        USER_ONLY,
+        "kc-no-at",
+        None,
+        None,
+    );
+    assert_eq!(
+        kc.verify(&kc_no_auth, AuthFlow::ThreeLegged, NOW)
+            .unwrap()
+            .auth_time,
+        None
+    );
+
+    let kc_sign = |claims: serde_json::Value| -> String {
+        let hdr = serde_json::to_vec(&serde_json::json!({
+            "alg": "ES256",
+            "kid": "kc-k1",
+            "typ": "JWT"
+        }))
+        .unwrap();
+        sign_compact(&hdr, &serde_json::to_vec(&claims).unwrap(), &kc_key).unwrap()
+    };
+    let kc_with_auth = kc_sign(serde_json::json!({
+        "iss": ISSUER,
+        "aud": "tatarus-gateway",
+        "sub": "user-alice",
+        "azp": USER_ONLY,
+        "sid": "kc-sess-77",
+        "jti": "kc-at-ok",
+        "auth_time": auth_s,
+        "iat": iat_s,
+        "exp": exp_s,
+    }));
+    assert_eq!(
+        kc.verify(&kc_with_auth, AuthFlow::ThreeLegged, NOW)
+            .unwrap()
+            .auth_time,
+        Some(UnixMillis::from_secs(auth_s))
+    );
+
+    let kc_future_auth = kc_sign(serde_json::json!({
+        "iss": ISSUER,
+        "aud": "tatarus-gateway",
+        "sub": "user-alice",
+        "azp": USER_ONLY,
+        "sid": "kc-sess-77",
+        "jti": "kc-at-future",
+        "auth_time": NOW.plus(Duration::from_secs(60)).as_secs(),
+        "iat": iat_s,
+        "exp": exp_s,
+    }));
+    assert_eq!(
+        kc.verify(&kc_future_auth, AuthFlow::ThreeLegged, NOW)
+            .unwrap_err(),
+        FederationError::TimeWindow
+    );
+
+    // 2. Entra: ThreeLegged extracts auth_time; TwoLegged rejects auth_time.
+    let entra = EntraAdapter::new(EntraConfig {
+        tenant_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+        issuer: "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0"
+            .to_owned(),
+        audience: "api://gateway".to_owned(),
+        allowed_clients: BTreeSet::from(["entra-client".to_owned()]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: Namespace::parse("corp").unwrap(),
+        keys: keys.clone(),
+    });
+    let entra_user = sign_jwt(serde_json::json!({
+        "iss": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+        "aud": "api://gateway",
+        "tid": "11111111-2222-3333-4444-555555555555",
+        "sub": "sub-1",
+        "oid": "oid-1",
+        "azp": "entra-client",
+        "sid": "sid-1",
+        "jti": "entra-u1",
+        "auth_time": auth_s,
+        "iat": iat_s,
+        "exp": exp_s,
+    }));
+    assert_eq!(
+        entra
+            .verify(&entra_user, AuthFlow::ThreeLegged, NOW)
+            .unwrap()
+            .auth_time,
+        Some(UnixMillis::from_secs(auth_s))
+    );
+
+    let entra_app_with_auth = sign_jwt(serde_json::json!({
+        "iss": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+        "aud": "api://gateway",
+        "tid": "11111111-2222-3333-4444-555555555555",
+        "sub": "app-sub",
+        "oid": "app-oid",
+        "azp": "entra-client",
+        "idtyp": "app",
+        "jti": "entra-a1",
+        "auth_time": auth_s,
+        "iat": iat_s,
+        "exp": exp_s,
+    }));
+    assert_eq!(
+        entra
+            .verify(&entra_app_with_auth, AuthFlow::TwoLegged, NOW)
+            .unwrap_err(),
+        FederationError::FlowMismatch
+    );
+
+    // 3. Okta: ThreeLegged extracts auth_time; TwoLegged rejects auth_time; auth_time <= 0 -> TimeWindow.
+    let okta = OktaAdapter::new(OktaConfig {
+        issuer: "https://okta.example/oauth2/default".to_owned(),
+        audience: "api://gateway".to_owned(),
+        allowed_clients: BTreeSet::from(["okta-client".to_owned()]),
+        allowed_typs: BTreeSet::from(["JWT".to_owned()]),
+        namespace: Namespace::parse("corp").unwrap(),
+        keys,
+    });
+    let okta_user = sign_jwt(serde_json::json!({
+        "iss": "https://okta.example/oauth2/default",
+        "aud": "api://gateway",
+        "sub": "user-1",
+        "cid": "okta-client",
+        "uid": "uid-1",
+        "sid": "sid-1",
+        "jti": "okta-u1",
+        "auth_time": auth_s,
+        "iat": iat_s,
+        "exp": exp_s,
+    }));
+    assert_eq!(
+        okta.verify(&okta_user, AuthFlow::ThreeLegged, NOW)
+            .unwrap()
+            .auth_time,
+        Some(UnixMillis::from_secs(auth_s))
+    );
+
+    let okta_zero_auth = sign_jwt(serde_json::json!({
+        "iss": "https://okta.example/oauth2/default",
+        "aud": "api://gateway",
+        "sub": "user-1",
+        "cid": "okta-client",
+        "uid": "uid-1",
+        "sid": "sid-1",
+        "jti": "okta-u2",
+        "auth_time": 0,
+        "iat": iat_s,
+        "exp": exp_s,
+    }));
+    assert_eq!(
+        okta.verify(&okta_zero_auth, AuthFlow::ThreeLegged, NOW)
+            .unwrap_err(),
+        FederationError::TimeWindow
+    );
+
+    let okta_cc_with_auth = sign_jwt(serde_json::json!({
+        "iss": "https://okta.example/oauth2/default",
+        "aud": "api://gateway",
+        "sub": "okta-client",
+        "cid": "okta-client",
+        "jti": "okta-c1",
+        "auth_time": auth_s,
+        "iat": iat_s,
+        "exp": exp_s,
+    }));
+    assert_eq!(
+        okta.verify(&okta_cc_with_auth, AuthFlow::TwoLegged, NOW)
+            .unwrap_err(),
+        FederationError::FlowMismatch
+    );
+}

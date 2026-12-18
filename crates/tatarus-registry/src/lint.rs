@@ -7,9 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
-use tatarus_core::{
-    ActionClass, AutonomyLevel, Effect, PersonId, PostKillExecution, ScopeName, UnixMillis,
-};
+use tatarus_core::{ActionClass, AutonomyLevel, Effect, PostKillExecution, ScopeName, UnixMillis};
 
 use crate::approval::RotaSchedule;
 use crate::assurance::{self, AssuranceDeny};
@@ -242,7 +240,11 @@ pub fn lint(file: &RegistryFile, now: UnixMillis) -> Vec<Finding> {
     }
 
     for group in &file.groups {
-        let distinct: BTreeSet<&PersonId> = group.members.iter().collect();
+        let distinct: BTreeSet<String> = group
+            .members
+            .iter()
+            .map(crate::rules::canonical_person_key)
+            .collect();
         if distinct.len() < 2 {
             warn(
                 FindingCode::SmallApproverGroup,
@@ -251,20 +253,24 @@ pub fn lint(file: &RegistryFile, now: UnixMillis) -> Vec<Finding> {
         }
     }
 
-    let revoked: BTreeSet<&PersonId> = file
+    let revoked: BTreeSet<String> = file
         .approvers
         .iter()
         .filter(|approver| approver.revoked)
-        .map(|approver| &approver.person)
+        .map(|approver| crate::rules::canonical_person_key(&approver.person))
         .collect();
     let window_end = now.plus(ROTA_LOOKAHEAD);
     for rota in &file.rotas {
         let covered = match &rota.schedule {
-            RotaSchedule::AlwaysOn(people) => people.iter().any(|person| !revoked.contains(person)),
+            RotaSchedule::AlwaysOn(people) => people
+                .iter()
+                .any(|person| !revoked.contains(&crate::rules::canonical_person_key(person))),
             RotaSchedule::Shifts(shifts) => {
                 let mut spans: Vec<(UnixMillis, UnixMillis)> = shifts
                     .iter()
-                    .filter(|shift| !revoked.contains(&shift.person))
+                    .filter(|shift| {
+                        !revoked.contains(&crate::rules::canonical_person_key(&shift.person))
+                    })
                     .map(|shift| (shift.from.max(now), shift.until.min(window_end)))
                     .filter(|(from, until)| from < until)
                     .collect();

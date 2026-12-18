@@ -43,6 +43,17 @@ ALTER FUNCTION tatarus_memory.lock_partition(bytea) SET search_path = pg_catalog
 ALTER FUNCTION tatarus_memory.put(bytea, bytea, text, bytea) SET search_path = pg_catalog, pg_temp;
 ALTER FUNCTION tatarus_memory.promote(text, text, bytea, bytea, text, bytea, bytea, bytea, text, bytea, bigint)
     SET search_path = pg_catalog, pg_temp;
+DO $$
+BEGIN
+    IF to_regprocedure('tatarus_memory.set_legal_hold(text,text,boolean)') IS NOT NULL THEN
+        ALTER FUNCTION tatarus_memory.set_legal_hold(text, text, boolean)
+            SET search_path = pg_catalog, pg_temp;
+    END IF;
+    IF to_regprocedure('tatarus_memory.set_legal_hold(text,text,uuid,boolean)') IS NOT NULL THEN
+        ALTER FUNCTION tatarus_memory.set_legal_hold(text, text, uuid, boolean)
+            SET search_path = pg_catalog, pg_temp;
+    END IF;
+END $$;
 
 -- Like put, plus lineage: locks every involved partition in sorted order
 -- (the same locks erasure preparation takes per target partition), refuses
@@ -60,6 +71,7 @@ DECLARE
 BEGIN
     IF p_ciphertext IS NULL OR octet_length(p_address) IS DISTINCT FROM 32
        OR octet_length(p_partition) IS DISTINCT FROM 32
+       OR p_key_id IS NULL OR char_length(p_key_id) NOT BETWEEN 1 AND 128
        OR NOT tatarus_memory.valid_lineage_addresses(p_origin_partitions, p_origin_entries) THEN
         RAISE EXCEPTION 'a derived write requires bounded lineage' USING ERRCODE = '22023';
     END IF;
@@ -113,6 +125,8 @@ BEGIN
        octet_length(p_destination_partition) IS DISTINCT FROM 32 OR
        octet_length(p_source) IS DISTINCT FROM 32 OR octet_length(p_destination) IS DISTINCT FROM 32 OR
        p_source_partition = p_destination_partition OR p_source = p_destination OR
+       p_source_key IS NULL OR p_destination_key IS NULL OR
+       char_length(p_destination_key) NOT BETWEEN 1 AND 128 OR
        p_source_ciphertext IS NULL OR p_destination_ciphertext IS NULL OR
        p_tenant IS NULL OR p_owner IS NULL OR p_valid_until IS NULL OR
        NOT tatarus_memory.valid_lineage_addresses(p_origin_partitions, p_origin_entries) THEN

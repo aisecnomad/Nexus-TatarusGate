@@ -472,3 +472,191 @@ fn reproducible_deterministic_security_benchmark_gate() {
         sha256(args)
     );
 }
+
+#[test]
+fn finalized_operation_cannot_be_reopened_and_tenant_state_is_isolated() {
+    let (mut engine, schema) = build_engine(1, 1);
+    let now = security::NOW;
+    let trace_id = TraceId::parse("22223333444455556666777788889999").unwrap();
+    let txn = Txn::from_random(777u128.to_be_bytes());
+    let op = OperationId::from_random(888u128.to_be_bytes());
+    let args = br#"{"order_id":"184","destination":"original_payment_method","amount_cents":100}"#;
+
+    let req = make_request(&schema, args, &txn, &trace_id, op.clone());
+    let out = engine.evaluate_call(&req, &mut NoOpAdvisor, now);
+    assert!(matches!(out.decision, EngineDecision::Allow(_)));
+
+    // Another tenant cannot close this tenant's open operation.
+    assert!(!engine.close_tenant_operation(
+        "other.example",
+        &op,
+        tatarus_core::Outcome::NotSent,
+        None,
+    ));
+    // Nor does another tenant share BehaviourMonitor counters for the same Txn.
+    assert!(
+        engine
+            .behaviour()
+            .counters_for_tenant("other.example", &txn)
+            .is_none()
+    );
+    assert_eq!(
+        engine
+            .behaviour()
+            .counters_for_tenant("prod.example", &txn)
+            .unwrap()
+            .in_flight,
+        1
+    );
+
+    // Owning tenant closes the operation cleanly.
+    assert!(engine.close_tenant_operation(
+        "prod.example",
+        &op,
+        tatarus_core::Outcome::Committed,
+        Some(10),
+    ));
+
+    // Re-evaluating a finalized OperationId under the same tenant is refused at Gate 4.
+    let replay = engine.evaluate_call(&req, &mut NoOpAdvisor, now);
+    match replay.decision {
+        EngineDecision::Deny { refusal, .. } => {
+            assert_eq!(refusal.reason, tatarus_core::Reason::PolicyError);
+        }
+        EngineDecision::Allow(_)
+        | EngineDecision::Hold { .. }
+        | EngineDecision::BudgetDenied { .. }
+        | EngineDecision::Outage { .. } => {
+            panic!("expected PolicyError denial on finalized OperationId")
+        }
+    }
+}
+
+#[test]
+fn arg_zones_accepts_nullable_opaque_and_extra_args_while_propagating_zone3_taint() {
+    let schema_json = json!({
+        "type": "object",
+        "required": ["order_id", "destination", "amount_cents"],
+        "additionalProperties": true,
+        "properties": {
+            "order_id": { "type": "string" },
+            "destination": { "type": "string" },
+            "amount_cents": { "type": "integer", "minimum": 0, "maximum": 100000 },
+            "note": { "type": ["string", "null"] },
+            "opaque_meta": { "oneOf": [{ "type": "string" }, { "type": "integer" }] }
+        }
+    });
+    let compiled = compile(
+        &tatarus_canon::from_serde_json(&schema_json).unwrap(),
+        &SchemaLimits::DEFAULT,
+    )
+    .unwrap();
+    let cedar_type = to_cedar_type(&policy_type(&compiled));
+    let schema_text = BASE_SCHEMA
+        .replace("input: {},", &format!("input: {cedar_type},"))
+        .replace(
+            "arg_zones: {},",
+            "arg_zones: { order_id?: Long, destination?: Long, amount_cents?: Long, note?: Long },",
+        );
+    let policy_schema = PolicySchema::parse(&schema_text).unwrap();
+    let floor_forbid_untrusted = r#"
+@id("forbid-untrusted-refund")
+forbid (
+    principal,
+    action == Tatarus::Action::"tools/call",
+    resource == Tatarus::Tool::"payments/refund"
+)
+when {
+    context.tree.untrusted_content
+};
+"#;
+    let floor = PlatformFloor::load(&BundleSource {
+        annotation_semantics: ANNOTATION_SEMANTICS,
+        version: BundleVersion(1),
+        schema: &policy_schema,
+        policies: floor_forbid_untrusted,
+    })
+    .unwrap();
+    let team = TeamPolicy::load(
+        Namespace::parse("finance").unwrap(),
+        &BundleSource {
+            annotation_semantics: ANNOTATION_SEMANTICS,
+            version: BundleVersion(1),
+            schema: &policy_schema,
+            policies: REFUND_TEAM_POLICY,
+        },
+    )
+    .unwrap();
+    let store =
+        PolicyStore::new(TrustDomain::parse("prod.example").unwrap(), floor, [team]).unwrap();
+    let mut engine = DecisionEngine::new(store, BudgetLedger::new(BudgetPolicy::default()))
+        .with_record_check(Arc::new(security::RefundRecords));
+
+    let now = security::NOW;
+    let trace_id = TraceId::parse("33334444555566667777888899990000").unwrap();
+    let txn = Txn::from_random(991u128.to_be_bytes());
+    let args = br#"{"order_id":"184","destination":"original_payment_method","amount_cents":100,"note":null,"opaque_meta":"v1","extra_field":"benign"}"#;
+
+    let classes = ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord]));
+    let (grant, registry, _) = security::authority_with_extra_args(
+        &txn,
+        &classes,
+        &["note", "opaque_meta", "extra_field"],
+    );
+
+    // Positive: Zone 2 nullable-null, opaque, and additionalProperties keys pass Gate 4 and allow.
+    let op_clean = OperationId::from_random(992u128.to_be_bytes());
+    let mut req_clean = make_request(&compiled, args, &txn, &trace_id, op_clean.clone());
+    req_clean.task_grant = Some(grant.clone());
+    req_clean.registry = Arc::clone(&registry);
+    req_clean.arg_zones = json!({
+        "order_id": 2,
+        "destination": 2,
+        "amount_cents": 2,
+        "note": 2,
+        "opaque_meta": 2,
+        "extra_field": 2
+    });
+    let out_clean = engine.evaluate_call(&req_clean, &mut NoOpAdvisor, now);
+    match out_clean.decision {
+        EngineDecision::Allow(allowed) => {
+            assert!(
+                allowed.covers(&req_clean),
+                "EngineAllowed::covers must accept requests with projected arg_zones"
+            );
+        }
+        EngineDecision::Deny { .. }
+        | EngineDecision::Hold { .. }
+        | EngineDecision::BudgetDenied { .. }
+        | EngineDecision::Outage { .. } => {
+            panic!("expected Allow for clean omitted args")
+        }
+    }
+    assert!(engine.close_operation(&op_clean, tatarus_core::Outcome::NotSent, None));
+
+    // Negative: Zone 3 taint on an omitted/unprojected `extra_field` folds into `context.tree.untrusted_content` (`INV-10`).
+    let op_tainted = OperationId::from_random(993u128.to_be_bytes());
+    let mut req_tainted = make_request(&compiled, args, &txn, &trace_id, op_tainted);
+    req_tainted.task_grant = Some(grant);
+    req_tainted.registry = registry;
+    req_tainted.arg_zones = json!({
+        "order_id": 2,
+        "destination": 2,
+        "amount_cents": 2,
+        "note": 2,
+        "opaque_meta": 2,
+        "extra_field": 3
+    });
+    let out_tainted = engine.evaluate_call(&req_tainted, &mut NoOpAdvisor, now);
+    match out_tainted.decision {
+        EngineDecision::Deny { refusal, .. } => {
+            assert_eq!(refusal.reason, tatarus_core::Reason::PolicyDenied);
+        }
+        EngineDecision::Allow(_)
+        | EngineDecision::Hold { .. }
+        | EngineDecision::BudgetDenied { .. }
+        | EngineDecision::Outage { .. } => {
+            panic!("expected PolicyDenied when omitted arg carries Zone 3 taint")
+        }
+    }
+}

@@ -698,6 +698,8 @@ enum Step {
 struct Stream<G: Gateway> {
     server: ProcessingServer<G>,
     sender: Option<MessageSender>,
+    /// Whether `RequestHeaders` has already arrived on this gRPC stream.
+    started: bool,
     /// The admitted call, from request headers until the body is complete.
     waiting: Option<Waiting<G>>,
     request_headers: Vec<(String, Vec<u8>)>,
@@ -723,6 +725,7 @@ impl<G: Gateway> Stream<G> {
         Self {
             server,
             sender: Some(sender),
+            started: false,
             waiting: None,
             request_headers: Vec::new(),
             protocol: None,
@@ -799,7 +802,11 @@ impl<G: Gateway> Stream<G> {
         headers: Option<crate::proto::HeaderMap>,
         end_of_stream: bool,
     ) -> Step {
-        if self.waiting.is_some() || self.sent.is_some() || self.local_reply {
+        if std::mem::replace(&mut self.started, true)
+            || self.waiting.is_some()
+            || self.sent.is_some()
+            || self.local_reply
+        {
             // Request headers twice on one stream, or after a response.
             return Step::Last(policy_error(None));
         }
@@ -1231,7 +1238,11 @@ impl<G: Gateway> Stream<G> {
                         "content-length",
                         body.len().to_string().as_bytes(),
                     )],
-                    remove_headers: vec![RECORD_HEADER.to_owned(), OPERATION_HEADER.to_owned()],
+                    remove_headers: vec![
+                        "transfer-encoding".to_owned(),
+                        RECORD_HEADER.to_owned(),
+                        OPERATION_HEADER.to_owned(),
+                    ],
                 };
                 Step::Reply(reported(
                     replace_body(EnvoyResponseKind::Response, phase, body, Some(mutation)),

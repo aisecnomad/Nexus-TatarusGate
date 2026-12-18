@@ -204,7 +204,11 @@ impl Handler {
             )
             .map_err(ApprovalError::NotEligible)?;
         if let Approvers::Group { rota, .. } = &hold.approvers
-            && !ctx.registry.on_duty(rota, now).contains(&login.person)
+            && !ctx
+                .registry
+                .on_duty(rota, now)
+                .into_iter()
+                .any(|p| p.as_str().eq_ignore_ascii_case(login.person.as_str()))
         {
             return Err(ApprovalError::ApproverUnavailable);
         }
@@ -212,17 +216,25 @@ impl Handler {
             .ticket
             .approvals_by_rule
             .get(rule)
-            .is_some_and(|people| people.contains_key(login.person))
+            .is_some_and(|people| {
+                people.keys().any(|existing| {
+                    existing
+                        .as_str()
+                        .eq_ignore_ascii_case(login.person.as_str())
+                })
+            })
         {
             return Err(ApprovalError::DuplicateApproverForRule);
         }
         if self.ticket.distinct_person_across_rules
             && matches!(hold.approvers, Approvers::Group { .. })
-            && self
-                .ticket
-                .approvals_by_rule
-                .values()
-                .any(|people| people.contains_key(login.person))
+            && self.ticket.approvals_by_rule.values().any(|people| {
+                people.keys().any(|existing| {
+                    existing
+                        .as_str()
+                        .eq_ignore_ascii_case(login.person.as_str())
+                })
+            })
         {
             return Err(ApprovalError::DuplicateApproverAcrossRules);
         }
@@ -246,10 +258,12 @@ impl Handler {
             .challenges
             .retain(|id, challenge| challenge.used || self.pending.contains_key(id));
         if self.pending.len() >= MAX_CHALLENGES_PER_TICKET
-            || self
-                .pending
-                .values()
-                .any(|p| p.rule == *rule && &p.person == ctx.login.person)
+            || self.pending.values().any(|p| {
+                p.rule == *rule
+                    && p.person
+                        .as_str()
+                        .eq_ignore_ascii_case(ctx.login.person.as_str())
+            })
         {
             return Err(ApprovalError::ChallengeInvalid);
         }
@@ -334,7 +348,12 @@ impl Handler {
             .pending
             .get(&id)
             .ok_or(ApprovalError::ChallengeInvalid)?;
-        if pending.session != ctx.login.session || &pending.person != ctx.login.person {
+        if pending.session != ctx.login.session
+            || !pending
+                .person
+                .as_str()
+                .eq_ignore_ascii_case(ctx.login.person.as_str())
+        {
             return Err(ApprovalError::CallerMismatch);
         }
         let rule = pending.rule.clone();
@@ -389,7 +408,12 @@ impl Handler {
             .registry
             .approver_by_credential_id(&credential_id)
             .ok_or(ApprovalError::ChallengeInvalid)?;
-        if &approver.person != ctx.login.person || credential.enrolled_at > issued {
+        if !approver
+            .person
+            .as_str()
+            .eq_ignore_ascii_case(ctx.login.person.as_str())
+            || credential.enrolled_at > issued
+        {
             return Err(ApprovalError::CallerMismatch);
         }
         let prior = counters

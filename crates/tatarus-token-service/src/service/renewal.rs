@@ -207,7 +207,7 @@ impl TokenService {
         )?;
 
         let actor_isolation = actor_agent.effective_isolation();
-        self.enforce_pod_state_isolation(
+        let pod_binding = self.pod_binding(
             &prev_meta.actor_spiffe,
             &prev.pod_uid,
             actor_isolation,
@@ -316,6 +316,9 @@ impl TokenService {
         };
         self.store
             .add_token(&prev.txn, jti.clone(), next_lineage, next_meta);
+        if let Some((pod, state)) = pod_binding {
+            self.bind_pod(pod, state);
+        }
 
         let mint_record = MintRecord {
             // A token minted for an operation was refused above: a renewal is for none.

@@ -36,8 +36,16 @@ pub(crate) fn authority(
     txn: &Txn,
     classes: &ActionClasses,
 ) -> (VerifiedTaskGrant, Arc<Registry>, ResourceUri) {
+    authority_with_extra_args(txn, classes, &[])
+}
+
+pub(crate) fn authority_with_extra_args(
+    txn: &Txn,
+    classes: &ActionClasses,
+    extra_args: &[&str],
+) -> (VerifiedTaskGrant, Arc<Registry>, ResourceUri) {
     let sink = classes.contains(ActionClass::ExternalSink);
-    let (backend, tool, scope, tier, arguments): (_, _, _, _, &[&str]) = if sink {
+    let (backend, tool, scope, tier, base_arguments): (_, _, _, _, &[&str]) = if sink {
         ("webhook", "send", "webhook:send", 3, &["url", "body"])
     } else {
         (
@@ -51,8 +59,9 @@ pub(crate) fn authority(
     let audience = ResourceUri::parse(&format!("https://{backend}.prod.example/mcp")).unwrap();
     let backend_name = BackendName::parse(backend).unwrap();
     let tool_name = ToolName::parse(tool).unwrap();
-    let clauses = arguments
+    let clauses = base_arguments
         .iter()
+        .chain(extra_args.iter())
         .map(|&argument| GrantClause {
             selector: GrantSelector::Tool {
                 backend: backend_name.clone(),

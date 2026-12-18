@@ -48,17 +48,45 @@ impl TreeCounters {
         }
     }
 
-    /// Records a call timestamp and drains entries outside the window.
+    /// Records a call timestamp in tests.
+    #[cfg(test)]
     pub(crate) fn record_call(&mut self, now: UnixMillis) {
         self.recent_timestamps.push(now);
     }
 
     /// How many calls fall within the last `window_ms` milliseconds.
+    #[cfg(test)]
     pub(crate) fn calls_in_window(&mut self, now: UnixMillis, window_ms: u64) -> u64 {
         let cutoff = now
             .as_millis()
             .saturating_sub(i64::try_from(window_ms).unwrap_or(i64::MAX));
         self.recent_timestamps.retain(|ts| ts.as_millis() >= cutoff);
+        u64::try_from(self.recent_timestamps.len()).unwrap_or(u64::MAX)
+    }
+
+    /// Prunes expired window entries first, records `now` while capping
+    /// retained timestamps to `max_retained` (keeping the newest timestamps so
+    /// an ongoing retry storm continues advancing the frequency window without
+    /// unbounded `Vec` growth), and returns the in-window count.
+    pub(crate) fn record_and_count_window(
+        &mut self,
+        now: UnixMillis,
+        window_ms: u64,
+        max_retained: usize,
+    ) -> u64 {
+        let cutoff = now
+            .as_millis()
+            .saturating_sub(i64::try_from(window_ms).unwrap_or(i64::MAX));
+        self.recent_timestamps.retain(|ts| ts.as_millis() >= cutoff);
+        let cap = max_retained.max(1);
+        if self.recent_timestamps.len() >= cap {
+            let excess = self
+                .recent_timestamps
+                .len()
+                .saturating_sub(cap.saturating_sub(1));
+            self.recent_timestamps.drain(..excess);
+        }
+        self.recent_timestamps.push(now);
         u64::try_from(self.recent_timestamps.len()).unwrap_or(u64::MAX)
     }
 
@@ -76,11 +104,45 @@ impl TreeCounters {
         }
     }
 
-    /// Records a call signature and returns how many times it has been seen.
-    pub(crate) fn record_call_signature(&mut self, signature: &Sha256Digest) -> u64 {
-        let count = self.call_signatures.entry(*signature).or_insert(0);
-        *count = count.saturating_add(1);
-        *count
+    /// Previews what the call signature count would be without mutating
+    /// `call_signatures`, returning `u64::MAX` if inserting a new key would
+    /// exceed `max_signatures`.
+    #[must_use]
+    pub(crate) fn preview_call_signature_bounded(
+        &self,
+        signature: &Sha256Digest,
+        max_signatures: usize,
+    ) -> u64 {
+        if let Some(&count) = self.call_signatures.get(signature) {
+            return count.saturating_add(1);
+        }
+        if self.call_signatures.len() >= max_signatures.max(1) {
+            return u64::MAX;
+        }
+        1
+    }
+
+    /// Records a call signature and returns how many times it has been seen,
+    /// refusing to grow `call_signatures` past `max_signatures` distinct keys.
+    pub(crate) fn record_call_signature_bounded(
+        &mut self,
+        signature: &Sha256Digest,
+        max_signatures: usize,
+    ) -> u64 {
+        if let Some(count) = self.call_signatures.get_mut(signature) {
+            *count = count.saturating_add(1);
+            return *count;
+        }
+        if self.call_signatures.len() >= max_signatures.max(1) {
+            return u64::MAX;
+        }
+        self.call_signatures.insert(*signature, 1);
+        1
+    }
+
+    #[cfg(test)]
+    fn record_call_signature(&mut self, signature: &Sha256Digest) -> u64 {
+        self.record_call_signature_bounded(signature, usize::MAX)
     }
 }
 

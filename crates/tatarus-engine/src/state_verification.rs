@@ -118,6 +118,10 @@ pub enum TransitionError {
     },
 }
 
+/// Maximum operations retained in [`EngineStateVerifier`] before the oldest
+/// terminal (`Settled`, `Released`, `Closed`) entries are evicted.
+pub const MAX_TRACKED_VERIFIER_OPERATIONS: usize = 65_536;
+
 /// Tracks operation state transitions and checks engine-level invariants.
 ///
 /// An allowed operation moves through `Open -> Settled | Released | Closed`,
@@ -130,6 +134,7 @@ pub enum TransitionError {
 pub struct EngineStateVerifier {
     operations: BTreeMap<OperationId, OperationPhase>,
     outcomes: BTreeMap<OperationId, RecordedOutcome>,
+    terminal_order: std::collections::VecDeque<OperationId>,
     evaluation_count: u64,
     violation_count: u64,
 }
@@ -147,8 +152,24 @@ impl EngineStateVerifier {
         Self {
             operations: BTreeMap::new(),
             outcomes: BTreeMap::new(),
+            terminal_order: std::collections::VecDeque::new(),
             evaluation_count: 0,
             violation_count: 0,
+        }
+    }
+
+    fn trim_terminal_if_full(&mut self) {
+        while self.operations.len() >= MAX_TRACKED_VERIFIER_OPERATIONS {
+            let Some(oldest) = self.terminal_order.pop_front() else {
+                break;
+            };
+            if matches!(
+                self.operations.get(&oldest),
+                Some(OperationPhase::Settled | OperationPhase::Released | OperationPhase::Closed)
+            ) {
+                self.operations.remove(&oldest);
+                self.outcomes.remove(&oldest);
+            }
         }
     }
 
@@ -156,8 +177,8 @@ impl EngineStateVerifier {
     ///
     /// The operation enters [`OperationPhase::Open`] for `Allow` (which
     /// reserves budget), [`OperationPhase::Held`] for `Hold` (which reserves
-    /// nothing), or [`OperationPhase::Released`] for `Deny`,
-    /// `BudgetExhausted` and `Outage` (which never dispatch).
+    /// nothing), or [`OperationPhase::Released`] for `Deny` (and for an
+    /// unheld first evaluation ending in `BudgetExhausted` or `Outage`).
     ///
     /// An operation whose reservation is still open keeps it whatever is
     /// evaluated under its id. The engine refuses a reused id with a denial,
@@ -165,10 +186,12 @@ impl EngineStateVerifier {
     /// released: the evaluation is counted and the phase is unchanged.
     ///
     /// A held operation may be evaluated again: `Allow` opens it (the
-    /// approval flow), `Hold` keeps it held, and any other outcome releases
-    /// it. A settled, released or closed operation is terminal: re-evaluating
-    /// it under the same id is refused, so a denial or finalization can never
-    /// be overwritten by a later evaluation. This is where
+    /// approval flow), `Hold`, `BudgetExhausted` and `Outage` keep it held so
+    /// transient `429`/`503` retry responses do not permanently brick an
+    /// approved retry, and `Deny` terminally releases it. A settled, released
+    /// or closed operation is terminal: re-evaluating it under the same id is
+    /// refused, so a denial or finalization can never be overwritten by a
+    /// later evaluation. This is where
     /// [`EngineStateInvariant::NoDoubleFinalization`] and
     /// [`EngineStateInvariant::ClosedNotOpen`] are also enforced.
     ///
@@ -187,7 +210,7 @@ impl EngineStateVerifier {
         outcome: RecordedOutcome,
     ) -> Result<StateTransition, TransitionError> {
         self.evaluation_count = self.evaluation_count.saturating_add(1);
-        match self.operations.get(op) {
+        let was_held = match self.operations.get(op) {
             Some(OperationPhase::Open) => {
                 return match outcome {
                     RecordedOutcome::Allow => Err(TransitionError::AlreadyOpen),
@@ -200,13 +223,21 @@ impl EngineStateVerifier {
             Some(OperationPhase::Settled) => return Err(TransitionError::AlreadySettled),
             Some(OperationPhase::Released) => return Err(TransitionError::AlreadyReleased),
             Some(OperationPhase::Closed) => return Err(TransitionError::AlreadyClosed),
-            Some(OperationPhase::Held) | None => {}
+            Some(OperationPhase::Held) => true,
+            None => false,
+        };
+        if !self.operations.contains_key(op) {
+            self.trim_terminal_if_full();
         }
         self.outcomes.insert(op.clone(), outcome);
         let phase = match outcome {
             RecordedOutcome::Allow => OperationPhase::Open,
             RecordedOutcome::Hold => OperationPhase::Held,
+            RecordedOutcome::BudgetExhausted | RecordedOutcome::Outage if was_held => {
+                OperationPhase::Held
+            }
             RecordedOutcome::Deny | RecordedOutcome::BudgetExhausted | RecordedOutcome::Outage => {
+                self.terminal_order.push_back(op.clone());
                 OperationPhase::Released
             }
         };
@@ -387,21 +418,29 @@ impl EngineStateVerifier {
         match (current, target) {
             (OperationPhase::Open, OperationPhase::Settled) => {
                 self.operations.insert(op.clone(), OperationPhase::Settled);
+                self.terminal_order.push_back(op.clone());
                 Ok(StateTransition::Settled)
             }
             (OperationPhase::Open, OperationPhase::Released) => {
                 self.operations.insert(op.clone(), OperationPhase::Released);
+                self.terminal_order.push_back(op.clone());
                 Ok(StateTransition::Released)
             }
             (OperationPhase::Open, OperationPhase::Closed) => {
                 self.operations.insert(op.clone(), OperationPhase::Closed);
+                self.terminal_order.push_back(op.clone());
                 Ok(StateTransition::Closed)
             }
             (OperationPhase::Settled, OperationPhase::Closed) => {
                 self.operations.insert(op.clone(), OperationPhase::Closed);
                 Ok(StateTransition::Closed)
             }
-            (OperationPhase::Released | OperationPhase::Held, OperationPhase::Closed) => {
+            (OperationPhase::Held, OperationPhase::Closed) => {
+                self.operations.insert(op.clone(), OperationPhase::Closed);
+                self.terminal_order.push_back(op.clone());
+                Ok(StateTransition::Closed)
+            }
+            (OperationPhase::Released, OperationPhase::Closed) => {
                 self.operations.insert(op.clone(), OperationPhase::Closed);
                 Ok(StateTransition::Closed)
             }
@@ -846,6 +885,22 @@ mod tests {
         assert_eq!(v.phase_of(&id), Some(OperationPhase::Released));
     }
 
+    #[test]
+    fn held_operation_survives_transient_outage_and_budget_exhausted() {
+        let mut v = EngineStateVerifier::new();
+        let id = op(74);
+        v.record_evaluation(&id, RecordedOutcome::Hold).unwrap();
+        v.record_evaluation(&id, RecordedOutcome::Outage).unwrap();
+        assert_eq!(v.phase_of(&id), Some(OperationPhase::Held));
+        v.record_evaluation(&id, RecordedOutcome::BudgetExhausted)
+            .unwrap();
+        assert_eq!(v.phase_of(&id), Some(OperationPhase::Held));
+        v.record_evaluation(&id, RecordedOutcome::Allow).unwrap();
+        assert_eq!(v.phase_of(&id), Some(OperationPhase::Open));
+        assert_eq!(v.record_settlement(&id).unwrap(), StateTransition::Settled);
+        assert!(v.is_consistent());
+    }
+
     fn verifier_in_phase(phase: OperationPhase, id: &OperationId) -> EngineStateVerifier {
         let mut v = EngineStateVerifier::new();
         match phase {
@@ -900,8 +955,8 @@ mod tests {
             (Held, Allow, ok.clone(), Open, Allow),
             (Held, Deny, ok.clone(), Released, Deny),
             (Held, Hold, ok.clone(), Held, Hold),
-            (Held, BudgetExhausted, ok.clone(), Released, BudgetExhausted),
-            (Held, Outage, ok.clone(), Released, Outage),
+            (Held, BudgetExhausted, ok.clone(), Held, BudgetExhausted),
+            (Held, Outage, ok.clone(), Held, Outage),
             (
                 Settled,
                 Allow,
