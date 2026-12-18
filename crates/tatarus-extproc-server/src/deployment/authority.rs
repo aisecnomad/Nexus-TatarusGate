@@ -91,28 +91,74 @@ impl<X: ExchangeSource> Deployment<X> {
     /// Returns false on a conflicting, stale or full store.
     #[must_use]
     pub fn install_task_grant(&self, grant: VerifiedTaskGrant) -> bool {
+        self.install_task_grant_checked(grant).is_some()
+    }
+
+    /// Like [`Self::install_task_grant`], returning `Some(true)` if a new grant
+    /// was inserted, `Some(false)` if an identical grant was already present,
+    /// and `None` if refused.
+    pub(crate) fn install_task_grant_checked(&self, grant: VerifiedTaskGrant) -> Option<bool> {
         let now = self.shared.now();
         let registry = &self.trust().registry;
         if grant.registry_digest() != *registry.digest()
             || grant.issued_at() > now
             || grant.expires_at() <= now
         {
-            return false;
+            return None;
         }
         let Ok(mut grants) = self.shared.authority.grants.lock() else {
-            return false;
+            return None;
         };
         grants
             .retain(|_, old| old.expires_at() > now && old.registry_digest() == *registry.digest());
         let key = (grant.txn().clone(), grant.subject().actor.clone());
         if let Some(existing) = grants.get(&key) {
-            return existing.digest() == grant.digest();
+            return (existing.digest() == grant.digest()).then_some(false);
         }
         if grants.len() >= CAPACITY {
-            return false;
+            return None;
         }
         grants.insert(key, grant);
-        true
+        Some(true)
+    }
+
+    /// Removes a newly installed task grant when a subsequent atomic ceremony
+    /// commit step fails, leaving any pre-existing grant untouched.
+    pub(crate) fn remove_task_grant_if_digest(
+        &self,
+        txn: &Txn,
+        actor: &SpiffeId,
+        expected_digest: Sha256Digest,
+    ) {
+        if let Ok(mut grants) = self.shared.authority.grants.lock() {
+            let key = (txn.clone(), actor.clone());
+            if grants
+                .get(&key)
+                .is_some_and(|existing| existing.digest() == expected_digest)
+            {
+                grants.remove(&key);
+            }
+        }
+    }
+
+    /// Removes a staged approved write when subsequent Token Service handoff
+    /// fails, matching the exact ticket digest `h`.
+    pub(crate) fn remove_staged_write_if_h(
+        &self,
+        txn: &Txn,
+        actor: &SpiffeId,
+        body: &[u8],
+        expected_h: Sha256Digest,
+    ) {
+        if let Ok(mut writes) = self.shared.authority.writes.lock() {
+            let key = (txn.clone(), actor.clone(), sha256(body));
+            if writes
+                .get(&key)
+                .is_some_and(|existing| existing.h == expected_h)
+            {
+                writes.remove(&key);
+            }
+        }
     }
 }
 
