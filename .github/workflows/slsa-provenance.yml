@@ -91,12 +91,10 @@ jobs:
           set -euo pipefail
           rustup_home="$RUNNER_TEMP/slsa-difffuzz-rustup"
           mkdir -m 700 "$rustup_home"
-          printf 'RUSTUP_HOME=%s\n' "$rustup_home" >> "$GITHUB_ENV"
-          export RUSTUP_HOME="$rustup_home"
-          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          RUSTUP_HOME="$rustup_home" rustup toolchain install 1.100.0 --profile minimal --no-self-update
       - name: Differential fuzz campaign (one hour, seeded)
         run: |
-          cargo +1.100.0 build -p tatarus-canon --features difffuzz \
+          RUSTUP_HOME="$RUNNER_TEMP/slsa-difffuzz-rustup" cargo +1.100.0 build -p tatarus-canon --features difffuzz \
             --bin canon-difffuzz --locked
           (cd controller && go test -c -o ../target/difffuzz-go ./internal/jcs/difffuzz)
           python3 contracts/jcs/difffuzz/difffuzz.py --seed 20261217 --seconds 3600
