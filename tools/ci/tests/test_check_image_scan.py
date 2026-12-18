@@ -355,6 +355,55 @@ class ImageScanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check()
 
+    def test_distroless_base_exception_allows_only_unfixed_os_pkgs_high(self):
+        base_exc = {
+            "schema": "tatarusgate/image-scan-exceptions/v1",
+            "exceptions": [
+                *self.exceptions["exceptions"],
+                {
+                    "image": "distroless-base",
+                    "cve": "CVE-2026-146838",
+                    "package": "libc6",
+                    "severity": "HIGH",
+                    "expires_at": "2027-01-17T00:00:00Z",
+                    "justification": "Unfixed Debian 13 glibc CP1255 locale bug unreachable in distroless Rust binaries.",
+                },
+            ],
+        }
+        self.write("base-exc.json", base_exc)
+
+        # 1. Positive: Unfixed Debian os-pkgs HIGH finding passes when excepted on distroless-base.
+        report = json.loads((self.root / "tatarusctl.json").read_text(encoding="utf-8"))
+        report["Results"][0]["Vulnerabilities"] = [
+            {"VulnerabilityID": "CVE-2026-146838", "PkgName": "libc6", "Severity": "HIGH"}
+        ]
+        self.write("tatarusctl.json", report)
+        ok = self.check(exceptions_path=self.root / "base-exc.json")
+        self.assertIs(ok["passes"], True)
+        self.assertEqual(len(ok["images"]["tatarusctl"]["applied_exceptions"]), 1)
+
+        # 2. Negative: Once Debian publishes a FixedVersion, distroless-base exception auto-invalidates.
+        report["Results"][0]["Vulnerabilities"] = [
+            {
+                "VulnerabilityID": "CVE-2026-146838",
+                "PkgName": "libc6",
+                "Severity": "HIGH",
+                "FixedVersion": "2.41-12+deb13u7",
+            }
+        ]
+        self.write("tatarusctl.json", report)
+        fixed_fail = self.check(exceptions_path=self.root / "base-exc.json")
+        self.assertIs(fixed_fail["passes"], False)
+
+        # 3. Negative: First-party Cargo lang-pkgs HIGH finding NEVER matches distroless-base exception.
+        report["Results"][0]["Vulnerabilities"] = []
+        report["Results"][1]["Vulnerabilities"] = [
+            {"VulnerabilityID": "CVE-2026-146838", "PkgName": "libc6", "Severity": "HIGH"}
+        ]
+        self.write("tatarusctl.json", report)
+        cargo_fail = self.check(exceptions_path=self.root / "base-exc.json")
+        self.assertIs(cargo_fail["passes"], False)
+
 
 if __name__ == "__main__":
     unittest.main()

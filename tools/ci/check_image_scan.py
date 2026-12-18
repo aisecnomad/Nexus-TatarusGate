@@ -58,9 +58,11 @@ def require_no_suppressions(container: dict, context: str) -> None:
             )
 
 
-def load_exceptions(exceptions_path: Path | None, now: datetime) -> tuple[dict[tuple[str, str, str], dict], str | None]:
+def load_exceptions(
+    exceptions_path: Path | None, now: datetime
+) -> tuple[dict[tuple[str, str, str], dict], dict[tuple[str, str, str], dict], str | None]:
     if exceptions_path is None:
-        return {}, None
+        return {}, {}, None
     doc, pin = read_measurement(exceptions_path, None)
     require(
         doc.get("schema") == "tatarusgate/image-scan-exceptions/v1",
@@ -68,7 +70,8 @@ def load_exceptions(exceptions_path: Path | None, now: datetime) -> tuple[dict[t
     )
     entries = doc.get("exceptions")
     require(isinstance(entries, list), "exceptions must be a list")
-    indexed: dict[tuple[str, str, str], dict] = {}
+    envoy_indexed: dict[tuple[str, str, str], dict] = {}
+    base_indexed: dict[tuple[str, str, str], dict] = {}
     for entry in entries:
         require(isinstance(entry, dict), "exception entry must be an object")
         image = entry.get("image")
@@ -77,9 +80,13 @@ def load_exceptions(exceptions_path: Path | None, now: datetime) -> tuple[dict[t
         severity = entry.get("severity")
         justification = entry.get("justification")
         expires_at = timestamp(entry.get("expires_at"))
-        # Zero exceptions are permitted for first-party service images; only
-        # time-bounded HIGH exceptions on upstream Envoy are allowed.
-        require(image == "envoy", "exceptions are permitted only for the upstream envoy image")
+        # Zero exceptions are permitted for first-party Cargo crates or CRITICAL findings;
+        # only time-bounded HIGH exceptions on upstream Envoy or unfixed Debian distroless
+        # base OS packages are allowed.
+        require(
+            image in {"envoy", "distroless-base"},
+            "exceptions are permitted only for 'envoy' or 'distroless-base'",
+        )
         require(isinstance(cve, str) and CVE_RE.fullmatch(cve) is not None, "invalid exception CVE")
         require(isinstance(package, str) and 0 < len(package) <= 128, "invalid exception package")
         require(severity == "HIGH", "only HIGH severity exceptions are permitted; CRITICAL never allowed")
@@ -92,9 +99,10 @@ def load_exceptions(exceptions_path: Path | None, now: datetime) -> tuple[dict[t
             f"exception {cve} on {package} is expired or exceeds 90-day window",
         )
         key = (cve, package, severity)
-        require(key not in indexed, f"duplicate exception for {key}")
-        indexed[key] = entry
-    return indexed, pin
+        target = envoy_indexed if image == "envoy" else base_indexed
+        require(key not in target, f"duplicate exception for {image} {key}")
+        target[key] = entry
+    return envoy_indexed, base_indexed, pin
 
 
 def read_envoy_pin(values_path: Path) -> str:
@@ -155,11 +163,14 @@ def validate_report_envelope(
 def tally_findings(
     results: list[dict],
     exceptions: dict[tuple[str, str, str], dict] | None = None,
+    *,
+    os_pkgs_unfixed_only: bool = False,
 ) -> tuple[Counter[str], list[dict], bool]:
     counts: Counter[str] = Counter()
     applied_exceptions: list[dict] = []
     unexcepted_severe = False
     for result in results:
+        result_class = result.get("Class")
         vulnerabilities = result.get("Vulnerabilities")
         if vulnerabilities is None:
             vulnerabilities = []
@@ -177,7 +188,17 @@ def tally_findings(
             counts[severity] += 1
             if severity in ("HIGH", "CRITICAL"):
                 key = (cve, pkg if isinstance(pkg, str) else "", severity)
-                if exceptions and severity == "HIGH" and key in exceptions:
+                fixed_version = item.get("FixedVersion")
+                is_unfixed = fixed_version is None or (
+                    isinstance(fixed_version, str) and fixed_version.strip() == ""
+                )
+                eligible = (
+                    bool(exceptions)
+                    and severity == "HIGH"
+                    and key in exceptions
+                    and (not os_pkgs_unfixed_only or (result_class == "os-pkgs" and is_unfixed))
+                )
+                if eligible and exceptions is not None:
                     applied_exceptions.append(
                         {
                             "cve": cve,
@@ -268,7 +289,7 @@ def check(
 ) -> dict:
     manifest, distribution_pin = read_measurement(distribution / "distribution.json", None)
     metadata, database_pin, updated = validate_database(database, now)
-    exceptions, exceptions_pin = load_exceptions(exceptions_path, now)
+    envoy_exceptions, base_exceptions, exceptions_pin = load_exceptions(exceptions_path, now)
 
     rows: dict[str, dict] = {}
     passed = True
@@ -305,14 +326,19 @@ def check(
                 and len(cargo_results) == 1,
                 "OS or exact service dependency inventory was not scanned",
             )
-            counts, _, safe = tally_findings(results, exceptions=None)
+            counts, applied, safe = tally_findings(
+                results, exceptions=base_exceptions, os_pkgs_unfixed_only=True
+            )
             passed = passed and safe
-            rows[service] = {
+            row = {
                 "image_config_digest": expected,
                 "scan_sha256": pin,
                 "findings": {key: counts[key] for key in sorted(SEVERITIES)},
                 "no_high_or_critical": safe,
             }
+            if applied:
+                row["applied_exceptions"] = applied
+            rows[service] = row
     elif manifest.get("scope") == "engineering":
         require(
             manifest.get("release_authorized") is False
@@ -343,9 +369,11 @@ def check(
             len(os_results) >= 1 and len(cargo_results) == 1,
             "both Debian distroless OS packages and CycloneDX Cargo inventory must be scanned",
         )
-        counts, _, safe = tally_findings(results, exceptions=None)
+        counts, applied, safe = tally_findings(
+            results, exceptions=base_exceptions, os_pkgs_unfixed_only=True
+        )
         passed = passed and safe
-        rows["services"] = {
+        row = {
             "base_image": DISTROLESS_BASE,
             "oci_image": manifest["oci_image"],
             "image_config_digest": expected,
@@ -353,6 +381,9 @@ def check(
             "findings": {key: counts[key] for key in sorted(SEVERITIES)},
             "no_high_or_critical": safe,
         }
+        if applied:
+            row["applied_exceptions"] = applied
+        rows["services"] = row
     else:
         raise ValueError("unsupported engineering distribution manifest schema")
 
@@ -366,7 +397,7 @@ def check(
             envoy_values,
             envoy_manifest_digest,
             envoy_config_digest,
-            exceptions,
+            envoy_exceptions,
             updated,
             now,
         )
