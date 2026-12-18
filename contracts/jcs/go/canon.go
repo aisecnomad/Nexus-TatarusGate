@@ -239,15 +239,63 @@ func mantissaDigitCount(s string) int {
 	return n
 }
 
-// parseFiniteDouble parses a JSON number spelling to its nearest float64,
-// ties to even. Mantissas up to parseFloatMantissaLimit digits go to
-// strconv.ParseFloat; longer ones are parsed exactly with math/big.Rat,
-// whose Float64 conversion rounds to the same nearest-even double as the
-// Python and Rust oracles. Overflow and underflow are answered from
-// magnitude bounds before the exact parse, so a hostile spelling under the
-// literal cap with an astronomically large exponent cannot make it compute
-// an astronomically large power.
+// isValidJSONNumber reports whether s conforms to the RFC 8259 section 6 number grammar.
+func isValidJSONNumber(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	i := 0
+	if s[i] == '-' {
+		i++
+		if i >= len(s) {
+			return false
+		}
+	}
+	if s[i] == '0' {
+		i++
+	} else if s[i] >= '1' && s[i] <= '9' {
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	} else {
+		return false
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		if i >= len(s) || s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		if i >= len(s) || s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	}
+	return i == len(s)
+}
+
+// parseFiniteDouble parses a strict JSON number spelling to its nearest float64,
+// ties to even, in strictly O(len(s)) time without arbitrary-precision rationals.
+// Mantissas up to parseFloatMantissaLimit digits go straight to strconv.ParseFloat.
+// Longer mantissas are normalized to at most 768 significant digits plus one sticky
+// digit (769 digits total, below Go's 800-digit ParseFloat truncation boundary);
+// because every exact IEEE-754 binary64 midpoint has at most 768 significant decimal
+// digits, this produces the exact round-to-nearest-even binary64 value.
 func parseFiniteDouble(s string) (float64, error) {
+	if !isValidJSONNumber(s) {
+		return 0, strconv.ErrSyntax
+	}
 	if mantissaDigitCount(s) <= parseFloatMantissaLimit {
 		return strconv.ParseFloat(s, 64)
 	}
@@ -260,65 +308,110 @@ func parseFiniteDouble(s string) (float64, error) {
 	if e := strings.IndexAny(body, "eE"); e >= 0 {
 		mant, expText = body[:e], body[e+1:]
 	}
-	intDigits, fracDigits := len(mant), 0
+	intDigits := len(mant)
 	if dot := strings.IndexByte(mant, '.'); dot >= 0 {
-		intDigits, fracDigits = dot, len(mant)-dot-1
+		intDigits = dot
 	}
 	sign := 1.0
 	if neg {
 		sign = -1.0
 	}
-	// A zero mantissa is zero whatever the exponent says; the digit scan
-	// below would otherwise divide by the fraction length of a nonzero
-	// mantissa it does not have.
-	if strings.Trim(mant, "0.") == "" {
+
+	const maxSigDigits = 768
+	var sigBuf [maxSigDigits + 1]byte
+	sigLen := 0
+	sticky := false
+	seenNonZero := false
+	firstSigIdx := 0
+	digitIdx := 0
+	for i := 0; i < len(mant); i++ {
+		c := mant[i]
+		if c == '.' {
+			continue
+		}
+		if !seenNonZero {
+			if c == '0' {
+				digitIdx++
+				continue
+			}
+			seenNonZero = true
+			firstSigIdx = digitIdx
+		}
+		if sigLen < maxSigDigits {
+			sigBuf[sigLen] = c
+			sigLen++
+		} else if c != '0' {
+			sticky = true
+		}
+		digitIdx++
+	}
+	if !seenNonZero {
 		return math.Copysign(0, sign), nil
 	}
+	if !sticky {
+		for sigLen > 1 && sigBuf[sigLen-1] == '0' {
+			sigLen--
+		}
+	}
+
+	var exp64 int64
 	if expText != "" {
-		exp, err := strconv.Atoi(expText)
+		parsedExp, err := strconv.ParseInt(expText, 10, 64)
 		if err != nil {
-			// The exponent is out of int range; no mantissa this side
-			// of the literal cap survives that magnitude.
-			if exp < 0 || strings.HasPrefix(expText, "-") {
+			if !errors.Is(err, strconv.ErrRange) {
+				return 0, err
+			}
+			if strings.HasPrefix(expText, "-") {
 				return math.Copysign(0, sign), nil
 			}
 			return math.Copysign(math.Inf(1), sign), nil
 		}
-		// The value v satisfies 10^(intDigits+exp-fracDigits-1) <= v
-		// < 10^(intDigits+exp) when the mantissa is nonzero, because a
-		// leading digit is at least 1 and trailing fraction digits only
-		// weaken the lower bound. An exponent past these bounds keeps
-		// them decisive for any mantissa length the cap admits.
-		if exp > 10000 {
-			return math.Copysign(math.Inf(1), sign), nil
-		}
-		if exp < -10000 {
-			return math.Copysign(0, sign), nil
-		}
-		hi := int64(intDigits) + int64(exp)
-		lo := hi - int64(fracDigits) - 1
-		if hi <= -400 {
-			// v < 10^-400 rounds to zero, as every double parser reads it.
-			return math.Copysign(0, sign), nil
-		}
-		if lo >= 311 {
-			// v >= 10^310 exceeds the finite double range.
-			return math.Copysign(math.Inf(1), sign), nil
-		}
+		exp64 = parsedExp
 	}
-	r, ok := new(big.Rat).SetString(s)
-	if !ok {
-		// Not a spelling the exact parser accepts; ParseFloat keeps the
-		// refusal semantics.
-		return strconv.ParseFloat(s, 64)
+	if exp64 > 10000 {
+		return math.Copysign(math.Inf(1), sign), nil
 	}
-	f, _ := r.Float64()
-	return f, nil
+	if exp64 < -10000 {
+		return math.Copysign(0, sign), nil
+	}
+	decExp := exp64 + int64(intDigits) - 1 - int64(firstSigIdx)
+	if decExp < -350 {
+		return math.Copysign(0, sign), nil
+	}
+	if decExp > 310 {
+		return math.Copysign(math.Inf(1), sign), nil
+	}
+	if sticky {
+		sigBuf[sigLen] = '1'
+		sigLen++
+	}
+
+	var out [maxSigDigits + 32]byte
+	n := 0
+	if neg {
+		out[n] = '-'
+		n++
+	}
+	out[n] = sigBuf[0]
+	n++
+	if sigLen > 1 {
+		out[n] = '.'
+		n++
+		n += copy(out[n:], sigBuf[1:sigLen])
+	}
+	out[n] = 'e'
+	n++
+	expBytes := strconv.AppendInt(out[n:n], decExp, 10)
+	n += len(expBytes)
+	return strconv.ParseFloat(string(out[:n]), 64)
 }
 
 func canonicalNumber(token string) (string, error) {
+	if !isValidJSONNumber(token) {
+		return "", refuse("malformed number")
+	}
 	value, err := parseFiniteDouble(token)
-	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+	if (err != nil && (!errors.Is(err, strconv.ErrRange) || math.IsInf(value, 0))) || math.IsNaN(value) || math.IsInf(value, 0) {
 		return "", refuse("number is not a finite double")
 	}
 	magnitude := math.Abs(value)

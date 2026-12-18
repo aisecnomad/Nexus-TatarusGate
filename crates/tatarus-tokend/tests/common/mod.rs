@@ -985,6 +985,21 @@ impl World {
         Self::start_with_timeout(Duration::from_secs(5)).await
     }
 
+    pub(crate) async fn with_required_gateway_intent() -> Self {
+        Self::over(
+            Harness::start_with_parts(
+                Duration::from_secs(5),
+                AdmissionLimits::default(),
+                catalog_doc(),
+                false,
+                None,
+                T0,
+                |parts| TokenEndpoint::new(parts).with_require_gateway_intent(true),
+            )
+            .await,
+        )
+    }
+
     /// As [`World::start`], with the endpoint's request deadline set to `request_timeout`.
     pub(crate) async fn start_with_timeout(request_timeout: Duration) -> Self {
         Self::over(Harness::start_with_timeout(request_timeout).await)

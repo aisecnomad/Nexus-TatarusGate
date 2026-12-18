@@ -15,6 +15,8 @@
 
 [The Why](#the-why) · [The What](#the-what) · [Quick Start](#quick-start) · [Architecture](#architecture-at-a-glance) · [Security Model](docs/security-model.md) · [Policy Guide](docs/policy-guide.md) · [Contributing](CONTRIBUTING.md)
 
+**Pre-Release 1a (in engineering).** Distributed artifacts are unsigned; **0 of 10** [release claims](docs/release-contract.md) are qualified on a deployment. [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md).
+
 </div>
 
 ---
@@ -165,13 +167,6 @@ go -C contracts/jcs/go test -count=1 ./...
 Every request traverses an **eight-gate lifecycle**: `Authenticate → Verify Token → Admit → Validate → Authorize → Inspect Request → Preview / Approve / Dispatch → Inspect & Record Response`. Failure or evaluation error at any gate denies the call. Post-dispatch checks can withhold a response, never undo a committed backend action.
 
 The workspace currently holds **70 Rust crates** building **11 binaries** (`51` linked into at least one binary; `19` library-only). See [Crate Status](docs/kernel/crate-status.md), [Kernel Status](docs/kernel/status.md), [Component Map](docs/traceability/coverage.md), and [Known Limits](docs/kernel/known-limits.md) to distinguish shipped binary paths from library-only code.
-
-### Recent core hardening on `main`
-
-- **Acknowledged-intent vault proof & strict sender separation:** `tatarus-extproc-server` derives vault release proofs directly from acknowledged WAL intents, separates Envoy's connector-facing client key from the processor listener certificate, and enforces TLS 1.3 across collector and exchange paths.
-- **Durable key rotation & pod binding journal:** `tatarus-tokend` serializes pod binding mutations under a journal gate with paired key rotation and authenticated sender refresh across restarts.
-- **Cross-language JCS differential fuzzing (`canon-difffuzz`):** Exact >800-digit mantissa parsing and Rust/Go/Python canonical JSON differential fuzzing wired into CI and release gates.
-- **Memory & SQL security hardening:** `tatarus-memory` hardens `SECURITY DEFINER` search paths (`pg_temp` last), indexes tombstones across reads/writes/promotions, and enforces promotion ancestry and erasure grants.
 
 ### Control plane layers
 

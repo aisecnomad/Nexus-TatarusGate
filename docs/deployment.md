@@ -4,11 +4,11 @@
 
 | Build | Installation and operating guide |
 | --- | --- |
-| [Single-image reference build](how-to/build-pre-release-1a.md) | The [three-stage chart](../deploy/helm/tatarusgate/README.md) requires an external revocation authority. See the [original build comparison](engineering-results/fb040fe.md) for the exact files at `fb040fe`. |
-| [Per-service images](how-to/install-pre-release-1a.md) | The [service chart](../charts/tatarusgate/README.md) includes a revocation authority and retained volumes. The installation guide covers bootstrap, state recovery and the disposable cluster rehearsal. |
-| [Commissioned build](../deploy/distribution/README.md) | The [commissioned chart](../deploy/helm/commissioned-tatarusgate/README.md) runs Envoy and the processor in one Pod. The processor uses a separate server key. It shares the Envoy client certificate and key for token exchange so the token binds to the certificate the connector sees. The [three-node read exercise](../deploy/rehearsal/commission/README.md) issues test identities in `drill.example`. |
+| [Composite Helm chart](../deploy/helm/tatarusgate/README.md) | The single consolidated Helm chart runs distroless stock Envoy in its own `Deployment` Pod separated from the `processor` StatefulSet, with distinct ServiceAccounts/UIDs, Calico NetworkPolicy enforcement, and time-bounded `bootstrap.notAfter` provisioning. |
+| [Per-service images](how-to/install-pre-release-1a.md) | The [engineering workflow](../.github/workflows/engineering-distribution.yml) builds per-service distroless images, Debian packages, dual-image Trivy scans, and packages `deploy/helm/tatarusgate`. |
+| [Commissioned build](../deploy/distribution/README.md) | Pairs the unified distroless [distribution](../deploy/distribution/README.md) with the [composite chart](../deploy/helm/tatarusgate/README.md) and runs the [three-node Calico isolation and read exercise](../deploy/rehearsal/commission/README.md) in `drill.example`. |
 
-All three standalone charts support reads. Use the matching chart, configuration and image digests from a single build. Supply identities, signed inputs and trust roots separately. The [commissioned workflow](../.github/workflows/commissioned-distribution.yml) also bundles a [floor verification example](../deploy/distribution/policy/engineering/README.md) for the separate `floor-verification.invalid` domain. Its public roots apply only to that offline check.
+Use the matching chart, configuration and image digests from a single build. Supply identities, signed inputs and trust roots separately. The [engineering workflow](../.github/workflows/engineering-distribution.yml) also bundles a [floor verification example](../deploy/distribution/policy/engineering/README.md) for the separate `floor-verification.invalid` domain. Its public roots apply only to that offline check.
 
 This guide is for platform engineers and SREs who deploy, size, and get paged for TatarusGate. For component design, see [Architecture](architecture.md); for compromise analysis, see [Security Model](security-model.md).
 

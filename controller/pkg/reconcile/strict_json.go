@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -11,10 +13,12 @@ import (
 )
 
 const (
-	strictEnvelopeMaxDepth = 8
-	strictEnvelopeMaxNodes = 1024
-	strictPayloadMaxDepth  = 64
-	strictPayloadMaxNodes  = 1_000_000
+	strictEnvelopeMaxDepth  = 8
+	strictEnvelopeMaxNodes  = 1024
+	strictPayloadMaxDepth   = 64
+	strictPayloadMaxNodes   = 1_000_000
+	strictMaxSafeInteger    = (1 << 53) - 1
+	strictMaxNumberSpelling = 4096
 )
 
 type strictJSONNumber string
@@ -101,7 +105,7 @@ func parseStrictUint64(v any, allowZero bool) (uint64, bool) {
 		return 0, false
 	}
 	parsed, err := strconv.ParseUint(lexeme, 10, 64)
-	if err != nil {
+	if err != nil || parsed > strictMaxSafeInteger {
 		return 0, false
 	}
 	if !allowZero && parsed == 0 {
@@ -395,6 +399,13 @@ func (p *strictJSONParser) readObject(depth int) (map[string]any, error) {
 		if err != nil {
 			return nil, err
 		}
+		p.nodes++
+		if p.nodes > p.maxNodes {
+			return nil, errors.New("json node limit exceeded")
+		}
+		if key == "$serde_json::private::Number" {
+			return nil, errors.New("reserved member name in json object")
+		}
 		if _, exists := obj[key]; exists {
 			return nil, fmt.Errorf("duplicate object key %q", key)
 		}
@@ -601,5 +612,197 @@ func (p *strictJSONParser) readNumber() (strictJSONNumber, error) {
 			p.pos++
 		}
 	}
-	return strictJSONNumber(p.data[start:p.pos]), nil
+	lexeme := string(p.data[start:p.pos])
+	if err := validateStrictJSONNumber(lexeme); err != nil {
+		return "", fmt.Errorf("json number outside canonical profile: %w", err)
+	}
+	return strictJSONNumber(lexeme), nil
+}
+
+// validateStrictJSONNumber enforces the V9 JSON number profile directly inside
+// the shipped reconcile package so production binaries never import differential
+// controller/internal/* packages.
+func validateStrictJSONNumber(s string) error {
+	if len(s) > strictMaxNumberSpelling {
+		return fmt.Errorf("number literal exceeds %d bytes", strictMaxNumberSpelling)
+	}
+	f, err := parseStrictFiniteDouble(s)
+	if (err != nil && (!errors.Is(err, strconv.ErrRange) || math.IsInf(f, 0))) || math.IsNaN(f) || math.IsInf(f, 0) {
+		return fmt.Errorf("number is not a finite double %q", s)
+	}
+	magnitude := math.Abs(f)
+	if magnitude < 1<<53 {
+		return nil
+	}
+	if magnitude < 1e21 || len(s) > 64 {
+		return fmt.Errorf("unsafe json number %q", s)
+	}
+	canon, err := strictCanonicalLargeFloat(f)
+	if err != nil {
+		return err
+	}
+	if !strings.ContainsAny(s, ".eE") && s != canon {
+		return fmt.Errorf("unfaithful large integer spelling %q", s)
+	}
+	written, ok1 := new(big.Rat).SetString(s)
+	spelled, ok2 := new(big.Rat).SetString(canon)
+	if !ok1 || !ok2 || written.Cmp(spelled) != 0 {
+		return fmt.Errorf("unfaithful large number spelling %q", s)
+	}
+	return nil
+}
+
+func strictMantissaDigitCount(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == 'e' || c == 'E':
+			return n
+		case c >= '0' && c <= '9':
+			n++
+		}
+	}
+	return n
+}
+
+func parseStrictFiniteDouble(s string) (float64, error) {
+	const parseFloatMantissaLimit = 800
+	if strictMantissaDigitCount(s) <= parseFloatMantissaLimit {
+		return strconv.ParseFloat(s, 64)
+	}
+	neg := s[0] == '-'
+	body := s
+	if neg {
+		body = s[1:]
+	}
+	mant, expText := body, ""
+	if e := strings.IndexAny(body, "eE"); e >= 0 {
+		mant, expText = body[:e], body[e+1:]
+	}
+	intDigits := len(mant)
+	if dot := strings.IndexByte(mant, '.'); dot >= 0 {
+		intDigits = dot
+	}
+	sign := 1.0
+	if neg {
+		sign = -1.0
+	}
+
+	const maxSigDigits = 768
+	var sigBuf [maxSigDigits + 1]byte
+	sigLen := 0
+	sticky := false
+	seenNonZero := false
+	firstSigIdx := 0
+	digitIdx := 0
+	for i := 0; i < len(mant); i++ {
+		c := mant[i]
+		if c == '.' {
+			continue
+		}
+		if !seenNonZero {
+			if c == '0' {
+				digitIdx++
+				continue
+			}
+			seenNonZero = true
+			firstSigIdx = digitIdx
+		}
+		if sigLen < maxSigDigits {
+			sigBuf[sigLen] = c
+			sigLen++
+		} else if c != '0' {
+			sticky = true
+		}
+		digitIdx++
+	}
+	if !seenNonZero {
+		return math.Copysign(0, sign), nil
+	}
+	if !sticky {
+		for sigLen > 1 && sigBuf[sigLen-1] == '0' {
+			sigLen--
+		}
+	}
+
+	var exp64 int64
+	if expText != "" {
+		parsedExp, err := strconv.ParseInt(expText, 10, 64)
+		if err != nil {
+			if !errors.Is(err, strconv.ErrRange) {
+				return 0, err
+			}
+			if strings.HasPrefix(expText, "-") {
+				return math.Copysign(0, sign), nil
+			}
+			return math.Copysign(math.Inf(1), sign), nil
+		}
+		exp64 = parsedExp
+	}
+	if exp64 > 10000 {
+		return math.Copysign(math.Inf(1), sign), nil
+	}
+	if exp64 < -10000 {
+		return math.Copysign(0, sign), nil
+	}
+	decExp := exp64 + int64(intDigits) - 1 - int64(firstSigIdx)
+	if decExp < -350 {
+		return math.Copysign(0, sign), nil
+	}
+	if decExp > 310 {
+		return math.Copysign(math.Inf(1), sign), nil
+	}
+	if sticky {
+		sigBuf[sigLen] = '1'
+		sigLen++
+	}
+
+	var out [maxSigDigits + 32]byte
+	n := 0
+	if neg {
+		out[n] = '-'
+		n++
+	}
+	out[n] = sigBuf[0]
+	n++
+	if sigLen > 1 {
+		out[n] = '.'
+		n++
+		n += copy(out[n:], sigBuf[1:sigLen])
+	}
+	out[n] = 'e'
+	n++
+	expBytes := strconv.AppendInt(out[n:n], decExp, 10)
+	n += len(expBytes)
+	return strconv.ParseFloat(string(out[:n]), 64)
+}
+
+func strictCanonicalLargeFloat(f float64) (string, error) {
+	var buf strings.Builder
+	if f < 0 {
+		buf.WriteByte('-')
+		f = -f
+	}
+	sci := strconv.FormatFloat(f, 'e', -1, 64)
+	eIdx := strings.IndexByte(sci, 'e')
+	if eIdx < 0 {
+		return "", errors.New("unexpected scientific float format")
+	}
+	mantissa := sci[:eIdx]
+	exp, err := strconv.Atoi(sci[eIdx+1:])
+	if err != nil {
+		return "", err
+	}
+	digits := strings.TrimRight(strings.ReplaceAll(mantissa, ".", ""), "0")
+	buf.WriteByte(digits[0])
+	if len(digits) > 1 {
+		buf.WriteByte('.')
+		buf.WriteString(digits[1:])
+	}
+	buf.WriteByte('e')
+	if exp >= 0 {
+		buf.WriteByte('+')
+	}
+	buf.WriteString(strconv.Itoa(exp))
+	return buf.String(), nil
 }

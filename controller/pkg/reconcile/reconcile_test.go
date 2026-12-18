@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -622,8 +623,8 @@ func TestRegistryDSSEQuorumParentContinuityAndPersistentQuarantine(t *testing.T)
 
 	rec := NewControlPlaneReconciler(30 * time.Second)
 	if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
-		{KeyID: "rev-a", PublicKey: pubA},
-		{KeyID: "rev-b", PublicKey: pubB},
+		{KeyID: "rev-a", PersonID: "alice", PublicKey: pubA},
+		{KeyID: "rev-b", PersonID: "bob", PublicKey: pubB},
 	}); err != nil {
 		t.Fatalf("ConfigureRegistryTrust: %v", err)
 	}
@@ -911,8 +912,8 @@ func TestObserveCanaryAndAbortUseClockAndCheckpointRestoresRestartContinuity(t *
 	pub1, priv1 := deterministicEd25519Key(t, 0x41)
 	pub2, priv2 := deterministicEd25519Key(t, 0x42)
 	if err := unsignedRec.ConfigureRegistryTrust([]RegistryReviewerKey{
-		{KeyID: "rev-1", PublicKey: pub1},
-		{KeyID: "rev-2", PublicKey: pub2},
+		{KeyID: "rev-1", PersonID: "alice", PublicKey: pub1},
+		{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
 	}); !errors.Is(err, ErrInvalidTransition) {
 		t.Fatalf("expected ErrInvalidTransition enabling trust after unsigned snapshots, got %v", err)
 	}
@@ -1690,5 +1691,79 @@ func TestBindBackendNamespacesExplicitGrantAndCrossNamespaceHostPolicy(t *testin
 	overlapBound.PathPrefix = "/alpha/sub"
 	if emitted, v := rec.ReconcileRoute(overlapBound); emitted != nil || len(v) == 0 {
 		t.Fatalf("expected overlapping cross-namespace prefix on bound host to remain refused")
+	}
+}
+
+func TestConfigureRegistryTrustRejectsEmptyCaseVariantAndInvalidPersonID(t *testing.T) {
+	pub1, priv1 := deterministicEd25519Key(t, 0xa1)
+	pub2, priv2 := deterministicEd25519Key(t, 0xa2)
+	pub3, _ := deterministicEd25519Key(t, 0xa3)
+
+	// Empty PersonID must be refused (no fallback to KeyID).
+	rec := NewControlPlaneReconciler(30 * time.Second)
+	if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
+		{KeyID: "rev-1", PersonID: "", PublicKey: pub1},
+		{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
+	}); !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected ErrInvalidSnapshotSignature for empty PersonID, got %v", err)
+	}
+
+	// Whitespace / control byte PersonID must be refused.
+	for _, bad := range []string{"alice smith", "alice\nbob", "alice\x00", " alice"} {
+		if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
+			{KeyID: "rev-1", PersonID: bad, PublicKey: pub1},
+			{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
+		}); !errors.Is(err, ErrInvalidSnapshotSignature) {
+			t.Fatalf("expected ErrInvalidSnapshotSignature for invalid PersonID %q, got %v", bad, err)
+		}
+	}
+
+	// Case-variant PersonIDs ("Alice" vs "alice") count as a single reviewer and fail quorum.
+	if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
+		{KeyID: "rev-1", PersonID: "person:Alice", PublicKey: pub1},
+		{KeyID: "rev-2", PersonID: "person:alice", PublicKey: pub2},
+	}); !errors.Is(err, ErrInsufficientReviewers) {
+		t.Fatalf("expected ErrInsufficientReviewers for case-variant PersonIDs, got %v", err)
+	}
+
+	// Even when a third distinct reviewer is pinned, two signatures from "person:Alice"
+	// and "person:alice" must NOT satisfy two-person DSSE quorum.
+	if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
+		{KeyID: "rev-1", PersonID: "person:Alice", PublicKey: pub1},
+		{KeyID: "rev-2", PersonID: "person:alice", PublicKey: pub2},
+		{KeyID: "rev-3", PersonID: "person:bob", PublicKey: pub3},
+	}); err != nil {
+		t.Fatalf("ConfigureRegistryTrust: %v", err)
+	}
+	snap := buildSignedRegistrySnapshot(
+		t,
+		1,
+		"",
+		[]string{"payments"},
+		map[string]string{"payments": "payments-team"},
+		map[string][]byte{"rev-1": priv1, "rev-2": priv2},
+	)
+	if err := rec.ApplyRegistrySnapshot(snap); !errors.Is(err, ErrInsufficientReviewers) {
+		t.Fatalf("expected ErrInsufficientReviewers when case-variant keys sign snapshot, got %v", err)
+	}
+}
+
+func TestStrictJSONAlignsWithV9CanonicalProfile(t *testing.T) {
+	// 1. Version >= 2^53 is outside the V9 safe-integer profile and must be rejected.
+	if _, err := parseStrictJSON([]byte(`{"version":9007199254740992}`), 1<<20, 64, 1024); err == nil {
+		t.Fatal("expected parseStrictJSON to reject unsafe integer 2^53")
+	}
+	// 2. Number literal > 4096 bytes must be rejected.
+	over4097 := []byte(`{"n":1.` + strings.Repeat("0", 4096) + `}`)
+	if _, err := parseStrictJSON(over4097, 1<<20, 64, 1024); err == nil {
+		t.Fatal("expected parseStrictJSON to reject >4096-byte number literal")
+	}
+	// 3. Reserved serde_json key must be rejected.
+	if _, err := parseStrictJSON([]byte(`{"$serde_json::private::Number":"1"}`), 1<<20, 64, 1024); err == nil {
+		t.Fatal("expected parseStrictJSON to reject reserved serde_json member name")
+	}
+	// 4. Object keys count toward maxNodes (object + 2 keys + 2 values = 5 nodes; cap 4 must fail).
+	if _, err := parseStrictJSON([]byte(`{"a":1,"b":2}`), 1<<20, 64, 4); err == nil {
+		t.Fatal("expected parseStrictJSON to count object keys toward maxNodes")
 	}
 }

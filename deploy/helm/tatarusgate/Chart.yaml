@@ -1,8 +1,7 @@
 apiVersion: v2
 name: tatarusgate
-description: Pre-release 1a engineering deployment of the first-party MCP read path
+description: Engineering deployment of the stock Envoy Release 1a topology
 type: application
-version: 0.1.0-1a.1
-appVersion: "0.1.0-1a.1"
-kubeVersion: ">=1.29.0-0"
-home: https://github.com/aisecnomad/Nexus-TatarusGate
+version: 0.1.0-pre.1a.1
+appVersion: 0.1.0-pre.1a.1
+kubeVersion: ">=1.28.0-0"
