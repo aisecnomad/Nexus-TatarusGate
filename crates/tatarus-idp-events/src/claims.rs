@@ -77,10 +77,18 @@ impl<'de> Deserialize<'de> for NumericDate {
             }
 
             fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<NumericDate, E> {
+                const LIMIT: u64 = 9_007_199_254_740_992;
+                if value.unsigned_abs() >= LIMIT {
+                    return Err(E::custom("a NumericDate out of range"));
+                }
                 Ok(NumericDate(value))
             }
 
             fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<NumericDate, E> {
+                const LIMIT: u64 = 9_007_199_254_740_992;
+                if value >= LIMIT {
+                    return Err(E::custom("a NumericDate out of range"));
+                }
                 i64::try_from(value)
                     .map(NumericDate)
                     .map_err(|_| E::custom("a NumericDate out of range"))
@@ -652,6 +660,8 @@ mod tests {
             ("-1", -1),
             ("-0.5", -1),
             ("0", 0),
+            ("9007199254740991", 9_007_199_254_740_991),
+            ("-9007199254740991", -9_007_199_254_740_991),
         ] {
             assert_eq!(
                 claims(&format!(r#"{{"iat":{iat}}}"#)).unwrap().iat,
@@ -666,6 +676,10 @@ mod tests {
             "18446744073709551616",
             "1e300",
             "9007199254740992.0",
+            "9007199254740992",
+            "-9007199254740992",
+            "9223372036854775807",
+            "-9223372036854775808",
         ] {
             assert!(claims(&format!(r#"{{"iat":{iat}}}"#)).is_none(), "{iat}");
         }

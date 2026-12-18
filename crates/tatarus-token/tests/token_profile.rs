@@ -1454,3 +1454,118 @@ fn operation_envelope_is_signed_and_its_policy_versions_are_unambiguous() {
     let approved = sign(&claims, &claims.iss, issuer_key()).unwrap();
     assert_eq!(verify(&approved, &keys, NOW).unwrap().claims(), &claims);
 }
+
+#[test]
+fn positional_json_arrays_are_rejected_for_payload_and_nested_objects() {
+    use tatarus_core::{Namespace, OperationId, ToolName};
+    use tatarus_token::{ActorChain, OperationEnvelope};
+
+    let mut base = example();
+    base.act = Some(
+        ActorChain::new(
+            tatarus_core::SpiffeId::parse("spiffe://prod.corp.example/ns/agents/sa/first").unwrap(),
+        )
+        .nest_under(
+            tatarus_core::SpiffeId::parse("spiffe://prod.corp.example/ns/agents/sa/second")
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    let op = OperationEnvelope {
+        operation_id: OperationId::from_random([9; 16]),
+        request_digest: sha256(b"req"),
+        intent_digest: sha256(b"intent"),
+        backend: BackendName::parse("erp").unwrap(),
+        tool: ToolName::parse("ledger.read").unwrap(),
+        tool_pin: sha256(b"pin"),
+        registry_version: 7,
+        policy_bundle_versions: [(Namespace::parse("platform").unwrap(), 1)].into(),
+        expected_preview: None,
+    };
+    base.operation = Some(op.clone());
+
+    // Valid object round-trips cleanly.
+    let valid_bytes = base.to_json().unwrap();
+    assert_eq!(DelegationClaims::from_json(&valid_bytes).unwrap(), base);
+    let valid_op_json = serde_json::to_string(&op).unwrap();
+    assert_eq!(
+        serde_json::from_str::<OperationEnvelope>(&valid_op_json).unwrap(),
+        op
+    );
+
+    // Top-level positional array is rejected.
+    assert_eq!(
+        DelegationClaims::from_json(br#"[]"#),
+        Err(ClaimsError::Shape)
+    );
+    let positional_payload = serde_json::to_vec(&serde_json::json!([
+        base.iss.as_str(),
+        base.aud.as_str(),
+        base.sub.as_str(),
+        base.client_id.as_str(),
+        base.iat,
+        base.exp,
+        base.jti.as_str(),
+        base.txn.as_str(),
+        base.scope.to_claim(),
+        base.hops_left,
+        base.pod_uid.as_str(),
+        null,
+        [b64url_encode(&[7; 32]), null],
+        null,
+        null
+    ]))
+    .unwrap();
+    assert_eq!(
+        DelegationClaims::from_json(&positional_payload),
+        Err(ClaimsError::Shape)
+    );
+
+    // Direct OperationEnvelope deserialization from a positional array is rejected.
+    let op_array = serde_json::json!([
+        op.operation_id.as_str(),
+        op.request_digest.to_hex(),
+        op.intent_digest.to_hex(),
+        op.backend.as_str(),
+        op.tool.as_str(),
+        op.tool_pin.to_hex(),
+        op.registry_version,
+        {"platform": 1},
+        null
+    ]);
+    assert!(serde_json::from_value::<OperationEnvelope>(op_array.clone()).is_err());
+
+    // Nested `cnf`, `act`, inner `act.act`, and `operation` arrays are rejected.
+    let valid_val: serde_json::Value = serde_json::from_slice(&valid_bytes).unwrap();
+
+    let mut bad_cnf = valid_val.clone();
+    bad_cnf["cnf"] = serde_json::json!([b64url_encode(&[7; 32]), null]);
+    assert_eq!(
+        DelegationClaims::from_json(&serde_json::to_vec(&bad_cnf).unwrap()),
+        Err(ClaimsError::Shape)
+    );
+
+    let mut bad_act = valid_val.clone();
+    bad_act["act"] = serde_json::json!(["spiffe://prod.corp.example/ns/agents/sa/second", null]);
+    assert_eq!(
+        DelegationClaims::from_json(&serde_json::to_vec(&bad_act).unwrap()),
+        Err(ClaimsError::Shape)
+    );
+
+    let mut bad_inner_act = valid_val.clone();
+    bad_inner_act["act"] = serde_json::json!({
+        "sub": "spiffe://prod.corp.example/ns/agents/sa/second",
+        "act": ["spiffe://prod.corp.example/ns/agents/sa/first", null]
+    });
+    assert_eq!(
+        DelegationClaims::from_json(&serde_json::to_vec(&bad_inner_act).unwrap()),
+        Err(ClaimsError::Shape)
+    );
+
+    let mut bad_op = valid_val;
+    bad_op["operation"] = op_array;
+    assert_eq!(
+        DelegationClaims::from_json(&serde_json::to_vec(&bad_op).unwrap()),
+        Err(ClaimsError::Shape)
+    );
+}
