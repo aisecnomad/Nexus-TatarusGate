@@ -40,6 +40,12 @@ fn deserialize_opt_string<'de, D: serde::Deserializer<'de>>(
     String::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_opt_i64<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    i64::deserialize(deserializer).map(Some)
+}
+
 fn deserialize_audience<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<String>, D::Error> {
@@ -544,8 +550,10 @@ struct EntraClaims {
     jti: Option<String>,
     #[serde(default)]
     roles: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_i64")]
     auth_time: Option<i64>,
     iat: i64,
+    #[serde(default, deserialize_with = "deserialize_opt_i64")]
     nbf: Option<i64>,
     exp: i64,
 }
@@ -745,8 +753,10 @@ struct OktaClaims {
     jti: Option<String>,
     #[serde(default)]
     scp: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_i64")]
     auth_time: Option<i64>,
     iat: i64,
+    #[serde(default, deserialize_with = "deserialize_opt_i64")]
     nbf: Option<i64>,
     exp: i64,
 }
@@ -924,12 +934,14 @@ struct KeycloakClaims {
     gty: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_string")]
     grant_type: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_i64")]
     auth_time: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_opt_string")]
     scope: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_string")]
     jti: Option<String>,
     iat: i64,
+    #[serde(default, deserialize_with = "deserialize_opt_i64")]
     nbf: Option<i64>,
     exp: i64,
 }
@@ -1131,6 +1143,7 @@ struct AwsStsClaims {
     #[serde(default)]
     scopes: Vec<String>,
     iat: i64,
+    #[serde(default, deserialize_with = "deserialize_opt_i64")]
     nbf: Option<i64>,
     exp: i64,
 }
@@ -1293,6 +1306,7 @@ struct GcpStsClaims {
     #[serde(default)]
     scopes: Vec<String>,
     iat: i64,
+    #[serde(default, deserialize_with = "deserialize_opt_i64")]
     nbf: Option<i64>,
     exp: i64,
 }

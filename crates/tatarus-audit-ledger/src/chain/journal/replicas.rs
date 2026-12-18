@@ -40,7 +40,35 @@ pub(super) struct History {
     seen: BTreeSet<Sha256Digest>,
 }
 
-fn attribution<T>(record: &Attested<T>) -> Sha256Digest {
+fn attribution_v2<T>(record: &Attested<T>) -> Sha256Digest {
+    let writer = record.writer();
+    let (instance_kind, instance_id): (&[u8], &[u8]) = match (writer.pod_uid(), writer.key_id()) {
+        (Some(pod), _) => (b"pod", pod.as_str().as_bytes()),
+        (None, Some(kid)) => (b"key", kid.as_str().as_bytes()),
+        (None, None) => (b"none", b""),
+    };
+    sha256(&frame_fields(&[
+        b"tatarusgate/audit-wal-writer/v2",
+        record.digest().as_bytes(),
+        writer.workload().as_str().as_bytes(),
+        instance_kind,
+        instance_id,
+    ]))
+}
+
+/// Legacy 4-field `v1` attribution layout persisted by pre-upgrade journals (`R2-M6`).
+fn attribution_v1_legacy<T>(record: &Attested<T>) -> Sha256Digest {
+    let writer = record.writer();
+    sha256(&frame_fields(&[
+        b"tatarusgate/audit-wal-writer/v1",
+        record.digest().as_bytes(),
+        writer.workload().as_str().as_bytes(),
+        writer.pod_uid().map_or("", |pod| pod.as_str()).as_bytes(),
+    ]))
+}
+
+/// Transitional 5-field `v1` attribution layout emitted prior to the `v2` domain bump (`R2-M6`).
+fn attribution_v1_five_field<T>(record: &Attested<T>) -> Sha256Digest {
     let writer = record.writer();
     let (instance_kind, instance_id): (&[u8], &[u8]) = match (writer.pod_uid(), writer.key_id()) {
         (Some(pod), _) => (b"pod", pod.as_str().as_bytes()),
@@ -56,22 +84,38 @@ fn attribution<T>(record: &Attested<T>) -> Sha256Digest {
     ]))
 }
 
-fn observations(records: &VerifiedRecords) -> BTreeSet<Sha256Digest> {
-    records
-        .task_grants
-        .iter()
-        .map(attribution)
-        .chain(records.intents.iter().map(attribution))
-        .chain(records.mints.iter().map(attribution))
-        .chain(records.outcomes.iter().map(attribution))
-        .chain(records.approval_uses.iter().map(attribution))
-        .chain(records.revocations.iter().map(attribution))
-        .collect()
+struct ObservedSet {
+    v2: BTreeSet<Sha256Digest>,
+    compatible: BTreeSet<Sha256Digest>,
+}
+
+fn collect_attributions<T>(records: &[Attested<T>], out: &mut ObservedSet) {
+    for record in records {
+        let v2 = attribution_v2(record);
+        out.v2.insert(v2);
+        out.compatible.insert(v2);
+        out.compatible.insert(attribution_v1_legacy(record));
+        out.compatible.insert(attribution_v1_five_field(record));
+    }
+}
+
+fn observations(records: &VerifiedRecords) -> ObservedSet {
+    let mut out = ObservedSet {
+        v2: BTreeSet::new(),
+        compatible: BTreeSet::new(),
+    };
+    collect_attributions(&records.task_grants, &mut out);
+    collect_attributions(&records.intents, &mut out);
+    collect_attributions(&records.mints, &mut out);
+    collect_attributions(&records.outcomes, &mut out);
+    collect_attributions(&records.approval_uses, &mut out);
+    collect_attributions(&records.revocations, &mut out);
+    out
 }
 
 impl History {
-    fn check(&self, next: &ScanEvidence, observed: &BTreeSet<Sha256Digest>) -> Result<(), Error> {
-        if !self.seen.is_subset(observed)
+    fn check(&self, next: &ScanEvidence, observed: &ObservedSet) -> Result<(), Error> {
+        if !self.seen.is_subset(&observed.compatible)
             || next.heads.is_empty()
             || next.heads.iter().any(|(id, h)| *id != h.replica)
         {
@@ -128,7 +172,11 @@ impl DurableAuditLedger<'_> {
         };
         let observed = observations(union.records());
         self.history.check(&scan, &observed)?;
-        let added = observed.difference(&self.history.seen).copied().collect();
+        let added = observed
+            .v2
+            .difference(&self.history.seen)
+            .copied()
+            .collect();
         let event = Event::Scan(scan, added);
         let encoded = super::storage::encode(&event)?;
         let Event::Scan(scan, added) = event else {

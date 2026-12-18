@@ -979,6 +979,59 @@ fn retired_key_cannot_sign_post_rotation_spooled_receipt_during_recovery() {
 }
 
 #[test]
+fn pod_bound_historical_stream_refuses_backdated_reversion_to_retired_key() {
+    let world = AuditTestWorld::new();
+    let pod = Some(default_pod_uid());
+    let (node, key_a, enrolled_a) = world.enrol_node_pod("gw-pod-revert", pod.clone(), T0);
+
+    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    ledger
+        .register_node_chain(enrolled_a.chain, &world.roots, T0)
+        .unwrap();
+
+    // Rotate from key_a -> key_b at T0 + 10s.
+    let rot_at = T0.plus(Duration::from_secs(10));
+    let (_, key_b, enrolled_b) = world.enrol_node_pod("gw-pod-revert", pod.clone(), rot_at);
+    ledger
+        .register_node_chain(enrolled_b.chain, &world.roots, rot_at)
+        .unwrap();
+
+    // Seq 1 signed by key_b at T0 + 11s is admitted via historical stream.
+    let (r1, link1) = SignedReceipt::sign(
+        sample_receipt_body_for_pod(
+            &node,
+            pod.clone(),
+            1,
+            T0.plus(Duration::from_secs(11)),
+            None,
+            None,
+        ),
+        None,
+        &key_b,
+    )
+    .unwrap();
+    ledger
+        .append_historical_receipt(&r1, &world.roots, T0.plus(Duration::from_secs(15)))
+        .unwrap();
+
+    // Compromised retired key_a attempts to append seq 2 backdated into its pre-retirement
+    // validity window (T0 + 5s). Even for a pod-bound replica (`writer.key_id() == None`),
+    // reverting from key_b to retired key_a must fail closed (`R2-H7`).
+    let (reverted, _) = SignedReceipt::sign(
+        sample_receipt_body_for_pod(&node, pod, 2, T0.plus(Duration::from_secs(5)), None, None),
+        Some(link1),
+        &key_a,
+    )
+    .unwrap();
+    let res =
+        ledger.append_historical_receipt(&reverted, &world.roots, T0.plus(Duration::from_secs(15)));
+    assert!(
+        matches!(res, Err(LedgerError::InvalidSignature(_))),
+        "pod-bound historical stream must refuse backdated reversion to retired key, got {res:?}"
+    );
+}
+
+#[test]
 fn flushed_closed_future_timestamps_checkpoint_windows_lag_and_countersign_isolation() {
     use tatarus_audit_ledger::chain::MAX_RECEIPT_CLOCK_SKEW;
 

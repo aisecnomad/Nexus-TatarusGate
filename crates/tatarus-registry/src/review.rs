@@ -267,20 +267,27 @@ pub fn verify_review_renewal(
     }
 
     if &payload.entry_name != entry_name
-        || payload.owner != policy.owner
+        || !payload
+            .owner
+            .as_str()
+            .eq_ignore_ascii_case(policy.owner.as_str())
         || payload.previous_review_due_at != policy.review_due_at
     {
         return Err(ReviewRenewalError::TargetMismatch);
     }
 
-    let owner_signed = statement
-        .signers()
-        .iter()
-        .any(|signer| signer.subject == policy.owner);
-    let other_person_signed = statement
-        .signers()
-        .iter()
-        .any(|signer| signer.subject != policy.owner);
+    let owner_signed = statement.signers().iter().any(|signer| {
+        signer
+            .subject
+            .as_str()
+            .eq_ignore_ascii_case(policy.owner.as_str())
+    });
+    let other_person_signed = statement.signers().iter().any(|signer| {
+        !signer
+            .subject
+            .as_str()
+            .eq_ignore_ascii_case(policy.owner.as_str())
+    });
     if !owner_signed || !other_person_signed {
         return Err(ReviewRenewalError::OwnerSignatureMissing);
     }
