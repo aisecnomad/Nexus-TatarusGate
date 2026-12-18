@@ -11,8 +11,6 @@ from pathlib import Path
 import re
 import sys
 
-import yaml
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from reference_rig import read_measurement, require
 
@@ -33,6 +31,9 @@ DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 IMAGE_PIN_RE = re.compile(r"[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}\Z")
 CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}\Z")
 MAX_EXCEPTION_WINDOW = timedelta(days=90)
+EXCEPTION_FIELDS = frozenset(
+    {"image", "cve", "package", "severity", "expires_at", "justification", "unfixed_only"}
+)
 SUPPRESSION_KEYS = (
     "ModifiedFindings",
     "ExperimentalModifiedFindings",
@@ -74,15 +75,18 @@ def load_exceptions(
     base_indexed: dict[tuple[str, str, str], dict] = {}
     for entry in entries:
         require(isinstance(entry, dict), "exception entry must be an object")
+        unknown = set(entry) - EXCEPTION_FIELDS
+        require(not unknown, f"unknown exception fields: {sorted(unknown)}")
         image = entry.get("image")
         cve = entry.get("cve")
         package = entry.get("package")
         severity = entry.get("severity")
         justification = entry.get("justification")
+        unfixed_only = entry.get("unfixed_only")
         expires_at = timestamp(entry.get("expires_at"))
         # Zero exceptions are permitted for first-party Cargo crates or CRITICAL findings;
-        # only time-bounded HIGH exceptions on upstream Envoy or unfixed Debian distroless
-        # base OS packages are allowed.
+        # only time-bounded HIGH OS-package exceptions on upstream Envoy or unfixed Debian
+        # distroless base OS packages are allowed.
         require(
             image in {"envoy", "distroless-base"},
             "exceptions are permitted only for 'envoy' or 'distroless-base'",
@@ -90,6 +94,10 @@ def load_exceptions(
         require(isinstance(cve, str) and CVE_RE.fullmatch(cve) is not None, "invalid exception CVE")
         require(isinstance(package, str) and 0 < len(package) <= 128, "invalid exception package")
         require(severity == "HIGH", "only HIGH severity exceptions are permitted; CRITICAL never allowed")
+        if unfixed_only is not None:
+            require(isinstance(unfixed_only, bool), "unfixed_only must be a boolean")
+            if image == "distroless-base":
+                require(unfixed_only is True, "distroless-base exceptions must remain unfixed_only")
         require(
             isinstance(justification, str) and len(justification.strip()) >= 16,
             "exception requires a substantive justification",
@@ -105,13 +113,66 @@ def load_exceptions(
     return envoy_indexed, base_indexed, pin
 
 
+def _read_envoy_pin_stdlib(text: str) -> str:
+    """Minimal strict parser for `images.envoy` when PyYAML is absent."""
+    in_images = False
+    images_indent: int | None = None
+    found: str | None = None
+    seen_images = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            if stripped == "images:" or stripped.startswith("images: #"):
+                require(not seen_images, "duplicate images map in values.yaml")
+                seen_images = True
+                in_images = True
+                images_indent = None
+            else:
+                in_images = False
+            continue
+        if not in_images:
+            continue
+        if images_indent is None:
+            images_indent = indent
+        if indent != images_indent:
+            continue
+        if ":" not in stripped:
+            continue
+        key, _, rest = stripped.partition(":")
+        key = key.strip()
+        if key != "envoy":
+            continue
+        require(found is None, "duplicate images.envoy in values.yaml")
+        val = rest.strip()
+        if val.startswith(("'", '"')):
+            quote = val[0]
+            end = val.find(quote, 1)
+            require(end > 0, "unterminated quote in images.envoy")
+            trailing = val[end + 1 :].strip()
+            require(not trailing or trailing.startswith("#"), "unexpected trailing tokens in images.envoy")
+            found = val[1:end]
+        else:
+            found = val.split("#", 1)[0].strip()
+    require(found is not None, "missing images.envoy in values.yaml")
+    return found
+
+
 def read_envoy_pin(values_path: Path) -> str:
     require(not values_path.is_symlink() and values_path.is_file(), "invalid envoy values.yaml path")
-    parsed = yaml.safe_load(values_path.read_text(encoding="utf-8"))
-    require(isinstance(parsed, dict), "invalid values.yaml root")
-    images = parsed.get("images")
-    require(isinstance(images, dict), "missing images map in values.yaml")
-    envoy = images.get("envoy")
+    text = values_path.read_text(encoding="utf-8")
+    try:
+        import yaml  # type: ignore[import-not-found]
+    except ModuleNotFoundError:
+        envoy = _read_envoy_pin_stdlib(text)
+    else:
+        parsed = yaml.safe_load(text)
+        require(isinstance(parsed, dict), "invalid values.yaml root")
+        images = parsed.get("images")
+        require(isinstance(images, dict), "missing images map in values.yaml")
+        envoy = images.get("envoy")
     require(
         isinstance(envoy, str) and IMAGE_PIN_RE.fullmatch(envoy) is not None,
         "images.envoy in values.yaml must be pinned by sha256 digest",
@@ -192,19 +253,23 @@ def tally_findings(
                 is_unfixed = fixed_version is None or (
                     isinstance(fixed_version, str) and fixed_version.strip() == ""
                 )
-                eligible = (
-                    bool(exceptions)
-                    and severity == "HIGH"
-                    and key in exceptions
-                    and (not os_pkgs_unfixed_only or (result_class == "os-pkgs" and is_unfixed))
+                entry = exceptions.get(key) if exceptions else None
+                requires_unfixed = os_pkgs_unfixed_only or (
+                    entry is not None and entry.get("unfixed_only") is True
                 )
-                if eligible and exceptions is not None:
+                eligible = (
+                    entry is not None
+                    and severity == "HIGH"
+                    and result_class == "os-pkgs"
+                    and (not requires_unfixed or is_unfixed)
+                )
+                if eligible and entry is not None:
                     applied_exceptions.append(
                         {
                             "cve": cve,
                             "package": pkg,
                             "severity": severity,
-                            "expires_at": exceptions[key]["expires_at"],
+                            "expires_at": entry["expires_at"],
                         }
                     )
                 else:
