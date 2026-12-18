@@ -532,6 +532,42 @@ class CheckActionPins(unittest.TestCase):
                 errors, _ = self.check(body)
                 self.assertTrue(any("persist-credentials" in e for e in errors), errors)
 
+    def test_round2_mid_scalar_braces_duplicate_with_nested_persist_and_docker_action(self):
+        # R2-H9: `{}` in a plain scalar `uses:` value must never skip pin verification.
+        errors, _ = self.check(
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: evil/action@v1{}\n"
+        )
+        self.assertTrue(any("40-hex commit SHA" in e for e in errors), errors)
+
+        # R2-M8: duplicate `persist-credentials: true` or nested under `with:` must be refused.
+        for bad_checkout in (
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@{SHA} # v7.0.1\n"
+            "        with:\n          persist-credentials: false\n          persist-credentials: true\n",
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@{SHA} # v7.0.1\n"
+            "        with:\n          nested:\n            persist-credentials: false\n",
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@{SHA} # v7.0.1\n"
+            "        with:\n          persist-credentials: false\n        with:\n          fetch-depth: 0\n",
+            f"permissions: {{}}\njobs:\n  a:\n    steps: [{{uses: \"actions/checkout@{SHA}\", "
+            "with: {persist-credentials: false, persist-credentials: true}}]\n",
+        ):
+            with self.subTest(bad_checkout=bad_checkout):
+                errors, _ = self.check(bad_checkout)
+                self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
+        # R2-L8: local Docker action with unpinned docker:// image must be rejected.
+        docker_act = self.root / ".github" / "actions" / "docker-unpinned"
+        docker_act.mkdir(parents=True, exist_ok=True)
+        (docker_act / "action.yml").write_text(
+            "name: bad-docker\nruns:\n  using: docker\n  image: docker://alpine:latest\n",
+            encoding="utf-8",
+        )
+        wf = write_workflow(
+            self.root,
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/docker-unpinned\n",
+        )
+        errors, _ = cap.check_file(wf, root=self.root)
+        self.assertTrue(any("@sha256:" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -46,9 +46,13 @@ def initialize(path):
 
 @contextmanager
 def transaction(path, write=False):
-    mode = "rw" if write else "ro"
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode,
-                                 uri=True, timeout=1)) as conn:
+    resolved = path.resolve()
+    query = "?mode=rw" if write else "?mode=ro"
+    if not write and not os.access(resolved.parent, os.W_OK):
+        wal_path = Path(f"{resolved}-wal")
+        if not wal_path.exists() or wal_path.stat().st_size == 0:
+            query = "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(resolved.as_uri() + query, uri=True, timeout=1)) as conn:
         if write:
             conn.execute("PRAGMA synchronous=FULL")
         with conn:
@@ -129,7 +133,10 @@ def read_anchor(anchor_path, public_key):
     return payload
 
 
-def _sync_anchor_locked(db_path, key, target):
+REVOCATION_REASONS = frozenset({"local_revocation", "idp_revocation"})
+
+
+def _sync_anchor_locked(db_path, key, target, *, allow_active_change=False):
     prev = read_anchor(target, key.public_key()) if target.exists() else None
     with transaction(Path(db_path)) as conn:
         tail = conn.execute("SELECT seq,body FROM receipt ORDER BY seq DESC LIMIT 1").fetchone()
@@ -144,20 +151,24 @@ def _sync_anchor_locked(db_path, key, target):
                 ).fetchone()
                 if prev_row is None or digest(parse(prev_row[0])) != prev["head"]:
                     raise ValueError("evidence receipt chain diverged from signed anchor")
-            if prev["active"] is not None:
-                if payload["active"] is None or payload["active"][0] < prev["active"][0]:
-                    raise ValueError("active route generation regressed below signed anchor")
-            # Ensure every signed local_revocation receipt remains enforced in `revoked`.
+            if payload["active"] != prev["active"]:
+                if not allow_active_change:
+                    raise ValueError("active route differs from signed external anchor")
+                if prev["active"] is not None and (
+                    payload["active"] is None or payload["active"][0] <= prev["active"][0]
+                ):
+                    raise ValueError("active route generation must strictly advance above signed anchor")
+            # Ensure every signed revocation receipt remains enforced in `revoked`.
             signed_revs = {
                 r["txn"]
                 for (raw_body,) in conn.execute("SELECT body FROM receipt")
-                if (r := parse(raw_body)).get("reason") == "local_revocation"
+                if (r := parse(raw_body)).get("reason") in REVOCATION_REASONS
                 and isinstance(r.get("txn"), str)
             }
             if signed_revs:
                 present = {r[0] for r in conn.execute("SELECT txn FROM revoked")}
                 if not signed_revs.issubset(present):
-                    raise ValueError("revoked table missing signed local_revocation entries")
+                    raise ValueError("revoked table missing signed revocation entries")
     write_anchor(target, key, payload)
     return payload
 
@@ -176,7 +187,7 @@ def _exclusive_anchor_lock(target):
 
 
 @contextmanager
-def anchored_transaction(db_path, key, *, anchor_path=None):
+def anchored_transaction(db_path, key, *, anchor_path=None, allow_active_change=False):
     """Run a SQLite write transaction and update head.anchor.json under one exclusive lock (D5-02).
 
     Readers holding the shared anchor lock (``verify`` / ``export_verified``) never observe a
@@ -186,7 +197,7 @@ def anchored_transaction(db_path, key, *, anchor_path=None):
     with _exclusive_anchor_lock(target):
         with transaction(Path(db_path), write=True) as conn:
             yield conn
-        _sync_anchor_locked(db_path, key, target)
+        _sync_anchor_locked(db_path, key, target, allow_active_change=allow_active_change)
 
 
 def recover_anchor_if_forward(db_path, key, *, anchor_path=None):
@@ -221,16 +232,16 @@ def recover_anchor_if_forward(db_path, key, *, anchor_path=None):
                 new_rows = conn.execute(
                     "SELECT body FROM receipt WHERE seq > ?", (prev["seq"],)
                 ).fetchall()
-                has_new_local_revocation = any(
-                    parse(r[0]).get("reason") == "local_revocation" for r in new_rows
+                has_new_revocation = any(
+                    parse(r[0]).get("reason") in REVOCATION_REASONS for r in new_rows
                 )
-                if not has_new_local_revocation:
+                if not has_new_revocation:
                     raise ValueError("revoked set differs from signed external anchor")
             write_anchor(target, key, current)
             return count, head
 
 
-def sync_anchor(db_path, key, anchor_path=None):
+def sync_anchor(db_path, key, anchor_path=None, *, allow_active_change=False):
     """Snapshot the committed receipt head, active route, and revocation set into the signed anchor.
 
     Enforces monotonicity against any existing signed anchor so a live SQLite
@@ -241,7 +252,7 @@ def sync_anchor(db_path, key, anchor_path=None):
     """
     target = Path(anchor_path) if anchor_path is not None else Path(db_path).parent / ANCHOR_FILENAME
     with _exclusive_anchor_lock(target):
-        return _sync_anchor_locked(db_path, key, target)
+        return _sync_anchor_locked(db_path, key, target, allow_active_change=allow_active_change)
 
 
 def append(conn, key, event):
@@ -275,15 +286,15 @@ def verify_snapshot(conn, public_key, *, anchor_payload=None):
     for row in conn.execute("SELECT seq,body,signature,wire FROM receipt ORDER BY seq"):
         count += 1
         record, _ = verified_record(row, public_key, count, previous)
-        if record.get("reason") == "local_revocation" and isinstance(record.get("txn"), str):
+        if record.get("reason") in REVOCATION_REASONS and isinstance(record.get("txn"), str):
             signed_revocations.add(record["txn"])
         previous = digest(record)
 
-    # Every signed local_revocation receipt MUST still be enforced in `revoked` (TG-AUD-014).
+    # Every signed revocation receipt MUST still be enforced in `revoked` (TG-AUD-014, R2-H8).
     if signed_revocations:
         present = {r[0] for r in conn.execute("SELECT txn FROM revoked")}
         if not signed_revocations.issubset(present):
-            raise ValueError("revoked table missing signed local_revocation entries")
+            raise ValueError("revoked table missing signed revocation entries")
 
     if anchor_payload is not None:
         current_seal = _state_seal_payload(conn, count, previous)
@@ -299,7 +310,18 @@ def _shared_anchor_lock(anchor_path):
         return
     lock_path = Path(anchor_path).with_suffix(".lock")
     with _ANCHOR_LOCK:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = None
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError:
+            # Read-only evidence/backup directories cannot create a writable lock file (`R2-L7`).
+            try:
+                fd = os.open(lock_path, os.O_RDONLY)
+            except OSError:
+                fd = None
+        if fd is None:
+            yield
+            return
         try:
             fcntl.flock(fd, fcntl.LOCK_SH)
             yield

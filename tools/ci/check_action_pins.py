@@ -724,24 +724,40 @@ def validate_flow_permissions(
 
 
 def _step_has_persist_credentials_false(entries: list[tuple[str, Any, int]]) -> bool:
-    for k, v, _ in entries:
-        if k == "with" and isinstance(v, tuple) and v[0] == "map":
-            for wk, wv, _ in v[1]:
-                if wk == "persist-credentials" and isinstance(wv, str) and wv.lower() == "false":
-                    return True
-    return False
+    """Return True only when the effective `with.persist-credentials` is strictly `false` (`R2-M8`)."""
+    with_maps = [v for k, v, _ in entries if k == "with"]
+    if len(with_maps) != 1:
+        return False
+    w = with_maps[0]
+    if not (isinstance(w, tuple) and w[0] == "map"):
+        return False
+    persist_vals = [wv for wk, wv, _ in w[1] if wk == "persist-credentials"]
+    return (
+        len(persist_vals) == 1
+        and isinstance(persist_vals[0], str)
+        and persist_vals[0].lower() == "false"
+    )
+
+
+PERSIST_CRED_ANY_RE = re.compile(
+    r"""^\s*["']?persist-credentials["']?\s*:\s*(?P<val>.*?)\s*$""",
+    re.IGNORECASE,
+)
 
 
 def _block_step_has_persist_credentials_false(step_lines: list[str]) -> bool:
-    """Return True only when `persist-credentials: false` is set under a step's `with:` mapping."""
+    """Return True only when a single `with:` mapping directly sets `persist-credentials: false` (`R2-M8`)."""
     i = 0
     total = len(step_lines)
+    with_blocks = 0
+    persist_values: list[str] = []
     while i < total:
         line = step_lines[i]
         wm = WITH_KEY_RE.match(line)
         if not wm:
             i += 1
             continue
+        with_blocks += 1
         with_indent = len(wm.group("indent")) + (len(wm.group("dash")) if wm.group("dash") else 0)
         rest = wm.group("rest").strip()
         if rest.startswith("{"):
@@ -749,12 +765,16 @@ def _block_step_has_persist_credentials_false(step_lines: list[str]) -> bool:
                 chars = [(ch, 1) for ch in rest]
                 parsed, _ = FlowParser(chars).parse()
             except FlowParseError:
-                parsed = None
-            if isinstance(parsed, tuple) and parsed[0] == "map":
-                for wk, wv, _ in parsed[1]:
-                    if wk == "persist-credentials" and isinstance(wv, str) and wv.lower() == "false":
-                        return True
+                return False
+            if not (isinstance(parsed, tuple) and parsed[0] == "map"):
+                return False
+            for wk, wv, _ in parsed[1]:
+                if wk == "persist-credentials":
+                    if not isinstance(wv, str):
+                        return False
+                    persist_values.append(wv.lower())
         j = i + 1
+        direct_indent: int | None = None
         while j < total:
             sub = step_lines[j]
             if not sub.strip():
@@ -763,11 +783,18 @@ def _block_step_has_persist_credentials_false(step_lines: list[str]) -> bool:
             sub_indent = len(sub) - len(sub.lstrip(" "))
             if sub_indent <= with_indent:
                 break
-            if PERSIST_CRED_FALSE_RE.match(sub):
-                return True
+            if direct_indent is None or sub_indent < direct_indent:
+                direct_indent = sub_indent
+            if sub_indent == direct_indent:
+                pm = PERSIST_CRED_ANY_RE.match(sub)
+                if pm:
+                    val = pm.group("val").strip()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                        val = val[1:-1]
+                    persist_values.append(val.lower())
             j += 1
         i = j
-    return False
+    return with_blocks == 1 and persist_values == ["false"]
 
 
 def validate_flow_triggers(
@@ -1064,15 +1091,66 @@ def _validate_repo_local_target(
                 f"{where}: local action directory `{ref}` must live under .github/actions/ so it is audited"
             )
             return
-        has_manifest = any(
-            (resolved / name).is_file() for name in ("action.yml", "action.yaml")
+        manifest_path = next(
+            (resolved / name for name in ("action.yml", "action.yaml") if (resolved / name).is_file()),
+            None,
         )
-        if not has_manifest:
+        if manifest_path is None:
             errors.append(
                 f"{where}: local action directory `{ref}` must contain action.yml or action.yaml"
             )
+            return
+        _check_action_manifest_docker_image(manifest_path, errors)
         return
     errors.append(f"{where}: local reference `{ref}` target is neither a file nor an action directory")
+
+
+RUNS_IMAGE_RE = re.compile(
+    r"""^\s*["']?image["']?\s*:\s*(?P<quote>["']?)(?P<image>[^\s"'#]+)(?P=quote)\s*(?:#.*)?$"""
+)
+
+
+def _check_action_manifest_docker_image(manifest_path: Path, errors: list[str]) -> None:
+    """Ensure local Docker action manifests pin external `docker://` images by sha256 digest (`R2-L8`)."""
+    try:
+        manifest_lines = manifest_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        errors.append(f"{manifest_path}: unable to read local action manifest")
+        return
+    for line_no, raw in enumerate(manifest_lines, start=1):
+        code = strip_yaml_comment(raw)
+        im = RUNS_IMAGE_RE.match(code)
+        if not im:
+            continue
+        image = im.group("image")
+        if image.startswith("docker://") and not DOCKER_PIN_RE.fullmatch(image):
+            errors.append(
+                f"{manifest_path}:{line_no}: local Docker action image `{image}` is not pinned by a full @sha256:<64-hex> digest"
+            )
+
+
+def _find_flow_start(masked: str) -> int:
+    """Return the index of a YAML flow collection (`{` or `[`) only when it starts a YAML value (`R2-H9`)."""
+    stripped = masked.lstrip(" ")
+    lead = len(masked) - len(stripped)
+    if not stripped:
+        return -1
+    if stripped[0] in ("{", "["):
+        return lead
+    if stripped.startswith("-"):
+        after_dash = stripped[1:]
+        if after_dash and after_dash[0] in (" ", "\t"):
+            val = after_dash.lstrip(" \t")
+            if val and val[0] in ("{", "["):
+                return lead + 1 + (len(after_dash) - len(val))
+    colon_idx = masked.find(":")
+    if colon_idx != -1:
+        after_colon = masked[colon_idx + 1 :]
+        if after_colon and after_colon[0] in (" ", "\t"):
+            val = after_colon.lstrip(" \t")
+            if val and val[0] in ("{", "["):
+                return colon_idx + 1 + (len(after_colon) - len(val))
+    return -1
 
 
 def validate_uses_ref(
@@ -1146,6 +1224,8 @@ def check_file(
 
     if not is_action:
         check_permissions(path, lines, decoded_lines, is_yaml, errors)
+    else:
+        _check_action_manifest_docker_image(path, errors)
 
     # Reject YAML anchors/aliases, explicit tags (`!!str`, `!<...>`), and explicit `?`
     # complex mapping keys across every non-`run:` YAML line BEFORE the flow-skipping loop.
@@ -1227,11 +1307,7 @@ def check_file(
         # Parse and recursively check any flow collection (`{...}` or `[...]`) outside `run:`.
         if not is_run_line:
             masked = mask_quoted_and_expressions(code)
-            flow_pos = -1
-            for ch_idx, ch in enumerate(masked):
-                if ch in ("{", "["):
-                    flow_pos = ch_idx
-                    break
+            flow_pos = _find_flow_start(masked)
             if flow_pos != -1:
                 extracted = extract_flow_spans(decoded_lines, is_yaml, idx, flow_pos)
                 if extracted is not None:

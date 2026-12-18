@@ -54,7 +54,10 @@ class _Object:
 def canonicalize(raw: bytes | str) -> bytes:
     """Return the canonical bytes of one JSON document, or raise CanonError."""
     if isinstance(raw, str):
-        data = raw.encode("utf-8")
+        try:
+            data = raw.encode("utf-8")
+        except UnicodeEncodeError as err:
+            raise CanonError("input contains unpaired Unicode surrogates") from err
     else:
         data = raw
     if len(data) > MAX_INPUT_BYTES:

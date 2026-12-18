@@ -350,6 +350,7 @@ function criticalInspection(call: Call): boolean {
     call.externalEgress ||
     call.modelRoute ||
     call.memoryWrite ||
+    !isSafeCanonicalInt(call.trustTier) ||
     call.trustTier >= 2 ||
     call.mnpi
   );
@@ -435,7 +436,10 @@ export function decide(call: Call): Decision {
     if (!header.ok) {
       return finish(2, "stop", header.reason, "Token header is not an access token signed with a pinned algorithm.", "deny", 401);
     }
-    if (call.now >= call.presented.exp) {
+    if (!isSafeCanonicalInt(call.now)) {
+      return finish(2, "stop", "malformed", "Request timestamp must be a canonical integer.", "deny", 400);
+    }
+    if (!isSafeCanonicalInt(call.presented.exp) || call.now >= call.presented.exp) {
       return finish(2, "stop", "expired", "Delegation tokens live at most 60 seconds.", "deny", 401);
     }
     if (call.presented.aud !== call.presented.expectedAud) {
@@ -452,6 +456,9 @@ export function decide(call: Call): Decision {
   }
   pass(3, "Bulkhead, rate and call budget reserved.");
 
+  if (!isSafeCanonicalInt(call.bytes) || !isSafeCanonicalInt(call.limit) || call.bytes < 0 || call.limit < 0) {
+    return finish(4, "stop", "malformed", "Request size and route limit must be non-negative canonical integers.", "deny", 400);
+  }
   if (call.bytes > call.limit) {
     return finish(4, "stop", "too_large", "The body is over the route limit.", "deny", 413);
   }

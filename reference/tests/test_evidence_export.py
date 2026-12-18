@@ -193,3 +193,38 @@ class ReceiptExport(unittest.TestCase):
         anchor_path.write_bytes(json.dumps(doc).encode("utf-8"))
         with self.assertRaisesRegex(ValueError, "non-canonical"):
             evidence.read_anchor(anchor_path, self.key.public_key())
+
+    def test_anchor_refuses_active_tampering_enforces_idp_revocation_and_reads_ro_dir(self):
+        anchor_path = self.db.parent / evidence.ANCHOR_FILENAME
+        with evidence.anchored_transaction(self.db, self.key, allow_active_change=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO active(singleton, generation, id) VALUES (1, 1, 'a0')")
+            evidence.append(conn, self.key, {"reason": "idp_revocation", "txn": "del-00000000-0000-4000-8000-000000000001"})
+            conn.execute("INSERT INTO revoked(txn) VALUES (?)", ("del-00000000-0000-4000-8000-000000000001",))
+
+        # 1. Same-generation active route equivocation must be refused even with allow_active_change=True (`R2-H8`).
+        with evidence.transaction(self.db, write=True) as conn:
+            conn.execute("UPDATE active SET id='forged' WHERE singleton=1")
+        with self.assertRaisesRegex(ValueError, "strictly advance"):
+            evidence.sync_anchor(self.db, self.key, allow_active_change=True)
+        with self.assertRaisesRegex(ValueError, "differs from signed external anchor"):
+            evidence.sync_anchor(self.db, self.key)
+
+        # Restore active and test deleting an IdP revocation row must fail closed (`R2-H8`).
+        with evidence.transaction(self.db, write=True) as conn:
+            conn.execute("UPDATE active SET id='a0' WHERE singleton=1")
+            conn.execute("DELETE FROM revoked")
+        with self.assertRaisesRegex(ValueError, "missing signed revocation"):
+            evidence.sync_anchor(self.db, self.key)
+        with evidence.transaction(self.db, write=True) as conn:
+            conn.execute("INSERT INTO revoked(txn) VALUES (?)", ("del-00000000-0000-4000-8000-000000000001",))
+
+        # 2. verify() succeeds against a read-only directory without writable lock file (`R2-L7`).
+        lock_file = anchor_path.with_suffix(".lock")
+        if lock_file.exists():
+            lock_file.unlink()
+        self.db.parent.chmod(0o555)
+        try:
+            count, _ = evidence.verify(self.db, self.key.public_key(), anchor_path=anchor_path)
+            self.assertEqual(count, 1)
+        finally:
+            self.db.parent.chmod(0o755)
