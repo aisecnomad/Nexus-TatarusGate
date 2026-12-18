@@ -73,7 +73,7 @@ function text(value: unknown, where: string): string {
 }
 
 function integer(value: unknown, where: string): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value)) fail(where);
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || Object.is(value, -0)) fail(where);
   return value;
 }
 
@@ -237,7 +237,7 @@ function decodeArguments(value: unknown): Record<string, string | number | boole
       out[key] = item;
     } else if (typeof item === "boolean" || item === null) {
       out[key] = item;
-    } else if (typeof item === "number" && Number.isSafeInteger(item)) {
+    } else if (typeof item === "number" && Number.isSafeInteger(item) && !Object.is(item, -0)) {
       out[key] = item;
     } else {
       fail(`arguments.${key} is outside the digest domain`);

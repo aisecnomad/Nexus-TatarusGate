@@ -63,7 +63,11 @@ def verify(envelope, roots, now):
         key = signers.pop(item["key"], None)
         if key is None:
             raise ValueError("untrusted or repeated signer")
-        key.verify(base64.b64decode(item["signature"], validate=True), message)
+        sig_b64 = item["signature"]
+        sig = base64.b64decode(sig_b64, validate=True)
+        if len(sig) != 64 or base64.b64encode(sig).decode("ascii") != sig_b64:
+            raise ValueError("non-canonical signature encoding")
+        key.verify(sig, message)
     return payload
 
 
@@ -82,14 +86,17 @@ class Snapshot:
         self.generation = payload["generation"]
         self.reviewers = sorted(signer_key_id(key) for key in self.roots)
 
+    def activate_in(self, conn):
+        if self.expires <= time.time():
+            raise ValueError("expired route at activation")
+        old = conn.execute("SELECT generation,id FROM active WHERE singleton=1").fetchone()
+        if old and (old[0] > self.generation or old[0] == self.generation and old[1] != self.id):
+            raise ValueError("route rollback or equivocation")
+        conn.execute("INSERT OR REPLACE INTO active VALUES (1,?,?)", (self.generation, self.id))
+
     def activate(self, db):
         with evidence.transaction(db, write=True) as conn:
-            if self.expires <= time.time():
-                raise ValueError("expired route at activation")
-            old = conn.execute("SELECT generation,id FROM active WHERE singleton=1").fetchone()
-            if old and (old[0] > self.generation or old[0] == self.generation and old[1] != self.id):
-                raise ValueError("route rollback or equivocation")
-            conn.execute("INSERT OR REPLACE INTO active VALUES (1,?,?)", (self.generation, self.id))
+            self.activate_in(conn)
 
     def current(self, conn):
         row = conn.execute("SELECT id FROM active WHERE singleton=1").fetchone()

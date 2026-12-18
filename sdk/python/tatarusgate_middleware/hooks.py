@@ -5,13 +5,21 @@ from __future__ import annotations
 import asyncio
 import uuid
 
-from .client import EngineClient, EngineSession, ProtocolError, _encode, _text, decode
+from .client import (
+    EngineClient,
+    EngineSession,
+    ProtocolError,
+    _encode_canonical,
+    _text,
+    decode,
+)
 
 _EVENTS = {
     "claude_code": ("PreToolUse", "PostToolUse"),
     "codex_cli": ("PreToolUse", "PostToolUse"),
     "gemini_cli": ("BeforeTool", "AfterTool"),
 }
+_MAX_SESSION_CALLS = 200
 
 
 class CodingHooks:
@@ -28,6 +36,7 @@ class CodingHooks:
         self._session_id = session_id
         self._pending: dict[str, tuple[str, str, bytes]] = {}
         self._used: set[str] = set()
+        self._call_count = 0
         self._lock = asyncio.Lock()
 
     @classmethod
@@ -58,10 +67,14 @@ class CodingHooks:
         key = "single" if sequential else event.get("tool_use_id")
         if not _text(key):
             raise ProtocolError("missing_tool_id")
+        canonical_args = _encode_canonical(args)
         async with self._lock:
             if phase == before:
-                if key in self._pending or key in self._used or len(self._used) >= 200:
+                if key in self._pending or key in self._used:
                     raise ProtocolError("tool_id_reused")
+                if self._call_count >= _MAX_SESSION_CALLS:
+                    raise ProtocolError("session_call_limit")
+                self._call_count += 1
                 if not sequential:
                     self._used.add(key)
                 call_id = uuid.uuid4().hex
@@ -69,10 +82,10 @@ class CodingHooks:
                     "call_id": call_id, "kind": "tool", "name": name,
                     "phase": "before", "input": args,
                 })
-                self._pending[key] = (call_id, name, _encode(args))
+                self._pending[key] = (call_id, name, canonical_args)
             else:
                 pending = self._pending.pop(key, None)
-                if not pending or pending[1:] != (name, _encode(args)):
+                if not pending or pending[1:] != (name, canonical_args):
                     raise ProtocolError("unbound_tool_result")
                 await self._session._check({
                     "call_id": pending[0], "kind": "tool", "name": name,

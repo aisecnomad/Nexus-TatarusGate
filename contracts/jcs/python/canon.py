@@ -126,22 +126,28 @@ class _Parser:
         self.skip_ws()
         if self.eof():
             raise CanonError("unexpected end of JSON")
-        self._charge_node()
         char = self.peek()
         if char == "{":
+            self._charge_node()
             return self.parse_object(depth)
         if char == "[":
+            self._charge_node()
             return self.parse_array(depth)
         if char == '"':
-            return _String(self.parse_string())
+            text = self.parse_string()
+            self._charge_node()
+            return _String(text)
         if char == "t":
             self.consume("true")
+            self._charge_node()
             return True
         if char == "f":
             self.consume("false")
+            self._charge_node()
             return False
         if char == "n":
             self.consume("null")
+            self._charge_node()
             return None
         if char == "-" or _is_ascii_digit(char):
             return _Number(self.parse_number())
@@ -167,6 +173,7 @@ class _Parser:
             if self.peek() != '"':
                 raise CanonError("object key must be a string")
             key = self.parse_string()
+            self._charge_node()
             if key == "$serde_json::private::Number":
                 # The Rust canonicaliser refuses this member name so a
                 # serde_json arbitrary_precision build cannot read a
@@ -176,7 +183,6 @@ class _Parser:
             if key in seen:
                 raise CanonError("duplicate object key")
             seen.add(key)
-            self._charge_node()
             self.skip_ws()
             if self.peek() != ":":
                 raise CanonError("expected ':' after object key")
@@ -302,6 +308,7 @@ class _Parser:
             # grammar error, judged before the profile's number rules:
             # 1e17. and 9007199254740992-1 are syntax, not unsafe-number.
             raise CanonError("malformed number")
+        self._charge_node()
         if len(token) > MAX_NUMBER_SPELLING:
             raise CanonError("number literal is too long")
         return canonical_number(token)

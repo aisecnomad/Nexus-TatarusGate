@@ -122,3 +122,78 @@ test("fixture decoder enforces when-clause property bounds (1..=32) matching pol
     id: "too-many-when", layer: "team", effect: "forbid", action_class: "write", when: tooMany,
   })), { name: FixtureError.name, message: /rules\[0\]\.when/ });
 });
+
+test("negative zero and non-canonical arguments/timestamps are rejected fail-closed with a sealed receipt (D5-01)", async () => {
+  const { decide } = await import("../src/decide.ts");
+  const { verifyChain } = await import("../src/receipt.ts");
+  const base = decisionVectors()[0]?.input;
+  assert.ok(base && typeof base === "object" && !Array.isArray(base));
+
+  // Negative: -0 in integer fields and arguments is refused by decodeCall.
+  assert.throws(() => decodeCall({ ...base, seq: -0 }), FixtureError);
+  assert.throws(() => decodeCall({ ...base, arguments: { amount: -0 } }), FixtureError);
+
+  // Negative: direct decide() with -0/float arguments or NaN now/seq returns 400 malformed with a valid sealed receipt.
+  const validCall = decodeCall(base);
+  for (const bad of [
+    { ...validCall, arguments: { amount: -0 } },
+    { ...validCall, arguments: { amount: 1.5 } },
+    { ...validCall, now: Number.NaN },
+    { ...validCall, seq: -0 },
+  ]) {
+    const out = decide(bad);
+    assert.equal(out.decision, "deny");
+    assert.equal(out.http, 400);
+    assert.equal(out.reason, "malformed");
+    assert.deepEqual(verifyChain([out.receipt]), { ok: true });
+  }
+});
+
+test("approvalSubjectV2ToJson and delegation exchange enforce strict field and canonical scope invariants (D5-06, D5-08)", async () => {
+  const { approvalSubjectV2ToJson } = await import("../src/approval.ts");
+  const { exchange } = await import("../src/delegation.ts");
+  const { exchangeInput } = await import("../src/scenarios.ts");
+
+  const validV2 = {
+    schema: "tatarusgate/approval-subject/v2" as const,
+    backend: "ledger",
+    tool: "transfer_funds",
+    tool_pin: `sha256:${"1".repeat(64)}`,
+    arguments: { amount_minor: 100 },
+    idempotency_key: "idem-1",
+    target: "https://mcp.eval.example/ledger",
+    sub: "usr_1111111111111111",
+    actor_chain: ["spiffe://eval.example/ns/finance/sa/reconciler"],
+    txn: "del-abababab-abab-4bab-8bab-abababababab",
+    policy_version: "floor:v1",
+    holding_rules: ["finance::wire"],
+    scopes: ["ledger:transfer"],
+    ticket_nonce: "nonce-1",
+    expires_at_ms: 1_800_000_900_000,
+    preview: { mode: "not_supported" as const },
+  };
+  assert.equal(approvalSubjectV2ToJson(validV2).backend, "ledger");
+  assert.throws(() => approvalSubjectV2ToJson({ ...validV2, backend: "INVALID" }));
+  assert.throws(() => approvalSubjectV2ToJson({ ...validV2, txn: "not-a-txn" }));
+  assert.throws(() => approvalSubjectV2ToJson({ ...validV2, actor_chain: ["not-spiffe"] }));
+  assert.throws(() => approvalSubjectV2ToJson({ ...validV2, idempotency_key: "" }));
+  assert.throws(() =>
+    approvalSubjectV2ToJson({
+      ...validV2,
+      preview: { mode: "unknown" } as unknown as typeof validV2.preview,
+    }),
+  );
+
+  // Delegation exchange rejects empty/whitespace scopes and deduplicates + sorts scopes.
+  const emptyScopes = exchange(exchangeInput({ requestedScopes: [] }));
+  assert.equal(emptyScopes.ok, false);
+  const whitespaceScope = exchange(exchangeInput({ requestedScopes: ["ledger:read ledger:write"] }));
+  assert.equal(whitespaceScope.ok, false);
+
+  const multiInput = exchangeInput({ requestedScopes: ["ledger:read", "ledger:read"] });
+  const multiResult = exchange(multiInput);
+  assert.equal(multiResult.ok, true);
+  if (multiResult.ok) {
+    assert.equal(multiResult.token.scope, "ledger:read");
+  }
+});

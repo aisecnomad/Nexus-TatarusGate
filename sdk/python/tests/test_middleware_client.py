@@ -343,18 +343,64 @@ class JsonTests(unittest.TestCase):
             float("nan"),
             float("inf"),
             2**53,
+            float(2**53),
+            -float(2**53),
+            1e20,
+            {"$serde_json::private::Number": "1"},
+            {"\ud800": "surrogate_key"},
             {1: "x"},
             object(),
             CustomString("x"),
             cycle,
             [None] * 20001,
+            {f"k{i}": i for i in range(10000)},  # 1 + 10000 keys + 10000 values = 20001 > MAX_NODES
             "x" * (MAX_FRAME + 1),
         ):
             with self.subTest(kind=type(value)), self.assertRaises(ProtocolError):
                 snapshot(value)
-        for raw in ('{"x": 1, "x": 2}', "NaN", "1e999", '"\\ud800"'):
+        for raw in (
+            '{"x": 1, "x": 2}',
+            '{"$serde_json::private::Number":"1"}',
+            "NaN",
+            "1e999",
+            "1e20",
+            '"\\ud800"',
+            '{"\\ud800":1}',
+        ):
             with self.subTest(raw=raw), self.assertRaises(ProtocolError):
                 snapshot(decode(raw))
+        # Positive boundary: floats outside the V9 band and dicts within MAX_NODES succeed.
+        self.assertEqual(snapshot(1e21), 1e21)
+        self.assertEqual(snapshot({"k": 1.5}), {"k": 1.5})
+
+    def test_invoke_depth_headroom_rejects_depth_32_before_execution(self):
+        async def run_case():
+            async with Daemon() as daemon:
+                session = await daemon.client.register(framework="langgraph", txn="txn-depth")
+                calls = []
+
+                async def exec_fn(captured):
+                    calls.append(captured)
+                    return {"ok": True}
+
+                # Depth 31 fits inside the check envelope (depth 32) and succeeds.
+                ok_nested: object = 1
+                for _ in range(31):
+                    ok_nested = [ok_nested]
+                res = await session.invoke(kind="tool", name="deep", arguments=ok_nested, execute=exec_fn)
+                self.assertEqual(res, {"ok": True})
+                self.assertEqual(len(calls), 1)
+
+                # Depth 32 would overflow MAX_DEPTH once wrapped in the check envelope
+                # and must fail before execution.
+                too_deep: object = 1
+                for _ in range(32):
+                    too_deep = [too_deep]
+                with self.assertRaisesRegex(ProtocolError, "json_structure_limit"):
+                    await session.invoke(kind="tool", name="deep", arguments=too_deep, execute=exec_fn)
+                self.assertEqual(len(calls), 1)
+
+        asyncio.run(run_case())
 
     def test_configuration_validation(self):
         for path, uid, timeout in (

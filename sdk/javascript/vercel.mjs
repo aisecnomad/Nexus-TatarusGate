@@ -11,31 +11,47 @@ const limit = 1024 * 1024;
 const unavailable = () => new Error("engine_unavailable");
 const invalid = () => { throw new Error("unsupported_tool_value"); };
 
+const RESERVED_KEY = "$serde_json::private::Number";
+const MAX_SNAPSHOT_DEPTH = 30;
+
 // Capture only ordinary JSON data. Getters, toJSON, asynchronous iterables,
-// sparse arrays and numbers which would silently change on the wire fail.
+// sparse arrays, reserved sentinel keys and numbers which would silently change
+// on the wire (including -0 and the V9 unsafe integer band [2^53, 1e21)) fail.
 function snapshot(value) {
   let budget = 20000;
   let size = 0;
   function copy(x, depth) {
-    if (depth > 32 || --budget < 0) invalid();
+    if (depth > MAX_SNAPSHOT_DEPTH || --budget < 0) invalid();
     if (x === null || typeof x === "boolean") return x;
     if (typeof x === "string") {
       size += x.length;
       if (size > limit || !x.isWellFormed()) invalid();
       return x;
     }
-    if (typeof x === "number" && Number.isFinite(x) &&
-        (!Number.isInteger(x) || Number.isSafeInteger(x)) && !Object.is(x, -0)) return x;
+    if (
+      typeof x === "number" &&
+      Number.isFinite(x) &&
+      (!Number.isInteger(x) || Number.isSafeInteger(x)) &&
+      !(Math.abs(x) >= 2 ** 53 && Math.abs(x) < 1e21) &&
+      !Object.is(x, -0)
+    ) return x;
     if (typeof x !== "object" || types.isProxy(x)) invalid();
     const array = Array.isArray(x);
     const proto = Object.getPrototypeOf(x);
     if (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) invalid();
     const out = array ? [] : Object.create(null);
     const keys = Reflect.ownKeys(x);
-    if (keys.length > budget + Number(array) || (array && keys.length !== x.length + 1)) invalid();
+    if (array) {
+      if (keys.length !== x.length + 1 || x.length > budget) invalid();
+    } else if (keys.length * 2 > budget) {
+      invalid();
+    }
     for (const key of keys) {
       if (array && key === "length") continue;
       if (typeof key !== "string" || !key.isWellFormed() || (array && key !== String(out.length))) invalid();
+      if (!array) {
+        if (key === RESERVED_KEY || --budget < 0) invalid();
+      }
       size += key.length;
       const desc = Object.getOwnPropertyDescriptor(x, key);
       if (size > limit || !desc.enumerable || !Object.hasOwn(desc, "value")) invalid();
