@@ -107,28 +107,57 @@ fn resolve_canon_value_zone(
     worst.unwrap_or_else(|| index.unmatched_zone())
 }
 
-fn validate_arg_zones(arg_zones: &JsonValue, projected_input: &JsonValue) -> bool {
-    let Some(zone_obj) = arg_zones.as_object() else {
-        return false;
+/// Validates `arg_zones` against both raw `canonical` arguments and
+/// schema-`projected` arguments, returning `(cedar_arg_zones, omitted_zone3)`:
+///
+/// - Every key in `projected` must have a `1 | 2 | 3` entry in `arg_zones`.
+/// - Every key in `arg_zones` must exist in raw `canonical` top-level arguments
+///   (so forged keys absent from the request fail closed, while valid
+///   nullable-`null`, `Opaque`, and `additionalProperties` keys omitted by
+///   [`tatarus_schema::project`] are accepted).
+/// - If any argument omitted from `projected` carries Zone 3 (`untrusted`),
+///   `omitted_zone3` is `true` so `CallContext.tree` raises `untrusted_content`
+///   (`INV-10`), preventing opaque/extra arguments from bypassing taint guards.
+fn validate_and_project_arg_zones(
+    arg_zones: &JsonValue,
+    canonical: &tatarus_canon::Value,
+    projected_input: &JsonValue,
+) -> Option<(JsonValue, bool)> {
+    let zone_obj = arg_zones.as_object()?;
+    let tatarus_canon::Value::Object(raw_map) = canonical else {
+        return None;
     };
-    let Some(in_map) = projected_input.as_object() else {
-        return false;
-    };
+    let in_map = projected_input.as_object()?;
     if !in_map.keys().all(|k| zone_obj.contains_key(k)) {
-        return false;
+        return None;
     }
+    let mut projected_zones = JsonMap::with_capacity(in_map.len());
+    let mut omitted_zone3 = false;
     for (k, v) in zone_obj {
-        let Some(num) = v.as_u64() else {
-            return false;
-        };
+        let num = v.as_u64()?;
         if !(1..=3).contains(&num) {
-            return false;
+            return None;
         }
-        if !in_map.contains_key(k) {
-            return false;
+        if !raw_map.contains_key(k.as_str()) {
+            return None;
+        }
+        if in_map.contains_key(k) {
+            projected_zones.insert(k.clone(), v.clone());
+        } else if num == 3 {
+            omitted_zone3 = true;
         }
     }
-    true
+    Some((JsonValue::Object(projected_zones), omitted_zone3))
+}
+
+fn raise_untrusted_taint(view: TaintView) -> TaintView {
+    match view {
+        TaintView::Known(mut flags) => {
+            flags.untrusted_content = true;
+            TaintView::Known(flags)
+        }
+        TaintView::Assumed | TaintView::Unknown => view,
+    }
 }
 
 const fn target_kind_rank(kind: TargetKind) -> u8 {
@@ -650,8 +679,13 @@ impl ValidatedCall {
     }
 }
 
-/// One allowed call that has not been closed: its budget reservation, optional
-/// task-grant reservation, and the delegation tree whose in-flight count it holds.
+/// Maximum finalized `(tenant_id, OperationId)` tombstones retained by
+/// [`DecisionEngine`] so settled/released/closed operations cannot be re-opened.
+const MAX_FINALIZED_OPERATIONS: usize = 65_536;
+
+/// One allowed call that has not been closed: its tenant, budget reservation,
+/// optional task-grant reservation, and the delegation tree whose in-flight
+/// count it holds.
 #[derive(Debug, PartialEq, Eq)]
 struct OpenOperation {
     reservation: Reservation,
@@ -663,9 +697,13 @@ struct OpenOperation {
 pub struct DecisionEngine {
     policy_store: PolicyStore,
     budgets: BudgetLedger,
-    open_operations: BTreeMap<OperationId, OpenOperation>,
-    // Index only trees with open operations. Detector history is evictable.
-    open_by_tree: BTreeMap<Txn, u32>,
+    open_operations: BTreeMap<(String, OperationId), OpenOperation>,
+    // Index only trees with open operations, isolated per `(tenant_id, Txn)`.
+    open_by_tree: BTreeMap<(String, Txn), u32>,
+    // Bounded FIFO tombstones of finalized `(tenant_id, Txn, OperationId)` entries
+    // preventing replay/re-allowance of committed or rejected operations in a tree.
+    finalized_operations: BTreeSet<(String, Txn, OperationId)>,
+    finalized_order: std::collections::VecDeque<(String, Txn, OperationId)>,
     /// Whether Gate 5b consults the advisor. This is deployment configuration.
     /// [`EngineCallRequest::consult_advisor`] does not turn it on or off.
     advisor_required: bool,
@@ -687,12 +725,29 @@ impl DecisionEngine {
             budgets,
             open_operations: BTreeMap::new(),
             open_by_tree: BTreeMap::new(),
+            finalized_operations: BTreeSet::new(),
+            finalized_order: std::collections::VecDeque::new(),
             advisor_required: false,
             behaviour: BehaviourMonitor::with_default_profile(),
             task_grants: TaskGrantTracker::new(),
             grant_counter: None,
             record_check: None,
         }
+    }
+
+    fn record_finalized(&mut self, tenant_id: String, tree: Txn, operation: OperationId) {
+        let key = (tenant_id, tree, operation);
+        if self.finalized_operations.contains(&key) {
+            return;
+        }
+        while self.finalized_operations.len() >= MAX_FINALIZED_OPERATIONS {
+            let Some(oldest) = self.finalized_order.pop_front() else {
+                break;
+            };
+            self.finalized_operations.remove(&oldest);
+        }
+        self.finalized_operations.insert(key.clone());
+        self.finalized_order.push_back(key);
     }
 
     /// Register an additional limit on a delegation tree (`#238`, `RC-4`).
@@ -834,7 +889,12 @@ impl DecisionEngine {
             return facts.finish(req, req.deny(Reason::PolicyError, Stage::Authorize));
         }
 
-        let open = self.open_by_tree.get(req.txn).copied().unwrap_or_default();
+        let tree_key = (req.tenant_id.to_owned(), req.txn.clone());
+        let open = self
+            .open_by_tree
+            .get(&tree_key)
+            .copied()
+            .unwrap_or_default();
         // A policy retry after a lost debit still holds the first pass's slot.
         if spending_available
             && let Break(decision) =
@@ -861,7 +921,7 @@ impl DecisionEngine {
                 let _ = self.budgets.release(reservation);
                 // On a retry the outer evaluation closes the single in-flight call.
                 if spending_available {
-                    self.behaviour.complete(req.txn);
+                    self.behaviour.complete_for_tenant(req.tenant_id, req.txn);
                 }
                 return facts.finish(req, req.deny(Reason::PolicyDenied, Stage::Authorize));
             }
@@ -883,15 +943,14 @@ impl DecisionEngine {
             let _ = self.budgets.release(reservation);
             let retry = self.evaluate_with_spend(req, advisor, now, false);
             if !matches!(retry.decision, EngineDecision::Allow(_)) {
-                self.behaviour.complete(req.txn);
+                self.behaviour.complete_for_tenant(req.tenant_id, req.txn);
             }
             return retry;
         }
 
-        self.open_by_tree
-            .insert(req.txn.clone(), open.saturating_add(1));
+        self.open_by_tree.insert(tree_key, open.saturating_add(1));
         self.open_operations.insert(
-            req.operation_id.clone(),
+            (req.tenant_id.to_owned(), req.operation_id.clone()),
             OpenOperation {
                 reservation,
                 tree: req.txn.clone(),
@@ -928,9 +987,16 @@ impl DecisionEngine {
         let projected = project(req.schema, &canonical)
             .map_err(|err| err.reason())?
             .into_json();
-        if !validate_arg_zones(&req.arg_zones, &projected) {
+        let Some((cedar_arg_zones, omitted_zone3)) =
+            validate_and_project_arg_zones(&req.arg_zones, &canonical, &projected)
+        else {
             return Err(Reason::PolicyError);
-        }
+        };
+        let effective_tree = if omitted_zone3 {
+            raise_untrusted_taint(req.tree_taint)
+        } else {
+            req.tree_taint
+        };
         let target =
             validate_and_merge_target(&req.tool, &req.target).ok_or(Reason::PolicyError)?;
         let registered = req
@@ -940,9 +1006,17 @@ impl DecisionEngine {
         let binding = dispatch_binding(req, &canonical, registered, &self.policy_store)
             .ok_or(Reason::PolicyError)?;
 
-        // One live reservation per operation ID (CCA-044). Refuse duplicates
-        // before policy evaluation so an existing mapping cannot be replaced.
-        if self.open_operations.contains_key(&req.operation_id) {
+        // One live reservation per `(tenant_id, OperationId)` (CCA-044), and no
+        // re-evaluation of an operation already finalized in this tree (`H7`).
+        if self
+            .open_operations
+            .contains_key(&(req.tenant_id.to_owned(), req.operation_id.clone()))
+            || self.finalized_operations.contains(&(
+                req.tenant_id.to_owned(),
+                req.txn.clone(),
+                req.operation_id.clone(),
+            ))
+        {
             return Err(Reason::PolicyError);
         }
 
@@ -959,9 +1033,9 @@ impl DecisionEngine {
             context: CallContext {
                 sub: req.sub.clone(),
                 scope: req.scope.clone(),
-                tree: req.tree_taint,
+                tree: effective_tree,
                 input: projected,
-                arg_zones: req.arg_zones.clone(),
+                arg_zones: cedar_arg_zones,
                 task_grant: grant.facts,
                 record_in_task_scope: grant.record_in_scope,
                 mode: req.mode,
@@ -1107,10 +1181,13 @@ impl DecisionEngine {
             ),
         };
         let clock = ManualClock::new(now);
-        if let Verdict::Deny(anomaly) =
-            self.behaviour
-                .check_with_open_calls(req.txn, &call_record, &clock, open)
-        {
+        if let Verdict::Deny(anomaly) = self.behaviour.check_with_open_calls_for_tenant(
+            req.tenant_id,
+            req.txn,
+            &call_record,
+            &clock,
+            open,
+        ) {
             let mut refusal = req.refusal(anomaly_reason(anomaly.kind), Stage::Authorize);
             if let Some(secs) = anomaly_retry_after_secs(self.behaviour.profile(), anomaly.kind) {
                 refusal = refusal.with_retry_after_secs(secs);
@@ -1148,34 +1225,78 @@ impl DecisionEngine {
         }
     }
 
-    fn end_call(&mut self, tree: &Txn) {
-        if let Some(count) = self.open_by_tree.get_mut(tree) {
+    fn end_call(&mut self, tenant_id: &str, tree: &Txn) {
+        let key = (tenant_id.to_owned(), tree.clone());
+        if let Some(count) = self.open_by_tree.get_mut(&key) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                self.open_by_tree.remove(tree);
+                self.open_by_tree.remove(&key);
             }
         }
-        self.behaviour.complete(tree);
+        self.behaviour.complete_for_tenant(tenant_id, tree);
     }
 
     /// Drops every operation mapped to `reservation` and tells the behaviour detector
     /// that each one's call has ended, so the tree's in-flight count comes back down.
     fn forget_operations_of(&mut self, reservation: Reservation, release_task_grant: bool) {
-        let mut ended: Vec<(Txn, Option<TaskGrantReservation>)> = Vec::new();
-        self.open_operations.retain(|_, open| {
+        let mut ended: Vec<(String, Txn, Option<TaskGrantReservation>)> = Vec::new();
+        self.open_operations.retain(|(tenant_id, _), open| {
             if open.reservation == reservation {
-                ended.push((open.tree.clone(), open.task_grant.take()));
+                ended.push((tenant_id.clone(), open.tree.clone(), open.task_grant.take()));
                 false
             } else {
                 true
             }
         });
-        for (tree, tg) in ended {
+        for (tenant_id, tree, tg) in ended {
             if release_task_grant && let Some(res) = tg {
                 self.task_grants.release(res);
             }
-            self.end_call(&tree);
+            self.end_call(&tenant_id, &tree);
         }
+    }
+
+    /// Tenant-guarded closure of an allowed operation (`AG-AUD-013`, `H7`).
+    ///
+    /// Refuses (`false`) if `operation` is not open under `tenant_id`, so one
+    /// tenant can never settle or release another tenant's open reservation.
+    pub fn close_tenant_operation(
+        &mut self,
+        tenant_id: &str,
+        operation: &OperationId,
+        outcome: Outcome,
+        actual_units: Option<u64>,
+    ) -> bool {
+        let key = (tenant_id.to_owned(), operation.clone());
+        if matches!((outcome, actual_units), (Outcome::Unknown, None)) {
+            return self.open_operations.contains_key(&key);
+        }
+        let Some(reservation) = self.open_operations.get(&key).map(|o| o.reservation) else {
+            return false;
+        };
+        let ok = match outcome {
+            Outcome::NotSent | Outcome::Rejected => self.budgets.release(reservation),
+            Outcome::Committed | Outcome::Unknown => {
+                let units = actual_units
+                    .or_else(|| self.budgets.reserved_units(reservation))
+                    .unwrap_or(0);
+                self.budgets.settle(reservation, units)
+            }
+        };
+        if self.budgets.reserved_units(reservation).is_none()
+            && let Some(closed) = self.open_operations.remove(&key)
+        {
+            if matches!(outcome, Outcome::NotSent | Outcome::Rejected)
+                && let Some(tg) = closed.task_grant
+            {
+                self.task_grants.release(tg);
+            }
+            self.end_call(tenant_id, &closed.tree);
+            if !matches!(outcome, Outcome::NotSent) {
+                self.record_finalized(tenant_id.to_owned(), closed.tree, operation.clone());
+            }
+        }
+        ok
     }
 
     /// Closes an allowed operation by [`OperationId`] and PEP [`Outcome`] (`AG-AUD-013`).
@@ -1210,34 +1331,19 @@ impl DecisionEngine {
         outcome: Outcome,
         actual_units: Option<u64>,
     ) -> bool {
-        if matches!((outcome, actual_units), (Outcome::Unknown, None)) {
-            return self.open_operations.contains_key(operation);
+        let mut matched_tenant: Option<String> = None;
+        for (tenant_id, op_id) in self.open_operations.keys() {
+            if op_id == operation {
+                if matched_tenant.is_some() {
+                    return false;
+                }
+                matched_tenant = Some(tenant_id.clone());
+            }
         }
-        let Some(reservation) = self.open_operations.get(operation).map(|o| o.reservation) else {
+        let Some(tenant_id) = matched_tenant else {
             return false;
         };
-        let ok = match outcome {
-            Outcome::NotSent | Outcome::Rejected => self.budgets.release(reservation),
-            Outcome::Committed | Outcome::Unknown => {
-                let units = actual_units
-                    .or_else(|| self.budgets.reserved_units(reservation))
-                    .unwrap_or(0);
-                self.budgets.settle(reservation, units)
-            }
-        };
-        // The key is known here, so the mapping goes by key once the ledger no longer
-        // holds the reservation; a refused settlement leaves both in place.
-        if self.budgets.reserved_units(reservation).is_none()
-            && let Some(closed) = self.open_operations.remove(operation)
-        {
-            if matches!(outcome, Outcome::NotSent | Outcome::Rejected)
-                && let Some(tg) = closed.task_grant
-            {
-                self.task_grants.release(tg);
-            }
-            self.end_call(&closed.tree);
-        }
-        ok
+        self.close_tenant_operation(&tenant_id, operation, outcome, actual_units)
     }
 
     /// Checks a streaming response's cumulative usage against remaining budget (`MED-166`).

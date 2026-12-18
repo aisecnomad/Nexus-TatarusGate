@@ -115,15 +115,96 @@ impl BearerToken {
     /// and [`OpenFgaError::InvalidToken`] if the trimmed token is malformed.
     #[cfg(unix)]
     pub fn from_private_file(path: &std::path::Path) -> Result<Self, OpenFgaError> {
+        use std::fs::OpenOptions;
         use std::io::Read;
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-        let file = std::fs::File::open(path).map_err(OpenFgaError::TokenFile)?;
+        const fn open_flags() -> i32 {
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            ))]
+            {
+                0x0100 | 0x0004
+            }
+            #[cfg(all(
+                any(target_os = "linux", target_os = "android"),
+                not(any(
+                    target_arch = "sparc",
+                    target_arch = "sparc64",
+                    target_arch = "mips",
+                    target_arch = "mips64"
+                ))
+            ))]
+            {
+                0o400_000 | 0o4000
+            }
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                all(
+                    any(target_os = "linux", target_os = "android"),
+                    not(any(
+                        target_arch = "sparc",
+                        target_arch = "sparc64",
+                        target_arch = "mips",
+                        target_arch = "mips64"
+                    ))
+                )
+            )))]
+            {
+                0
+            }
+        }
+
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(open_flags())
+            .open(path)
+            .map_err(OpenFgaError::TokenFile)?;
         let meta = file.metadata().map_err(OpenFgaError::TokenFile)?;
         if !meta.is_file() {
             return Err(OpenFgaError::TokenFile(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "token path is not a regular file",
+            )));
+        }
+        let own_uid = {
+            let query = || -> std::io::Result<u32> {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    return Ok(tatarus_net::PeerCredPolicy::current_process()?.uid);
+                }
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .build()?;
+                Ok(rt
+                    .block_on(async { tatarus_net::PeerCredPolicy::current_process() })?
+                    .uid)
+            };
+            query().map_err(|err| {
+                OpenFgaError::TokenFile(std::io::Error::other(format!(
+                    "failed to query process uid: {err}"
+                )))
+            })?
+        };
+        if meta.uid() != own_uid && meta.uid() != 0 {
+            return Err(OpenFgaError::TokenFile(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "openfga bearer token file must be owned by current user or root",
             )));
         }
         if meta.mode() & 0o077 != 0 {
@@ -633,5 +714,13 @@ mod bearer_tests {
             token.to_header_value().unwrap().to_str().unwrap(),
             "Bearer fga_preshared_secret"
         );
+
+        // Symbolic links must be refused (`O_NOFOLLOW`).
+        let link = dir.path().join("openfga-link.tok");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(matches!(
+            BearerToken::from_private_file(&link),
+            Err(OpenFgaError::TokenFile(_))
+        ));
     }
 }

@@ -10,12 +10,14 @@ import json
 from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
+import re
 import resource
 import subprocess
 import sys
 import tempfile
 import time
 import wave
+import zlib
 
 
 MAX_INPUT = 8 * 1024 * 1024
@@ -27,6 +29,19 @@ SAMPLE_RATE = 16_000
 FORMATS = {1: "png", 2: "jpeg", 3: "wav", 4: "mp4"}
 DECODERS = {"png": "png_pipe", "jpeg": "jpeg_pipe", "wav": "wav", "mp4": "mov"}
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_MAX_CHUNK = 0x7FFF_FFFF
+JPEG_SOF_MARKERS = frozenset({
+    0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+    0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+})
+JPEG_POLYGLOT_MARKERS = (
+    b"MotionPhoto",
+    b"MicroVideo",
+    b"Container:Directory",
+)
+ASCII_RUN_RE = re.compile(rb"[\x20-\x7e\t\r\n]{4,}")
+UTF16LE_ASCII_RUN_RE = re.compile(rb"(?:[\x20-\x7e]\x00){4,}")
+UTF16BE_ASCII_RUN_RE = re.compile(rb"(?:\x00[\x20-\x7e]){4,}")
 CHILD_ENV = {"LANG": "C.UTF-8", "OMP_THREAD_LIMIT": "1", "OPENBLAS_NUM_THREADS": "1"}
 
 
@@ -35,28 +50,300 @@ class Unavailable(Exception):
 
 
 def is_static_png(data: bytes) -> bool:
-    """Refuse PNG animation and ambiguous framing before passing bytes to a decoder."""
+    """Refuse PNG animation, bad chunk CRCs, zero dimensions, and ambiguous framing."""
     if not data.startswith(PNG_SIGNATURE):
         return False
     offset = len(PNG_SIGNATURE)
-    if data[offset + 4 : offset + 8] != b"IHDR":
+    if offset + 25 > len(data) or data[offset + 4 : offset + 8] != b"IHDR":
         return False
+    seen_ihdr = False
+    seen_idat = False
+    while offset + 12 <= len(data):
+        length = int.from_bytes(data[offset : offset + 4], "big")
+        if length > PNG_MAX_CHUNK:
+            return False
+        chunk = data[offset + 4 : offset + 8]
+        if not all((65 <= b <= 90) or (97 <= b <= 122) for b in chunk):
+            return False
+        end_payload = offset + 8 + length
+        end_chunk = end_payload + 4
+        if end_chunk > len(data) or chunk in (b"acTL", b"fcTL", b"fdAT"):
+            return False
+        expected_crc = int.from_bytes(data[end_payload:end_chunk], "big")
+        if (zlib.crc32(data[offset + 4 : end_payload]) & 0xFFFF_FFFF) != expected_crc:
+            return False
+        payload = data[offset + 8 : end_payload]
+        if chunk == b"IHDR":
+            if seen_ihdr or length != 13:
+                return False
+            width = int.from_bytes(payload[0:4], "big")
+            height = int.from_bytes(payload[4:8], "big")
+            if not (1 <= width <= PNG_MAX_CHUNK and 1 <= height <= PNG_MAX_CHUNK):
+                return False
+            seen_ihdr = True
+        elif chunk == b"IDAT":
+            if length == 0:
+                return False
+            seen_idat = True
+        elif chunk == b"IEND":
+            return length == 0 and seen_ihdr and seen_idat and end_chunk == len(data)
+        offset = end_chunk
+    return False
+
+
+def _scan_jpeg_entropy(data: bytes, offset: int) -> int:
+    """Advance across SOS entropy-coded bytes until the next real JPEG marker."""
+    size = len(data)
+    while offset < size:
+        nxt = data.find(b"\xff", offset)
+        if nxt == -1:
+            return -1
+        marker_start = nxt
+        offset = nxt + 1
+        while offset < size and data[offset] == 0xFF:
+            marker_start = offset
+            offset += 1
+        if offset >= size:
+            return -1
+        code = data[offset]
+        offset += 1
+        if code == 0x00 or 0xD0 <= code <= 0xD7:
+            continue
+        return marker_start
+    return -1
+
+
+def is_static_jpeg(data: bytes) -> bool:
+    """Refuse multi-picture JPEGs, embedded thumbnails, and trailing polyglot bytes."""
+    if len(data) < 4 or data[0:2] != b"\xff\xd8":
+        return False
+    offset = 2
+    seen_sof = False
+    seen_sos = False
+    size = len(data)
+    while offset < size:
+        if data[offset] != 0xFF:
+            return False
+        while offset < size and data[offset] == 0xFF:
+            offset += 1
+        if offset >= size:
+            return False
+        marker = data[offset]
+        offset += 1
+        if marker in (0x00, 0xD8, 0xFF) or 0xD0 <= marker <= 0xD7:
+            return False
+        if marker == 0xD9:
+            return seen_sof and seen_sos and offset == size
+        if marker == 0x01:
+            continue
+        if offset + 2 > size:
+            return False
+        seg_len = int.from_bytes(data[offset : offset + 2], "big")
+        if seg_len < 2 or offset + seg_len > size:
+            return False
+        payload = data[offset + 2 : offset + seg_len]
+        offset += seg_len
+        if marker == 0xE0:
+            if payload.startswith(b"JFXX\x00"):
+                return False
+            if payload.startswith(b"JFIF\x00"):
+                if len(payload) != 14 or payload[12] != 0 or payload[13] != 0:
+                    return False
+        elif marker == 0xE1:
+            if b"\xff\xd8\xff" in payload or any(tag in payload for tag in JPEG_POLYGLOT_MARKERS):
+                return False
+        elif marker == 0xE2:
+            if payload.startswith(b"MPF\x00"):
+                return False
+        elif marker == 0xDC:
+            return False
+        elif marker in JPEG_SOF_MARKERS:
+            if seen_sof or len(payload) < 5:
+                return False
+            height = int.from_bytes(payload[1:3], "big")
+            width = int.from_bytes(payload[3:5], "big")
+            if height == 0 or width == 0:
+                return False
+            seen_sof = True
+        elif marker == 0xDA:
+            if not seen_sof:
+                return False
+            seen_sos = True
+            offset = _scan_jpeg_entropy(data, offset)
+            if offset < 0:
+                return False
+    return False
+
+
+def _bounded_zlib_inflate(compressed: bytes, max_bytes: int) -> bytes:
+    if max_bytes < 0:
+        raise Unavailable
+    inflater = zlib.decompressobj()
+    try:
+        out = inflater.decompress(compressed, max_bytes + 1)
+        if inflater.unconsumed_tail or len(out) > max_bytes:
+            raise Unavailable
+        tail = inflater.flush(max_bytes + 1 - len(out))
+    except zlib.error as err:
+        raise Unavailable from err
+    out += tail
+    if len(out) > max_bytes:
+        raise Unavailable
+    return out
+
+
+def _extract_printable_strings(raw: bytes, max_bytes: int) -> list[str]:
+    found: list[str] = []
+    budget = max_bytes
+    try:
+        decoded = raw.decode("utf-8")
+        if decoded and all(ch.isprintable() or ch in "\t\r\n" for ch in decoded):
+            encoded_len = len(decoded.encode("utf-8"))
+            if encoded_len > budget:
+                raise Unavailable
+            return [decoded.strip()] if decoded.strip() else []
+    except UnicodeDecodeError:
+        pass
+    for match in ASCII_RUN_RE.finditer(raw):
+        piece = match.group(0).decode("ascii").strip()
+        if piece:
+            budget -= len(piece) + 1
+            if budget < 0:
+                raise Unavailable
+            found.append(piece)
+    for match in UTF16LE_ASCII_RUN_RE.finditer(raw):
+        piece = match.group(0)[0::2].decode("ascii").strip()
+        if piece:
+            budget -= len(piece) + 1
+            if budget < 0:
+                raise Unavailable
+            found.append(piece)
+    for match in UTF16BE_ASCII_RUN_RE.finditer(raw):
+        piece = match.group(0)[1::2].decode("ascii").strip()
+        if piece:
+            budget -= len(piece) + 1
+            if budget < 0:
+                raise Unavailable
+            found.append(piece)
+    return found
+
+
+def extract_png_metadata_text(data: bytes, max_bytes: int) -> str:
+    """Extract human-readable text from PNG metadata chunks within `max_bytes`."""
+    pieces: list[str] = []
+    used = 0
+    offset = len(PNG_SIGNATURE)
     while offset + 12 <= len(data):
         length = int.from_bytes(data[offset : offset + 4], "big")
         chunk = data[offset + 4 : offset + 8]
+        payload = data[offset + 8 : offset + 8 + length]
         offset += length + 12
-        if offset > len(data) or chunk in (b"acTL", b"fcTL", b"fdAT"):
-            return False
-        if chunk == b"IEND":
-            return length == 0 and offset == len(data)
-    return False
+        remaining = max_bytes - used
+        if chunk == b"tEXt":
+            sep = payload.find(b"\x00")
+            if sep <= 0 or sep > 79:
+                raise Unavailable
+            text = f"{payload[:sep].decode('latin-1')}: {payload[sep + 1:].decode('latin-1')}".strip()
+            if text:
+                used += len(text.encode("utf-8")) + 1
+                if used > max_bytes:
+                    raise Unavailable
+                pieces.append(text)
+        elif chunk == b"zTXt":
+            sep = payload.find(b"\x00")
+            if sep <= 0 or sep > 79 or sep + 2 > len(payload) or payload[sep + 1] != 0:
+                raise Unavailable
+            inflated = _bounded_zlib_inflate(payload[sep + 2 :], remaining)
+            text = f"{payload[:sep].decode('latin-1')}: {inflated.decode('latin-1')}".strip()
+            if text:
+                used += len(text.encode("utf-8")) + 1
+                if used > max_bytes:
+                    raise Unavailable
+                pieces.append(text)
+        elif chunk == b"iTXt":
+            sep = payload.find(b"\x00")
+            if sep <= 0 or sep > 79 or sep + 3 > len(payload):
+                raise Unavailable
+            comp_flag = payload[sep + 1]
+            comp_method = payload[sep + 2]
+            if comp_flag not in (0, 1) or (comp_flag == 1 and comp_method != 0):
+                raise Unavailable
+            lang_end = payload.find(b"\x00", sep + 3)
+            if lang_end < 0:
+                raise Unavailable
+            trans_end = payload.find(b"\x00", lang_end + 1)
+            if trans_end < 0:
+                raise Unavailable
+            raw_text = payload[trans_end + 1 :]
+            if comp_flag == 1:
+                raw_text = _bounded_zlib_inflate(raw_text, remaining)
+            try:
+                body = raw_text.decode("utf-8")
+            except UnicodeDecodeError as err:
+                raise Unavailable from err
+            text = f"{payload[:sep].decode('latin-1')}: {body}".strip()
+            if text:
+                used += len(text.encode("utf-8")) + 1
+                if used > max_bytes:
+                    raise Unavailable
+                pieces.append(text)
+        elif chunk == b"eXIf":
+            for item in _extract_printable_strings(payload, remaining):
+                used += len(item.encode("utf-8")) + 1
+                if used > max_bytes:
+                    raise Unavailable
+                pieces.append(item)
+    return "\n".join(pieces)
+
+
+def extract_jpeg_metadata_text(data: bytes, max_bytes: int) -> str:
+    """Extract human-readable text from JPEG COM and APP1..APP15 metadata segments."""
+    pieces: list[str] = []
+    used = 0
+    offset = 2
+    size = len(data)
+    while offset < size:
+        while offset < size and data[offset] == 0xFF:
+            offset += 1
+        if offset >= size:
+            break
+        marker = data[offset]
+        offset += 1
+        if marker == 0xD9:
+            break
+        if marker == 0x01:
+            continue
+        seg_len = int.from_bytes(data[offset : offset + 2], "big")
+        payload = data[offset + 2 : offset + seg_len]
+        offset += seg_len
+        if marker == 0xFE or 0xE1 <= marker <= 0xEF:
+            for item in _extract_printable_strings(payload, max_bytes - used):
+                used += len(item.encode("utf-8")) + 1
+                if used > max_bytes:
+                    raise Unavailable
+                pieces.append(item)
+        elif marker == 0xDA:
+            offset = _scan_jpeg_entropy(data, offset)
+            if offset < 0:
+                break
+    return "\n".join(pieces)
+
+
+def extract_image_metadata_text(format_name: str, data: bytes, max_bytes: int) -> str:
+    if max_bytes < 0:
+        raise Unavailable
+    if format_name == "png":
+        return extract_png_metadata_text(data, max_bytes)
+    if format_name == "jpeg":
+        return extract_jpeg_metadata_text(data, max_bytes)
+    return ""
 
 
 def recognized(format_name: str, data: bytes) -> bool:
     if format_name == "png":
         return is_static_png(data)
     if format_name == "jpeg":
-        return data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9")
+        return is_static_jpeg(data)
     if format_name == "wav":
         return data.startswith(b"RIFF") and data[8:12] == b"WAVE"
     return format_name == "mp4" and data[4:8] == b"ftyp"
@@ -116,6 +403,13 @@ class Job:
         data = read_bytes(path, maximum)
         self.text_bytes += len(data) + 1
         return data.decode("utf-8")
+
+    def reserve_text(self, text: str) -> str:
+        encoded = text.encode("utf-8")
+        if self.text_bytes + len(encoded) + 1 > MAX_TEXT:
+            raise Unavailable
+        self.text_bytes += len(encoded) + 1
+        return text
 
     def ocr(self, image: Path) -> str:
         result = image.with_suffix(".txt")
@@ -184,9 +478,16 @@ class Job:
             raise Unavailable
         return "audio" in kinds
 
-    def extract(self, path: Path, format_name: str) -> dict[str, object]:
+    def extract(self, path: Path, format_name: str, data: bytes | None = None) -> dict[str, object]:
         if format_name in ("png", "jpeg"):
             (text,) = self.extract_frames(path, format_name)
+            source_bytes = path.read_bytes() if data is None else data
+            metadata_text = extract_image_metadata_text(
+                format_name, source_bytes, MAX_TEXT - self.text_bytes - 1
+            )
+            if metadata_text:
+                self.reserve_text(metadata_text)
+                text = f"{text}\n{metadata_text}" if text else metadata_text
             return {"type": "image", "text": text}
         if format_name == "wav":
             return {"type": "audio", "transcript": self.transcribe(path, format_name)}
@@ -243,7 +544,7 @@ def main() -> int:
             directory = Path(temporary)
             source = directory / "recording"
             source.write_bytes(data)
-            extracted = Job(config, directory).extract(source, format_name)
+            extracted = Job(config, directory).extract(source, format_name, data)
             result = {"format": format_name, "source_digest": hashlib.sha256(data).hexdigest(),
                       "extracted": extracted}
         sys.stdout.write(json.dumps(result, ensure_ascii=False, allow_nan=False))
