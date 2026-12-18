@@ -191,8 +191,24 @@ func TestSizeAndNodeLimitsMatchRustCanon(t *testing.T) {
 	}
 
 	objectOverCap := "[" + strings.Repeat(`{"a":0},`, 66_666) + `{"a":0}]`
-	if _, err := Canonicalize([]byte(objectOverCap)); err == nil {
-		t.Fatalf("accepted 200,002-node object array")
+	if _, err := Canonicalize([]byte(objectOverCap)); err == nil || !strings.Contains(err.Error(), "node limit") {
+		t.Fatalf("accepted or misclassified 200,002-node object array: %v", err)
+	}
+
+	// Node-limit precedence must match Rust tatarus-canon:
+	// - object key at node 200,001 hits node limit before reserved/duplicate key checks
+	// - malformed scalar token at node 200,001 fails lexing before node limit
+	reservedAt200001 := "[" + strings.Repeat(`{"a":0},`, 66_666) + `{"$serde_json::private::Number":0}]`
+	if _, err := Canonicalize([]byte(reservedAt200001)); err == nil || !strings.Contains(err.Error(), "node limit") {
+		t.Fatalf("reserved key at node 200,001: got %v, want node limit", err)
+	}
+	duplicateAt200001 := "[0," + strings.Repeat(`{"a":0},`, 66_665) + `{"a":0,"a":0}]`
+	if _, err := Canonicalize([]byte(duplicateAt200001)); err == nil || !strings.Contains(err.Error(), "node limit") {
+		t.Fatalf("duplicate key at node 200,001: got %v, want node limit", err)
+	}
+	syntaxAt200001 := "[" + strings.Repeat("0,", 199_999) + "tru]"
+	if _, err := Canonicalize([]byte(syntaxAt200001)); err == nil || strings.Contains(err.Error(), "node limit") {
+		t.Fatalf("malformed scalar at node 200,001: got %v, want syntax error before node limit", err)
 	}
 }
 

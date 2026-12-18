@@ -80,8 +80,28 @@ class RuleR(unittest.TestCase):
         self.assertEqual(canonicalize(object_members_under_cap), object_members_under_cap.encode("utf-8"))
 
         object_members_over_cap = "[" + ",".join(['{"a":0}'] * 66_667) + "]"
-        with self.assertRaises(CanonError):
+        with self.assertRaisesRegex(CanonError, "node limit"):
             canonicalize(object_members_over_cap)
+
+        # Node-limit precedence must match Rust tatarus-canon:
+        # - object key at node 200,001 hits node limit before reserved/duplicate key checks
+        # - malformed scalar token at node 200,001 fails lexing before node limit
+        reserved_at_200001 = (
+            "[" + ",".join(['{"a":0}'] * 66_666) + ',{"$serde_json::private::Number":0}]'
+        )
+        with self.assertRaisesRegex(CanonError, "node limit"):
+            canonicalize(reserved_at_200001)
+
+        duplicate_at_200001 = (
+            "[0," + ",".join(['{"a":0}'] * 66_665) + ',{"a":0,"a":0}]'
+        )
+        with self.assertRaisesRegex(CanonError, "node limit"):
+            canonicalize(duplicate_at_200001)
+
+        syntax_at_200001 = "[" + ",".join(["0"] * 199_999) + ",tru]"
+        with self.assertRaises(CanonError) as ctx:
+            canonicalize(syntax_at_200001)
+        self.assertNotIn("node limit", str(ctx.exception))
 
     def test_invalid_utf8_is_refused(self):
         # The shared JSON file cannot carry these inputs. They are raw bytes.

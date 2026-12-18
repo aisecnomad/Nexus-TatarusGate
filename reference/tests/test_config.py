@@ -138,3 +138,16 @@ class SignedConfiguration(unittest.TestCase):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 with self.assertRaises(FileExistsError):
                     lab.write_secret(path, b"replacement")
+
+    def test_route_envelope_rejects_non_canonical_base64_signature(self):
+        import base64
+
+        first, second = [sign(self.payload, key) for key in self.keys]
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        sig = first["signature"]
+        idx = alphabet.index(sig[-3])
+        malleated = sig[:-3] + alphabet[idx ^ 1] + sig[-2:]
+        self.assertEqual(base64.b64decode(malleated), base64.b64decode(sig))
+        self.save(self.payload, [{**first, "signature": malleated}, second])
+        with self.assertRaisesRegex(ValueError, "non-canonical"):
+            Snapshot(self.state)

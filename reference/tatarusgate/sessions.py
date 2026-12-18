@@ -140,6 +140,16 @@ class SessionTrees:
             return "unavailable"
         # The network call runs outside the transaction. Recheck the credential generation
         # so an answer for an earlier edge token cannot close or revive a newer session.
+        if self._anchor_key is not None and not answer["active"]:
+            with evidence.anchored_transaction(self.path, self._anchor_key) as db:
+                if not self._live(db, grant):
+                    return "idle"
+                db.execute("UPDATE idp_session SET closed=1 WHERE handle=?", (grant.handle,))
+                db.execute("""INSERT OR IGNORE INTO revoked(txn)
+                              SELECT txn FROM idp_tree WHERE handle=? AND expires>?""", (grant.handle, self.now()))
+                with self._grants_lock:
+                    self._live_grants.pop(grant.handle, None)
+            return "inactive"
         with evidence.transaction(self.path, write=True) as db:
             if not self._live(db, grant):
                 return "idle"
@@ -150,8 +160,6 @@ class SessionTrees:
                           SELECT txn FROM idp_tree WHERE handle=? AND expires>?""", (grant.handle, self.now()))
             with self._grants_lock:
                 self._live_grants.pop(grant.handle, None)
-        if self._anchor_key is not None:
-            evidence.sync_anchor(self.path, self._anchor_key)
         return "inactive"
 
     def scheduled_checks(self, grant, introspect, *, clock=time.monotonic, sleep=time.sleep):

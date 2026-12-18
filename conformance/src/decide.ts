@@ -300,6 +300,41 @@ function hasMalformedReceiptFields(call: Call): boolean {
   return false;
 }
 
+function hasMalformedArgValue(value: unknown, depth: number, seen: Set<object>): boolean {
+  if (depth > 32) return true;
+  if (value === null || typeof value === "boolean") return false;
+  if (typeof value === "number") return !isSafeCanonicalInt(value);
+  if (typeof value === "string") return !value.isWellFormed();
+  if (typeof value !== "object") return true;
+  if (seen.has(value)) return true;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        if (!Object.hasOwn(value, i)) return true;
+        if (hasMalformedArgValue(value[i], depth + 1, seen)) return true;
+      }
+      return false;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return true;
+    for (const key of Object.keys(value)) {
+      if (!key.isWellFormed()) return true;
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (!desc || !Object.hasOwn(desc, "value")) return true;
+      if (hasMalformedArgValue(desc.value, depth + 1, seen)) return true;
+    }
+    return false;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function hasMalformedArguments(args: unknown): boolean {
+  if (typeof args !== "object" || args === null || Array.isArray(args)) return true;
+  return hasMalformedArgValue(args, 0, new Set());
+}
+
 function criticalInspection(call: Call): boolean {
   return (
     call.highImpact ||
@@ -324,11 +359,14 @@ export function decide(call: Call): Decision {
   let digest: string | undefined;
   let outcome: string | undefined;
 
+  const safeSeq = isSafeCanonicalInt(call.seq) && call.seq >= 1 ? call.seq : 1;
+  const safeTime = isSafeCanonicalInt(call.now) && call.now >= 0 ? call.now : 0;
+
   const receiptFor = (decision: Decision["decision"], http: number, reason: string): SealedReceipt =>
     sealReceipt({
-      seq: isSafeCanonicalInt(call.seq) && call.seq >= 1 ? call.seq : 1,
+      seq: safeSeq,
       prev: safeReceiptString(call.prevHash ?? GENESIS),
-      time: isSafeCanonicalInt(call.now) && call.now >= 0 ? call.now : 0,
+      time: safeTime,
       traceId: safeReceiptString(call.traceId),
       txn: safeReceiptString(call.txn),
       sub: safeReceiptString(call.sub),
@@ -408,8 +446,14 @@ export function decide(call: Call): Decision {
   if (call.bytes > call.limit) {
     return finish(4, "stop", "too_large", "The body is over the route limit.", "deny", 413);
   }
-  if (call.duplicateKeys || !call.headerAgrees || hasLoneSurrogate(call) || hasMalformedReceiptFields(call)) {
-    return finish(4, "stop", "malformed", "Duplicate keys, lone surrogates, or a header that disagrees with the body.", "deny", 400);
+  if (
+    call.duplicateKeys ||
+    !call.headerAgrees ||
+    hasLoneSurrogate(call) ||
+    hasMalformedReceiptFields(call) ||
+    hasMalformedArguments(call.arguments)
+  ) {
+    return finish(4, "stop", "malformed", "Duplicate keys, lone surrogates, non-canonical arguments/timestamps, or a header that disagrees with the body.", "deny", 400);
   }
   if (!call.schemaOk) {
     return finish(4, "stop", "schema", "Arguments do not match the pinned schema.", "deny", 400);

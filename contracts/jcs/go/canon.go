@@ -163,6 +163,9 @@ func parseObject(raw []byte, dec *json.Decoder, depth int, nodes *int) ([]pair, 
 		if !ok {
 			return nil, refuse("object key must be a string")
 		}
+		if err := chargeNode(nodes); err != nil {
+			return nil, err
+		}
 		if key == "$serde_json::private::Number" {
 			// Refused by the Rust canonicaliser (serde_json
 			// arbitrary_precision guard); refuse everywhere so the
@@ -173,9 +176,6 @@ func parseObject(raw []byte, dec *json.Decoder, depth int, nodes *int) ([]pair, 
 			return nil, refuse("duplicate object key")
 		}
 		seen[key] = struct{}{}
-		if err := chargeNode(nodes); err != nil {
-			return nil, err
-		}
 		value, err := parseValue(raw, dec, depth+1, nodes)
 		if err != nil {
 			return nil, err

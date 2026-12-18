@@ -34,7 +34,7 @@ class Node:
         self.mac_key = (state / "arguments.key").read_bytes()
         if len(self.mac_key) != 32:
             raise ValueError("invalid arguments key")
-        evidence.verify(self.db, self.signer.public_key(), anchor_path=self.anchor)
+        evidence.recover_anchor_if_forward(self.db, self.signer, anchor_path=self.anchor)
         self.snapshot = Snapshot(state)
         self.pin = self.snapshot.pin
         self.policy = self.snapshot.policy
@@ -96,7 +96,7 @@ class Node:
                 raise Refusal(403, decision)
 
             def mint(backend_method):
-                with evidence.transaction(self.db, write=True) as conn:
+                with evidence.anchored_transaction(self.db, self.signer, anchor_path=self.anchor) as conn:
                     self.snapshot.current(conn)
                     if conn.execute("SELECT 1 FROM revoked WHERE txn=?", (claims["txn"],)).fetchone():
                         raise Refusal(401, "revoked_or_expired")
@@ -105,7 +105,6 @@ class Node:
                     if backend_method == "tools/list":
                         mint_event.pop("arguments_mac", None)
                     mint_receipt = evidence.append(conn, self.signer, mint_event)
-                evidence.sync_anchor(self.db, self.signer, anchor_path=self.anchor)
                 get_current_span().set_attribute("tatarus.receipt_hash", mint_receipt)
                 return token
 
@@ -114,7 +113,7 @@ class Node:
             response = {"jsonrpc": "2.0", "id": request["id"], "result": result}
         except Refusal as denied:
             status, reason = denied.status, denied.reason
-        with evidence.transaction(self.db, write=True) as conn:
+        with evidence.anchored_transaction(self.db, self.signer, anchor_path=self.anchor) as conn:
             if status == 200:
                 try:
                     self.snapshot.current(conn)
@@ -126,7 +125,6 @@ class Node:
             if policy_sample is not None:
                 event["policy_sample"] = policy_sample
             receipt = evidence.append(conn, self.signer, dict(event, status=status, reason=reason))
-        evidence.sync_anchor(self.db, self.signer, anchor_path=self.anchor)
         if status != 200:
             response = {"error": reason}
         return status, response, receipt
@@ -165,8 +163,8 @@ class Server(TLSServer):
         super().__init__(state, port, Handler)
         # The listener and credentials must be ready before existing nodes are fenced.
         try:
-            self.node.snapshot.activate(self.node.db)
-            evidence.sync_anchor(self.node.db, self.node.signer, anchor_path=self.node.anchor)
+            with evidence.anchored_transaction(self.node.db, self.node.signer, anchor_path=self.node.anchor) as conn:
+                self.node.snapshot.activate_in(conn)
         except BaseException:
             self.server_close()
             raise

@@ -47,3 +47,48 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([item["phase"] for item in daemon.messages[1:]],
                              ["before", "before", "after", "before", "after"])
             self.assertEqual(daemon.messages[-1]["call_id"], daemon.messages[-2]["call_id"])
+
+    async def test_bridge_rejects_smuggled_keys_and_invalid_shapes(self):
+        import json
+
+        bridge = Path(__file__).resolve().parent / "bridge.py"
+        for payload in (
+            b"[]",
+            json.dumps({
+                "op": "register",
+                "socketPath": "/tmp/s",
+                "daemonUid": os.getuid(),
+                "txn": "t",
+                "extra": "smuggled",
+            }).encode(),
+            json.dumps({
+                "op": "before",
+                "socketPath": "/tmp/s",
+                "daemonUid": os.getuid(),
+                "session": "s" * 32,
+                "expires": 9999999999.0,
+                "callId": "abc",
+                "name": "tool",
+                "value": {},
+                "extra": 1,
+            }).encode(),
+            json.dumps({
+                "op": "unknown",
+                "socketPath": "/tmp/s",
+                "daemonUid": os.getuid(),
+            }).encode(),
+        ):
+            with self.subTest(payload=payload):
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-B",
+                    str(bridge),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, _ = await asyncio.wait_for(proc.communicate(payload), 10)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(stdout, b"")

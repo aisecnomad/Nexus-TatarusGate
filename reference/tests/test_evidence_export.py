@@ -141,3 +141,55 @@ class ReceiptExport(unittest.TestCase):
                 self.db, self.key.public_key(), output, anchor_path=anchor)
         kept = self.export("--allow-unanchored")
         self.assertEqual(kept.returncode, 0, kept.stderr)
+
+    def test_recover_anchor_if_forward_advances_after_crash_and_refuses_tampering(self):
+        anchor_path = self.db.parent / evidence.ANCHOR_FILENAME
+        # Commit receipt 1 and sync anchor, then simulate a crash after committing
+        # receipt 2 to SQLite before head.anchor.json could be updated.
+        with evidence.anchored_transaction(self.db, self.key) as conn:
+            first_head = evidence.append(conn, self.key, {"reason": "first"})
+        anchor1 = evidence.read_anchor(anchor_path, self.key.public_key())
+        self.assertEqual((anchor1["seq"], anchor1["head"]), (1, first_head))
+
+        with evidence.transaction(self.db, write=True) as conn:
+            second_head = evidence.append(conn, self.key, {"reason": "second"})
+        # Anchor still points to seq=1 while verified chain is at seq=2 extending first_head.
+        anchor_stale = evidence.read_anchor(anchor_path, self.key.public_key())
+        self.assertEqual((anchor_stale["seq"], anchor_stale["head"]), (1, first_head))
+        self.assertEqual(evidence.recover_anchor_if_forward(self.db, self.key), (2, second_head))
+        anchor2 = evidence.read_anchor(anchor_path, self.key.public_key())
+        self.assertEqual((anchor2["seq"], anchor2["head"]), (2, second_head))
+
+        # Truncation below anchor must still be refused by recover_anchor_if_forward.
+        with evidence.transaction(self.db, write=True) as conn:
+            conn.execute("DELETE FROM receipt WHERE seq = 2")
+        with self.assertRaisesRegex(ValueError, "regressed below signed anchor"):
+            evidence.recover_anchor_if_forward(self.db, self.key)
+
+        # Equivocation (re-appending a different seq=2 receipt with a different head)
+        # must also be refused.
+        with evidence.transaction(self.db, write=True) as conn:
+            evidence.append(conn, self.key, {"reason": "equivocated"})
+        with self.assertRaisesRegex(ValueError, "diverged from signed anchor"):
+            evidence.recover_anchor_if_forward(self.db, self.key)
+
+    def test_anchor_rejects_non_canonical_base64_signature_bits(self):
+        import base64
+        import json
+
+        with evidence.anchored_transaction(self.db, self.key) as conn:
+            evidence.append(conn, self.key, {"reason": "canonical_check"})
+        anchor_path = self.db.parent / evidence.ANCHOR_FILENAME
+        doc = json.loads(anchor_path.read_bytes())
+        sig = doc["signature"]
+        # 64-byte standard base64 ends with "==" and the character before "=="
+        # has 4 unused trailing bits. Flipping an unused bit decodes to the same
+        # 64 bytes under non-canonical decoders and must be refused.
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        idx = alphabet.index(sig[-3])
+        malleated = sig[:-3] + alphabet[idx ^ 1] + sig[-2:]
+        self.assertEqual(base64.b64decode(malleated), base64.b64decode(sig))
+        doc["signature"] = malleated
+        anchor_path.write_bytes(json.dumps(doc).encode("utf-8"))
+        with self.assertRaisesRegex(ValueError, "non-canonical"):
+            evidence.read_anchor(anchor_path, self.key.public_key())
