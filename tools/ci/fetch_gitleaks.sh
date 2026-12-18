@@ -10,13 +10,16 @@ source "$here/read_lock.sh"
 read_lock "$here/gitleaks.lock" GITLEAKS_
 
 mkdir -p "$dest"
-archive="$dest/$GITLEAKS_ARCHIVE"
+staging="$(mktemp -d "$dest/.gitleaks-stage.XXXXXXXX")"
+trap 'rm -rf "$staging"' EXIT
+archive="$staging/$GITLEAKS_ARCHIVE"
 url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${GITLEAKS_ARCHIVE}"
 
-curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
   --max-time 120 --output "$archive" "$url"
 
 echo "${GITLEAKS_SHA256}  ${archive}" | sha256sum --check --strict
-tar --extract --gzip --file "$archive" --directory "$dest" gitleaks
-chmod 0755 "$dest/gitleaks"
+tar --extract --gzip --file "$archive" --directory "$staging" gitleaks
+chmod 0755 "$staging/gitleaks"
+mv -f "$staging/gitleaks" "$dest/gitleaks"
 "$dest/gitleaks" version

@@ -13,8 +13,14 @@ read_lock "$here/agentgateway.lock" AGENTGATEWAY_
 
 url="https://github.com/agentgateway/agentgateway/releases/download/${AGENTGATEWAY_VERSION}/${AGENTGATEWAY_ASSET}"
 
-curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-  --retry 2 --max-time 300 --output "$dest" "$url"
+dest_dir="$(dirname "$dest")"
+mkdir -p "$dest_dir"
+staged="$(mktemp "$dest_dir/.agentgateway-stage.XXXXXXXX")"
+trap 'rm -f "$staged"' EXIT
 
-echo "${AGENTGATEWAY_SHA256}  ${dest}" | sha256sum --check --strict
-chmod 0755 "$dest"
+curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  --retry 2 --max-time 300 --output "$staged" "$url"
+
+echo "${AGENTGATEWAY_SHA256}  ${staged}" | sha256sum --check --strict
+chmod 0755 "$staged"
+mv -f "$staged" "$dest"

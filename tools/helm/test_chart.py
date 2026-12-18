@@ -328,7 +328,17 @@ class CompositeChartTests(unittest.TestCase):
         )
         envoy = yaml.safe_load(cm["data"]["envoy.yaml"])
         self.assertNotIn("admin", envoy)
+        self.assertIn("overload_manager", envoy)
         listener = envoy["static_resources"]["listeners"][0]
+        self.assertEqual(listener["per_connection_buffer_limit_bytes"], 1048576)
+        gateway_container = self.deployments[0]["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn("--concurrency", gateway_container["args"])
+        for workload in self.workloads:
+            for init_container in workload["spec"]["template"]["spec"].get("initContainers") or []:
+                self.assertTrue(
+                    init_container.get("resources"),
+                    f"initContainer {init_container['name']} missing resources",
+                )
         tls = listener["filter_chains"][0]["transport_socket"]["typed_config"]
         self.assertTrue(tls["require_client_certificate"])
         self.assertEqual(
@@ -344,6 +354,7 @@ class CompositeChartTests(unittest.TestCase):
         )
 
         hcm = listener["filter_chains"][0]["filters"][0]["typed_config"]
+        self.assertEqual(hcm["internal_address_config"], {"cidr_ranges": []})
         self.assertEqual(hcm["forward_client_cert_details"], "SANITIZE")
         self.assertEqual(hcm["set_current_client_cert_details"], {"cert": False, "chain": False})
         self.assertTrue(hcm["normalize_path"])

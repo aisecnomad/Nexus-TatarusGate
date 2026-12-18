@@ -201,16 +201,17 @@ def deb_bytes(files: dict[str, tuple[bytes, int]], version: str, epoch: int) -> 
 
 
 def docker(args: argparse.Namespace, *command: str, output: Path | None = None) -> bytes:
-    invocation = ["docker"]
-    if args.docker_host:
-        invocation += ["--host", args.docker_host]
-    invocation += list(command)
+    host = args.docker_host or "unix:///var/run/docker.sock"
+    if not host.startswith("unix://") or any(ch.isspace() for ch in host):
+        raise ValueError("--docker-host must be a local unix:// socket path")
+    invocation = ["docker", "--host", host, *command]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DOCKER_")}
     try:
         if output is not None:
             with output.open("xb") as stream:
-                subprocess.run(invocation, stdout=stream, stderr=subprocess.PIPE, check=True, timeout=900)
+                subprocess.run(invocation, stdout=stream, stderr=subprocess.PIPE, env=env, check=True, timeout=900)
             return b""
-        return subprocess.run(invocation, capture_output=True, check=True, timeout=900).stdout
+        return subprocess.run(invocation, capture_output=True, env=env, check=True, timeout=900).stdout
     except subprocess.SubprocessError as error:
         # Do not echo daemon output: it may contain authenticated registry URLs.
         raise ValueError("Docker operation failed: " + " ".join(command[:2])) from error
@@ -335,7 +336,7 @@ def packages_from_status(data: bytes) -> bytes:
 
 
 def base_packages(args: argparse.Namespace, base: str) -> bytes:
-    identifier = docker(args, "create", "--network=none", "--entrypoint=/not-executed", base).decode().strip()
+    identifier = docker(args, "create", "--platform=linux/amd64", "--network=none", "--entrypoint=/not-executed", base).decode().strip()
     if not re.fullmatch(r"[0-9a-f]{64}", identifier):
         raise ValueError("unexpected inventory container identifier")
     try:

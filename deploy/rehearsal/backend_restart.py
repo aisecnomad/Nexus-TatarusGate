@@ -138,7 +138,7 @@ def main():
             shutil.copyfile(HERE / filename, Path(directory, filename))
         with binary.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        subprocess.run(["docker", "build", "--tag", image, directory], check=True,
+        subprocess.run(["docker", "build", "--network=none", "--tag", image, directory], check=True,
                        stdout=sys.stderr, timeout=300)
         cleanup.callback(run, "docker", "image", "rm", image)
         report = docker_rehearsal(image) if args.docker else kubernetes_rehearsal(args, image)

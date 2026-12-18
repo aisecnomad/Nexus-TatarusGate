@@ -50,6 +50,7 @@ jobs:
           envoy="$RUNNER_TEMP/envoy"
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
             --output "$envoy" https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+          echo "1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc  $envoy" | sha256sum --check --strict
           chmod 0500 "$envoy"
           echo "TATARUS_ENVOY_BIN=$envoy" >> "$GITHUB_ENV"
       - name: Render the composite chart and validate all security invariants

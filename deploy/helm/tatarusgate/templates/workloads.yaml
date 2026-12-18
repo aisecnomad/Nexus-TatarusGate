@@ -59,6 +59,7 @@ spec:
           securityContext:
             runAsUser: 10010
             {{- include "tg.lockdown" $gwCtx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
           command: ["/usr/local/bin/tatarusctl"]
           args:
             - stage-runtime
@@ -75,7 +76,7 @@ spec:
           image: {{ $root.Values.images.envoy | quote }}
           imagePullPolicy: {{ $root.Values.imagePullPolicy }}
           command: ["/usr/local/bin/envoy"]
-          args: ["-c", "/etc/tatarus/envoy.yaml", "--disable-hot-restart", "--log-level", "warning"]
+          args: ["-c", "/etc/tatarus/envoy.yaml", "--concurrency", "2", "--disable-hot-restart", "--log-level", "warning"]
           ports: [{name: tls, containerPort: 8443, protocol: TCP}]
           readinessProbe: {tcpSocket: {port: tls}, periodSeconds: 5}
           securityContext:
@@ -183,6 +184,7 @@ spec:
           image: {{ $root.Values.images.services | quote }}
           imagePullPolicy: {{ $root.Values.imagePullPolicy }}
           securityContext: {{ include "tg.lockdown" $ctx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
           command: ["/usr/local/bin/tatarusctl"]
           args:
             - stage-runtime
@@ -245,6 +247,7 @@ spec:
           securityContext:
             runAsUser: 10013
             {{- include "tg.lockdown" $ctx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
           command: ["/usr/local/bin/tatarusctl"]
           args:
             - stage-runtime
