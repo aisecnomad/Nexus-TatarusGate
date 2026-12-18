@@ -234,6 +234,7 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
     where
         S: Future<Output = ()>,
     {
+        let listen_port = listener.local_addr().ok().map(|addr| addr.port());
         let mut tasks: JoinSet<()> = JoinSet::new();
         let mut shutdown = pin!(shutdown);
         let (interrupt, _) = watch::channel(());
@@ -250,7 +251,12 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
                         }
                         let proxy = Arc::clone(&self);
                         let permit = Arc::clone(&self.connections).try_acquire_owned().ok();
-                        tasks.spawn(proxy.connection(stream, permit, interrupt.subscribe()));
+                        tasks.spawn(proxy.connection(
+                            stream,
+                            permit,
+                            interrupt.subscribe(),
+                            listen_port,
+                        ));
                     }
                     Err(error) => {
                         tracing::warn!(%error, "accepting a connection failed");
@@ -281,6 +287,7 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
         mut stream: TcpStream,
         permit: Option<OwnedSemaphorePermit>,
         mut interrupt: watch::Receiver<()>,
+        listen_port: Option<u16>,
     ) {
         let mut progress = Progress {
             request: None,
@@ -296,9 +303,9 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
         let outcome = tokio::select! {
             biased;
             _ = interrupt.changed() => Outcome::Interrupted,
-            outcome = self.handle(&mut stream, &mut progress, &reasked, permit) => outcome,
+            outcome = self.handle(&mut stream, &mut progress, &reasked, permit, listen_port) => outcome,
         };
-        let _shutdown = stream.shutdown().await;
+        let _shutdown = timeout(REFUSAL_WRITE_TIMEOUT, stream.shutdown()).await;
         self.recorder.record(DecisionRecord {
             request: progress.request,
             outcome,
@@ -315,6 +322,7 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
         progress: &mut Progress,
         reasked: &AtomicU64,
         permit: Option<OwnedSemaphorePermit>,
+        listen_port: Option<u16>,
     ) -> Outcome {
         let Some(_permit) = permit else {
             // Read nothing when the connection cap is reached.
@@ -328,7 +336,7 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
         };
         match timeout(
             self.limits.connection_lifetime,
-            self.run(stream, progress, reasked),
+            self.run(stream, progress, reasked, listen_port),
         )
         .await
         {
@@ -356,6 +364,7 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
         stream: &mut TcpStream,
         progress: &mut Progress,
         reasked: &AtomicU64,
+        listen_port: Option<u16>,
     ) -> Outcome {
         let (head, head_rest) = match read_head(stream, &self.limits.head).await {
             Ok(read) => read,
@@ -407,7 +416,10 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
         }
 
         // 5 and 6. Resolve, guard, connect.
-        let mut upstream = match self.connect(&request.host, request.port, internal).await {
+        let mut upstream = match self
+            .connect(&request.host, request.port, internal, listen_port)
+            .await
+        {
             Ok(upstream) => upstream,
             Err(ConnectFailure::AddressRefused) => {
                 progress.responded = respond(stream, 403).await;
@@ -441,16 +453,21 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
         // blocked write included, the question asked again at the interval
         // wins as soon as it ends the stream, and dropping the exchange
         // stops it at its next await.
+        let idle = self.limits.idle_timeout;
         let exchange = async {
             match &head.target {
                 Target::Connect { .. } => {
-                    if write_response(stream, 200).await.is_err() {
-                        return Outcome::Allowed;
+                    match timeout(idle, write_response(stream, 200)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => return Outcome::Allowed,
+                        Err(_elapsed) => return Outcome::TimedOut,
                     }
                     progress.responded = Some(200);
                     if !head_rest.is_empty() {
-                        if upstream.write_all(&head_rest).await.is_err() {
-                            return Outcome::Allowed;
+                        match timeout(idle, upstream.write_all(&head_rest)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => return Outcome::Allowed,
+                            Err(_elapsed) => return Outcome::TimedOut,
                         }
                         progress.bytes_up =
                             progress.bytes_up.saturating_add(len_u64(head_rest.len()));
@@ -558,6 +575,7 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
         host: &str,
         port: u16,
         internal: bool,
+        listen_port: Option<u16>,
     ) -> Result<TcpStream, ConnectFailure> {
         let deadline = Instant::now()
             .checked_add(self.limits.connect_timeout)
@@ -581,6 +599,11 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
         let eligible: Vec<SocketAddr> = addresses
             .into_iter()
             .filter(|address| {
+                // Never allow the proxy to connect back to its own listener (`R2-L3`),
+                // including IPv4-mapped IPv6 loopback addresses (`::ffff:127.0.0.1`).
+                if is_self_loop(*address, listen_port) {
+                    return false;
+                }
                 if internal {
                     is_allowed_internal(address.ip(), allow_loopback)
                 } else {
@@ -652,28 +675,38 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
         head_rest: Vec<u8>,
         progress: &mut Progress,
     ) -> Outcome {
+        let idle = self.limits.idle_timeout;
         let rebuilt = rebuild_head(head);
-        if upstream.write_all(&rebuilt).await.is_err() {
-            progress.responded = respond(client, 502).await;
-            return Outcome::UpstreamUnreachable {
-                detail: "the destination closed before the request was written".to_owned(),
-            };
+        match timeout(idle, upstream.write_all(&rebuilt)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                progress.responded = respond(client, 502).await;
+                return Outcome::UpstreamUnreachable {
+                    detail: "the destination closed before the request was written".to_owned(),
+                };
+            }
+            Err(_elapsed) => {
+                progress.responded = respond(client, 504).await;
+                return Outcome::TimedOut;
+            }
         }
         // The agent is answered by the destination from here on.
         progress.responded = None;
-        let idle = self.limits.idle_timeout;
 
         let mut remaining = head.content_length.unwrap_or(0);
         let early = usize::try_from(remaining)
             .unwrap_or(usize::MAX)
             .min(head_rest.len());
         if early > 0 {
-            if upstream
-                .write_all(head_rest.get(..early).unwrap_or(&[]))
-                .await
-                .is_err()
+            match timeout(
+                idle,
+                upstream.write_all(head_rest.get(..early).unwrap_or(&[])),
+            )
+            .await
             {
-                return Outcome::Allowed;
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Outcome::Allowed,
+                Err(_elapsed) => return Outcome::TimedOut,
             }
             remaining = remaining.saturating_sub(len_u64(early));
             progress.bytes_up = progress.bytes_up.saturating_add(len_u64(early));
@@ -689,18 +722,18 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
                     Ok(Ok(read)) => read,
                     Err(_elapsed) => return Outcome::TimedOut,
                 };
-            if upstream
-                .write_all(buffer.get(..read).unwrap_or(&[]))
-                .await
-                .is_err()
-            {
-                return Outcome::Allowed;
+            match timeout(idle, upstream.write_all(buffer.get(..read).unwrap_or(&[]))).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Outcome::Allowed,
+                Err(_elapsed) => return Outcome::TimedOut,
             }
             remaining = remaining.saturating_sub(len_u64(read));
             progress.bytes_up = progress.bytes_up.saturating_add(len_u64(read));
         }
-        if upstream.shutdown().await.is_err() {
-            return Outcome::Allowed;
+        match timeout(idle, upstream.shutdown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Outcome::Allowed,
+            Err(_elapsed) => return Outcome::TimedOut,
         }
 
         loop {
@@ -713,12 +746,10 @@ impl<A: Authority, R: Recorder> Proxy<A, R> {
             // After the first write starts, a timeout may only close the
             // stream. A generated 504 would become part of the response body.
             progress.relaying_response = true;
-            if client
-                .write_all(buffer.get(..read).unwrap_or(&[]))
-                .await
-                .is_err()
-            {
-                return Outcome::Allowed;
+            match timeout(idle, client.write_all(buffer.get(..read).unwrap_or(&[]))).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Outcome::Allowed,
+                Err(_elapsed) => return Outcome::TimedOut,
             }
             progress.bytes_down = progress.bytes_down.saturating_add(len_u64(read));
         }
@@ -805,9 +836,14 @@ fn rebuild_head(head: &Head) -> Vec<u8> {
     out
 }
 
-/// Writes a bodiless response and returns the status if it went out.
+/// Writes a bodiless response within [`REFUSAL_WRITE_TIMEOUT`] and returns the
+/// status if it went out (`R2-M3`).
 async fn respond(stream: &mut TcpStream, status: u16) -> Option<u16> {
-    write_response(stream, status).await.ok().map(|()| status)
+    timeout(REFUSAL_WRITE_TIMEOUT, write_response(stream, status))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|()| status)
 }
 
 /// Writes a bodiless HTTP/1.1 response with a fixed reason phrase.
@@ -833,6 +869,12 @@ async fn write_response<W: AsyncWrite + Unpin>(stream: &mut W, status: u16) -> i
     };
     stream.write_all(head.as_bytes()).await?;
     stream.flush().await
+}
+
+fn is_self_loop(address: SocketAddr, listen_port: Option<u16>) -> bool {
+    listen_port.is_some_and(|self_port| {
+        address.ip().to_canonical().is_loopback() && address.port() == self_port
+    })
 }
 
 /// Whether `host` names the RFC 6761 `localhost` domain (`localhost` or
@@ -1111,6 +1153,59 @@ mod tests {
         assert_eq!(
             got,
             b"HTTP/1.1 403 Forbidden\r\nProxy-Agent: tatarus-sidecar\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_refuses_loopback_self_loop_to_own_listen_port() {
+        struct AllowAll;
+        impl Authority for AllowAll {
+            async fn authorize(
+                &self,
+                _request: &EgressRequest,
+            ) -> Result<Decision, AuthorityError> {
+                Ok(Decision::Allow)
+            }
+        }
+        struct DropRecorder;
+        impl Recorder for DropRecorder {
+            fn record(&self, _record: DecisionRecord) {}
+        }
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let own_port = listener.local_addr().unwrap().port();
+        let proxy = Proxy::new(
+            vec![EgressRule::new("localhost".to_owned(), None).with_internal(true)],
+            AllowAll,
+            DropRecorder,
+            20001,
+            ProxyLimits::default(),
+        );
+        // Connecting to localhost on own_port must be refused with AddressRefused,
+        // even when an internal localhost wildcard-port rule is active (`R2-L3`).
+        let result = proxy
+            .connect("localhost", own_port, true, Some(own_port))
+            .await;
+        assert!(matches!(result, Err(ConnectFailure::AddressRefused)));
+        // IPv4-mapped IPv6 loopback (`::ffff:127.0.0.1`) must also trigger self-loop refusal.
+        let v4_mapped_loopback =
+            SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), own_port);
+        assert!(is_self_loop(v4_mapped_loopback, Some(own_port)));
+        assert!(!is_self_loop(
+            SocketAddr::new(
+                IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+                own_port.wrapping_add(1)
+            ),
+            Some(own_port),
+        ));
+        // Connecting to a different loopback port remains allowed.
+        let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        assert!(
+            proxy
+                .connect("localhost", other_port, true, Some(own_port))
+                .await
+                .is_ok()
         );
     }
 }

@@ -640,6 +640,36 @@ impl Inputs {
         Ok(trust)
     }
 
+    /// Reads and verifies the trust roots and staged Registry for `SIGHUP`
+    /// without requiring a static working-certificates file (`R2-M4`).
+    ///
+    /// Used when `--refresh-working-certificates` is active so a Registry or
+    /// trust-roots update can be installed even during a Token Service outage
+    /// by retaining still-valid live working certificates until refresh recovers.
+    ///
+    /// # Errors
+    /// Returns [`LoadError`] if roots, Registry verification, or schema check fails.
+    pub fn reload_trust_policy_staged(&self, now: UnixMillis) -> Result<TrustState, LoadError> {
+        let roots = load_roots(&self.paths, &self.trust_domain)?;
+        let bytes = read_file(
+            &self.paths.registry,
+            u64::try_from(MAX_ENVELOPE_BYTES).unwrap_or(u64::MAX),
+        )?;
+        let registry = Registry::load_staged(&bytes, &roots, &self.registry_guard, now)?;
+        let schema = registry_schema(&registry)?;
+        if schema.text() != self.policy_schema {
+            return Err(LoadError::SchemaMismatch {
+                registry_version: registry.version(),
+                bundle_version: self.policy_version().map_or(0, |version| version.0),
+            });
+        }
+        Ok(TrustState {
+            registry: Arc::new(registry),
+            roots,
+            working_certificates: Vec::new(),
+        })
+    }
+
     /// Persists a staged [`Registry`] version in the Registry version guard.
     ///
     /// # Errors

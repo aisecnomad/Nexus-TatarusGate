@@ -212,6 +212,12 @@ impl GatewayReleaseAuthority {
         self.backends.contains(backend)
     }
 
+    /// Tenant scope bound to this release authority.
+    #[must_use]
+    pub(crate) fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
     /// Installs the revocation oracle. A second call is refused so a later
     /// caller cannot replace the replica check.
     ///

@@ -344,6 +344,12 @@ pub enum TrustReloadError {
         /// Candidate version.
         candidate: u64,
     },
+    /// The candidate trust roots reused the loaded version with different content (`R2-L4`).
+    #[error("trust roots reused version {version} with different content")]
+    RootsEquivocation {
+        /// Conflicting version number.
+        version: u64,
+    },
     /// The candidate entry-catalog version regressed below the loaded version.
     #[error("entry catalog version regressed from {loaded} to {candidate}")]
     CatalogVersionRegression {
@@ -351,6 +357,12 @@ pub enum TrustReloadError {
         loaded: u64,
         /// Candidate version.
         candidate: u64,
+    },
+    /// The candidate entry catalog reused the loaded version with different content (`R2-L4`).
+    #[error("entry catalog reused version {version} with different content")]
+    CatalogEquivocation {
+        /// Conflicting version number.
+        version: u64,
     },
     /// The candidate decision versions are invalid or regressed.
     #[error("decision versions invalid or regressed ({detail})")]
@@ -376,10 +388,24 @@ fn check_monotonic_trust(
             candidate: candidate.roots.version(),
         });
     }
+    if candidate.roots.version() == loaded.roots.version()
+        && candidate.roots.digest() != loaded.roots.digest()
+    {
+        return Err(TrustReloadError::RootsEquivocation {
+            version: loaded.roots.version(),
+        });
+    }
     if candidate.catalog.version() < loaded.catalog.version() {
         return Err(TrustReloadError::CatalogVersionRegression {
             loaded: loaded.catalog.version(),
             candidate: candidate.catalog.version(),
+        });
+    }
+    if candidate.catalog.version() == loaded.catalog.version()
+        && candidate.catalog != loaded.catalog
+    {
+        return Err(TrustReloadError::CatalogEquivocation {
+            version: loaded.catalog.version(),
         });
     }
     if !candidate.versions.is_valid() {

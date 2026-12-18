@@ -116,6 +116,10 @@ pub enum TransitionError {
         /// The attempted phase name.
         to: &'static str,
     },
+    /// The verifier reached [`MAX_TRACKED_VERIFIER_OPERATIONS`] with no terminal
+    /// operations available to evict.
+    #[error("state verifier capacity exceeded")]
+    CapacityExceeded,
 }
 
 /// Maximum operations retained in [`EngineStateVerifier`] before the oldest
@@ -199,7 +203,9 @@ impl EngineStateVerifier {
     ///
     /// # Errors
     /// Returns [`TransitionError::AlreadyOpen`] if `op` is allowed while its
-    /// reservation is still open, and
+    /// reservation is still open,
+    /// [`TransitionError::CapacityExceeded`] if the tracker is full of active
+    /// `Open`/`Held` operations, and
     /// [`TransitionError::AlreadySettled`],
     /// [`TransitionError::AlreadyReleased`] or
     /// [`TransitionError::AlreadyClosed`] if `op` is already in that terminal
@@ -228,6 +234,9 @@ impl EngineStateVerifier {
         };
         if !self.operations.contains_key(op) {
             self.trim_terminal_if_full();
+            if self.operations.len() >= MAX_TRACKED_VERIFIER_OPERATIONS {
+                return Err(TransitionError::CapacityExceeded);
+            }
         }
         self.outcomes.insert(op.clone(), outcome);
         let phase = match outcome {

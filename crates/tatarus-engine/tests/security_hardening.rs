@@ -660,3 +660,66 @@ when {
         }
     }
 }
+
+#[test]
+fn settle_and_release_record_finalized_tombstone_blocking_replay() {
+    let now = security::NOW;
+    let (mut engine, schema) = build_engine(1, 1);
+    let txn_a = Txn::from_random(701u128.to_be_bytes());
+    let trace_id = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let args = br#"{"order_id":"184","destination":"original_payment_method","amount_cents":100}"#;
+
+    // 1. After `settle_call`, replaying the same OperationId in the tree is refused.
+    let op_settled = OperationId::from_random(710u128.to_be_bytes());
+    let req1 = make_request(&schema, args, &txn_a, &trace_id, op_settled.clone());
+    let EngineDecision::Allow(allowed1) =
+        engine.evaluate_call(&req1, &mut NoOpAdvisor, now).decision
+    else {
+        panic!("expected Allow");
+    };
+    assert!(engine.settle_call(allowed1.reservation(), 10));
+    let req1_replay = make_request(&schema, args, &txn_a, &trace_id, op_settled);
+    assert!(matches!(
+        engine.evaluate_call(&req1_replay, &mut NoOpAdvisor, now).decision,
+        EngineDecision::Deny { refusal, .. } if refusal.reason == tatarus_core::Reason::PolicyError
+    ));
+
+    // 2. After `release_rejected_call`, replaying the same OperationId in the tree is refused.
+    let op_released = OperationId::from_random(711u128.to_be_bytes());
+    let req2 = make_request(&schema, args, &txn_a, &trace_id, op_released.clone());
+    let EngineDecision::Allow(allowed2) =
+        engine.evaluate_call(&req2, &mut NoOpAdvisor, now).decision
+    else {
+        panic!("expected Allow");
+    };
+    assert!(engine.release_rejected_call(allowed2.reservation()));
+    let req2_replay = make_request(&schema, args, &txn_a, &trace_id, op_released);
+    assert!(matches!(
+        engine.evaluate_call(&req2_replay, &mut NoOpAdvisor, now).decision,
+        EngineDecision::Deny { refusal, .. } if refusal.reason == tatarus_core::Reason::PolicyError
+    ));
+}
+
+#[test]
+fn derive_arg_zones_screens_object_keys_scalars_and_identifier_kind() {
+    use tatarus_core::DataZone;
+    use tatarus_crypto::{HmacKey, Secret};
+    use tatarus_engine::derive_arg_zones;
+    use tatarus_inspection::{ArgZoneIndex, ValueKind, WorkloadIsolation};
+
+    let key = HmacKey::from_secret(&Secret::new(&[0x42; 32]));
+    let mut index = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64);
+    index.register_tenant_forced_zone3(&key, "secret-key-name", ValueKind::Generic);
+    index.register_tenant_forced_zone3(&key, "DE89 3704 0044 0532 0130 00", ValueKind::Identifier);
+    index.register_tenant_forced_zone3(&key, "999999", ValueKind::Generic);
+
+    // 1. Forced-Zone-3 string placed in a JSON object key must taint the parent argument to Zone 3.
+    let raw = br#"{"headers":{"secret-key-name":"benign"},"iban":"DE89370400440532013000","account_num":999999,"benign_num":10}"#;
+    let zones = derive_arg_zones(raw, &index, &key).unwrap();
+    assert_eq!(zones["headers"], json!(DataZone::Zone3.as_number()));
+    // 2. Identifier registered with spaces must still match normalized Identifier value.
+    assert_eq!(zones["iban"], json!(DataZone::Zone3.as_number()));
+    // 3. Numeric scalar matching tenant_forced_zone3 resolves to Zone 3, while benign numeric scalar stays Zone 2 on a clean ephemeral tree.
+    assert_eq!(zones["account_num"], json!(DataZone::Zone3.as_number()));
+    assert_eq!(zones["benign_num"], json!(DataZone::Zone2.as_number()));
+}

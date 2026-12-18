@@ -144,7 +144,10 @@ impl<X: ExchangeSource> ExchangeSource for VaultBrokerExchange<X> {
 
     fn check_registry(&self, registry: &Registry) -> Result<(), BackendName> {
         for backend in self.routes.keys() {
-            if registry.backend_by_name(backend).is_none() {
+            let Some(entry) = registry.backend_by_name(backend) else {
+                return Err(backend.clone());
+            };
+            if !tenant_matches_backend(self.tenant.as_ref(), registry, entry) {
                 return Err(backend.clone());
             }
         }
@@ -163,6 +166,23 @@ impl<X: ExchangeSource> ExchangeSource for VaultBrokerExchange<X> {
             clock: self.clock.clone(),
             releases: Arc::clone(&self.releases),
         }
+    }
+}
+
+/// Checks whether a vault broker's configured `tenant` authorizes `backend` in
+/// `registry` (`R2-H6`). When `tenant` is an RFC 1123 [`tatarus_core::Namespace`]
+/// (required by `SecurityAdapters::load`), the backend's Registry namespace MUST
+/// match it; otherwise (trust-domain scoped programmatic embeddings), the
+/// Registry's trust domain MUST match `tenant`.
+fn tenant_matches_backend(
+    tenant: &str,
+    registry: &Registry,
+    backend: &tatarus_registry::BackendEntry,
+) -> bool {
+    if tatarus_core::Namespace::parse(tenant).is_ok() {
+        backend.namespace.as_str() == tenant
+    } else {
+        registry.trust_domain().as_str() == tenant
     }
 }
 
@@ -207,14 +227,13 @@ impl GatewayProofVerifier<'_> {
         let request = self.request;
         let caller_matches = match request.caller {
             Some(Caller::Workload { id, .. }) => *id == intent.actor,
-            Some(Caller::EdgeUser { .. }) => false,
-            None => true,
+            Some(Caller::EdgeUser { .. }) | None => false,
         };
         let token_actor_matches = self
             .token
             .actor
             .as_ref()
-            .is_none_or(|actor| *actor == intent.actor);
+            .is_some_and(|actor| *actor == intent.actor);
         intent.operation == *request.operation
             && intent.txn == self.token.txn
             && intent.subject == self.token.subject
@@ -294,6 +313,9 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
             .facts
             .take_acknowledged_for(request.operation)
             .ok_or(PortFailure::Malformed)?;
+        if !tenant_matches_backend(self.tenant.as_ref(), &self.registry, backend) {
+            return Err(PortFailure::Malformed);
+        }
         // Also fail closed on any approval-bearing read so an approval ticket
         // can never be bypassed or left unredeemed by the vault broker path.
         if intent.approval_h.is_some() {
@@ -506,6 +528,34 @@ mod tests {
                 "mismatched {label} must fail intent_matches before touching the grant"
             );
         }
+
+        // Missing caller or missing token.actor must fail closed without spending the grant (`R2-L2`).
+        let mut no_caller_req = request.clone();
+        no_caller_req.caller = None;
+        let verifier_no_caller = GatewayProofVerifier {
+            authority: &authority,
+            intent: &intent,
+            request: &no_caller_req,
+            token: &token,
+            tenant_id: "acme",
+            backend: &intent.backend,
+            fault: Cell::new(None),
+        };
+        assert_eq!(verifier_no_caller.verify_proof(&grant, now), None);
+        assert_eq!(verifier_no_caller.fault.get(), None);
+
+        let no_actor_token = TokenFacts::new(intent.txn.clone(), intent.subject.clone());
+        let verifier_no_actor = GatewayProofVerifier {
+            authority: &authority,
+            intent: &intent,
+            request: &request,
+            token: &no_actor_token,
+            tenant_id: "acme",
+            backend: &intent.backend,
+            fault: Cell::new(None),
+        };
+        assert_eq!(verifier_no_actor.verify_proof(&grant, now), None);
+        assert_eq!(verifier_no_actor.fault.get(), None);
 
         assert_eq!(
             check(&intent, intent.call_deadline),

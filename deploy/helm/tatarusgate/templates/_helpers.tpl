@@ -19,12 +19,35 @@ tatarusgate.io/replica: {{ .ordinal | quote }}
 {{- if and (ne .Values.securityAdaptersConfig "") .Values.evaluationAdapters }}{{ fail "securityAdaptersConfig cannot be combined with evaluationAdapters=true" }}{{ end -}}
 {{- if and (eq .Values.securityAdaptersConfig "") (not .Values.evaluationAdapters) }}{{ fail "set securityAdaptersConfig to arm the security adapters, or explicitly set evaluationAdapters=true for isolated evaluation" }}{{ end -}}
 {{- if and (ne .Values.securityAdaptersConfig "") (not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]*$" .Values.securityAdaptersConfig)) }}{{ fail "securityAdaptersConfig must be a non-hidden regular file name without path separators" }}{{ end -}}
+{{- $processor := get .Values.identitySecrets "processor" | default (printf "%s-processor-identity" .Release.Name) -}}
+{{- $gateway := get .Values.identitySecrets "gateway" | default (printf "%s-gateway-identity" .Release.Name) -}}
+{{- $clientSecret := .Values.envoyClientSecret | default (printf "%s-envoy-client-identity" .Release.Name) -}}
+{{- if ne (len (uniq (list $processor $gateway $clientSecret))) 3 }}{{ fail "set distinct identity Secrets for the processor, gateway and Envoy client" }}{{ end -}}
+{{- $suffixes := list "processor" "connector" "tokend" "revocation" "wal-0" "wal-1" "wal-2" -}}
+{{- $allSecrets := list $gateway $clientSecret (.Values.backendCredentialSecret | default (printf "%s-backend-credential" .Release.Name)) (.Values.tokenKeyStoreSecret | default (printf "%s-tokend-keystore" .Release.Name)) -}}
+{{- $allConfigMaps := list (printf "%s-gateway-bootstrap" .Release.Name) -}}
+{{- if .Values.bootstrap.backend -}}
+{{- $allConfigMaps = append $allConfigMaps (.Values.backendSeedConfigMap | default (printf "%s-backend-seed" .Release.Name)) -}}
+{{- end -}}
+{{- $allClaims := list -}}
+{{- range $suffix := $suffixes -}}
+{{- $allSecrets = append $allSecrets (get $.Values.identitySecrets $suffix | default (printf "%s-%s-identity" $.Release.Name $suffix)) -}}
+{{- $allConfigMaps = append $allConfigMaps (get $.Values.configMaps $suffix | default (printf "%s-%s-config" $.Release.Name $suffix)) -}}
+{{- with (get $.Values.existingClaims $suffix) -}}
+{{- $allClaims = append $allClaims . -}}
+{{- end -}}
+{{- end -}}
+{{- if ne (len (uniq $allSecrets)) (len $allSecrets) }}{{ fail "set distinct Secrets across all roles, backend credential, and token key store" }}{{ end -}}
+{{- if ne (len (uniq $allConfigMaps)) (len $allConfigMaps) }}{{ fail "set distinct ConfigMaps across all roles" }}{{ end -}}
+{{- if ne (len (uniq $allClaims)) (len $allClaims) }}{{ fail "set distinct existingClaims PVCs across all roles" }}{{ end -}}
 {{- $ids := concat (list .Values.identities.agent .Values.identities.gateway .Values.identities.processor .Values.identities.envoyClient .Values.identities.connector .Values.identities.tokenService .Values.identities.revocation) .Values.identities.wal -}}
 {{- if or (ne (len .Values.identities.wal) 3) (ne (len (uniq $ids)) 10) }}{{ fail "set distinct SPIFFE IDs for all roles, including the envoy client and three WAL replicas" }}{{ end -}}
 {{- range $ids }}{{ if not (hasPrefix (printf "spiffe://%s/" $.Values.trustDomain) .) }}{{ fail "identity is outside trustDomain" }}{{ end }}{{ end -}}
 {{- range $name, $selector := dict "client" .Values.client "tokenEntry" .Values.tokenEntry -}}
 {{- if ne (empty $selector.podLabels) (empty $selector.namespaceLabels) }}{{ fail (printf "set both %s namespaceLabels and podLabels to admit callers" $name) }}{{ end -}}
+{{- if and (not $.Values.evaluationAdapters) (not (empty $selector.namespaceLabels)) (eq (get $selector.namespaceLabels "kubernetes.io/metadata.name") $.Release.Namespace) }}{{ fail (printf "%s namespaceLabels must not select the release namespace" $name) }}{{ end -}}
 {{- end -}}
+{{- if and (not .Values.evaluationAdapters) (not (empty .Values.client.namespaceLabels)) (not (empty .Values.tokenEntry.namespaceLabels)) (eq (toJson .Values.client.namespaceLabels) (toJson .Values.tokenEntry.namespaceLabels)) }}{{ fail "client and tokenEntry must select distinct namespaces" }}{{ end -}}
 {{- if or .Values.bootstrap.backend .Values.bootstrap.revocation -}}
 {{- if or (kindIs "invalid" .Values.bootstrap.notAfter) (le (int64 .Values.bootstrap.notAfter) 0) }}{{ fail "bootstrap.notAfter (positive Unix-millisecond timestamp) is required whenever bootstrap.backend or bootstrap.revocation is true" }}{{ end -}}
 {{- end -}}

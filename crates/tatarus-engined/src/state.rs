@@ -488,9 +488,33 @@ impl FileEgressState {
             .last_heartbeat
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let snapshot = self.load()?;
+        let mut snapshot = self.load()?;
         if last.is_some_and(|heartbeat| snapshot.heartbeat < heartbeat) {
             return Err(StateError::OlderHeartbeat);
+        }
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(prev) = guard.as_ref()
+            && prev.heartbeat == snapshot.heartbeat
+            && !prev.unverified_at_load
+        {
+            // A same-heartbeat reload (timer tick, SIGHUP, or tree update) must
+            // never reset monotonic elapsed age or extend future_lead after a
+            // backward wall-clock step.
+            let prev_elapsed = prev.loaded_at.elapsed();
+            let prev_mono_age = prev
+                .initial_age
+                .saturating_add(prev_elapsed.saturating_sub(prev.future_lead));
+            if prev_mono_age > snapshot.initial_age {
+                snapshot.initial_age = prev_mono_age;
+                snapshot.future_lead = Duration::ZERO;
+            } else if snapshot.initial_age == Duration::ZERO {
+                snapshot.future_lead = snapshot
+                    .future_lead
+                    .min(prev.future_lead.saturating_sub(prev_elapsed));
+            }
         }
         let summary = StateSummary {
             trees: snapshot.trees.len(),
@@ -502,10 +526,7 @@ impl FileEgressState {
         if summary.freshness != Freshness::Unverified {
             *last = Some(summary.heartbeat);
         }
-        *self
-            .snapshot
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(snapshot);
+        *guard = Some(snapshot);
         Ok(summary)
     }
 
@@ -1204,6 +1225,11 @@ mod tests {
         // to `heartbeat + 200 ms`. Monotonic age is 100 + 6,000 = 6,100 ms -> Restricted.
         mono.store(7_000, Ordering::Relaxed);
         wall.store(heartbeat_ms().saturating_add(200), Ordering::Relaxed);
+        assert_eq!(state.freshness(), Freshness::Restricted);
+
+        // Reloading the same-heartbeat document on disk (timer tick / SIGHUP) must
+        // preserve the monotonic aging floor rather than rejuvenating back to Fresh.
+        assert_eq!(state.reload().unwrap().freshness, Freshness::Restricted);
         assert_eq!(state.freshness(), Freshness::Restricted);
 
         // Stepping wall clock backward past `heartbeat - 501 ms` fails closed to Unverified.

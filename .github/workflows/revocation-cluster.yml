@@ -46,6 +46,10 @@ jobs:
       - name: Build the locked CLI and disposable fixture generator
         run: |
           set -euo pipefail
+          rustup_home="$RUNNER_TEMP/revocation-rustup"
+          mkdir -m 700 "$rustup_home"
+          printf 'RUSTUP_HOME=%s\n' "$rustup_home" >> "$GITHUB_ENV"
+          export RUSTUP_HOME="$rustup_home"
           rustup toolchain install 1.100.0 --profile minimal --no-self-update
           cargo +1.100.0 build --locked -p tatarusctl --bin tatarusctl --example revocation_fixture
       - name: Download the pinned kind executable

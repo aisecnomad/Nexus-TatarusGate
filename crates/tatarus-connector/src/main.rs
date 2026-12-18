@@ -255,17 +255,21 @@ impl TrustFiles {
         &self,
         trust_domain: &TrustDomain,
         resource: &ResourceUri,
+        token_service: &SpiffeId,
         now: tatarus_core::UnixMillis,
     ) -> Result<TokenTrust> {
         let mut trust = self.load_policy(trust_domain, resource, now)?;
         let certificates_bytes = read_bounded(&self.working_certificates)?;
         let working_certificates: Vec<Envelope> =
             serde_json::from_slice(&certificates_bytes).context("working certificates")?;
-        ensure!(
-            !working_certificates.is_empty(),
-            "the working-certificate set is empty: no credential could verify"
-        );
-        trust.working_certificates = working_certificates;
+        let verified = tatarus_token_api::verified_working_certificates(
+            working_certificates,
+            &trust.roots,
+            token_service,
+            now,
+        )
+        .context("working certificates")?;
+        trust.working_certificates = verified;
         Ok(trust)
     }
 
@@ -322,7 +326,11 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
         decision_versions: args.decision_versions,
         working_certificates: args.working_certificates,
     };
-    let mut trust = files.load(&trust_domain, &resource, clock.now())?;
+    let mut trust = if args.token_service_address.is_some() {
+        files.load_policy(&trust_domain, &resource, clock.now())?
+    } else {
+        files.load(&trust_domain, &resource, &token_service, clock.now())?
+    };
 
     let identity = IdentitySource::from_files(
         IdentityPaths {
@@ -484,7 +492,7 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
                 let result = if key_client.is_some() {
                     files.load_policy(&trust_domain, &resource, clock.now())
                 } else {
-                    files.load(&trust_domain, &resource, clock.now())
+                    files.load(&trust_domain, &resource, &token_service, clock.now())
                 };
                 match result {
                     Ok(trust) => {

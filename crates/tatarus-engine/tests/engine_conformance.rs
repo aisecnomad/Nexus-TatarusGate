@@ -74,7 +74,7 @@ fn engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_de
     }
 
     // 2. JSON-compiled team rule (> 1000.00) -> RequireApproval Hold (`RMP-048`).
-    let req_hold = make_request(
+    let mut req_hold = make_request(
         &schema,
         &trace,
         &txn,
@@ -85,12 +85,14 @@ fn engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_de
         Effect::Additive,
         false,
     );
+    req_hold.operation_id =
+        tatarus_core::OperationId::parse("op-00000000-0000-4000-8000-000000000002").unwrap();
     let out_hold = engine.evaluate_call(&req_hold, &mut noop, T0);
     assert_eq!(out_hold.record.outcome, RecordedOutcome::Hold);
     assert!(matches!(out_hold.decision, EngineDecision::Hold { .. }));
 
     // 3. Platform floor (> 10,000.00) overrides team permit -> Deny (`RMP-048`).
-    let req_floor = make_request(
+    let mut req_floor = make_request(
         &schema,
         &trace,
         &txn,
@@ -101,12 +103,14 @@ fn engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_de
         Effect::Additive,
         false,
     );
+    req_floor.operation_id =
+        tatarus_core::OperationId::parse("op-00000000-0000-4000-8000-000000000003").unwrap();
     let out_floor = engine.evaluate_call(&req_floor, &mut noop, T0);
     assert_eq!(out_floor.record.outcome, RecordedOutcome::Deny);
     assert!(matches!(out_floor.decision, EngineDecision::Deny { .. }));
 
     // 4. Wrong argument type (string instead of number) rejected at Gate 4 (`RMP-048`).
-    let req_bad_type = make_request(
+    let mut req_bad_type = make_request(
         &schema,
         &trace,
         &txn,
@@ -117,6 +121,8 @@ fn engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_de
         Effect::Additive,
         false,
     );
+    req_bad_type.operation_id =
+        tatarus_core::OperationId::parse("op-00000000-0000-4000-8000-000000000004").unwrap();
     let out_bad = engine.evaluate_call(&req_bad_type, &mut noop, T0);
     assert_eq!(out_bad.record.outcome, RecordedOutcome::Deny);
     assert!(matches!(
@@ -136,13 +142,15 @@ fn engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_de
         Effect::Additive,
         false,
     );
+    req_foreign.operation_id =
+        tatarus_core::OperationId::parse("op-00000000-0000-4000-8000-000000000005").unwrap();
     req_foreign.principal.id =
         SpiffeId::parse("spiffe://evil.example/ns/payments/sa/attacker").unwrap();
     let out_foreign = engine.evaluate_call(&req_foreign, &mut noop, T0);
     assert_eq!(out_foreign.record.outcome, RecordedOutcome::Deny);
 
     // 6. Restrict-only policy advisor narrows an allowed call to Deny (`RMP-048`).
-    let req_adv = make_request(
+    let mut req_adv = make_request(
         &schema,
         &trace,
         &txn,
@@ -153,6 +161,8 @@ fn engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_de
         Effect::Additive,
         true,
     );
+    req_adv.operation_id =
+        tatarus_core::OperationId::parse("op-00000000-0000-4000-8000-000000000006").unwrap();
     engine.set_advisor(true);
     let mut deny_adv = ScriptedAdvisor {
         next: Ok(AdvisorVerdict::RestrictDeny {
@@ -163,6 +173,8 @@ fn engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_de
     assert_eq!(out_adv_deny.record.outcome, RecordedOutcome::Deny);
 
     // 7. Advisor outage fails closed (`Outage`, 503 + Retry-After).
+    req_adv.operation_id =
+        tatarus_core::OperationId::parse("op-00000000-0000-4000-8000-000000000007").unwrap();
     let mut fail_adv = ScriptedAdvisor {
         next: Err(AdvisorFailure::Timeout),
     };
