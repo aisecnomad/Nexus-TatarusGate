@@ -235,6 +235,53 @@ func TestTrailingDelimitersAreRefused(t *testing.T) {
 	}
 }
 
+// Go 1.26's strconv.ParseFloat misreads integer-form mantissas longer than
+// 800 decimal digits (every digit past 800 divides the value by 10), which
+// let an unsafe magnitude reach the safe band dressed as a smaller value.
+// The oracle must parse long mantissas exactly, matching Python and Rust.
+func TestLongMantissaSpellingsParseExactly(t *testing.T) {
+	accepted := map[string]string{
+		`[` + `1` + strings.Repeat(`0`, 799) + `e-799]`:                `[1]`, // 800 digits: the last length ParseFloat reads correctly
+		`[` + `1` + strings.Repeat(`0`, 800) + `e-800]`:                `[1]`, // 801 digits: the exact path
+		`[0.` + strings.Repeat(`0`, 800) + `1e801]`:                    `[1]`, // fraction-form mantissa
+		`[0.` + strings.Repeat(`0`, 800) + `1e807]`:                    `[1000000]`,
+		`[` + strings.Repeat(`1234567890`, 90) + `5e-901]`:             `[0.12345678901234568]`, // nontrivial rounding
+		`[` + `9007199254740991` + strings.Repeat(`0`, 790) + `e-790]`: `[9007199254740991]`,    // largest safe integer, long spelling
+		`[` + `1` + strings.Repeat(`0`, 800) + `e-1200]`:               `[0]`,                   // underflow on the exact path
+		`[-` + `1` + strings.Repeat(`0`, 800) + `e-800]`:               `[-1]`,                  // sign preserved
+	}
+	for in, want := range accepted {
+		got, err := Canonicalize([]byte(in))
+		if err != nil || string(got) != want {
+			t.Errorf("%d-byte input: got %q err=%v, want %q", len(in), got, err, want)
+			continue
+		}
+		again, err := Canonicalize(got)
+		if err != nil || string(again) != want {
+			t.Errorf("canonical output %q is not a fixed point (%q, %v)", got, again, err)
+		}
+	}
+	refused := []string{
+		`[` + `9007199254740993` + strings.Repeat(`0`, 790) + `e-790]`, // unsafe integer dressed as a small value
+		`[` + `9007199254740992` + strings.Repeat(`0`, 790) + `e-790]`, // band edge, long spelling
+		`[` + `1` + strings.Repeat(`0`, 800) + `e200]`,                 // overflow on the exact path
+		`[` + `1` + strings.Repeat(`0`, 800) + `e9999999999999999999]`, // huge exponent answered from bounds
+	}
+	for _, in := range refused {
+		if got, err := Canonicalize([]byte(in)); err == nil {
+			t.Errorf("%d-byte input: accepted as %q", len(in), got)
+		}
+	}
+	for _, in := range []string{
+		`[` + `1` + strings.Repeat(`0`, 800) + `e-9999999999999999999]`, // underflow from bounds
+		`[0.` + strings.Repeat(`0`, 800) + `e9999999999999999999]`,      // zero mantissa beats the exponent
+	} {
+		if got, err := Canonicalize([]byte(in)); err != nil || string(got) != `[0]` {
+			t.Errorf("%d-byte input: want [0], got %q err=%v", len(in), got, err)
+		}
+	}
+}
+
 func TestSharedCrateNumberVectorsAndLengthCeiling(t *testing.T) {
 	numPath := filepath.Join("..", "..", "..", "crates", "tatarus-canon", "tests", "fixtures", "numbers", "vectors.json")
 	raw, err := os.ReadFile(numPath)

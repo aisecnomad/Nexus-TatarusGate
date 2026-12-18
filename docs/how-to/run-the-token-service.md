@@ -248,6 +248,14 @@ server, and publishes the certificates at `/v1/token/keys`. It cannot be asked
 to rotate sooner. To replace a key you believe is compromised, restart it, and
 read [TD14](../kernel/known-limits.md#tatarus-tokend) first.
 
+The [engineering chart](install-pre-release-1a.md#install-the-helm-chart)
+enables authenticated working-certificate refresh in the processor and
+connector. They validate the current publication at startup and poll every
+five seconds. A failed refresh retains previously valid certificates to
+their original expiry; it does not extend them or guarantee immediate
+retirement during an outage. Staged workload identity files have a separate
+rotation and writer-handover procedure.
+
 ## What the endpoints do
 
 All requests are `POST` with a JSON body of at most 2 MiB, except the health

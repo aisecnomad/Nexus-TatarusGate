@@ -14,7 +14,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use rustls::RootCertStore;
@@ -204,6 +204,10 @@ pub enum IdentityError {
     /// The reloaded certificate names a different workload from the pin.
     #[error("the reloaded certificate changes the pinned SPIFFE identity")]
     SpiffeIdChanged,
+    /// Paired roles must retain different workloads and keys in one trust domain.
+    /// An unavailable separation guard also refuses replacement.
+    #[error("paired identities require distinct workloads and public keys in one trust domain")]
+    IdentitySeparation,
 }
 
 /// Where the three parts of an identity are on disk, as PEM files.
@@ -456,6 +460,18 @@ impl WorkloadIdentity {
         self.own.certificate_thumbprint()
     }
 
+    // The signing key's canonical SPKI, already matched against the leaf by
+    // `keys_match`, identifies key material independently of certificate names,
+    // serials and validity. An unavailable public key never proves separation.
+    fn public_key_digest(&self) -> Result<Sha256Digest, IdentityError> {
+        let public = self
+            .certified_key
+            .key
+            .public_key()
+            .ok_or(IdentityError::IdentitySeparation)?;
+        Ok(tatarus_crypto::sha256(public.as_ref()))
+    }
+
     /// When this workload's own certificate becomes valid.
     #[must_use]
     pub fn not_before(&self) -> UnixMillis {
@@ -631,6 +647,17 @@ impl fmt::Debug for WorkloadIdentity {
     }
 }
 
+#[derive(Clone, Copy)]
+enum IdentityRole {
+    First,
+    Second,
+}
+
+struct Separation {
+    keys: Arc<Mutex<(Sha256Digest, Sha256Digest)>>,
+    role: IdentityRole,
+}
+
 /// Holds the current [`WorkloadIdentity`] and replaces it on reload.
 ///
 /// The TLS configurations built by this crate keep a reference to the source
@@ -641,6 +668,7 @@ pub struct IdentitySource {
     paths: Option<IdentityPaths>,
     clock: Arc<dyn Clock>,
     pin: Option<SpiffeId>,
+    separation: Option<Separation>,
     withdrawn: AtomicBool,
     workload_task: OnceLock<AbortHandle>,
 }
@@ -657,6 +685,7 @@ impl IdentitySource {
             paths: None,
             clock,
             pin: None,
+            separation: None,
             withdrawn: AtomicBool::new(false),
             workload_task: OnceLock::new(),
         })
@@ -692,6 +721,62 @@ impl IdentitySource {
         Self::load_files(paths, clock, true)
     }
 
+    /// Load two file-backed roles with distinct SPIFFE IDs and public keys in
+    /// one trust domain. Both SPIFFE IDs remain pinned across rotations.
+    ///
+    /// Every reload compares the replacement signing key against the other
+    /// installed role and publishes it under one shared lock, including
+    /// simultaneous automatic and explicit reloads. Certificate reissuance
+    /// with another name does not make the same key distinct. This protects
+    /// installed generations; it does not retain historical key roles across
+    /// rotation or restart. Operators must issue fresh keys and protect custody.
+    ///
+    /// # Errors
+    /// Refuses invalid or unusable files, the same workload or key, different
+    /// trust domains, or a key whose public material cannot be compared.
+    pub fn from_files_separated(
+        first_paths: IdentityPaths,
+        second_paths: IdentityPaths,
+        clock: Arc<dyn Clock>,
+    ) -> Result<(Arc<Self>, Arc<Self>), IdentityError> {
+        let first = WorkloadIdentity::from_files(&first_paths)?;
+        let second = WorkloadIdentity::from_files(&second_paths)?;
+        for identity in [&first, &second] {
+            ensure_not_expired(identity, clock.as_ref())?;
+            ensure_started(identity, clock.as_ref())?;
+        }
+        let keys = (first.public_key_digest()?, second.public_key_digest()?);
+        if first.spiffe_id() == second.spiffe_id()
+            || first.spiffe_id().trust_domain() != second.spiffe_id().trust_domain()
+            || keys.0 == keys.1
+        {
+            return Err(IdentityError::IdentitySeparation);
+        }
+        let keys = Arc::new(Mutex::new(keys));
+        Ok((
+            Self::file_source(
+                first_paths,
+                first,
+                clock.clone(),
+                true,
+                Some(Separation {
+                    keys: keys.clone(),
+                    role: IdentityRole::First,
+                }),
+            ),
+            Self::file_source(
+                second_paths,
+                second,
+                clock,
+                true,
+                Some(Separation {
+                    keys,
+                    role: IdentityRole::Second,
+                }),
+            ),
+        ))
+    }
+
     fn load_files(
         paths: IdentityPaths,
         clock: Arc<dyn Clock>,
@@ -699,21 +784,30 @@ impl IdentitySource {
     ) -> Result<Arc<Self>, IdentityError> {
         let identity = WorkloadIdentity::from_files(&paths)?;
         ensure_not_expired(&identity, clock.as_ref())?;
-        let pin = if pin_current {
+        if pin_current {
             ensure_started(&identity, clock.as_ref())?;
-            Some(identity.spiffe_id().clone())
-        } else {
-            None
-        };
+        }
+        Ok(Self::file_source(paths, identity, clock, pin_current, None))
+    }
+
+    fn file_source(
+        paths: IdentityPaths,
+        identity: WorkloadIdentity,
+        clock: Arc<dyn Clock>,
+        pin_current: bool,
+        separation: Option<Separation>,
+    ) -> Arc<Self> {
+        let pin = pin_current.then(|| identity.spiffe_id().clone());
         let (current, _) = watch::channel(Arc::new(identity));
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             current,
             paths: Some(paths),
             clock,
             pin,
+            separation,
             withdrawn: AtomicBool::new(false),
             workload_task: OnceLock::new(),
-        }))
+        })
     }
 
     /// Obtain an X.509-SVID from a mounted SPIFFE Unix socket before serving,
@@ -779,8 +873,42 @@ impl IdentitySource {
         if self.current().pod_uid() != identity.pod_uid() {
             return Err(IdentityError::PodUidChanged);
         }
-        self.current.send_replace(Arc::new(identity));
+        self.publish(Arc::new(identity))?;
         self.withdrawn.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn publish(&self, identity: Arc<WorkloadIdentity>) -> Result<(), IdentityError> {
+        if self
+            .pin
+            .as_ref()
+            .is_some_and(|pin| identity.spiffe_id() != pin)
+        {
+            return Err(IdentityError::SpiffeIdChanged);
+        }
+        if let Some(separation) = &self.separation {
+            let key = identity.public_key_digest()?;
+            let mut keys = separation
+                .keys
+                .lock()
+                .map_err(|_| IdentityError::IdentitySeparation)?;
+            let other = match separation.role {
+                IdentityRole::First => keys.1,
+                IdentityRole::Second => keys.0,
+            };
+            if other == key {
+                return Err(IdentityError::IdentitySeparation);
+            }
+            // The comparison, guard update and installed generation form one
+            // critical section shared by both roles. Poisoning fails closed.
+            match separation.role {
+                IdentityRole::First => keys.0 = key,
+                IdentityRole::Second => keys.1 = key,
+            }
+            self.current.send_replace(identity);
+        } else {
+            self.current.send_replace(identity);
+        }
         Ok(())
     }
 
@@ -880,13 +1008,13 @@ impl IdentitySource {
         ensure_not_expired(&identity, self.clock.as_ref())?;
         ensure_started(&identity, self.clock.as_ref())?;
         let identity = Arc::new(identity);
+        self.publish(identity.clone())?;
         tracing::info!(
             spiffe_id = %identity.spiffe_id(),
             certificate_thumbprint = %identity.certificate_thumbprint(),
             not_after = identity.not_after().as_millis(),
             "workload identity replaced"
         );
-        self.current.send_replace(identity);
         Ok(())
     }
 
@@ -1116,6 +1244,10 @@ fn read_bounded(path: &Path, part: IdentityPart) -> Result<Zeroizing<Vec<u8>>, I
 const fn owner_may_control(owner: u32, effective: u32) -> bool {
     owner == effective || owner == 0
 }
+
+#[cfg(test)]
+#[path = "identity_separation_tests.rs"]
+mod separation_tests;
 
 #[cfg(test)]
 mod tests {

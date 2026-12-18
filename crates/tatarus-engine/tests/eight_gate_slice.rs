@@ -39,6 +39,30 @@ use tatarus_schema::{CompiledSchema, Limits as SchemaLimits, compile, policy_typ
 const NOW: UnixMillis = UnixMillis(1_800_000_000_000);
 const GATE3: Reservation = Reservation(7);
 
+/// Observable production port calls and adapter handoffs, not a list of the
+/// specification's gates. Gate 4/5 execute inside Engine; Gate 6 is not in this slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservedStep {
+    VerifyToken,
+    Revocation,
+    Admit,
+    RouteRules,
+    Engine,
+    Advisor,
+    DispatchRevocation,
+    Dispatch,
+    RecordResponse,
+    DeliverResponse,
+}
+
+const THROUGH_ENGINE: [ObservedStep; 5] = [
+    ObservedStep::VerifyToken,
+    ObservedStep::Revocation,
+    ObservedStep::Admit,
+    ObservedStep::RouteRules,
+    ObservedStep::Engine,
+];
+
 fn schema() -> CompiledSchema {
     let raw = br#"{
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -233,21 +257,38 @@ struct Slice<'a> {
     listed_at_dispatch: bool,
     token_unavailable: bool,
     outcome: Option<RecordedOutcome>,
+    steps: Vec<ObservedStep>,
 }
 
-struct FailingAdvisor;
+impl Slice<'_> {
+    fn assert_engine_path(&self, after_engine: &[ObservedStep]) {
+        let expected: Vec<_> = THROUGH_ENGINE.iter().chain(after_engine).copied().collect();
+        assert_eq!(self.steps, expected);
+    }
+}
 
-impl PolicyAdvisorPort for FailingAdvisor {
+struct ObservingAdvisor<'a> {
+    steps: &'a mut Vec<ObservedStep>,
+    malformed: bool,
+}
+
+impl PolicyAdvisorPort for ObservingAdvisor<'_> {
     fn consult(
         &mut self,
         _: &DecisionInput,
     ) -> Result<tatarus_engine::AdvisorVerdict, AdvisorFailure> {
-        Err(AdvisorFailure::Malformed)
+        self.steps.push(ObservedStep::Advisor);
+        if self.malformed {
+            Err(AdvisorFailure::Malformed)
+        } else {
+            Ok(tatarus_engine::AdvisorVerdict::NoObjection)
+        }
     }
 }
 
 impl Ports<EngineAllowed> for Slice<'_> {
     fn verify_token(&mut self, _: &Call<'_>) -> Port<TokenAnswer> {
+        self.steps.push(ObservedStep::VerifyToken);
         if let Some(ans) = &self.token_answer {
             return ans.clone();
         }
@@ -264,6 +305,7 @@ impl Ports<EngineAllowed> for Slice<'_> {
     }
 
     fn revocation(&mut self, _: &Call<'_>, _: Option<&TokenFacts>) -> Port<RevocationView> {
+        self.steps.push(ObservedStep::Revocation);
         if let Some(view) = &self.revocation_view {
             return *view;
         }
@@ -275,6 +317,7 @@ impl Ports<EngineAllowed> for Slice<'_> {
     }
 
     fn admit(&mut self, _: &Call<'_>, _: Option<&TokenFacts>) -> Port<AdmissionAnswer> {
+        self.steps.push(ObservedStep::Admit);
         if let Some(ans) = &self.admission_answer {
             return *ans;
         }
@@ -282,6 +325,7 @@ impl Ports<EngineAllowed> for Slice<'_> {
     }
 
     fn route_rules(&mut self, _: &Call<'_>) -> Port<RouteRules> {
+        self.steps.push(ObservedStep::RouteRules);
         if let Some(ans) = &self.route_answer {
             return *ans;
         }
@@ -293,6 +337,7 @@ impl Ports<EngineAllowed> for Slice<'_> {
         _: &Call<'_>,
         admitted: &tatarus_pep::Admitted<'_>,
     ) -> Port<EngineReply<EngineAllowed>> {
+        self.steps.push(ObservedStep::Engine);
         let tag = EchoedTag::from_wire(admitted.tag().wire());
         let malformed = self.malformed_advisor;
         self.engine.set_advisor(self.consult_advisor);
@@ -306,12 +351,11 @@ impl Ports<EngineAllowed> for Slice<'_> {
                 &self.zone_key,
                 self.consult_advisor,
             );
-            let output = if malformed {
-                self.engine
-                    .evaluate_call(&request, &mut FailingAdvisor, NOW)
-            } else {
-                self.engine.evaluate_call(&request, &mut NoOpAdvisor, NOW)
+            let mut advisor = ObservingAdvisor {
+                steps: &mut self.steps,
+                malformed,
             };
+            let output = self.engine.evaluate_call(&request, &mut advisor, NOW);
             let outcome = output.record.outcome;
             assert!(
                 !matches!(output.decision, EngineDecision::Hold { ticket: None, .. }),
@@ -330,6 +374,7 @@ impl Ports<EngineAllowed> for Slice<'_> {
         _: &OperationId,
         _: &Target,
     ) -> Port<RevocationView> {
+        self.steps.push(ObservedStep::DispatchRevocation);
         if let Some(view) = &self.dispatch_revocation {
             return *view;
         }
@@ -359,6 +404,7 @@ fn drive_call(call: &Call<'_>, slice: &mut Slice<'_>, expect: Expect) {
                 panic!("forwarded, expected a refusal or a pause");
             };
             let (allowed, dispatched) = forward.dispatch();
+            slice.steps.push(ObservedStep::Dispatch);
             assert_eq!(allowed.payload(), slice.arguments);
             assert_eq!(allowed.audience(), &authority::audience());
             assert_eq!(
@@ -377,9 +423,11 @@ fn drive_call(call: &Call<'_>, slice: &mut Slice<'_>, expect: Expect) {
                 operation: answered.operation().clone(),
                 answer: ResponseAnswer::Release("refund accepted"),
             };
+            slice.steps.push(ObservedStep::RecordResponse);
             match answered.record(Ok(reply)) {
                 Completion::Deliver(delivery) => {
                     assert_eq!(delivery.into_response(), "refund accepted");
+                    slice.steps.push(ObservedStep::DeliverResponse);
                 }
                 Completion::Withhold(mut refused) => {
                     assert!(refused.take_debt().is_some());
@@ -451,27 +499,41 @@ fn slice<'a>(schema: &'a CompiledSchema, arguments: &'a [u8]) -> Slice<'a> {
         listed_at_dispatch: false,
         token_unavailable: false,
         outcome: None,
+        steps: Vec::new(),
     }
 }
 
+/// INV-006: a real Engine allow reaches the dispatch freshness check before
+/// payload handoff, and the response is released only after recording.
 #[test]
-fn a_small_refund_is_forwarded_and_the_response_is_released() {
+fn inv_006_stage_ordering() {
     let schema = schema();
     let mut slice = slice(&schema, br#"{"amount_usd": 250.50}"#);
+    slice.consult_advisor = true;
     drive(&mut slice, Expect::Delivered);
+    slice.assert_engine_path(&[
+        ObservedStep::Advisor,
+        ObservedStep::DispatchRevocation,
+        ObservedStep::Dispatch,
+        ObservedStep::RecordResponse,
+        ObservedStep::DeliverResponse,
+    ]);
 }
 
 #[test]
 fn a_large_refund_pauses_for_approval() {
     let schema = schema();
     let mut slice = slice(&schema, br#"{"amount_usd": 2500.00}"#);
+    slice.consult_advisor = true;
     drive(&mut slice, Expect::Paused);
+    slice.assert_engine_path(&[ObservedStep::Advisor]);
 }
 
 #[test]
 fn the_platform_floor_denies_above_the_ceiling() {
     let schema = schema();
     let mut slice = slice(&schema, br#"{"amount_usd": 20000.00}"#);
+    slice.consult_advisor = true;
     drive(
         &mut slice,
         Expect::Refused {
@@ -480,12 +542,14 @@ fn the_platform_floor_denies_above_the_ceiling() {
         },
     );
     assert_eq!(slice.outcome, Some(RecordedOutcome::Deny));
+    slice.assert_engine_path(&[]);
 }
 
 #[test]
 fn arguments_that_are_not_json_are_denied_before_policy() {
     let schema = schema();
     let mut slice = slice(&schema, br"not-json");
+    slice.consult_advisor = true;
     drive(
         &mut slice,
         Expect::Refused {
@@ -494,6 +558,7 @@ fn arguments_that_are_not_json_are_denied_before_policy() {
         },
     );
     assert_eq!(slice.outcome, Some(RecordedOutcome::Deny));
+    slice.assert_engine_path(&[]);
 }
 
 #[test]
@@ -510,6 +575,7 @@ fn a_malformed_advisor_reply_is_a_policy_error() {
         },
     );
     assert_eq!(slice.outcome, Some(RecordedOutcome::Deny));
+    slice.assert_engine_path(&[ObservedStep::Advisor]);
 }
 
 #[test]
@@ -525,6 +591,7 @@ fn revocation_after_an_allow_stops_dispatch() {
         },
     );
     assert_eq!(slice.outcome, Some(RecordedOutcome::Allow));
+    slice.assert_engine_path(&[ObservedStep::DispatchRevocation]);
     let key = tatarus_engine::BudgetKey {
         tenant_id: "tenant-a".to_owned(),
         subject: Subject::parse("usr_0000000000000001").unwrap(),
@@ -546,6 +613,7 @@ fn an_unavailable_token_verifier_never_asks_the_engine() {
         },
     );
     assert!(slice.outcome.is_none(), "the engine must not run");
+    assert_eq!(slice.steps, [ObservedStep::VerifyToken]);
 }
 
 #[test]
@@ -620,6 +688,10 @@ fn rejecting_adapters_at_gates_1_to_3_and_stale_dispatch_revocation_fail_closed(
         },
     );
     assert!(s1.outcome.is_none());
+    assert!(
+        s1.steps.is_empty(),
+        "authentication must precede every port"
+    );
 
     // Gate 2a: Invalid delegation token.
     let mut s2 = slice(&schema, br#"{"amount_usd": 50.00}"#);
@@ -632,6 +704,7 @@ fn rejecting_adapters_at_gates_1_to_3_and_stale_dispatch_revocation_fail_closed(
         },
     );
     assert!(s2.outcome.is_none());
+    assert_eq!(s2.steps, [ObservedStep::VerifyToken]);
 
     // Gate 2b: Revoked at initial revocation check.
     let mut s2_rev = slice(&schema, br#"{"amount_usd": 50.00}"#);
@@ -648,6 +721,10 @@ fn rejecting_adapters_at_gates_1_to_3_and_stale_dispatch_revocation_fail_closed(
         },
     );
     assert!(s2_rev.outcome.is_none());
+    assert_eq!(
+        s2_rev.steps,
+        [ObservedStep::VerifyToken, ObservedStep::Revocation]
+    );
 
     // Gate 3a: Admission rate limit.
     let mut s3_rate = slice(&schema, br#"{"amount_usd": 50.00}"#);
@@ -662,6 +739,14 @@ fn rejecting_adapters_at_gates_1_to_3_and_stale_dispatch_revocation_fail_closed(
         },
     );
     assert!(s3_rate.outcome.is_none());
+    assert_eq!(
+        s3_rate.steps,
+        [
+            ObservedStep::VerifyToken,
+            ObservedStep::Revocation,
+            ObservedStep::Admit
+        ]
+    );
 
     // Gate 3b: Route rules failure releases Gate 3 reservation and never invokes Engine.
     let mut s3_route = slice(&schema, br#"{"amount_usd": 50.00}"#);
@@ -674,6 +759,15 @@ fn rejecting_adapters_at_gates_1_to_3_and_stale_dispatch_revocation_fail_closed(
         },
     );
     assert!(s3_route.outcome.is_none());
+    assert_eq!(
+        s3_route.steps,
+        [
+            ObservedStep::VerifyToken,
+            ObservedStep::Revocation,
+            ObservedStep::Admit,
+            ObservedStep::RouteRules,
+        ]
+    );
 
     // Gate 7: Stale second revocation read at dispatch blocks high-impact financial tool
     // AND releases Engine's Gate 5 reservation via `close_operation` (`L-151-1`, `AG-AUD-013`).
@@ -687,6 +781,7 @@ fn rejecting_adapters_at_gates_1_to_3_and_stale_dispatch_revocation_fail_closed(
         },
     );
     assert_eq!(s7_stale.outcome, Some(RecordedOutcome::Allow));
+    s7_stale.assert_engine_path(&[ObservedStep::DispatchRevocation]);
     let key = tatarus_engine::BudgetKey {
         tenant_id: "tenant-a".to_owned(),
         subject: Subject::parse("usr_0000000000000001").unwrap(),

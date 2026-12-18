@@ -1,0 +1,140 @@
+{{- $services := list (dict "name" "tokend" "port" 8443 "image" .Values.images.tokend "secret" .Values.tokend.existingSecret "resources" .Values.tokend.resources) (dict "name" "revocation" "port" 7100 "image" .Values.images.ctl "secret" .Values.revocation.existingSecret "resources" .Values.revocation.resources) -}}
+{{- range .Values.wal.replicas }}{{- $services = append $services (dict "name" .name "port" 7000 "image" $.Values.images.wald "secret" .existingSecret "resources" $.Values.wal.resources) }}{{- end -}}
+{{- range $service := $services }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "tg.name" $ }}-{{ $service.name }}
+  labels:
+    {{- include "tg.labels" $ | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "tg.selector" (dict "root" $ "component" $service.name) | nindent 4 }}
+  ports:
+    - {name: service, port: {{ $service.port }}, targetPort: service, protocol: TCP}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "tg.name" $ }}-{{ $service.name }}
+  labels:
+    {{- include "tg.labels" $ | nindent 4 }}
+spec:
+  serviceName: {{ include "tg.name" $ }}-{{ $service.name }}
+  replicas: {{ ternary 0 1 $.Values.suspend }}
+  selector:
+    matchLabels:
+      {{- include "tg.selector" (dict "root" $ "component" $service.name) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "tg.selector" (dict "root" $ "component" $service.name) | nindent 8 }}
+    spec:
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      serviceAccountName: {{ include "tg.name" $ }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ $.Values.terminationGracePeriodSeconds }}
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "tg.podSecurity" $ | nindent 8 }}
+      initContainers:
+        - name: prepare-private-files
+          image: {{ include "tg.image" $.Values.images.init | quote }}
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              {{- include "tg.copy" $ | nindent 14 }}
+              mkdir -p /data/{{ $service.name }}/state
+              chmod 0700 /data/{{ $service.name }} /data/{{ $service.name }}/state
+              {{- if eq $service.name "tokend" }}
+              mkdir -p /private/config/key-store
+              chmod 0700 /private/config/key-store
+              for path in /key-source/*; do
+                test -f "$path"
+                cp -L -- "$path" "/private/config/key-store/${path##*/}"
+              done
+              chmod {{ include "tg.fileMode" . }} /private/config/key-store/*
+              {{- else if eq $service.name "revocation" }}
+              mkdir -p /data/revocation/operator
+              chmod 0700 /data/revocation/operator
+              {{- else }}
+              mkdir -p /data/{{ $service.name }}/log
+              chmod 0700 /data/{{ $service.name }}/log
+              {{- end }}
+          securityContext:
+            {{- include "tg.security" $ | nindent 12 }}
+          resources:
+            {{- include "tg.initResources" $ | nindent 12 }}
+          volumeMounts:
+            - {name: source, mountPath: /source, readOnly: true}
+            - {name: private, mountPath: /private}
+            - {name: data, mountPath: /data}
+            {{- if eq $service.name "tokend" }}
+            - {name: key-source, mountPath: /key-source, readOnly: true}
+            {{- end }}
+      containers:
+        - name: {{ $service.name }}
+          image: {{ include "tg.image" $service.image | quote }}
+          {{- if eq $service.name "revocation" }}
+          command: [/usr/local/bin/tatarusctl]
+          args:
+            - serve
+            - --dir
+            - /var/lib/tatarusgate/revocation/operator
+            - --journal
+            - /var/lib/tatarusgate/revocation/journal.jsonl
+            - --cluster
+            - {{ $.Values.trust.cluster | quote }}
+            - --key
+            - /etc/tatarusgate/revocation/entry.key
+            - --freshness-key
+            - /etc/tatarusgate/revocation/freshness.key
+            - --network-config
+            - /etc/tatarusgate/revocation/config.json
+          {{- else }}
+          command: [/usr/local/bin/{{ ternary "tatarus-tokend" "tatarus-wald" (eq $service.name "tokend") }}]
+          args: [serve, --config, /etc/tatarusgate/{{ $service.name }}/config.json]
+          {{- end }}
+          ports:
+            - {name: service, containerPort: {{ $service.port }}, protocol: TCP}
+          {{- include "tg.probe" $ | nindent 10 }}
+          securityContext:
+            {{- include "tg.security" $ | nindent 12 }}
+          resources: {{ toYaml $service.resources | nindent 12 }}
+          volumeMounts:
+            - {name: private, mountPath: /etc/tatarusgate/{{ $service.name }}, subPath: config, readOnly: true}
+            - {name: data, mountPath: /var/lib/tatarusgate}
+      volumes:
+        - name: source
+          secret:
+            secretName: {{ $service.secret | quote }}
+            defaultMode: {{ include "tg.fileMode" . }}
+            items:
+              {{- $keys := list "config.json" "certificate-chain.pem" "private-key.pem" "trust-bundle.pem" "trust-roots.json" }}
+              {{- if eq $service.name "tokend" }}
+              {{- $keys = concat $keys (list "entry-catalog.dsse" "node.key" "node-chain.json" "revocation-entry.pub" "revocation-freshness.pub") }}
+              {{- else if eq $service.name "revocation" }}
+              {{- $keys = concat $keys (list "reader-policy.dsse" "entry.key" "freshness.key") }}
+              {{- else }}
+              {{- $keys = append $keys "access.dsse" }}
+              {{- end }}
+              {{- range $keys }}
+              - {key: {{ . }}, path: {{ . }}}
+              {{- end }}
+        - {name: private, emptyDir: {medium: Memory, sizeLimit: 8Mi}}
+        - name: data
+          persistentVolumeClaim: {claimName: {{ include "tg.name" $ }}-{{ $service.name }}}
+        {{- if eq $service.name "tokend" }}
+        - name: key-source
+          secret:
+            secretName: {{ $.Values.tokend.keyStoreSecret | quote }}
+            defaultMode: {{ include "tg.fileMode" . }}
+        {{- end }}
+{{- end }}

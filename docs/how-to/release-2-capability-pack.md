@@ -27,8 +27,11 @@ access and renewal of a token issued before payment protection was enabled.
   failed or skipped case, changed executable or wrong ancestry prevents
   publication. A previous report is never replaced. Record a failed run
   separately and retry with a fresh output path. Every ignored functional
-  case in the compiled Rust harnesses must be classified and executed. A new
-  or missing ignored case fails the run.
+  case in the compiled Rust harnesses must be classified. The registered
+  external cases and release measurements in the manifest are executed here.
+  `isolated_envoy_qualification` is classified and run by the isolated
+  network-namespace workflow, not by this pack. A new or missing ignored
+  case fails the run.
 
 ## Run the external cases
 
@@ -79,7 +82,11 @@ Envoy wire cases, concurrent listener discovery, the signed read, annotation,
 outage and post-commit outcome recovery, grpc-go
 interoperability, the relay read and mint outage, a network-isolated Docker
 workspace read, ten live taint checks and the token service nonce restart
-and session-loss check. Six of the live taint checks cover [protected recordings](protected-recordings.md).
+and session-loss check. The connector fixture runs the staged client and
+service in separate containers with a read before and after a store restart.
+The Envoy loopback fixture checks paired reads and inventory failures. These
+local samples cannot establish deployed latency. Six of the live taint checks
+cover [protected recordings](protected-recordings.md).
 They exercise separate conversion and release decisions, durable MNPI taint
 on withheld results, and refusal of late, mismatched or unacknowledged results.
 Compare the commit, parents, OS, kernel, target and executable hashes against the

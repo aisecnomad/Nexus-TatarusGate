@@ -27,17 +27,17 @@ CREATE TABLE tatarus_memory.tombstone (
 CREATE INDEX memory_tombstone_lookup ON tatarus_memory.tombstone (partition_address, entry_address);
 
 CREATE FUNCTION tatarus_memory.lock_subject(p_tenant text, p_subject text) RETURNS void
-LANGUAGE sql SET search_path = pg_catalog AS $$
+LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
     SELECT pg_advisory_xact_lock(hashtextextended('tatarus-memory/subject:' || p_tenant || ':' || p_subject, 0))
 $$;
 
 CREATE FUNCTION tatarus_memory.lock_partition(p_partition bytea) RETURNS void
-LANGUAGE sql SET search_path = pg_catalog AS $$
+LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
     SELECT pg_advisory_xact_lock(hashtextextended('tatarus-memory/partition:' || encode(p_partition, 'hex'), 0))
 $$;
 
 CREATE FUNCTION tatarus_memory.set_legal_hold(p_tenant text, p_subject text, p_active boolean) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     PERFORM tatarus_memory.lock_subject(p_tenant, p_subject);
     INSERT INTO tatarus_memory.legal_hold (tenant, subject, active) VALUES (p_tenant, p_subject, p_active)
@@ -46,7 +46,7 @@ END;
 $$;
 
 CREATE FUNCTION tatarus_memory.put(p_address bytea, p_partition bytea, p_key_id text, p_ciphertext bytea) RETURNS integer
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     inserted integer;
 BEGIN

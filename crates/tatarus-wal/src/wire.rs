@@ -4,6 +4,16 @@
 //! the strict parser of `tatarus-canon` into a type that denies unknown
 //! members (Architecture specification, record 0015). Nothing in a message
 //! names who is calling: the replica takes that from the TLS session.
+//!
+//! # Rolling upgrade
+//!
+//! [`AppendAck`] and [`HealthReport`] require `access_version` and
+//! `access_digest`, and every message denies unknown fields. Upgrade the
+//! replicas before the writers. A writer of this revision fails closed when
+//! a replica omits the fields. A replica of this revision adds them, and a
+//! writer from before this revision fails closed on the unknown fields.
+//! Drain writers, upgrade every replica, then upgrade the writers. There is
+//! no mixed-version window that keeps serving.
 
 use std::sync::Arc;
 
@@ -71,6 +81,10 @@ pub struct AppendAck {
     pub replica: SpiffeId,
     /// The position of the record on this replica's log.
     pub position: u64,
+    /// Version of the access document this replica is applying.
+    pub access_version: u64,
+    /// Digest of that access document's signed payload.
+    pub access_digest: Sha256Digest,
 }
 
 /// One record in a page read from a replica.
@@ -135,6 +149,10 @@ pub struct HealthReport {
     /// intent or an outcome of an operation from another instance than the
     /// one that dispatched it.
     pub conflicts_refused: u64,
+    /// Version of the access document this replica is applying.
+    pub access_version: u64,
+    /// Digest of that access document's signed payload.
+    pub access_digest: Sha256Digest,
 }
 
 /// A successful answer: `200` with the canonical JSON of `body`.

@@ -65,11 +65,12 @@ async fn run(args: Args) -> Result<()> {
             // The handlers are installed before anything is opened. A replica that could not
             // be stopped cleanly does not start, and a signal that arrives while the log is
             // being read is not lost.
-            let (mut term, mut int) = match (
+            let (mut term, mut int, mut hangup) = match (
                 signal(SignalKind::terminate()),
                 signal(SignalKind::interrupt()),
+                signal(SignalKind::hangup()),
             ) {
-                (Ok(term), Ok(int)) => (term, int),
+                (Ok(term), Ok(int), Ok(hangup)) => (term, int, hangup),
                 _ => bail!("cannot install signal handlers"),
             };
             // A start can take seconds: the Workload API may not answer at once, and the
@@ -105,11 +106,26 @@ async fn run(args: Args) -> Result<()> {
                 records = opened.log.records,
                 "receipt WAL replica listening"
             );
+            let reloader = running.access_reloader();
             let report = running
                 .run(async {
-                    tokio::select! {
-                        _ = term.recv() => {}
-                        _ = int.recv() => {}
+                    loop {
+                        tokio::select! {
+                            _ = term.recv() => break,
+                            _ = int.recv() => break,
+                            _ = hangup.recv() => {
+                                match reloader.reload() {
+                                    Ok(version) => tracing::info!(
+                                        access_version = version,
+                                        "access document reloaded"
+                                    ),
+                                    Err(error) => tracing::error!(
+                                        %error,
+                                        "access document not reloaded; the loaded grants stay in use"
+                                    ),
+                                }
+                            }
+                        }
                     }
                 })
                 .await;

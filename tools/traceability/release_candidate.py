@@ -12,12 +12,13 @@ from tempfile import TemporaryDirectory
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
 import acceptance  # noqa: E402
+import check_main_ruleset  # noqa: E402
 import qualify_1a  # noqa: E402
 import release_gate  # noqa: E402
 import release_rebuild as rebuild  # noqa: E402
 
 BUILD = "binary-rebuild-v1@tatarusgate"
-REVIEW = "candidate-review-v1@tatarusgate"
+REVIEW = "candidate-review-v2@tatarusgate"
 BINARIES = (
     "tatarus-connector", "tatarus-extproc-server", "tatarus-tokend", "tatarus-wald", "tatarusctl",
 )
@@ -61,19 +62,41 @@ def verify_role(role: str, trusted: Path, proofs: Path, record: bytes, namespace
             raise ValueError(f"{role} signature check failed") from error
 
 
-def review_record(build: dict, dashboard: dict, deployment: Path, environment: str, proofs: Path) -> bytes:
+def main_ruleset_digest(trust: Path) -> str:
+    """Validate and hash one copy of the independently provisioned GitHub export."""
+    with TemporaryDirectory() as tmp:
+        snapshot = Path(tmp) / "main-ruleset.json"
+        rebuild.snapshot(trust / snapshot.name, snapshot, 1 << 20)
+        data = snapshot.read_bytes()
+    check_main_ruleset.check_export(data.decode("utf-8"))
+    return hashlib.sha256(data).hexdigest()
+
+
+def review_record(build: dict, dashboard: dict, deployment: Path, environment: str,
+                  proofs: Path, trust: Path) -> bytes:
     candidate = {
         "commit": build["commit"],
         "deployment_sha256": digest(deployment, 32 << 20),
         "environment": environment,
     }
     claims = acceptance.release_observations(dashboard, candidate)
+    # Resolve the reviewed commit, even in a clone checked out at a different
+    # revision. The optional register pin is never a source of Git identity.
+    tree_pin = {}
+    if "tree" in dashboard:
+        tree = rebuild.run(
+            "candidate tree", "git", "rev-parse", "--verify", f"{build['commit']}^{{tree}}"
+        ).decode("ascii").rstrip("\n")
+        if not release_gate.SHA1_RE.fullmatch(tree) or dashboard["tree"] != tree:
+            raise ValueError("candidate tree differs from the selected commit")
+        tree_pin["tree"] = tree
+    ruleset = main_ruleset_digest(trust)
     # A stable reference can still serve different bytes after review. Sign
     # the exact report or signed evidence index for each claim as well.
     reports = qualify_1a.collect(proofs, candidate, claims)["reports_sha256"]
     return encode({
-        "schema": REVIEW, "build": build, "candidate": candidate,
-        "claims": claims, "reports_sha256": reports,
+        "schema": REVIEW, "build": build, "candidate": candidate, **tree_pin,
+        "claims": claims, "reports_sha256": reports, "main_ruleset_sha256": ruleset,
     })
 
 
@@ -81,7 +104,8 @@ def check(args: argparse.Namespace) -> bytes:
     build = inventory(args.binaries, args.tag, args.commit)
     if args.action == "inventory":
         return encode(build)
-    reviewer_input = review_record(build, acceptance.load(), args.deployment, args.environment, args.proofs)
+    reviewer_input = review_record(build, acceptance.load(), args.deployment, args.environment,
+                                   args.proofs, args.trust)
     builder = verify_role("builder", args.trust, args.proofs, encode(build), BUILD)
     if args.action == "review":
         return reviewer_input

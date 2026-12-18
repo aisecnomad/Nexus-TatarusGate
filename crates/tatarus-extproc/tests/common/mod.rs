@@ -468,6 +468,8 @@ impl Transport for Replicas {
                         replica: replica_id(slot),
                         digest,
                         position: 1,
+                        access_version: 1,
+                        access_digest: tatarus_core::Sha256Digest::from_bytes([9; 32]),
                     })
                 }
                 Mode::Refuse => Err(TransportError::Refused(

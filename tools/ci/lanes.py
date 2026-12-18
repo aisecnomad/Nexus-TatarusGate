@@ -17,6 +17,8 @@ from pathlib import Path
 LANES = {
     # Rust: a root manifest, package or workspace (items B and D of the ledger).
     "cargo": ["Cargo.toml"],
+    # Sanitizer-instrumented parser smoke tests in the separate fuzz workspace.
+    "fuzz": ["fuzz/Cargo.toml"],
     # Go control plane module (ADR-0001 / amended D6).
     "controller": ["controller/go.mod"],
     # Python reference gateway, the differential oracle (PR 2).

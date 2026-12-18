@@ -27,7 +27,7 @@ Each claim has one of three states.
 | State | Meaning |
 |---|---|
 | Shown on the path | The falsifying test ran against a deployment of the path above and did not falsify the claim. The run, its revision and its conditions are recorded. |
-| Shown in a library | A test in this repository shows the property for a library called in-process. No deployment has been tested, so this is not evidence about the path. |
+| Shown in a library | An in-process test shows the property for a library. The complete deployment path still needs qualification. |
 | Not met | The code does not have the property today. The claim is listed so that the gap is visible. |
 
 **Progress is the number of claims shown on the path. Today that number is 0 of 10.**
@@ -35,15 +35,32 @@ The [acceptance matrix](traceability/acceptance.json) has no deployment candidat
 results. [Check the measured observations](how-to/qualify-release-1a.md) before
 [registering a run](traceability/acceptance.md).
 
+The [three engineering builds](deployment.md) each require their own image digests,
+chart and observations. The [Debian 13 comparison](engineering-results/fb040fe.md)
+covers only the single-image build at `fb040fe`. The [per-service rehearsal](how-to/install-pre-release-1a.md)
+checks connector replacement with retained storage. The [commissioned chart](../deploy/helm/commissioned-tatarusgate/README.md)
+uses a separate Envoy client identity for the connector and the processor's token
+exchange. Its [disposable read exercise](../deploy/rehearsal/commission/README.md)
+uses test identities. The [engineering results](how-to/pre-release-1a-claims.md)
+record the limits of those observations. None qualifies a deployed write.
+
 The [stock Envoy pilot](how-to/qualify-the-read-pilot.md) exercises the processing server, Engine,
 Token Service and first-party connector over loopback. The default route reads a record. With a
 verified task grant, three-party annotation, agent proof and separate approval the embedded
 processor can add a note that an operator can retract. The
 [wire workflow](../.github/workflows/envoy-wire-server.yml) explicitly selects the tests that need
-the pinned Envoy binary. They use test identities and local WAL replicas with in-process transport.
-The read uses an in-memory backend. The approved write reopens a disk-backed store and checks
-the original commit and its single note. The service binary startup and Unix socket tests run separately. These checks leave
-deployment isolation, recovery and independent reconciliation open.
+the pinned Envoy binary. They use test identities, local WAL replicas with in-process transport and
+a file-backed store on a peer-checked Unix socket. The write pilot reopens the store to verify the
+original commit, the single note and the subsequent retraction. The
+[Docker pilot](getting-started.md#isolated-docker-pilot) runs inside one container.
+The separate [namespace experiment](traceability/envoy-isolated/README.md) at `f910b7d`
+used three network namespaces on one host. Envoy and the connector shared a namespace
+and the record handler ran in memory. Deployment isolation, full-route recovery and
+independent reconciliation remain open.
+
+The [local checks](how-to/check-engineering-claims.md)
+map each claim to named tests. The [revocation collector](how-to/collect-revocation-evidence.md)
+and [route recorder](how-to/measure-route-latency.md) require independently collected deployment inputs.
 
 ## The claims
 
@@ -58,8 +75,10 @@ dispatch the gateway authorised.
 - The [connector tests](../crates/tatarus-connector/tests/) cover audience and certificate checks
   (`connector_path.rs`, `mtls_path.rs`) and access to the backend through a peer-checked Unix
   socket (`uds_backend.rs`). The [loopback test](../crates/tatarus-extproc-server/tests/token_exchange/live.rs)
-  sends requests through stock Envoy to the connector with an in-memory backend. It cannot establish
-  isolation of the real backend from the workload and proxy in the target cluster.
+  sends requests through stock Envoy and the connector to the file-backed store. The test processes
+  share one user. A separate [container rehearsal](../tools/ci/engineering_backend.py)
+  uses distinct user IDs, checks the mounted volumes and verifies an authorized read after a
+  store restart. Neither run establishes the agent and proxy network boundaries of the target cluster.
 - State: **Not met.**
 
 ### RC-2. Policy decides, outside the model, and the floor cannot be weakened
@@ -104,8 +123,10 @@ widens it.
   such action is dispatched, or if a verdict turns a deny into an allow.
 - The [advisor interface](../crates/tatarus-engine/src/advisor.rs) can add a restriction or leave a
   decision unchanged. The [gateway](../crates/tatarus-extproc-server/src/deployment/ports.rs)
-  supplies unknown taint. A trusted host stages approved rules for the exact request with the
-  [gateway](../crates/tatarus-extproc-server/src/deployment/authority.rs). The standalone processor
+  supplies unknown taint. The reusable [trusted approval host](how-to/service-approval-ceremony.md#embed-the-trusted-processor-approval-host)
+  verifies a WebAuthn ceremony with durable authenticator counters and stages approved rules
+  for the exact request with the [gateway](../crates/tatarus-extproc-server/src/deployment/authority.rs).
+  The application supplies authenticated logins and independent notification. The standalone processor
   cannot stage approvals. A service that runs its own [approval ceremony](how-to/service-approval-ceremony.md)
   refuses imported tickets.
 - The [annotation grant](../crates/tatarus-token-service/src/annotation.rs) requires three distinct
@@ -135,7 +156,7 @@ made on.
   request against the Engine decision. The [transport](../crates/tatarus-pep/src/verdict.rs)
   consumes a single dispatch carrying the authorised bytes, audience, operation ID and decision
   versions. The [intent port](../crates/tatarus-extproc/src/intent.rs) releases the matching facts
-  for one exchange after WAL quorum. The [Token Service](../crates/tatarus-token-service/src/service.rs)
+  for one exchange after WAL quorum. The [Token Service](../crates/tatarus-token-service/src/service/exchange.rs)
   checks the signed intent and signs the operation for reads and writes.
 - The [connector](../crates/tatarus-connector/src/auth.rs) verifies the authenticated caller,
   destination, expiry, request digest and independently pinned versions. The optional
@@ -146,7 +167,8 @@ made on.
   check that the approved version, operation and approval are consumed together with the effect at
   the [resource](../crates/tatarus-connector/src/backend.rs). A mismatched task leaves the backend
   unchanged. A repeated call cannot add another note. A lost reply leaves an unknown outcome
-  until the matching resource commitment is confirmed. See the
+  until the matching resource commitment is confirmed. Reopening the fixture's durable
+  backend after a committed or ambiguous response preserves that commitment and one journal entry. See the
   [pilot limits](how-to/qualify-the-read-pilot.md#upgrade-and-recovery).
 - State: **Shown in a library.** The deployed route still needs the end-to-end comparison.
 
@@ -194,14 +216,18 @@ the record is written.
   and that neither the caller nor reconciliation is told about.
 - [Recorder tests](../crates/tatarus-dispatch-record/tests/dispatch_record.rs) cover high-impact
   calls and recovery of a missing outcome by retrying the signed record. The
-  [stock Envoy pilot](../crates/tatarus-extproc-server/tests/token_exchange.rs) covers a
-  low-impact read and a reversible annotation. It exercises loss of quorum before dispatch and
-  reopens local WAL stores to check acknowledged records. For the annotation it also verifies
-  the original commit and the exact note after reopening the backend store. High-impact calls are outside this pilot.
-- A [stock Envoy recovery test](../crates/tatarus-extproc-server/tests/token_exchange/approved.rs)
-  withholds WAL acknowledgement after a committed note. The caller receives the operation ID
-  and an unrecorded outcome signal. The test reopens the writer's journal and verifies the
-  identical signed outcome at quorum and the single effect in the reopened backend.
+  [stock Envoy pilot](../crates/tatarus-extproc-server/tests/token_exchange.rs)
+  exercises a low-impact read and a reversible annotation. The annotation requires approval,
+  so its intent uses the high-impact recording rules.
+  The gateway refuses to dispatch when either the grant or the intent lacks quorum. When the
+  replicas refuse the outcome after the note commits, the caller receives HTTP 200, a single
+  `x-tatarus-outcome-record` header set to `unrecorded` and the original operation ID in
+  `x-tatarus-operation`. The reopened backend retains the original commit
+  and a single note after a repeat request.
+- The [recovery check](../crates/tatarus-extproc-server/tests/token_exchange/approved/recovery.rs)
+  stops the gateway, finds an open intent and approval use, then reopens the local journal with
+  the original writer. Every reopened replica must contain the exact signed outcome that the
+  replicas first refused. A second recovery pass sends nothing.
 - The [backend replacement rehearsal](../deploy/rehearsal/README.md) exercises the record
   service on a retained volume. It checks the original note and commit before replaying the
   operation against the replacement. It covers the resource side of recovery in isolation.
@@ -248,11 +274,20 @@ or acts differently from what it reports, is not found by it.
   [Audit Ledger](../crates/tatarus-audit-ledger/src/reconcile_bridge.rs) exposes
   `reconcile_replica_union`. Its [tests](../crates/tatarus-audit-ledger/tests/reconciliation.rs)
   check the signing identity and pinned tool on execution receipts.
+- The [approved write rehearsal](../crates/tatarus-extproc-server/tests/token_exchange/approved/recovery.rs)
+  delivers the gateway's signed, spooled receipts to an in-memory Audit Ledger. After recovery
+  the ledger must reconcile cleanly against each reopened replica. The test then omits the
+  grant, intent, mint, approval use, outcome and receipt one at a time from copies of the
+  evidence. Each omission must produce a finding for the original operation.
 - For a pilot write, [resource recovery](../crates/tatarus-connector/README.md#approval-and-recovery-contract)
   looks up the original operation in the backend journal. The journal can confirm a committed
   effect even when the gateway recorded an unreadable reply. An absent match remains unresolved.
 - The [reconciliation procedure](how-to/reconcile-replicas.md) requires an independent checkpoint
-  store and an operator-scheduled scan. A local WAL recovery check cannot establish a complete join
+  store and an operator-scheduled scan. The packaged `tatarusctl reconcile-wal` command
+  reads the complete signed replica membership, joins supplied signed execution receipts,
+  and retains a signed checkpoint against an independent filesystem witness. Its file-backed
+  checkpoint key is evaluation custody; receipt production and scheduling remain deployment inputs.
+  A local WAL recovery check cannot establish a complete join
   with deployed receipts or confirm what changed at the backend.
 - State: **Shown in a library.**
 
@@ -267,7 +302,10 @@ under representative load, measured again with each dependency failing in turn.
   at 600 µs. The [engine benchmark](../crates/tatarus-engine/benches/engine_bench.rs) runs
   in process. [Component measurements](kernel/measurements.md#policy-evaluation) leave the
   [matched deployment runs](traceability/acceptance.md#performance-evidence) open.
-- State: **Not met.** No latency figure is claimed.
+- The [namespace experiment](traceability/envoy-isolated/README.md) used 12 samples per
+  arm and different start offsets. Its 20.603 ms p99 difference missed the 15% design
+  target in that experiment. The historical capture cannot satisfy matched replay.
+- State: **Not met.** No deployed latency figure is claimed.
 
 ## Changing this page
 

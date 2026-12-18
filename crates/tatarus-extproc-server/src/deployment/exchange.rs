@@ -18,14 +18,18 @@
 //! # Whose key the token is bound to
 //!
 //! The Token Service binds the token (`cnf`) to the certificate its caller
-//! presented: this server's. The backend accepts the token only from a
-//! connection that presents that same certificate, and that connection is
-//! Envoy's. So Envoy's upstream TLS and this server use one SVID, read from
-//! the same files. [`ExchangeSource::sender_key`] is that certificate's
-//! thumbprint as this server presents it now, and the request path refuses a
-//! credential bound to anything else. When the SVID rotates, a call whose
-//! exchange straddles the rotation is refused, not sent with a token the
-//! backend would refuse.
+//! presented. The backend accepts the token only from a connection that
+//! presents that same certificate, and that connection is Envoy's upstream
+//! TLS. [`ExchangeSource::sender_key`] is the thumbprint of the identity this
+//! exchange client presents now. The processing server passes its sender
+//! identity, which is a different key pair and workload from its listener
+//! certificate when the sender files are configured. The paired file sources
+//! preserve that distinction across replacement of either installed identity.
+//! Operators must issue fresh keys; this is not historical key-role custody
+//! enforcement across restarts. The request path refuses
+//! a credential bound to anything else. When the sender certificate rotates,
+//! a call whose exchange straddles the rotation is refused, not sent with a
+//! token the backend would refuse.
 //!
 //! # What is refused here, before the Token Service is asked
 //!
@@ -36,6 +40,8 @@
 
 use std::fmt;
 use std::sync::Arc;
+
+use super::release::GatewayReleaseAuthority;
 use std::time::Duration;
 
 use tatarus_core::{Clock, Sha256Digest, SpiffeId};
@@ -72,6 +78,11 @@ pub trait ExchangeSource: Send + Sync + 'static {
 
     /// The exchange port for one call.
     fn port(&self, call: CallExchange<'_>) -> Self::Port;
+
+    /// The vault release authority this source verifies, when it brokers credentials.
+    fn release_authority(&self) -> Option<Arc<GatewayReleaseAuthority>> {
+        None
+    }
 }
 
 /// The Token Service's exchange endpoint, for each call.

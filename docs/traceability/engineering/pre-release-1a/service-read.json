@@ -1,0 +1,332 @@
+{
+  "schema": "tatarusgate.packaged-service-read.v1",
+  "observed_utc": "2026-12-17T14:26:50.027344+00:00",
+  "source_commit": "f935081e28c9c4a11650d9e62d6899223fa6d33e",
+  "service_image_manifest": "sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9",
+  "stock_envoy_image_manifest": "sha256:49d3e8b6246d1a804acffaebe42f2799edc77b77a37a97709ef742af90b6d223",
+  "stock_envoy_executable_sha256": "1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc",
+  "environment": "Native rootless Docker, no external network or published ports. Packaged service processes used separate non-root UIDs with an independent software evaluation CA, private role files and fresh tmpfs state. The unmodified stock Envoy executable ran under Debian from its pinned OCI image, with the rendered chart config adjusted for private loopback listeners. Native role UUIDs are synthetic.",
+  "pinned_trust_roots_sha256": "8285819984f0b502c8b11d3a288782d77ee060b1745e0ed6f5d867aa78f7a9e1",
+  "active_certificates_served_over_authenticated_keys_route": 1,
+  "initial_revocation_read": {
+    "transport": "mutual TLS, enrolled distinct reader",
+    "status": "clear",
+    "sequence": 0
+  },
+  "client_attempts": [
+    {
+      "root_http_status": 200,
+      "gateway_http_status": 503,
+      "expected_record_returned": false
+    },
+    {
+      "root_http_status": 200,
+      "gateway_http_status": 200,
+      "expected_record_id_returned": true
+    }
+  ],
+  "ordinary_read_series": [
+    {
+      "root_status": 200,
+      "root": {
+        "audience": "https://refund-agent.internal/a2a",
+        "scope": "a2a:invoke",
+        "bound_to_presenting_agent_leaf": true,
+        "expires_in_seconds": 60,
+        "hops_left": 2,
+        "txn_sha256": "b09d86154e68330e419d224f9cd4b705602ce3039e17f39df4d678c5e84aa647"
+      },
+      "gateway_status": 200,
+      "gateway_client_elapsed_ms": 259.47,
+      "record_id_matched": true,
+      "reason": null,
+      "stage": null,
+      "attempt": 1
+    },
+    {
+      "root_status": 200,
+      "root": {
+        "audience": "https://refund-agent.internal/a2a",
+        "scope": "a2a:invoke",
+        "bound_to_presenting_agent_leaf": true,
+        "expires_in_seconds": 60,
+        "hops_left": 2,
+        "txn_sha256": "6eb63ec46d76a3ea16588a5bfca303f6f49aa8aa7c42833365763977d5e0b0f3"
+      },
+      "gateway_status": 200,
+      "gateway_client_elapsed_ms": 130.668,
+      "record_id_matched": true,
+      "reason": null,
+      "stage": null,
+      "attempt": 2
+    },
+    {
+      "root_status": 200,
+      "root": {
+        "audience": "https://refund-agent.internal/a2a",
+        "scope": "a2a:invoke",
+        "bound_to_presenting_agent_leaf": true,
+        "expires_in_seconds": 60,
+        "hops_left": 2,
+        "txn_sha256": "464a374be5db4a364fce187a38731dfe82510892572a208d5f5b4c196ae50c1d"
+      },
+      "gateway_status": 200,
+      "gateway_client_elapsed_ms": 57.931,
+      "record_id_matched": true,
+      "reason": null,
+      "stage": null,
+      "attempt": 3
+    },
+    {
+      "root_status": 200,
+      "root": {
+        "audience": "https://refund-agent.internal/a2a",
+        "scope": "a2a:invoke",
+        "bound_to_presenting_agent_leaf": true,
+        "expires_in_seconds": 60,
+        "hops_left": 2,
+        "txn_sha256": "4c3dd1c0512afe2fd0efc1c1c2a94109e6100ca0cb6609ac5453a33d298af89f"
+      },
+      "gateway_status": 200,
+      "gateway_client_elapsed_ms": 190.017,
+      "record_id_matched": true,
+      "reason": null,
+      "stage": null,
+      "attempt": 4
+    },
+    {
+      "root_status": 200,
+      "root": {
+        "audience": "https://refund-agent.internal/a2a",
+        "scope": "a2a:invoke",
+        "bound_to_presenting_agent_leaf": true,
+        "expires_in_seconds": 60,
+        "hops_left": 2,
+        "txn_sha256": "93891417c91a54bdd564eeca1f6024e0023a1aeb863af3c7eb4cbd6f4a746319"
+      },
+      "gateway_status": 200,
+      "gateway_client_elapsed_ms": 100.473,
+      "record_id_matched": true,
+      "reason": null,
+      "stage": null,
+      "attempt": 5
+    }
+  ],
+  "receipts": [
+    {
+      "operation_id": "op-48e0d85a-2da9-4a85-a066-9d1a8169ee43",
+      "transaction_sha256": "5d105e605e5edf5c2e265b7f3ffe5283950d953c8b830e756f608abec94869b4",
+      "root_mint_envelope_sha256": "164b403b3ae80697c2e7f0618f8edd0fb756c94c7ed93cbb0125f0409a114070",
+      "intent_envelope_sha256": "e2c75e271a8f97cb060ef5576afa66b3577efdb78a5cb4a8360b597cec9c9e7b",
+      "intent_time_unix_ms": 1797517291666,
+      "request_digest": "7f150c971f0c3d00f325d09c747f77e6ee1b4ce2ebd99f9326a5919b9552bc2a",
+      "audience": "https://records.internal/mcp",
+      "tool": "get_record",
+      "registry_version": 1,
+      "policy_versions": {
+        "finance": 1,
+        "platform": 1
+      },
+      "connector_exchange": null,
+      "outcome_envelope_sha256": "7bf4a2c2d31c590a3c1a63bbd185d4eb45e7b30030eb7ed317b8d0d0e1012c01",
+      "outcome": "not_sent",
+      "outcome_time_unix_ms": 1797517291682,
+      "response_withheld": false
+    },
+    {
+      "operation_id": "op-a5d5bdf5-641c-49da-88d2-7df2b41a22c1",
+      "transaction_sha256": "f1e3bebefc406f8d9976d9c25af64741de3afc4bb5046e57a31b3fadf6e50506",
+      "root_mint_envelope_sha256": "ed808478368b5ebacd66e05a8664d9958a76c0fbb3e9cbc96086469a7d41703b",
+      "intent_envelope_sha256": "ad507a054e7a148b1c3b3d39f66d1fa8c6f31a1da2ae2a5dd99a164e6d974f19",
+      "intent_time_unix_ms": 1797517431680,
+      "request_digest": "7f150c971f0c3d00f325d09c747f77e6ee1b4ce2ebd99f9326a5919b9552bc2a",
+      "audience": "https://records.internal/mcp",
+      "tool": "get_record",
+      "registry_version": 1,
+      "policy_versions": {
+        "finance": 1,
+        "platform": 1
+      },
+      "connector_exchange": {
+        "envelope_sha256": "0312983364720fe9f1ad3541ce890c4f2744d55bb41e6278b85a9b99102ea23d",
+        "issued_unix_ms": 1797517431882,
+        "scope": [
+          "records:read"
+        ],
+        "remaining_hops": 2
+      },
+      "outcome_envelope_sha256": "af76ad889251d7ed19dd0ce42505756208995b7a62b0452ec535ba0aebc5d31b",
+      "outcome": "committed",
+      "outcome_time_unix_ms": 1797517431892,
+      "response_withheld": false
+    },
+    {
+      "operation_id": "op-2a162fc4-25db-4d4d-a4ce-68ec80794e69",
+      "transaction_sha256": "b09d86154e68330e419d224f9cd4b705602ce3039e17f39df4d678c5e84aa647",
+      "root_mint_envelope_sha256": "f72ccf50e003dc82b6194bed95a3823411d5d2b17cdbd13e4b1c27aa720f30e9",
+      "intent_envelope_sha256": "0704732fa149465416d489f5562a5b1e3f24f0d0b9d5694b8ffc9404c01e7073",
+      "intent_time_unix_ms": 1797517516474,
+      "request_digest": "7f150c971f0c3d00f325d09c747f77e6ee1b4ce2ebd99f9326a5919b9552bc2a",
+      "audience": "https://records.internal/mcp",
+      "tool": "get_record",
+      "registry_version": 1,
+      "policy_versions": {
+        "finance": 1,
+        "platform": 1
+      },
+      "connector_exchange": {
+        "envelope_sha256": "6b6bc344834128d5b27a70b31698e996ce5e8385c37c39ee83dc661c4a065f7d",
+        "issued_unix_ms": 1797517516679,
+        "scope": [
+          "records:read"
+        ],
+        "remaining_hops": 2
+      },
+      "outcome_envelope_sha256": "73ebd86558366d4a24e6282535ce0930f9471f504f879a0a60a7b2486498289c",
+      "outcome": "committed",
+      "outcome_time_unix_ms": 1797517516686,
+      "response_withheld": false
+    },
+    {
+      "operation_id": "op-b9e2e854-d500-4ab0-b69f-0b6abd472cf0",
+      "transaction_sha256": "6eb63ec46d76a3ea16588a5bfca303f6f49aa8aa7c42833365763977d5e0b0f3",
+      "root_mint_envelope_sha256": "d7df961de322bb9d2a31c4b47589942ad5acd8544c60e129f0bff5f2c70efecf",
+      "intent_envelope_sha256": "85bd314112a0fad99cca2bf81d20e966a9ef711beb9e5c82c655c617f56cb0ac",
+      "intent_time_unix_ms": 1797517518189,
+      "request_digest": "7f150c971f0c3d00f325d09c747f77e6ee1b4ce2ebd99f9326a5919b9552bc2a",
+      "audience": "https://records.internal/mcp",
+      "tool": "get_record",
+      "registry_version": 1,
+      "policy_versions": {
+        "finance": 1,
+        "platform": 1
+      },
+      "connector_exchange": {
+        "envelope_sha256": "b8687f6337748bcf17dbf74fc66e9b3ab0089abc5f56d81fc48c6437d6cc72c7",
+        "issued_unix_ms": 1797517518304,
+        "scope": [
+          "records:read"
+        ],
+        "remaining_hops": 2
+      },
+      "outcome_envelope_sha256": "ea5e5c2d441ecf61f5d40ade65f9e05f4aeb43709927a7f0d63f68b79f3b74fc",
+      "outcome": "committed",
+      "outcome_time_unix_ms": 1797517518310,
+      "response_withheld": false
+    },
+    {
+      "operation_id": "op-db5da7e3-24a4-4340-a493-e4b3ab6621de",
+      "transaction_sha256": "464a374be5db4a364fce187a38731dfe82510892572a208d5f5b4c196ae50c1d",
+      "root_mint_envelope_sha256": "43bab9309e4d7761397cd804d883e877a186aee54891ae9c2cb28ad0927f503e",
+      "intent_envelope_sha256": "013c7d5c7854fae56837f141132adea4ae446c95674733d2cb1bbad854de6150",
+      "intent_time_unix_ms": 1797517519712,
+      "request_digest": "7f150c971f0c3d00f325d09c747f77e6ee1b4ce2ebd99f9326a5919b9552bc2a",
+      "audience": "https://records.internal/mcp",
+      "tool": "get_record",
+      "registry_version": 1,
+      "policy_versions": {
+        "finance": 1,
+        "platform": 1
+      },
+      "connector_exchange": {
+        "envelope_sha256": "cdd4c05239ee84469a100b02edb857f1306d89f7f7dd5d6e19dcfdc3bdaca391",
+        "issued_unix_ms": 1797517519728,
+        "scope": [
+          "records:read"
+        ],
+        "remaining_hops": 2
+      },
+      "outcome_envelope_sha256": "7c55dc3a7bfa874e2a8a7de93468aae077d5c6f361059fb262b70eecbe1b870d",
+      "outcome": "committed",
+      "outcome_time_unix_ms": 1797517519739,
+      "response_withheld": false
+    },
+    {
+      "operation_id": "op-cff1e73a-ed02-402d-806a-56ea53b8b06b",
+      "transaction_sha256": "4c3dd1c0512afe2fd0efc1c1c2a94109e6100ca0cb6609ac5453a33d298af89f",
+      "root_mint_envelope_sha256": "0a7a85026aa218cb56c3913fc403719bf4bf274f6c19d5d2be316d5a08271bde",
+      "intent_envelope_sha256": "3f622136ac1a4e0e006a9fa5c1c96fccbcd8e7ca39b168e950cb45da5ef40917",
+      "intent_time_unix_ms": 1797517521204,
+      "request_digest": "7f150c971f0c3d00f325d09c747f77e6ee1b4ce2ebd99f9326a5919b9552bc2a",
+      "audience": "https://records.internal/mcp",
+      "tool": "get_record",
+      "registry_version": 1,
+      "policy_versions": {
+        "finance": 1,
+        "platform": 1
+      },
+      "connector_exchange": {
+        "envelope_sha256": "6e3f7a52baebc7428f86e3893a964087aa15a527acde05e220cab102f1dbfd4f",
+        "issued_unix_ms": 1797517521381,
+        "scope": [
+          "records:read"
+        ],
+        "remaining_hops": 2
+      },
+      "outcome_envelope_sha256": "0e2e3ab8638c69874861cf1bdc656be54c790cf58f4a8bc9857cef58584a8e4e",
+      "outcome": "committed",
+      "outcome_time_unix_ms": 1797517521387,
+      "response_withheld": false
+    },
+    {
+      "operation_id": "op-9154ac07-dacf-4653-af27-a53439be0b8b",
+      "transaction_sha256": "93891417c91a54bdd564eeca1f6024e0023a1aeb863af3c7eb4cbd6f4a746319",
+      "root_mint_envelope_sha256": "9353a39969fe99093d162ebd961d924d716447cb308c295ff5955e4d8bf16a16",
+      "intent_envelope_sha256": "b1349bb02593ba08e59e3c231bd581e8ac518640e548998fb1fcdf570040fb6e",
+      "intent_time_unix_ms": 1797517523168,
+      "request_digest": "7f150c971f0c3d00f325d09c747f77e6ee1b4ce2ebd99f9326a5919b9552bc2a",
+      "audience": "https://records.internal/mcp",
+      "tool": "get_record",
+      "registry_version": 1,
+      "policy_versions": {
+        "finance": 1,
+        "platform": 1
+      },
+      "connector_exchange": {
+        "envelope_sha256": "90888ba90bae6b266c688af873f4db1d0d4d10445ffaa44f87ec085710af48b8",
+        "issued_unix_ms": 1797517523204,
+        "scope": [
+          "records:read"
+        ],
+        "remaining_hops": 2
+      },
+      "outcome_envelope_sha256": "e34666005cb2ed3e59435b610093a1ff740a20b3a1b81155bd2c213927f5ee19",
+      "outcome": "committed",
+      "outcome_time_unix_ms": 1797517523216,
+      "response_withheld": false
+    }
+  ],
+  "replicas": [
+    {
+      "role": "wal-0",
+      "segment_sha256": "9adb53ec95f2d47bc52c92dfce56f9e42da4cf7762253bdee1a6446ddf52578c",
+      "frames_checked": 27
+    },
+    {
+      "role": "wal-1",
+      "segment_sha256": "9adb53ec95f2d47bc52c92dfce56f9e42da4cf7762253bdee1a6446ddf52578c",
+      "frames_checked": 27
+    },
+    {
+      "role": "wal-2",
+      "segment_sha256": "9adb53ec95f2d47bc52c92dfce56f9e42da4cf7762253bdee1a6446ddf52578c",
+      "frames_checked": 27
+    }
+  ],
+  "independent_backend_read": {
+    "transport": "authenticated Unix socket",
+    "requester_uid": 10012,
+    "checked_server_peer_uid": 10013,
+    "status": 200,
+    "record_id": "sample-1",
+    "body_matched_seed": true,
+    "note_count": 0,
+    "canonical_record_sha256": "0571dcadad7f055eaed8742fe538ca315ac43eda378c52f9676931187d5b80fa"
+  },
+  "validation": "Verified each segment length and CRC-32, both audit certificate link signatures from the distinct pinned enrolment root, the node subject and validity windows, and each DSSE statement signature. Every signed envelope was present on all three WALs. Matched the committed intent, exchange and outcome on operation ID, scope, audience, transaction and request digest wherever the corresponding field is present.",
+  "limits": [
+    "First attempt closed not_sent 16 ms after its intent. The processor default WAL acknowledgement deadline is 15 ms. Exact failure cause was not captured. All six subsequent reads completed with the same trust, route and timeouts.",
+    "Root scope, audience, presenting agent certificate confirmation, expiry (60 seconds) and hop count were inspected on the five measured edge responses. Child token expiry and certificate confirmation were not independently retained. Gateway and connector verified their normal bindings.",
+    "Five serial client timings cover complete gateway requests with fresh TLS connections on one private host. They do not establish an RC-10 performance bound, multi-host isolation, externally attested identity or production qualification."
+  ]
+}

@@ -36,8 +36,14 @@ class Review(unittest.TestCase):
         self.git("tag", "-a", "v1.2.3", "-m", "candidate")
         self.args = argparse.Namespace(
             action="inventory", binaries=self.binaries, commit=commit, tag="v1.2.3",
-            environment="lab", deployment=self.manifest, trust=self.root, proofs=self.root,
+            environment="lab", deployment=self.manifest, trust=self.root / "trust", proofs=self.root,
         )
+        self.args.trust.mkdir()
+        self.ruleset = self.args.trust / "main-ruleset.json"
+        baseline = candidate.HERE.parents[1] / "docs/governance/recommended-ruleset.json"
+        self.policy = json.loads(baseline.read_text(encoding="utf-8"))
+        self.policy.update(source_type="Repository", source="aisecnomad/Nexus-TatarusGate", id=28669761)
+        self.ruleset.write_text(json.dumps(self.policy))
         identity = {"commit": commit, "environment": "lab",
                     "deployment_sha256": hashlib.sha256(b"manifest").hexdigest()}
         self.observations = {
@@ -68,6 +74,7 @@ class Review(unittest.TestCase):
         else:
             public = Path(f"{key}.pub").read_bytes().split()
             Path(f"{role}.pub").write_bytes(b" ".join(public[:2]) + b" other-comment\n")
+        shutil.copyfile(f"{role}.pub", self.args.trust / f"{role}.pub")
         result = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", key, "-n", namespace],
                                 input=record, check=True, capture_output=True)
         Path(f"{role}.sig").write_bytes(result.stdout)
@@ -82,6 +89,8 @@ class Review(unittest.TestCase):
 
     def test_exact_approval_and_evidence(self):
         record = self.prepare()
+        self.assertEqual(json.loads(record)["main_ruleset_sha256"],
+                         hashlib.sha256(self.ruleset.read_bytes()).hexdigest())
         with self.assertRaises(FileNotFoundError):
             candidate.check(self.args)
         self.sign("maintainer-2", record, candidate.REVIEW)
@@ -94,6 +103,67 @@ class Review(unittest.TestCase):
         })
         self.observations["gates"][0]["result"]["conditions"] = "different workload"
         with self.assertRaisesRegex(ValueError, "RC-1"):
+            candidate.check(self.args)
+
+    def test_tree_pin_uses_the_selected_commit_and_is_signed(self):
+        self.observations["tree"] = self.git("rev-parse", f"{self.args.commit}^{{tree}}")
+        self.git("add", "deployment")
+        self.git("commit", "-q", "-m", "later checkout")
+        other = self.git("rev-parse", "HEAD^{tree}")
+        self.assertNotEqual(other, self.observations["tree"])
+        record = self.prepare()
+        self.assertEqual(json.loads(record)["tree"], self.observations["tree"])
+        self.sign("maintainer-2", record, candidate.REVIEW)
+        candidate.check(self.args)
+        self.observations["tree"] = other
+        with self.assertRaisesRegex(ValueError, "candidate tree"):
+            candidate.check(self.args)
+        del self.observations["tree"]
+        with self.assertRaisesRegex(ValueError, "maintainer-1 signature"):
+            candidate.check(self.args)
+
+    def test_no_export_from_the_proofs_or_an_unbounded_file(self):
+        supplied = self.ruleset.rename(self.args.proofs / self.ruleset.name)
+        self.sign("builder", candidate.check(self.args), candidate.BUILD)
+        self.args.action = "review"
+        with self.assertRaises(FileNotFoundError):
+            candidate.check(self.args)
+        self.ruleset.symlink_to(supplied)
+        with self.assertRaises(OSError):
+            candidate.check(self.args)
+        self.ruleset.unlink()
+        self.ruleset.write_bytes(supplied.read_bytes() + b" " * (1 << 20))
+        with self.assertRaisesRegex(ValueError, "invalid main-ruleset"):
+            candidate.check(self.args)
+
+    def test_review_requires_an_active_independent_approval_policy(self):
+        self.sign("builder", candidate.check(self.args), candidate.BUILD)
+        self.args.action = "review"
+        review = next(r["parameters"] for r in self.policy["rules"] if r["type"] == "pull_request")
+        for field, value in (("required_approving_review_count", 0), ("require_last_push_approval", False)):
+            with self.subTest(field=field), patch.dict(review, {field: value}):
+                self.ruleset.write_text(json.dumps(self.policy))
+                with self.assertRaisesRegex(ValueError, field):
+                    candidate.check(self.args)
+        self.ruleset.write_text(json.dumps(self.policy | {"rules": []}))
+        with self.assertRaises(ValueError):
+            candidate.check(self.args)
+
+    def test_changed_valid_ruleset_requires_fresh_reviews(self):
+        record = self.prepare()
+        self.sign("maintainer-2", record, candidate.REVIEW)
+        self.ruleset.write_text(json.dumps(self.policy | {"enforcement": "evaluate"}))
+        with self.assertRaisesRegex(ValueError, "enforcement"):
+            candidate.check(self.args)
+        self.ruleset.write_text(json.dumps(self.policy) + "\n")
+        with self.assertRaisesRegex(ValueError, "maintainer-1 signature"):
+            candidate.check(self.args)
+
+    def test_review_requires_the_policy_bound_signature_namespace(self):
+        record = self.prepare()
+        self.assertEqual(json.loads(record)["schema"], "candidate-review-v2@tatarusgate")
+        self.sign("maintainer-2", record, "candidate-review-v1@tatarusgate")
+        with self.assertRaisesRegex(ValueError, "maintainer-2 signature"):
             candidate.check(self.args)
 
     def test_no_repeated_key_even_under_another_comment(self):
@@ -176,6 +246,7 @@ class Review(unittest.TestCase):
             "schema_version": 1, "route": "pilot",
             "claims": {key: ["team", "check"] for key in results},
             "candidate": self.observations["candidate"], "results": results,
+            "tree": self.git("rev-parse", f"{self.args.commit}^{{tree}}"),
             "phases": {"4": ["operations", "recovery", 112, 112]},
         }
         states = {key: ("Shown on the path", "failure condition") for key in results}
@@ -183,7 +254,11 @@ class Review(unittest.TestCase):
             "id": "RMP-112", "phase": "4", "spec_ref": "Phase 4 > Exit gate",
             "verification": "exercise", "statement": "recovery", "security_critical": True,
         }]
+        for malformed in (None, "HEAD", "0" * 39, "X" * 40):
+            with self.subTest(tree=malformed), self.assertRaisesRegex(ValueError, "tree"):
+                acceptance.report(matrix | {"tree": malformed}, states, requirements, [])
         dashboard = acceptance.report(matrix, states, requirements, [])
+        self.assertEqual(dashboard["tree"], matrix["tree"])
         with patch.object(acceptance, "load", return_value=dashboard):
             claims = json.loads(self.prepare())["claims"]
         self.assertEqual([row["id"] for row in claims], list(acceptance.RELEASE_1A))

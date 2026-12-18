@@ -1096,10 +1096,11 @@ impl<G: Gateway> Stream<G> {
             let gateway = Arc::clone(&self.server.gateway);
             let task = tokio::spawn(async move {
                 let (mut refused, record) = sent.no_answer().await.into_parts();
-                if let Some(debt) = refused.take_debt() {
-                    gateway.settle(debt);
-                }
-                let unrecorded = matches!(&record, OutcomeRecord::Unrecorded(_));
+                let receipt_unrecorded = refused
+                    .take_debt()
+                    .is_some_and(|debt| !gateway.settle_with_receipt(debt));
+                let unrecorded =
+                    receipt_unrecorded || matches!(&record, OutcomeRecord::Unrecorded(_));
                 gateway.outcome_recorded(record);
                 (
                     EnvoyImmediateResponse::from_pep_refused(&refused),
@@ -1120,6 +1121,7 @@ impl<G: Gateway> Stream<G> {
         let tag = answered.tag();
         let operation = answered.operation().clone();
         let mut reply = hooks.response_reply(tag, &operation, response);
+        let receipt_unrecorded = hooks.receipt_unrecorded();
         if let ResponseEnd::Trailers(trailers) = &end
             && let Ok(ruling) = &mut reply
             && let ResponseAnswer::Release(released) = &ruling.answer
@@ -1155,7 +1157,7 @@ impl<G: Gateway> Stream<G> {
         let gateway = Arc::clone(&self.server.gateway);
         let recorded = tokio::spawn(async move {
             let (outcome, record) = answered.record(backend, reply).await.into_parts();
-            let unrecorded = matches!(&record, OutcomeRecord::Unrecorded(_));
+            let mut unrecorded = matches!(&record, OutcomeRecord::Unrecorded(_));
             gateway.outcome_recorded(record);
             let ruled = match outcome {
                 tatarus_envoy::ExtProcResponseOutcome::Deliver(delivery) => {
@@ -1170,7 +1172,7 @@ impl<G: Gateway> Stream<G> {
                     mut refused,
                 } => {
                     if let Some(debt) = refused.take_debt() {
-                        gateway.settle(debt);
+                        unrecorded |= !gateway.settle_with_receipt(debt);
                     }
                     Ruled::Withhold(response)
                 }
@@ -1196,7 +1198,7 @@ impl<G: Gateway> Stream<G> {
                 ));
             }
         };
-        self.unrecorded = unrecorded.then_some(operation);
+        self.unrecorded = (unrecorded || receipt_unrecorded).then_some(operation);
         let unrecorded = self.unrecorded.as_ref();
         match ruled {
             Ruled::Deliver(body) => {

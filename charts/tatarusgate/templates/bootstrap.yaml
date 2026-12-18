@@ -1,0 +1,87 @@
+{{- if .Values.bootstrap.enabled }}
+{{- range $component := list "connector" "revocation" }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "tg.name" $ }}-bootstrap-{{ $component }}
+  labels:
+    {{- include "tg.labels" $ | nindent 4 }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 120
+  template:
+    metadata:
+      labels:
+        {{- include "tg.selector" (dict "root" $ "component" "bootstrap") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      serviceAccountName: {{ include "tg.name" $ }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "tg.podSecurity" $ | nindent 8 }}
+      initContainers:
+        - name: prepare-volume
+          image: {{ include "tg.image" $.Values.images.init | quote }}
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              set -eu
+              umask 077
+              {{- if eq $component "connector" }}
+              mkdir -p /data/backend
+              chmod 0700 /data/backend
+              {{- else }}
+              mkdir -p /data/revocation
+              chmod 0700 /data/revocation
+              {{- end }}
+          securityContext:
+            {{- include "tg.security" $ | nindent 12 }}
+            {{- if eq $component "connector" }}
+            runAsUser: 65533
+            {{- end }}
+          resources:
+            {{- include "tg.initResources" $ | nindent 12 }}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      containers:
+        - name: initialize-once
+          {{- if eq $component "connector" }}
+          image: {{ include "tg.image" $.Values.images.connector | quote }}
+          command: [/usr/local/bin/tatarus-connector]
+          args: [backend-init, --state-dir, /data/backend/state, --seed, /seed/records.json]
+          {{- else }}
+          image: {{ include "tg.image" $.Values.images.ctl | quote }}
+          command: [/usr/local/bin/tatarusctl]
+          args: [init-journal, --journal, /data/revocation/journal.jsonl]
+          {{- end }}
+          securityContext:
+            {{- include "tg.security" $ | nindent 12 }}
+            {{- if eq $component "connector" }}
+            runAsUser: 65533
+            {{- end }}
+          resources: {{ toYaml $.Values.connector.backendResources | nindent 12 }}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            {{- if eq $component "connector" }}
+            - {name: seed, mountPath: /seed, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: {{ include "tg.name" $ }}-{{ $component }}}
+        {{- if eq $component "connector" }}
+        - name: seed
+          secret:
+            secretName: {{ $.Values.connector.backendSeedSecret | quote }}
+            defaultMode: {{ include "tg.fileMode" . }}
+            items: [{key: records.json, path: records.json}]
+        {{- end }}
+{{- end }}
+{{- end }}

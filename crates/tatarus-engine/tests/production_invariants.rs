@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use tatarus_core::{
     ActionClasses, DataZone, DeclassificationRule, Effect, KeyCustody, Reason, ReasonKind,
-    ScopedTaint, Stage, TaintCategory, TaintFlags, TaintLabel, TaintView, UnixMillis,
+    ScopedTaint, TaintCategory, TaintFlags, TaintLabel, TaintView, UnixMillis,
 };
 use tatarus_engine::{
     BudgetDenyReason, BudgetKey, BudgetLedger, BudgetPolicy, OutageShare, StreamBudgetVerdict,
@@ -72,21 +72,8 @@ fn inv_005_policy_deny_is_refusal() {
 // INVARIANT GROUP 2: Reason Taxonomy Completeness
 // ===========================================================================
 
-/// INV-006: The gate stages are ordered and complete (8 stages).
-#[test]
-fn inv_006_stage_ordering() {
-    let stages = [
-        Stage::Authenticate,
-        Stage::VerifyTokens,
-        Stage::Admit,
-        Stage::Validate,
-        Stage::Authorize,
-        Stage::InspectRequest,
-        Stage::Dispatch,
-        Stage::InspectAndRecord,
-    ];
-    assert_eq!(stages.len(), 8, "eight gates in the pipeline");
-}
+// INV-006 is exercised against the PEP and real DecisionEngine in
+// eight_gate_slice::inv_006_stage_ordering and its refusal-path tests.
 
 /// INV-007: Reason::ALL is non-empty and comprehensive.
 #[test]

@@ -24,6 +24,43 @@ MEDIA_DIGESTS = {
 
 
 class CapabilityPackTests(unittest.TestCase):
+    def test_connector_must_be_the_unique_service_from_this_workspace(self):
+        root = Path("/workspace")
+        server = {
+            "reason": "compiler-artifact", "profile": {"test": False},
+            "manifest_path": str(root / "crates/tatarus-connector/Cargo.toml"),
+            "target": {"kind": ["bin"], "name": "tatarus-connector"},
+            "executable": "/target/tatarus-connector",
+        }
+        harness = dict(server, profile={"test": True})
+        self.assertEqual(pack.connector_server([server, harness], root), Path(server["executable"]))
+        for invalid in [[harness], [server, server], [dict(server, executable=None)],
+                        [dict(server, manifest_path="/other/Cargo.toml")]]:
+            with self.assertRaisesRegex(ValueError, "staged connector"):
+                pack.connector_server(invalid, root)
+
+    def test_1a_fixtures_need_more_than_a_harness_listing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test = root / "fixture"
+            test.write_bytes(b"test binary")
+            with (
+                patch.object(pack, "prerequisites", return_value={}),
+                patch.object(pack, "check_controller", return_value=[]),
+                patch.object(pack, "select") as select,
+                patch.object(pack.subprocess, "check_output", return_value=""),
+                patch.object(pack.subprocess, "run") as run,
+            ):
+                for case in [pack.BACKEND_CASE, pack.LOOPBACK_CASE]:
+                    self.assertIn(case, pack.REQUIRED)
+                    select.return_value = {case: test}
+                    run.return_value = subprocess.CompletedProcess([], 0, f"{case[2]}: test")
+                    self.assertEqual(pack.inspect_pack(root, ["cargo"], {}, execute=False)[0]["result"],
+                                     "listed")
+                    reason = "staged connector" if case == pack.BACKEND_CASE else "timing report"
+                    with self.assertRaisesRegex(ValueError, reason):
+                        pack.inspect_pack(root, ["cargo"], {}, execute=True)
+
     def test_panic_location_does_not_echo_fixture_output_or_untrusted_paths(self):
         path = "crates/tatarus-tokend/src/replay/replicated.rs:384:5"
         output = f"thread 'replay' panicked at {path}:\nprivate fixture details"
@@ -118,7 +155,7 @@ class CapabilityPackTests(unittest.TestCase):
             }
             for package, target in dict.fromkeys(case[:2] for case in pack.REQUIRED)
         ]
-        self.assertEqual(len(pack.select(items, root)), 66)
+        self.assertEqual(len(pack.select(items, root)), 68)
         for invalid in (items[1:], [*items, items[0]]):
             with self.assertRaises(ValueError):
                 pack.select(invalid, root)
@@ -161,8 +198,16 @@ class CapabilityPackTests(unittest.TestCase):
 
     def test_every_ignored_case_is_classified_and_bound_to_its_binary(self):
         groups = {}
-        for case in (*pack.REQUIRED, *pack.MEASUREMENTS):
+        for case in (*pack.REQUIRED, *pack.MEASUREMENTS, *pack.SEPARATE_HARNESS):
             groups.setdefault(case[:2], []).append(case[2])
+        self.assertEqual(
+            pack.SEPARATE_HARNESS,
+            ((
+                "tatarus-extproc-server",
+                "isolated_qualification",
+                "isolated_envoy_qualification",
+            ),),
+        )
         self.assertIn(
             ("tatarus-extproc-server", "token_exchange",
              "approved::an_approved_write_through_stock_envoy_commits_once"),

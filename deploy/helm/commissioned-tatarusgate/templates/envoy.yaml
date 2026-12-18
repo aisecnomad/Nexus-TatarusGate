@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-gateway-bootstrap
+  labels: {{ include "tg.labels" (dict "root" . "component" "gateway") | nindent 4 }}
+data:
+  envoy.yaml: |
+    {{- tpl (.Files.Get "files/envoy.yaml") . | nindent 4 }}

@@ -74,6 +74,10 @@ func corpusErrorClass(err error) string {
 		return "invalid-utf8"
 	case strings.Contains(m, "byte order mark"):
 		return "bom"
+	case strings.Contains(m, "malformed number") || strings.Contains(m, "leading zero"):
+		// A malformed number token is syntax; only the profile's number
+		// refusals (magnitude band, faithfulness, caps) are unsafe-number.
+		return "syntax"
 	case strings.Contains(m, "number") || strings.Contains(m, "magnitude") ||
 		strings.Contains(m, "finite") || strings.Contains(m, "spelling") ||
 		strings.Contains(m, "plain integer") || strings.Contains(m, "too long"):

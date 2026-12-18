@@ -1,0 +1,454 @@
+{
+  "schema_version": 1,
+  "observed_utc": "2026-12-17T14:39:08.542356+00:00",
+  "scope": "Engineering-only Helm lifecycle and application observations on a private retained kind cluster",
+  "release_authorized": false,
+  "chart": "tatarusgate-0.1.0-pre.1a.1",
+  "binary_source_commit": "f935081e28c9c4a11650d9e62d6899223fa6d33e",
+  "chart_package_sha256": "409f198f15ee2d6c44ea09d274740b4bf4c5d46aec559bd8857dbd2cdcf39980",
+  "helm": {
+    "version": "v4.3.3",
+    "source": "helm.sh/helm/v4",
+    "upstream_git": "cd79a8946f4c14b5c153fe988f14d0b2fe32f11c",
+    "go_module_sum": "h1:vg9PIJylWMmDbodbGctjtV+BOwRk+wzXLcJvRvCecGA=",
+    "go": "1.26.12",
+    "linux_amd64_sha256": "46916e1497f8e62b857bb5e73875e4135acf28221a5e650ab0bbb04b44bfef4d",
+    "provenance": "Locally built from the verified upstream tag. Upstream binary archive blocked by workspace egress."
+  },
+  "kubernetes": {
+    "version": "1.37.0",
+    "cluster_uid": "cedd1b5b-80d5-4e80-a2d9-6d90c7d777ab",
+    "namespace": {
+      "name": "tatarus-helm-eng-84679a",
+      "uid": "08abe621-42cd-4ec0-9873-356714f27fd3"
+    },
+    "workload_identity": "Disposable CA, evaluation keys and three-hour workload certificates bound to actual pod UIDs",
+    "reported_roles": {
+      "r1aeng-connector-0": {
+        "uid": "ea62e08a-e741-4fd3-8b72-881c8eafde6b",
+        "node": "tatarus-review-worker",
+        "phase": "Running",
+        "ready": "True",
+        "initContainerStatuses": [
+          {
+            "name": "stage-inputs",
+            "ready": true,
+            "restarts": 0,
+            "state": "terminated",
+            "reason": "Completed",
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          },
+          {
+            "name": "stage-backend",
+            "ready": true,
+            "restarts": 0,
+            "state": "terminated",
+            "reason": "Completed",
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          }
+        ],
+        "containerStatuses": [
+          {
+            "name": "backend",
+            "ready": true,
+            "restarts": 0,
+            "state": "running",
+            "reason": null,
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          },
+          {
+            "name": "connector",
+            "ready": true,
+            "restarts": 0,
+            "state": "running",
+            "reason": null,
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          }
+        ]
+      },
+      "r1aeng-gateway-0": {
+        "uid": "f32cf834-7118-4819-afa6-bad60b9c0a12",
+        "node": "tatarus-review-worker2",
+        "phase": "Running",
+        "ready": "True",
+        "initContainerStatuses": [
+          {
+            "name": "stage-inputs",
+            "ready": true,
+            "restarts": 0,
+            "state": "terminated",
+            "reason": "Completed",
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          },
+          {
+            "name": "stage-gateway",
+            "ready": true,
+            "restarts": 0,
+            "state": "terminated",
+            "reason": "Completed",
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          }
+        ],
+        "containerStatuses": [
+          {
+            "name": "gateway",
+            "ready": true,
+            "restarts": 0,
+            "state": "running",
+            "reason": null,
+            "imageID": "docker.io/envoyproxy/envoy@sha256:49d3e8b6246d1a804acffaebe42f2799edc77b77a37a97709ef742af90b6d223"
+          },
+          {
+            "name": "processor",
+            "ready": true,
+            "restarts": 0,
+            "state": "running",
+            "reason": null,
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          }
+        ]
+      },
+      "r1aeng-revocation-0": {
+        "uid": "357dd174-9029-4c6d-ae9c-447ebc483154",
+        "node": "tatarus-review-worker2",
+        "phase": "Running",
+        "ready": "True",
+        "initContainerStatuses": [
+          {
+            "name": "stage-inputs",
+            "ready": true,
+            "restarts": 0,
+            "state": "terminated",
+            "reason": "Completed",
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          }
+        ],
+        "containerStatuses": [
+          {
+            "name": "revocation",
+            "ready": true,
+            "restarts": 0,
+            "state": "running",
+            "reason": null,
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          }
+        ]
+      },
+      "r1aeng-smoke-client": {
+        "uid": "cfd83831-3ae1-4fe2-bbe4-2a54a5fc0100",
+        "node": "tatarus-review-worker2",
+        "phase": "Running",
+        "ready": "True",
+        "initContainerStatuses": [],
+        "containerStatuses": [
+          {
+            "name": "client",
+            "ready": true,
+            "restarts": 0,
+            "state": "running",
+            "reason": null,
+            "imageID": "docker.io/library/import-2026-12-17@sha256:490ab5003e5ea881d63a4f9e9272ac68a723ea99810d99b78434066fbfb84b7a"
+          }
+        ]
+      },
+      "r1aeng-tokend-0": {
+        "uid": "5b343276-6f38-432e-b115-d6c5c0713138",
+        "node": "tatarus-review-worker2",
+        "phase": "Running",
+        "ready": "True",
+        "initContainerStatuses": [
+          {
+            "name": "stage-inputs",
+            "ready": true,
+            "restarts": 0,
+            "state": "terminated",
+            "reason": "Completed",
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          }
+        ],
+        "containerStatuses": [
+          {
+            "name": "tokend",
+            "ready": true,
+            "restarts": 0,
+            "state": "running",
+            "reason": null,
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          }
+        ]
+      },
+      "r1aeng-wal-0-0": {
+        "uid": "15031e0a-80e7-4247-b5af-c611f0af9122",
+        "node": "tatarus-review-worker",
+        "phase": "Running",
+        "ready": "True",
+        "initContainerStatuses": [
+          {
+            "name": "stage-inputs",
+            "ready": true,
+            "restarts": 0,
+            "state": "terminated",
+            "reason": "Completed",
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          }
+        ],
+        "containerStatuses": [
+          {
+            "name": "wal",
+            "ready": true,
+            "restarts": 0,
+            "state": "running",
+            "reason": null,
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          }
+        ]
+      },
+      "r1aeng-wal-1-0": {
+        "uid": "2ed56a02-6c42-44f3-a446-ea39f42af036",
+        "node": "tatarus-review-worker2",
+        "phase": "Running",
+        "ready": "True",
+        "initContainerStatuses": [
+          {
+            "name": "stage-inputs",
+            "ready": true,
+            "restarts": 0,
+            "state": "terminated",
+            "reason": "Completed",
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          }
+        ],
+        "containerStatuses": [
+          {
+            "name": "wal",
+            "ready": true,
+            "restarts": 0,
+            "state": "running",
+            "reason": null,
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          }
+        ]
+      },
+      "r1aeng-wal-2-0": {
+        "uid": "d77c40ec-253a-4d98-83ae-cb9dfc0786bb",
+        "node": "tatarus-review-control-plane",
+        "phase": "Running",
+        "ready": "True",
+        "initContainerStatuses": [
+          {
+            "name": "stage-inputs",
+            "ready": true,
+            "restarts": 0,
+            "state": "terminated",
+            "reason": "Completed",
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          }
+        ],
+        "containerStatuses": [
+          {
+            "name": "wal",
+            "ready": true,
+            "restarts": 0,
+            "state": "running",
+            "reason": null,
+            "imageID": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9"
+          }
+        ]
+      }
+    },
+    "stateful_claims": 7,
+    "node_count": 3,
+    "physical_fault_domains": 1
+  },
+  "image_refs": {
+    "services": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9",
+    "envoy": "docker.io/envoyproxy/envoy@sha256:49d3e8b6246d1a804acffaebe42f2799edc77b77a37a97709ef742af90b6d223"
+  },
+  "policy_roots_sha256": "880d43d13f7786e7335deef48341be341c2e89e81e797acc8fc975a664c18ad6",
+  "offline_gates": {
+    "strict_lint": {
+      "exit": 0,
+      "observed": "accepted"
+    },
+    "default_rejected": {
+      "exit": 1,
+      "observed": "rejected"
+    },
+    "valid_render": {
+      "exit": 0,
+      "observed": "accepted"
+    },
+    "unknown_key_rejected": {
+      "exit": 1,
+      "observed": "rejected"
+    },
+    "bad_digest_rejected": {
+      "exit": 1,
+      "observed": "rejected"
+    },
+    "duplicate_identity_rejected": {
+      "exit": 1,
+      "observed": "rejected"
+    }
+  },
+  "server_dry_run": {
+    "outcome": "passed",
+    "resource_count": 27,
+    "release_name": "r1acheck",
+    "same_chart_and_values": true
+  },
+  "helm_lifecycle": {
+    "history": [
+      {
+        "revision": 1,
+        "updated": "2026-12-17T14:18:41.2187413Z",
+        "status": "superseded",
+        "chart": "tatarusgate-0.1.0-pre.1a.1",
+        "app_version": "0.1.0-pre.1a.1",
+        "description": "Install complete"
+      },
+      {
+        "revision": 2,
+        "updated": "2026-12-17T14:23:01.950610576Z",
+        "status": "superseded",
+        "chart": "tatarusgate-0.1.0-pre.1a.1",
+        "app_version": "0.1.0-pre.1a.1",
+        "description": "Upgrade complete"
+      },
+      {
+        "revision": 3,
+        "updated": "2026-12-17T14:23:53.752577605Z",
+        "status": "deployed",
+        "chart": "tatarusgate-0.1.0-pre.1a.1",
+        "app_version": "0.1.0-pre.1a.1",
+        "rollback_revision": 1,
+        "description": "Rollback to 1"
+      }
+    ],
+    "upgrade_observed": "added release-track=candidate to gateway admission selector",
+    "rollback_observed": "removed release-track=candidate, restoring original gateway selector",
+    "storage_request_unchanged": "32Mi",
+    "uninstall_on_retained_cluster": "not run; namespace retained"
+  },
+  "in_cluster": {
+    "revocation_verified_head": {
+      "sequence": 1,
+      "hash": "3ed9a75975bea417a8e43c091e100a675cd2003ecda169be68303e354747d1c7"
+    },
+    "revocation_marker": "one synthetic transaction in an isolated evaluation tenant",
+    "live_token_working_certificates": {
+      "authenticated_service": "r1aeng-tokend",
+      "peer_identity": "spiffe://drill.example/ns/tatarus-system/sa/token-service",
+      "discovery": "ClusterIP; the earlier short-name lookup in the checker returned EAI_AGAIN",
+      "processor_file_sha256": "f0f8a13ada4b7376657812f29da1217f5e1f511d73eed01a85397298691fb9bc"
+    },
+    "read_attempt": {
+      "root_status": 503,
+      "reason": "stale_freshness",
+      "stage": "dispatch"
+    },
+    "in_container_floor": {
+      "result": {
+        "trust_domain": "drill.example",
+        "version": 1,
+        "is_rollback": false,
+        "bundle_kind": "platform",
+        "signers": [
+          "person:7f3a9c01",
+          "person:7f3a9c02"
+        ]
+      },
+      "pod_uid": "f32cf834-7118-4819-afa6-bad60b9c0a12",
+      "image_ref": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9",
+      "image_id": "docker.io/library/tatarusgate@sha256:75ec62072926872dcfbcc3b47289b9204873ce97fad2961423972ca83743f1f9",
+      "sha256": {
+        "/usr/local/bin/tatarusctl": "534510cb8e32f094b6b875f15efe0290f687ffb2f244c1cbd923461c8d993621",
+        "/run/tatarus/config/policy-bundle.json": "5346c09de8d51e27886cfdf2ba67fc153d391ba6507e771530cd8487e1263a76",
+        "/run/tatarus/config/trust-roots.json": "880d43d13f7786e7335deef48341be341c2e89e81e797acc8fc975a664c18ad6",
+        "/run/tatarus/config/registry.json": "c8195e4a6b489439071f27ad130128890a3f492a97001120b14ec5e531942c91"
+      }
+    },
+    "backend_socket": {
+      "source": "stat in packaged backend container",
+      "socket": {
+        "mode": "0660",
+        "uid": 10013,
+        "gid": 12000
+      },
+      "state_directory": {
+        "mode": "0700",
+        "uid": 10013,
+        "gid": 12000
+      },
+      "pod_uid": "ea62e08a-e741-4fd3-8b72-881c8eafde6b"
+    },
+    "authenticated_token_health_observations": [
+      {
+        "utc": "2026-12-17T14:36:00.860492+00:00",
+        "status": 503,
+        "reason": "stale_freshness",
+        "revocation_current": null,
+        "stage": "dispatch"
+      },
+      {
+        "utc": "2026-12-17T14:36:46.904285+00:00",
+        "status": 503,
+        "reason": "stale_freshness",
+        "revocation_current": null,
+        "stage": "dispatch"
+      },
+      {
+        "utc": "2026-12-17T14:37:21.362293+00:00",
+        "status": 503,
+        "reason": "stale_freshness",
+        "revocation_current": null,
+        "stage": "dispatch"
+      }
+    ],
+    "workload_ready": 7,
+    "workload_expected": 7,
+    "application_attempts": [
+      {
+        "observed_utc": "2026-12-17T14:33:18.173042+00:00",
+        "root_status": 503,
+        "reason": "stale_freshness",
+        "stage": "dispatch"
+      },
+      {
+        "observed_utc": "2026-12-17T14:36:36.450052+00:00",
+        "root_status": 503,
+        "reason": "stale_freshness",
+        "stage": "dispatch"
+      },
+      {
+        "observed_utc": "2026-12-17T14:38:44.848321+00:00",
+        "root_status": 503,
+        "reason": "stale_freshness",
+        "stage": "dispatch"
+      }
+    ],
+    "dns_recheck": {
+      "from": "running Token Service pod",
+      "resolved_short": [
+        "r1aeng-wal-0"
+      ],
+      "resolved_cluster_fqdns": [
+        "r1aeng-wal-0.tatarus-helm-eng-84679a.svc.cluster.local.",
+        "r1aeng-revocation.tatarus-helm-eng-84679a.svc.cluster.local."
+      ]
+    },
+    "freshness_diagnostics": {
+      "processor": "The processor accepted signed revocation head sequence 1.",
+      "token_service": "Token Service logged rejected heartbeats for clock skew and repeated receipt WAL read failures under TCG. The WAL log did not establish a specific underlying cause.",
+      "source_max_heartbeat_skew_ms": 500,
+      "clock_or_freshness_controls_changed": false
+    }
+  },
+  "limitations": [
+    "One software-emulated host and one virtual disk serve all Kubernetes nodes.",
+    "TCP/socket readiness and application requests are recorded separately.",
+    "Install and upgrade used the Helm hookOnly wait mode; workload readiness is measured separately from release status.",
+    "The namespace and release are retained. The independent hosted uninstall check is outside this receipt.",
+    "A successful end-to-end record read is unverified in this Kubernetes receipt."
+  ]
+}

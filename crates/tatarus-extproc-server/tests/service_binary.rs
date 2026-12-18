@@ -27,7 +27,7 @@ use common::envoy::{check_request, check_request_as_map, connect, envoy};
 use common::{DOMAIN, engine, spiffe};
 use rustix::process::{Pid, Signal, kill_process};
 use tatarus_canon::canonical_bytes_of;
-use tatarus_core::{Clock, PodUid, SpiffeId, SystemClock};
+use tatarus_core::{Clock, PodUid, Sha256Digest, SpiffeId, SystemClock, UnixMillis};
 use tatarus_crypto::sha256;
 use tatarus_devpki::DevCa;
 use tatarus_extproc_server::Code;
@@ -84,9 +84,13 @@ struct Files {
 
 impl Files {
     fn new() -> Self {
+        Self::at(common::NOW)
+    }
+
+    fn at(now: UnixMillis) -> Self {
         let files = Self {
             dir: TempDir::new().unwrap(),
-            world: World::new(),
+            world: World::new_at(now),
             ca: DevCa::generate(&domain()).unwrap(),
         };
         fs::create_dir(files.path("state")).unwrap();
@@ -145,6 +149,31 @@ impl Files {
         self.write_private("node.pem", issued.private_key_pem().as_bytes());
     }
 
+    fn write_sender_identity(&self, id: &SpiffeId) -> Sha256Digest {
+        let issued = self
+            .ca
+            .issue_workload(
+                id,
+                Some(&pod()),
+                Duration::from_secs(3600),
+                SystemClock.now(),
+            )
+            .unwrap();
+        self.write("sender.crt", issued.cert_chain_pem().as_bytes());
+        self.write_private("sender.pem", issued.private_key_pem().as_bytes());
+        sha256(issued.certificate_der())
+    }
+
+    fn add_sender(&self, command: &mut Command) {
+        command
+            .arg("--sender-certificate-chain")
+            .arg(self.path("sender.crt"))
+            .arg("--sender-private-key")
+            .arg(self.path("sender.pem"))
+            .arg("--sender-trust-bundle")
+            .arg(self.path("bundle.crt"));
+    }
+
     fn write_registry(&self, file: &RegistryFile) {
         self.write("registry.json", &self.world.signed_registry(file));
     }
@@ -166,6 +195,20 @@ impl Files {
     /// The command that serves from these files on an ephemeral loopback
     /// port, following the revocation authority at `authority`.
     fn serve(&self, authority: &str) -> Command {
+        self.serve_with_token_service(authority, NOWHERE)
+    }
+
+    fn serve_with_token_service(&self, authority: &str, tokens: &str) -> Command {
+        let mut command = self.base_command(authority, tokens);
+        command.arg("--evaluation-adapters");
+        command
+    }
+
+    fn serve_without_adapters(&self, authority: &str) -> Command {
+        self.base_command(authority, NOWHERE)
+    }
+
+    fn base_command(&self, authority: &str, tokens: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tatarus-extproc-server"));
         command
             .arg("serve")
@@ -180,7 +223,7 @@ impl Files {
             .args(["--envoy", envoy().as_str()])
             .args(["--issuer", issuer().as_str()])
             .args(["--token-service", token_service_id().as_str()])
-            .args(["--token-service-address", NOWHERE])
+            .args(["--token-service-address", tokens])
             .arg("--trust-roots")
             .arg(self.path("trust-roots.json"))
             .args([
@@ -374,6 +417,163 @@ fn served_address(line: &str) -> SocketAddr {
     rest.split(' ').next().unwrap().parse().unwrap()
 }
 
+// The real Token Service serves its current signed keys, with a catalog that
+// admits only the separate sender as a forwarding gateway. This catches a
+// processor that exchanges as the sender but refreshes keys as the listener.
+struct NoMintLog;
+
+impl tatarus_tokend::MintLog for NoMintLog {
+    fn record<'a>(
+        &'a self,
+        _: &'a tatarus_wal::statement::MintRecord,
+    ) -> tatarus_tokend::mintlog::BoxFuture<'a, Result<(), tatarus_tokend::MintLogUnavailable>>
+    {
+        Box::pin(async { Err(tatarus_tokend::MintLogUnavailable::outage()) })
+    }
+}
+
+struct NoRevocation;
+
+impl tatarus_tokend::RevocationSource for NoRevocation {
+    fn current(
+        &self,
+    ) -> Result<Arc<tatarus_token_service::RevocationSet>, tatarus_tokend::StaleRevocation> {
+        Err(tatarus_tokend::StaleRevocation)
+    }
+}
+
+type KeyObservation = (SpiffeId, Sha256Digest, http::StatusCode);
+
+struct KeyService {
+    address: SocketAddr,
+    observed: Arc<Mutex<Vec<KeyObservation>>>,
+    stop: oneshot::Sender<()>,
+    served: tokio::task::JoinHandle<tatarus_net::ShutdownReport>,
+}
+
+impl KeyService {
+    async fn start(files: &Files, sender: &SpiffeId) -> Self {
+        let mut catalog = common::deployment::catalog_document();
+        catalog.version = 2;
+        catalog.forwarding_gateways = BTreeSet::from([sender.clone()]);
+        let signers: [&dyn tatarus_crypto::Signer; 2] =
+            [&files.world.reviewer_a, &files.world.reviewer_b];
+        let signed = tatarus_token_service::sign_minimal_entry_catalog(
+            &catalog,
+            &files.world.roots,
+            &signers,
+            2,
+            SystemClock.now(),
+        )
+        .unwrap();
+        let catalog = tatarus_token_service::SignedEntryCatalog::load_from_bytes(
+            &signed,
+            &files.world.roots,
+            2,
+            SystemClock.now(),
+        )
+        .unwrap();
+        assert!(catalog.is_forwarding_gateway(sender));
+        assert!(!catalog.is_forwarding_gateway(&engine()));
+        let mut service = files.world.another_token_service();
+        service.update_catalog(catalog).unwrap();
+        let (bindings, _) =
+            tatarus_tokend::PodBindingJournal::open(&files.path("pod-bindings"), &mut service)
+                .unwrap();
+        let identity = source(&files.ca, &token_service_id(), None);
+        let tls = server_config(
+            identity.clone(),
+            ServerTlsPolicy {
+                allowed_trust_domains: BTreeSet::from([domain()]),
+                require_pod_uid: true,
+            },
+        )
+        .unwrap();
+        let endpoint = Arc::new(tatarus_tokend::TokenEndpoint::new(
+            tatarus_tokend::EndpointParts {
+                service,
+                roots: Arc::new(files.world.roots.clone()),
+                revocation: Arc::new(NoRevocation),
+                log: Arc::new(NoMintLog),
+                key_manager: files.world.km.clone(),
+                clock: Arc::new(SystemClock),
+                identity,
+                replay: None,
+                request_timeout: Duration::from_secs(2),
+                admission: tatarus_tokend::AdmissionLimits::default(),
+                bindings,
+            },
+        ));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observations = observed.clone();
+        let handler = move |request: http::Request<hyper::body::Incoming>,
+                            peer: Arc<tatarus_net::PeerIdentity>| {
+            let endpoint = endpoint.clone();
+            let observations = observations.clone();
+            async move {
+                assert_eq!(request.uri().path(), tatarus_token_api::wire::KEYS_PATH);
+                assert_eq!(request.method(), http::Method::GET);
+                let response = endpoint.handle(request, &peer).await;
+                observations.lock().unwrap().push((
+                    peer.spiffe_id().clone(),
+                    *peer.certificate_thumbprint(),
+                    response.status(),
+                ));
+                response
+            }
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let served = tokio::spawn(tatarus_net::serve(
+            listener,
+            tls,
+            tatarus_net::ServerLimits::default(),
+            handler,
+            async {
+                let _stopped = stopped.await;
+            },
+        ));
+        Self {
+            address,
+            observed,
+            stop,
+            served,
+        }
+    }
+
+    async fn wait_for_key(&self, sender: &SpiffeId, thumbprint: Sha256Digest, after: usize) {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                if self
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .skip(after)
+                    .any(|(id, key, status)| {
+                        id == sender && *key == thumbprint && *status == http::StatusCode::OK
+                    })
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a key refresh used the current sender identity");
+    }
+
+    async fn stop(self) {
+        self.stop.send(()).unwrap();
+        let report = tokio::time::timeout(PATIENCE, self.served)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.connections_cut_off, 0);
+    }
+}
+
 // ---- Tests ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -503,6 +703,73 @@ async fn the_binary_logs_why_it_refused_a_check_but_not_its_credential() {
 }
 
 #[test]
+fn the_binary_refuses_to_start_without_security_adapters_or_the_evaluation_escape() {
+    let files = Files::new();
+    let (succeeded, said) = Running::start(files.serve_without_adapters(NOWHERE)).exit();
+    assert!(!succeeded, "{said}");
+    assert!(said.contains("security adapters are required"), "{said}");
+    assert!(!said.contains("serving on"), "{said}");
+}
+
+#[test]
+fn adapter_names_must_resolve_before_any_adapter_starts() {
+    use common::deployment::{AGENT_NAME, CONNECTOR_NAME, ROUTE};
+    use serde_json::json;
+
+    // A second registered route is deliberately outside the relationship
+    // rules. The valid subset must advance to the next configuration check.
+    let files = Files::new();
+    let mut registry = files.world.registry_file_at(1);
+    let mut other = registry.routes.first().unwrap().clone();
+    other.id = tatarus_core::RouteId::parse("unselected-route").unwrap();
+    registry.routes.push(other);
+    files.write_registry(&registry);
+    for (route, backend, expected) in [
+        (
+            "records-typo",
+            CONNECTOR_NAME,
+            "relationship route records-typo is absent",
+        ),
+        (
+            ROUTE,
+            "records-typo",
+            "vault backend records-typo is absent",
+        ),
+        (ROUTE, AGENT_NAME, "vault backend refund-agent is absent"),
+        (ROUTE, CONNECTOR_NAME, "OPA decision path"),
+    ] {
+        // The deliberately invalid OPA path stops the control case before
+        // it needs any external service or spool key.
+        let config = json!({
+            "opa": {"socket":"/unused", "uid":1, "decision_path":"invalid", "rule_owner":"finance"},
+            "relationship": {
+                "host":"localhost", "port":443, "server_spiffe_id":"unused",
+                "store_id":"unused", "model_id":"unused", "tenant":"finance",
+                "routes":[{"route":route, "relation":"reader", "record_arg":"id",
+                           "record_type":"invoice", "require_record":true}]
+            },
+            "receipt_spool":{"directory":files.path("unused-spool"), "capacity":1024, "sealing_key":"unused", "ledger_socket":"/unused", "ledger_uid":2},
+            "vault":{
+                "host":"localhost", "port":443, "server_spiffe_id":"unused", "login_role":"unused",
+                "tenant":"finance", "routes":[{"backend":backend, "reference":"unused",
+                    "vault_path":"unused", "engine":"unused", "field":"unused"}]
+            }
+        });
+        files.write_private("security.json", &serde_json::to_vec(&config).unwrap());
+        let mut command = files.serve_without_adapters(NOWHERE);
+        command
+            .arg("--security-adapters")
+            .arg(files.path("security.json"));
+        let (succeeded, said) = Running::start(command).exit();
+        assert!(!succeeded, "{said}");
+        assert!(said.contains(expected), "{said}");
+        assert!(!said.contains("security adapters armed"), "{said}");
+        assert!(!said.contains("serving on"), "{said}");
+        assert!(!files.path("unused-spool").exists());
+    }
+}
+
+#[test]
 fn the_binary_refuses_trust_roots_other_than_the_pinned_document_and_moves_no_guard() {
     let files = Files::new();
     files.write("trust-roots.json", b"{}");
@@ -584,4 +851,141 @@ fn the_binary_refuses_an_audit_key_that_others_can_read() {
     assert!(!succeeded, "{said}");
     assert!(said.contains("node audit key"), "{said}");
     assert!(!said.contains("serving on"), "{said}");
+}
+
+#[test]
+fn the_envoy_client_certificate_and_key_are_set_together() {
+    let output = Command::new(env!("CARGO_BIN_EXE_tatarus-extproc-server"))
+        .args(["serve", "--envoy-client-certificate-chain", "client.crt"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("envoy-client-private-key"), "{said}");
+}
+
+#[test]
+fn partial_sender_configuration_is_refused_before_state_is_opened() {
+    // The sender may use the shared trust bundle when both key paths are provided.
+    for mask in [1_u8, 2, 4, 5, 6] {
+        let files = Files::new();
+        files.write_sender_identity(&spiffe("gateway", "sender"));
+        let mut command = files.serve(NOWHERE);
+        for (index, (argument, path)) in [
+            ("--sender-certificate-chain", "sender.crt"),
+            ("--sender-private-key", "sender.pem"),
+            ("--sender-trust-bundle", "bundle.crt"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if mask & (1 << index) != 0 {
+                command.arg(argument).arg(files.path(path));
+            }
+        }
+        let (succeeded, said) = Running::start(command).exit();
+        assert!(!succeeded, "{said}");
+        assert!(
+            said.contains("required arguments were not provided"),
+            "{said}"
+        );
+        assert!(!said.contains("serving on"), "{said}");
+        assert!(files.state_files().is_empty());
+    }
+}
+
+#[test]
+fn the_sender_cannot_reuse_the_listener_workload() {
+    let files = Files::new();
+    // A newly issued certificate and key still name the listener workload.
+    files.write_sender_identity(&engine());
+    let mut command = files.serve(NOWHERE);
+    files.add_sender(&mut command);
+    let (succeeded, said) = Running::start(command).exit();
+    assert!(!succeeded, "{said}");
+    assert!(
+        said.contains("paired identities require distinct workloads"),
+        "{said}"
+    );
+    assert!(!said.contains("serving on"), "{said}");
+    assert!(files.state_files().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn separate_sender_refreshes_signed_keys_and_rotates_without_changing_the_listener() {
+    // The shared audit-chain fixture backdates enrollment by two hours.
+    // Keep its roots older than that chain, with working keys still current.
+    let files = Files::at(SystemClock.now().minus(Duration::from_secs(3 * 3600)));
+    let sender = spiffe("gateway", "sender");
+    let initial = files.write_sender_identity(&sender);
+    let keys = KeyService::start(&files, &sender).await;
+    let authority = serve_authority(&files.ca).await;
+    let mut command =
+        files.serve_with_token_service(&authority.address.to_string(), &keys.address.to_string());
+    files.add_sender(&mut command);
+    command.arg("--refresh-working-certificates");
+    let mut node = Running::start(command);
+    let address = served_address(&node.wait_for("serving on "));
+    keys.wait_for_key(&sender, initial, 0).await;
+
+    // The endpoint really rejects the listener; a permissive mock could hide
+    // an incorrect identity choice in the processor's refresh client.
+    let listener_keys = tatarus_token_api::TokenServiceClient::new(
+        tatarus_net::Client::new(source(&files.ca, &engine(), Some(&pod()))),
+        tatarus_net::Address::new("127.0.0.1", keys.address.port()).unwrap(),
+        token_service_id(),
+    );
+    assert!(
+        listener_keys
+            .keys(tokio::time::Instant::now().checked_add(PATIENCE).unwrap())
+            .await
+            .is_err()
+    );
+
+    assert!(
+        keys.observed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _, status)| { id == &engine() && *status == http::StatusCode::FORBIDDEN })
+    );
+
+    let renewed = files.write_sender_identity(&sender);
+    assert_ne!(initial, renewed);
+    let before = keys.observed.lock().unwrap().len();
+    node.signal(Signal::HUP);
+    node.wait_for("envoy client identity reloaded");
+    keys.wait_for_key(&sender, renewed, before).await;
+
+    // The sender pin survives invalid replacement files and later refreshes
+    // continue with the last valid identity rather than the other workload.
+    files.write_sender_identity(&spiffe("gateway", "other-sender"));
+    node.signal(Signal::HUP);
+    node.wait_for("envoy client identity not reloaded");
+    let before = keys.observed.lock().unwrap().len();
+    keys.wait_for_key(&sender, renewed, before).await;
+    let mut envoy_client = connect(
+        address,
+        source(&files.ca, &envoy(), Some(&pod())),
+        &engine(),
+    )
+    .await
+    .unwrap();
+    let answer = envoy_client
+        .try_check(&check_request(None, None, &[]))
+        .await
+        .unwrap();
+    assert_eq!(answer.status, i32::from(Code::OK.value()));
+    assert!(
+        keys.observed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, status)| *status == http::StatusCode::OK)
+            .all(|(id, _, _)| id == &sender)
+    );
+    node.signal(Signal::TERM);
+    let (succeeded, said) = node.exit();
+    assert!(succeeded, "{said}");
+    keys.stop().await;
 }

@@ -54,7 +54,7 @@ pub use client::{
 pub use framed::{FramedLog, FramedLogOptions, LogError};
 pub use reconcile::{Finding, FindingKind, ReceiptSummary, UnverifiedRecord, reconcile};
 pub use record::{NodeSigner, RecordError, SignerError, VerifiedRecord, WalRecord, Writer};
-pub use server::{ReplicaConfig, serve};
+pub use server::{PublishedAccess, ReplicaConfig, serve};
 pub use statement::{Statement, StatementKind};
 pub use store::{StoreError, StoredRecord, WalStore};
 pub use union::{ReplicaCheckpoint, ReplicaUnion, UnionError, UnionReader};

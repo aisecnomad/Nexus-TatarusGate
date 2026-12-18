@@ -9,12 +9,18 @@
 #
 # The crate builds on a pinned nightly with sanitizer instrumentation, so
 # it lives in its own workspace under fuzz/ (see fuzz/README.md); nothing in
-# it is shipped and it is not a required check. This workflow runs short
-# confirmation runs when the targets or the fuzzed crates change, and a
-# longer weekly campaign on the schedule. Verified CI remains the gate.
+# it is shipped. Verified CI calls this workflow for a required smoke run.
+# Standalone runs retain longer confirmation runs when the targets or the
+# fuzzed crates change, and a weekly campaign on the schedule.
 name: Fuzz
 
 on:
+  workflow_call:
+    inputs:
+      seconds:
+        description: Seconds to run each target
+        type: number
+        required: true
   pull_request:
     paths:
       - fuzz/**
@@ -40,8 +46,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: fuzz-${{ github.ref }}
-  cancel-in-progress: true
+  # A reusable call sees its caller's workflow name. Keep the required smoke
+  # run separate from the standalone campaign on the same ref, and preserve
+  # every main commit's verification when the next commit arrives.
+  group: fuzz-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   fuzz:
@@ -49,9 +62,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      # Path indirection for the dispatch input keeps the shell script free
-      # of workflow expressions.
-      SECONDS_PER_TARGET: ${{ github.event.inputs.seconds || '60' }}
+      # The reusable caller and manual dispatch provide this value; a direct
+      # PR or scheduled run uses the campaign defaults below. Keep it out of
+      # shell source and validate it before use.
+      SECONDS_PER_TARGET: ${{ inputs.seconds }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,10 +86,12 @@ jobs:
       - name: Choose the campaign budget
         id: budget
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+          if [ -n "$SECONDS_PER_TARGET" ]; then
+            echo "seconds=$SECONDS_PER_TARGET" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
             echo "seconds=300" >> "$GITHUB_OUTPUT"
           else
-            echo "seconds=$SECONDS_PER_TARGET" >> "$GITHUB_OUTPUT"
+            echo "seconds=60" >> "$GITHUB_OUTPUT"
           fi
       - name: Run every target for the budget
         env:
