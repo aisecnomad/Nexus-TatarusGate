@@ -10,7 +10,7 @@ BEGIN
         OR COALESCE(current_setting('tatarus_proof.federated_write', true), '') = 'on' THEN
         IF current_setting('fsync') <> 'on'
             OR current_setting('synchronous_commit') <> 'remote_apply'
-            OR btrim(current_setting('synchronous_standby_names')) = '' THEN
+            OR btrim(current_setting('synchronous_standby_names'), E' \t\r\n') = '' THEN
             RAISE EXCEPTION 'durable federation replay commit unavailable' USING ERRCODE = '55000';
         END IF;
     END IF;
@@ -27,7 +27,7 @@ DECLARE
 BEGIN
     IF current_setting('fsync') <> 'on'
         OR current_setting('synchronous_commit') <> 'remote_apply'
-        OR btrim(current_setting('synchronous_standby_names')) = '' THEN
+        OR btrim(current_setting('synchronous_standby_names'), E' \t\r\n') = '' THEN
         RAISE EXCEPTION 'durable federation replay unavailable' USING ERRCODE = '55000';
     END IF;
     PERFORM pg_catalog.set_config('tatarus_proof.federated_write', 'on', true);

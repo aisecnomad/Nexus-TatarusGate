@@ -723,13 +723,13 @@ fn sql_migrations_enforce_non_blank_standbys_and_federation_commit_trigger() {
     // must guard against blank/whitespace `synchronous_standby_names`.
     assert_eq!(
         REPLAY_SQL
-            .matches("btrim(current_setting('synchronous_standby_names')) = ''")
+            .matches("btrim(current_setting('synchronous_standby_names'), E' \\t\\r\\n') = ''")
             .count(),
         3
     );
     assert_eq!(
         FEDERATION_SQL
-            .matches("btrim(current_setting('synchronous_standby_names')) = ''")
+            .matches("btrim(current_setting('synchronous_standby_names'), E' \\t\\r\\n') = ''")
             .count(),
         2
     );
@@ -739,7 +739,7 @@ fn sql_migrations_enforce_non_blank_standbys_and_federation_commit_trigger() {
     assert!(FEDERATION_SQL.contains("DEFERRABLE INITIALLY DEFERRED"));
     assert_eq!(
         CUMULATIVE_SQL
-            .matches("btrim(current_setting('synchronous_standby_names')) = ''")
+            .matches("btrim(current_setting('synchronous_standby_names'), E' \\t\\r\\n') = ''")
             .count(),
         2
     );

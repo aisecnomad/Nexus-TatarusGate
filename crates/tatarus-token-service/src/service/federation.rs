@@ -310,24 +310,17 @@ impl TokenService {
         }
         let session_started_at = match identity.flow {
             AuthFlow::TwoLegged => None,
-            AuthFlow::ThreeLegged => match (self.signed_routes.is_some(), identity.auth_time) {
-                (_, Some(auth_time)) => {
+            AuthFlow::ThreeLegged => match identity.auth_time {
+                Some(auth_time) => {
                     let verified_start = auth_time.min(identity.issued_at).min(now);
                     Some(
                         req.session_started_at
                             .map_or(verified_start, |edge_start| edge_start.min(verified_start)),
                     )
                 }
-                // Under signed OIDC routes, an unverified edge assertion cannot manufacture a
-                // post-cutoff sign-in timestamp when the signed token omitted `auth_time`.
-                (true, None) => None,
-                (false, None) => req.session_started_at.map(|edge_start| {
-                    if edge_start > now {
-                        edge_start
-                    } else {
-                        edge_start.min(identity.issued_at)
-                    }
-                }),
+                // An unverified edge assertion cannot manufacture a post-cutoff sign-in
+                // timestamp when the signed IdP token omitted `auth_time`.
+                None => None,
             },
         };
         Ok(PendingFederatedRoot {

@@ -391,18 +391,19 @@ impl OAuthResourceServer {
                         });
                     }
                 }
-                None => {
-                    if let Some(expected_spiffe) = &self.resource_spiffe {
+                None => match &self.resource_spiffe {
+                    Some(expected_spiffe) => {
                         if peer.spiffe_id != expected_spiffe {
                             return Err(ResourceVerifyError::CallerActorMismatch {
                                 peer: peer.spiffe_id.clone(),
                                 token_actor: expected_spiffe.clone(),
                             });
                         }
-                    } else if self.forwarding_gateways.contains(peer.spiffe_id) {
+                    }
+                    None => {
                         return Err(ResourceVerifyError::SenderConstraintMismatch);
                     }
-                }
+                },
             }
             if peer.pod_uid != &c.pod_uid {
                 return Err(ResourceVerifyError::PodInstanceMismatch {

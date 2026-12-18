@@ -670,6 +670,7 @@ fn federated_router_enforces_session_cutoff_on_omitted_or_stale_auth_time_and_ad
         }),
     );
     let mut req_no_auth = fed.request(refreshed_no_auth);
+    req_no_auth.session_started_at = Some(T0);
     req_no_auth.agent_pod_uid = pod(10);
     assert!(matches!(
         fed.svc
