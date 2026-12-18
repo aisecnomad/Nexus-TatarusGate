@@ -38,10 +38,13 @@ static_resources:
                 stream_idle_timeout: 15s
                 request_headers_timeout: 5s
                 request_timeout: 15s
+                max_request_headers_kb: 60
                 common_http_protocol_options:
                   idle_timeout: 30s
                   max_headers_count: 100
                   headers_with_underscores_action: REJECT_REQUEST
+                http2_protocol_options:
+                  max_concurrent_streams: 100
                 normalize_path: true
                 merge_slashes: true
                 path_with_escaped_slashes_action: REJECT_REQUEST
