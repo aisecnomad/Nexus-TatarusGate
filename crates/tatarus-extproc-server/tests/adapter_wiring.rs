@@ -13,12 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::deployment::{
-    CONNECTOR_NAME, PROTOCOL, READ_TOOL, REFUND_TOOL, ROUTE, SESSION, World, backend_result,
-    canonical_tools_call, mcp_headers, tools_call,
+    CONNECTOR_NAME, CONNECTOR_RESOURCE, PROTOCOL, READ_TOOL, REFUND_TOOL, ROUTE, SESSION, World,
+    agent, backend_result, canonical_tools_call, mcp_headers, tools_call,
 };
 use common::envoy::{
-    Harness, check_request, request_body, request_headers, response_body, response_headers, tag_of,
+    Harness, check_request, identity_of, request_body, request_headers, response_body,
+    response_headers, tag_of,
 };
+use common::{NOW, engine};
 use tatarus_audit_ledger::chain::RUNTIME_RECEIPT_SCHEMA;
 use tatarus_audit_ledger::{NodeInstanceId, ReceiptBody, ReceiptDecision, ReceiptEnvelopePayload};
 use tatarus_core::{
@@ -817,7 +819,8 @@ async fn vault_broker_exchange_injects_short_lived_secret_outbound_only_and_fail
         vault_routes,
         "acme.internal",
         world.clock.clone(),
-    );
+    )
+    .expect("vault broker exchange");
 
     let deployment = Arc::new(
         world.build_deployment_with(
@@ -910,25 +913,50 @@ async fn vault_broker_exchange_injects_short_lived_secret_outbound_only_and_fail
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
     use tatarus_core::{
-        ActionClasses, Effect, OperationId, ResourceUri, Sha256Digest, TraceId, Txn,
+        ActionClasses, Effect, OperationId, ResourceUri, Sha256Digest, ToolName, TraceId, Txn,
     };
-    use tatarus_envoy::{TokenExchangePort, TokenExchangeRequest};
-    use tatarus_extproc::FactsSlot;
-    use tatarus_extproc_server::deployment::{CallExchange, ExchangeSource};
-    use tatarus_pep::{PortFailure, Target, TargetKind, TokenFacts};
+    use tatarus_dispatch_record::{DispatchRecorder, IntentFacts, RecorderConfig};
+    use tatarus_envoy::{
+        DispatchIntentPort, DispatchIntentRequest, TokenExchangePort, TokenExchangeRequest,
+    };
+    use tatarus_extproc::{FactsSlot, WalIntentPort};
+    use tatarus_extproc_server::deployment::{
+        CallExchange, DeploymentError, ExchangeSource, ReleaseGrant, TrustState,
+    };
+    use tatarus_pep::{Caller, PortFailure, Target, TargetKind, TokenFacts};
+    use tatarus_wal::statement::BundleVersions;
 
     let world = World::new();
-    let deployment = world.build_deployment_with(
-        Some(600),
-        world.exchange.clone(),
-        world
-            .token_service
-            .published_working_certificates()
-            .to_vec(),
+    let route_id = RouteId::parse(ROUTE).unwrap();
+    let mut rel_routes = BTreeMap::new();
+    rel_routes.insert(
+        route_id.clone(),
+        RelationshipRouteRule::new(Relation::parse("viewer").unwrap(), "id", "invoice", true)
+            .unwrap(),
     );
+    let rel_gate = Arc::new(RelationshipGate::new(
+        RelationshipAdapter::new(MAX_CACHE_TTL, MAX_CACHE_ENTRIES),
+        Box::new(ScriptedRelationshipStore {
+            mode: Arc::new(Mutex::new(Ok((true, true)))),
+            queries: Arc::new(AtomicUsize::new(0)),
+        }),
+        Namespace::parse("acme").unwrap(),
+        StoreId::parse("store-acme").unwrap(),
+        rel_routes,
+    ));
+    let deployment = world
+        .build_deployment_with(
+            Some(600),
+            world.exchange.clone(),
+            world
+                .token_service
+                .published_working_certificates()
+                .to_vec(),
+        )
+        .with_relationship_gate(rel_gate);
     let trust = deployment.trust();
 
     let vault_calls = Arc::new(AtomicUsize::new(0));
@@ -958,39 +986,122 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
         vault_routes,
         "acme.internal",
         world.clock.clone(),
-    );
-    let slot = FactsSlot::new();
-    let mut port = exchange.port(CallExchange {
-        trust: &trust,
-        facts: &slot,
-        peer: None,
-    });
+    )
+    .expect("vault broker exchange");
+    exchange
+        .release_authority()
+        .set_oracle(|_, _| Ok(false))
+        .expect("oracle");
 
-    let audience = ResourceUri::parse(common::deployment::CONNECTOR_RESOURCE).unwrap();
-    let op = OperationId::parse("op-00000000-0000-4000-8000-000000000001").unwrap();
-    let digest = Sha256Digest::from_bytes([7; 32]);
+    let node = world.pki.node(&engine());
+    let recorder = DispatchRecorder::new(
+        world.replicas.client(2, Duration::from_secs(1)),
+        world.pki.signer(&node),
+        world.clock.clone(),
+        RecorderConfig::default(),
+    );
+    let audience = ResourceUri::parse(CONNECTOR_RESOURCE).unwrap();
+    let body = canonical_tools_call(READ_TOOL, "inv-2026-001", 1);
+    let digest = tatarus_crypto::sha256(&body);
+    let versions =
+        BundleVersions::new(std::iter::once((Namespace::parse("platform").unwrap(), 1)).collect())
+            .unwrap();
+    let policy_digest = versions.digest().unwrap();
     let cnf = common::deployment::egress_thumbprint();
     let trace_id = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
-    let token_facts = TokenFacts::new(
-        Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap(),
-        Subject::parse("usr_0123456789abcdef").unwrap(),
-    );
+    let subject = Subject::parse("usr_0123456789abcdef").unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap();
+    let token_facts = TokenFacts::new(txn.clone(), subject.clone());
+    let caller = Caller::Workload {
+        id: agent(),
+        instance: None,
+    };
 
-    for effect in [Effect::Additive, Effect::Destructive] {
+    let prepare_acknowledged_call = |op: &OperationId, effect: Effect| -> (FactsSlot, Target) {
         let target = Target {
             audience: Some(audience.clone()),
             kind: TargetKind::Tool,
             classes: ActionClasses::from_recorded(Some(&[])),
             effect,
         };
+        let slot = FactsSlot::new();
+        slot.put_bound(
+            op.clone(),
+            IntentFacts {
+                txn: txn.clone(),
+                sub: subject.clone(),
+                actor: agent(),
+                backend: backend_name.clone(),
+                tool: ToolName::parse(READ_TOOL).unwrap(),
+                target: audience.clone(),
+                idempotency_key_digest: None,
+                tool_pin: Sha256Digest::from_bytes([5; 32]),
+                policy_bundle_versions: versions.clone(),
+                registry_version: 1,
+                revocation_seq: 1,
+                approval_h: None,
+                task_grant: None,
+                call_deadline: NOW.plus(Duration::from_secs(30)),
+            },
+            &target,
+            &body,
+        )
+        .expect("bind facts");
+        let mut intent_port = WalIntentPort::new(
+            recorder.clone(),
+            tokio::runtime::Handle::current(),
+            Duration::from_secs(1),
+            slot.clone(),
+        );
+        intent_port
+            .record_intent(&DispatchIntentRequest {
+                operation: op,
+                request_digest: &digest,
+                policy_version: policy_digest,
+                registry_version: 1,
+                target: &target,
+                audience: &audience,
+                caller: Some(&caller),
+                token: Some(&token_facts),
+                trace_id: &trace_id,
+            })
+            .expect("record WAL intent");
+        exchange
+            .release_authority()
+            .authorize(ReleaseGrant {
+                operation: op.clone(),
+                subject: subject.clone(),
+                backend: backend_name.clone(),
+                request_digest: digest,
+            })
+            .expect("grant");
+        (slot, target)
+    };
+
+    // 1. Write effects fail closed without invoking the external vault.
+    for (idx, effect) in [Effect::Additive, Effect::Destructive]
+        .into_iter()
+        .enumerate()
+    {
+        let op = OperationId::parse(&format!(
+            "op-00000000-0000-4000-8000-00000000000{}",
+            idx + 1
+        ))
+        .unwrap();
+        let (slot, target) = prepare_acknowledged_call(&op, effect);
+        let mut port = exchange.port(CallExchange {
+            trust: &trust,
+            facts: &slot,
+            peer: None,
+        });
         let req = TokenExchangeRequest {
             operation: &op,
             request_digest: &digest,
-            policy_version: digest,
+            policy_version: policy_digest,
             registry_version: 1,
             target: &target,
             audience: &audience,
-            caller: None,
+            caller: Some(&caller),
             subject_token: None,
             token: Some(&token_facts),
             sender_cnf_thumbprint: &cnf,
@@ -1008,25 +1119,61 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
         "external vault port must never be called for write effects"
     );
 
-    // A read with the same binding is refused too while the slot holds no
-    // acknowledged intent for the operation: the proof the broker is shown
-    // is the call's own intent, never a value the port makes up (`VH1`).
-    // `vault_broker_exchange_injects_short_lived_secret_outbound_only_and_fails_closed`
-    // is the positive path, through the real Gate 5 deposit and WAL.
-    let read_target = Target {
-        audience: Some(audience.clone()),
-        kind: TargetKind::Tool,
-        classes: ActionClasses::from_recorded(Some(&[])),
-        effect: Effect::ReadOnly,
-    };
-    let read_req = TokenExchangeRequest {
-        operation: &op,
+    // 2. Positive control: the exact same helper with `Effect::ReadOnly` releases
+    //    the brokered credential, proving the write-effect refusals were non-vacuous.
+    let read_ok_op = OperationId::parse("op-00000000-0000-4000-8000-000000000003").unwrap();
+    let (read_slot, read_target) = prepare_acknowledged_call(&read_ok_op, Effect::ReadOnly);
+    let mut read_port = exchange.port(CallExchange {
+        trust: &trust,
+        facts: &read_slot,
+        peer: None,
+    });
+    let read_ok_req = TokenExchangeRequest {
+        operation: &read_ok_op,
         request_digest: &digest,
-        policy_version: digest,
+        policy_version: policy_digest,
         registry_version: 1,
         target: &read_target,
         audience: &audience,
-        caller: None,
+        caller: Some(&caller),
+        subject_token: None,
+        token: Some(&token_facts),
+        sender_cnf_thumbprint: &cnf,
+        hops_left: 1,
+        trace_id: &trace_id,
+    };
+    let released = read_port.exchange(&read_ok_req).expect("read-only release");
+    assert_eq!(
+        released.expose_header_value(),
+        "Bearer vault-secret-read-only"
+    );
+    assert_eq!(vault_calls.load(Ordering::SeqCst), 1);
+
+    // 3. An authorized grant alone cannot release a credential without a WAL-acknowledged intent.
+    let unacked_op = OperationId::parse("op-00000000-0000-4000-8000-000000000004").unwrap();
+    exchange
+        .release_authority()
+        .authorize(ReleaseGrant {
+            operation: unacked_op.clone(),
+            subject: subject.clone(),
+            backend: backend_name.clone(),
+            request_digest: digest,
+        })
+        .expect("unacked grant");
+    let empty_slot = FactsSlot::new();
+    let mut unacked_port = exchange.port(CallExchange {
+        trust: &trust,
+        facts: &empty_slot,
+        peer: None,
+    });
+    let unacked_req = TokenExchangeRequest {
+        operation: &unacked_op,
+        request_digest: &digest,
+        policy_version: policy_digest,
+        registry_version: 1,
+        target: &read_target,
+        audience: &audience,
+        caller: Some(&caller),
         subject_token: None,
         token: Some(&token_facts),
         sender_cnf_thumbprint: &cnf,
@@ -1034,12 +1181,809 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
         trace_id: &trace_id,
     };
     assert!(
-        matches!(port.exchange(&read_req), Err(PortFailure::Malformed)),
-        "a read without an acknowledged intent must fail closed"
+        exchange
+            .release_authority()
+            .proof_status(&unacked_op, world.clock.now())
+            .is_ok()
     );
+    assert!(matches!(
+        unacked_port.exchange(&unacked_req),
+        Err(PortFailure::Malformed)
+    ));
+    assert_eq!(vault_calls.load(Ordering::SeqCst), 1);
+
+    // 4. A revoked operation ID must not release even when WAL-acknowledged.
+    let revoked_op = OperationId::parse("op-00000000-0000-4000-8000-000000000005").unwrap();
+    let (revoked_slot, _) = prepare_acknowledged_call(&revoked_op, Effect::ReadOnly);
+    exchange
+        .release_authority()
+        .revoke(&revoked_op)
+        .expect("revoke");
+    assert!(matches!(
+        exchange
+            .release_authority()
+            .proof_status(&revoked_op, world.clock.now()),
+        Err(tatarus_extproc_server::deployment::ReleaseFault::Revoked)
+    ));
+    let mut revoked_port = exchange.port(CallExchange {
+        trust: &trust,
+        facts: &revoked_slot,
+        peer: None,
+    });
+    let revoked_req = TokenExchangeRequest {
+        operation: &revoked_op,
+        request_digest: &digest,
+        policy_version: policy_digest,
+        registry_version: 1,
+        target: &read_target,
+        audience: &audience,
+        caller: Some(&caller),
+        subject_token: None,
+        token: Some(&token_facts),
+        sender_cnf_thumbprint: &cnf,
+        hops_left: 1,
+        trace_id: &trace_id,
+    };
+    assert!(
+        revoked_port.exchange(&revoked_req).is_err(),
+        "a revoked operation id must not release a credential"
+    );
+    assert_eq!(vault_calls.load(Ordering::SeqCst), 1);
+
+    // 5. `replace_trust` refuses a reloaded Registry that drops an armed
+    //    relationship route, adds an unguarded sibling route targeting a
+    //    protected backend (Finding 1 / N6), or drops a vault backend.
+    let guard_dir = tempfile::tempdir().unwrap();
+    let mut missing_route_file = world.registry_file_at(2);
+    missing_route_file.routes[0].id = RouteId::parse("renamed-route").unwrap();
+    let missing_route_bytes = world.signed_registry(&missing_route_file);
+    let guard = tatarus_trust::VersionGuard::open(&guard_dir.path().join("v.json")).unwrap();
+    let missing_route_registry =
+        tatarus_registry::Registry::load(&missing_route_bytes, &world.roots, &guard, NOW).unwrap();
+    assert!(matches!(
+        deployment.replace_trust(TrustState {
+            registry: Arc::new(missing_route_registry),
+            roots: trust.roots.clone(),
+            working_certificates: trust.working_certificates.clone(),
+        }),
+        Err(DeploymentError::MissingRelationshipRoute(_))
+    ));
+    assert_eq!(deployment.trust().registry.version(), 1);
+
+    // Finding 1 / N6 PoC: keeping the original route while adding a second
+    // route `billing-v2` to the same relationship-protected backend must fail
+    // closed on `replace_trust`.
+    let mut sibling_route_file = world.registry_file_at(2);
+    let mut sibling = sibling_route_file.routes[0].clone();
+    sibling.id = RouteId::parse("billing-v2").unwrap();
+    sibling_route_file.routes.push(sibling);
+    let sibling_route_bytes = world.signed_registry(&sibling_route_file);
+    let guard_sib = tatarus_trust::VersionGuard::open(&guard_dir.path().join("vs.json")).unwrap();
+    let sibling_route_registry =
+        tatarus_registry::Registry::load(&sibling_route_bytes, &world.roots, &guard_sib, NOW)
+            .unwrap();
+    assert!(matches!(
+        deployment.replace_trust(TrustState {
+            registry: Arc::new(sibling_route_registry),
+            roots: trust.roots.clone(),
+            working_certificates: trust.working_certificates.clone(),
+        }),
+        Err(DeploymentError::UncoveredRelationshipRoute {
+            ref route,
+            ref backend
+        }) if route.as_str() == "billing-v2" && backend == &backend_name
+    ));
+    assert_eq!(deployment.trust().registry.version(), 1);
+
+    let fresh_secret_ref = VaultSecretRef::new(
+        ExternalVaultKind::HashiCorpVault,
+        "acme.internal",
+        "tools/billing/token",
+    )
+    .unwrap();
+    let mut fresh_routes = BTreeMap::new();
+    fresh_routes.insert(
+        backend_name.clone(),
+        VaultRouteBinding::new(&backend_name, RouteKind::ToolBackend, fresh_secret_ref),
+    );
+    let fresh_exchange = VaultBrokerExchange::new(
+        world.exchange.clone(),
+        VaultBroker::new(Duration::from_secs(300)),
+        Box::new(ScriptedVault {
+            mode: Arc::new(Mutex::new(Ok((
+                "vault-secret-read-only".to_owned(),
+                CredentialKind::ShortLivedAccessToken,
+            )))),
+            calls: Arc::new(AtomicUsize::new(0)),
+            clock: world.clock.clone(),
+        }),
+        fresh_routes,
+        "acme.internal",
+        world.clock.clone(),
+    )
+    .expect("fresh vault exchange");
+    let vault_deployment = world.build_deployment_with(
+        Some(600),
+        fresh_exchange,
+        world
+            .token_service
+            .published_working_certificates()
+            .to_vec(),
+    );
+    let mut missing_backend_file = world.registry_file_at(3);
+    let renamed_backend = BackendName::parse("renamed-connector").unwrap();
+    missing_backend_file.backends[0].name = renamed_backend.clone();
+    missing_backend_file.routes[0].backend = renamed_backend.clone();
+    for grant in &mut missing_backend_file.agents[0].grants {
+        if grant.backend == backend_name {
+            grant.backend = renamed_backend.clone();
+        }
+    }
+    let missing_backend_bytes = world.signed_registry(&missing_backend_file);
+    let guard_b = tatarus_trust::VersionGuard::open(&guard_dir.path().join("vb.json")).unwrap();
+    let missing_backend_registry =
+        tatarus_registry::Registry::load(&missing_backend_bytes, &world.roots, &guard_b, NOW)
+            .unwrap();
+    assert!(matches!(
+        vault_deployment.replace_trust(TrustState {
+            registry: Arc::new(missing_backend_registry),
+            roots: trust.roots.clone(),
+            working_certificates: trust.working_certificates.clone(),
+        }),
+        Err(DeploymentError::MissingVaultBackend(_))
+    ));
+    assert_eq!(vault_deployment.trust().registry.version(), 1);
+}
+
+/// Finding 1 / N6 runtime defense-in-depth: even if a deployment is constructed
+/// programmatically with a Registry that already has an unguarded sibling route
+/// targeting a relationship-protected backend, live requests on that unguarded
+/// route must fail closed with `403 PolicyDenied` at Gate 5.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unguarded_sibling_route_on_protected_backend_fails_closed_at_runtime() {
+    let mut world = World::new();
+    let token = world.credential();
+    let mut file = world.registry_file_at(1);
+    let mut sibling = file.routes[0].clone();
+    sibling.id = RouteId::parse("billing-v2").unwrap();
+    file.routes.push(sibling);
+    let guard_dir = tempfile::tempdir().unwrap();
+    let guard = tatarus_trust::VersionGuard::open(&guard_dir.path().join("g.json")).unwrap();
+    let sibling_registry =
+        tatarus_registry::Registry::load(&world.signed_registry(&file), &world.roots, &guard, NOW)
+            .unwrap();
+
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        RouteId::parse(ROUTE).unwrap(),
+        RelationshipRouteRule::new(Relation::parse("viewer").unwrap(), "id", "invoice", true)
+            .unwrap(),
+    );
+    let gate = Arc::new(RelationshipGate::new(
+        RelationshipAdapter::new(MAX_CACHE_TTL, MAX_CACHE_ENTRIES),
+        Box::new(ScriptedRelationshipStore {
+            mode: Arc::new(Mutex::new(Ok((true, true)))),
+            queries: Arc::new(AtomicUsize::new(0)),
+        }),
+        Namespace::parse("acme").unwrap(),
+        StoreId::parse("store-acme").unwrap(),
+        routes,
+    ));
+
+    let base_deployment = world.build_deployment_with(
+        Some(600),
+        world.exchange.clone(),
+        world
+            .token_service
+            .published_working_certificates()
+            .to_vec(),
+    );
+    let trust = base_deployment.trust();
+    // Install the multi-route Registry before attaching the gate so we exercise
+    // the runtime fail-closed check inside `RelationshipGate::check()`.
+    base_deployment
+        .replace_trust(tatarus_extproc_server::deployment::TrustState {
+            registry: Arc::new(sibling_registry),
+            roots: trust.roots.clone(),
+            working_certificates: trust.working_certificates.clone(),
+        })
+        .unwrap();
+    let deployment = Arc::new(base_deployment.with_relationship_gate(gate));
+
+    let harness = Harness::start_gateway(
+        deployment,
+        world.take_ca(),
+        world.clock.clone(),
+        |settings| settings,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+
+    // A call on the unguarded sibling route `billing-v2` targeting the same
+    // protected backend must fail closed with 403 even though OpenFGA returns Ok((true, true)).
+    let headers = request_headers_of(&token);
+    let check = envoy
+        .check(&check_request(
+            Some(world.agent_certificate.clone()),
+            Some("billing-v2"),
+            &as_refs(&headers),
+        ))
+        .await;
+    assert_eq!(check.status, 0);
+    let tag = tag_of(&check.message.expect("a CheckResponse"));
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.unwrap());
+    stream
+        .send(&request_body(&tools_call(READ_TOOL, "inv-2026-999", 1)))
+        .await;
+    let (status, _) = immediate_status(&stream.next().await.unwrap());
+    assert_eq!(status, 403);
+}
+
+/// Finding 3 / G2-04 mutation guard: while call 1 holds the broker and
+/// external-vault locks inside the vault port, a revocation kill is published.
+/// Call 2—already queued on the broker lock—must re-check revocation AFTER
+/// acquiring the locks and fail closed WITHOUT invoking the external vault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_vault_release_is_refused_if_revoked_while_waiting_on_broker_lock() {
+    use std::sync::atomic::AtomicBool;
+    use tatarus_core::{
+        ActionClasses, Effect, OperationId, ResourceUri, Sha256Digest, ToolName, TraceId, Txn,
+    };
+    use tatarus_dispatch_record::{DispatchRecorder, IntentFacts, RecorderConfig};
+    use tatarus_envoy::{
+        DispatchIntentPort, DispatchIntentRequest, TokenExchangePort, TokenExchangeRequest,
+    };
+    use tatarus_extproc::{FactsSlot, WalIntentPort};
+    use tatarus_extproc_server::deployment::{CallExchange, ExchangeSource, ReleaseGrant};
+    use tatarus_pep::{Caller, PortFailure, Target, TargetKind, TokenFacts};
+    use tatarus_wal::statement::BundleVersions;
+
+    struct LatchedVault {
+        entered: std::sync::mpsc::SyncSender<()>,
+        release_gate: std::sync::mpsc::Receiver<()>,
+        calls: Arc<AtomicUsize>,
+        clock: Arc<tatarus_core::ManualClock>,
+    }
+
+    impl ExternalVaultPort for LatchedVault {
+        fn fetch_short_lived_credential(
+            &mut self,
+            _secret_ref: &VaultSecretRef,
+            _deadline: Duration,
+        ) -> Result<RawVaultReply, VaultError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                self.entered.send(()).unwrap();
+                self.release_gate.recv().unwrap();
+            }
+            let now = self.clock.now();
+            Ok(RawVaultReply {
+                header_name: "authorization".to_owned(),
+                header_prefix: "Bearer".to_owned(),
+                secret: "vault-latched-token".to_owned(),
+                kind: CredentialKind::ShortLivedAccessToken,
+                expires_at: now.plus(Duration::from_secs(60)),
+                elapsed: Duration::from_millis(2),
+            })
+        }
+    }
+
+    let world = World::new();
+    let deployment = world.build_deployment_with(
+        Some(600),
+        world.exchange.clone(),
+        world
+            .token_service
+            .published_working_certificates()
+            .to_vec(),
+    );
+    let trust = deployment.trust();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (go_tx, go_rx) = std::sync::mpsc::sync_channel(1);
+    let vault_calls = Arc::new(AtomicUsize::new(0));
+    let backend_name = BackendName::parse(CONNECTOR_NAME).unwrap();
+    let secret_ref = VaultSecretRef::new(
+        ExternalVaultKind::HashiCorpVault,
+        "acme.internal",
+        "tools/billing/token",
+    )
+    .unwrap();
+    let mut vault_routes = BTreeMap::new();
+    vault_routes.insert(
+        backend_name.clone(),
+        VaultRouteBinding::new(&backend_name, RouteKind::ToolBackend, secret_ref),
+    );
+    let exchange = Arc::new(
+        VaultBrokerExchange::new(
+            world.exchange.clone(),
+            VaultBroker::new(Duration::from_secs(300)),
+            Box::new(LatchedVault {
+                entered: entered_tx,
+                release_gate: go_rx,
+                calls: Arc::clone(&vault_calls),
+                clock: world.clock.clone(),
+            }),
+            vault_routes,
+            "acme.internal",
+            world.clock.clone(),
+        )
+        .unwrap(),
+    );
+    let revoked = Arc::new(AtomicBool::new(false));
+    let revoked_oracle = Arc::clone(&revoked);
+    exchange
+        .release_authority()
+        .set_oracle(move |_, _| Ok(revoked_oracle.load(Ordering::SeqCst)))
+        .unwrap();
+
+    let node = world.pki.node(&engine());
+    let recorder = DispatchRecorder::new(
+        world.replicas.client(2, Duration::from_secs(1)),
+        world.pki.signer(&node),
+        world.clock.clone(),
+        RecorderConfig::default(),
+    );
+    let audience = ResourceUri::parse(CONNECTOR_RESOURCE).unwrap();
+    let body = canonical_tools_call(READ_TOOL, "inv-2026-001", 1);
+    let digest = tatarus_crypto::sha256(&body);
+    let versions =
+        BundleVersions::new(std::iter::once((Namespace::parse("platform").unwrap(), 1)).collect())
+            .unwrap();
+    let policy_digest = versions.digest().unwrap();
+    let cnf = common::deployment::egress_thumbprint();
+    let trace_id = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let subject = Subject::parse("usr_0123456789abcdef").unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap();
+    let token_facts = TokenFacts::new(txn.clone(), subject.clone());
+    let caller = Caller::Workload {
+        id: agent(),
+        instance: None,
+    };
+    let target = Target {
+        audience: Some(audience.clone()),
+        kind: TargetKind::Tool,
+        classes: ActionClasses::from_recorded(Some(&[])),
+        effect: Effect::ReadOnly,
+    };
+
+    let prepare = |op: &OperationId| {
+        let slot = FactsSlot::new();
+        slot.put_bound(
+            op.clone(),
+            IntentFacts {
+                txn: txn.clone(),
+                sub: subject.clone(),
+                actor: agent(),
+                backend: backend_name.clone(),
+                tool: ToolName::parse(READ_TOOL).unwrap(),
+                target: audience.clone(),
+                idempotency_key_digest: None,
+                tool_pin: Sha256Digest::from_bytes([5; 32]),
+                policy_bundle_versions: versions.clone(),
+                registry_version: 1,
+                revocation_seq: 1,
+                approval_h: None,
+                task_grant: None,
+                call_deadline: NOW.plus(Duration::from_secs(30)),
+            },
+            &target,
+            &body,
+        )
+        .unwrap();
+        let mut intent_port = WalIntentPort::new(
+            recorder.clone(),
+            tokio::runtime::Handle::current(),
+            Duration::from_secs(1),
+            slot.clone(),
+        );
+        intent_port
+            .record_intent(&DispatchIntentRequest {
+                operation: op,
+                request_digest: &digest,
+                policy_version: policy_digest,
+                registry_version: 1,
+                target: &target,
+                audience: &audience,
+                caller: Some(&caller),
+                token: Some(&token_facts),
+                trace_id: &trace_id,
+            })
+            .unwrap();
+        exchange
+            .release_authority()
+            .authorize(ReleaseGrant {
+                operation: op.clone(),
+                subject: subject.clone(),
+                backend: backend_name.clone(),
+                request_digest: digest,
+            })
+            .unwrap();
+        slot
+    };
+
+    let op1 = OperationId::parse("op-00000000-0000-4000-8000-000000000011").unwrap();
+    let op2 = OperationId::parse("op-00000000-0000-4000-8000-000000000012").unwrap();
+    let slot1 = prepare(&op1);
+    let slot2 = prepare(&op2);
+
+    let port1 = exchange.port(CallExchange {
+        trust: &trust,
+        facts: &slot1,
+        peer: None,
+    });
+    let port2 = exchange.port(CallExchange {
+        trust: &trust,
+        facts: &slot2,
+        peer: None,
+    });
+
+    let run = |mut port: tatarus_extproc_server::deployment::VaultExchangePort<_>,
+               op: OperationId| {
+        let target = target.clone();
+        let audience = audience.clone();
+        let caller = caller.clone();
+        let token_facts = token_facts.clone();
+        let trace_id = trace_id.clone();
+        std::thread::spawn(move || {
+            let req = TokenExchangeRequest {
+                operation: &op,
+                request_digest: &digest,
+                policy_version: policy_digest,
+                registry_version: 1,
+                target: &target,
+                audience: &audience,
+                caller: Some(&caller),
+                subject_token: None,
+                token: Some(&token_facts),
+                sender_cnf_thumbprint: &cnf,
+                hops_left: 1,
+                trace_id: &trace_id,
+            };
+            port.exchange(&req)
+        })
+    };
+
+    let handle1 = run(port1, op1);
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let handle2 = run(port2, op2);
+    std::thread::sleep(Duration::from_millis(50));
+    revoked.store(true, Ordering::SeqCst);
+    go_tx.send(()).unwrap();
+
+    assert!(handle1.join().unwrap().is_ok());
+    assert!(matches!(
+        handle2.join().unwrap(),
+        Err(PortFailure::Malformed)
+    ));
     assert_eq!(
         vault_calls.load(Ordering::SeqCst),
-        0,
-        "no release proof, no vault call"
+        1,
+        "external vault must never be called for a call revoked while waiting on locks"
+    );
+}
+
+/// Finding 3 mutation guard: if the clock advances past `call_deadline` during
+/// the replica oracle check, `release_at >= verified_proof.as_proof().expires_at()`
+/// must fail with `PortFailure::DeadlineExceeded` without calling the external vault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elapsed_release_deadline_after_oracle_check_returns_deadline_exceeded() {
+    use tatarus_core::{
+        ActionClasses, Effect, OperationId, ResourceUri, Sha256Digest, ToolName, TraceId, Txn,
+    };
+    use tatarus_dispatch_record::{DispatchRecorder, IntentFacts, RecorderConfig};
+    use tatarus_envoy::{
+        DispatchIntentPort, DispatchIntentRequest, TokenExchangePort, TokenExchangeRequest,
+    };
+    use tatarus_extproc::{FactsSlot, WalIntentPort};
+    use tatarus_extproc_server::deployment::{CallExchange, ExchangeSource, ReleaseGrant};
+    use tatarus_pep::{Caller, PortFailure, Target, TargetKind, TokenFacts};
+    use tatarus_wal::statement::BundleVersions;
+
+    let world = World::new();
+    let deployment = world.build_deployment_with(
+        Some(600),
+        world.exchange.clone(),
+        world
+            .token_service
+            .published_working_certificates()
+            .to_vec(),
+    );
+    let trust = deployment.trust();
+    let vault_calls = Arc::new(AtomicUsize::new(0));
+    let backend_name = BackendName::parse(CONNECTOR_NAME).unwrap();
+    let secret_ref = VaultSecretRef::new(
+        ExternalVaultKind::HashiCorpVault,
+        "acme.internal",
+        "tools/billing/token",
+    )
+    .unwrap();
+    let mut vault_routes = BTreeMap::new();
+    vault_routes.insert(
+        backend_name.clone(),
+        VaultRouteBinding::new(&backend_name, RouteKind::ToolBackend, secret_ref),
+    );
+    let exchange = VaultBrokerExchange::new(
+        world.exchange.clone(),
+        VaultBroker::new(Duration::from_secs(300)),
+        Box::new(ScriptedVault {
+            mode: Arc::new(Mutex::new(Ok((
+                "vault-never-released".to_owned(),
+                CredentialKind::ShortLivedAccessToken,
+            )))),
+            calls: Arc::clone(&vault_calls),
+            clock: world.clock.clone(),
+        }),
+        vault_routes,
+        "acme.internal",
+        world.clock.clone(),
+    )
+    .unwrap();
+
+    let clock_in_oracle = world.clock.clone();
+    let oracle_calls = Arc::new(AtomicUsize::new(0));
+    let oracle_calls_ref = Arc::clone(&oracle_calls);
+    // Advance clock past `call_deadline` on the second oracle check (inside `verify_release`).
+    exchange
+        .release_authority()
+        .set_oracle(move |_, _| {
+            if oracle_calls_ref.fetch_add(1, Ordering::SeqCst) == 1 {
+                clock_in_oracle.advance(Duration::from_secs(5));
+            }
+            Ok(false)
+        })
+        .unwrap();
+
+    let node = world.pki.node(&engine());
+    let recorder = DispatchRecorder::new(
+        world.replicas.client(2, Duration::from_secs(1)),
+        world.pki.signer(&node),
+        world.clock.clone(),
+        RecorderConfig::default(),
+    );
+    let audience = ResourceUri::parse(CONNECTOR_RESOURCE).unwrap();
+    let body = canonical_tools_call(READ_TOOL, "inv-2026-001", 1);
+    let digest = tatarus_crypto::sha256(&body);
+    let versions =
+        BundleVersions::new(std::iter::once((Namespace::parse("platform").unwrap(), 1)).collect())
+            .unwrap();
+    let policy_digest = versions.digest().unwrap();
+    let cnf = common::deployment::egress_thumbprint();
+    let trace_id = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let subject = Subject::parse("usr_0123456789abcdef").unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap();
+    let token_facts = TokenFacts::new(txn.clone(), subject.clone());
+    let caller = Caller::Workload {
+        id: agent(),
+        instance: None,
+    };
+    let target = Target {
+        audience: Some(audience.clone()),
+        kind: TargetKind::Tool,
+        classes: ActionClasses::from_recorded(Some(&[])),
+        effect: Effect::ReadOnly,
+    };
+    let op = OperationId::parse("op-00000000-0000-4000-8000-000000000013").unwrap();
+    let slot = FactsSlot::new();
+    slot.put_bound(
+        op.clone(),
+        IntentFacts {
+            txn: txn.clone(),
+            sub: subject.clone(),
+            actor: agent(),
+            backend: backend_name.clone(),
+            tool: ToolName::parse(READ_TOOL).unwrap(),
+            target: audience.clone(),
+            idempotency_key_digest: None,
+            tool_pin: Sha256Digest::from_bytes([5; 32]),
+            policy_bundle_versions: versions,
+            registry_version: 1,
+            revocation_seq: 1,
+            approval_h: None,
+            task_grant: None,
+            call_deadline: NOW.plus(Duration::from_secs(2)),
+        },
+        &target,
+        &body,
+    )
+    .unwrap();
+    let mut intent_port = WalIntentPort::new(
+        recorder,
+        tokio::runtime::Handle::current(),
+        Duration::from_secs(1),
+        slot.clone(),
+    );
+    intent_port
+        .record_intent(&DispatchIntentRequest {
+            operation: &op,
+            request_digest: &digest,
+            policy_version: policy_digest,
+            registry_version: 1,
+            target: &target,
+            audience: &audience,
+            caller: Some(&caller),
+            token: Some(&token_facts),
+            trace_id: &trace_id,
+        })
+        .unwrap();
+    exchange
+        .release_authority()
+        .authorize(ReleaseGrant {
+            operation: op.clone(),
+            subject: subject.clone(),
+            backend: backend_name,
+            request_digest: digest,
+        })
+        .unwrap();
+
+    let mut port = exchange.port(CallExchange {
+        trust: &trust,
+        facts: &slot,
+        peer: None,
+    });
+    let req = TokenExchangeRequest {
+        operation: &op,
+        request_digest: &digest,
+        policy_version: policy_digest,
+        registry_version: 1,
+        target: &target,
+        audience: &audience,
+        caller: Some(&caller),
+        subject_token: None,
+        token: Some(&token_facts),
+        sender_cnf_thumbprint: &cnf,
+        hops_left: 1,
+        trace_id: &trace_id,
+    };
+    assert!(matches!(
+        port.exchange(&req),
+        Err(PortFailure::DeadlineExceeded)
+    ));
+    assert_eq!(vault_calls.load(Ordering::SeqCst), 0);
+}
+
+/// Finding 7 / N6 startup binding check: `SecurityAdapters::load` must fail
+/// closed before opening adapters when a configured relationship route is
+/// missing, a configured vault backend is missing, or a sibling route targets
+/// a relationship-protected backend without a rule.
+#[test]
+fn security_adapters_startup_refuses_missing_or_uncovered_registry_bindings() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tatarus_extproc_server::deployment::{SecurityAdapterError, SecurityAdapters};
+
+    let mut world = World::new();
+    let ca = world.take_ca();
+    let dir = tempfile::tempdir().unwrap();
+    let pod = tatarus_core::PodUid::parse("00000000-0000-4000-8000-000000000001").unwrap();
+    let identity = identity_of(&ca, &engine(), Some(&pod), &world.clock);
+    let signer: Arc<dyn tatarus_crypto::Signer> = Arc::new(
+        tatarus_crypto::SigningKey::generate(tatarus_crypto::SignatureAlgorithm::Ed25519).unwrap(),
+    );
+    let node = NodeInstanceId::new(engine(), None);
+
+    let write_cfg = |name: &str, rel_route: &str, vault_backend: &str| {
+        let cfg_path = dir.path().join(name);
+        let cfg = serde_json::json!({
+            "opa": {
+                "socket": "/run/opa/opa.sock",
+                "uid": 10020,
+                "decision_path": "/v1/data/tatarus/allow",
+                "rule_owner": "acme"
+            },
+            "relationship": {
+                "host": "openfga.acme.internal",
+                "port": 8443,
+                "server_spiffe_id": "spiffe://acme.internal/ns/fga/sa/openfga",
+                "store_id": "01J00000000000000000000000",
+                "model_id": "01J00000000000000000000001",
+                "tenant": "acme",
+                "routes": [{
+                    "route": rel_route,
+                    "relation": "viewer",
+                    "record_arg": "id",
+                    "record_type": "invoice",
+                    "require_record": true
+                }]
+            },
+            "receipt_spool": {
+                "directory": "/data/spool",
+                "capacity": 1048576,
+                "sealing_key": "/data/seal",
+                "ledger_socket": "/run/audit/ledger.sock",
+                "ledger_uid": 10007
+            },
+            "vault": {
+                "host": "vault.acme.internal",
+                "port": 8200,
+                "server_spiffe_id": "spiffe://acme.internal/ns/vault/sa/vault",
+                "login_role": "gateway",
+                "tenant": "acme",
+                "routes": [{
+                    "backend": vault_backend,
+                    "reference": "billing-api",
+                    "vault_path": "secret/data/billing",
+                    "engine": "kv-v2",
+                    "field": "token"
+                }]
+            }
+        });
+        std::fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cfg_path
+    };
+
+    let guard = tatarus_trust::VersionGuard::open(&dir.path().join("g1.json")).unwrap();
+    let registry = tatarus_registry::Registry::load(
+        &world.signed_registry(&world.registry_file_at(1)),
+        &world.roots,
+        &guard,
+        NOW,
+    )
+    .unwrap();
+
+    // 1. Missing relationship route is refused by `check_bindings`.
+    let missing_route_cfg = write_cfg("missing-route.json", "no-such-route", CONNECTOR_NAME);
+    let err = SecurityAdapters::load(
+        &missing_route_cfg,
+        &registry,
+        Arc::clone(&identity),
+        node.clone(),
+        Arc::clone(&signer),
+        world.clock.clone(),
+    )
+    .err()
+    .expect("missing relationship route must fail");
+    assert!(
+        matches!(err, SecurityAdapterError::Refused(ref msg) if msg.contains("relationship route")),
+        "unexpected error: {err}"
+    );
+
+    // 2. Missing vault backend is refused by `check_bindings`.
+    let missing_vault_cfg = write_cfg("missing-vault.json", ROUTE, "no-such-backend");
+    let err = SecurityAdapters::load(
+        &missing_vault_cfg,
+        &registry,
+        Arc::clone(&identity),
+        node.clone(),
+        Arc::clone(&signer),
+        world.clock.clone(),
+    )
+    .err()
+    .expect("missing vault backend must fail");
+    assert!(
+        matches!(err, SecurityAdapterError::Refused(ref msg) if msg.contains("vault backend")),
+        "unexpected error: {err}"
+    );
+
+    // 3. Uncovered sibling route targeting the same relationship-protected backend is refused.
+    let mut sibling_file = world.registry_file_at(1);
+    let mut sibling = sibling_file.routes[0].clone();
+    sibling.id = RouteId::parse("billing-v2").unwrap();
+    sibling_file.routes.push(sibling);
+    let guard2 = tatarus_trust::VersionGuard::open(&dir.path().join("g2.json")).unwrap();
+    let multi_route_registry = tatarus_registry::Registry::load(
+        &world.signed_registry(&sibling_file),
+        &world.roots,
+        &guard2,
+        NOW,
+    )
+    .unwrap();
+    let sibling_cfg = write_cfg("sibling.json", ROUTE, CONNECTOR_NAME);
+    let err = SecurityAdapters::load(
+        &sibling_cfg,
+        &multi_route_registry,
+        identity,
+        node,
+        signer,
+        world.clock.clone(),
+    )
+    .err()
+    .expect("uncovered sibling route must fail at startup");
+    assert!(
+        matches!(err, SecurityAdapterError::Refused(ref msg) if msg.contains("billing-v2")),
+        "unexpected error: {err}"
     );
 }
