@@ -28,10 +28,10 @@
 )]
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::net::SocketAddr;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,6 +62,11 @@ const MAX_FILE_BYTES: u64 = 1 << 20;
 
 /// How often the identity files are checked for a renewed certificate.
 const IDENTITY_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long one control-plane working-certificate fetch may take. Startup and
+/// periodic refresh calls may establish a cold mutual-TLS connection to the
+/// Token Service rather than sitting on an inline request's 250 ms budget.
+const WORKING_CERTIFICATE_REFRESH_DEADLINE: Duration = Duration::from_secs(2);
 
 #[derive(Parser)]
 #[command(about, version)]
@@ -182,8 +187,19 @@ struct BackendArgs {
     state_dir: PathBuf,
     /// Initialize a new state directory from a JSON array of records.
     /// Omit on every subsequent start. Never overwrites an existing store.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "bootstrap_seed")]
     seed: Option<PathBuf>,
+    /// Initialize a new state directory from a JSON array of records on first
+    /// start only while `--bootstrap-not-after` has not elapsed. Once the
+    /// deadline passes, a missing store—even if its volume marker was also
+    /// lost—fails closed instead of re-seeding.
+    #[arg(long, conflicts_with = "seed", requires = "bootstrap_not_after")]
+    bootstrap_seed: Option<PathBuf>,
+    /// Exclusive Unix-millisecond deadline after which `--bootstrap-seed`
+    /// refuses to initialize a missing store (required with `--bootstrap-seed`).
+    /// Existing stores continue to reopen after this deadline.
+    #[arg(long, requires = "bootstrap_seed", value_name = "UNIX_MS")]
+    bootstrap_not_after: Option<i64>,
 }
 
 #[derive(clap::Args)]
@@ -235,8 +251,13 @@ impl TrustFiles {
     /// least one gateway that could present a credential. The same checks
     /// run at start and at every reload, so a catalog that would leave the
     /// connector unreachable is refused and the loaded one stays.
-    fn load(&self, resource: &ResourceUri, now: tatarus_core::UnixMillis) -> Result<TokenTrust> {
-        let mut trust = self.load_policy(resource, now)?;
+    fn load(
+        &self,
+        trust_domain: &TrustDomain,
+        resource: &ResourceUri,
+        now: tatarus_core::UnixMillis,
+    ) -> Result<TokenTrust> {
+        let mut trust = self.load_policy(trust_domain, resource, now)?;
         let certificates_bytes = read_bounded(&self.working_certificates)?;
         let working_certificates: Vec<Envelope> =
             serde_json::from_slice(&certificates_bytes).context("working certificates")?;
@@ -253,12 +274,18 @@ impl TrustFiles {
     /// Service is unavailable. An empty set cannot verify any credential.
     fn load_policy(
         &self,
+        trust_domain: &TrustDomain,
         resource: &ResourceUri,
         now: tatarus_core::UnixMillis,
     ) -> Result<TokenTrust> {
         let roots_bytes = read_bounded(&self.trust_roots)?;
         let roots =
             TrustRoots::load(&roots_bytes, &self.trust_roots_sha256).context("trust roots")?;
+        ensure!(
+            roots.trust_domain() == trust_domain,
+            "the trust roots belong to {}, not --trust-domain {trust_domain}",
+            roots.trust_domain()
+        );
         let catalog_bytes = read_bounded(&self.entry_catalog)?;
         let catalog =
             SignedEntryCatalog::load_from_bytes(&catalog_bytes, &roots, MIN_ENTRY_REVIEWERS, now)
@@ -295,7 +322,7 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
         decision_versions: args.decision_versions,
         working_certificates: args.working_certificates,
     };
-    let mut trust = files.load(&resource, clock.now())?;
+    let mut trust = files.load(&trust_domain, &resource, clock.now())?;
 
     let identity = IdentitySource::from_files(
         IdentityPaths {
@@ -344,7 +371,7 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
     let tls = server_config(
         identity.clone(),
         ServerTlsPolicy {
-            allowed_trust_domains: BTreeSet::from([trust_domain]),
+            allowed_trust_domains: BTreeSet::from([trust_domain.clone()]),
             require_pod_uid: true,
         },
     )
@@ -416,7 +443,7 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
                     () = refresh_requested.notified() => {}
                 }
                 let Some(deadline) =
-                    tokio::time::Instant::now().checked_add(Duration::from_millis(250))
+                    tokio::time::Instant::now().checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
                 else {
                     eprintln!("tatarus-connector: key refresh deadline overflowed");
                     failed = true;
@@ -455,33 +482,49 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
             };
             while hangup.recv().await.is_some() {
                 let result = if key_client.is_some() {
-                    files.load_policy(&resource, clock.now())
+                    files.load_policy(&trust_domain, &resource, clock.now())
                 } else {
-                    files.load(&resource, clock.now())
+                    files.load(&trust_domain, &resource, clock.now())
                 };
                 match result {
                     Ok(trust) => {
                         let gateways = trust.forwarding_gateways.len();
-                        if key_client.is_some() {
-                            let retained = connector
+                        let applied = if key_client.is_some() {
+                            connector
                                 .authorizer()
-                                .replace_trust_retaining_verified_keys(
+                                .try_replace_trust_retaining_verified_keys(
                                     trust,
                                     &token_service,
                                     clock.now(),
-                                );
-                            if retained == 0 {
+                                )
+                                .map(Some)
+                        } else {
+                            connector
+                                .authorizer()
+                                .try_replace_trust(trust)
+                                .map(|()| None)
+                        };
+                        match applied {
+                            Ok(Some(retained)) => {
+                                if retained == 0 {
+                                    eprintln!(
+                                        "tatarus-connector: no signing keys survived trust reload, refusing credentials until refresh"
+                                    );
+                                }
+                                refresh_requested.notify_one();
                                 eprintln!(
-                                    "tatarus-connector: no signing keys survived trust reload, refusing credentials until refresh"
+                                    "tatarus-connector: trust reloaded, {gateways} forwarding gateway(s)"
                                 );
                             }
-                            refresh_requested.notify_one();
-                        } else {
-                            connector.authorizer().replace_trust(trust);
+                            Ok(None) => {
+                                eprintln!(
+                                    "tatarus-connector: trust reloaded, {gateways} forwarding gateway(s)"
+                                );
+                            }
+                            Err(error) => eprintln!(
+                                "tatarus-connector: trust reload refused, the loaded trust stays in use: {error}"
+                            ),
                         }
-                        eprintln!(
-                            "tatarus-connector: trust reloaded, {gateways} forwarding gateway(s)"
-                        );
                     }
                     Err(error) => eprintln!(
                         "tatarus-connector: trust not reloaded, the loaded trust stays in use: {error:#}"
@@ -516,7 +559,7 @@ async fn fetch_working_certificates(
     clock: &dyn Clock,
 ) -> Result<Vec<Envelope>> {
     let deadline = tokio::time::Instant::now()
-        .checked_add(Duration::from_millis(250))
+        .checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
         .context("working-certificate refresh deadline")?;
     let response = client.keys(deadline).await?;
     Ok(verified_working_certificates(
@@ -548,10 +591,13 @@ async fn run_backend(args: BackendArgs) -> Result<()> {
     };
     // Validate the socket directory before a first start initializes the store.
     check_socket_directory(&args.socket, own_uid)?;
-    let store = Arc::new(open_backend(
+    let store = Arc::new(open_backend_with_bootstrap(
         &args.state_dir,
         args.seed.as_deref(),
+        args.bootstrap_seed.as_deref(),
+        args.bootstrap_not_after,
         own_uid,
+        &SystemClock,
     )?);
     let listener = UdsListener::bind(&args.socket, mode)
         .with_context(|| format!("bind {}", args.socket.display()))?;
@@ -579,6 +625,101 @@ async fn run_backend(args: BackendArgs) -> Result<()> {
         "tatarus-connector: record store stopped, {} connections cut off",
         report.connections_cut_off
     );
+    Ok(())
+}
+
+/// Opens the durable backend store, enforcing the `--bootstrap-not-after`
+/// provisioning window and writing the `.bootstrap-started` marker only after
+/// the seed has been validated and the store successfully initialized (Finding 3,
+/// Low #12).
+fn open_backend_with_bootstrap(
+    state_dir: &Path,
+    seed: Option<&Path>,
+    bootstrap_seed: Option<&Path>,
+    bootstrap_not_after: Option<i64>,
+    owner: u32,
+    clock: &dyn Clock,
+) -> Result<MemoryBackend> {
+    let Some(bootstrap_path) = bootstrap_seed else {
+        return open_backend(state_dir, seed, owner);
+    };
+    let deadline_ms = bootstrap_not_after
+        .context("--bootstrap-not-after <unix-ms> is required with --bootstrap-seed")?;
+    ensure!(
+        deadline_ms > 0,
+        "--bootstrap-not-after must be a positive Unix millisecond timestamp"
+    );
+    let not_after = tatarus_core::UnixMillis(deadline_ms);
+    let dir_name = state_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("backend state_dir must name a directory")?;
+    let parent = state_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let marker = parent.join(format!("{dir_name}.bootstrap-started"));
+
+    if let Ok(meta) = fs::symlink_metadata(&marker) {
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            "invalid bootstrap marker for backend at {}",
+            marker.display()
+        );
+    }
+    match fs::symlink_metadata(state_dir) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_dir(),
+                "invalid bootstrap path for backend at {}",
+                state_dir.display()
+            );
+            let store = open_backend(state_dir, None, owner)?;
+            if fs::symlink_metadata(&marker).is_err() {
+                record_bootstrap_marker(&marker, parent)?;
+            }
+            return Ok(store);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("inspect {}", state_dir.display())),
+    }
+
+    if fs::symlink_metadata(&marker).is_ok() {
+        bail!(
+            "backend is missing after bootstrap started at {}; inspect the retained volume",
+            state_dir.display()
+        );
+    }
+    let now = clock.now();
+    ensure!(
+        now < not_after,
+        "bootstrap window expired at {} (now {}); refusing to initialize missing backend store {}",
+        not_after.0,
+        now.0,
+        state_dir.display()
+    );
+    // Validate the seed and initialize the store BEFORE recording the marker
+    // so a bad seed never poisons retry (Low #12).
+    let store = open_backend(state_dir, Some(bootstrap_path), owner)?;
+    record_bootstrap_marker(&marker, parent)?;
+    Ok(store)
+}
+
+fn record_bootstrap_marker(marker: &Path, parent: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(marker)
+        .with_context(|| format!("record bootstrap marker {}", marker.display()))?;
+    File::open(marker)
+        .with_context(|| format!("open {}", marker.display()))?
+        .sync_all()
+        .with_context(|| format!("sync {}", marker.display()))?;
+    File::open(parent)
+        .with_context(|| format!("open {}", parent.display()))?
+        .sync_all()
+        .with_context(|| format!("sync {}", parent.display()))?;
     Ok(())
 }
 
@@ -639,6 +780,13 @@ async fn terminate() {
 /// rotate it.
 fn read_credential(path: &Path) -> Result<BackendCredential> {
     let (file, metadata) = open_regular(path)?;
+    let own_uid = PeerCredPolicy::current_process()?.uid;
+    ensure!(
+        metadata.uid() == own_uid || metadata.uid() == 0,
+        "{} is owned by UID {}, expected UID {own_uid} or 0",
+        path.display(),
+        metadata.uid()
+    );
     let mode = metadata.mode() & 0o777;
     ensure!(
         mode & 0o077 == 0,
@@ -646,9 +794,11 @@ fn read_credential(path: &Path) -> Result<BackendCredential> {
          (chmod 0600), and a credential that others could read must be rotated",
         path.display()
     );
-    let bytes = Zeroizing::new(read_rest(file, path)?);
+    let bytes = read_rest_zeroizing(file, path)?;
     let text = Zeroizing::new(
-        String::from_utf8(bytes.to_vec()).context("the backend credential is not UTF-8")?,
+        std::str::from_utf8(&bytes)
+            .context("the backend credential is not UTF-8")?
+            .to_owned(),
     );
     BackendCredential::parse(&text).context("backend credential")
 }
@@ -659,10 +809,77 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>> {
     read_rest(file, path)
 }
 
-/// Opens `path` and checks, on the handle, that it is a regular file of at
-/// most [`MAX_FILE_BYTES`].
+#[cfg(unix)]
+const fn o_nonblock() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        0x0080
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "mips",
+            target_arch = "mips64"
+        ))
+    ))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0o4000
+    }
+}
+
+/// Opens `path` with `O_NONBLOCK` (following symlinks for Kubernetes `..data`
+/// volume projections per `N7`) and checks, on the handle, that it is a
+/// regular file of at most [`MAX_FILE_BYTES`].
 fn open_regular(path: &Path) -> Result<(File, fs::Metadata)> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(o_nonblock());
+    let file = opts
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
     let metadata = file
         .metadata()
         .with_context(|| format!("read {}", path.display()))?;
@@ -692,4 +909,124 @@ fn read_rest(file: File, path: &Path) -> Result<Vec<u8>> {
         path.display()
     );
     Ok(contents)
+}
+
+/// Reads an opened secret file directly into a [`Zeroizing`] buffer so even
+/// partial or oversized reads are zeroized on drop.
+fn read_rest_zeroizing(file: File, path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let mut contents = Zeroizing::new(Vec::new());
+    file.take(MAX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut contents)
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        u64::try_from(contents.len()).unwrap_or(u64::MAX) <= MAX_FILE_BYTES,
+        "{} is larger than {MAX_FILE_BYTES} bytes",
+        path.display()
+    );
+    Ok(contents)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tatarus_core::{ManualClock, UnixMillis};
+
+    #[tokio::test]
+    async fn bootstrap_seed_enforces_deadline_post_validation_marker_and_reopen_after_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = PeerCredPolicy::current_process().unwrap().uid;
+        let state_dir = tmp.path().join("store");
+        let marker = tmp.path().join("store.bootstrap-started");
+        let bad_seed = tmp.path().join("bad.json");
+        fs::write(&bad_seed, b"{not-json-array").unwrap();
+        let good_seed = tmp.path().join("seed.json");
+        fs::write(&good_seed, b"[]").unwrap();
+
+        let now = UnixMillis(1_800_000_000_000);
+        let deadline = 1_800_000_060_000_i64;
+        let before = ManualClock::new(now);
+        let at_deadline = ManualClock::new(UnixMillis(deadline));
+        let after = ManualClock::new(UnixMillis(deadline + 1_000));
+
+        // Missing --bootstrap-not-after is refused.
+        assert!(
+            open_backend_with_bootstrap(&state_dir, None, Some(&good_seed), None, owner, &before)
+                .is_err()
+        );
+
+        // Bad seed fails WITHOUT creating the bootstrap marker so retry works (Low #12).
+        assert!(
+            open_backend_with_bootstrap(
+                &state_dir,
+                None,
+                Some(&bad_seed),
+                Some(deadline),
+                owner,
+                &before
+            )
+            .is_err()
+        );
+        assert!(
+            !marker.exists(),
+            "a failed seed must not leave a bootstrap marker blocking retries"
+        );
+
+        // Valid seed before deadline initializes store and writes marker.
+        drop(
+            open_backend_with_bootstrap(
+                &state_dir,
+                None,
+                Some(&good_seed),
+                Some(deadline),
+                owner,
+                &before,
+            )
+            .unwrap(),
+        );
+        assert!(state_dir.is_dir());
+        assert!(marker.is_dir());
+
+        // Existing store still reopens cleanly AFTER deadline.
+        drop(
+            open_backend_with_bootstrap(
+                &state_dir,
+                None,
+                Some(&good_seed),
+                Some(deadline),
+                owner,
+                &after,
+            )
+            .unwrap(),
+        );
+
+        // Missing store with marker present fails closed even before deadline.
+        fs::remove_dir_all(&state_dir).unwrap();
+        assert!(
+            open_backend_with_bootstrap(
+                &state_dir,
+                None,
+                Some(&good_seed),
+                Some(deadline),
+                owner,
+                &before
+            )
+            .is_err()
+        );
+
+        // Missing store AND missing marker (volume loss) at/after deadline fails closed (Finding 3).
+        fs::remove_dir(&marker).unwrap();
+        assert!(
+            open_backend_with_bootstrap(
+                &state_dir,
+                None,
+                Some(&good_seed),
+                Some(deadline),
+                owner,
+                &at_deadline
+            )
+            .is_err()
+        );
+        assert!(!state_dir.exists());
+    }
 }

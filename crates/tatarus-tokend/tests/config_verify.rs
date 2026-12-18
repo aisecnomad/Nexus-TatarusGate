@@ -786,7 +786,10 @@ async fn unreachable_proof_writer_prevents_startup() {
 #[test]
 fn signed_federation_is_validated_before_the_catalog_version_advances() {
     let deployment = Deployment::new();
-    let config = deployment.load(&deployment.config()).unwrap();
+    let no_replay_config = deployment.load(&deployment.config()).unwrap();
+    let mut with_replay = deployment.config();
+    with_replay["replay"] = json!("single_replica_memory");
+    let config = deployment.load(&with_replay).unwrap();
     let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
     let binding = json!({
         "name": "finance-idp",
@@ -812,6 +815,14 @@ fn signed_federation_is_validated_before_the_catalog_version_advances() {
     };
 
     write(json!([binding]));
+    assert!(
+        no_replay_config
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("replay store"),
+        "signed federation routes must be refused under ReplayMode::None"
+    );
     assert_eq!(config.check().unwrap().catalog_version(), 2);
     let before = state_files(&deployment);
     let mut duplicate = binding.clone();

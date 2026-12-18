@@ -1,10 +1,10 @@
 # Pre-Release 1a engineering distribution
 
-Version `0.1.0-pre.1a.1` builds for Linux amd64. The Actions job produces an engineering download for its exact Git revision. The bundle carries SHA-256 checksums, the OCI manifest digest, Cargo dependency notices, and build metadata. These engineering distribution artifacts are unsigned and unpublished. Protected publication and independent qualification have separate evidence requirements. [Engineering workflow](../../.github/workflows/commissioned-distribution.yml) · [Release verification](../../docs/how-to/verify-release-distribution.md) · [Results by contract claim](../../docs/how-to/pre-release-1a-claims.md)
+Version `0.1.0-pre.1a.1` builds for Linux amd64. The Actions job produces an engineering download for its exact Git revision. The bundle carries SHA-256 checksums, the OCI manifest digest, Cargo dependency notices, and build metadata. These engineering distribution artifacts are unsigned and unpublished. Protected publication and independent qualification have separate evidence requirements. [Engineering workflow](../../.github/workflows/engineering-distribution.yml) · [Release verification](../../docs/how-to/verify-release-distribution.md) · [Results by contract claim](../../docs/how-to/pre-release-1a-claims.md)
 
 | Download | Contents |
 | --- | --- |
-| `tatarusgate-0.1.0-pre.1a.1-linux-amd64.oci.tar` | Debian 13 slim image containing the five executables, Cedar floor source and license notices. The default command displays CLI help. |
+| `tatarusgate-0.1.0-pre.1a.1-linux-amd64.oci.tar` | Shell-free Debian 13 distroless image (`gcr.io/distroless/cc-debian13:nonroot`) containing the five executables, Cedar floor source, CycloneDX Cargo SBOM, and license notices. The default command displays CLI help. |
 | `tatarusgate-0.1.0-pre.1a.1.tgz` | Helm chart for stock Envoy, the processing server, Token Service, revocation service, three receipt WAL replicas, and the connector with its records backend. |
 | `nexus-tatarusgate_0.1.0~pre.1a.1_amd64.deb` | Debian package with binaries in `/usr/bin`, floor under `/usr/share/tatarusgate/policy/`, and notices and build metadata under `/usr/share/doc/nexus-tatarusgate/`. |
 | `nexus-tatarusgate-0.1.0-pre.1a.1-linux-amd64.tar.gz` | Five prebuilt executables with permissions preserved, the floor, the MIT license, third-party notices and `build-info.json`. |
@@ -12,16 +12,13 @@ Version `0.1.0-pre.1a.1` builds for Linux amd64. The Actions job produces an eng
 | `engineering-fixture-source.tar.gz` | Source and operating instructions for generating fresh read-only test inputs in a private test environment. [Commissioning exercise](../rehearsal/commission/README.md) |
 | `bin/` | The same five binaries individually. The archive preserves executable modes when transferring between machines. |
 
-`tatarusctl` provides operator commands and the revocation service. `tatarus-extproc-server` serves Envoy's external processing API. `tatarus-tokend` handles token exchange. `tatarus-wald` serves a receipt-log replica. `tatarus-connector` runs the first-party connector and its Unix-socket records backend. The package installs files only. Starting services requires commissioned identities, signed inputs and durable volumes. The current standalone processor can serve the enrolled read path. Staging a human-approved write currently requires the trusted host described in the contract. [Helm operator guide](../helm/commissioned-tatarusgate/README.md) · [Task and approval authority](../../docs/release-contract.md#rc-4-untrusted-content-cannot-grant-authority)
+`tatarusctl` provides operator commands and the revocation service. `tatarus-extproc-server` serves Envoy's external processing API. `tatarus-tokend` handles token exchange. `tatarus-wald` serves a receipt-log replica. `tatarus-connector` runs the first-party connector and its Unix-socket records backend. The package installs files only. Starting services requires commissioned identities, signed inputs and durable volumes. The current standalone processor can serve the enrolled read path. Staging a human-approved write currently requires the trusted host described in the contract. [Helm operator guide](../helm/tatarusgate/README.md) · [Task and approval authority](../../docs/release-contract.md#rc-4-untrusted-content-cannot-grant-authority)
 
 ## Build from a clean checkout
 
-Use Linux amd64 with a Debian-family packaging environment, GNU coreutils, Bash, Git, Python 3.12 or 3.13 with venv, a C/C++ toolchain with CMake and Perl, binutils, dpkg-dev, rustup, Docker Engine 25 or newer with Buildx and the classic image store used for the tested OCI export, and Helm 4.3.3. Use the repository's pinned Rust toolchain and its standard-library notices. The initial build downloads locked Cargo dependencies, toolchain components and the pinned Debian base. Choose a new output directory outside the checkout. The build verifies the exported files before making them available.
+Use Linux amd64 with a Debian-family packaging environment, GNU coreutils, Bash, Git, Python 3.11 or newer, a C/C++ toolchain with CMake and Perl, binutils, dpkg-dev, rustup, Docker Engine 25 or newer with Buildx and the classic image store used for the tested OCI export, and Helm 4.3.3. Use the repository's pinned Rust toolchain and its standard-library notices. The initial build downloads locked Cargo dependencies, toolchain components and the pinned Debian base. Choose a new output directory outside the checkout. The build verifies the exported files before making them available.
 
 ```sh
-python3 -m venv ../tatarusgate-chart-validation
-export CHART_PYTHON="$(realpath ../tatarusgate-chart-validation)/bin/python"
-"$CHART_PYTHON" -I -m pip install --isolated --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
 rustup show active-toolchain
 rustup component add rust-docs
 bash deploy/distribution/build.sh ../tatarusgate-engineering-1a
@@ -69,4 +66,4 @@ For an offline containerd cluster, import the archive into the Kubernetes namesp
 sudo ctr -n k8s.io images import --digests tatarusgate-0.1.0-pre.1a.1-linux-amd64.oci.tar
 ```
 
-Follow the chart's operator guide to prepare the nonsecret deployment values, image references, identity Secrets, signed policy envelopes, durable state and first-install bootstrap settings. The floor source in the download supplies the canonical bytes to verify during policy commissioning. It needs a signed envelope for the chosen trust roots before the processor accepts it. The chart supports verification and rollback against retained volumes. [Helm deployment and recovery](../helm/commissioned-tatarusgate/README.md)
+Follow the chart's operator guide to prepare the nonsecret deployment values, image references, identity Secrets, signed policy envelopes, durable state and first-install bootstrap settings. The floor source in the download supplies the canonical bytes to verify during policy commissioning. It needs a signed envelope for the chosen trust roots before the processor accepts it. The chart supports verification and rollback against retained volumes. [Helm deployment and recovery](../helm/tatarusgate/README.md)

@@ -283,10 +283,10 @@ fn receipt_ledger(
     for event in events {
         match event {
             ReceiptEvent::Register(chain) => {
-                ledger.register_node_chain(chain, roots, now)?;
+                ledger.register_historical_node_chain(chain, roots, now)?;
             }
             ReceiptEvent::Receipt(receipt) => {
-                ledger.append_receipt(&receipt, roots, now)?;
+                ledger.append_historical_receipt(&receipt, roots, now)?;
             }
         }
     }

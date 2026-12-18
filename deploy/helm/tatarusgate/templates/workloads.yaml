@@ -1,178 +1,372 @@
-{{- if not .Values.bootstrap }}
-{{- $prefix := include "gate.prefix" . -}}
-{{- $ports := dict "envoy" 8443 "processor" 9443 "token" 8443 "connector" 8443 -}}
-{{- $binaries := dict "envoy" "envoy" "processor" "tatarus-extproc-server" "token" "tatarus-tokend" "connector" "tatarus-connector" -}}
-{{- $roles := list "token" "wal-0" "wal-1" "wal-2" -}}
-{{- if .Values.gateway.enabled -}}
-  {{- $roles = concat $roles (list "envoy" "processor" "connector") -}}
-{{- end -}}
-{{- $config := (include (print $.Template.BasePath "/config.yaml") . | fromYaml).data -}}
+{{- include "tg.validate" . }}
+{{- $root := . }}
+{{- $gwName := printf "%s-gateway" $root.Release.Name }}
+{{- $gwCtx := dict "root" $root "component" "gateway" }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $gwName }}
+  labels: {{ include "tg.labels" $gwCtx | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $gwName }}
+  labels: {{ include "tg.labels" $gwCtx | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector: {{ include "tg.labels" $gwCtx | nindent 4 }}
+  ports:
+    - {name: tls, port: 8443, targetPort: tls, protocol: TCP}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $gwName }}
+  labels: {{ include "tg.labels" $gwCtx | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels: {{ include "tg.labels" $gwCtx | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ include "tg.labels" $gwCtx | nindent 8 }}
+      annotations:
+        tatarusgate.io/input-revision: {{ $root.Values.inputRevision | quote }}
+        tatarusgate.io/envoy-bootstrap-sha256: {{ tpl ($root.Files.Get "files/envoy.yaml") $root | sha256sum }}
+    spec:
+      serviceAccountName: {{ $gwName }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10010
+        runAsGroup: 10010
+        fsGroup: 10010
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: stage-gateway
+          image: {{ $root.Values.images.services | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          securityContext:
+            runAsUser: 10010
+            {{- include "tg.lockdown" $gwCtx | nindent 12 }}
+          command: ["/usr/local/bin/tatarusctl"]
+          args:
+            - stage-runtime
+            - --copy-dir
+            - /source/gateway:/work/identity
+            - --copy-dir
+            - /source/envoy-client:/work/envoy-client
+          volumeMounts:
+            - {name: gateway-private, mountPath: /work}
+            - {name: gateway-source, mountPath: /source/gateway, readOnly: true}
+            - {name: envoy-client-source, mountPath: /source/envoy-client, readOnly: true}
+      containers:
+        - name: gateway
+          image: {{ $root.Values.images.envoy | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          command: ["/usr/local/bin/envoy"]
+          args: ["-c", "/etc/tatarus/envoy.yaml", "--disable-hot-restart", "--log-level", "warning"]
+          ports: [{name: tls, containerPort: 8443, protocol: TCP}]
+          readinessProbe: {tcpSocket: {port: tls}, periodSeconds: 5}
+          securityContext:
+            runAsUser: 10010
+            {{- include "tg.lockdown" $gwCtx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
+          volumeMounts:
+            - {name: gateway-private, mountPath: /run/tatarus, readOnly: true}
+            - {name: envoy-config, mountPath: /etc/tatarus, readOnly: true}
+      volumes:
+        - name: envoy-config
+          configMap: {name: {{ $gwName }}-bootstrap}
+        - name: envoy-client-source
+          secret:
+            secretName: {{ $root.Values.envoyClientSecret | default (printf "%s-envoy-client-identity" $root.Release.Name) | quote }}
+            items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+            defaultMode: 0400
+        - name: gateway-source
+          secret:
+            secretName: {{ get $root.Values.identitySecrets "gateway" | default (printf "%s-identity" $gwName) | quote }}
+            defaultMode: 0400
+        - name: gateway-private
+          emptyDir: {medium: Memory, sizeLimit: 4Mi}
+{{- $roles := list (dict "name" "processor" "binary" "tatarus-extproc-server" "port" 9443 "uid" 10011) (dict "name" "connector" "binary" "tatarus-connector" "port" 8443 "uid" 10012) (dict "name" "tokend" "binary" "tatarus-tokend" "port" 8443 "uid" 10014) (dict "name" "revocation" "binary" "tatarusctl" "port" 8443 "uid" 10015) }}
+{{- range $n := until 3 }}
+{{- $roles = append $roles (dict "name" "wal" "binary" "tatarus-wald" "port" 8443 "uid" (add 10020 $n) "ordinal" $n) }}
+{{- end }}
 {{- range $role := $roles }}
-{{- $name := printf "%s-%s" $prefix $role }}
-{{- $wal := hasPrefix "wal-" $role }}
-{{- $port := get $ports $role | default 7000 }}
-{{- $binary := get $binaries $role | default "tatarus-wald" }}
-{{- $containers := ternary (list "connector" "backend") (list $role) (eq $role "connector") }}
+{{- $roleName := $role.name }}
+{{- $wal := eq $roleName "wal" }}
+{{- $processor := eq $roleName "processor" }}
+{{- $connector := eq $roleName "connector" }}
+{{- $suffix := $roleName }}
+{{- if $wal }}{{ $suffix = printf "wal-%d" (int $role.ordinal) }}{{ end }}
+{{- $name := printf "%s-%s" $root.Release.Name $suffix }}
+{{- $ctx := dict "root" $root "component" $roleName "ordinal" $role.ordinal }}
+{{- $args := dict "root" $root "component" $roleName }}
+{{- $gid := ternary 12000 $role.uid $connector }}
+{{- $claim := get $root.Values.existingClaims $suffix }}
 ---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ $name }}
-  labels:
-    {{- include "gate.labels" $ | nindent 4 }}
-    app.kubernetes.io/component: {{ $role }}
+  labels: {{ include "tg.labels" $ctx | nindent 4 }}
 automountServiceAccountToken: false
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ $name }}
-  labels:
-    {{- include "gate.labels" $ | nindent 4 }}
-    app.kubernetes.io/component: {{ $role }}
+  labels: {{ include "tg.labels" $ctx | nindent 4 }}
 spec:
   type: ClusterIP
-  selector:
-    {{- include "gate.labels" $ | nindent 4 }}
-    app.kubernetes.io/component: {{ $role }}
+  selector: {{ include "tg.labels" $ctx | nindent 4 }}
   ports:
-    - {name: tls, protocol: TCP, port: {{ $port }}, targetPort: tls}
+    - {name: tls, port: {{ $role.port }}, targetPort: tls, protocol: TCP}
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: {{ $name }}
-  labels:
-    {{- include "gate.labels" $ | nindent 4 }}
-    app.kubernetes.io/component: {{ $role }}
+  labels: {{ include "tg.labels" $ctx | nindent 4 }}
 spec:
   replicas: 1
-  strategy: {type: Recreate}
-  revisionHistoryLimit: 2
+  serviceName: {{ $name }}
   selector:
-    matchLabels:
-      {{- include "gate.labels" $ | nindent 6 }}
-      app.kubernetes.io/component: {{ $role }}
+    matchLabels: {{ include "tg.labels" $ctx | nindent 6 }}
   template:
     metadata:
-      {{- if hasKey $config $role }}
+      labels: {{ include "tg.labels" $ctx | nindent 8 }}
       annotations:
-        checksum/config: {{ get $config $role | sha256sum | quote }}
-      {{- end }}
-      labels:
-        {{- include "gate.labels" $ | nindent 8 }}
-        app.kubernetes.io/component: {{ $role }}
-        {{- if $wal }}
-        tatarusgate.io/wal: "true"
-        {{- end }}
+        tatarusgate.io/input-revision: {{ $root.Values.inputRevision | quote }}
     spec:
-      {{- include "gate.pod" $ | nindent 6 }}
       serviceAccountName: {{ $name }}
-      terminationGracePeriodSeconds: 60
-      {{- if and $wal $.Values.wal.requireDistinctNodes }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ $role.uid }}
+        runAsGroup: {{ $gid }}
+        # Lets this UID create its state directory. Private keys are copied
+        # after that adjustment, mode 0400, owned by the UID that opens them.
+        # The process does not open the group-readable projection.
+        fsGroup: {{ $gid }}
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      {{- if $wal }}
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             - topologyKey: kubernetes.io/hostname
               labelSelector:
                 matchLabels:
-                  {{- include "gate.labels" $ | nindent 18 }}
-                  tatarusgate.io/wal: "true"
+                  app.kubernetes.io/name: tatarusgate
+                  app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+                  app.kubernetes.io/component: wal
+      tolerations: {{ $root.Values.wal.tolerations | toJson }}
       {{- end }}
       initContainers:
-        {{- range $container := $containers }}
-        {{- include "gate.stage" (dict "root" $ "role" $container) | nindent 8 }}
-        {{- end }}
-        {{- if or $wal (eq $role "token") }}
-        - name: check-config
-          image: {{ include "gate.image" $ }}
-          {{- include "gate.security" 65532 | nindent 10 }}
-          command: ["/usr/local/bin/{{ $binary }}"]
-          args: ["check-config", "--config", "/etc/gate/config"]
+        - name: stage-inputs
+          image: {{ $root.Values.images.services | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          securityContext: {{ include "tg.lockdown" $ctx | nindent 12 }}
+          command: ["/usr/local/bin/tatarusctl"]
+          args:
+            - stage-runtime
+            - --copy-dir
+            - /source/identity:/work/identity
+            - --copy-dir
+            - /source/config:/work/config
+            {{- if not $connector }}
+            - --mkdir
+            - 0700:/var/lib/tatarus/private
+            {{- end }}
+            {{- if $processor }}
+            - --copy-dir
+            - /source/envoy-client:/work/envoy-client
+            {{- end }}
+            {{- if eq $roleName "revocation" }}
+            - --mkdir
+            - 0700:/var/lib/tatarus/private/operator
+            {{- if $root.Values.bootstrap.revocation }}
+            - --bootstrap-journal
+            - /var/lib/tatarus/private/journal
+            - --bootstrap-not-after
+            - {{ printf "%d" (int64 $root.Values.bootstrap.notAfter) | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if $wal }}
+            - --mkdir
+            - 0700:/var/lib/tatarus/private/log
+            - --mkdir
+            - 0700:/var/lib/tatarus/private/guard
+            {{- end }}
+            {{- if eq $roleName "tokend" }}
+            - --copy-dir
+            - /source/keystore:/work/keystore
+            {{- end }}
+            {{- if $connector }}
+            - --copy-file
+            - /source/backend/credential:/work/private/credential
+            {{- end }}
           volumeMounts:
-            - {name: runtime-{{ $role }}, mountPath: /etc/gate, subPath: live, readOnly: true}
-            - {name: data, mountPath: /data, subPath: private}
+            - {name: inputs, mountPath: /work}
+            {{- if $processor }}
+            - {name: envoy-client-source, mountPath: /source/envoy-client, readOnly: true}
+            {{- end }}
+            - {name: identity-source, mountPath: /source/identity, readOnly: true}
+            - {name: config-source, mountPath: /source/config, readOnly: true}
+            {{- if not $connector }}
+            - {name: state, mountPath: /var/lib/tatarus}
+            {{- end }}
+            {{- if $connector }}
+            - {name: backend-source, mountPath: /source/backend, readOnly: true}
+            {{- end }}
+            {{- if eq $roleName "tokend" }}
+            - {name: keystore-source, mountPath: /source/keystore, readOnly: true}
+            {{- end }}
+        {{- if $connector }}
+        - name: stage-backend
+          image: {{ $root.Values.images.services | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          securityContext:
+            runAsUser: 10013
+            {{- include "tg.lockdown" $ctx | nindent 12 }}
+          command: ["/usr/local/bin/tatarusctl"]
+          args:
+            - stage-runtime
+            - --copy-file
+            - /source/backend/credential:/work/private/credential
+            - --mkdir
+            - 0710:/run/backend/private
+          volumeMounts:
+            - {name: backend-private, mountPath: /work}
+            - {name: backend-source, mountPath: /source/backend, readOnly: true}
+            - {name: socket, mountPath: /run/backend}
         {{- end }}
       containers:
-        - name: {{ $role }}
-          image: {{ ternary (include "gate.envoyImage" $) (include "gate.image" $) (eq $role "envoy") }}
-          {{- include "gate.security" 65532 | nindent 10 }}
-          command: ["/usr/local/bin/{{ $binary }}"]
-          args:
-            {{- include "gate.args" (dict "role" $role "root" $ "port" $port) | nindent 12 }}
+        - name: {{ $roleName }}
+          image: {{ $root.Values.images.services | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          command: [{{ printf "/usr/local/bin/%s" $role.binary | quote }}]
+          args: {{ include "tg.roleArgs" $args }}
           ports:
-            - {name: tls, containerPort: {{ $port }}, protocol: TCP}
-          startupProbe:
-            tcpSocket: {port: tls}
-            periodSeconds: 5
-            failureThreshold: 36
-          readinessProbe:
-            tcpSocket: {port: tls}
-            periodSeconds: 10
-          resources:
-            requests: {cpu: 100m, memory: 128Mi}
-            limits: {memory: 1Gi}
+            - {name: tls, containerPort: {{ $role.port }}, protocol: TCP}
+          readinessProbe: {tcpSocket: {port: tls}, periodSeconds: 5}
+          securityContext: {{ include "tg.lockdown" $ctx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
           volumeMounts:
-            - {name: runtime-{{ $role }}, mountPath: /etc/gate, subPath: live, readOnly: true}
-            {{- if eq $role "connector" }}
-            - {name: socket, mountPath: /socket, readOnly: true}
-            {{- else if ne $role "envoy" }}
-            - {name: data, mountPath: /data, subPath: private}
+            - {name: inputs, mountPath: /run/tatarus, readOnly: true}
+            {{- if $connector }}
+            - {name: socket, mountPath: /run/backend, readOnly: true}
+            {{- else }}
+            - {name: state, mountPath: /var/lib/tatarus}
             {{- end }}
-        {{- if eq $role "connector" }}
+        {{- if $connector }}
         - name: backend
-          image: {{ include "gate.image" $ }}
-          {{- include "gate.security" 65531 | nindent 10 }}
+          image: {{ $root.Values.images.services | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
           command: ["/usr/local/bin/tatarus-connector"]
           args:
             - backend
-            - "--socket=/socket/private/records.sock"
-            - "--credential=/etc/gate/credential"
-            - "--state-dir=/data/records"
-            - "--connector-uid=65532"
-            - "--socket-group=65532"
-          resources:
-            requests: {cpu: 50m, memory: 64Mi}
-            limits: {memory: 512Mi}
+            - --socket
+            - /run/backend/private/records.sock
+            - --credential
+            - /run/tatarus/private/credential
+            - --connector-uid
+            - "10012"
+            - --socket-group
+            - "12000"
+            - --state-dir
+            - /var/lib/tatarus/store
+            {{- if $root.Values.bootstrap.backend }}
+            - --bootstrap-seed
+            - /seed/records.json
+            - --bootstrap-not-after
+            - {{ printf "%d" (int64 $root.Values.bootstrap.notAfter) | quote }}
+            {{- end }}
+          readinessProbe:
+            exec: {command: ["/usr/local/bin/tatarusctl", "check-socket", "--path", "/run/backend/private/records.sock"]}
+            periodSeconds: 5
+          securityContext:
+            runAsUser: 10013
+            {{- include "tg.lockdown" $ctx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
           volumeMounts:
-            - {name: runtime-backend, mountPath: /etc/gate, subPath: live, readOnly: true}
-            - {name: socket, mountPath: /socket}
-            - {name: data, mountPath: /data, subPath: private}
+            - {name: backend-private, mountPath: /run/tatarus, readOnly: true}
+            - {name: socket, mountPath: /run/backend}
+            - {name: state, mountPath: /var/lib/tatarus}
+            {{- if $root.Values.bootstrap.backend }}
+            - {name: seed, mountPath: /seed, readOnly: true}
+            {{- end }}
         {{- end }}
       volumes:
-        {{- range $container := $containers }}
-        - name: runtime-{{ $container }}
-          emptyDir: {medium: Memory, sizeLimit: 8Mi}
-        - name: inputs-{{ $container }}
-          {{- include "gate.projected" (dict "root" $ "role" $container) | nindent 10 }}
-        {{- end }}
-        {{- if eq $role "token" }}
-        - name: keys
+        - name: inputs
+          emptyDir: {medium: Memory, sizeLimit: 32Mi}
+        - name: identity-source
           secret:
-            secretName: {{ $prefix }}-token-keys-{{ $.Values.inputsRevision }}
-            defaultMode: 292
+            secretName: {{ get $root.Values.identitySecrets $suffix | default (printf "%s-identity" $name) | quote }}
+            defaultMode: 0400
+        {{- if $processor }}
+        - name: envoy-client-source
+          secret:
+            secretName: {{ $root.Values.envoyClientSecret | default (printf "%s-envoy-client-identity" $root.Release.Name) | quote }}
+            items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+            defaultMode: 0400
         {{- end }}
-        {{- if eq $role "connector" }}
+        - name: config-source
+          configMap:
+            name: {{ get $root.Values.configMaps $suffix | default (printf "%s-config" $name) | quote }}
+            defaultMode: 0400
+        {{- if $connector }}
+        - name: backend-private
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
         - name: socket
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: backend-source
+          secret:
+            secretName: {{ $root.Values.backendCredentialSecret | default (printf "%s-backend-credential" $root.Release.Name) | quote }}
+            items: [{key: credential, path: credential}]
+            defaultMode: 0400
+        {{- if $root.Values.bootstrap.backend }}
+        - name: seed
+          configMap:
+            name: {{ $root.Values.backendSeedConfigMap | default (printf "%s-backend-seed" $root.Release.Name) | quote }}
+            items: [{key: records.json, path: records.json}]
         {{- end }}
-        {{- if ne $role "envoy" }}
-        - name: data
-          persistentVolumeClaim:
-            claimName: {{ $name }}
         {{- end }}
-{{- end }}
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: {{ $prefix }}-wal
-  labels:
-    {{- include "gate.labels" . | nindent 4 }}
-spec:
-  minAvailable: 2
-  selector:
-    matchLabels:
-      {{- include "gate.labels" . | nindent 6 }}
-      tatarusgate.io/wal: "true"
+        {{- if eq $roleName "tokend" }}
+        - name: keystore-source
+          secret:
+            secretName: {{ $root.Values.tokenKeyStoreSecret | default (printf "%s-tokend-keystore" $root.Release.Name) | quote }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if $claim }}
+        - name: state
+          persistentVolumeClaim: {claimName: {{ $claim | quote }}}
+        {{- end }}
+  {{- if not $claim }}
+  volumeClaimTemplates:
+    - metadata: {name: state}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- if $root.Values.storage.className }}
+        storageClassName: {{ $root.Values.storage.className | quote }}
+        {{- end }}
+        resources:
+          requests: {storage: {{ $root.Values.storage.size | quote }}}
+  {{- end }}
 {{- end }}

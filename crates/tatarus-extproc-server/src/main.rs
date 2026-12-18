@@ -98,6 +98,11 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 /// How often the identity files are checked for a renewed certificate.
 const IDENTITY_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long one control-plane working-certificate fetch may take. Startup and
+/// reload calls open a cold mutual-TLS connection to the Token Service rather
+/// than sitting on an Envoy request's 250 ms hot-path exchange budget.
+const WORKING_CERTIFICATE_REFRESH_DEADLINE: Duration = Duration::from_secs(2);
+
 /// The name this gateway gives itself in `_meta` of forwarded calls.
 const IMPLEMENTATION_NAME: &str = "tatarus-gateway";
 
@@ -582,8 +587,9 @@ async fn run(args: ServeArgs) -> Result<()> {
             parts.clock.clone(),
         )
         .context("--security-adapters")?;
-        let (exchange, advisor, relationship, spool, stream) =
-            adapters.wrap_exchange(exchange, parts.clock.clone());
+        let (exchange, advisor, relationship, spool, stream) = adapters
+            .wrap_exchange(exchange, parts.clock.clone())
+            .context("--security-adapters")?;
         let deployment = Deployment::new(
             config,
             loaded.trust,
@@ -722,7 +728,7 @@ where
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let Some(deadline) =
-                    tokio::time::Instant::now().checked_add(Duration::from_millis(250))
+                    tokio::time::Instant::now().checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
                 else {
                     eprintln!("tatarus-extproc-server: key refresh deadline overflowed");
                     failed = true;
@@ -751,7 +757,7 @@ where
         async move {
             while hangup.recv().await.is_some() {
                 let result = async {
-                    let mut trust = inputs.reload_trust(clock.now())?;
+                    let mut trust = inputs.reload_trust_staged(clock.now())?;
                     if let Some(client) = &key_client {
                         trust.working_certificates = fetch_working_certificates(
                             client,
@@ -761,6 +767,8 @@ where
                         )
                         .await?;
                     }
+                    deployment.check_trust(&trust)?;
+                    inputs.commit_registry(&trust.registry)?;
                     let version = trust.registry.version();
                     let next_roots = trust.roots.clone();
                     deployment.replace_trust(trust)?;
@@ -900,7 +908,7 @@ async fn fetch_working_certificates(
     clock: &dyn Clock,
 ) -> Result<Vec<tatarus_crypto::dsse::Envelope>> {
     let deadline = tokio::time::Instant::now()
-        .checked_add(Duration::from_millis(250))
+        .checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
         .context("working-certificate refresh deadline")?;
     let response = client.keys(deadline).await?;
     Ok(verified_working_certificates(

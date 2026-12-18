@@ -159,6 +159,25 @@ pub enum DeploymentError {
     /// The vault release authority could not install its revocation check.
     #[error("the vault release authority could not be armed")]
     ReleaseAuthority,
+    /// A relationship rule names a route absent from the signed Registry.
+    #[error("relationship route {0} is absent from the signed Registry")]
+    MissingRelationshipRoute(RouteId),
+    /// A Registry route targets a relationship-protected backend without a rule (`N6`).
+    #[error(
+        "route {route} targets relationship-protected backend {backend} without a relationship rule"
+    )]
+    UncoveredRelationshipRoute {
+        /// The unguarded route in the Registry.
+        route: RouteId,
+        /// The protected backend it targets.
+        backend: tatarus_core::BackendName,
+    },
+    /// A vault binding names a backend absent from the signed Registry.
+    #[error("vault backend {0} is absent from the signed Registry")]
+    MissingVaultBackend(tatarus_core::BackendName),
+    /// An internal security-state lock was poisoned.
+    #[error(transparent)]
+    Poisoned(#[from] LockPoisoned),
 }
 
 /// What every call shares. Private: calls reach it through [`RoutePorts`].
@@ -340,6 +359,14 @@ impl<X: ExchangeSource> Deployment<X> {
     /// `POL-129`, `DEP-126..129`) enforcing user-to-record relationships and
     /// task-scope membership before policy evaluation and dispatch.
     pub fn with_relationship_gate(self, gate: Arc<RelationshipGate>) -> Self {
+        let current_trust = self.shared.trust();
+        if let Err(error) = gate.bind_registry(&current_trust.registry) {
+            tracing::error!(
+                ?error,
+                "relationship gate bound against Registry with missing or uncovered route; \
+                 unguarded routes on protected backends will fail closed"
+            );
+        }
         if let Ok(mut slot) = self.shared.relationship.write() {
             *slot = Some(gate);
         }
@@ -395,14 +422,59 @@ impl<X: ExchangeSource> Deployment<X> {
         self
     }
 
-    /// Replaces the Registry, roots and working certificates for calls that
-    /// begin from now on. Refused when the new Registry is for another trust
-    /// domain.
-    pub fn replace_trust(&self, trust: TrustState) -> Result<(), DeploymentError> {
+    /// Verifies that `trust` matches this deployment's trust domain and
+    /// satisfies all armed Gate 5 relationship and Gate 7 vault Registry
+    /// bindings without mutating live deployment state (`N1`, `N6`).
+    ///
+    /// # Errors
+    /// Returns [`DeploymentError`] if the trust domain differs, a bound route
+    /// or vault backend is missing, or a route targets a protected backend
+    /// without a relationship rule.
+    pub fn check_trust(&self, trust: &TrustState) -> Result<(), DeploymentError> {
         if trust.registry.trust_domain().as_str() != self.shared.trust_domain.as_str()
             || trust.roots.trust_domain().as_str() != self.shared.trust_domain.as_str()
         {
             return Err(DeploymentError::TrustDomain);
+        }
+        if let Some(gate) = self.shared.relationship()? {
+            gate.check_registry(&trust.registry)
+                .map_err(|err| match err {
+                    relationship::RelationshipRegistryError::MissingRoute(route) => {
+                        DeploymentError::MissingRelationshipRoute(route)
+                    }
+                    relationship::RelationshipRegistryError::UncoveredRoute { route, backend } => {
+                        DeploymentError::UncoveredRelationshipRoute { route, backend }
+                    }
+                    relationship::RelationshipRegistryError::Poisoned(poisoned) => {
+                        DeploymentError::Poisoned(poisoned)
+                    }
+                })?;
+        }
+        self.exchange
+            .check_registry(&trust.registry)
+            .map_err(DeploymentError::MissingVaultBackend)?;
+        Ok(())
+    }
+
+    /// Replaces the Registry, roots and working certificates for calls that
+    /// begin from now on. Refused when the new Registry is for another trust
+    /// domain, omits a route or backend bound by an armed security adapter, or
+    /// introduces an unguarded route on a relationship-protected backend (`N6`).
+    pub fn replace_trust(&self, trust: TrustState) -> Result<(), DeploymentError> {
+        self.check_trust(&trust)?;
+        if let Some(gate) = self.shared.relationship()? {
+            gate.bind_registry(&trust.registry)
+                .map_err(|err| match err {
+                    relationship::RelationshipRegistryError::MissingRoute(route) => {
+                        DeploymentError::MissingRelationshipRoute(route)
+                    }
+                    relationship::RelationshipRegistryError::UncoveredRoute { route, backend } => {
+                        DeploymentError::UncoveredRelationshipRoute { route, backend }
+                    }
+                    relationship::RelationshipRegistryError::Poisoned(poisoned) => {
+                        DeploymentError::Poisoned(poisoned)
+                    }
+                })?;
         }
         let next = Arc::new(trust);
         match self.shared.trust.write() {
@@ -678,12 +750,16 @@ fn arm_release_oracle(
                 Kind::Backend,
                 Kind::Tool,
             ];
-            if scope.selectors.len() != REQUIRED.len()
-                || !REQUIRED.iter().all(|kind| {
-                    scope
-                        .selectors
-                        .iter()
-                        .any(|s| s.tenant == tenant && s.kind == *kind)
+            let scopes: std::collections::BTreeSet<&str> =
+                scope.selectors.iter().map(|s| s.tenant.as_str()).collect();
+            if !scopes.contains(tenant.as_str())
+                || scopes.iter().any(|scope_tenant| {
+                    !REQUIRED.iter().all(|kind| {
+                        scope
+                            .selectors
+                            .iter()
+                            .any(|s| s.tenant == *scope_tenant && s.kind == *kind)
+                    })
                 })
             {
                 return Err(());

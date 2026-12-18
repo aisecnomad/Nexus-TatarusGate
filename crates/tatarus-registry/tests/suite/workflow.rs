@@ -78,3 +78,50 @@ fn record_argument_is_checked_and_signed_with_the_tool() {
         .unwrap();
     assert_eq!(tool.record_argument.as_deref(), Some("order"));
 }
+
+#[test]
+fn case_varied_person_ids_cannot_bypass_workflow_self_review_or_duplicate_approvers() {
+    let world = World::new();
+
+    // 1. Negative: Workflow author spelled with uppercase ASCII ("PERSON:ALICE") still
+    //    matches signer `world.alice` ("person:alice") and fails with `WorkflowSelfReview`.
+    let mut self_reviewed = valid_file();
+    let mut wf = workflow();
+    wf.authors
+        .push(person(&world.alice.id.as_str().to_ascii_uppercase()));
+    self_reviewed.workflows.push(wf.clone());
+    assert!(matches!(
+        world.load_file(&self_reviewed),
+        Err(RegistryError::Invalid(ValidationError::WorkflowSelfReview))
+    ));
+
+    // Positive: Independent reviewers `bob` and `carol` load the same workflow cleanly.
+    let signed_ok = world.sign(&self_reviewed, &[&world.bob, &world.carol]);
+    assert!(world.load(&signed_ok).is_ok());
+
+    // 2. Negative: Two approver entries differing only in ASCII case are rejected.
+    let mut dup_approver_file = valid_file();
+    let mut twin = dup_approver_file.approvers[0].clone();
+    twin.person = person(&twin.person.as_str().to_ascii_uppercase());
+    twin.user = None;
+    twin.credentials[0].public_key = fresh_es256_key();
+    dup_approver_file.approvers.push(twin);
+    assert!(matches!(
+        validate(&dup_approver_file),
+        Err(ValidationError::DuplicateName {
+            kind: tatarus_registry::EntryKind::Approver,
+            ..
+        })
+    ));
+
+    // 3. Negative: Group listing the same approver twice under different ASCII cases is rejected.
+    let mut dup_group_file = valid_file();
+    let existing_member = dup_group_file.groups[0].members[0].clone();
+    dup_group_file.groups[0]
+        .members
+        .push(person(&existing_member.as_str().to_ascii_uppercase()));
+    assert!(matches!(
+        validate(&dup_group_file),
+        Err(ValidationError::GroupDuplicateMember { .. })
+    ));
+}

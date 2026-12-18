@@ -310,10 +310,9 @@ impl Config {
             path: path.to_path_buf(),
             source,
         };
+        let file = open_regular_nonblocking(path).map_err(read)?;
         let mut bytes = Vec::new();
-        File::open(path)
-            .map_err(read)?
-            .take(u64::try_from(MAX_CONFIG_BYTES.saturating_add(1)).unwrap_or(u64::MAX))
+        file.take(u64::try_from(MAX_CONFIG_BYTES.saturating_add(1)).unwrap_or(u64::MAX))
             .read_to_end(&mut bytes)
             .map_err(read)?;
         if bytes.len() > MAX_CONFIG_BYTES {
@@ -525,12 +524,108 @@ fn within(name: &str, value: u64, max: u64, bound: &str) -> Result<Duration, Con
     Ok(Duration::from_millis(value))
 }
 
-/// A file that holds private material must be readable by its owner alone.
+const fn nonblock_open_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "mips",
+            target_arch = "mips64"
+        ))
+    ))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "mips",
+                target_arch = "mips64"
+            ))
+        )
+    )))]
+    {
+        0
+    }
+}
+
+/// Opens a regular file without blocking on FIFOs while still following
+/// Kubernetes Secret `..data` symlinks (`N7`).
+fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nonblock_open_flag())
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn current_process_uid() -> std::io::Result<u32> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Ok(tatarus_net::PeerCredPolicy::current_process()?.uid);
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    Ok(rt
+        .block_on(async { tatarus_net::PeerCredPolicy::current_process() })?
+        .uid)
+}
+
+/// A file that holds private material must be a regular file owned by this
+/// account (or root) and readable by its owner alone.
 fn check_private(path: &Path) -> Result<(), ConfigError> {
-    let metadata = std::fs::metadata(path).map_err(|source| ConfigError::Read {
+    let read = |source| ConfigError::Read {
         path: path.to_path_buf(),
         source,
-    })?;
+    };
+    let file = open_regular_nonblocking(path).map_err(read)?;
+    let metadata = file.metadata().map_err(read)?;
+    let own_uid = current_process_uid().map_err(read)?;
+    if metadata.uid() != own_uid && metadata.uid() != 0 {
+        return Err(read(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "private key is owned by uid {}, expected uid {own_uid} or 0",
+                metadata.uid()
+            ),
+        )));
+    }
     if metadata.mode() & 0o077 != 0 {
         return Err(ConfigError::PrivateKeyMode {
             path: path.to_path_buf(),
@@ -585,5 +680,34 @@ mod tests {
         let text = br#"{"listen": "127.0.0.1:1", "surprise": true}"#;
         let error = tatarus_canon::parse_as::<Config>(text, &tatarus_canon::Limits::DEFAULT);
         assert!(error.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_private_accepts_owner_0600_via_symlink_and_refuses_group_readable_or_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("svid.key");
+        std::fs::write(&key_path, "PRIVATE KEY").unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(matches!(
+            check_private(&key_path),
+            Err(ConfigError::PrivateKeyMode { .. })
+        ));
+
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        check_private(&key_path).unwrap();
+
+        // Kubernetes `..data` Secret symlink mounts must continue to work when target is 0600.
+        let k8s_link = dir.path().join("tls.key");
+        std::os::unix::fs::symlink(&key_path, &k8s_link).unwrap();
+        check_private(&k8s_link).unwrap();
+
+        // Non-regular files (e.g. directories) are refused cleanly.
+        assert!(matches!(
+            check_private(dir.path()),
+            Err(ConfigError::Read { .. })
+        ));
     }
 }

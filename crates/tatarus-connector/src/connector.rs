@@ -15,10 +15,12 @@ use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Body;
 use tatarus_canon::{Object, Value};
-use tatarus_core::{Clock, Namespace, OperationId, Reason, Refusal, Sha256Digest, Stage};
+use tatarus_core::{
+    Clock, Namespace, OperationId, Reason, Refusal, Sha256Digest, Stage, UnixMillis,
+};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{PublicKey, b64url_decode_strict};
-use tatarus_engine::{OperationEnvelopeReplayCache, VerifiedOperationEnvelope};
+use tatarus_engine::VerifiedOperationEnvelope;
 use tatarus_mcp::{
     HeaderBindings, HttpReply, Implementation, ImplementationError, Request as McpRequest,
     RequestId, Revision, SESSION_HEADER, ToolsCall, accepted_reply, classify, discover_reply,
@@ -40,6 +42,8 @@ pub const OPERATION_ENVELOPE_HEADER: &str = "x-tatarus-operation-envelope";
 
 /// Maximum encoded byte length accepted for [`OPERATION_ENVELOPE_HEADER`].
 const MAX_ENVELOPE_HEADER_BYTES: usize = 16 * 1024;
+/// Maximum live operation envelopes retained by [`CommitGuard`].
+const MAX_ENVELOPE_REPLAY_ENTRIES: usize = 100_000;
 
 /// Computes the canonical preview digest of a [`Record`] for commit-time
 /// optimistic-concurrency verification (`#245`).
@@ -51,13 +55,51 @@ pub fn record_preview_digest(record: &Record) -> Option<Sha256Digest> {
     record.preview_digest().ok()
 }
 
+#[derive(Debug, Default)]
+struct EnvelopeReplayCache {
+    seen: BTreeMap<(OperationId, Sha256Digest), UnixMillis>,
+}
+
+impl EnvelopeReplayCache {
+    fn consume(
+        &mut self,
+        verified: &VerifiedOperationEnvelope,
+        now: UnixMillis,
+    ) -> Result<(), Refusal> {
+        let env = verified.envelope();
+        if now >= env.expires_at() {
+            return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize));
+        }
+        let key = (env.operation_id().clone(), env.envelope_digest());
+        if self.seen.contains_key(&key) {
+            return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize));
+        }
+        if self.seen.len() >= MAX_ENVELOPE_REPLAY_ENTRIES {
+            self.seen.retain(|_, exp| now < *exp);
+            if self.seen.len() >= MAX_ENVELOPE_REPLAY_ENTRIES {
+                return Err(AuthFailure::Overloaded.refusal());
+            }
+        }
+        self.seen.insert(key, env.expires_at());
+        Ok(())
+    }
+
+    fn release(&mut self, verified: &VerifiedOperationEnvelope) {
+        let env = verified.envelope();
+        let key = (env.operation_id().clone(), env.envelope_digest());
+        if self.seen.get(&key) == Some(&env.expires_at()) {
+            self.seen.remove(&key);
+        }
+    }
+}
+
 /// Commit-time verification guard enforcing cryptographically signed
 /// [`tatarus_engine::OperationEnvelope`]s, single-use replay protection,
 /// commit-time approval evidence binding, and optimistic-concurrency preview
 /// preconditions on writes (`#244`, `#245`).
 pub struct CommitGuard {
     signers: Vec<PublicKey>,
-    replay: Mutex<OperationEnvelopeReplayCache>,
+    replay: Mutex<EnvelopeReplayCache>,
 }
 
 impl std::fmt::Debug for CommitGuard {
@@ -79,7 +121,7 @@ impl CommitGuard {
     pub fn new(signers: Vec<PublicKey>, _require_approval_evidence: bool) -> Self {
         Self {
             signers,
-            replay: Mutex::new(OperationEnvelopeReplayCache::new()),
+            replay: Mutex::new(EnvelopeReplayCache::default()),
         }
     }
 }
@@ -401,7 +443,17 @@ impl Connector {
                 };
                 match self.backend.read(&record_id).await {
                     Ok(record) => tool_result(&id, &record, false),
-                    Err(error) => backend_failure(&id, error, authorized.operation),
+                    Err(error) => {
+                        if matches!(
+                            error,
+                            BackendError::Unavailable
+                                | BackendError::Refused
+                                | BackendError::Malformed
+                        ) {
+                            self.authorizer.unspend_if(&authorized, || {});
+                        }
+                        backend_failure(&id, error, authorized.operation)
+                    }
                 }
             }
             Tool::AnnotateRecord => {
@@ -428,13 +480,7 @@ impl Connector {
                             Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
                                 .with_retry_after_secs(1)
                         })?;
-                        cache.consume(envelope, self.clock.now()).map_err(|error| {
-                            if matches!(error, tatarus_engine::EnvelopeError::ReplayCacheFull) {
-                                AuthFailure::Overloaded.refusal()
-                            } else {
-                                Refusal::new(Reason::PolicyDenied, Stage::Authorize)
-                            }
-                        })?;
+                        cache.consume(envelope, self.clock.now())?;
                     }
                     Ok(())
                 };
@@ -456,7 +502,26 @@ impl Connector {
                 };
                 match result {
                     Ok(annotation) => tool_result(&id, &annotation, false),
-                    Err(error) => backend_failure(&id, error, authorized.operation),
+                    Err(error) => {
+                        // Only pre-send / pre-handler transport refusals
+                        // (`Unavailable`, `Refused`) guarantee zero backend
+                        // mutation occurred and return `503 Retry-After: 1`;
+                        // release the single-use `jti` and operation envelope
+                        // so the caller's retry succeeds.
+                        if !authorized.resolve_only
+                            && matches!(error, BackendError::Unavailable | BackendError::Refused)
+                        {
+                            self.authorizer.unspend_if(&authorized, || {
+                                if let (Some(guard), Some(envelope)) =
+                                    (&self.commit_guard, &verified_envelope)
+                                    && let Ok(mut cache) = guard.replay.lock()
+                                {
+                                    cache.release(envelope);
+                                }
+                            });
+                        }
+                        backend_failure(&id, error, authorized.operation)
+                    }
                 }
             }
         }

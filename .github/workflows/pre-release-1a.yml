@@ -39,15 +39,9 @@ jobs:
       - name: Prepare pinned inputs outside the checkout
         run: |
           set -euo pipefail
-          mkdir -m 0700 "$RUNNER_TEMP/engineering-tools" "$RUNNER_TEMP/reports"
-          helm="$RUNNER_TEMP/engineering-tools/helm"
-          docker run --rm --network none --read-only --user=65532 --cap-drop ALL \
-            --security-opt=no-new-privileges --entrypoint /bin/cat \
-            docker.io/alpine/helm@sha256:aef9b56f64e866207d9591d0abd8f6d767b36aadd12edf68f8a719716d9d29c9 \
-            /usr/bin/helm > "$helm"
-          echo "e4722a77de9df824214aaf19d43687c49f7cbcf3b107905acea002173777d486  $helm" | sha256sum --check --strict
-          chmod 0500 "$helm"
-          echo "$RUNNER_TEMP/engineering-tools" >> "$GITHUB_PATH"
+          mkdir -m 0700 "$RUNNER_TEMP/reports"
+          bash tools/helm/fetch_helm.sh "$RUNNER_TEMP/helm"
+          echo "$RUNNER_TEMP/helm" >> "$GITHUB_PATH"
           python3 -m venv "$RUNNER_TEMP/trace"
           "$RUNNER_TEMP/trace/bin/python" -m pip install --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
           echo "$RUNNER_TEMP/trace/bin" >> "$GITHUB_PATH"
@@ -58,11 +52,12 @@ jobs:
             --output "$envoy" https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
           chmod 0500 "$envoy"
           echo "TATARUS_ENVOY_BIN=$envoy" >> "$GITHUB_ENV"
-      - name: Render the single-image chart and validate it with pinned stock Envoy
+      - name: Render the composite chart and validate all security invariants
         run: |
           set -euo pipefail
           umask 077
-          python3 -I -B deploy/helm/tatarusgate/tests/test_chart.py
+          HELM="$RUNNER_TEMP/helm/helm" CHART_PYTHON="$RUNNER_TEMP/trace/bin/python" \
+            bash deploy/helm/tatarusgate/ci/render-check.sh
       - name: Build binaries, package, OCI archive and Helm chart
         if: github.event_name == 'workflow_dispatch'
         run: |

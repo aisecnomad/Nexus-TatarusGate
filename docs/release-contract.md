@@ -38,8 +38,8 @@ results. [Check the measured observations](how-to/qualify-release-1a.md) before
 The [three engineering builds](deployment.md) each require their own image digests,
 chart and observations. The [Debian 13 comparison](engineering-results/fb040fe.md)
 covers only the single-image build at `fb040fe`. The [per-service rehearsal](how-to/install-pre-release-1a.md)
-checks connector replacement with retained storage. The [commissioned chart](../deploy/helm/commissioned-tatarusgate/README.md)
-uses a separate Envoy client identity for the connector and the processor's token
+checks connector replacement with retained storage. The [composite chart](../deploy/helm/tatarusgate/README.md)
+uses a separate Envoy Deployment Pod and Envoy client identity for the connector and the processor's token
 exchange. Its [disposable read exercise](../deploy/rehearsal/commission/README.md)
 uses test identities. The [engineering results](how-to/pre-release-1a-claims.md)
 record the limits of those observations. None qualifies a deployed write.
