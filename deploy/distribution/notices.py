@@ -157,9 +157,12 @@ def main():
     parser.add_argument("--source-dir", type=Path, default=Path.cwd())
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--inventory", type=Path)
+    parser.add_argument("--cyclonedx", type=Path)
     args = parser.parse_args()
     require(not args.inventory or args.output.resolve() != args.inventory.resolve(),
             "use separate notice and inventory paths")
+    require(not args.cyclonedx or args.output.resolve() != args.cyclonedx.resolve(),
+            "use separate notice and CycloneDX paths")
     root = args.source_dir.resolve()
     pinned = tomllib.loads((root / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
     rustc = command(root, "rustc", "--version")
@@ -211,6 +214,31 @@ def main():
                      "standard_library_notice_sha256": hashlib.sha256(html).hexdigest(),
                      "notices_sha256": hashlib.sha256(notices.encode()).hexdigest(), "packages": packages}
         write_atomic(args.inventory, json.dumps(inventory, indent=2, sort_keys=True) + "\n")
+    if args.cyclonedx:
+        from urllib.parse import quote
+        bom = {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "version": 1,
+            "metadata": {
+                "component": {
+                    "type": "application",
+                    "name": "tatarusgate-services",
+                    "version": "0.1.0-pre.1a.1",
+                }
+            },
+            "components": [
+                {
+                    "type": "library",
+                    "name": p["name"],
+                    "version": p["version"],
+                    "purl": f"pkg:cargo/{quote(p['name'], safe='')}@{quote(p['version'], safe='')}",
+                    "hashes": [{"alg": "SHA-256", "content": p["archive_sha256"]}],
+                }
+                for p in packages
+            ],
+        }
+        write_atomic(args.cyclonedx, json.dumps(bom, indent=2, sort_keys=True) + "\n")
     print(f"{len(packages)} verified third-party Cargo packages; {len(texts)} distinct notice texts; {rustc}")
 
 

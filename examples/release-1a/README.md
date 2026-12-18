@@ -43,7 +43,7 @@ python3 examples/release-1a/install_fixture_secrets.py \
 
 The installer creates the two dedicated namespaces with restricted Pod Security
 Admission. It refuses existing namespaces owned by another fixture and never
-replaces Secrets. Follow the chart's [bootstrap sequence](../../charts/tatarusgate/README.md),
+replaces Secrets. Follow the chart's [bootstrap sequence](../../deploy/helm/tatarusgate/README.md),
 adding `-f "$TATARUS_RELEASE_1A_FIXTURE_DIR/values.json"` and the verified image
 pins for the freshly built candidate. A functioning NetworkPolicy provider is
 required to test Kubernetes isolation.

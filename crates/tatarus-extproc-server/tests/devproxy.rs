@@ -46,6 +46,16 @@ use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::{Mutex, oneshot};
 
+/// Every test in this file holds this, so they run one at a time.
+///
+/// They share one process, and some spawn a child. From fork until exec a
+/// child holds every open file description of this process, close-on-exec
+/// ones included, and a journal's `flock` lock belongs to its description.
+/// So a child that one test is spawning briefly holds every other test's
+/// journal lock, and a journal that test has already closed reads as in use
+/// when it verifies or reopens it.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
+
 const RECORD: &str = "inv-2026-001";
 const ANSWER: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Invoice 2026-001"}],"structuredContent":{"id":"inv-2026-001"}}}"#;
 
@@ -285,6 +295,7 @@ async fn relay_distinguishes_throttling_and_unknown_outcomes() {
     use http::header::RETRY_AFTER;
     use tatarus_revocation_state::receipt::{DecisionReceipt, Record};
 
+    let _alone = ONE_AT_A_TIME.lock().await;
     let mut world = World::new();
     let workspace = Workspace::new(&world.take_ca());
     let token = world.credential_for(&pod(AGENT_POD), workspace.thumbprint);
@@ -440,6 +451,7 @@ async fn exercise(transport: Transport) {
 }
 
 async fn exercise_with_session(transport: Transport, session: &str) {
+    let _alone = ONE_AT_A_TIME.lock().await;
     let mut world = World::new();
     let ca = world.take_ca();
     let workspace = Workspace::new(&ca);

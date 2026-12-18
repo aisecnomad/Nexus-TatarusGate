@@ -55,6 +55,7 @@ fn observations(records: &VerifiedRecords) -> BTreeSet<Sha256Digest> {
         .intents
         .iter()
         .map(attribution)
+        .chain(records.task_grants.iter().map(attribution))
         .chain(records.mints.iter().map(attribution))
         .chain(records.outcomes.iter().map(attribution))
         .chain(records.approval_uses.iter().map(attribution))

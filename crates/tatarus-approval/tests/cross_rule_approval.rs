@@ -11,7 +11,7 @@ use tatarus_approval::{
     ExclusionContext, Ticket, TicketProgress, TicketState, verify_assertion,
 };
 use tatarus_core::{ActionClass, ActionClasses, Effect, Namespace, PersonId, RuleId, UnixMillis};
-use tatarus_crypto::{Secret, SigningKey};
+use tatarus_crypto::{Secret, SignatureAlgorithm, SigningKey};
 
 use crate::common::{T0, TestWorld, build_es256_assertion, group_hold, self_hold};
 
@@ -505,4 +505,168 @@ fn registration_matches_people_to_rules_rather_than_counting_them() {
     ] {
         assert!(register_with(holds, true).is_ok());
     }
+}
+
+#[test]
+fn distinct_person_across_rules_is_ascii_case_insensitive() {
+    let world = TestWorld::new();
+    // Create a successor Registry where an uppercased variant `person:CAROL` is placed
+    // on a second group/rota alongside `person:carol` on `audit-oncall`.
+    let upper_carol_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let upper_carol_id = PersonId::parse("person:CAROL").unwrap();
+    let upper_registry = world.registry_with(|file| {
+        let mut carol_clone = file
+            .approvers
+            .iter()
+            .find(|a| a.person.as_str() == "person:carol")
+            .unwrap()
+            .clone();
+        carol_clone.person = upper_carol_id.clone();
+        carol_clone.user = Some(tatarus_core::UserHandle::from_bytes([0x99; 8]));
+        carol_clone.credentials[0].credential_id =
+            tatarus_registry::CredentialId::parse(&tatarus_crypto::b64url_encode(&[0x77; 16]))
+                .unwrap();
+        carol_clone.credentials[0].public_key = upper_carol_key.public_key();
+        file.approvers.push(carol_clone);
+        file.groups.push(tatarus_registry::GroupEntry {
+            name: tatarus_core::GroupName::parse("audit-leads-upper").unwrap(),
+            members: vec![upper_carol_id.clone()],
+        });
+        file.rotas.push(tatarus_registry::RotaEntry {
+            name: tatarus_core::GroupName::parse("audit-oncall-upper").unwrap(),
+            schedule: tatarus_registry::RotaSchedule::AlwaysOn(vec![upper_carol_id.clone()]),
+        });
+    });
+
+    // Two rules requiring distinct people, where rule A only has `person:carol` and
+    // rule B only has `person:CAROL`, must be rejected at registration as unsatisfiable.
+    let mut spec = world.default_spec(vec![
+        group_hold(RULE_A, "audit-leads", "audit-oncall", ApproverCount::One),
+        group_hold(
+            RULE_B,
+            "audit-leads-upper",
+            "audit-oncall-upper",
+            ApproverCount::One,
+        ),
+    ]);
+    spec.distinct_person_across_rules = true;
+    assert_eq!(
+        Ticket::register(spec, &upper_registry, &ExclusionContext::default()).unwrap_err(),
+        ApprovalError::ApproverUnavailable
+    );
+
+    // Add Bob to rule B so registration succeeds, then verify `person:CAROL` cannot
+    // satisfy rule B after `person:carol` signed rule A.
+    let mixed_registry = world.registry_with(|file| {
+        let mut carol_clone = file
+            .approvers
+            .iter()
+            .find(|a| a.person.as_str() == "person:carol")
+            .unwrap()
+            .clone();
+        carol_clone.person = upper_carol_id.clone();
+        carol_clone.user = Some(tatarus_core::UserHandle::from_bytes([0x99; 8]));
+        carol_clone.credentials[0].credential_id =
+            tatarus_registry::CredentialId::parse(&tatarus_crypto::b64url_encode(&[0x77; 16]))
+                .unwrap();
+        carol_clone.credentials[0].public_key = upper_carol_key.public_key();
+        file.approvers.push(carol_clone);
+        let bob_id = PersonId::parse("person:bob").unwrap();
+        file.groups.push(tatarus_registry::GroupEntry {
+            name: tatarus_core::GroupName::parse("audit-leads-upper").unwrap(),
+            members: vec![upper_carol_id.clone(), bob_id.clone()],
+        });
+        file.rotas.push(tatarus_registry::RotaEntry {
+            name: tatarus_core::GroupName::parse("audit-oncall-upper").unwrap(),
+            schedule: tatarus_registry::RotaSchedule::AlwaysOn(vec![
+                upper_carol_id.clone(),
+                bob_id,
+            ]),
+        });
+    });
+
+    let mut spec = world.default_spec(vec![
+        group_hold(RULE_A, "audit-leads", "audit-oncall", ApproverCount::One),
+        group_hold(
+            RULE_B,
+            "audit-leads-upper",
+            "audit-oncall-upper",
+            ApproverCount::One,
+        ),
+    ]);
+    spec.distinct_person_across_rules = true;
+    let mut ticket = Ticket::register(spec, &mixed_registry, &ExclusionContext::default()).unwrap();
+
+    // `person:carol` approves rule A.
+    let (ch_a, _) = ticket.issue_challenge(&rule(RULE_A), at(10)).unwrap();
+    let entry_a = mixed_registry
+        .approver_by_person(&PersonId::parse("person:carol").unwrap())
+        .unwrap();
+    let cred_a = &entry_a.credentials[0];
+    let built_a = build_es256_assertion(&world.rp, &world.keys.carol, &ch_a, ticket.h(), UP_UV, 1);
+    let verified_a = verify_assertion(
+        &world.rp,
+        entry_a,
+        cred_a,
+        0,
+        &Ceremony {
+            challenge_id: ch_a,
+            h: ticket.h(),
+            rule_id: &rule(RULE_A),
+        },
+        &AssertionResponse {
+            credential_id: cred_a.credential_id.as_str(),
+            authenticator_data: &built_a.auth_data,
+            client_data_json: &built_a.client_data_json,
+            signature: &built_a.signature_der,
+        },
+    )
+    .unwrap();
+    let ek = entry_key();
+    let code = ek.code_for(ticket.h());
+    ticket
+        .record_assertion(
+            verified_a,
+            Some(code.expose()),
+            Some(&ek),
+            &mixed_registry,
+            &ExclusionContext::default(),
+            at(15),
+        )
+        .unwrap();
+
+    // `person:CAROL` attempts to approve rule B -> must be rejected as DuplicateApproverAcrossRules.
+    let (ch_b, _) = ticket.issue_challenge(&rule(RULE_B), at(20)).unwrap();
+    let entry_b = mixed_registry.approver_by_person(&upper_carol_id).unwrap();
+    let cred_b = &entry_b.credentials[0];
+    let built_b = build_es256_assertion(&world.rp, &upper_carol_key, &ch_b, ticket.h(), UP_UV, 1);
+    let verified_b = verify_assertion(
+        &world.rp,
+        entry_b,
+        cred_b,
+        0,
+        &Ceremony {
+            challenge_id: ch_b,
+            h: ticket.h(),
+            rule_id: &rule(RULE_B),
+        },
+        &AssertionResponse {
+            credential_id: cred_b.credential_id.as_str(),
+            authenticator_data: &built_b.auth_data,
+            client_data_json: &built_b.client_data_json,
+            signature: &built_b.signature_der,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ticket.record_assertion(
+            verified_b,
+            Some(code.expose()),
+            Some(&ek),
+            &mixed_registry,
+            &ExclusionContext::default(),
+            at(25),
+        ),
+        Err(ApprovalError::DuplicateApproverAcrossRules)
+    );
 }

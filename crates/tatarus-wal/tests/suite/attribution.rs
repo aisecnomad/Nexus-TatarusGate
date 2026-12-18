@@ -492,6 +492,81 @@ async fn where_no_pod_is_certified_the_key_is_the_instance() {
 }
 
 #[tokio::test]
+async fn task_grant_locks_operation_to_its_writer() {
+    use tatarus_core::{
+        GrantIssuer, GrantProof, PersonId, SignedTaskGrant, Subject, TaskGrant, TicketId, Txn,
+    };
+    use tatarus_crypto::sha256;
+    use tatarus_wal::statement::GrantRecord;
+
+    let pki = Pki::new(KeyCustody::Hardware);
+    let pod_a = engine_pod(&pki, 1);
+    let pod_b = engine_pod(&pki, 2);
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open(&dir.path().join("wal"));
+
+    let grant = pki.verified(
+        &pod_a,
+        &Statement::TaskGrant(Box::new(GrantRecord {
+            operation_id: op(1),
+            node: engine(),
+            time: NOW,
+            grant: SignedTaskGrant {
+                subject: TaskGrant {
+                    txn: Txn::from_random([0x11; 16]),
+                    sub: Subject::Service(engine()),
+                    actor: engine(),
+                    registry_digest: sha256(b"registry"),
+                    issuer: GrantIssuer::Owner(PersonId::parse("person:alice").unwrap()),
+                    issued_at: NOW,
+                    expires_at: NOW.plus(HOUR),
+                    nonce: TicketId::from_random([0x22; 16]),
+                    clauses: Vec::new(),
+                },
+                proof: GrantProof::Owner {
+                    challenge_id: [0x33; 32],
+                    credential_id: "cred-1".to_owned(),
+                    authenticator_data: vec![1; 37],
+                    client_data_json: b"{}".to_vec(),
+                    signature: vec![2; 64],
+                },
+            },
+        })),
+    );
+    assert!(!store.append(&grant).await.unwrap().duplicate);
+
+    // Another engine pod cannot attach an intent or outcome to the operation
+    // whose TaskGrant was already recorded by pod_a.
+    assert!(matches!(
+        store.append(&intent_of(&pki, &pod_b, 1)).await.unwrap_err(),
+        StoreError::OtherWriter { .. }
+    ));
+    assert!(matches!(
+        store
+            .append(&outcome_of(&pki, &pod_b, 1, Outcome::Committed))
+            .await
+            .unwrap_err(),
+        StoreError::OtherWriter { .. }
+    ));
+
+    // The owning pod can append its intent and outcome normally.
+    assert!(
+        !store
+            .append(&intent_of(&pki, &pod_a, 1))
+            .await
+            .unwrap()
+            .duplicate
+    );
+    assert!(
+        !store
+            .append(&outcome_of(&pki, &pod_a, 1, Outcome::Committed))
+            .await
+            .unwrap()
+            .duplicate
+    );
+}
+
+#[tokio::test]
 async fn a_persons_decision_is_not_held_to_the_instance_that_dispatched() {
     let pki = Pki::new(KeyCustody::Hardware);
     let pod_a = engine_pod(&pki, 1);

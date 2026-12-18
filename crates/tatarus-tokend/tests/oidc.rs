@@ -33,10 +33,37 @@ async fn start(route: Binding) -> (Harness, Workload) {
     catalog
         .edge_initiators
         .insert(spiffe("tatarus-system", "other-edge"));
+    let replay = std::sync::Arc::new(tatarus_tokend::MemoryReplayStore::new(std::sync::Arc::new(
+        tatarus_core::ManualClock::new(T0),
+    )));
+    let h = Harness::start_configured(
+        Duration::from_secs(5),
+        AdmissionLimits::default(),
+        catalog,
+        false,
+        Some(replay),
+    )
+    .await;
+    let edge = h.workload(&spiffe("tatarus-system", "gateway-edge"), pod(90));
+    (h, edge)
+}
+
+#[tokio::test]
+async fn federated_root_fails_closed_when_replay_store_is_absent() {
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let mut catalog = catalog_doc();
+    catalog
+        .federation
+        .push(binding(ProviderBody::Keycloak, REALM, &key));
     let h =
         Harness::with_catalog(Duration::from_secs(5), AdmissionLimits::default(), catalog).await;
     let edge = h.workload(&spiffe("tatarus-system", "gateway-edge"), pod(90));
-    (h, edge)
+    let req = request(ProviderBody::Keycloak, &key, &claims(REALM), "at+jwt");
+    let (status, answer) = h.post(&edge, FEDERATED_ROOT_PATH, &req).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_fixed_refusal(&answer);
+    assert_eq!(refusal(&answer).reason, Reason::DependencyUnavailable);
+    assert!(h.records().is_empty());
 }
 
 fn claims(issuer: &str) -> Value {
@@ -526,8 +553,17 @@ async fn a_valid_credential_cannot_follow_the_same_edge_to_another_enrolled_tena
     other.workload.as_mut().unwrap().spiffe_id = agent.spiffe_id.clone();
     catalog.agents.push(agent);
     catalog.federation = vec![workload_route(provider, REALM, &key), other];
-    let h =
-        Harness::with_catalog(Duration::from_secs(5), AdmissionLimits::default(), catalog).await;
+    let replay = std::sync::Arc::new(tatarus_tokend::MemoryReplayStore::new(std::sync::Arc::new(
+        tatarus_core::ManualClock::new(T0),
+    )));
+    let h = Harness::start_configured(
+        Duration::from_secs(5),
+        AdmissionLimits::default(),
+        catalog,
+        false,
+        Some(replay),
+    )
+    .await;
     let edge = h.workload(&spiffe("tatarus-system", "gateway-edge"), pod(90));
     let body = workload_request(provider, &key, &workload_claims(Provider::Keycloak, REALM));
     let mut redirected = body.clone();

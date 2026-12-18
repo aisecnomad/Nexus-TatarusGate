@@ -83,6 +83,14 @@ pub trait ExchangeSource: Send + Sync + 'static {
     fn release_authority(&self) -> Option<Arc<GatewayReleaseAuthority>> {
         None
     }
+
+    /// Verifies that every backend bound by this exchange exists in `registry`.
+    fn check_registry(
+        &self,
+        _registry: &tatarus_registry::Registry,
+    ) -> Result<(), tatarus_core::BackendName> {
+        Ok(())
+    }
 }
 
 /// The Token Service's exchange endpoint, for each call.

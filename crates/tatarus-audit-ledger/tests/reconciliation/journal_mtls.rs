@@ -226,3 +226,96 @@ async fn mtls_union_survives_audit_restart_and_rejects_stale_or_replaced_wal_his
     assert_eq!(latest.alerts, 0);
     assert_eq!(latest.findings, 0);
 }
+
+#[tokio::test]
+async fn dropping_a_previously_observed_task_grant_is_a_replica_regression() {
+    use tatarus_core::{
+        GrantIssuer, GrantProof, PersonId, SignedTaskGrant, Subject, TaskGrant, TicketId,
+    };
+    use tatarus_crypto::sha256;
+    use tatarus_wal::statement::GrantRecord;
+
+    let world = AuditTestWorld::new();
+    let (gw, gw_key, enrolled) = world.enrol_node("gateway", T0);
+    let grants = WalAccess::new().allow_writer(
+        gw.clone(),
+        [
+            tatarus_wal::StatementKind::DispatchIntent,
+            tatarus_wal::StatementKind::DispatchOutcome,
+            tatarus_wal::StatementKind::TaskGrant,
+        ],
+    );
+    let chain = Arc::new(enrolled.chain);
+    let op_grant = OperationId::from_random([9; 16]);
+    let grant_record = WalRecord::sign(
+        &Statement::TaskGrant(Box::new(GrantRecord {
+            operation_id: op_grant,
+            node: gw.clone(),
+            time: T0,
+            grant: SignedTaskGrant {
+                subject: TaskGrant {
+                    txn: Txn::from_random([0x44; 16]),
+                    sub: Subject::Service(gw.clone()),
+                    actor: gw.clone(),
+                    registry_digest: sha256(b"registry"),
+                    issuer: GrantIssuer::Owner(PersonId::parse("person:alice").unwrap()),
+                    issued_at: T0,
+                    expires_at: T0.plus(Duration::from_secs(3600)),
+                    nonce: TicketId::from_random([0x55; 16]),
+                    clauses: Vec::new(),
+                },
+                proof: GrantProof::Owner {
+                    challenge_id: [0x66; 32],
+                    credential_id: "cred-1".to_owned(),
+                    authenticator_data: vec![1; 37],
+                    client_data_json: b"{}".to_vec(),
+                    signature: vec![2; 64],
+                },
+            },
+        })),
+        &gw_key,
+    )
+    .unwrap()
+    .with_chain(chain.clone());
+
+    let replacement_intent = WalRecord::sign(
+        &Statement::Intent(make_intent(&gw, &OperationId::from_random([10; 16]), T0)),
+        &gw_key,
+    )
+    .unwrap()
+    .with_chain(chain.clone());
+
+    let expected = BTreeSet::from(REPLICAS.map(spiffe));
+    let data = TempDir::new().unwrap();
+    let head = TempDir::new().unwrap();
+    let key = Secret::random().unwrap();
+    let members = BTreeSet::from([NodeInstanceId::new(gw.clone(), Some(default_pod_uid()))]);
+    let mut journal = DurableAuditLedger::create(JournalConfig {
+        data_dir: data.path(),
+        head_dir: head.path(),
+        identity: world.ledger_id.clone(),
+        partition: Namespace::parse("claims").unwrap(),
+        key: &key,
+        roots: &world.roots,
+        members: &members,
+        limits: ReplicaLimits::DEFAULT,
+    })
+    .unwrap();
+    journal.register_node_chain((*chain).clone(), T0).unwrap();
+
+    let with_grant = [grant_record];
+    let first = scan(&world, &grants, [&with_grant; 3]).await;
+    assert_eq!(first.records().task_grants.len(), 1);
+    let at = T0.plus(Duration::from_secs(60));
+    journal.reconcile_union(&first, &expected, at).unwrap();
+
+    // Replace the previously observed TaskGrant with a different statement of equal
+    // replica position: observations() must track TaskGrants and refuse the regression.
+    let without_grant = [replacement_intent];
+    let second = scan(&world, &grants, [&without_grant; 3]).await;
+    assert_eq!(second.heads(), first.heads());
+    assert!(matches!(
+        journal.reconcile_union(&second, &expected, at),
+        Err(AuditStorageError::ReplicaRegression)
+    ));
+}
