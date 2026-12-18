@@ -182,3 +182,18 @@ func TestRejectsNonCanonicalEd25519PublicKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestValidFieldRejectsNegativeAndNegativeZeroSerials(t *testing.T) {
+	for _, field := range []string{"trust_serial", "snapshot_serial"} {
+		for _, bad := range []string{"-1", "-0", "-9007199254740991", "1.5"} {
+			if validField(field, json.Number(bad)) {
+				t.Fatalf("validField(%q, %q) unexpectedly returned true", field, bad)
+			}
+		}
+		for _, good := range []string{"0", "1", "42", "9007199254740991"} {
+			if !validField(field, json.Number(good)) {
+				t.Fatalf("validField(%q, %q) unexpectedly returned false", field, good)
+			}
+		}
+	}
+}

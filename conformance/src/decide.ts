@@ -287,10 +287,17 @@ function safeReceiptString(value: unknown): string {
   return value;
 }
 
+function isSafeCanonicalInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && !Object.is(v, -0);
+}
+
 function hasMalformedReceiptFields(call: Call): boolean {
   const fields: unknown[] = [call.traceId, call.txn, call.sub, call.actor, call.tool];
   if (call.prevHash !== undefined) fields.push(call.prevHash);
-  return fields.some((v) => typeof v !== "string");
+  if (fields.some((v) => typeof v !== "string")) return true;
+  if (!isSafeCanonicalInt(call.now) || call.now < 0) return true;
+  if (call.seq !== undefined && (!isSafeCanonicalInt(call.seq) || call.seq < 1)) return true;
+  return false;
 }
 
 function criticalInspection(call: Call): boolean {
@@ -319,9 +326,9 @@ export function decide(call: Call): Decision {
 
   const receiptFor = (decision: Decision["decision"], http: number, reason: string): SealedReceipt =>
     sealReceipt({
-      seq: call.seq ?? 1,
+      seq: isSafeCanonicalInt(call.seq) && call.seq >= 1 ? call.seq : 1,
       prev: safeReceiptString(call.prevHash ?? GENESIS),
-      time: call.now,
+      time: isSafeCanonicalInt(call.now) && call.now >= 0 ? call.now : 0,
       traceId: safeReceiptString(call.traceId),
       txn: safeReceiptString(call.txn),
       sub: safeReceiptString(call.sub),
@@ -494,7 +501,19 @@ export function decide(call: Call): Decision {
   }
 
   if (holds.length > 0) {
-    const subject = approvalSubjectFor(call, holds);
+    let subject: ApprovalSubject | null;
+    try {
+      subject = approvalSubjectFor(call, holds);
+    } catch {
+      return finish(
+        7,
+        "stop",
+        "malformed",
+        "Call arguments are outside the canonical approval digest domain.",
+        "deny",
+        400,
+      );
+    }
     if (
       call.approval &&
       (call.approval.actorChain.sub !== call.actor ||
@@ -507,7 +526,20 @@ export function decide(call: Call): Decision {
       return finish(7, "stop", "approval_mismatch", "The approval actor chain or target does not match this call.", "deny", 403);
     }
     if (!call.approval || call.approval.presentedDigest === undefined || !subject) {
-      digest = subject ? approvalDigest(subject) : undefined;
+      if (subject) {
+        try {
+          digest = approvalDigest(subject);
+        } catch {
+          return finish(
+            7,
+            "stop",
+            "malformed",
+            "Approval subject cannot be canonicalized.",
+            "deny",
+            400,
+          );
+        }
+      }
       notes.push("The ticket pauses the call. The approver signs H, not a paraphrase.");
       steps.push({ gate: 7, name: GATE_NAMES[6], status: "hold", reason: "approval_pending", detail: `Waiting on ${holds.join(", ")}.` });
       steps.push({ gate: 8, name: GATE_NAMES[7], status: "skip", reason: "not_reached", detail: "Nothing is dispatched until the approval is checked." });

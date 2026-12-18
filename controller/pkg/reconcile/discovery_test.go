@@ -13,7 +13,10 @@ func discoveryKeys(t *testing.T) ([]RegistryReviewerKey, map[string][]byte) {
 	t.Helper()
 	a, ka := deterministicEd25519Key(t, 0x31)
 	b, kb := deterministicEd25519Key(t, 0x32)
-	return []RegistryReviewerKey{{KeyID: "alice", PublicKey: a}, {KeyID: "bob", PublicKey: b}}, map[string][]byte{"alice": ka, "bob": kb}
+	return []RegistryReviewerKey{
+		{KeyID: "alice", PersonID: "person:alice", PublicKey: a},
+		{KeyID: "bob", PersonID: "person:bob", PublicKey: b},
+	}, map[string][]byte{"alice": ka, "bob": kb}
 }
 
 func TestDiscoveryPromotionCoverage(t *testing.T) {
