@@ -430,6 +430,7 @@ impl RoutePorts {
         if let Some(gate) = relationship
             && let Err(refusal) = gate.check(&super::relationship::RelationshipCheckInput {
                 route: &call.route,
+                backend: &resolved.backend.name,
                 subject: &verified.claims.sub,
                 task_id_raw: verified.claims.txn.as_str(),
                 arguments: verified_call.call().arguments(),

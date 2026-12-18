@@ -60,7 +60,8 @@ def main():
                 or manifests[0]["digest"] != digest):
             raise ValueError("OCI descriptor and digest sidecar disagree")
         image_manifest = document(archive, "blobs/sha256/" + digest[7:])
-        config = document(archive, "blobs/sha256/" + image_manifest["config"]["digest"][7:])
+        config_digest = image_manifest["config"]["digest"]
+        config = document(archive, "blobs/sha256/" + config_digest[7:])
         labels = config["config"]["Labels"]
         if (labels["org.opencontainers.image.revision"] != args.binary_source
                 or labels["org.opencontainers.image.version"] != VERSION
@@ -73,7 +74,9 @@ def main():
         "version": VERSION, "scope": "engineering", "release_authorized": False,
         "platform": "linux/amd64", "target": build["target"], "debian_depends": build["debian_depends"],
         "binary_source_commit": args.binary_source, "packaging_source_commit": args.packaging_source,
-        "oci_image": image, "floor_sha256": build["asset_sha256"]["share/tatarusgate/policy/release-1a.cedar"],
+        "oci_image": image, "image_config_digest": config_digest,
+        "base_image": labels.get("org.opencontainers.image.base.name", ""),
+        "floor_sha256": build["asset_sha256"]["share/tatarusgate/policy/release-1a.cedar"],
         "files": files,
     }
     (root / "distribution.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")

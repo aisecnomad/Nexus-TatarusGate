@@ -2,7 +2,8 @@
 //! UID may attest that the Audit Ledger has durably accepted a batch. A lost or
 //! inconsistent reply leaves the batch on disk for position-based recovery.
 
-use std::path::{Component, PathBuf};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -31,8 +32,9 @@ const MAX_REQUEST: usize = 3 * 1024 * 1024;
 // The spool ships up to 512 entries, each bounded by a 128 KiB sealed frame.
 // Send smaller batches without extending the deadline for each one.
 const CHUNK: usize = 16;
+const NOBODY_UID: u32 = 65_534;
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Head {
     receipts: u64,
@@ -77,7 +79,7 @@ enum Entry<'a> {
     Checkpoint(&'a SignedCheckpoint),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Operation {
     Position,
@@ -123,7 +125,23 @@ struct Job {
     reply: mpsc::SyncSender<Result<Bytes, LinkError>>,
 }
 
-async fn send(client: &UdsClient, bytes: Bytes, deadline: Instant) -> Result<Bytes, LinkError> {
+struct PathCheck {
+    path: PathBuf,
+    uid: u32,
+    caller_uid: u32,
+}
+
+async fn send(
+    client: &UdsClient,
+    path_check: Option<&PathCheck>,
+    bytes: Bytes,
+    deadline: Instant,
+) -> Result<Bytes, LinkError> {
+    if let Some(check) = path_check
+        && check_socket_path(&check.path, check.uid, check.caller_uid).is_err()
+    {
+        return Err(refused());
+    }
     if deadline <= Instant::now() {
         return Err(LinkError::Unavailable);
     }
@@ -152,6 +170,61 @@ async fn send(client: &UdsClient, bytes: Bytes, deadline: Instant) -> Result<Byt
         .map_err(|_| LinkError::Unavailable)
 }
 
+fn check_socket_path(path: &Path, uid: u32, caller_uid: u32) -> Result<(), SecurityAdapterError> {
+    if uid == 0 {
+        return Err(SecurityAdapterError::Refused(
+            "receipt ledger peer UID must not be root (0)".into(),
+        ));
+    }
+    if uid == NOBODY_UID {
+        return Err(SecurityAdapterError::Refused(
+            "receipt ledger peer UID must not be nobody (65534)".into(),
+        ));
+    }
+    if uid == caller_uid {
+        return Err(SecurityAdapterError::Refused(
+            "receipt ledger peer UID must differ from the processing server UID".into(),
+        ));
+    }
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path.components().any(|part| part == Component::ParentDir)
+        || path.as_os_str().as_encoded_bytes().contains(&0)
+    {
+        return Err(SecurityAdapterError::Refused(
+            "receipt ledger requires an absolute socket path".into(),
+        ));
+    }
+    let Some(parent) = path.parent() else {
+        return Err(SecurityAdapterError::Refused(
+            "receipt ledger socket path has no parent directory".into(),
+        ));
+    };
+    let metadata = std::fs::symlink_metadata(parent).map_err(|error| {
+        SecurityAdapterError::Refused(format!(
+            "receipt ledger socket parent directory {}: {error}",
+            parent.display()
+        ))
+    })?;
+    if !metadata.file_type().is_dir() {
+        return Err(SecurityAdapterError::Refused(
+            "receipt ledger socket parent must be a real directory, not a symlink".into(),
+        ));
+    }
+    if metadata.uid() != uid && metadata.uid() != 0 {
+        return Err(SecurityAdapterError::Refused(format!(
+            "receipt ledger socket parent directory must be owned by UID {uid} or root (0), found {}",
+            metadata.uid()
+        )));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(SecurityAdapterError::Refused(
+            "receipt ledger socket parent directory must not be group- or world-writable".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) struct SocketLedger {
     stream: NodeInstanceId,
     sender: mpsc::SyncSender<Job>,
@@ -164,16 +237,34 @@ impl SocketLedger {
         uid: u32,
         node: NodeInstanceId,
     ) -> Result<Self, SecurityAdapterError> {
-        if !path.is_absolute()
-            || path.file_name().is_none()
-            || path.components().any(|part| part == Component::ParentDir)
-            || path.as_os_str().as_encoded_bytes().contains(&0)
-        {
-            return Err(SecurityAdapterError::Refused(
-                "receipt ledger requires an absolute socket path".into(),
-            ));
-        }
-        let client = UdsClient::new(path, PeerCredPolicy { uid, gid: None });
+        let caller_uid = rustix::process::geteuid().as_raw();
+        Self::new_checked(path, uid, caller_uid, node)
+    }
+
+    fn new_checked(
+        path: PathBuf,
+        uid: u32,
+        caller_uid: u32,
+        node: NodeInstanceId,
+    ) -> Result<Self, SecurityAdapterError> {
+        check_socket_path(&path, uid, caller_uid)?;
+        let check = PathCheck {
+            path: path.clone(),
+            uid,
+            caller_uid,
+        };
+        Self::spawn_client(
+            UdsClient::new(path, PeerCredPolicy { uid, gid: None }),
+            Some(check),
+            node,
+        )
+    }
+
+    fn spawn_client(
+        client: UdsClient,
+        path_check: Option<PathCheck>,
+        node: NodeInstanceId,
+    ) -> Result<Self, SecurityAdapterError> {
         let (sender, jobs) = mpsc::sync_channel::<Job>(1);
         let (ready, started) = mpsc::sync_channel(1);
         let unavailable =
@@ -193,7 +284,12 @@ impl SocketLedger {
                     return;
                 }
                 while let Ok(job) = jobs.recv() {
-                    let result = runtime.block_on(send(&client, job.bytes, job.deadline));
+                    let result = runtime.block_on(send(
+                        &client,
+                        path_check.as_ref(),
+                        job.bytes,
+                        job.deadline,
+                    ));
                     let _sent = job.reply.try_send(result);
                 }
             })
@@ -304,8 +400,9 @@ impl LedgerLink for SocketLedger {
 mod tests {
     use super::*;
     use hyper::body::Incoming;
+    use std::os::unix::fs::PermissionsExt as _;
     use tatarus_audit_ledger::CHECKPOINT_SCHEMA;
-    use tatarus_core::{SpiffeId, UnixMillis};
+    use tatarus_core::{PodUid, SpiffeId, UnixMillis};
     use tatarus_crypto::{SignatureAlgorithm, SigningKey};
     use tatarus_net::{
         ServerLimits, SocketMode, UdsListener, json_response, read_limited, serve_uds,
@@ -319,13 +416,17 @@ mod tests {
     }
 
     fn checkpoint(seq: u64) -> Spooled {
+        checkpoint_for(stream(), seq, sha256(&[]))
+    }
+
+    fn checkpoint_for(instance: NodeInstanceId, seq: u64, merkle_root: Sha256Digest) -> Spooled {
         let data = CheckpointPayload {
             schema: CHECKPOINT_SCHEMA.to_owned(),
-            node_id: stream().node_id,
-            pod_uid: None,
+            node_id: instance.node_id,
+            pod_uid: instance.pod_uid,
             checkpoint_seq: seq,
             tree_size: 0,
-            merkle_root: sha256(&[]),
+            merkle_root,
             last_receipt_link_hash: None,
             signed_at: UnixMillis(1_800_000_000_000),
         };
@@ -346,7 +447,7 @@ mod tests {
 
     // A protocol peer for exercising the real transport. It cannot act as
     // an audit ledger, and never receives anything except the test checkpoint.
-    async fn fixture(change: fn(&mut Ack), accepted: bool) {
+    async fn fixture_body(encode: fn(&Ack) -> Vec<u8>, accepted: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.sock");
         let policy = PeerCredPolicy::current_process().unwrap();
@@ -382,7 +483,8 @@ mod tests {
                     assert_eq!(query.entries.len(), 1);
                     assert!(query.entries.first().unwrap().get("checkpoint").is_some());
                     ack.position.checkpoints = 1;
-                    change(&mut ack);
+                    let encoded = encode(&ack);
+                    return json_response(StatusCode::OK, encoded);
                 }
                 Operation::CloseFlushed => {
                     assert_eq!(query.previous.unwrap().checkpoints, 1);
@@ -402,7 +504,70 @@ mod tests {
                 let _stopped = done.await;
             },
         ));
-        let mut ledger = SocketLedger::new(path, policy.uid, stream()).unwrap();
+        let mut ledger =
+            SocketLedger::new_checked(path, policy.uid, policy.uid ^ 1, stream()).unwrap();
+        assert_eq!(ledger.position().unwrap(), Position::default());
+        let delivered = ledger.deliver(&[checkpoint(1)]);
+        if accepted {
+            delivered.unwrap();
+            ledger.close_flushed().unwrap();
+        } else {
+            assert!(matches!(delivered, Err(LinkError::Refused(_))));
+            assert_eq!(ledger.close_flushed(), Err(LinkError::Unavailable));
+        }
+        stop.send(()).unwrap();
+        tokio::time::timeout(TIMEOUT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn fixture(change: fn(&mut Ack), accepted: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sock");
+        let policy = PeerCredPolicy::current_process().unwrap();
+        let listener = UdsListener::bind(&path, SocketMode::OwnerOnly).unwrap();
+        let handler = move |request: Request<Incoming>, _| async move {
+            let body = read_limited(request.into_body(), MAX_REQUEST)
+                .await
+                .unwrap();
+            let query: Query = serde_json::from_slice(&body).unwrap();
+            let mut ack = Ack {
+                version: 1,
+                operation: query.operation,
+                request_sha256: sha256(&body),
+                stream: query.stream,
+                position: Head {
+                    receipts: 0,
+                    checkpoints: 0,
+                },
+                durable: true,
+            };
+            match query.operation {
+                Operation::Position => {}
+                Operation::Deliver => {
+                    ack.position.checkpoints = 1;
+                    change(&mut ack);
+                }
+                Operation::CloseFlushed => {
+                    ack.position.checkpoints = 1;
+                }
+            }
+            json_response(StatusCode::OK, canonical_bytes_of(&ack).unwrap())
+        };
+        let (stop, done) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serve_uds(
+            listener,
+            policy,
+            ServerLimits::default(),
+            handler,
+            async move {
+                let _stopped = done.await;
+            },
+        ));
+        let mut ledger =
+            SocketLedger::new_checked(path, policy.uid, policy.uid ^ 1, stream()).unwrap();
         assert_eq!(ledger.position().unwrap(), Position::default());
         let delivered = ledger.deliver(&[checkpoint(1)]);
         if accepted {
@@ -426,7 +591,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn no_acknowledgement_for_a_different_request_stream_or_head() {
+    async fn no_acknowledgement_for_a_different_version_request_stream_head_or_non_canonical_body()
+    {
+        fixture(|a| a.version = 2, false).await;
         fixture(|a| a.durable = false, false).await;
         fixture(|a| a.position.checkpoints = 0, false).await;
         fixture(|a| a.position.receipts = 1, false).await;
@@ -439,17 +606,245 @@ mod tests {
             false,
         )
         .await;
+        // Pretty-printed JSON with identical semantic fields is not RFC 8785 JCS
+        // and must be refused even when its fields otherwise match.
+        fixture_body(|ack| serde_json::to_vec_pretty(ack).unwrap(), false).await;
     }
 
-    #[tokio::test]
-    async fn a_missing_or_silent_receiver_never_confirms_any_entries() {
+    #[test]
+    fn socket_path_refuses_root_nobody_same_uid_missing_or_symlink_or_writable_or_unowned_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("receiver");
+        std::fs::create_dir(&real_dir).unwrap();
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let sock = real_dir.join("ledger.sock");
+        let me = rustix::process::geteuid().as_raw();
+
+        // UID 0 (root) and UID 65534 (nobody) are always refused (Finding 4 / N5).
+        assert!(check_socket_path(&sock, 0, 1000).is_err());
+        assert!(check_socket_path(&sock, NOBODY_UID, 1000).is_err());
+
+        // Production `SocketLedger::new` rejects same-UID peer self-attestation.
+        assert!(SocketLedger::new(sock.clone(), me, stream()).is_err());
+
+        // Relative or parent-traversal path is refused.
+        assert!(check_socket_path(Path::new("relative.sock"), me, me ^ 1).is_err());
+        assert!(check_socket_path(&real_dir.join("../ledger.sock"), me, me ^ 1).is_err());
+
+        // Missing parent directory is refused.
+        assert!(check_socket_path(&dir.path().join("missing/ledger.sock"), me, me ^ 1).is_err());
+
+        // Symlink parent directory is refused.
+        let link_dir = dir.path().join("symlink-dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        assert!(check_socket_path(&link_dir.join("ledger.sock"), me, me ^ 1).is_err());
+
+        // Group-writable and world-writable parent directories are refused.
+        for bad_mode in [0o770, 0o752, 0o777] {
+            std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(
+                check_socket_path(&sock, me, me ^ 1).is_err(),
+                "mode {bad_mode:o} must be refused"
+            );
+        }
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+        // Parent directory owned by neither `uid` nor `root` (when `me != 0`) is refused.
+        if me != 0 && me != NOBODY_UID {
+            let third_uid = if me == 1 { 2 } else { 1 };
+            assert!(check_socket_path(&sock, third_uid, me).is_err());
+        }
+
+        // Valid distinct caller UID with 0750 directory owned by `me` passes.
+        if me != 0 && me != NOBODY_UID {
+            assert!(check_socket_path(&sock, me, me ^ 1).is_ok());
+        }
+    }
+
+    /// Finding 4 / N5 regression test: if the socket's parent directory is
+    /// replaced with a symlink or made group/world-writable AFTER startup,
+    /// the next UDS request must fail closed before connecting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parent_directory_tampered_after_startup_is_refused_before_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_dir = dir.path().join("receiver");
+        std::fs::create_dir(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let path = sock_dir.join("ledger.sock");
+        let policy = PeerCredPolicy::current_process().unwrap();
+        let listener = UdsListener::bind(&path, SocketMode::OwnerOnly).unwrap();
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served_clone = std::sync::Arc::clone(&served);
+        let handler = move |request: Request<Incoming>, _| {
+            let served_clone = std::sync::Arc::clone(&served_clone);
+            async move {
+                served_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = read_limited(request.into_body(), MAX_REQUEST)
+                    .await
+                    .unwrap();
+                let query: Query = serde_json::from_slice(&body).unwrap();
+                let ack = Ack {
+                    version: 1,
+                    operation: query.operation,
+                    request_sha256: sha256(&body),
+                    stream: query.stream,
+                    position: Head {
+                        receipts: 0,
+                        checkpoints: 0,
+                    },
+                    durable: true,
+                };
+                json_response(StatusCode::OK, canonical_bytes_of(&ack).unwrap())
+            }
+        };
+        let (stop, done) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serve_uds(
+            listener,
+            policy,
+            ServerLimits::default(),
+            handler,
+            async move {
+                let _stopped = done.await;
+            },
+        ));
+        let mut ledger =
+            SocketLedger::new_checked(path, policy.uid, policy.uid ^ 1, stream()).unwrap();
+        assert_eq!(ledger.position().unwrap(), Position::default());
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Tamper with the parent directory permissions after startup.
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(ledger.position(), Err(LinkError::Refused(_))));
+        assert_eq!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "worker must re-check parent directory and refuse before connecting"
+        );
+
+        stop.send(()).unwrap();
+        tokio::time::timeout(TIMEOUT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Finding 6 mutation guard: pin HTTP reply-validation guards (5xx ->
+    /// Unavailable, non-200 4xx -> Refused, Content-Encoding -> Refused, wrong
+    /// Content-Type -> Refused, empty deliver -> Refused, and expired deadline
+    /// -> Unavailable).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reply_validation_guards_pin_status_headers_empty_deliver_and_deadline() {
+        async fn run_reply_case(
+            status: StatusCode,
+            content_type: &'static str,
+            content_encoding: Option<&'static str>,
+        ) -> Result<Position, LinkError> {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ledger.sock");
+            let policy = PeerCredPolicy::current_process().unwrap();
+            let listener = UdsListener::bind(&path, SocketMode::OwnerOnly).unwrap();
+            let handler = move |request: Request<Incoming>, _| async move {
+                let body = read_limited(request.into_body(), MAX_REQUEST)
+                    .await
+                    .unwrap();
+                let query: Query = serde_json::from_slice(&body).unwrap();
+                let ack = Ack {
+                    version: 1,
+                    operation: query.operation,
+                    request_sha256: sha256(&body),
+                    stream: query.stream,
+                    position: Head {
+                        receipts: 0,
+                        checkpoints: 0,
+                    },
+                    durable: true,
+                };
+                let mut builder = http::Response::builder()
+                    .status(status)
+                    .header(CONTENT_TYPE, content_type);
+                if let Some(enc) = content_encoding {
+                    builder = builder.header(CONTENT_ENCODING, enc);
+                }
+                builder
+                    .body(Full::new(Bytes::from(canonical_bytes_of(&ack).unwrap())))
+                    .unwrap()
+            };
+            let (stop, done) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(serve_uds(
+                listener,
+                policy,
+                ServerLimits::default(),
+                handler,
+                async move {
+                    let _stopped = done.await;
+                },
+            ));
+            let mut ledger =
+                SocketLedger::new_checked(path, policy.uid, policy.uid ^ 1, stream()).unwrap();
+            let outcome = ledger.position();
+            stop.send(()).unwrap();
+            tokio::time::timeout(TIMEOUT, task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            outcome
+        }
+
+        // 5xx -> Unavailable (retryable).
+        assert_eq!(
+            run_reply_case(StatusCode::SERVICE_UNAVAILABLE, "application/json", None).await,
+            Err(LinkError::Unavailable)
+        );
+        // Non-200 non-5xx -> Refused.
+        assert!(matches!(
+            run_reply_case(StatusCode::BAD_REQUEST, "application/json", None).await,
+            Err(LinkError::Refused(_))
+        ));
+        assert!(matches!(
+            run_reply_case(StatusCode::ACCEPTED, "application/json", None).await,
+            Err(LinkError::Refused(_))
+        ));
+        // Content-Encoding present -> Refused.
+        assert!(matches!(
+            run_reply_case(StatusCode::OK, "application/json", Some("gzip")).await,
+            Err(LinkError::Refused(_))
+        ));
+        // Wrong Content-Type -> Refused.
+        assert!(matches!(
+            run_reply_case(StatusCode::OK, "text/plain", None).await,
+            Err(LinkError::Refused(_))
+        ));
+
+        // Empty deliver slice is refused, and already-elapsed deadline returns Unavailable.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.sock");
+        let policy = PeerCredPolicy::current_process().unwrap();
+        let mut ledger =
+            SocketLedger::new_checked(path, policy.uid, policy.uid ^ 1, stream()).unwrap();
+        ledger.held = Some(Head {
+            receipts: 0,
+            checkpoints: 0,
+        });
+        assert!(matches!(ledger.deliver(&[]), Err(LinkError::Refused(_))));
+        assert_eq!(
+            ledger.exchange(Operation::Position, None, &[], Instant::now()),
+            Err(LinkError::Unavailable)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answering_wrong_uid_peer_and_silent_or_missing_receivers_never_confirm_entries() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("unresponsive.sock");
-        let uid = PeerCredPolicy::current_process().unwrap().uid;
-        assert!(SocketLedger::new(PathBuf::from("relative"), uid, stream()).is_err());
-        let mut ledger = SocketLedger::new(path.clone(), uid, stream()).unwrap();
+        let policy = PeerCredPolicy::current_process().unwrap();
+        let uid = policy.uid;
+        let mut ledger = SocketLedger::new_checked(path.clone(), uid, uid ^ 1, stream()).unwrap();
         assert_eq!(ledger.position(), Err(LinkError::Unavailable));
-        let _listener = UdsListener::bind(&path, SocketMode::OwnerOnly).unwrap();
+
+        // Silent listener times out as Unavailable.
+        let silent = UdsListener::bind(&path, SocketMode::OwnerOnly).unwrap();
         let limit = Instant::now()
             .checked_add(Duration::from_millis(100))
             .unwrap();
@@ -457,17 +852,114 @@ mod tests {
             ledger.exchange(Operation::Position, None, &[], limit),
             Err(LinkError::Unavailable)
         ));
-        let mut other = SocketLedger::new(path, uid ^ 1, stream()).unwrap();
-        assert_eq!(other.position(), Err(LinkError::Unavailable));
+        drop(silent);
+
+        // Live answering listener running under `uid` must be rejected by SO_PEERCRED
+        // when the client pins `uid ^ 1`, even though the listener would answer 200 OK.
+        let live_path = directory.path().join("wrong-uid.sock");
+        let listener = UdsListener::bind(&live_path, SocketMode::OwnerOnly).unwrap();
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served_clone = std::sync::Arc::clone(&served);
+        let handler = move |request: Request<Incoming>, _| {
+            let served_clone = std::sync::Arc::clone(&served_clone);
+            async move {
+                served_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = read_limited(request.into_body(), MAX_REQUEST)
+                    .await
+                    .unwrap();
+                let ack = Ack {
+                    version: 1,
+                    operation: Operation::Position,
+                    request_sha256: sha256(&body),
+                    stream: stream(),
+                    position: Head {
+                        receipts: 0,
+                        checkpoints: 0,
+                    },
+                    durable: true,
+                };
+                json_response(StatusCode::OK, canonical_bytes_of(&ack).unwrap())
+            }
+        };
+        let (stop, done) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serve_uds(
+            listener,
+            policy,
+            ServerLimits::default(),
+            handler,
+            async move {
+                let _stopped = done.await;
+            },
+        ));
+        let mut wrong_peer = SocketLedger::spawn_client(
+            UdsClient::new(
+                live_path,
+                PeerCredPolicy {
+                    uid: uid ^ 1,
+                    gid: None,
+                },
+            ),
+            None,
+            stream(),
+        )
+        .unwrap();
+        assert_eq!(wrong_peer.position(), Err(LinkError::Unavailable));
+        assert_eq!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "UdsClient must drop a wrong-UID peer before sending HTTP request bytes"
+        );
+        stop.send(()).unwrap();
+        tokio::time::timeout(TIMEOUT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
-    fn a_skipped_checkpoint_never_advances_the_reported_position() {
+    fn skipped_sequence_wrong_stream_or_oversized_batch_is_refused() {
         let mut held = Head {
             receipts: 0,
             checkpoints: 0,
         };
+        // Skipped sequence number is refused without advancing `held`.
         assert!(held.advance(&stream(), &checkpoint(2)).is_err());
         assert_eq!(held.checkpoints, 0);
+
+        // Wrong stream `node_id` is refused.
+        let other_node = NodeInstanceId::new(
+            SpiffeId::parse("spiffe://example.org/ns/gate/sa/other").unwrap(),
+            None,
+        );
+        assert!(
+            held.advance(&stream(), &checkpoint_for(other_node, 1, sha256(&[])))
+                .is_err()
+        );
+        assert_eq!(held.checkpoints, 0);
+
+        // Wrong stream `pod_uid` is refused.
+        let other_pod = NodeInstanceId::new(
+            stream().node_id,
+            Some(PodUid::parse("00000000-0000-4000-8000-000000000099").unwrap()),
+        );
+        assert!(
+            held.advance(&stream(), &checkpoint_for(other_pod, 1, sha256(&[])))
+                .is_err()
+        );
+        assert_eq!(held.checkpoints, 0);
+
+        // Request exceeding MAX_REQUEST (3 MiB) is refused locally before network I/O.
+        let dir = tempfile::tempdir().unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let ledger =
+            SocketLedger::new_checked(dir.path().join("oversized.sock"), uid, uid ^ 1, stream())
+                .unwrap();
+        let oversized: Vec<Spooled> = (1..=8_500).map(checkpoint).collect();
+        let limit = Instant::now().checked_add(TIMEOUT).unwrap();
+        assert!(matches!(
+            ledger.exchange(Operation::Deliver, Some(held), &oversized, limit),
+            Err(LinkError::Refused(_))
+        ));
     }
 }
