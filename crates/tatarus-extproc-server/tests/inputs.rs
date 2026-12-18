@@ -296,6 +296,51 @@ fn reload_refuses_a_registry_whose_tools_need_another_schema_and_takes_one_that_
     assert_eq!(trust.registry.version(), 3);
 }
 
+#[test]
+fn failed_reload_never_advances_the_registry_version_guard() {
+    let world = World::new();
+    let v1 = world.registry_file_at(1);
+    let bundle = world.policy_bundle(&world.schema_of(&v1), 1);
+    let disk = Disk::new(&world, &world.signed_registry(&v1), &bundle);
+    let (inputs, _) = disk.open().unwrap();
+
+    // Registry v2 arrives while the working-certificate set is empty (`N1` PoC).
+    let good_certs = fs::read(&disk.paths.working_certificates).unwrap();
+    disk.write_registry(&world.signed_registry(&world.registry_file_at(2)));
+    fs::write(&disk.paths.working_certificates, b"[]").unwrap();
+    let error = inputs.reload_trust(NOW).unwrap_err();
+    assert!(matches!(error, LoadError::NoWorkingCertificates), "{error}");
+
+    // Restoring v1 and valid certificates must still reload cleanly: the guard
+    // stayed at version 1 rather than latching version 2 on the failed reload.
+    disk.write_registry(&world.signed_registry(&v1));
+    fs::write(&disk.paths.working_certificates, &good_certs).unwrap();
+    let reloaded_v1 = inputs.reload_trust(NOW).unwrap();
+    assert_eq!(reloaded_v1.registry.version(), 1);
+
+    // Likewise, `reload_trust_staged` validates v2 without advancing the guard
+    // until `commit_registry` is called.
+    disk.write_registry(&world.signed_registry(&world.registry_file_at(2)));
+    let staged_v2 = inputs.reload_trust_staged(NOW).unwrap();
+    assert_eq!(staged_v2.registry.version(), 2);
+
+    // Without committing v2 (e.g., if `deployment.check_trust` refused it),
+    // v1 remains accepted and is not rejected as a rollback.
+    disk.write_registry(&world.signed_registry(&v1));
+    assert_eq!(inputs.reload_trust(NOW).unwrap().registry.version(), 1);
+
+    // Once committed, v2 is persisted and v1 is refused as a rollback.
+    inputs.commit_registry(&staged_v2.registry).unwrap();
+    let rollback = inputs.reload_trust(NOW).unwrap_err();
+    assert!(
+        matches!(
+            rollback,
+            LoadError::Registry(tatarus_registry::RegistryError::Version(_))
+        ),
+        "{rollback}"
+    );
+}
+
 // ---- Key files ------------------------------------------------------------------------
 
 fn write_mode(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> PathBuf {
