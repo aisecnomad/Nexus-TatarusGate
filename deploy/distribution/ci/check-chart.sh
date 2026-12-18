@@ -6,8 +6,12 @@ private=$(mktemp -d "${RUNNER_TEMP:?}/chart-cluster.XXXXXXXX")
 export KUBECONFIG="$private/kubeconfig" KIND_EXPERIMENTAL_PROVIDER=docker
 name="tatarus-review-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
 node_image=kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+cleanup() {
+    kind delete cluster --name "$name" --kubeconfig "$KUBECONFIG" || true
+    rm -rf "$private"
+}
+trap cleanup EXIT
 kind create cluster --name "$name" --kubeconfig "$KUBECONFIG" --image "$node_image" --wait 2m
-trap 'kind delete cluster --name "$name" --kubeconfig "$KUBECONFIG"' EXIT
 
 namespace=tatarus-chart-check
 release=pilot

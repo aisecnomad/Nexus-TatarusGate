@@ -16,9 +16,9 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$root"
 
-envoy_bin="${TATARUS_ENVOY_BIN:-/tmp/tg-envoy/envoy-linux-amd64}"
-if [ ! -f "$envoy_bin" ]; then
-  echo "missing Envoy binary: $envoy_bin" >&2
+envoy_bin="${TATARUS_ENVOY_BIN:?set TATARUS_ENVOY_BIN to the verified Envoy binary path}"
+if [ ! -f "$envoy_bin" ] || [ -L "$envoy_bin" ]; then
+  echo "missing or non-regular Envoy binary: $envoy_bin" >&2
   exit 1
 fi
 pinned="$(sed -n 's/^[[:space:]]*envoySHA[[:space:]]*=[[:space:]]*"\([0-9a-f]\{64\}\)"$/\1/p' examples/envoy-baseline/main.go)"
@@ -126,20 +126,27 @@ ip netns exec tg-wl sysctl -w net.ipv6.conf.default.forwarding=0 >/dev/null
 ip netns exec tg-wl ip6tables -P FORWARD DROP
 ip netns exec tg-wl ip6tables -P OUTPUT DROP
 
-# Workload to Envoy is the only forwarded path. Match the arrival
-# interface as well as the source address. A direct attempt at the
-# connector port, or at the second segment, is rejected here.
-ip netns exec tg-px iptables -A INPUT -i tg-px-wl -s 10.88.1.2/32 -p tcp --dport 8080 -j ACCEPT
-ip netns exec tg-px iptables -A INPUT -i tg-px-wl -s 10.88.1.2/32 -j REJECT
-ip netns exec tg-px iptables -A FORWARD -i tg-px-wl -s 10.88.1.2/32 -j REJECT
+# Workload to Envoy is the only forwarded path. Match arrival interface,
+# source and destination address for ACCEPT, and reject every other packet
+# arriving on tg-px-wl regardless of spoofed source address.
+ip netns exec tg-px iptables -A INPUT -i tg-px-wl -s 10.88.1.2/32 -d 10.88.1.1/32 -p tcp --dport 8080 -j ACCEPT
+ip netns exec tg-px iptables -A INPUT -i tg-px-wl -j REJECT
+ip netns exec tg-px iptables -A FORWARD -i tg-px-wl -j REJECT
 
 qual="$(mktemp -d /tmp/tg-qual.XXXXXXXX)"
 chmod 0700 "$qual"
-mkdir -p "$qual/envoy"
-chmod 0700 "$qual/envoy"
+mkdir -p "$qual/envoy" "$qual/bin"
+chmod 0700 "$qual/envoy" "$qual/bin"
+
+# Stage a root-owned copy of the Envoy binary into the 0700 qualification
+# directory and re-verify its pinned SHA-256 there so an unprivileged caller
+# cannot swap the binary between verification and root execution (TOCTOU).
+staged_envoy="$qual/bin/envoy"
+install -m 0500 -o 0 -g 0 "$envoy_bin" "$staged_envoy"
+echo "${pinned}  ${staged_envoy}" | sha256sum --check --strict
 
 python3 - "$qual/deployment.json" "$qual/baseline.json" \
-  "$envoy_bin" "$extproc_bin" "$connector_bin" "$tokend_bin" "$bin" <<'PY'
+  "$staged_envoy" "$extproc_bin" "$connector_bin" "$tokend_bin" "$bin" <<'PY'
 import hashlib, json, pathlib, sys
 deploy, baseline, envoy_bin, extproc_bin, connector_bin, tokend_bin, harness = sys.argv[1:]
 def sha(path):
@@ -174,7 +181,7 @@ print(hashlib.sha256(path.read_bytes()).hexdigest())
 PY
 deployment_sha="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$qual/deployment.json")"
 
-export TATARUS_ENVOY_BIN="$envoy_bin"
+export TATARUS_ENVOY_BIN="$staged_envoy"
 export TATARUS_QUAL_DIR="$qual"
 export TATARUS_DEPLOYMENT_SHA256="$deployment_sha"
 export TATARUS_COMMIT="$(git rev-parse HEAD)"

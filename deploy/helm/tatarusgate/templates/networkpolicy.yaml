@@ -1,4 +1,16 @@
 {{- $root := . -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $root.Release.Name }}-default-deny
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: tatarusgate
+      app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []
 {{- $ports := dict "gateway" 8443 "processor" 9443 "connector" 8443 "tokend" 8443 "revocation" 8443 "wal" 8443 -}}
 {{- $edges := dict "gateway" (list "processor" "connector") "processor" (list "connector" "tokend" "revocation" "wal") "tokend" (list "revocation" "wal") "connector" list "revocation" list "wal" list -}}
 {{- $callers := dict "gateway" .Values.client "tokend" .Values.tokenEntry -}}

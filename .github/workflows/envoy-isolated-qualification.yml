@@ -40,8 +40,8 @@ defaults:
     shell: bash
 
 concurrency:
-  group: envoy-isolated-qualification-${{ github.ref }}
-  cancel-in-progress: true
+  group: envoy-isolated-qualification-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: never

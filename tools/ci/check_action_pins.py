@@ -858,7 +858,7 @@ def validate_flow_ast(
             raw_code = strip_yaml_comment(raw_line)
             comment = raw_line[len(raw_code) :].strip() if len(raw_code) < len(raw_line) else ""
             action = validate_uses_ref(path, ln, v, comment, errors, warnings)
-            if action and action.split("/")[:2] == ["actions", "checkout"]:
+            if action and [p.lower() for p in action.split("/")[:2]] == ["actions", "checkout"]:
                 if not _step_has_persist_credentials_false(entries):
                     errors.append(
                         f"{path}:{ln}: actions/checkout without `persist-credentials: false`"
@@ -1207,7 +1207,7 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
             action = validate_uses_ref(
                 path, number, ref, bm.group("comment") or comment, errors, warnings
             )
-            if action and action.split("/")[:2] == ["actions", "checkout"]:
+            if action and [p.lower() for p in action.split("/")[:2]] == ["actions", "checkout"]:
                 if bm.group("dash"):
                     step_indent = len(bm.group("indent"))
                 else:

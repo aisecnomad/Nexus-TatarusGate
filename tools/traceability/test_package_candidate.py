@@ -385,6 +385,32 @@ class Packaging(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "layer hash mismatch"):
             packaging.docker_to_oci(saved, self.root / "image.oci.tar", 1700000000)
 
+    def test_docker_rejects_remote_host_and_strips_ambient_docker_env(self):
+        import argparse
+        from unittest.mock import patch
+
+        for bad_host in ("tcp://evil.example:2375", "ssh://root@evil.example", "unix:///var/run/docker.sock --evil"):
+            args = argparse.Namespace(docker_host=bad_host)
+            with self.assertRaisesRegex(ValueError, "local unix://"):
+                packaging.docker(args, "info")
+
+        captured = {}
+
+        class FakeCompleted:
+            stdout = b"ok"
+
+        def fake_run(invocation, **kwargs):
+            captured["invocation"] = invocation
+            captured["env"] = kwargs.get("env", {})
+            return FakeCompleted()
+
+        with patch.dict(packaging.os.environ, {"DOCKER_HOST": "tcp://attacker:2375", "DOCKER_CONTEXT": "remote"}):
+            with patch.object(packaging.subprocess, "run", side_effect=fake_run):
+                out = packaging.docker(argparse.Namespace(docker_host=None), "info")
+        self.assertEqual(out, b"ok")
+        self.assertEqual(captured["invocation"], ["docker", "--host", "unix:///var/run/docker.sock", "info"])
+        self.assertFalse(any(k.startswith("DOCKER_") for k in captured["env"]))
+
 
 if __name__ == "__main__":
     unittest.main()

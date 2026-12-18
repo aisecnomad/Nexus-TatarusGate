@@ -59,9 +59,17 @@ def main():
         if (not re.fullmatch(r"sha256:[a-f0-9]{64}", digest) or len(manifests) != 1
                 or manifests[0]["digest"] != digest):
             raise ValueError("OCI descriptor and digest sidecar disagree")
-        image_manifest = document(archive, "blobs/sha256/" + digest[7:])
+        manifest_bytes = archive.extractfile("blobs/sha256/" + digest[7:]).read()
+        if hashlib.sha256(manifest_bytes).hexdigest() != digest[7:]:
+            raise ValueError("OCI manifest blob digest mismatch")
+        image_manifest = json.loads(manifest_bytes)
         config_digest = image_manifest["config"]["digest"]
-        config = document(archive, "blobs/sha256/" + config_digest[7:])
+        if not isinstance(config_digest, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", config_digest):
+            raise ValueError("invalid OCI config digest")
+        config_bytes = archive.extractfile("blobs/sha256/" + config_digest[7:]).read()
+        if hashlib.sha256(config_bytes).hexdigest() != config_digest[7:]:
+            raise ValueError("OCI config blob digest mismatch")
+        config = json.loads(config_bytes)
         labels = config["config"]["Labels"]
         if (labels["org.opencontainers.image.revision"] != args.binary_source
                 or labels["org.opencontainers.image.version"] != VERSION
