@@ -91,6 +91,10 @@ DECLARE
     at_time timestamptz;
     abandoned boolean;
     waiting bigint;
+    raw_label text;
+    parsed_label jsonb;
+    inner_class jsonb;
+    merged_labels text[];
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM tatarus_taint.binding
         WHERE principal = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = session_user) AND tenant = p_tenant)
@@ -98,9 +102,52 @@ BEGIN
         OR current_setting('synchronous_commit') <> 'on'
         OR p_min IS NULL OR p_min < 1 OR p_event IS NULL
         OR p_untrusted IS NULL OR p_sensitive IS NULL OR p_labels IS NULL
+        OR coalesce(array_ndims(p_labels), 1) <> 1
         OR cardinality(p_labels) > 256
-        OR EXISTS (SELECT FROM unnest(p_labels) x WHERE x IS NULL OR octet_length(x) NOT BETWEEN 1 AND 512)
     THEN RAISE EXCEPTION 'taint request refused'; END IF;
+
+    FOREACH raw_label IN ARRAY p_labels LOOP
+        IF raw_label IS NULL OR octet_length(raw_label) NOT BETWEEN 2 AND 512 THEN
+            RAISE EXCEPTION 'taint request refused';
+        END IF;
+        BEGIN
+            parsed_label := raw_label::jsonb;
+        EXCEPTION WHEN others THEN
+            RAISE EXCEPTION 'taint request refused';
+        END;
+        IF jsonb_typeof(parsed_label) <> 'object'
+           OR (SELECT count(*) FROM jsonb_object_keys(parsed_label)) <> 1 THEN
+            RAISE EXCEPTION 'taint request refused';
+        END IF;
+        IF parsed_label ? 'compartment' THEN
+            IF jsonb_typeof(parsed_label -> 'compartment') <> 'string'
+               OR (parsed_label ->> 'compartment') COLLATE "C" !~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+               OR raw_label <> ('{"compartment":"' || (parsed_label ->> 'compartment') || '"}') THEN
+                RAISE EXCEPTION 'taint request refused';
+            END IF;
+        ELSIF parsed_label ? 'class' THEN
+            inner_class := parsed_label -> 'class';
+            IF jsonb_typeof(inner_class) = 'string' THEN
+                IF (inner_class #>> '{}') NOT IN ('public', 'internal', 'personal_data', 'secret', 'mnpi')
+                   OR raw_label <> ('{"class":"' || (inner_class #>> '{}') || '"}') THEN
+                    RAISE EXCEPTION 'taint request refused';
+                END IF;
+            ELSIF jsonb_typeof(inner_class) = 'object'
+                  AND (SELECT count(*) FROM jsonb_object_keys(inner_class)) = 1
+                  AND inner_class ? 'custom'
+                  AND jsonb_typeof(inner_class -> 'custom') = 'string' THEN
+                IF octet_length(raw_label) < 23
+                   OR left(raw_label, 20) <> '{"class":{"custom":"'
+                   OR right(raw_label, 3) <> '"}}' THEN
+                    RAISE EXCEPTION 'taint request refused';
+                END IF;
+            ELSE
+                RAISE EXCEPTION 'taint request refused';
+            END IF;
+        ELSE
+            RAISE EXCEPTION 'taint request refused';
+        END IF;
+    END LOOP;
 
     SELECT * INTO STRICT t FROM tatarus_taint.tree
         WHERE tenant = p_tenant AND txn = p_txn FOR UPDATE;
@@ -135,6 +182,14 @@ BEGIN
     END CASE;
 
     IF abandoned OR p_event NOT IN ('observe', 'observe_recording') THEN
+        merged_labels := ARRAY(
+            SELECT DISTINCT ON (x::jsonb) x
+            FROM unnest(t.labels || p_labels) x
+            ORDER BY x::jsonb, x
+        );
+        IF cardinality(merged_labels) > 256 THEN
+            RAISE EXCEPTION 'taint label limit exceeded';
+        END IF;
         UPDATE tatarus_taint.tree SET
             revision = t.revision + 1,
             untrusted = t.untrusted OR p_untrusted OR abandoned,
@@ -149,7 +204,7 @@ BEGIN
                        OR (jsonb_typeof(label #> '{class,custom}') = 'string'
                            AND label #>> '{class,custom}' ~ '[^[:space:]]')
                 )),
-            labels = ARRAY(SELECT DISTINCT x FROM unnest(t.labels || p_labels) x ORDER BY x)
+            labels = merged_labels
             WHERE tenant = p_tenant AND txn = p_txn RETURNING * INTO t;
     END IF;
     SELECT count(*) INTO waiting FROM tatarus_taint.lease

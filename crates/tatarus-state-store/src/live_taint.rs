@@ -46,7 +46,7 @@ pub struct Scope {
 
 /// Labels are cumulative. The authority has no downgrade or clearance operation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Label {
     /// Processing-domain restriction.
     Class(DataClass),
@@ -404,7 +404,13 @@ async fn step(
     let labels = delta
         .labels
         .iter()
-        .map(|l| serde_json::to_string(l).map_err(|_| Unavailable))
+        .map(|l| {
+            let encoded = serde_json::to_string(l).map_err(|_| Unavailable)?;
+            if encoded.len() > 512 {
+                return Err(Unavailable);
+            }
+            Ok(encoded)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let nonce = nonce.map(|n| n.expose_secret().as_slice());
     let row = client
@@ -443,4 +449,101 @@ async fn step(
         },
         pending: row.try_get(4).map_err(|_| Unavailable)?,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// Mirrors the exact canonical JSON grammar enforced by `tatarus_taint.step` in `live_taint.sql`.
+    fn matches_sql_label_grammar(raw: &str) -> bool {
+        if !(2..=512).contains(&raw.len()) {
+            return false;
+        }
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw)
+        else {
+            return false;
+        };
+        if map.len() != 1 {
+            return false;
+        }
+        if let Some(serde_json::Value::String(comp)) = map.get("compartment") {
+            return BackendName::parse(comp).is_ok()
+                && raw == format!("{{\"compartment\":{comp:?}}}");
+        }
+        if let Some(inner) = map.get("class") {
+            match inner {
+                serde_json::Value::String(cls) => {
+                    return matches!(
+                        cls.as_str(),
+                        "public" | "internal" | "personal_data" | "secret" | "mnpi"
+                    ) && raw == format!("{{\"class\":{cls:?}}}");
+                }
+                serde_json::Value::Object(inner_map) if inner_map.len() == 1 => {
+                    if let Some(serde_json::Value::String(_)) = inner_map.get("custom") {
+                        return raw.len() >= 23
+                            && raw.starts_with("{\"class\":{\"custom\":\"")
+                            && raw.ends_with("\"}}");
+                    }
+                }
+                serde_json::Value::Null
+                | serde_json::Value::Bool(_)
+                | serde_json::Value::Number(_)
+                | serde_json::Value::Array(_)
+                | serde_json::Value::Object(_) => {}
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn canonical_label_wire_grammar_accepts_all_valid_variants_and_rejects_malformed_inputs() {
+        let valid_labels = [
+            Label::Class(DataClass::Public),
+            Label::Class(DataClass::Internal),
+            Label::Class(DataClass::PersonalData),
+            Label::Class(DataClass::Secret),
+            Label::Class(DataClass::Mnpi),
+            Label::Class(DataClass::Custom("hipaa-phi".to_owned())),
+            Label::Class(DataClass::Custom("quote\"brace}".to_owned())),
+            Label::Compartment(BackendName::parse("finance-ledger-01").unwrap()),
+        ];
+        for label in &valid_labels {
+            let wire = serde_json::to_string(label).unwrap();
+            assert!(
+                matches_sql_label_grammar(&wire),
+                "SQL label grammar rejected valid wire encoding: {wire}"
+            );
+            let decoded: Label = serde_json::from_str(&wire).unwrap();
+            assert_eq!(&decoded, label);
+        }
+
+        for invalid in [
+            "not-json",
+            "[]",
+            "{}",
+            r#"{"class":"unknown_variant"}"#,
+            r#"{"class":"secret","extra":true}"#,
+            r#"{"class": "secret"}"#,
+            r#"{"compartment":"INVALID_UPPER"}"#,
+            r#"{"compartment":"-leading-hyphen"}"#,
+            r#"{"compartment": "valid-name"}"#,
+            r#"{"class":{"custom":"ok","extra":1}}"#,
+            r#"{"class":{"custom":"ok" }}"#,
+        ] {
+            assert!(
+                !matches_sql_label_grammar(invalid),
+                "SQL label grammar accepted malformed wire input: {invalid}"
+            );
+        }
+
+        // `deny_unknown_fields` on `Label` also rejects unknown variant names/extra fields on decode.
+        assert!(serde_json::from_str::<Label>(r#"{"unknown":"x"}"#).is_err());
+        assert!(
+            serde_json::from_str::<Label>(r#"{"class":"secret","compartment":"shop"}"#).is_err()
+        );
+        assert!(SCHEMA.contains("taint label limit exceeded"));
+        assert!(SCHEMA.contains("FOREACH raw_label IN ARRAY p_labels LOOP"));
+    }
 }

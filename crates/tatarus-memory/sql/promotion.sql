@@ -22,8 +22,12 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     inserted integer;
 BEGIN
-    IF p_source_partition IS NULL OR p_destination_partition IS NULL OR
+    IF octet_length(p_source_partition) IS DISTINCT FROM 32 OR
+       octet_length(p_destination_partition) IS DISTINCT FROM 32 OR
+       octet_length(p_source) IS DISTINCT FROM 32 OR
+       octet_length(p_destination) IS DISTINCT FROM 32 OR
        p_source_partition = p_destination_partition OR p_source = p_destination OR
+       p_source_key IS NULL OR p_destination_key IS NULL OR
        p_source_ciphertext IS NULL OR p_destination_ciphertext IS NULL OR
        p_tenant IS NULL OR p_owner IS NULL OR p_valid_until IS NULL THEN
         RETURN -1;
