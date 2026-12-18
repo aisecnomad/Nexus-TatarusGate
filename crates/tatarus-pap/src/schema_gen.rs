@@ -115,7 +115,7 @@ pub enum SchemaGenError {
         /// Property name.
         argument: String,
     },
-    /// A tool's `inputSchema` exceeds [`MAX_SCHEMA_PROPERTIES`] projected properties.
+    /// A tool's `inputSchema` exceeds the maximum number of projected properties (`MAX_SCHEMA_PROPERTIES`).
     #[error("tool `{backend}/{tool}` `inputSchema` exceeds maximum projected properties")]
     SchemaTooLarge {
         /// Backend owning the tool.
