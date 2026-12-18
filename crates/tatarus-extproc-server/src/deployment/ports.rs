@@ -196,6 +196,9 @@ impl RoutePorts {
         {
             scopes.insert(ns);
         }
+        if let Some(authority) = &self.shared.releases {
+            scopes.insert(authority.tenant_id().to_owned());
+        }
 
         let mut selectors = Vec::new();
         for tenant in scopes {

@@ -92,6 +92,14 @@ pub enum SpecError {
         /// The rule's position in the list.
         index: usize,
     },
+    /// An internal localhost rule targets the sidecar's own listening port (`R2-L3`).
+    #[error("rule {index}: internal localhost rule cannot target the sidecar listen port {port}")]
+    SelfLoopPort {
+        /// The rule's position in the list.
+        index: usize,
+        /// The sidecar's own listening port.
+        port: u16,
+    },
     /// A limit is zero or otherwise unusable.
     #[error("limits.{field} must be greater than zero")]
     ZeroLimit {
@@ -233,6 +241,15 @@ impl SidecarSpec {
             }
             if entry.port == Some(0) {
                 return Err(SpecError::ZeroPort { index });
+            }
+            if entry.internal
+                && (entry.domain == "localhost" || entry.domain.ends_with(".localhost"))
+                && entry.port == Some(config.listen_port())
+            {
+                return Err(SpecError::SelfLoopPort {
+                    index,
+                    port: config.listen_port(),
+                });
             }
             rules.push(EgressRule::new(entry.domain, entry.port).with_internal(entry.internal));
         }
@@ -571,5 +588,20 @@ mod tests {
         assert_eq!(spec.limits().authority_timeout, Duration::from_millis(250));
         assert_eq!(spec.limits().head.max_head_bytes, 2048);
         assert_eq!(spec.limits().head.max_request_line_bytes, 2048);
+    }
+
+    #[test]
+    fn internal_localhost_rule_targeting_listen_port_is_refused() {
+        let self_loop = MINIMAL.replace(
+            "\"rules\": [{\"domain\": \"api.example.com\", \"port\": 443}]",
+            "\"rules\": [{\"domain\": \"localhost\", \"port\": 15001, \"internal\": true}]",
+        );
+        assert!(matches!(
+            SidecarSpec::parse(self_loop.as_bytes()),
+            Err(SpecError::SelfLoopPort {
+                index: 0,
+                port: 15001
+            })
+        ));
     }
 }

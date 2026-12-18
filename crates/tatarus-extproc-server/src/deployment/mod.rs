@@ -484,6 +484,55 @@ impl<X: ExchangeSource> Deployment<X> {
         Ok(())
     }
 
+    /// Replaces the Registry and trust roots while retaining previously loaded
+    /// working certificates that still verify under the new roots (`R2-M4`).
+    ///
+    /// Used on `SIGHUP` when live working-key refresh is enabled and the Token
+    /// Service is temporarily unavailable so Registry or root updates install
+    /// immediately without waiting on network recovery. If no loaded working
+    /// certificate verifies under the new roots, the retained set is empty and
+    /// incoming credentials fail closed until refresh succeeds.
+    ///
+    /// # Errors
+    /// Returns [`DeploymentError`] if trust-domain or security-adapter Registry
+    /// bindings fail.
+    pub fn replace_trust_retaining_verified_keys(
+        &self,
+        mut trust: TrustState,
+    ) -> Result<usize, DeploymentError> {
+        self.check_trust(&trust)?;
+        if let Some(gate) = self.shared.relationship()? {
+            gate.bind_registry(&trust.registry)
+                .map_err(|err| match err {
+                    relationship::RelationshipRegistryError::MissingRoute(route) => {
+                        DeploymentError::MissingRelationshipRoute(route)
+                    }
+                    relationship::RelationshipRegistryError::UncoveredRoute { route, backend } => {
+                        DeploymentError::UncoveredRelationshipRoute { route, backend }
+                    }
+                    relationship::RelationshipRegistryError::Poisoned(poisoned) => {
+                        DeploymentError::Poisoned(poisoned)
+                    }
+                })?;
+        }
+        let mut guard = self
+            .shared
+            .trust
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let retained = tatarus_token_api::verified_working_certificates(
+            guard.working_certificates.clone(),
+            &trust.roots,
+            &self.shared.config.token_service,
+            self.shared.clock.now(),
+        )
+        .unwrap_or_default();
+        let count = retained.len();
+        trust.working_certificates = retained;
+        *guard = Arc::new(trust);
+        Ok(count)
+    }
+
     /// Refreshes only the token keys, verified against the roots held under the
     /// same lock. A concurrent signed Registry reload cannot be rolled back by
     /// a delayed key response. The Engine and all replay/budget state survive.
@@ -735,6 +784,7 @@ fn arm_release_oracle(
 ) -> Result<(), DeploymentError> {
     let replica = Arc::clone(replica);
     let tenant = tenant.to_owned();
+    let vault_tenant = authority.tenant_id().to_owned();
     authority
         .set_call_oracle(move |scope| {
             // Use the issuing call's complete set again after WAL quorum.
@@ -753,6 +803,7 @@ fn arm_release_oracle(
             let scopes: std::collections::BTreeSet<&str> =
                 scope.selectors.iter().map(|s| s.tenant.as_str()).collect();
             if !scopes.contains(tenant.as_str())
+                || !scopes.contains(vault_tenant.as_str())
                 || scopes.iter().any(|scope_tenant| {
                     !REQUIRED.iter().all(|kind| {
                         scope
