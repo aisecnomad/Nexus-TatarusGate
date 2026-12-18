@@ -1,5 +1,8 @@
 # Materialized only from verified candidate bytes by package_candidate.py.
-FROM @BASE@
+# This digest is the image in packaging/container/runtime.lock.json.
+# package_candidate.py refuses to package or verify if the two differ.
+# Do not replace it with a tag or a placeholder: Scorecard reads this line.
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 ARG SOURCE_DATE_EPOCH
 LABEL org.opencontainers.image.title="@SERVICE@" \
       org.opencontainers.image.description="Unsigned, unqualified Pre-Release 1a engineering candidate" \

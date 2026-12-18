@@ -70,10 +70,13 @@ init image for projected-secret preparation; the runtime image never needs a
 shell. OS inventories come from the pinned base's Debian metadata, copied from a
 stopped container without executing any program in it.
 
-`container/runtime.lock.json` is reviewed supply-chain policy. To update the
-base, resolve a new immutable digest, inspect the distribution and architecture,
-review its OS package inventory, build all five images, and repeat their smoke
-and installed-route checks. Never replace the digest with a moving tag.
+`container/runtime.lock.json` is reviewed supply-chain policy. The `FROM`
+line in `container/Dockerfile.in` is that same digest, not a placeholder:
+`package_candidate.py` refuses to package or verify if they differ. To update
+the base, resolve a new immutable digest, write it in both files, inspect the
+distribution and architecture, review its OS package inventory, build all five
+images, and repeat their smoke and installed-route checks. Never replace the
+digest with a moving tag.
 
 Run verification from the matching source revision: it enforces that checkout's
 packaging recipe and runtime policy. It compares the payloads in the binary archive,

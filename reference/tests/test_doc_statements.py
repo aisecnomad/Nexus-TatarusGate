@@ -109,6 +109,17 @@ class PublishedStatements(unittest.TestCase):
         self.assertNotIn("A fast-path outage on high-impact routes returns 503", architecture)
         self.assertIn("unless it sets `inspection.fastPathOnMiss` to `pass_tainted`", architecture)
 
+    def test_readme_keeps_the_pre_release_qualification_banner(self):
+        # #467 dropped this line. A documented control is not a shipped control.
+        readme = read("README.md")
+        banner = readme.split("## The Why", 1)[0]
+        self.assertIn("Pre-Release 1a (in engineering).", banner)
+        self.assertIn("unsigned", banner)
+        self.assertIn("**0 of 10**", banner)
+        self.assertIn("](docs/release-contract.md)", banner)
+        self.assertIn("](docs/how-to/pre-release-1a-claims.md)", banner)
+        self.assertIn("](docs/how-to/check-engineering-claims.md)", banner)
+
     def test_examples_do_not_claim_the_tatarusgate_dev_domain(self):
         for relative in ("README.md", "SECURITY.md", "docs/getting-started.md", "CONTRIBUTING.md"):
             body = read(relative)

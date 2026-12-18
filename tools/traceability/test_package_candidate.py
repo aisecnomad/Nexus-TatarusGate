@@ -264,6 +264,17 @@ class Packaging(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "packaged binary differs"):
             packaging.verify(self.output)
 
+    def test_runtime_recipe_digest_is_the_lock(self):
+        policy = packaging.runtime_policy()
+        self.assertEqual(packaging.dockerfile_base(), policy["image"])
+        self.assertIn("@sha256:", policy["image"])
+
+    def test_a_dockerfile_base_that_drifts_from_the_lock_is_refused(self):
+        drifted = "gcr.io/distroless/cc-debian13:nonroot@sha256:" + ("0" * 64)
+        with patch.object(packaging, "dockerfile_base", return_value=drifted):
+            with self.assertRaisesRegex(ValueError, "invalid pinned runtime policy"):
+                packaging.runtime_policy()
+
     def test_context_has_only_verified_service_inputs_and_nonroot_entrypoint(self):
         self.build()
         for name in packaging.candidate.BINARIES:

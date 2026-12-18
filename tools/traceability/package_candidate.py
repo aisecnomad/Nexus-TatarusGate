@@ -92,12 +92,34 @@ def validate_build(record: dict, inventory: dict) -> None:
             raise ValueError("candidate must identify exactly five binaries and SBOMs")
 
 
+def dockerfile_base() -> str:
+    """The single base image named by the runtime recipe.
+
+    The recipe is a template, but its `FROM` line is the digest Scorecard and
+    image builds both see. A placeholder would look unpinned, and a second
+    copy of the digest that could drift from the lock would be worse.
+    """
+    recipe = (ROOT / "packaging/container/Dockerfile.in").read_text(encoding="utf-8")
+    bases = []
+    for line in recipe.splitlines():
+        if not line.startswith("FROM "):
+            continue
+        image = line.split()[1]
+        if "@sha256:" not in image or image.startswith("@") or " " in image:
+            raise ValueError("runtime recipe base must be one digest-pinned image")
+        bases.append(image)
+    if len(bases) != 1:
+        raise ValueError("runtime recipe must name one base image")
+    return bases[0]
+
+
 def runtime_policy() -> dict:
     runtime = distribution.load_object(ROOT / "packaging/container/runtime.lock.json")
     if (set(runtime) != {"architecture", "image", "os", "uid", "gid"}
             or runtime["architecture"] != "amd64" or runtime["os"] != "linux"
             or runtime["uid"] != 65532 or runtime["gid"] != 65532
-            or not re.fullmatch(r"gcr.io/distroless/cc-debian13:nonroot@sha256:[0-9a-f]{64}", runtime["image"])):
+            or not re.fullmatch(r"gcr.io/distroless/cc-debian13:nonroot@sha256:[0-9a-f]{64}", runtime["image"])
+            or runtime["image"] != dockerfile_base()):
         raise ValueError("invalid pinned runtime policy")
     return runtime
 
