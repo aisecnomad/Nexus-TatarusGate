@@ -1,0 +1,522 @@
+//! Distroless runtime file staging, time-bounded first-start journal bootstrap,
+//! and socket probes (`PR #465` Findings 3, Low #10, #11, #12).
+
+use std::fs::{self, DirBuilder, File, Permissions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use rustix::fs::{Mode, OFlags};
+use tatarus_core::{Clock, SystemClock, UnixMillis};
+use tatarus_revocation_state::revocation::Authority;
+
+/// Maximum staged Secret or ConfigMap file size (16 MiB).
+const MAX_STAGED_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum retries when a Kubernetes `..data` Secret/ConfigMap rotates mid-copy.
+const MAX_GENERATION_RETRIES: usize = 3;
+
+#[derive(clap::Args)]
+pub(crate) struct StageArgs {
+    /// Copy every non-hidden regular file from `SOURCE_DIR` into a fresh `0700`
+    /// `DEST_DIR` with mode `0400` (`SOURCE_DIR:DEST_DIR`). Verifies atomic
+    /// Kubernetes `..data` generation consistency across the copy.
+    #[arg(long = "copy-dir", value_name = "SOURCE_DIR:DEST_DIR")]
+    pub copy_dirs: Vec<String>,
+    /// Copy one projected or regular file `SOURCE_FILE` to `DEST_FILE` with
+    /// mode `0400`, creating `DEST_FILE`'s parent directory (`0700`) if needed
+    /// (`SOURCE_FILE:DEST_FILE`).
+    #[arg(long = "copy-file", value_name = "SOURCE_FILE:DEST_FILE")]
+    pub copy_files: Vec<String>,
+    /// Ensure `DIR_PATH` exists as a non-symlink directory with octal permissions
+    /// `MODE` (`MODE:DIR_PATH`, e.g. `0700:/var/lib/tatarus/private`).
+    #[arg(long = "mkdir", value_name = "OCTAL_MODE:DIR_PATH")]
+    pub mkdirs: Vec<String>,
+    /// Provision an empty revocation journal on first start only while the
+    /// provisioning window (`--bootstrap-not-after`) is still open. Once the
+    /// deadline passes, a missing journal—even if its volume marker was also
+    /// lost—fails closed instead of re-initializing an empty journal.
+    #[arg(long, requires = "bootstrap_not_after")]
+    pub bootstrap_journal: Option<PathBuf>,
+    /// Exclusive Unix-millisecond deadline after which `--bootstrap-journal`
+    /// refuses to initialize a missing journal (required with `--bootstrap-journal`).
+    /// Existing journals continue to reopen after this deadline.
+    #[arg(long, requires = "bootstrap_journal", value_name = "UNIX_MS")]
+    pub bootstrap_not_after: Option<i64>,
+}
+
+pub(crate) fn run_stage(args: StageArgs) -> Result<()> {
+    run_stage_at(args, &SystemClock)
+}
+
+fn run_stage_at(args: StageArgs, clock: &dyn Clock) -> Result<()> {
+    for spec in &args.mkdirs {
+        let (mode_text, raw_path) = split_pair(spec, "--mkdir")?;
+        let mode = u32::from_str_radix(mode_text, 8)
+            .with_context(|| format!("invalid octal mode in --mkdir {spec}"))?;
+        ensure!(
+            mode <= 0o777 && mode & 0o007 == 0,
+            "--mkdir mode {mode_text} must be <= 0770 with zero world permissions"
+        );
+        ensure_dir_mode(Path::new(raw_path), mode)?;
+    }
+    for spec in &args.copy_dirs {
+        let (src, dst) = split_pair(spec, "--copy-dir")?;
+        stage_directory(Path::new(src), Path::new(dst))?;
+    }
+    for spec in &args.copy_files {
+        let (src, dst) = split_pair(spec, "--copy-file")?;
+        stage_single_file(Path::new(src), Path::new(dst))?;
+    }
+    if let Some(journal) = &args.bootstrap_journal {
+        let deadline = args
+            .bootstrap_not_after
+            .context("--bootstrap-not-after <unix-ms> is required with --bootstrap-journal")?;
+        ensure!(
+            deadline > 0,
+            "--bootstrap-not-after must be a positive Unix millisecond timestamp"
+        );
+        bootstrap_journal_once(journal, UnixMillis(deadline), clock.now())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_socket(path: &Path) -> Result<()> {
+    let metadata =
+        fs::symlink_metadata(path).with_context(|| format!("inspect socket {}", path.display()))?;
+    ensure!(
+        metadata.file_type().is_socket(),
+        "{} is not a Unix domain socket",
+        path.display()
+    );
+    Ok(())
+}
+
+fn split_pair<'a>(spec: &'a str, flag: &str) -> Result<(&'a str, &'a str)> {
+    let (left, right) = spec
+        .split_once(':')
+        .with_context(|| format!("{flag} expects LEFT:RIGHT, got {spec}"))?;
+    ensure!(
+        !left.is_empty() && !right.is_empty(),
+        "{flag} requires non-empty arguments in {spec}"
+    );
+    Ok((left, right))
+}
+
+fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_dir(),
+                "{} exists and is not a real directory",
+                path.display()
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                create_parents_no_leaf_symlink(parent)?;
+            }
+            DirBuilder::new()
+                .mode(mode)
+                .create(path)
+                .with_context(|| format!("create directory {}", path.display()))?;
+        }
+        Err(err) => return Err(err).with_context(|| format!("inspect {}", path.display())),
+    }
+    fs::set_permissions(path, Permissions::from_mode(mode))
+        .with_context(|| format!("chmod {:04o} {}", mode, path.display()))?;
+    let verified = fs::symlink_metadata(path)
+        .with_context(|| format!("verify directory {}", path.display()))?;
+    ensure!(
+        !verified.file_type().is_symlink()
+            && verified.is_dir()
+            && (verified.permissions().mode() & 0o777) == mode,
+        "directory {} did not retain mode {:04o}",
+        path.display(),
+        mode
+    );
+    Ok(())
+}
+
+fn create_parents_no_leaf_symlink(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            "parent {} is not a real directory",
+            path.display()
+        );
+        return Ok(());
+    }
+    fs::create_dir_all(path)
+        .with_context(|| format!("create parent directories for {}", path.display()))?;
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_dir(),
+        "parent {} is not a real directory",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Checks every ancestor of `destination` BEFORE removing any existing
+/// directory so a symlinked parent can never cause `remove_dir_all` to delete
+/// files outside the staging mount (Low #10).
+fn reset_private_dir(destination: &Path) -> Result<()> {
+    if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_parents_no_leaf_symlink(parent)?;
+    }
+    match fs::symlink_metadata(destination) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_dir(),
+                "destination {} is not a real directory",
+                destination.display()
+            );
+            fs::remove_dir_all(destination).with_context(|| {
+                format!("clean previous staging directory {}", destination.display())
+            })?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspect destination {}", destination.display()));
+        }
+    }
+    DirBuilder::new()
+        .mode(0o700)
+        .create(destination)
+        .with_context(|| format!("create staging directory {}", destination.display()))?;
+    fs::set_permissions(destination, Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn resolve_generation(source: &Path, source_root: &Path) -> Result<(PathBuf, bool)> {
+    if source.join("..data").symlink_metadata().is_ok() {
+        let resolved = fs::canonicalize(source.join("..data"))
+            .with_context(|| format!("resolve ..data in {}", source.display()))?;
+        ensure!(
+            resolved.starts_with(source_root),
+            "..data in {} escapes source root",
+            source.display()
+        );
+        Ok((resolved, true))
+    } else {
+        Ok((source_root.to_path_buf(), false))
+    }
+}
+
+fn stage_directory(source: &Path, destination: &Path) -> Result<()> {
+    let source_root = fs::canonicalize(source)
+        .with_context(|| format!("resolve source directory {}", source.display()))?;
+
+    for _ in 0..MAX_GENERATION_RETRIES {
+        let (generation, has_projection) = resolve_generation(source, &source_root)?;
+        reset_private_dir(destination)?;
+        let mut count = 0usize;
+        for entry in fs::read_dir(&generation)
+            .with_context(|| format!("read source directory {}", generation.display()))?
+        {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name_text = name
+                .to_str()
+                .with_context(|| format!("non-UTF-8 file name in {}", generation.display()))?;
+            if name_text.starts_with('.') {
+                continue;
+            }
+            let entry_path = entry.path();
+            let resolved = fs::canonicalize(&entry_path)
+                .with_context(|| format!("resolve staged file {}", entry_path.display()))?;
+            ensure!(
+                resolved.starts_with(&source_root),
+                "staged entry {} escapes source directory {}",
+                entry_path.display(),
+                source.display()
+            );
+            let meta = fs::symlink_metadata(&resolved)?;
+            ensure!(
+                meta.is_file(),
+                "expected regular file at {}, found non-regular entry",
+                resolved.display()
+            );
+            copy_readonly_0400(&resolved, &destination.join(&name))?;
+            count = count.saturating_add(1);
+        }
+        ensure!(
+            count > 0,
+            "source directory {} contained no regular files to stage",
+            source.display()
+        );
+        // Re-check `..data` after copying so a concurrent Kubernetes Secret
+        // rotation cannot leave mixed cert/key generations (Low #11).
+        if !has_projection {
+            return Ok(());
+        }
+        let (after, _) = resolve_generation(source, &source_root)?;
+        if after == generation {
+            return Ok(());
+        }
+    }
+    drop(fs::remove_dir_all(destination));
+    bail!(
+        "source directory {} rotated concurrently during staging; refusing mixed generation",
+        source.display()
+    );
+}
+
+fn stage_single_file(source: &Path, destination: &Path) -> Result<()> {
+    let source_parent = source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("source file path must have a parent directory")?;
+    let source_root = fs::canonicalize(source_parent)
+        .with_context(|| format!("resolve source parent {}", source_parent.display()))?;
+    let resolved = fs::canonicalize(source)
+        .with_context(|| format!("resolve source file {}", source.display()))?;
+    ensure!(
+        resolved.starts_with(&source_root),
+        "staged file {} escapes its mounted directory {}",
+        source.display(),
+        source_parent.display()
+    );
+    let meta = fs::symlink_metadata(&resolved)?;
+    ensure!(
+        meta.is_file(),
+        "expected regular file at {}",
+        resolved.display()
+    );
+
+    if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_dir_mode(parent, 0o700)?;
+    }
+    match fs::symlink_metadata(destination) {
+        Ok(existing) => {
+            ensure!(
+                !existing.file_type().is_symlink() && existing.is_file(),
+                "destination {} is not a regular file",
+                destination.display()
+            );
+            fs::remove_file(destination)
+                .with_context(|| format!("replace staged file {}", destination.display()))?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspect destination {}", destination.display()));
+        }
+    }
+    copy_readonly_0400(&resolved, destination)
+}
+
+fn copy_readonly_0400(source: &Path, destination: &Path) -> Result<()> {
+    let reader =
+        File::open(source).with_context(|| format!("open staged input {}", source.display()))?;
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_STAGED_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read staged input {}", source.display()))?;
+    ensure!(
+        (bytes.len() as u64) <= MAX_STAGED_FILE_BYTES,
+        "staged file {} exceeds {} byte limit",
+        source.display(),
+        MAX_STAGED_FILE_BYTES
+    );
+
+    let fd = rustix::fs::open(
+        destination,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o400),
+    )
+    .with_context(|| format!("create {}", destination.display()))?;
+    let mut writer = File::from(fd);
+    writer
+        .write_all(&bytes)
+        .with_context(|| format!("write {}", destination.display()))?;
+    writer.set_permissions(Permissions::from_mode(0o400))?;
+    writer.sync_all()?;
+    Ok(())
+}
+
+fn bootstrap_journal_once(target: &Path, not_after: UnixMillis, now: UnixMillis) -> Result<()> {
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("bootstrap journal path must name a file")?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("bootstrap journal path must have a parent directory")?;
+    ensure_dir_mode(parent, 0o700)?;
+    let marker = parent.join(format!("{file_name}.bootstrap-started"));
+
+    if let Ok(meta) = fs::symlink_metadata(&marker) {
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            "invalid bootstrap marker for journal at {}",
+            marker.display()
+        );
+    }
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "invalid bootstrap path for journal at {}",
+                target.display()
+            );
+            if fs::symlink_metadata(&marker).is_err() {
+                remember_marker(&marker, parent)?;
+            }
+            return Ok(());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("inspect {}", target.display())),
+    }
+
+    if fs::symlink_metadata(&marker).is_ok() {
+        bail!(
+            "journal {} is missing after bootstrap started; inspect the retained volume",
+            target.display()
+        );
+    }
+    ensure!(
+        now < not_after,
+        "bootstrap window expired at {} (now {}); refusing to initialize missing journal {}",
+        not_after.0,
+        now.0,
+        target.display()
+    );
+    // Initialize the journal BEFORE recording the marker so a failed init does
+    // not leave a permanent marker blocking retry (Low #12).
+    Authority::initialize(target)
+        .with_context(|| format!("initialize revocation journal {}", target.display()))?;
+    remember_marker(&marker, parent)?;
+    sync_dir(parent)?;
+    Ok(())
+}
+
+fn remember_marker(marker: &Path, parent: &Path) -> Result<()> {
+    DirBuilder::new()
+        .mode(0o700)
+        .create(marker)
+        .with_context(|| format!("record bootstrap marker {}", marker.display()))?;
+    sync_dir(marker)?;
+    sync_dir(parent)?;
+    Ok(())
+}
+
+fn sync_dir(path: &Path) -> Result<()> {
+    File::open(path)
+        .with_context(|| format!("open directory {}", path.display()))?
+        .sync_all()
+        .with_context(|| format!("sync directory {}", path.display()))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+    use tempfile::TempDir;
+
+    #[test]
+    fn copy_dir_stages_projected_secret_with_strict_modes_and_blocks_escapes() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        let generation_dir = src.join("..2026_12_17");
+        fs::create_dir_all(&generation_dir).unwrap();
+        fs::write(generation_dir.join("tls.crt"), b"cert-bytes").unwrap();
+        fs::write(generation_dir.join("tls.key"), b"key-bytes").unwrap();
+        symlink("..2026_12_17", src.join("..data")).unwrap();
+        symlink("..data/tls.crt", src.join("tls.crt")).unwrap();
+        symlink("..data/tls.key", src.join("tls.key")).unwrap();
+
+        let dst = tmp.path().join("work/identity");
+        stage_directory(&src, &dst).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&dst).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(fs::read(dst.join("tls.crt")).unwrap(), b"cert-bytes");
+        assert_eq!(
+            fs::symlink_metadata(dst.join("tls.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+
+        // Symlink escape outside source root must be refused.
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, b"secret").unwrap();
+        symlink(&outside, generation_dir.join("escape")).unwrap();
+        assert!(stage_directory(&src, &dst).is_err());
+    }
+
+    #[test]
+    fn copy_dir_refuses_symlinked_parent_before_deleting_target() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a"), b"ok").unwrap();
+
+        let victim_parent = tmp.path().join("victim");
+        let victim_dir = victim_parent.join("identity");
+        fs::create_dir_all(&victim_dir).unwrap();
+        fs::write(victim_dir.join("keep"), b"precious").unwrap();
+
+        let link_parent = tmp.path().join("link-parent");
+        symlink(&victim_parent, &link_parent).unwrap();
+        assert!(stage_directory(&src, &link_parent.join("identity")).is_err());
+        assert!(
+            victim_dir.join("keep").is_file(),
+            "symlinked parent must be rejected before remove_dir_all runs"
+        );
+    }
+
+    #[test]
+    fn bootstrap_journal_enforces_deadline_and_survives_reopen_after_deadline() {
+        let tmp = TempDir::new().unwrap();
+        let journal = tmp.path().join("private/journal");
+        let now = UnixMillis(1_800_000_000_000);
+        let deadline = UnixMillis(1_800_000_060_000);
+
+        // First start before deadline initializes journal and writes marker.
+        bootstrap_journal_once(&journal, deadline, now).unwrap();
+        assert!(journal.is_file());
+        assert!(
+            tmp.path()
+                .join("private/journal.bootstrap-started")
+                .is_dir()
+        );
+
+        // Subsequent restart AFTER deadline still succeeds when journal exists.
+        bootstrap_journal_once(&journal, deadline, UnixMillis(deadline.0 + 1_000)).unwrap();
+
+        // Deleting journal while marker remains fails closed even before deadline.
+        fs::remove_file(&journal).unwrap();
+        assert!(bootstrap_journal_once(&journal, deadline, now).is_err());
+
+        // Deleting BOTH journal and marker (volume loss) AFTER deadline fails closed (Finding 3).
+        fs::remove_dir(tmp.path().join("private/journal.bootstrap-started")).unwrap();
+        assert!(
+            bootstrap_journal_once(&journal, deadline, deadline).is_err(),
+            "missing journal + missing marker at/after bootstrap_not_after must fail closed"
+        );
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn check_socket_accepts_unix_socket_and_rejects_regular_file() {
+        let tmp = TempDir::new().unwrap();
+        let sock = tmp.path().join("records.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        check_socket(&sock).unwrap();
+
+        let regular = tmp.path().join("not-a-socket");
+        fs::write(&regular, b"").unwrap();
+        assert!(check_socket(&regular).is_err());
+    }
+}

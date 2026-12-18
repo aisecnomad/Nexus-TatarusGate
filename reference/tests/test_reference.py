@@ -405,7 +405,13 @@ class Gateway(unittest.TestCase):
     def test_concurrent_receipts(self):
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             replies = list(pool.map(lambda _: self.post(), range(8)))
-        self.assertTrue(all(status == 200 for status, _, _ in replies))
+        # Name the refusal instead of asserting a bare boolean, so a CI
+        # occurrence shows the status and body: "dependency_unavailable"
+        # names the SQLite busy timeout, "request_timeout" the transport
+        # deadline. Recorded as the follow-up in ledger comment 7830813745;
+        # the assertion is not relaxed.
+        refused = [(status, reply) for status, reply, _ in replies if status != 200]
+        self.assertEqual(refused, [])
         self.assertEqual(len({r[2] for r in replies}), 8)
         count, _ = evidence.verify(self.server.node.db, self.server.node.signer.public_key())
         self.assertGreaterEqual(count, 8)

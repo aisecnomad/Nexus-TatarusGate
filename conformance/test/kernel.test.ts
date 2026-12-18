@@ -815,3 +815,74 @@ test("decide refuses top-level and deep lone surrogates without crashing receipt
   assert.equal(multiHopWrongTarget.decision, "deny");
   assert.equal(multiHopWrongTarget.reason, "approval_mismatch");
 });
+
+test("audit regression: canonicalize bounds, checkApproval expiry validation, and decide fail-closed", () => {
+  // 1. canonicalize rejects cycles, excessive depth, non-plain objects, and reserved keys.
+  const cyc: Record<string, unknown> = {};
+  cyc.self = cyc;
+  assert.throws(() => canonicalize(cyc as never), /cyclic/);
+
+  let deep: unknown = 1;
+  for (let i = 0; i < 66; i++) deep = [deep];
+  assert.throws(() => canonicalize(deep as never), /depth/);
+
+  assert.throws(() => canonicalize(new Date() as never), /plain JSON objects/);
+  assert.throws(() => canonicalize({ "$serde_json::private::Number": "1" }), /reserved member name/);
+
+  // 2. checkApproval validates expiry before hashing so invalid expiry returns approval_expired.
+  const validSubject = approvalSubjectFor(base(), ["refunds-over-500-need-approval"]);
+  const baseSubject = validSubject ?? {
+    backend: "payments",
+    tool: "refund",
+    toolPin: "sha256:" + "a".repeat(64),
+    arguments: { amount_minor: 50000 },
+    target: TOOL,
+    sub: "usr_1",
+    actorChain: { sub: RECON },
+    txn: "txn_1",
+    policyVersion: "v1",
+    holdingRules: ["refunds-over-500-need-approval"],
+    nonce: "nonce_1",
+    expiry: NOW + 60,
+  };
+  for (const badExpiry of [Number.NaN, Number.POSITIVE_INFINITY, 1.5, -0]) {
+    const verdict = checkApproval({
+      subject: { ...baseSubject, expiry: badExpiry },
+      presentedDigest: "sha256:" + "0".repeat(64),
+      now: NOW,
+      used: false,
+      challengeAgeSeconds: 10,
+    });
+    assert.deepEqual(verdict, { ok: false, reason: "approval_expired" });
+  }
+
+  // 3. decide() fails closed without throwing on invalid now/seq or non-canonical held arguments.
+  const badNow = decide(base({ now: Number.NaN }));
+  assert.equal(badNow.decision, "deny");
+  assert.equal(badNow.reason, "malformed");
+  assert.equal(badNow.http, 400);
+
+  const badSeq = decide(base({ seq: 1.5 }));
+  assert.equal(badSeq.decision, "deny");
+  assert.equal(badSeq.reason, "malformed");
+  assert.equal(badSeq.http, 400);
+
+  const floatArgsHeld = decide(base({
+    fastPath: "unsure",
+    arguments: { amount_minor: 75000, rate: 1.25 },
+    approval: {
+      backend: "payments",
+      toolPin: "sha256:" + "a".repeat(64),
+      target: TOOL,
+      actorChain: { sub: RECON },
+      policyVersion: "v1",
+      nonce: "nonce_1",
+      expiry: NOW + 60,
+      used: false,
+      challengeAgeSeconds: 10,
+    },
+  }));
+  assert.equal(floatArgsHeld.decision, "deny");
+  assert.equal(floatArgsHeld.reason, "malformed");
+  assert.equal(floatArgsHeld.http, 400);
+});
