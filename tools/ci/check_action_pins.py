@@ -316,11 +316,18 @@ def action_files(root: Path) -> list[Path]:
     directory = root / ".github" / "actions"
     if not directory.is_dir():
         return []
-    return sorted(
-        p
-        for p in directory.rglob("*")
-        if p.name in {"action.yml", "action.yaml"} and p.is_file()
-    )
+    actions_root = directory.resolve()
+    found: list[Path] = []
+    for p in directory.rglob("*"):
+        if p.name not in {"action.yml", "action.yaml"} or not p.is_file():
+            continue
+        try:
+            resolved = p.resolve(strict=True)
+        except OSError:
+            continue
+        if actions_root in resolved.parents:
+            found.append(p)
+    return sorted(found)
 
 
 def yaml_code_mask(lines: list[str]) -> list[bool]:
@@ -876,7 +883,7 @@ def validate_flow_ast(
             raw_code = strip_yaml_comment(raw_line)
             comment = raw_line[len(raw_code) :].strip() if len(raw_code) < len(raw_line) else ""
             action = validate_uses_ref(path, ln, v, comment, errors, warnings, root=root)
-            if action and action.split("/")[:2] == ["actions", "checkout"]:
+            if action and [p.lower() for p in action.split("/")[:2]] == ["actions", "checkout"]:
                 if not _step_has_persist_credentials_false(entries):
                     errors.append(
                         f"{path}:{ln}: actions/checkout without `persist-credentials: false`"
@@ -1034,6 +1041,8 @@ def _validate_repo_local_target(
     where: str, ref: str, rel_path: str, root: Path, errors: list[str]
 ) -> None:
     root_resolved = root.resolve()
+    workflows_root = root_resolved / ".github" / "workflows"
+    actions_root = root_resolved / ".github" / "actions"
     target = root / rel_path
     try:
         resolved = target.resolve(strict=True)
@@ -1044,15 +1053,24 @@ def _validate_repo_local_target(
         errors.append(f"{where}: local reference `{ref}` escapes repository root")
         return
     if resolved.is_file():
-        if resolved.suffix not in {".yml", ".yaml"}:
-            errors.append(f"{where}: local reference `{ref}` must target a YAML workflow or action directory")
+        if resolved.suffix not in {".yml", ".yaml"} or resolved.parent != workflows_root:
+            errors.append(
+                f"{where}: local workflow reference `{ref}` must target a YAML file under .github/workflows/"
+            )
         return
     if resolved.is_dir():
+        if actions_root not in resolved.parents:
+            errors.append(
+                f"{where}: local action directory `{ref}` must live under .github/actions/ so it is audited"
+            )
+            return
         has_manifest = any(
-            (resolved / name).is_file() for name in ("action.yml", "action.yaml", "Dockerfile")
+            (resolved / name).is_file() for name in ("action.yml", "action.yaml")
         )
         if not has_manifest:
-            errors.append(f"{where}: local action directory `{ref}` has no action.yml, action.yaml, or Dockerfile")
+            errors.append(
+                f"{where}: local action directory `{ref}` must contain action.yml or action.yaml"
+            )
         return
     errors.append(f"{where}: local reference `{ref}` target is neither a file nor an action directory")
 
@@ -1273,7 +1291,7 @@ def check_file(
             action = validate_uses_ref(
                 path, number, ref, bm.group("comment") or comment, errors, warnings, root=root
             )
-            if action and action.split("/")[:2] == ["actions", "checkout"]:
+            if action and [p.lower() for p in action.split("/")[:2]] == ["actions", "checkout"]:
                 uses_indent = len(bm.group("indent"))
                 preceding: list[str] = []
                 if bm.group("dash"):

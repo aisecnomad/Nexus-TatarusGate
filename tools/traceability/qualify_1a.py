@@ -28,14 +28,44 @@ HOPS_CEILING = 3  # tatarus-core/src/limits.rs
 def floor_sha256_for_commit(commit: str, *, repo: Path | None = None) -> str:
     """Resolve and hash the Release 1a Cedar floor directly from the reviewed candidate commit."""
     require(hex_value(commit, 40), "candidate commit must be a 40-hex Git object ID")
-    cmd = ["git"]
+    base = ["git"]
     if repo is not None:
-        cmd.extend(["-C", str(repo)])
-    cmd.extend(["cat-file", "blob", f"{commit}:{FLOOR_RELPATH}"])
-    proc = subprocess.run(cmd, capture_output=True, check=False)
+        base.extend(["-C", str(repo)])
+    tree_proc = subprocess.run(
+        [*base, "ls-tree", f"{commit}^{{commit}}", "--", FLOOR_RELPATH],
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    require(tree_proc.returncode == 0, "unable to inspect Release 1a floor in candidate commit")
+    entries = [line for line in tree_proc.stdout.decode("utf-8", errors="strict").splitlines() if line]
+    require(len(entries) == 1, "missing Release 1a floor entry in candidate commit")
+    meta, _, entry_path = entries[0].partition("\t")
+    parts = meta.split()
+    require(
+        len(parts) == 3 and parts[0] == "100644" and parts[1] == "blob" and entry_path == FLOOR_RELPATH,
+        "Release 1a floor must be a regular Git blob",
+    )
+    blob_oid = parts[2]
+    require(hex_value(blob_oid, 40), "invalid Release 1a floor blob OID")
+    size_proc = subprocess.run(
+        [*base, "cat-file", "-s", blob_oid],
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    require(size_proc.returncode == 0, "unable to size Release 1a floor blob")
+    blob_size = int(size_proc.stdout.decode("ascii").strip())
+    require(0 < blob_size <= MAX_REPORT_BYTES, "invalid Release 1a floor blob size")
+    proc = subprocess.run(
+        [*base, "cat-file", "blob", blob_oid],
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
     require(proc.returncode == 0, "unable to read Release 1a floor from candidate commit")
     blob = proc.stdout
-    require(0 < len(blob) <= MAX_REPORT_BYTES, "invalid Release 1a floor blob size")
+    require(len(blob) == blob_size, "Release 1a floor blob size mismatch")
     return hashlib.sha256(blob).hexdigest()
 
 
