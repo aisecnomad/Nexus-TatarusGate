@@ -557,40 +557,28 @@ impl TokenEndpoint {
                 );
             }
         }
-        if minted.token.cumulative_charge().is_some()
-            && (!self.still_current(&minted) || Instant::now() >= deadline)
-        {
+        if !self.still_current(&minted) || Instant::now() >= deadline {
+            let reason = if minted.token.cumulative_charge().is_none()
+                && self.checks.is_some()
+                && matches!(minted.token.claims.sub, tatarus_core::Subject::User(_))
+                && matches!(
+                    self.with_service(|svc| {
+                        svc.session_allows_release(&minted.token, self.clock.now())
+                    }),
+                    Ok(false)
+                ) {
+                Reason::TreeExpired
+            } else if Instant::now() >= deadline && minted.token.cumulative_charge().is_none() {
+                Reason::Overloaded
+            } else {
+                Reason::DependencyUnavailable
+            };
             return self.withhold(
                 &minted,
-                Reason::DependencyUnavailable,
+                reason,
                 "mint authority changed during recording",
                 trace,
             );
-        }
-        // A provider result can close the tree while the mint is committing.
-        // Charged mints check both conditions in one lock in still_current.
-        if minted.token.cumulative_charge().is_none()
-            && self.checks.is_some()
-            && matches!(minted.token.claims.sub, tatarus_core::Subject::User(_))
-        {
-            let allowed = self
-                .with_service(|svc| svc.session_allows_release(&minted.token, self.clock.now()));
-            if !matches!(allowed, Ok(true)) {
-                return self.withhold(
-                    &minted,
-                    Reason::TreeExpired,
-                    "session authority lost while awaiting mint acknowledgement",
-                    trace,
-                );
-            }
-            if Instant::now() >= deadline {
-                return self.withhold(
-                    &minted,
-                    Reason::Overloaded,
-                    "deadline passed while rechecking session authority",
-                    trace,
-                );
-            }
         }
         ok_response(&token_response(&minted.token, minted.at))
     }
@@ -657,7 +645,8 @@ impl TokenEndpoint {
             let now = self.clock.now();
             now >= minted.at
                 && now.as_secs() < minted.token.claims.exp
-                && service.cumulative_intent_current(&minted.token, now)
+                && (minted.token.cumulative_charge().is_none()
+                    || service.cumulative_intent_current(&minted.token, now))
                 && (self.checks.is_none()
                     || !matches!(minted.token.claims.sub, tatarus_core::Subject::User(_))
                     || service.session_allows_release(&minted.token, now))
@@ -1070,16 +1059,17 @@ impl TokenEndpoint {
                 )
             })
             .map_err(|ServiceUnavailable| Failure::Unavailable)??;
-        if let Some(authority) = &self.replay {
-            let (key, expires_at) = pending.replay_slot();
-            tokio::time::timeout_at(deadline, authority.admit_federated(key, expires_at))
-                .await
-                .map_err(|_| Failure::Late)?
-                .map_err(|error| match error {
-                    ReplayError::Unavailable => Failure::Unavailable,
-                    ReplayError::AlreadyUsed => Failure::BadActor,
-                })?;
-        }
+        let Some(authority) = &self.replay else {
+            return Err(Failure::Unavailable);
+        };
+        let (key, expires_at) = pending.replay_slot();
+        tokio::time::timeout_at(deadline, authority.admit_federated(key, expires_at))
+            .await
+            .map_err(|_| Failure::Late)?
+            .map_err(|error| match error {
+                ReplayError::Unavailable => Failure::Unavailable,
+                ReplayError::AlreadyUsed => Failure::BadActor,
+            })?;
         self.mint(deadline, |service, revocations, now| {
             service
                 .complete_federated_root(pending, &self.roots, revocations, now)

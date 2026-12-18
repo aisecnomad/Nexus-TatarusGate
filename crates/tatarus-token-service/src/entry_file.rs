@@ -718,6 +718,12 @@ impl SignedEntryCatalog {
         self.backends_by_name.values()
     }
 
+    /// Returns all registered signed federation route bindings.
+    #[must_use]
+    pub fn federation(&self) -> &[crate::oidc::Binding] {
+        &self.federation
+    }
+
     /// Resolves a target entry `(BackendName, Namespace, SpiffeId, ResourceUri, is_agentic)` by name
     /// across both deterministic/MCP backends and callable A2A agents.
     #[must_use]

@@ -231,12 +231,13 @@ fn dispatched_operation(statement: &Statement) -> Option<&OperationId> {
 
 /// The keys of the statements the instance that dispatched `operation_id`
 /// writes.
-fn dispatch_keys(operation_id: &OperationId) -> [StatementKey; 4] {
+fn dispatch_keys(operation_id: &OperationId) -> [StatementKey; 5] {
     let outcome = |resolved_by| StatementKey::Outcome {
         operation_id: operation_id.clone(),
         resolved_by,
     };
     [
+        StatementKey::TaskGrant(operation_id.clone()),
         StatementKey::Intent(operation_id.clone()),
         outcome(None),
         outcome(Some(Resolution::Resend)),
