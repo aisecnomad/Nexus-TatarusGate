@@ -115,6 +115,14 @@ pub enum SchemaGenError {
         /// Property name.
         argument: String,
     },
+    /// A tool's `inputSchema` exceeds [`MAX_SCHEMA_PROPERTIES`] projected properties.
+    #[error("tool `{backend}/{tool}` `inputSchema` exceeds maximum projected properties")]
+    SchemaTooLarge {
+        /// Backend owning the tool.
+        backend: String,
+        /// Tool name.
+        tool: String,
+    },
     /// A JSON Schema property lacks a supported `"type"` declaration.
     #[error("tool `{backend}/{tool}` argument `{argument}` has unsupported JSON Schema type")]
     UnsupportedPropertyType {
@@ -384,6 +392,7 @@ fn extract_tool_arguments(
         schema_obj,
         0,
         0,
+        true,
         &mut property_budget,
     )?
     else {
@@ -392,33 +401,34 @@ fn extract_tool_arguments(
     Ok(fields)
 }
 
-/// Resolves one local JSON Pointer `$ref` (`#` or `#/...` with URI percent-decoding
-/// and RFC 6901 `~1`/`~0` unescaping), matching `tatarus-schema/src/compile.rs`.
+/// Resolves one local JSON Pointer `$ref` (`#`, `#/$defs/<name>`, or
+/// `#/definitions/<name>` with RFC 6901 §6 percent-decoding before `/` splitting),
+/// matching `tatarus-schema/src/compile.rs`.
 fn resolve_single_local_ref<'a>(root: &'a Object, target: &str) -> Option<&'a Object> {
-    if target == "#" {
+    let fragment = target.strip_prefix('#')?;
+    if fragment.is_empty() {
         return Some(root);
     }
-    let rest = target.strip_prefix("#/")?;
-    let mut current: Option<&'a Value> = None;
-    for raw_segment in rest.split('/') {
-        let segment = decode_json_pointer_segment(raw_segment)?;
-        current = Some(match current {
-            None => root.get(&segment)?,
-            Some(Value::Object(map)) => map.get(&segment)?,
-            Some(Value::Array(items)) => {
-                let idx = segment.parse::<usize>().ok()?;
-                items.get(idx)?
-            }
-            Some(_) => return None,
-        });
+    let decoded = percent_decode(fragment)?;
+    let pointer = decoded.strip_prefix('/')?;
+    let mut tokens = pointer.split('/');
+    let (Some(table), Some(raw_name), None) = (tokens.next(), tokens.next(), tokens.next()) else {
+        return None;
+    };
+    if table != "$defs" && table != "definitions" {
+        return None;
     }
-    match current {
+    let name = unescape_pointer_token(raw_name)?;
+    let Value::Object(defs) = root.get(table)? else {
+        return None;
+    };
+    match defs.get(&name) {
         Some(Value::Object(obj)) => Some(obj),
         _ => None,
     }
 }
 
-fn decode_json_pointer_segment(raw: &str) -> Option<String> {
+fn percent_decode(raw: &str) -> Option<String> {
     let mut bytes = raw.as_bytes().iter().copied();
     let mut decoded = Vec::with_capacity(raw.len());
     while let Some(byte) = bytes.next() {
@@ -430,9 +440,12 @@ fn decode_json_pointer_segment(raw: &str) -> Option<String> {
             decoded.push(byte);
         }
     }
-    let text = String::from_utf8(decoded).ok()?;
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
+    String::from_utf8(decoded).ok()
+}
+
+fn unescape_pointer_token(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
     while let Some(ch) = chars.next() {
         if ch == '~' {
             match chars.next() {
@@ -456,6 +469,7 @@ const fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_object_properties(
     backend: &str,
     tool: &str,
@@ -463,16 +477,24 @@ fn parse_object_properties(
     schema_obj: &Object,
     depth: usize,
     hops: usize,
+    follow_ref: bool,
     property_budget: &mut usize,
 ) -> Result<Option<BTreeMap<String, DeclaredToolArgument>>, SchemaGenError> {
     if depth > MAX_SCHEMA_OBJECT_DEPTH {
         return Ok(None);
     }
     // Mirror `tatarus-schema/src/policy.rs`: explicit sibling `properties` take
-    // precedence over `$ref`; follow `$ref` only when `properties` is absent.
+    // precedence over `$ref`; only root schemas without combinators follow `$ref`
+    // here (nested `{"type": "object", "$ref": ...}` stays opaque like `tatarus-schema`).
+    let has_combinator = schema_obj.contains_key("allOf")
+        || schema_obj.contains_key("anyOf")
+        || schema_obj.contains_key("oneOf");
     let resolved = if schema_obj.contains_key("properties") {
         schema_obj
-    } else if let Some(Value::String(target)) = schema_obj.get("$ref") {
+    } else if follow_ref
+        && !has_combinator
+        && let Some(Value::String(target)) = schema_obj.get("$ref")
+    {
         if hops >= MAX_LOCAL_REF_HOPS {
             return Ok(None);
         }
@@ -486,6 +508,7 @@ fn parse_object_properties(
             next,
             depth,
             hops.saturating_add(1),
+            true,
             property_budget,
         );
     } else {
@@ -506,7 +529,10 @@ fn parse_object_properties(
     let mut out = BTreeMap::new();
     for (prop_name, prop_schema) in props_obj {
         if *property_budget >= MAX_SCHEMA_PROPERTIES {
-            return Ok(None);
+            return Err(SchemaGenError::SchemaTooLarge {
+                backend: backend.to_owned(),
+                tool: tool.to_owned(),
+            });
         }
         *property_budget = property_budget.saturating_add(1);
         // Properties whose names are not valid Cedar identifiers or are reserved
@@ -627,6 +653,10 @@ fn parse_scalar_type(root: &Object, schema: &Value, hops: usize) -> Option<Cedar
     let Value::Object(obj) = schema else {
         return None;
     };
+    parse_scalar_object(root, obj, hops)
+}
+
+fn parse_scalar_object(root: &Object, obj: &Object, hops: usize) -> Option<CedarAttrType> {
     if let Some((kind, nullable)) = extract_type_and_nullable(obj) {
         if nullable {
             return None;
@@ -646,7 +676,7 @@ fn parse_scalar_type(root: &Object, schema: &Value, hops: usize) -> Option<Cedar
         && hops < MAX_LOCAL_REF_HOPS
     {
         let next = resolve_single_local_ref(root, target)?;
-        return parse_scalar_type(root, &Value::Object(next.clone()), hops.saturating_add(1));
+        return parse_scalar_object(root, next, hops.saturating_add(1));
     }
     None
 }
@@ -660,12 +690,24 @@ fn parse_property_type(
     hops: usize,
     property_budget: &mut usize,
 ) -> Result<Option<(CedarAttrType, bool)>, SchemaGenError> {
-    if depth > MAX_SCHEMA_OBJECT_DEPTH {
-        return Ok(None);
-    }
     let Value::Object(obj) = prop_schema else {
         return Ok(None);
     };
+    parse_property_object(backend, tool, root, obj, depth, hops, property_budget)
+}
+
+fn parse_property_object(
+    backend: &str,
+    tool: &str,
+    root: &Object,
+    obj: &Object,
+    depth: usize,
+    hops: usize,
+    property_budget: &mut usize,
+) -> Result<Option<(CedarAttrType, bool)>, SchemaGenError> {
+    if depth > MAX_SCHEMA_OBJECT_DEPTH {
+        return Ok(None);
+    }
     // Mirror `tatarus-schema/src/policy.rs::classify`:
     // 1. Explicit `type` on the referencing object wins over `$ref`.
     // 2. String-only `enum` wins over `$ref`.
@@ -696,11 +738,11 @@ fn parse_property_type(
             let Some(next) = resolve_single_local_ref(root, target) else {
                 return Ok(None);
             };
-            return parse_property_type(
+            return parse_property_object(
                 backend,
                 tool,
                 root,
-                &Value::Object(next.clone()),
+                next,
                 depth,
                 hops.saturating_add(1),
                 property_budget,
@@ -740,6 +782,7 @@ fn parse_property_type(
                 obj,
                 depth.saturating_add(1),
                 0,
+                false,
                 property_budget,
             )?
             else {
@@ -907,6 +950,7 @@ mod tests {
             schema_obj,
             0,
             0,
+            true,
             &mut budget,
         )
         .unwrap()
@@ -979,6 +1023,8 @@ mod tests {
                     "ref_null_anyof": { "anyOf": [{ "$ref": "#/$defs/NullDef" }, { "type": "string" }] },
                     "dirty_null_anyof": { "anyOf": [{ "type": "null", "const": "x" }, { "type": "string" }] },
                     "sibling_wins": { "$ref": "#/$defs/Base", "type": "object", "properties": { "amount": { "type": "integer" } } },
+                    "typed_object_ref": { "type": "object", "$ref": "#/$defs/Base" },
+                    "non_defs_ptr": { "$ref": "#/properties/escaped_ptr" },
                     "escaped_ptr": { "$ref": "#/$defs/slash~1key~0name" }
                 }
             }"##,
@@ -989,9 +1035,10 @@ mod tests {
             panic!("expected object");
         };
         let mut budget = 0usize;
-        let args = parse_object_properties("b", "t", cyclic_obj, cyclic_obj, 0, 0, &mut budget)
-            .unwrap()
-            .unwrap();
+        let args =
+            parse_object_properties("b", "t", cyclic_obj, cyclic_obj, 0, 0, true, &mut budget)
+                .unwrap()
+                .unwrap();
         assert!(!args.contains_key("rec_arr"));
         assert!(!args.contains_key("rec_any"));
         // Strict null-only branch matching tatarus-schema: `$ref` or sibling keywords make it opaque.
@@ -1007,13 +1054,17 @@ mod tests {
         };
         assert!(sib.contains_key("amount"));
         assert!(!sib.contains_key("from_base"));
+        // `{"type": "object", "$ref": ...}` without sibling `properties` stays opaque, and
+        // pointers outside `#/$defs`/`#/definitions` are not resolved (matching tatarus-schema).
+        assert!(!args.contains_key("typed_object_ref"));
+        assert!(!args.contains_key("non_defs_ptr"));
         // RFC 6901 `~1`/`~0` JSON Pointer resolves cleanly.
         assert_eq!(
             args.get("escaped_ptr").map(|d| &d.attr_type),
             Some(&CedarAttrType::Long)
         );
 
-        // 2. Exponential `$ref` DAG must be bounded by MAX_SCHEMA_PROPERTIES without OOM.
+        // 2. Exponential `$ref` DAG must fail closed with `SchemaTooLarge` without OOM.
         let mut dag_props = String::new();
         for i in 0..40 {
             if i > 0 {
@@ -1030,8 +1081,13 @@ mod tests {
             panic!("expected object");
         };
         let mut dag_budget = 0usize;
-        let _ =
-            parse_object_properties("b", "dag", dag_obj, dag_obj, 0, 0, &mut dag_budget).unwrap();
+        let err =
+            parse_object_properties("b", "dag", dag_obj, dag_obj, 0, 0, true, &mut dag_budget)
+                .expect_err("exponential $ref DAG must fail closed with SchemaTooLarge");
+        assert!(
+            matches!(err, SchemaGenError::SchemaTooLarge { .. }),
+            "{err:?}"
+        );
         assert!(dag_budget <= MAX_SCHEMA_PROPERTIES);
     }
 }

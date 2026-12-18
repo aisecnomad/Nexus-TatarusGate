@@ -51,7 +51,7 @@ class Unavailable(Exception):
 PNG_ALLOWED_STATIC_CHUNKS = frozenset({
     b"IHDR", b"PLTE", b"IDAT", b"IEND",
     b"tRNS", b"cHRM", b"gAMA", b"sBIT", b"sRGB",
-    b"bKGD", b"hIST", b"pHYs", b"sPLT", b"tIME",
+    b"bKGD", b"hIST", b"pHYs", b"tIME",
     b"tEXt", b"zTXt", b"iTXt", b"eXIf",
     b"cICP", b"mDCv", b"cLLi",
 })

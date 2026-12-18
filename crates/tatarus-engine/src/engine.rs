@@ -88,6 +88,11 @@ fn resolve_string_zone(raw: &str, index: &ArgZoneIndex, key: &HmacKey) -> DataZo
 /// short schema keys (e.g. `"id"`) or benign numeric literals (e.g. `10`) to
 /// Zone 3 on an untainted ephemeral tree.
 fn resolve_matched_or_unmatched_zone(raw: &str, index: &ArgZoneIndex, key: &HmacKey) -> DataZone {
+    if tatarus_inspection::has_stealth_chars(raw)
+        || raw.len() > tatarus_inspection::MAX_NORMALIZE_BYTES
+    {
+        return DataZone::Zone3;
+    }
     let mut worst = index.unmatched_zone();
     let generic = index.resolve(key, raw, ValueKind::Generic);
     let generic_matched = !generic.all_seen_zones.is_empty();
@@ -761,15 +766,19 @@ impl ValidatedCall {
 
 /// Maximum finalized `OperationId` tombstones retained per tenant by
 /// [`DecisionEngine`] so one tenant cannot evict another tenant's replay tombstones.
-const MAX_FINALIZED_OPERATIONS_PER_TENANT: usize = 16_384;
+const MAX_FINALIZED_OPERATIONS_PER_TENANT: usize = 4_096;
 
 /// Maximum distinct tenants tracked in the finalized-operation tombstone map.
 const MAX_FINALIZED_TENANTS: usize = 1_024;
+
+/// Global aggregate ceiling on finalized `OperationId` tombstones across all tenants.
+const MAX_FINALIZED_OPERATIONS_TOTAL: usize = 65_536;
 
 #[derive(Debug, Default)]
 struct TenantFinalized {
     entries: BTreeSet<(Txn, OperationId)>,
     order: std::collections::VecDeque<(Txn, OperationId)>,
+    last_active_seq: u64,
 }
 
 impl TenantFinalized {
@@ -777,19 +786,30 @@ impl TenantFinalized {
         self.entries.contains(&(tree.clone(), operation.clone()))
     }
 
-    fn insert(&mut self, tree: Txn, operation: OperationId) {
+    fn evict_oldest(&mut self) -> bool {
+        let Some(oldest) = self.order.pop_front() else {
+            return false;
+        };
+        self.entries.remove(&oldest)
+    }
+
+    /// Inserts `(tree, operation)` and returns `(inserted, evicted_count)`.
+    fn insert(&mut self, tree: Txn, operation: OperationId, seq: u64) -> (bool, usize) {
+        self.last_active_seq = seq;
         let key = (tree, operation);
         if self.entries.contains(&key) {
-            return;
+            return (false, 0);
         }
+        let mut evicted = 0usize;
         while self.entries.len() >= MAX_FINALIZED_OPERATIONS_PER_TENANT {
-            let Some(oldest) = self.order.pop_front() else {
+            if !self.evict_oldest() {
                 break;
-            };
-            self.entries.remove(&oldest);
+            }
+            evicted = evicted.saturating_add(1);
         }
         self.entries.insert(key.clone());
         self.order.push_back(key);
+        (true, evicted)
     }
 }
 
@@ -811,8 +831,11 @@ pub struct DecisionEngine {
     // Index only trees with open operations, isolated per `(tenant_id, Txn)`.
     open_by_tree: BTreeMap<(String, Txn), u32>,
     // Per-tenant bounded FIFO tombstones of finalized `(Txn, OperationId)` entries
-    // preventing replay/re-allowance in a tree and preventing cross-tenant eviction.
+    // preventing replay/re-allowance in a tree, bounded globally and evicted by
+    // recency / largest-bucket fairness rather than lexicographic tenant name.
     finalized_operations: BTreeMap<String, TenantFinalized>,
+    finalized_total: usize,
+    finalized_seq: u64,
     /// Whether Gate 5b consults the advisor. This is deployment configuration.
     /// [`EngineCallRequest::consult_advisor`] does not turn it on or off.
     advisor_required: bool,
@@ -835,6 +858,8 @@ impl DecisionEngine {
             open_operations: BTreeMap::new(),
             open_by_tree: BTreeMap::new(),
             finalized_operations: BTreeMap::new(),
+            finalized_total: 0,
+            finalized_seq: 0,
             advisor_required: false,
             behaviour: BehaviourMonitor::with_default_profile(),
             task_grants: TaskGrantTracker::new(),
@@ -850,16 +875,68 @@ impl DecisionEngine {
     }
 
     fn record_finalized(&mut self, tenant_id: String, tree: Txn, operation: OperationId) {
+        self.finalized_seq = self.finalized_seq.saturating_add(1);
+        let seq = self.finalized_seq;
+
+        if let Some(bucket) = self.finalized_operations.get_mut(&tenant_id)
+            && bucket.contains(&tree, &operation)
+        {
+            bucket.last_active_seq = seq;
+            return;
+        }
+
         if !self.finalized_operations.contains_key(&tenant_id)
             && self.finalized_operations.len() >= MAX_FINALIZED_TENANTS
-            && let Some(first_key) = self.finalized_operations.keys().next().cloned()
+            && let Some(lru_key) = self
+                .finalized_operations
+                .iter()
+                .min_by_key(|(_, bucket)| bucket.last_active_seq)
+                .map(|(k, _)| k.clone())
+            && let Some(removed) = self.finalized_operations.remove(&lru_key)
         {
-            self.finalized_operations.remove(&first_key);
+            self.finalized_total = self.finalized_total.saturating_sub(removed.entries.len());
         }
-        self.finalized_operations
+
+        // Enforce the global aggregate memory ceiling by trimming the oldest
+        // tombstone from the largest tenant bucket (tie-breaking by LRU) so
+        // high-volume tenants absorb global pressure without wiping quiet ones.
+        while self.finalized_total >= MAX_FINALIZED_OPERATIONS_TOTAL {
+            let Some(victim_key) = self
+                .finalized_operations
+                .iter()
+                .filter(|(_, bucket)| !bucket.entries.is_empty())
+                .max_by(|(_, a), (_, b)| {
+                    a.entries
+                        .len()
+                        .cmp(&b.entries.len())
+                        .then_with(|| b.last_active_seq.cmp(&a.last_active_seq))
+                })
+                .map(|(k, _)| k.clone())
+            else {
+                self.finalized_total = 0;
+                break;
+            };
+            let mut remove_empty = false;
+            if let Some(victim) = self.finalized_operations.get_mut(&victim_key) {
+                if victim.evict_oldest() {
+                    self.finalized_total = self.finalized_total.saturating_sub(1);
+                }
+                remove_empty = victim.entries.is_empty();
+            }
+            if remove_empty {
+                self.finalized_operations.remove(&victim_key);
+            }
+        }
+
+        let (inserted, evicted) = self
+            .finalized_operations
             .entry(tenant_id)
             .or_default()
-            .insert(tree, operation);
+            .insert(tree, operation, seq);
+        self.finalized_total = self
+            .finalized_total
+            .saturating_sub(evicted)
+            .saturating_add(usize::from(inserted));
     }
 
     /// Register an additional limit on a delegation tree (`#238`, `RC-4`).
