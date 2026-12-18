@@ -77,6 +77,58 @@ if "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
   exit 1
 fi
 
+# Duplicate role Secrets, ConfigMaps, and PVCs must fail closed in all modes.
+for override in \
+  "identitySecrets.connector=review-tokend-identity" \
+  "backendCredentialSecret=review-connector-identity" \
+  "tokenKeyStoreSecret=review-tokend-identity" \
+  "configMaps.connector=review-tokend-config" \
+  "existingClaims.processor=shared-pvc,existingClaims.revocation=shared-pvc"; do
+  if "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
+    --set-string "$override" >/dev/null 2>"$rendered"; then
+    echo "unsafe override was accepted: $override" >&2
+    exit 1
+  fi
+done
+
+# Production mode (securityAdaptersConfig) must reject caller/tokenEntry
+# namespace collisions and release-namespace selection.
+for override in \
+  "client.namespaceLabels.role=shared,client.podLabels.app=agent,tokenEntry.namespaceLabels.role=shared,tokenEntry.podLabels.app=edge" \
+  "client.namespaceLabels.kubernetes\\.io/metadata\\.name=default,client.podLabels.app=agent" \
+  "tokenEntry.namespaceLabels.kubernetes\\.io/metadata\\.name=default,tokenEntry.podLabels.app=edge"; do
+  if "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
+    --set evaluationAdapters=false \
+    --set securityAdaptersConfig=security-adapters.json \
+    --set-string "$override" >/dev/null 2>"$rendered"; then
+    echo "unsafe production caller override was accepted: $override" >&2
+    exit 1
+  fi
+done
+
+# Production mode accepts distinct non-release caller namespaces.
+"$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
+  --set evaluationAdapters=false \
+  --set securityAdaptersConfig=security-adapters.json \
+  --set-string "client.namespaceLabels.role=agents,client.podLabels.app=agent,tokenEntry.namespaceLabels.role=edge,tokenEntry.podLabels.app=edge" > "$rendered"
+
+# Isolated evaluation mode permits single-namespace rehearsal callers (kind_read.py).
+"$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
+  --namespace commissioned-read \
+  --set-string "client.namespaceLabels.kubernetes\\.io/metadata\\.name=commissioned-read,client.podLabels.app=caller,tokenEntry.namespaceLabels.kubernetes\\.io/metadata\\.name=commissioned-read,tokenEntry.podLabels.app=caller" > "$rendered"
+
+"$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
+  --set bootstrap.backend=true --set bootstrap.notAfter=9999999999000 > "$rendered"
+python3 -I - "$rendered" <<'PY'
+import sys
+from pathlib import Path
+
+text = Path(sys.argv[1]).read_text()
+idx = text.find("name: seed\n")
+if idx < 0 or "defaultMode: 0400" not in text[idx : idx + 300]:
+    raise SystemExit("seed ConfigMap volume missing defaultMode: 0400")
+PY
+
 # The envoy client SPIFFE ID is not printed into the manifest. It is still
 # required, and it must not reuse the processor's ID.
 if "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
