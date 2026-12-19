@@ -76,6 +76,10 @@ MEASUREMENTS = (
     ("tatarus-pep", "cost", "what_the_hook_costs_per_call"),
     ("tatarus-policy", "latency", "policy_evaluation_meets_the_release_gate"),
     ("tatarus-extproc-server", "token_exchange", "live::measure_buffered_read_response_times"),
+    ("tatarus-extproc-server", "gateway_benchmark", "measure_added_latency_per_gate"),
+    ("tatarus-extproc-server", "gateway_benchmark", "measure_false_denies_under_benign_traffic"),
+    ("tatarus-extproc-server", "gateway_benchmark", "measure_receipt_log_failures"),
+    ("tatarus-extproc-server", "gateway_benchmark", "measure_revocation_to_refusal"),
 )
 
 ENVOY_LIVE = (
