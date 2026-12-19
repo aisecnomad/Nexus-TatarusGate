@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 484 of 3,889 requirements have an entry (426 of 2,757 security-critical): 6 full and 478 partial, over 1058 named tests.
+Branch `main`. 484 of 3,889 requirements have an entry (426 of 2,757 security-critical): 6 full and 478 partial, over 1065 named tests.
 
 ## By section
 
@@ -495,7 +495,7 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** `ExtProcBodyMode::is_permitted`, `audit_envoy_config` and `audit_stream_settings` accept, for the request body and for the response body independently, only `Buffered` and `FullDuplexStreamed { server_holds_body_until_checked: true }`, rejecting `FullDuplexStreamed { server_holds_body_until_checked: false }` and every other mode in either direction.
+**Shows.** `ExtProcBodyMode::is_permitted`, `audit_envoy_config` and `audit_stream_settings` accept, for the request body and for the response body independently, only `Buffered` and `FullDuplexStreamed { server_holds_body_until_checked: true }`, rejecting `FullDuplexStreamed { server_holds_body_until_checked: false }` and every other mode in either direction. Both ext_proc servers refuse a stream whose reported body modes are not BUFFERED at its request headers, before any `CONTINUE`: in `NONE` mode Envoy sends no body and in `STREAMED` mode does not wait for its reply, so a `CONTINUE` would send the request upstream with no Engine decision. The tests send nothing after the headers, as Envoy would not, and fail if the headers are answered `CONTINUE`.
 
 **Does not show.** Streaming chunks through a live Envoy full-duplex route to confirm no byte reaches a backend fixture before the final chunk is checked.
 
@@ -504,6 +504,10 @@ Tests:
 - `tatarus-envoy::lib::config::tests::full_duplex_streamed_requires_server_hold_back_and_exempts_message_timeout`
 - `tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration`
 - `tatarus-envoy::lib::config::tests::response_headers_and_body_must_reach_the_processing_server`
+- `tatarus-extproc-server::server_path::a_stream_whose_bodies_are_not_buffered_is_refused_at_its_request_headers`
+- `tatarus-extproc-server::server_path::a_buffered_or_unreported_stream_is_continued_at_its_request_headers`
+- `tatarus-envoy-grpc::lib::path::tests::a_body_mode_that_is_not_buffered_is_refused`
+- `tatarus-envoy-grpc::lib::path::tests::a_stream_that_does_not_report_its_modes_is_refused`
 
 ### MODE-082: Plain streamed, partial and observability modes are never used
 
@@ -1636,7 +1640,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** A request into which the egress gateway injected a brokered credential follows no redirect, not even one back to its own pinned origin: `validate_redirect_target` refuses it as `RedirectAfterCredentialInjection` once the origin checks pass, and a cross-origin target is still refused as `CrossOriginRedirectForbidden`. The approval records the injection itself, so `validate_redirect_target_with_ips` refuses a redirect of a credentialed approval even when the transport reports no credential; the flag can only add the refusal. An approval with no credential may still be redirected to its own origin, and is refused when the transport reports a credential.
+**Shows.** A request into which the egress gateway injected a brokered credential follows no redirect, not even one back to its own pinned origin: `validate_redirect_target` refuses it as `RedirectAfterCredentialInjection` once the origin checks pass, and a cross-origin target is still refused as `CrossOriginRedirectForbidden`. The approval records the injection itself, so `validate_redirect_target_with_ips` refuses a redirect of a credentialed approval even when the transport reports no credential; the flag can only add the refusal. Redirects are disabled (`TG-AUD-090`): an approval with no credential is refused as `RedirectsDisabled` even on its own origin, and both functions return `Result<Infallible, _>`, so no redirect can be followed without a reviewed change of their signatures.
 
 **Does not show.** A transport that follows redirects. The gateway decides whether a redirect hop may be dialled; the HTTP client that would issue the second request, and the 302 fixture the requirement names, are not built here.
 
@@ -5624,12 +5628,15 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** BudgetLedger enforces the default 200-call cap per delegation tree (Txn), refusing the 201st call with TxnCallCapExhausted.
+**Shows.** BudgetLedger enforces the default 200-call cap per delegation tree (Txn), refusing the 201st call with TxnCallCapExhausted. A tree's count is kept for TREE_CALLS_RETENTION (the longest tree life plus a clock margin) after the ledger first saw the tree, and while any of its calls is live, so dropping it never reopens the cap of a tree that can still present a valid token; the ledger stays bounded by the trees and identities still in use.
 
 **Does not show.** Distributed call-count synchronization across multiple nodes.
 
 Tests:
 - `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
+- `tatarus-engine::lib::budget::tests::a_tree_count_is_kept_until_no_token_of_the_tree_can_be_valid`
+- `tatarus-engine::lib::budget::tests::a_tree_with_a_live_call_is_never_dropped`
+- `tatarus-engine::lib::budget::tests::replaced_pods_and_ended_trees_do_not_grow_the_ledger`
 
 ### DEP-268: A kill propagates across clusters within 5 seconds
 
