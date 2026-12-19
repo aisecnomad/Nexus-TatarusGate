@@ -16,7 +16,12 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools" / "ci"))
-from coverage_ratchet import InputError, current_percent, read_baseline  # noqa: E402
+from coverage_ratchet import (  # noqa: E402
+    SCHEMA,
+    InputError,
+    current_percent,
+    read_baseline,
+)
 
 RATCHET = ROOT / "tools" / "ci" / "coverage_ratchet.py"
 BASELINE = ROOT / "tools" / "ci" / "coverage-baseline.json"
@@ -62,11 +67,24 @@ class TestCurrentPercent(unittest.TestCase):
 
 
 class TestBaselineFile(unittest.TestCase):
-    def test_shipped_baseline_is_valid_and_disarmed(self):
+    def test_shipped_baseline_is_valid(self):
+        # The floor starts at 0.0, which arms nothing, and the one-file PR that
+        # records the first run raises it; this test must pass on both.
         shipped = read_baseline(BASELINE)
-        # 0.0 arms nothing until the first recorded run raises the floor.
-        self.assertEqual(shipped["lines_percent"], 0.0)
+        self.assertGreaterEqual(shipped["lines_percent"], 0.0)
+        self.assertLessEqual(shipped["lines_percent"], 100.0)
         self.assertGreater(shipped["tolerance_pp"], 0.0)
+
+    def test_rejects_a_boolean_percentage(self):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8"
+        ) as tmp:
+            json.dump(
+                {"schema": SCHEMA, "lines_percent": True, "tolerance_pp": 1}, tmp
+            )
+            path = pathlib.Path(tmp.name)
+        with self.assertRaises(InputError):
+            read_baseline(path)
 
     def test_rejects_wrong_schema(self):
         with tempfile.NamedTemporaryFile(

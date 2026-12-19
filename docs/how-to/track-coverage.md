@@ -18,8 +18,8 @@ Read the number inside its scope, or it misleads:
   Vault, PostgreSQL 17+, OpenFGA, OPA, collectors; each says what it needs
   in its attribute) do not run in the lane and are not in the total. Their
   coverage lives in the Verified CI lanes that run them.
-- The fuzz workspace builds separately and is measured by the Fuzz workflow,
-  not here.
+- The fuzz workspace builds separately and is not measured here or by any
+  other workflow; the Fuzz workflow runs the targets without coverage.
 - A percentage says which lines the locked suite executes. It says nothing
   about what those executions assert; that argument lives in the release
   contract and the requirements register, not in this number.

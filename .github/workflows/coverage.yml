@@ -10,7 +10,7 @@
 # Scope notes, so the number is read honestly: the 74 environment-gated
 # live tests (pinned Envoy, Vault, PostgreSQL, OpenFGA, OPA, collectors) do
 # not run here and are not in the total; the fuzz workspace is separate and
-# is measured by its own workflow; a coverage percent says which lines the
+# is not measured anywhere; a coverage percent says which lines the
 # locked suite executes, never what those executions assert.
 #
 # This is a reporting lane, not a required check: no merge waits on it, and a
@@ -26,7 +26,7 @@ name: Coverage
 on:
   workflow_dispatch:
   schedule:
-    # Wednesday 03:41 UTC: clear of the Monday Verified CI and Friday fuzz
+    # Wednesday 03:41 UTC: clear of the Monday Verified CI and Saturday fuzz
     # schedules, so a slow instrumented build contends with nothing.
     - cron: '41 3 * * 3'
 

@@ -57,7 +57,12 @@ def read_baseline(path: Path) -> dict:
         raise InputError(f"baseline schema is not {SCHEMA!r}")
     for name in ("lines_percent", "tolerance_pp"):
         value = baseline.get(name)
-        if not isinstance(value, (int, float)) or not 0.0 <= value <= 100.0:
+        # bool is a subclass of int, and a JSON `true` is not a percentage.
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not 0.0 <= value <= 100.0
+        ):
             raise InputError(f"baseline {name} is not a percentage: {value!r}")
     return baseline
 
