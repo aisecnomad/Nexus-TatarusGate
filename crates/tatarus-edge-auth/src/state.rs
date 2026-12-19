@@ -34,9 +34,12 @@ pub const DEFAULT_PROOFS_PER_KEY: usize = 10_000;
 pub const DEFAULT_PROOFS_PER_PRINCIPAL: usize = 10_000;
 
 /// How many principals the default per-principal share lets fill the store
-/// together before it refuses every proof with `503`. Below this many, each
-/// of them is held to its own share and answered `429` instead, and the rest
-/// are served.
+/// together before it refuses every proof with `503`, once the capacity is at
+/// least `PRINCIPALS_SHARING_CAPACITY * MIN_PROOFS_PER_PRINCIPAL` (16,384).
+/// Below that capacity the [`MIN_PROOFS_PER_PRINCIPAL`] floor applies, so
+/// fewer principals can fill the store (for example, 16 at capacity 1,000).
+/// Below this share, each principal is held to its own limit and answered
+/// `429` instead, and the rest are served.
 pub const PRINCIPALS_SHARING_CAPACITY: usize = 256;
 
 /// The smallest default per-principal share, so that a tiny store, as tests
@@ -1487,5 +1490,16 @@ mod tests {
         let other = SessionId::of_sid("https://idp.example", "other-session");
         assert_eq!(restarted.is_held(&other, at(4_599)), Err(StoreUnavailable));
         assert_eq!(restarted.is_held(&other, at(4_600)), Ok(false));
+    }
+
+    #[test]
+    fn fair_share_per_principal_bounds_floor_and_ceiling() {
+        assert_eq!(fair_share_per_principal(1_000), MIN_PROOFS_PER_PRINCIPAL);
+        assert_eq!(fair_share_per_principal(16_384), 64);
+        assert_eq!(fair_share_per_principal(25_600), 100);
+        assert_eq!(
+            fair_share_per_principal(10_000_000),
+            DEFAULT_PROOFS_PER_PRINCIPAL
+        );
     }
 }
