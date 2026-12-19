@@ -1,0 +1,471 @@
+//! Open a token and implement [`KeyManager`].
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
+use cryptoki::mechanism::Mechanism;
+use cryptoki::object::{Attribute, KeyType, ObjectClass, ObjectHandle};
+use cryptoki::session::{Session, UserType};
+use cryptoki::types::{AuthPin, Ulong};
+use tatarus_core::{KeyCustody, SpiffeId};
+use tatarus_crypto::{
+    AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
+    frame_fields, sha256,
+};
+use zeroize::Zeroizing;
+
+use crate::low_s::normalize_s_low_p256;
+use crate::pin::read_pin_file;
+use crate::point::public_key_from_ec_point;
+
+/// P-256 named-curve OID, DER encoded.
+const P256_EC_PARAMS: [u8; 10] = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+
+/// How to reach one token.
+#[derive(Clone)]
+pub struct Pkcs11Config {
+    /// Absolute path of the vendor PKCS#11 module.
+    pub module: PathBuf,
+    /// Token label to open.
+    pub token_label: String,
+    /// File that holds the user PIN.
+    pub pin_file: PathBuf,
+    /// Which workload may use which key.
+    pub access: AccessPolicy,
+}
+
+impl fmt::Debug for Pkcs11Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pkcs11Config")
+            .field("module", &self.module)
+            .field("token_label", &self.token_label)
+            .field("pin_file", &self.pin_file)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a PKCS#11 manager could not be opened or provisioned.
+#[derive(Debug, thiserror::Error)]
+pub enum Pkcs11Error {
+    /// The module path is missing or not an absolute regular file.
+    #[error("the PKCS#11 module path is missing or not an absolute regular file")]
+    Module,
+    /// The PIN file was refused.
+    #[error(transparent)]
+    Pin(#[from] crate::pin::PinError),
+    /// No token with the configured label is present.
+    #[error("no token with the configured label is present")]
+    TokenMissing,
+    /// More than one token has the configured label.
+    #[error("more than one token has the configured label")]
+    TokenAmbiguous,
+    /// Login or a later token operation failed.
+    #[error("the PKCS#11 token refused the operation")]
+    Token,
+    /// A required key is missing.
+    #[error("the token is missing a required TatarusGate key")]
+    KeyMissing,
+    /// A key on the token is extractable or not sensitive.
+    #[error("a TatarusGate key on the token is extractable or not sensitive")]
+    ExtractableKey,
+    /// Two objects share a TatarusGate label.
+    #[error("the token has two objects with the same TatarusGate label")]
+    DuplicateKey,
+}
+
+/// A [`KeyManager`] whose keys live on a PKCS#11 token.
+pub struct Pkcs11KeyManager {
+    access: AccessPolicy,
+    custody: KeyCustody,
+    // Keep the module loaded for the life of the session.
+    _pkcs11: Pkcs11,
+    session: Mutex<Session>,
+    roots: RootHandles,
+    masters: MasterHandles,
+}
+
+struct RootHandles {
+    issuer: ObjectHandle,
+    revocation: ObjectHandle,
+    freshness: ObjectHandle,
+    enrolment: ObjectHandle,
+    ledger_checkpoint: ObjectHandle,
+    agent_card: ObjectHandle,
+}
+
+struct MasterHandles {
+    argument_hash: ObjectHandle,
+    session_seal: ObjectHandle,
+    approval_code: ObjectHandle,
+    subject_map: ObjectHandle,
+}
+
+impl RootHandles {
+    fn private(&self, class: RootKeyClass) -> ObjectHandle {
+        match class {
+            RootKeyClass::Issuer => self.issuer,
+            RootKeyClass::Revocation => self.revocation,
+            RootKeyClass::Freshness => self.freshness,
+            RootKeyClass::Enrolment => self.enrolment,
+            RootKeyClass::LedgerCheckpoint => self.ledger_checkpoint,
+            RootKeyClass::AgentCard => self.agent_card,
+        }
+    }
+}
+
+impl MasterHandles {
+    fn get(&self, master: DerivationMaster) -> ObjectHandle {
+        match master {
+            DerivationMaster::ArgumentHash => self.argument_hash,
+            DerivationMaster::SessionSeal => self.session_seal,
+            DerivationMaster::ApprovalCode => self.approval_code,
+            DerivationMaster::SubjectMap => self.subject_map,
+        }
+    }
+}
+
+impl Pkcs11KeyManager {
+    /// Opens the token named by `config` and loads the ten TatarusGate keys.
+    ///
+    /// # Errors
+    /// Returns [`Pkcs11Error`] when the module, PIN, token or keys cannot be
+    /// used. A missing key is not created here; call [`Self::provision`] first.
+    pub fn open(config: &Pkcs11Config) -> Result<Self, Pkcs11Error> {
+        let pin = read_pin_file(&config.pin_file)?;
+        let (pkcs11, session, custody) = open_session(config, &pin)?;
+        let roots = RootHandles {
+            issuer: find_private(&session, root_label(RootKeyClass::Issuer))?,
+            revocation: find_private(&session, root_label(RootKeyClass::Revocation))?,
+            freshness: find_private(&session, root_label(RootKeyClass::Freshness))?,
+            enrolment: find_private(&session, root_label(RootKeyClass::Enrolment))?,
+            ledger_checkpoint: find_private(&session, root_label(RootKeyClass::LedgerCheckpoint))?,
+            agent_card: find_private(&session, root_label(RootKeyClass::AgentCard))?,
+        };
+        let masters = MasterHandles {
+            argument_hash: find_secret(&session, master_label(DerivationMaster::ArgumentHash))?,
+            session_seal: find_secret(&session, master_label(DerivationMaster::SessionSeal))?,
+            approval_code: find_secret(&session, master_label(DerivationMaster::ApprovalCode))?,
+            subject_map: find_secret(&session, master_label(DerivationMaster::SubjectMap))?,
+        };
+        for class in RootKeyClass::ALL {
+            refuse_extractable(&session, roots.private(class))?;
+            let _ = public_key(&session, class)?;
+        }
+        for master in DerivationMaster::ALL {
+            refuse_extractable(&session, masters.get(master))?;
+        }
+        Ok(Self {
+            access: config.access.clone(),
+            custody,
+            _pkcs11: pkcs11,
+            session: Mutex::new(session),
+            roots,
+            masters,
+        })
+    }
+
+    /// Creates any missing TatarusGate keys on the token.
+    ///
+    /// Existing keys are left untouched. A key that is already present and
+    /// extractable is refused rather than replaced.
+    ///
+    /// # Errors
+    /// Returns [`Pkcs11Error`] when the token cannot be opened or a key
+    /// cannot be created.
+    pub fn provision(config: &Pkcs11Config) -> Result<(), Pkcs11Error> {
+        let pin = read_pin_file(&config.pin_file)?;
+        let (_pkcs11, session, _) = open_session(config, &pin)?;
+        for class in RootKeyClass::ALL {
+            match find_optional(&session, root_label(class), ObjectClass::PRIVATE_KEY)? {
+                Some(handle) => refuse_extractable(&session, handle)?,
+                None => generate_root(&session, class)?,
+            }
+        }
+        for master in DerivationMaster::ALL {
+            match find_optional(&session, master_label(master), ObjectClass::SECRET_KEY)? {
+                Some(handle) => refuse_extractable(&session, handle)?,
+                None => generate_master(&session, master)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Pkcs11KeyManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pkcs11KeyManager")
+            .field("custody", &self.custody)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeyManager for Pkcs11KeyManager {
+    fn custody(&self) -> KeyCustody {
+        self.custody
+    }
+
+    fn root_public_key(&self, class: RootKeyClass) -> Result<PublicKey, KeyManagerError> {
+        let session = self.session.lock().map_err(|_| KeyManagerError::Failed)?;
+        public_key(&session, class).map_err(|_| KeyManagerError::Failed)
+    }
+
+    fn sign_with_root(
+        &self,
+        class: RootKeyClass,
+        caller: &SpiffeId,
+        message: &[u8],
+    ) -> Result<Vec<u8>, KeyManagerError> {
+        if !self.access.permits_root(class, caller) {
+            return Err(KeyManagerError::AccessDenied);
+        }
+        let session = self.session.lock().map_err(|_| KeyManagerError::Failed)?;
+        let digest = sha256(message);
+        let mut signature = session
+            .sign(
+                &Mechanism::Ecdsa,
+                self.roots.private(class),
+                digest.as_bytes(),
+            )
+            .map_err(|_| KeyManagerError::Unavailable)?;
+        let array = <&mut [u8; 64]>::try_from(signature.as_mut_slice())
+            .map_err(|_| KeyManagerError::Failed)?;
+        normalize_s_low_p256(array);
+        let public = public_key(&session, class).map_err(|_| KeyManagerError::Failed)?;
+        public
+            .verify_low_s(message, &signature)
+            .map_err(|_| KeyManagerError::Failed)?;
+        Ok(signature)
+    }
+
+    fn derive(
+        &self,
+        master: DerivationMaster,
+        caller: &SpiffeId,
+        info: &[&[u8]],
+    ) -> Result<Secret<32>, KeyManagerError> {
+        if !self.access.permits_master(master, caller) {
+            return Err(KeyManagerError::AccessDenied);
+        }
+        let session = self.session.lock().map_err(|_| KeyManagerError::Failed)?;
+        // SoftHSM has no CKM_HKDF. The master never leaves the token, so
+        // derivation is HMAC-SHA-256 over the per-master label and the
+        // length-framed info. Distinct field lists stay distinct.
+        let mut data = Vec::from(derivation_label(master));
+        data.extend_from_slice(&frame_fields(info));
+        let mac = session
+            .sign(&Mechanism::Sha256Hmac, self.masters.get(master), &data)
+            .map_err(|_| KeyManagerError::Unavailable)?;
+        let bytes = <[u8; 32]>::try_from(mac.as_slice()).map_err(|_| KeyManagerError::Failed)?;
+        Secret::from_slice(&bytes).ok_or(KeyManagerError::Failed)
+    }
+}
+
+fn open_session(
+    config: &Pkcs11Config,
+    pin: &Zeroizing<Vec<u8>>,
+) -> Result<(Pkcs11, Session, KeyCustody), Pkcs11Error> {
+    check_module(&config.module)?;
+    let pkcs11 = Pkcs11::new(&config.module).map_err(|_| Pkcs11Error::Token)?;
+    match pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
+        Ok(()) => {}
+        Err(cryptoki::error::Error::Pkcs11(
+            cryptoki::error::RvError::CryptokiAlreadyInitialized,
+            _,
+        )) => {}
+        Err(_) => return Err(Pkcs11Error::Token),
+    }
+    let mut matched = None;
+    for slot in pkcs11
+        .get_slots_with_initialized_token()
+        .map_err(|_| Pkcs11Error::Token)?
+    {
+        let info = pkcs11
+            .get_token_info(slot)
+            .map_err(|_| Pkcs11Error::Token)?;
+        if info.label().trim() == config.token_label {
+            if matched.is_some() {
+                return Err(Pkcs11Error::TokenAmbiguous);
+            }
+            matched = Some(slot);
+        }
+    }
+    let slot = matched.ok_or(Pkcs11Error::TokenMissing)?;
+    let hardware = pkcs11
+        .get_slot_info(slot)
+        .map_err(|_| Pkcs11Error::Token)?
+        .hardware_slot();
+    let custody = if hardware {
+        KeyCustody::Hardware
+    } else {
+        KeyCustody::Evaluation
+    };
+    let session = pkcs11
+        .open_rw_session(slot)
+        .map_err(|_| Pkcs11Error::Token)?;
+    let pin_text = std::str::from_utf8(pin).map_err(|_| Pkcs11Error::Token)?;
+    session
+        .login(
+            UserType::User,
+            Some(&AuthPin::new(pin_text.to_owned().into_boxed_str())),
+        )
+        .map_err(|_| Pkcs11Error::Token)?;
+    Ok((pkcs11, session, custody))
+}
+
+fn check_module(path: &Path) -> Result<(), Pkcs11Error> {
+    if !path.is_absolute() {
+        return Err(Pkcs11Error::Module);
+    }
+    // Distro packages install the module as a symlink. Resolve it once and
+    // require the target to be a regular file that group and others cannot
+    // write. A writable module is a code-execution path into this process.
+    let resolved = std::fs::canonicalize(path).map_err(|_| Pkcs11Error::Module)?;
+    let meta = std::fs::metadata(&resolved).map_err(|_| Pkcs11Error::Module)?;
+    if !meta.is_file() {
+        return Err(Pkcs11Error::Module);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o022 != 0 {
+            return Err(Pkcs11Error::Module);
+        }
+    }
+    Ok(())
+}
+
+fn root_label(class: RootKeyClass) -> String {
+    format!("tatarus.root.{}", class.as_str())
+}
+
+fn master_label(master: DerivationMaster) -> String {
+    format!("tatarus.master.{}", master.as_str())
+}
+
+fn derivation_label(master: DerivationMaster) -> &'static [u8] {
+    match master {
+        DerivationMaster::ArgumentHash => b"tatarusgate/v1/pkcs11/derive/argument_hash",
+        DerivationMaster::SessionSeal => b"tatarusgate/v1/pkcs11/derive/session_seal",
+        DerivationMaster::ApprovalCode => b"tatarusgate/v1/pkcs11/derive/approval_code",
+        DerivationMaster::SubjectMap => b"tatarusgate/v1/pkcs11/derive/subject_map",
+    }
+}
+
+fn find_private(session: &Session, label: String) -> Result<ObjectHandle, Pkcs11Error> {
+    find_optional(session, label, ObjectClass::PRIVATE_KEY)?.ok_or(Pkcs11Error::KeyMissing)
+}
+
+fn find_secret(session: &Session, label: String) -> Result<ObjectHandle, Pkcs11Error> {
+    find_optional(session, label, ObjectClass::SECRET_KEY)?.ok_or(Pkcs11Error::KeyMissing)
+}
+
+fn find_optional(
+    session: &Session,
+    label: String,
+    class: ObjectClass,
+) -> Result<Option<ObjectHandle>, Pkcs11Error> {
+    let found = session
+        .find_objects(&[
+            Attribute::Class(class),
+            Attribute::Label(label.into_bytes()),
+        ])
+        .map_err(|_| Pkcs11Error::Token)?;
+    match found.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(*one)),
+        _ => Err(Pkcs11Error::DuplicateKey),
+    }
+}
+
+fn public_key(session: &Session, class: RootKeyClass) -> Result<PublicKey, Pkcs11Error> {
+    let handle = find_optional(session, root_label(class), ObjectClass::PUBLIC_KEY)?
+        .ok_or(Pkcs11Error::KeyMissing)?;
+    let attrs = session
+        .get_attributes(handle, &[cryptoki::object::AttributeType::EcPoint])
+        .map_err(|_| Pkcs11Error::Token)?;
+    let mut point = None;
+    for attr in attrs {
+        if let Attribute::EcPoint(bytes) = attr {
+            point = Some(bytes);
+        }
+    }
+    let point = point.ok_or(Pkcs11Error::Token)?;
+    public_key_from_ec_point(&point).map_err(|_| Pkcs11Error::Token)
+}
+
+#[allow(clippy::wildcard_enum_match_arm)]
+fn refuse_extractable(session: &Session, handle: ObjectHandle) -> Result<(), Pkcs11Error> {
+    let attrs = session
+        .get_attributes(
+            handle,
+            &[
+                cryptoki::object::AttributeType::Extractable,
+                cryptoki::object::AttributeType::Sensitive,
+            ],
+        )
+        .map_err(|_| Pkcs11Error::Token)?;
+    let mut extractable = true;
+    let mut sensitive = false;
+    for attr in attrs {
+        match attr {
+            Attribute::Extractable(value) => extractable = value,
+            Attribute::Sensitive(value) => sensitive = value,
+            // cryptoki marks Attribute non-exhaustive, so a future variant
+            // cannot be named here. The two attributes this check asked for
+            // are handled above; anything else is ignored.
+            #[allow(clippy::wildcard_enum_match_arm)]
+            _ => {}
+        }
+    }
+    if extractable || !sensitive {
+        Err(Pkcs11Error::ExtractableKey)
+    } else {
+        Ok(())
+    }
+}
+
+fn generate_root(session: &Session, class: RootKeyClass) -> Result<(), Pkcs11Error> {
+    let label = root_label(class).into_bytes();
+    let public = [
+        Attribute::Class(ObjectClass::PUBLIC_KEY),
+        Attribute::KeyType(KeyType::EC),
+        Attribute::Token(true),
+        Attribute::Verify(true),
+        Attribute::Label(label.clone()),
+        Attribute::EcParams(P256_EC_PARAMS.to_vec()),
+    ];
+    let private = [
+        Attribute::Class(ObjectClass::PRIVATE_KEY),
+        Attribute::KeyType(KeyType::EC),
+        Attribute::Token(true),
+        Attribute::Private(true),
+        Attribute::Sensitive(true),
+        Attribute::Extractable(false),
+        Attribute::Sign(true),
+        Attribute::Label(label),
+    ];
+    session
+        .generate_key_pair(&Mechanism::EccKeyPairGen, &public, &private)
+        .map_err(|_| Pkcs11Error::Token)?;
+    Ok(())
+}
+
+fn generate_master(session: &Session, master: DerivationMaster) -> Result<(), Pkcs11Error> {
+    let template = [
+        Attribute::Class(ObjectClass::SECRET_KEY),
+        Attribute::KeyType(KeyType::GENERIC_SECRET),
+        Attribute::Token(true),
+        Attribute::Private(true),
+        Attribute::Sensitive(true),
+        Attribute::Extractable(false),
+        Attribute::Sign(true),
+        Attribute::ValueLen(Ulong::new(32)),
+        Attribute::Label(master_label(master).into_bytes()),
+    ];
+    session
+        .generate_key(&Mechanism::GenericSecretKeyGen, &template)
+        .map_err(|_| Pkcs11Error::Token)?;
+    Ok(())
+}

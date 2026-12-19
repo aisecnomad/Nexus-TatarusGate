@@ -330,7 +330,7 @@ Nothing executes without verified signed evidence across two admission tracks:
 
 No fleet-wide secret resides in the memory of traffic-handling nodes. Production root custody targets a **FIPS 140-3 Level 3** HSM or managed KMS (AWS KMS, Azure Key Vault Managed HSM, Google Cloud KMS HSM) with non-exportable keys.
 
-> **Current repo status ([D9](kernel/deviations.md)):** Only a software evaluation key store is implemented in CI today. It reports `Evaluation` custody so high-impact routes fail closed until a hardware `KeyManager` adapter is wired.
+> **Current repo status ([D9](kernel/deviations.md)):** The software evaluation key store and a PKCS#11 `KeyManager` are implemented. SoftHSM and other slots that do not report `CKF_HW_SLOT` stay on `Evaluation` custody, so high-impact routes fail closed. Cloud KMS adapters are not built. CI installs SoftHSM and checks the PKCS#11 path.
 
 | Key class | Custody | Rotation | Compromise response |
 |-----------|---------|----------|---------------------|

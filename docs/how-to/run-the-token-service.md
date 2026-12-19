@@ -7,9 +7,18 @@ This page takes you from the files it needs to a running process and says what
 to look at when it refuses.
 
 It is evaluation grade until the Phase 0 key ceremony and a durable store
-exist: its live tree state is in memory and its keys are in the software key
-store. Read [the known limits](../kernel/known-limits.md#tatarus-tokend)
+exist: its live tree state is in memory. Keys come from exactly one of
+`key_store` (the software store, always evaluation custody) or `pkcs11` (a
+token). A software PKCS#11 slot such as SoftHSM still reports evaluation
+custody, so high-impact mints stay refused. A slot that reports `CKF_HW_SLOT`
+reports hardware custody. Read [the known limits](../kernel/known-limits.md#tatarus-tokend)
 (`TD1` to `TD16`) before you give it a task that matters.
+
+A PKCS#11 configuration names the module, the token label, a PIN file that
+group and others cannot read, and the access policy. The keys must already
+exist on the token, marked sensitive and non-extractable, under the labels
+`tatarus.root.<class>` and `tatarus.master.<name>`. `tatarus-tokend` does not
+create them.
 
 ## Periodic identity checks in an embedded service
 

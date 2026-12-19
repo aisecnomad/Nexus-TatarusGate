@@ -410,6 +410,18 @@ RUST_GATES = [
     ],
     ["      - run: cargo fmt --all --check"],
     ["      - run: cargo clippy --workspace --all-targets --locked -- -D warnings"],
+    [
+        "      - name: SoftHSM for the PKCS#11 KeyManager tests",
+        "        run: |",
+        "          set -euo pipefail",
+        "          sudo apt-get update",
+        "          sudo apt-get install -y --no-install-recommends softhsm2",
+        '          tokendir="$RUNNER_TEMP/softhsm-tokens"',
+        '          mkdir -m 700 "$tokendir"',
+        '          conf="$RUNNER_TEMP/softhsm2.conf"',
+        """          printf 'directories.tokendir = %s\\nobjectstore.backend = file\\nlog.level = ERROR\\nslots.removable = false\\n' "$tokendir" > "$conf\"""",
+        '          echo "SOFTHSM2_CONF=$conf" >> "$GITHUB_ENV"',
+    ],
     ["      - run: cargo test --workspace --locked"],
     ["      - run: cargo build --workspace --locked"],
     [

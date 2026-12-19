@@ -34,13 +34,13 @@ a component which can publish list entries cannot vouch that a list is
 current.
 
 **Custody.** Signing goes through a `KeyManager` trait. A key reports its
-custody: `Hardware`, `ManagedService` or `Evaluation`. The only
-implementation in this release, `SoftwareKeyStore`, keeps keys in process
-memory and always reports `Evaluation`. Its custody cannot be configured.
-Any high-impact action that would be decided or signed under `Evaluation`
-custody is refused with the reason `evaluation_key_custody`. A key-manager
-double that reports another custody exists only in the unpublished lab crate
-that the tests use.
+custody: `Hardware` or `Evaluation`. `SoftwareKeyStore` keeps keys in process
+memory and always reports `Evaluation`. `tatarus-keymanager-pkcs11` reports
+`Hardware` only when the slot reports `CKF_HW_SLOT`; SoftHSM reports
+`Evaluation`. Custody cannot be configured. Any high-impact action that
+would be decided or signed under `Evaluation` custody is refused with the
+reason `evaluation_key_custody`. A key-manager double that reports another
+custody exists only in the unpublished lab crate that the tests use.
 
 ## Consequences
 
