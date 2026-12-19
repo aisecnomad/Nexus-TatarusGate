@@ -528,6 +528,49 @@ mod tests {
     }
 
     #[test]
+    fn validity_window_reads_v1_v3_and_refuses_malformed_input() {
+        let v3 = certificate(None, &[]);
+        let (not_before, not_after) = validity_window(&v3).unwrap();
+        assert!(not_before < not_after);
+        assert_eq!(not_after, UnixMillis::from_secs(1_798_761_600));
+
+        // X.509 v1 has no explicit version field.
+        let validity = [
+            tlv(UTC_TIME, b"260101000000Z"),
+            tlv(GENERALIZED_TIME, b"20500101000000Z"),
+        ]
+        .concat();
+        let tbs = [
+            tlv(INTEGER, &[1]),
+            tlv(SEQUENCE, &[]),
+            tlv(SEQUENCE, &[]),
+            tlv(SEQUENCE, &validity),
+            tlv(SEQUENCE, &[]),
+            tlv(SEQUENCE, &[]),
+        ]
+        .concat();
+        let body = [
+            tlv(SEQUENCE, &tbs),
+            tlv(SEQUENCE, &[]),
+            tlv(BIT_STRING, &[0]),
+        ]
+        .concat();
+        let v1 = tlv(SEQUENCE, &body);
+        let (v1_before, v1_after) = validity_window(&v1).unwrap();
+        assert!(v1_before < v1_after);
+
+        assert_eq!(validity_window(&[]), Err(X509Error::Malformed));
+        assert_eq!(
+            validity_window(b"not a certificate"),
+            Err(X509Error::Malformed)
+        );
+        assert_eq!(
+            validity_window(&v3[..v3.len() / 2]),
+            Err(X509Error::Malformed)
+        );
+    }
+
+    #[test]
     fn names_are_listed_in_order_and_none_is_skipped() {
         let names = [
             tlv(URI_NAME, b"spiffe://a.example/x"),

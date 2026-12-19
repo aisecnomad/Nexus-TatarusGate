@@ -298,9 +298,7 @@ impl ClientCertVerifier for SpiffeClientVerifier {
         // Chain validation is the TLS library's own: signatures, validity
         // period, path constraints and the client-authentication key usage,
         // against the trust bundle in use at this moment.
-        identity
-            .client_chain_verifier()
-            .verify_client_cert(end_entity, intermediates, now)?;
+        identity.verify_client_chain(end_entity, intermediates, now)?;
         // Only a certificate that passed is read for names.
         let peer = PeerIdentity::from_validated_leaf(end_entity).map_err(refusal)?;
         self.policy.check(&peer).map_err(refusal)?;
@@ -371,11 +369,20 @@ impl ServerCertVerifier for SpiffeServerVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let identity = self.source.current();
         let certificate = ParsedCertificate::try_from(end_entity)?;
+        let now_ms = i64::try_from(now.as_secs())
+            .ok()
+            .map(UnixMillis::from_secs)
+            .ok_or(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            ))?;
         // Signatures, validity period, path constraints and the
-        // server-authentication key usage, against the current trust bundle.
+        // server-authentication key usage, against anchors that are still
+        // inside their own validity window. webpki does not check a trust
+        // anchor's `notAfter`, so an expired CA is left out of the store.
+        let roots = identity.roots_valid_at(now_ms)?;
         rustls::client::verify_server_cert_signed_by_trust_anchor(
             &certificate,
-            identity.roots(),
+            &roots,
             intermediates,
             now,
             self.provider.signature_verification_algorithms.all,
@@ -388,14 +395,11 @@ impl ServerCertVerifier for SpiffeServerVerifier {
             return Err(refusal(PeerIdentityError::UnexpectedServer));
         }
         // Enforce per-TrustDomain CA isolation on server certificates too (`TG-AUD-007`).
-        let domain_roots = identity
-            .roots_for_domain(peer.spiffe_id().trust_domain())
-            .ok_or(rustls::Error::InvalidCertificate(
-                CertificateError::UnknownIssuer,
-            ))?;
+        let domain_roots =
+            identity.roots_for_domain_valid_at(peer.spiffe_id().trust_domain(), now_ms)?;
         rustls::client::verify_server_cert_signed_by_trust_anchor(
             &certificate,
-            domain_roots,
+            &domain_roots,
             intermediates,
             now,
             self.provider.signature_verification_algorithms.all,
@@ -580,15 +584,20 @@ impl Vouching {
         // The lock is held through the check so that two callers do not both
         // judge the same chain; the check is a few signatures.
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let anchor_elapsed = state.next_anchor_expiry.is_some_and(|ends| now > ends);
+        // No remaining unexpired anchor is itself a reason to judge the chain
+        // again: webpki would otherwise keep accepting a chain under a CA
+        // whose `notAfter` has passed.
+        let anchor_elapsed = match state.next_anchor_expiry {
+            Some(ends) => now > ends,
+            None => true,
+        };
         if state.judged_against == current && !anchor_elapsed {
             return true;
         }
         let verifies = match (self.chain.split_first(), unix_time(now)) {
             (Some((leaf, intermediates)), Some(time)) => {
                 identity
-                    .client_chain_verifier()
-                    .verify_client_cert(leaf, intermediates, time)
+                    .verify_client_chain(leaf, intermediates, time)
                     .is_ok()
                     && PeerIdentity::from_validated_chain(leaf, intermediates).is_ok_and(|peer| {
                         identity
@@ -1007,5 +1016,110 @@ mod tests {
         );
         assert!(vouching.holds(&unchanged, anchor_end));
         assert!(!vouching.holds(&unchanged, anchor_end.plus(Duration::from_millis(1))));
+    }
+
+    fn at(secs: u64) -> rcgen::CertificateParams {
+        let mut params = rcgen::CertificateParams::default();
+        let epoch = rcgen::date_time_ymd(1970, 1, 1);
+        params.not_before = epoch
+            .checked_add(
+                Duration::from_secs(u64::try_from(NOW.as_secs()).unwrap().saturating_sub(60))
+                    .try_into()
+                    .unwrap(),
+            )
+            .unwrap();
+        params.not_after = epoch
+            .checked_add(Duration::from_secs(secs).try_into().unwrap())
+            .unwrap();
+        params
+    }
+
+    /// An authority whose own certificate ends at `ca_not_after`, with a
+    /// workload leaf that stays valid until `leaf_not_after`.
+    fn short_lived_authority(
+        ca_not_after: UnixMillis,
+        leaf_not_after: UnixMillis,
+    ) -> (String, String, String, Vec<CertificateDer<'static>>) {
+        use rcgen::{
+            BasicConstraints, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+            SanType,
+        };
+
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_params = at(u64::try_from(ca_not_after.as_secs()).unwrap());
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let bundle_pem = ca_cert.pem();
+
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut leaf_params = at(u64::try_from(leaf_not_after.as_secs()).unwrap());
+        leaf_params.is_ca = IsCa::ExplicitNoCa;
+        leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        leaf_params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ClientAuth,
+            ExtendedKeyUsagePurpose::ServerAuth,
+        ];
+        leaf_params.subject_alt_names = vec![SanType::URI(
+            "spiffe://dev.example/ns/test/sa/backend"
+                .try_into()
+                .unwrap(),
+        )];
+        let leaf = leaf_params
+            .signed_by(&leaf_key, &Issuer::from_params(&ca_params, &ca_key))
+            .unwrap();
+        let chain = vec![CertificateDer::from(leaf.der().to_vec())];
+        (leaf.pem(), leaf_key.serialize_pem(), bundle_pem, chain)
+    }
+
+    #[test]
+    fn an_expired_trust_anchor_stops_vouching_for_a_still_valid_leaf() {
+        let ca_end = NOW.plus(Duration::from_secs(30 * 60));
+        let leaf_end = NOW.plus(Duration::from_secs(2 * 60 * 60));
+        let (chain_pem, key_pem, bundle_pem, chain) = short_lived_authority(ca_end, leaf_end);
+        let id = WorkloadIdentity::from_pem(
+            chain_pem.as_bytes(),
+            key_pem.as_bytes(),
+            bundle_pem.as_bytes(),
+        )
+        .unwrap();
+        let vouching = Vouching::new(
+            chain,
+            *id.trust_bundle_digest(),
+            id.next_anchor_not_after(NOW),
+        );
+
+        assert!(vouching.holds(&id, NOW));
+        assert!(vouching.holds(&id, ca_end));
+        // The leaf is still valid. webpki would still accept the chain under
+        // the expired anchor; this check must not.
+        let after_anchor = ca_end.plus(Duration::from_secs(1));
+        assert!(after_anchor < leaf_end);
+        assert!(!vouching.holds(&id, after_anchor));
+        let (leaf, intermediates) = vouching.chain.split_first().unwrap();
+        assert!(
+            id.verify_client_chain(leaf, intermediates, unix_time(after_anchor).unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_still_valid_anchor_keeps_vouching_after_a_sibling_anchor_expires() {
+        let expired_end = NOW.plus(Duration::from_secs(30 * 60));
+        let live_end = NOW.plus(Duration::from_secs(3 * 60 * 60));
+        let leaf_end = NOW.plus(Duration::from_secs(2 * 60 * 60));
+        let (_, _, expired_bundle, _) = short_lived_authority(expired_end, leaf_end);
+        let (chain_pem, key_pem, live_bundle, chain) = short_lived_authority(live_end, leaf_end);
+        let bundle = format!("{expired_bundle}{live_bundle}");
+        let id =
+            WorkloadIdentity::from_pem(chain_pem.as_bytes(), key_pem.as_bytes(), bundle.as_bytes())
+                .unwrap();
+        let vouching = Vouching::new(
+            chain,
+            *id.trust_bundle_digest(),
+            id.next_anchor_not_after(NOW),
+        );
+        let after_expired = expired_end.plus(Duration::from_secs(1));
+        assert!(vouching.holds(&id, after_expired));
     }
 }

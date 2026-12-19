@@ -121,8 +121,11 @@ impl CachedObservation {
 /// - **Pending reads fail closed:** a snapshot with unresolved in-flight reads
 ///   resolves to [`TaintView::Unknown`].
 /// - **Bounded memory:** at most `capacity` (`<= MAX_CACHED_TREES`) entries
-///   are kept. Eviction prefers expired entries first, then untainted entries,
-///   and an evicted tree resolves to [`TaintView::Unknown`].
+///   are kept. Eviction prefers expired entries first, then untainted entries.
+///   A tainted entry is never evicted to make room: if every remaining entry
+///   is tainted, the new observation is not cached and that tree reads
+///   [`TaintView::Unknown`]. An evicted tree also resolves to
+///   [`TaintView::Unknown`].
 pub struct MonotonicTaintCache {
     max_age: Duration,
     capacity: usize,
@@ -239,15 +242,20 @@ impl MonotonicTaintCache {
             map.retain(|_, obs| !obs.is_expired_at(observed_at, max_age));
         }
         if map.len() >= self.capacity {
-            // Prefer evicting an untainted entry over a tainted entry so known
-            // taint stays pinned under cache pressure; any evicted entry fails
-            // closed to `TaintView::Unknown` on subsequent lookups.
+            // Never evict a tainted entry: dropping that floor would let a
+            // later clean snapshot for the same tree be accepted. If every
+            // remaining entry is tainted, leave the new tree uncached so it
+            // fails closed to `TaintView::Unknown`.
             let victim = map
                 .iter()
-                .min_by_key(|(_, obs)| (obs.is_tainted(), obs.observed_at))
+                .filter(|(_, obs)| !obs.is_tainted())
+                .min_by_key(|(_, obs)| obs.observed_at)
                 .map(|(k, _)| k.clone());
-            if let Some(victim) = victim {
-                map.remove(&victim);
+            match victim {
+                Some(victim) => {
+                    map.remove(&victim);
+                }
+                None => return Ok(()),
             }
         }
 
@@ -279,7 +287,9 @@ impl MonotonicTaintCache {
         let snapshot = authority.sink_snapshot(scope).await?;
         self.record(&snapshot, observed_at)
             .map_err(|_| Unavailable)?;
-        Ok(snapshot.view())
+        // `Snapshot::view` does not apply the cache freshness or clock checks.
+        // The cache view is the monotonic, fail-closed answer.
+        Ok(self.taint_view(&scope.tenant, &scope.tree, observed_at))
     }
 
     /// Removes the cached observation for `(tenant, tree)` so subsequent
@@ -540,6 +550,58 @@ mod tests {
         assert_eq!(
             cache.taint_view(&ns("alpha"), &txn(3), UnixMillis(3_000)),
             TaintView::Known(TaintFlags::CLEAN)
+        );
+    }
+
+    #[test]
+    fn a_stale_observation_is_known_on_the_snapshot_and_unknown_in_the_cache() {
+        let cache = MonotonicTaintCache::new(Duration::from_secs(10), 16).unwrap();
+        let snap = snapshot("alpha", 1, 1, TaintFlags::CLEAN, false);
+        cache.record(&snap, UnixMillis(1_000)).unwrap();
+        // `refresh_from_authority` must return this cache view, not
+        // `Snapshot::view`, which ignores freshness.
+        assert_eq!(snap.view(), TaintView::Known(TaintFlags::CLEAN));
+        assert_eq!(
+            cache.taint_view(&ns("alpha"), &txn(1), UnixMillis(12_000)),
+            TaintView::Unknown
+        );
+    }
+
+    #[test]
+    fn capacity_does_not_evict_a_tainted_entry() {
+        let cache = MonotonicTaintCache::new(Duration::from_secs(30), 1).unwrap();
+        let tainted = TaintFlags {
+            untrusted_content: true,
+            sensitive_data: false,
+        };
+        cache
+            .record(&snapshot("alpha", 1, 1, tainted, false), UnixMillis(1_000))
+            .unwrap();
+        cache
+            .record(
+                &snapshot("alpha", 2, 1, TaintFlags::CLEAN, false),
+                UnixMillis(2_000),
+            )
+            .unwrap();
+
+        assert_eq!(cache.len().unwrap(), 1);
+        assert_eq!(
+            cache.taint_view(&ns("alpha"), &txn(1), UnixMillis(2_000)),
+            TaintView::Known(tainted)
+        );
+        assert_eq!(
+            cache.taint_view(&ns("alpha"), &txn(2), UnixMillis(2_000)),
+            TaintView::Unknown
+        );
+        // The floor is still there, so a later clean snapshot cannot downgrade it.
+        assert_eq!(
+            cache
+                .record(
+                    &snapshot("alpha", 1, 2, TaintFlags::CLEAN, false),
+                    UnixMillis(3_000),
+                )
+                .unwrap_err(),
+            TaintCacheError::TaintDowngrade
         );
     }
 
