@@ -520,3 +520,87 @@ fn generate_master(session: &Session, master: DerivationMaster) -> Result<(), Pk
         .map_err(|_| Pkcs11Error::Token)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::{Pkcs11Error, check_module};
+
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A directory and a module in it that `check_module` accepts.
+    fn good() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        set_mode(dir.path(), 0o755);
+        let module = dir.path().join("module.so");
+        std::fs::write(&module, b"not a real module").unwrap();
+        set_mode(&module, 0o755);
+        (dir, module)
+    }
+
+    #[test]
+    fn a_closed_module_in_a_closed_directory_is_accepted_as_its_resolved_path() {
+        let (dir, module) = good();
+        let resolved = std::fs::canonicalize(&module).unwrap();
+        assert_eq!(check_module(&module).unwrap(), resolved);
+
+        // A link is followed once, and the target is what is returned, so
+        // that the loader gets the file that was checked.
+        let link = dir.path().join("link.so");
+        symlink(&module, &link).unwrap();
+        assert_eq!(check_module(&link).unwrap(), resolved);
+    }
+
+    #[test]
+    fn what_is_not_a_closed_regular_module_is_refused() {
+        let (dir, module) = good();
+        let refused = |path: &std::path::Path| {
+            assert!(
+                matches!(check_module(path), Err(Pkcs11Error::Module)),
+                "{path:?}"
+            );
+        };
+        refused(std::path::Path::new("relative/module.so"));
+        refused(&dir.path().join("missing.so"));
+        refused(dir.path());
+
+        for mode in [0o775, 0o757, 0o777, 0o722] {
+            set_mode(&module, mode);
+            refused(&module);
+        }
+        set_mode(&module, 0o755);
+        assert!(check_module(&module).is_ok());
+
+        // A module that nobody can write is no help if another account can
+        // put a different file in its place.
+        for mode in [0o775, 0o757, 0o777] {
+            set_mode(dir.path(), mode);
+            refused(&module);
+        }
+        set_mode(dir.path(), 0o755);
+        assert!(check_module(&module).is_ok());
+
+        // A link whose target is writable is judged by the target.
+        let link = dir.path().join("link.so");
+        symlink(&module, &link).unwrap();
+        set_mode(&module, 0o757);
+        refused(&link);
+    }
+
+    /// Run as root, which can give the file away; as an ordinary account the
+    /// refusal of a foreign owner cannot be set up and this checks nothing.
+    #[test]
+    fn a_module_owned_by_an_account_that_is_not_trusted_is_refused() {
+        let (dir, module) = good();
+        let foreign = std::os::unix::fs::chown(&module, Some(61_234), None).is_ok();
+        if foreign {
+            assert!(matches!(check_module(&module), Err(Pkcs11Error::Module)));
+            std::os::unix::fs::chown(&module, Some(0), None).unwrap();
+            std::os::unix::fs::chown(dir.path(), Some(61_234), None).unwrap();
+            assert!(matches!(check_module(&module), Err(Pkcs11Error::Module)));
+        }
+    }
+}

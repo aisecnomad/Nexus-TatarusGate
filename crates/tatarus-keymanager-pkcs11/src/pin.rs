@@ -68,3 +68,70 @@ pub fn read_pin_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, PinError> {
     }
     Ok(buf)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::{PinError, read_pin_file};
+
+    fn pin_file(contents: &[u8], mode: u32) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pin");
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_line_ending_is_stripped_and_nothing_else() {
+        for (contents, expected) in [
+            (&b"123456"[..], &b"123456"[..]),
+            (b"123456\n", b"123456"),
+            (b"123456\r\n", b"123456"),
+            (b"123 456\n", b"123 456"),
+            (b"12\r3456", b"12\r3456"),
+        ] {
+            let (_dir, path) = pin_file(contents, 0o600);
+            assert_eq!(read_pin_file(&path).unwrap().as_slice(), expected);
+        }
+        let longest = vec![b'7'; 255];
+        let (_dir, path) = pin_file(&[longest.as_slice(), b"\r\n"].concat(), 0o400);
+        assert_eq!(read_pin_file(&path).unwrap().as_slice(), longest.as_slice());
+    }
+
+    #[test]
+    fn an_empty_or_over_long_pin_is_refused() {
+        for contents in [&b""[..], b"\n", b"\r\n"] {
+            let (_dir, path) = pin_file(contents, 0o600);
+            assert!(matches!(read_pin_file(&path), Err(PinError::InvalidLength)));
+        }
+        for len in [256_usize, 257, 258, 4096] {
+            let (_dir, path) = pin_file(&vec![b'7'; len], 0o600);
+            assert!(
+                matches!(read_pin_file(&path), Err(PinError::InvalidLength)),
+                "{len}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_others_can_reach_a_link_or_a_directory_is_refused() {
+        for mode in [0o640, 0o604, 0o660, 0o644] {
+            let (_dir, path) = pin_file(b"123456", mode);
+            assert!(
+                matches!(read_pin_file(&path), Err(PinError::InsecurePermissions)),
+                "{mode:o}"
+            );
+        }
+        let (dir, path) = pin_file(b"123456", 0o600);
+        let link = dir.path().join("link");
+        symlink(&path, &link).unwrap();
+        assert!(matches!(read_pin_file(&link), Err(PinError::NotPlain)));
+        assert!(matches!(read_pin_file(dir.path()), Err(PinError::NotPlain)));
+        assert!(matches!(
+            read_pin_file(&dir.path().join("missing")),
+            Err(PinError::NotPlain)
+        ));
+    }
+}
