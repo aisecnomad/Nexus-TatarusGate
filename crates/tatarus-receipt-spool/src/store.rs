@@ -245,6 +245,7 @@ pub(crate) fn recover(
                     .map_err(|source| {
                         io_error("opening a segment to cut its tail")(source.into())
                     })?;
+                    require_private_file(&file)?;
                     file.set_len(segment.len)
                         .map_err(io_error("cutting a partly written frame"))?;
                     file.sync_all()
@@ -307,6 +308,23 @@ enum Scanned {
 /// Reads one segment and replays its entries over `before`, the chain at the
 /// end of the segment before it.
 ///
+/// What every open of an existing segment must establish about the file it
+/// got, on the descriptor and not on the path: it is a plain file with no
+/// other name, owned by this process's user, and closed to group and others.
+/// `O_NOFOLLOW` only stops a link at the last component; a hard link, a
+/// device or a file another user can write passes it. Checking the open file
+/// leaves no gap between the check and the use.
+fn require_private_file(file: &File) -> Result<fs::Metadata, SpoolError> {
+    let metadata = file.metadata().map_err(io_error("inspecting a segment"))?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(SpoolError::NotPlain);
+    }
+    if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & OTHERS_MASK != 0 {
+        return Err(SpoolError::InsecurePermissions);
+    }
+    Ok(metadata)
+}
+
 /// Only the end of the last segment may be cut, and only what a crash can
 /// leave there: a frame that runs past the end of the file, or a frame that
 /// does not open with nothing but zero bytes after it (a file system may show
@@ -330,13 +348,7 @@ fn scan_segment(
     )
     .map(File::from)
     .map_err(|source| io_error("opening a segment")(source.into()))?;
-    let metadata = file.metadata().map_err(io_error("inspecting a segment"))?;
-    if !metadata.is_file() || metadata.nlink() != 1 {
-        return Err(SpoolError::NotPlain);
-    }
-    if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & OTHERS_MASK != 0 {
-        return Err(SpoolError::InsecurePermissions);
-    }
+    let metadata = require_private_file(&file)?;
     // The writer rotates once active.len >= segment_bytes (<= MAX_SEGMENT_BYTES),
     // so a legitimate segment never exceeds MAX_SEGMENT_BYTES plus one sealed frame.
     let frame_overhead =
@@ -626,7 +638,7 @@ pub(crate) fn compact(
 
 /// Opens the last segment to append to it.
 pub(crate) fn reopen_for_append(segment: &Segment) -> Result<File, SpoolError> {
-    rustix::fs::open(
+    let file = rustix::fs::open(
         &segment.path,
         rustix::fs::OFlags::WRONLY
             | rustix::fs::OFlags::APPEND
@@ -636,7 +648,9 @@ pub(crate) fn reopen_for_append(segment: &Segment) -> Result<File, SpoolError> {
         rustix::fs::Mode::empty(),
     )
     .map(File::from)
-    .map_err(|source| io_error("opening the last segment")(source.into()))
+    .map_err(|source| io_error("opening the last segment")(source.into()))?;
+    require_private_file(&file)?;
+    Ok(file)
 }
 
 /// Removes a segment the ledger holds, and makes the removal durable before
@@ -670,6 +684,7 @@ impl SegmentReader {
         )
         .map(File::from)
         .map_err(|source| io_error("opening a segment to read")(source.into()))?;
+        require_private_file(&file)?;
         Ok(Self {
             file,
             first_index: segment.first_index,
@@ -735,5 +750,87 @@ impl SegmentReader {
         self.offset = frame_end;
         self.next_index = next_index;
         Ok(Some((index, entry)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::{Segment, SegmentReader, reopen_for_append, require_private_file};
+    use crate::SpoolError;
+    use tatarus_core::KeyId;
+
+    fn segment_at(path: &std::path::Path) -> Segment {
+        Segment {
+            first_index: 1,
+            signer: KeyId::parse("audit-key-1").unwrap(),
+            path: path.to_path_buf(),
+            len: 0,
+            last_index: 1,
+            end_receipts: 0,
+            end_checkpoints: 0,
+        }
+    }
+
+    fn private_file(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    /// Every open of an existing segment holds the file to what `scan_segment`
+    /// demands, because the file can change between the scan and the open.
+    #[test]
+    fn each_open_of_a_segment_checks_the_file_it_got() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private_file(dir.path(), "segment");
+        let segment = segment_at(&path);
+        assert!(reopen_for_append(&segment).is_ok());
+        assert!(SegmentReader::open(&segment).is_ok());
+
+        // A second name for the same inode is another way in to the file.
+        let alias = dir.path().join("alias");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(matches!(
+            reopen_for_append(&segment),
+            Err(SpoolError::NotPlain)
+        ));
+        assert!(matches!(
+            SegmentReader::open(&segment),
+            Err(SpoolError::NotPlain)
+        ));
+        std::fs::remove_file(&alias).unwrap();
+        assert!(reopen_for_append(&segment).is_ok());
+
+        // Group and other access are refused whatever the owner.
+        for mode in [0o640, 0o604, 0o660, 0o666, 0o644] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(
+                    reopen_for_append(&segment),
+                    Err(SpoolError::InsecurePermissions)
+                ),
+                "{mode:o}"
+            );
+            assert!(
+                matches!(
+                    SegmentReader::open(&segment),
+                    Err(SpoolError::InsecurePermissions)
+                ),
+                "{mode:o}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_directory_is_not_a_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::open(dir.path()).unwrap();
+        assert!(matches!(
+            require_private_file(&file),
+            Err(SpoolError::NotPlain)
+        ));
     }
 }
