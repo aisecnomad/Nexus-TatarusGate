@@ -17,7 +17,7 @@ Security-sensitive changes follow the process in [SECURITY.md](SECURITY.md). The
 The `main` branch is protected by a GitHub ruleset that requires:
 
 - Pull request before merge
-- Verified CI status check (single required check with 15 lanes)
+- Verified CI status check (the required aggregate of the Verified CI jobs)
 - CodeQL code scanning
 - Code quality checks
 - Review thread resolution
@@ -26,7 +26,7 @@ See [docs/governance/branch-protection.md](docs/governance/branch-protection.md)
 
 ## Code provenance
 
-Every dependency addition is a supply-chain decision reviewed against [docs/how-to/add-a-dependency.md](docs/how-to/add-a-dependency.md). The `deny.toml` policy enforces permissive-only licenses and denies yanked or unmaintained crates. SLSA Level 3 provenance is generated for release artifacts.
+Every dependency addition is a supply-chain decision reviewed against [docs/how-to/add-a-dependency.md](docs/how-to/add-a-dependency.md). The `deny.toml` policy enforces permissive-only licenses and denies yanked or unmaintained crates. SLSA provenance is generated for the source archive on a final version tag. No binary or image is published.
 
 ## Release process
 

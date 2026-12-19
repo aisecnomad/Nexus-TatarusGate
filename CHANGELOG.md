@@ -14,14 +14,14 @@ until the first stable release.
 - Community health files: CODE_OF_CONDUCT.md, GOVERNANCE.md, SUPPORT.md,
   pull request template, issue templates.
 
-## [Pre-Release 1a] - 2026-12-19
+## [Engineering checkpoint] - 2026-12-19
 
-Initial public checkpoint. The gateway enforces all eight decision gates in
-process and the Cedar policy engine evaluates the platform floor, team
-permits and approval holds for `tools/call` requests.
+Engineering checkpoint on `main`. Release 1a is not qualified: README and
+SECURITY.md record that none of its claims are shown on a deployment, and the
+`v0.1.0` tags are not that release.
 
 ### Added
-- 67-crate Rust workspace with layered architecture:
+- 70-crate Rust workspace with layered architecture:
   core, canon, crypto, policy, token, pep, trust, engine, extproc, envoy,
   sidecar.
 - Single crypto gateway (`tatarus-crypto`) backed by `aws-lc-rs`.
@@ -50,8 +50,8 @@ permits and approval holds for `tools/call` requests.
 - Discovery service with signed webhook and mTLS scanner auth
   (`tatarus-discovery`, `tatarus-governance`).
 - 4,600+ tests across all languages.
-- CI pipeline: 15 jobs covering fmt, clippy, test, deny, CodeQL, gitleaks,
-  zizmor, osv-scanner, SLSA provenance.
+- Verified CI: 17 jobs covering fmt, clippy, test, deny, gitleaks and zizmor.
+  CodeQL runs as its own workflow. There is no osv-scanner workflow.
 - JSON Schema definitions for DelegationToken, Receipt and PolicyRule.
 - Getting-started guide, architecture docs, security model, policy guide,
   ADR log, contributing guide, security policy.
@@ -61,7 +61,8 @@ permits and approval holds for `tools/call` requests.
 - Exact dependency version pins in `[workspace.dependencies]`.
 - Hash-pinned Python requirements.
 - SHA-pinned GitHub Actions with 7-day Dependabot quarantine.
-- OpenSSF Scorecard, SLSA Level 3 provenance.
+- OpenSSF Scorecard. SLSA provenance covers the source archive on a final
+  version tag. No binary or image is published.
 
 [Unreleased]: https://github.com/aisecnomad/Nexus-TatarusGate/compare/main...HEAD
-[Pre-Release 1a]: https://github.com/aisecnomad/Nexus-TatarusGate/commits/main
+[Engineering checkpoint]: https://github.com/aisecnomad/Nexus-TatarusGate/commits/main

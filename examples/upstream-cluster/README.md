@@ -1,8 +1,9 @@
 # Upstream cluster baseline
 
-Runs the pinned upstream [A2A Agent Gateway](https://github.com/google/A2A)
-executable on a disposable [kind](https://kind.sigs.k8s.io/) cluster to
-establish and verify the baseline behaviour that TatarusGate wraps.
+Runs the pinned upstream agentgateway executable on a disposable
+[kind](https://kind.sigs.k8s.io/) cluster to establish and verify the
+baseline behaviour that TatarusGate wraps. The workflow downloads
+agentgateway v1.8.1. This example does not configure SPIRE.
 
 ## Prerequisites
 
@@ -50,9 +51,9 @@ bash run.sh /path/to/kind /path/to/agentgateway /path/to/otelcol.tar.gz /path/to
 
 ## Cleanup
 
-The script creates a cluster named `tatarus-upstream-<random>` and tears it
+The script creates a cluster named `tatarus-baseline-<random>` and tears it
 down on completion. If interrupted:
 
 ```bash
-kind delete cluster --name tatarus-upstream-<suffix>
+kind delete cluster --name tatarus-baseline-<suffix>
 ```
