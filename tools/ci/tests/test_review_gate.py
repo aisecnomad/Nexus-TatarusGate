@@ -121,6 +121,63 @@ class TestWeakeningsAreFindings(unittest.TestCase):
                 )
         self.assertEqual(check(live, EXPECTED), [])
 
+    def test_more_approving_reviews_than_the_baseline_is_still_compliant(self):
+        live = live_export()
+        self.pull_request_rule(live)["parameters"]["required_approving_review_count"] = 2
+        self.assertEqual(check(live, EXPECTED), [])
+
+    def test_code_owner_review_turned_on_is_still_compliant(self):
+        live = live_export()
+        self.pull_request_rule(live)["parameters"]["require_code_owner_review"] = True
+        self.assertEqual(check(live, EXPECTED), [])
+
+    def test_fewer_merge_methods_is_still_compliant(self):
+        live = live_export()
+        self.pull_request_rule(live)["parameters"]["allowed_merge_methods"] = ["squash"]
+        self.assertEqual(check(live, EXPECTED), [])
+
+    def test_no_merge_method_is_a_finding(self):
+        live = live_export()
+        self.pull_request_rule(live)["parameters"]["allowed_merge_methods"] = []
+        problems = check(live, EXPECTED)
+        self.assertTrue(any("allowed_merge_methods" in p for p in problems), problems)
+
+    def test_a_boolean_approval_count_is_a_finding(self):
+        live = live_export()
+        self.pull_request_rule(live)["parameters"]["required_approving_review_count"] = True
+        problems = check(live, EXPECTED)
+        self.assertTrue(any("required_approving_review_count" in p for p in problems), problems)
+
+    def code_scanning_tool(self, live):
+        rule = next(r for r in live["rules"] if r["type"] == "code_scanning")
+        return rule["parameters"]["code_scanning_tools"][0]
+
+    def test_stricter_code_scanning_threshold_is_still_compliant(self):
+        live = live_export()
+        tool = self.code_scanning_tool(live)
+        tool["security_alerts_threshold"] = "all"
+        tool["alerts_threshold"] = "errors_and_warnings"
+        self.assertEqual(check(live, EXPECTED), [])
+
+    def test_looser_code_scanning_threshold_is_a_finding(self):
+        live = live_export()
+        self.code_scanning_tool(live)["security_alerts_threshold"] = "critical"
+        problems = check(live, EXPECTED)
+        self.assertTrue(any("code_scanning" in p for p in problems), problems)
+
+    def test_unknown_code_scanning_threshold_is_a_finding(self):
+        live = live_export()
+        self.code_scanning_tool(live)["alerts_threshold"] = "sometimes"
+        problems = check(live, EXPECTED)
+        self.assertTrue(any("code_scanning" in p for p in problems), problems)
+
+    def test_missing_code_scanning_tool_is_a_finding(self):
+        live = live_export()
+        rule = next(r for r in live["rules"] if r["type"] == "code_scanning")
+        rule["parameters"]["code_scanning_tools"] = []
+        problems = check(live, EXPECTED)
+        self.assertTrue(any("code_scanning" in p for p in problems), problems)
+
     def test_inactive_enforcement_is_a_finding(self):
         problems = self.mutate(["enforcement"], "evaluate")
         self.assertTrue(any("enforcement" in p for p in problems), problems)

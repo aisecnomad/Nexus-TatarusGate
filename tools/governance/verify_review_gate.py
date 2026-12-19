@@ -23,7 +23,8 @@ import sys
 from pathlib import Path
 
 # The pull-request rule parameters the gate depends on. Each expected value is
-# the strongest the baseline asks for; a live value weaker than it is a finding.
+# the least the baseline asks for; a live value weaker than it is a finding,
+# and a stricter one is not (see _at_least).
 PR_PARAMETERS = (
     "required_approving_review_count",
     "dismiss_stale_reviews_on_push",
@@ -33,6 +34,55 @@ PR_PARAMETERS = (
     "require_extra_approval_for_unattributed_changes",
     "allowed_merge_methods",
 )
+
+
+# Parameters where True is the stricter setting; False in the baseline asks
+# for nothing, so either live value meets it.
+STRICT_WHEN_TRUE = frozenset(
+    {
+        "dismiss_stale_reviews_on_push",
+        "require_code_owner_review",
+        "require_last_push_approval",
+        "required_review_thread_resolution",
+        "require_extra_approval_for_unattributed_changes",
+        "strict_required_status_checks_policy",
+    }
+)
+
+# Code-scanning thresholds from least to most strict: a later value blocks a
+# merge on more alerts. An unknown value ranks below all of them, so it is a
+# finding rather than a pass.
+THRESHOLDS = {
+    "security_alerts_threshold": ("none", "critical", "high_or_higher", "medium_or_higher", "all"),
+    "alerts_threshold": ("none", "errors", "errors_and_warnings", "all"),
+}
+
+
+def _rank(order, value):
+    return order.index(value) if value in order else -1
+
+
+def _at_least(name, live_value, expected_value):
+    """Whether ``live_value`` enforces at least what ``expected_value`` asks.
+
+    A stricter live setting is compliant: more required approvals, a flag
+    the baseline leaves off turned on, or fewer allowed merge methods. Only a
+    weaker one is a finding.
+    """
+    if name == "required_approving_review_count":
+        return (
+            isinstance(live_value, int)
+            and not isinstance(live_value, bool)
+            and isinstance(expected_value, int)
+            and live_value >= expected_value
+        )
+    if name in STRICT_WHEN_TRUE:
+        return live_value is True or expected_value is not True
+    if name == "allowed_merge_methods":
+        # Fewer methods is stricter, but none at all would block every merge.
+        live_methods = set(live_value or [])
+        return bool(live_methods) and live_methods <= set(expected_value or [])
+    return live_value == expected_value
 
 
 def _index_rules(rules):
@@ -78,13 +128,7 @@ def check(live: dict, expected: dict) -> list[str]:
                     continue
                 expected_value = expected_params[name]
                 live_value = live_params.get(name)
-                if name == "allowed_merge_methods":
-                    if set(live_value or []) != set(expected_value or []):
-                        problems.append(
-                            "pull_request.%s: expected %r, live is %r"
-                            % (name, expected_value, live_value)
-                        )
-                elif live_value != expected_value:
+                if not _at_least(name, live_value, expected_value):
                     problems.append(
                         "pull_request.%s: expected %r, live is %r"
                         % (name, expected_value, live_value)
@@ -104,25 +148,26 @@ def check(live: dict, expected: dict) -> list[str]:
                     % (sorted(expected_checks), sorted(live_checks))
                 )
             for flag in ("strict_required_status_checks_policy",):
-                if live_params.get(flag) != expected_params.get(flag):
+                if not _at_least(flag, live_params.get(flag), expected_params.get(flag)):
                     problems.append(
                         "required_status_checks.%s: expected %r, live is %r"
                         % (flag, expected_params.get(flag), live_params.get(flag))
                     )
         elif rule_type == "code_scanning":
-            expected_tools = {
-                (t["tool"], t["security_alerts_threshold"], t["alerts_threshold"])
-                for t in expected_params.get("code_scanning_tools", [])
-            }
             live_tools = {
-                (t["tool"], t["security_alerts_threshold"], t["alerts_threshold"])
-                for t in live_params.get("code_scanning_tools", [])
+                t.get("tool"): t for t in live_params.get("code_scanning_tools", [])
             }
-            if not expected_tools <= live_tools:
-                problems.append(
-                    "code_scanning: expected %r, live has %r"
-                    % (sorted(expected_tools), sorted(live_tools))
+            for tool in expected_params.get("code_scanning_tools", []):
+                found = live_tools.get(tool.get("tool"))
+                weaker = found is None or any(
+                    _rank(THRESHOLDS[key], found.get(key)) < _rank(THRESHOLDS[key], tool.get(key))
+                    for key in THRESHOLDS
                 )
+                if weaker:
+                    problems.append(
+                        "code_scanning: expected %r at least as strict as %r, live has %r"
+                        % (tool.get("tool"), tool, found)
+                    )
         else:
             for name, expected_value in expected_params.items():
                 if live_params.get(name) != expected_value:
