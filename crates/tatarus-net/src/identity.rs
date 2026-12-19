@@ -731,6 +731,14 @@ impl ExpiryReports {
             .ok()?;
         Some(self.refused.swap(0, Ordering::Relaxed))
     }
+
+    /// Clears the counter and rate-limit deadline after a valid identity is
+    /// installed so prior-episode refusals are neither lost nor rolled into a
+    /// future expiry episode.
+    fn drain_on_renewal(&self) -> u64 {
+        self.next_report.store(0, Ordering::Relaxed);
+        self.refused.swap(0, Ordering::Relaxed)
+    }
 }
 
 impl IdentitySource {
@@ -970,6 +978,13 @@ impl IdentitySource {
             self.current.send_replace(identity);
         } else {
             self.current.send_replace(identity);
+        }
+        let prior_refusals = self.expiry_reports.drain_on_renewal();
+        if prior_refusals > 0 {
+            tracing::info!(
+                refusals = prior_refusals,
+                "workload identity renewed after expired-certificate refusals"
+            );
         }
         Ok(())
     }
@@ -1349,6 +1364,11 @@ mod tests {
         // A due time that cannot be moved further still reports and counts.
         assert_eq!(reports.note_at(u64::MAX), Some(2));
         assert_eq!(reports.note_at(u64::MAX), Some(1));
+        assert_eq!(reports.note_at(u64::MAX - 1), None);
+        assert_eq!(reports.drain_on_renewal(), 1);
+        assert_eq!(reports.drain_on_renewal(), 0);
+        // After renewal, the next expiry episode reports immediately again.
+        assert_eq!(reports.note_at(0), Some(1));
     }
 
     #[test]

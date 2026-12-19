@@ -437,7 +437,17 @@ impl<'a> Prepared<'a> {
 
         let action = match input.action {
             PolicyAction::ToolsCall => schema.tools_call().clone(),
-            PolicyAction::ToolsList => schema.tools_list().clone(),
+            PolicyAction::ToolsList => {
+                // `ListContext` marks every tool argument optional solely
+                // because `tools/list` carries none. Reject non-empty
+                // `input` or `arg_zones` here so optional-member rules checked
+                // against `CallContext` can never be dodged on `tools/list`.
+                let empty = |value: &Value| matches!(value, Value::Object(map) if map.is_empty());
+                if !empty(&input.context.input) || !empty(&input.context.arg_zones) {
+                    return Err(DenialDetail::RequestInvalid(RequestFault::Schema));
+                }
+                schema.tools_list().clone()
+            }
         };
 
         // Checked and filled before Cedar sees them: see `effective_zones`.

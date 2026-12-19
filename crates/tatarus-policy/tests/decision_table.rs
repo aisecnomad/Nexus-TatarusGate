@@ -114,6 +114,29 @@ fn a_permit_for_tools_call_does_not_permit_tools_list() {
 }
 
 #[test]
+fn a_tools_list_request_with_arguments_is_refused() {
+    let listing = r#"
+        @id("list-all")
+        permit (principal, action == Tatarus::Action::"tools/list", resource);
+    "#;
+    let store = finance_store(listing);
+    let mut with_input = input();
+    with_input.action = PolicyAction::ToolsList;
+    with_input.context.input = serde_json::json!({ "amount_usd": 1 });
+    assert_eq!(
+        expect_deny(evaluate(&store, &with_input)).detail(),
+        &DenialDetail::RequestInvalid(tatarus_policy::RequestFault::Schema)
+    );
+    let mut with_zone = input();
+    with_zone.action = PolicyAction::ToolsList;
+    with_zone.context.arg_zones = serde_json::json!({ "amount_usd": 1 });
+    assert_eq!(
+        expect_deny(evaluate(&store, &with_zone)).detail(),
+        &DenialDetail::RequestInvalid(tatarus_policy::RequestFault::Schema)
+    );
+}
+
+#[test]
 fn a_permit_and_a_plain_forbid_is_a_deny_that_names_the_forbid() {
     let team = format!("{PERMIT_REFUNDS}{FORBID_EVALUATION_KEYS}");
     let mut call = input();

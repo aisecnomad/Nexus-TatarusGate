@@ -232,6 +232,10 @@ struct Inner {
     text: String,
     validator: Validator,
     declared: Declared,
+    /// `ListContext`, when the schema declares one. Kept apart from
+    /// `declared` so a `tools/call` policy is still checked against the
+    /// call shape, where those arguments are required.
+    list_context: Option<Declared>,
     agent_type: EntityTypeName,
     tool_type: EntityTypeName,
     tools_call: EntityUid,
@@ -307,6 +311,15 @@ impl PolicySchema {
             .to_json_value()
             .map_err(|e| SchemaError::Parse(sanitize(&e.to_string())))?;
         let base = base_document()?;
+        // `fold_list_context` removes `ListContext` so the rest can be
+        // compared with the base schema. Keep the list shape: on
+        // `tools/list` every argument is optional, and a whole-value
+        // comparison that is safe on `tools/call` can be dodged there.
+        let list_shape = document
+            .get(CEDAR_NAMESPACE)
+            .and_then(|namespace| namespace.get("commonTypes"))
+            .and_then(|common| common.get(LIST_CONTEXT_TYPE))
+            .cloned();
         // The one declaration that the base schema lacks and a schema may
         // have: it is checked here and taken out, so that what remains is
         // compared with the base schema as a whole.
@@ -345,6 +358,20 @@ impl PolicySchema {
         // that check has passed, so that a schema of the wrong shape is still
         // refused for the reason that says so.
         let declared = Declared::of(&document);
+        let list_declared = match &list_shape {
+            Some(shape) => {
+                let common = document
+                    .get(CEDAR_NAMESPACE)
+                    .and_then(|namespace| namespace.get("commonTypes"))
+                    .and_then(Value::as_object)
+                    .ok_or(SchemaError::Internal("common types"))?;
+                Some(
+                    Declared::of_type(shape, common, 0)
+                        .ok_or(SchemaError::Internal("list context"))?,
+                )
+            }
+            None => None,
+        };
         check_shape(document, base)?;
         let declared = declared.ok_or(SchemaError::Internal("declared names"))?;
 
@@ -353,6 +380,7 @@ impl PolicySchema {
                 text: text.to_owned(),
                 validator,
                 declared,
+                list_context: list_declared,
                 agent_type: EntityTypeName::from_str(AGENT_TYPE)
                     .map_err(|_| SchemaError::Internal("agent type name"))?,
                 tool_type: EntityTypeName::from_str(TOOL_TYPE)
@@ -403,11 +431,24 @@ impl PolicySchema {
     /// reads which attributes are there without a `has` test. A path that the
     /// schema does not declare holds nothing.
     ///
-    /// The types are those of a `tools/call` request. A `tools/list` request
-    /// carries no arguments, so there is nothing to leave out of one, although
-    /// its context type declares every argument optional.
+    /// The types are those of a `tools/call` request. A policy that can
+    /// also run on `tools/list` is checked with
+    /// [`Self::holds_an_optional_attribute_on_list`].
     pub(crate) fn holds_an_optional_attribute(&self, path: &[String]) -> bool {
         self.inner.declared.holds_an_optional_attribute(path)
+    }
+
+    /// Whether a path can be left out on a `tools/list` request. `ListContext`
+    /// makes every argument optional. Without that type, `tools/list` uses
+    /// `CallContext` and this matches [`Self::holds_an_optional_attribute`].
+    pub(crate) fn holds_an_optional_attribute_on_list(&self, path: &[String]) -> bool {
+        if let (Some(list), Some((head, rest))) =
+            (self.inner.list_context.as_ref(), path.split_first())
+            && head == "context"
+        {
+            return list.at(rest).is_some_and(|node| node.optional_inside);
+        }
+        self.holds_an_optional_attribute(path)
     }
 
     pub(crate) fn agent_type(&self) -> &EntityTypeName {

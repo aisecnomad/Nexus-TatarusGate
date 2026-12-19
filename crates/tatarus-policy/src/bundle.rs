@@ -1276,6 +1276,37 @@ fn approval_clause(rule: &RuleId) -> Value {
     })
 }
 
+/// Whether this policy can run on a `tools/list` request. An action scope of
+/// `tools/call` alone cannot. Anything else, including an unconstrained
+/// action, can, and is checked against `ListContext` as well.
+fn may_apply_to_tools_list(json: &Value) -> bool {
+    let Some(action) = json.get("action") else {
+        return true;
+    };
+    match action.get("op").and_then(Value::as_str) {
+        Some("==") => {
+            action
+                .get("entity")
+                .and_then(|entity| entity.get("id"))
+                .and_then(Value::as_str)
+                != Some(crate::schema::ACTION_TOOLS_CALL)
+        }
+        Some("in") => {
+            let ids = action
+                .get("entities")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .chain(action.get("entity"));
+            ids.filter_map(|entity| entity.get("id").and_then(Value::as_str))
+                .any(|id| id == crate::schema::ACTION_TOOLS_LIST)
+                || action.get("entities").is_none() && action.get("entity").is_none()
+        }
+        Some("All") | Some("all") | None => true,
+        Some(_) => true,
+    }
+}
+
 /// Checks the rules that depend on a policy's structure and not on its
 /// annotations alone.
 ///
@@ -1365,7 +1396,9 @@ fn inspect_structure(
     // carries, and no `has` test says so. The checks below follow `has` tests
     // and take every other condition as one that a missing attribute does not
     // change. This is what makes that true.
-    for path in conditions.whole_values_with_an_optional_attribute(schema) {
+    for path in
+        conditions.whole_values_with_an_optional_attribute(schema, may_apply_to_tools_list(&json))
+    {
         kinds.push(FindingKind::WholeValueWithOptionalAttribute(sanitize(
             &path.join("."),
         )));
