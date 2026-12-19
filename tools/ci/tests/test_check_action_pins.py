@@ -598,12 +598,14 @@ class CheckActionPins(unittest.TestCase):
                 self.assertTrue(any(expected_substr in e for e in errors), errors)
 
     def test_read_all_permissions_rejected(self):
-        wf = write_workflow(
-            self.root,
-            "permissions: read-all\njobs:\n  a:\n    steps:\n      - run: echo ok\n",
-        )
-        errors, _ = cap.check_file(wf, root=self.root)
-        self.assertTrue(any("read-all" in e for e in errors), errors)
+        for case, body in (
+            ("top_level", "permissions: read-all\njobs:\n  a:\n    steps:\n      - run: echo ok\n"),
+            ("job_level", "permissions: {}\njobs:\n  a:\n    permissions: read-all\n    steps:\n      - run: echo ok\n"),
+        ):
+            with self.subTest(case=case):
+                wf = write_workflow(self.root, body)
+                errors, _ = cap.check_file(wf, root=self.root)
+                self.assertTrue(any("read-all" in e for e in errors), errors)
 
 
 if __name__ == "__main__":
