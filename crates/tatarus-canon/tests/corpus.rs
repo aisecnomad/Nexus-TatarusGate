@@ -1,8 +1,9 @@
 //! Replay the shared JCS corpus (`contracts/jcs/corpus`) against this
 //! crate. Every implementation runs the same corpus; see
-//! `contracts/jcs/corpus/README.md`. The count assertion is the
-//! anti-silent-skip guard: this harness must execute exactly the cases
-//! whose `applies` list names `rust`.
+//! `contracts/jcs/corpus/README.md`. The count assertions are the
+//! anti-silent-skip guard: the generator writes, in `corpus.counts.json`,
+//! how many cases each implementation is to accept and to refuse, and
+//! this harness must have taken exactly that many down each branch.
 //!
 //! The corpus lines are read with this crate's own strict parser, so the
 //! harness needs no extra dependency. Canonical-byte digests (`sha256`)
@@ -26,6 +27,10 @@ use std::path::PathBuf;
 use tatarus_canon::{Limits, ParseError, Value, parse, to_canonical_bytes};
 
 const TAG: &str = "rust";
+
+/// The corpus is append-only, so it never has fewer cases than it had
+/// when this floor was last raised.
+const MIN_CASES: i64 = 760;
 
 fn b64_decode(text: &str) -> Vec<u8> {
     fn val(c: u8) -> u32 {
@@ -94,12 +99,28 @@ fn error_class(err: &ParseError) -> &'static str {
     }
 }
 
+/// How many cases the generator says this implementation accepts and
+/// refuses, from `corpus.counts.json`.
+fn expected_counts(corpus: &std::path::Path) -> (i64, i64) {
+    let text = fs::read(corpus.join("corpus.counts.json")).unwrap();
+    let counts = parse(&text, &Limits::DEFAULT).unwrap();
+    let mine = field(&counts, "implementations")
+        .and_then(|all| field(all, TAG))
+        .unwrap();
+    let count = |name: &str| field(mine, name).and_then(Value::as_i64).unwrap();
+    assert_eq!(
+        count("cases"),
+        count("accept") + count("refuse"),
+        "corpus.counts.json does not add up for {TAG}"
+    );
+    (count("accept"), count("refuse"))
+}
+
 #[test]
 fn shared_corpus() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts/jcs/corpus/corpus.ndjson");
-    let text = fs::read_to_string(&path).unwrap();
-    let (mut ran, mut mine) = (0usize, 0usize);
+    let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts/jcs/corpus");
+    let text = fs::read_to_string(corpus.join("corpus.ndjson")).unwrap();
+    let (mut accepted, mut refused) = (0i64, 0i64);
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let case = parse(line.as_bytes(), &Limits::DEFAULT).unwrap();
         let applies = field(&case, "applies")
@@ -110,8 +131,6 @@ fn shared_corpus() {
         if !applies {
             continue;
         }
-        mine += 1;
-        ran += 1;
         let id = text_field(&case, "id").unwrap().to_owned();
         let raw = match field(&case, "input_repeat") {
             Some(spec) => expand(spec),
@@ -140,6 +159,7 @@ fn shared_corpus() {
                     got,
                     "{id}: canonical form is not a fixed point"
                 );
+                accepted += 1;
             }
             Err(err) => {
                 assert_eq!(verdict, "refuse", "{id}: refused ({err}), want accept");
@@ -151,9 +171,18 @@ fn shared_corpus() {
                     cls == want || (want == "lone-surrogate" && cls == "syntax"),
                     "{id}: error class {cls} ({err}), want {want}"
                 );
+                refused += 1;
             }
         }
     }
-    assert!(mine >= 500, "corpus shrank or applies tags broke: {mine}");
-    assert_eq!(ran, mine);
+    assert!(
+        accepted + refused >= MIN_CASES,
+        "corpus shrank or applies tags broke: {} cases",
+        accepted + refused
+    );
+    assert_eq!(
+        (accepted, refused),
+        expected_counts(&corpus),
+        "cases accepted and refused differ from corpus.counts.json"
+    );
 }
