@@ -82,6 +82,13 @@ class Resolution(unittest.TestCase):
         self.assertTrue(problems("| a | Pinned by `not_a_test`. |\n"))
         self.assertTrue(problems("| a | Pinned by `notATest`. |\n"))
 
+    def test_a_markdown_stem_is_not_a_module(self):
+        root = make_repo("| a | Pinned by `README::plain_test`. |\n")
+        (root / "README.md").write_text("not a module\n")
+        found = known_limits.check(root)
+        self.assertEqual(len(found), 1)
+        self.assertIn("`README`", found[0])
+
     def test_a_missing_qualifier_is_reported(self):
         found = problems("| a | Pinned by `vanished::plain_test`. |\n")
         self.assertEqual(len(found), 1)
@@ -120,6 +127,22 @@ class Segmentation(unittest.TestCase):
 
     def test_prose_without_a_citation_phrase_yields_nothing(self):
         self.assertEqual(self.tokens("Uses `some_code` and `other_code`."), [])
+
+    def test_a_table_row_cites_a_test_named_without_pinned_by(self):
+        self.assertEqual(
+            self.tokens("| S2 | The mTLS test `session_worker::plain_test` covers the endpoint. |"),
+            ["session_worker::plain_test"],
+        )
+        self.assertEqual(
+            self.tokens("| EG4 | tested on scripted streams (`a_request_with_trailers_is_refused`). |"),
+            ["a_request_with_trailers_is_refused"],
+        )
+
+    def test_a_table_row_does_not_cite_a_function_or_a_crate_path(self):
+        self.assertEqual(
+            self.tokens("| W3 | `WalStore::append` and `tatarus_token::verify` and `state_dir`. |"),
+            [],
+        )
 
 
 class ImplicitCitations(unittest.TestCase):
