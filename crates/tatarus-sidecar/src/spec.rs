@@ -639,8 +639,10 @@ mod tests {
         for domain in ["LocalHost", "LOCALHOST", "localhost.", "svc.localhost.."] {
             let text = MINIMAL.replace(
                 "\"rules\": [{\"domain\": \"api.example.com\", \"port\": 443}]",
-                format!("\"rules\": [{{\"domain\": \"{domain}\", \"port\": 15001, \"internal\": true}}]")
-                    .as_str(),
+                format!(
+                    "\"rules\": [{{\"domain\": \"{domain}\", \"port\": 15001, \"internal\": true}}]"
+                )
+                .as_str(),
             );
             assert!(
                 matches!(
