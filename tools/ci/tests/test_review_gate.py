@@ -24,6 +24,9 @@ EXPECTED = json.loads(
 )
 
 
+PULL_REQUEST = next(i for i, r in enumerate(EXPECTED["rules"]) if r["type"] == "pull_request")
+
+
 def live_export():
     """A plausible live export that enforces the baseline: the API adds
     top-level fields and omits null rule parameters, none of which may count
@@ -75,19 +78,19 @@ class TestWeakeningsAreFindings(unittest.TestCase):
 
     def test_last_push_approval_off_is_a_finding(self):
         problems = self.mutate(
-            ["rules", 2, "parameters", "require_last_push_approval"], False
+            ["rules", PULL_REQUEST, "parameters", "require_last_push_approval"], False
         )
         self.assertTrue(any("require_last_push_approval" in p for p in problems), problems)
 
     def test_thread_resolution_off_is_a_finding(self):
         problems = self.mutate(
-            ["rules", 2, "parameters", "required_review_thread_resolution"], False
+            ["rules", PULL_REQUEST, "parameters", "required_review_thread_resolution"], False
         )
         self.assertTrue(any("required_review_thread_resolution" in p for p in problems), problems)
 
     def test_extra_push_method_is_a_finding(self):
         problems = self.mutate(
-            ["rules", 2, "parameters", "allowed_merge_methods"],
+            ["rules", PULL_REQUEST, "parameters", "allowed_merge_methods"],
             ["merge", "squash", "rebase", "fast_forward"],
         )
         self.assertTrue(any("allowed_merge_methods" in p for p in problems), problems)

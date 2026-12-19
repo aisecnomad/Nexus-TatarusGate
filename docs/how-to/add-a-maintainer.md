@@ -25,6 +25,8 @@ refuses to run in that state.
 - Announce the change ahead of time in the coordination ledger (issue
   [#1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1)) so there is a record before any
   settings change.
+- The staging-repository rehearsal that [branch protection](../governance/branch-protection.md#enabling-independent-review)
+  step 2 describes has passed, with its results kept.
 
 ## Procedure
 
@@ -38,16 +40,21 @@ From a clean checkout of `main`:
      --jq '{enforcement, bypass_actors, rules: [.rules[].type]}'
    ```
 
-2. **Apply the baseline.** The script exports the current ruleset to a
-   timestamped snapshot first — keep that file; it is the rollback path.
+2. **Turn on the gate.** The script exports the current ruleset to a
+   snapshot first — keep that file; it is the rollback path.
 
    ```bash
    tools/governance/apply-review-gate.sh
    ```
 
-   The script applies `docs/governance/recommended-ruleset.json` over the API
-   and immediately re-reads the live ruleset, failing unless every control in
-   the baseline is enforced.
+   Following [branch protection](../governance/branch-protection.md#enabling-independent-review),
+   the script does not replace the live ruleset with the committed file. It
+   raises only the two review settings on the live export (one approving
+   review, approval of the most recent push), never lowering a stronger
+   setting, writes that back, and immediately re-reads the live ruleset. It
+   fails unless the fresh export enforces every control in
+   `docs/governance/recommended-ruleset.json` and passes
+   `tools/ci/check_main_ruleset.py`, the checker that page prescribes.
 
 3. **Spot-check in the UI.** `Settings → Rules → Rulesets → main` should show
    one approving review, stale-review dismissal, last-push approval, thread
@@ -62,8 +69,12 @@ From a clean checkout of `main`:
 
 - Update the snapshot in [branch-protection.md](../governance/branch-protection.md) — the
   settings table and the sentence recording that zero reviews were required.
-  `tools/ci/tests/test_governance.py` checks that page against the workflows,
-  so read its failure output if the edit drifts.
+  That page is prose, kept by hand; what CI checks is
+  `docs/governance/recommended-ruleset.json`, through `tools/ci/check_main_ruleset.py`
+  in `tools/ci/tests/test_governance.py`, and the gate tools, through
+  `tools/ci/tests/test_review_gate.py`.
+- Update [external-audit.md](../governance/external-audit.md): row M2 and the
+  "Independent-review gate" register row record this step.
 - Update [SECURITY.md](../../SECURITY.md): the two deferred `main` review settings are no
   longer deferred. The other publication gates (second builder, two-maintainer
   publishing identity, keyless Sigstore signatures, signed CycloneDX SBOM,
@@ -81,6 +92,8 @@ compromised), restore the pre-change ruleset and then re-do the access review:
 tools/governance/apply-review-gate.sh --restore /tmp/tatarusgate-ruleset-backup.XXXXXXXX.json
 ```
 
-Record the rollback in the coordination ledger with the reason; a silent
+The restore sends the snapshot's settings back without the read-only fields
+the API adds to an export, which a write does not accept. Record the rollback
+in the coordination ledger with the reason; a silent
 return to zero-approval merging is exactly the state this procedure exists to
 end.
