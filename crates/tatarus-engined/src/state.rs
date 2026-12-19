@@ -498,7 +498,6 @@ impl FileEgressState {
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(prev) = guard.as_ref()
             && prev.heartbeat == snapshot.heartbeat
-            && !prev.unverified_at_load
         {
             // A same-heartbeat reload (timer tick, SIGHUP, or tree update) must
             // never reset monotonic elapsed age or extend future_lead after a
@@ -1235,5 +1234,12 @@ mod tests {
         // Stepping wall clock backward past `heartbeat - 501 ms` fails closed to Unverified.
         wall.store(heartbeat_ms().saturating_sub(501), Ordering::Relaxed);
         assert_eq!(state.freshness(), Freshness::Unverified);
+
+        // Reloading during the backward wall-clock excursion and then stepping forward
+        // to `heartbeat + 100 ms` must NOT clear the monotonic aging floor back to Fresh.
+        assert_eq!(state.reload().unwrap().freshness, Freshness::Unverified);
+        wall.store(heartbeat_ms().saturating_add(100), Ordering::Relaxed);
+        assert_eq!(state.reload().unwrap().freshness, Freshness::Restricted);
+        assert_eq!(state.freshness(), Freshness::Restricted);
     }
 }

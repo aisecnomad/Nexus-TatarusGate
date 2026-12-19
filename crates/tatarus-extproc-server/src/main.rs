@@ -766,24 +766,26 @@ where
                     if let Some(client) = &key_client {
                         let mut trust = inputs.reload_trust_policy_staged(clock.now())?;
                         deployment.check_trust(&trust)?;
-                        let version = trust.registry.version();
+                        let next_registry = trust.registry.clone();
+                        let version = next_registry.version();
                         let next_roots = trust.roots.clone();
-                        match fetch_working_certificates(
-                            client,
-                            &trust.roots,
-                            &token_service,
-                            clock.as_ref(),
-                        )
-                        .await
-                        {
-                            Ok(certificates) => {
-                                trust.working_certificates = certificates;
-                                inputs.commit_registry(&trust.registry)?;
+                        let deadline = tokio::time::Instant::now()
+                            .checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
+                            .context("working-certificate refresh deadline")?;
+                        match client.keys(deadline).await {
+                            Ok(response) => {
+                                trust.working_certificates = verified_working_certificates(
+                                    response.certificates,
+                                    &trust.roots,
+                                    &token_service,
+                                    clock.now(),
+                                )?;
                                 deployment.replace_trust(trust)?;
+                                inputs.commit_registry(&next_registry)?;
                             }
                             Err(error) => {
-                                inputs.commit_registry(&trust.registry)?;
                                 let _ = deployment.replace_trust_retaining_verified_keys(trust)?;
+                                inputs.commit_registry(&next_registry)?;
                                 eprintln!(
                                     "tatarus-extproc-server: live key refresh failed during \
                                      SIGHUP ({error:#}); installed Registry version {version} \
@@ -797,10 +799,11 @@ where
                     } else {
                         let trust = inputs.reload_trust_staged(clock.now())?;
                         deployment.check_trust(&trust)?;
-                        inputs.commit_registry(&trust.registry)?;
-                        let version = trust.registry.version();
+                        let next_registry = trust.registry.clone();
+                        let version = next_registry.version();
                         let next_roots = trust.roots.clone();
                         deployment.replace_trust(trust)?;
+                        inputs.commit_registry(&next_registry)?;
                         reload_journal.replace_roots(next_roots);
                         Ok::<_, anyhow::Error>(version)
                     }
