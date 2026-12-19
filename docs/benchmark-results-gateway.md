@@ -219,6 +219,12 @@ It prints the report's SHA-256. To check a report and print its tables:
 python3 -B tools/ci/gateway_benchmark.py render "$out/gateway.json" --revision "$(git rev-parse HEAD)" --sha256 "$(sha256sum < "$out/gateway.json" | cut -d' ' -f1)"
 ```
 
+The [engineering workflow](../.github/workflows/gateway-benchmark.yml) does the
+same on a hosted runner for each change to the crates, keeps the report for 30
+days and puts its tables in the run summary. A hosted runner is a shared
+machine: read those figures as a record of that commit on that runner. The
+workflow fails if the report does not verify.
+
 To see the measurements without the runner, in a debug build whose figures
 mean nothing:
 

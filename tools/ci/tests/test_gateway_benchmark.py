@@ -287,6 +287,21 @@ class ContractTests(unittest.TestCase):
 
 
 class HarnessTests(unittest.TestCase):
+    def test_the_workflow_measures_on_both_events_whatever_the_gateway_is_built_from(self):
+        workflow = (bench.ROOT / ".github/workflows/gateway-benchmark.yml").read_text()
+        events = workflow.split("    paths:\n")
+        self.assertEqual(len(events), 3)
+        for event in events[1:]:
+            paths = set(event.partition("\n  push:")[0].partition("\n\n")[0].splitlines())
+            for pattern in ("crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
+                            ".cargo/**", "tools/ci/gateway_benchmark.py"):
+                self.assertIn(f"      - '{pattern}'", paths)
+        # It verifies what it measured: `render` validates the report again
+        # against the digest of the bytes `run` wrote.
+        self.assertIn('gateway_benchmark.py run "$report" --revision "$GITHUB_SHA"', workflow)
+        self.assertIn('gateway_benchmark.py render "$report"', workflow)
+        self.assertIn('--sha256 "${digest%% *}"', workflow)
+
     def test_the_harness_and_the_runner_name_the_same_ports_and_scenarios(self):
         harness = (bench.ROOT / "crates/tatarus-extproc-server/tests/gateway_benchmark.rs"
                    ).read_text(encoding="utf-8")
