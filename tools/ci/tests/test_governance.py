@@ -421,6 +421,7 @@ RUST_GATES = [
         '          conf="$RUNNER_TEMP/softhsm2.conf"',
         """          printf 'directories.tokendir = %s\\nobjectstore.backend = file\\nlog.level = ERROR\\nslots.removable = false\\n' "$tokendir" > "$conf\"""",
         '          echo "SOFTHSM2_CONF=$conf" >> "$GITHUB_ENV"',
+        '          echo "TATARUS_REQUIRE_SOFTHSM=1" >> "$GITHUB_ENV"',
     ],
     ["      - run: cargo test --workspace --locked"],
     ["      - run: cargo build --workspace --locked"],

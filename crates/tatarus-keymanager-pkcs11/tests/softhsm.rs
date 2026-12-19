@@ -1,8 +1,11 @@
 //! SoftHSM exercises for the PKCS#11 KeyManager.
 //!
 //! These tests skip when SoftHSM or its module is absent, so a developer
-//! laptop without the package still builds. CI installs SoftHSM so the
-//! skip path is not the one that runs there.
+//! laptop without the package still builds. The Verified CI `rust` job
+//! installs SoftHSM and sets `TATARUS_REQUIRE_SOFTHSM`, which turns the skip
+//! into a failure there. The gate is not `CI`: other lanes, the FIPS
+//! candidate among them, run the workspace tests with `CI` set and no
+//! SoftHSM, and must take the skip.
 
 #![allow(
     clippy::unwrap_used,
@@ -51,14 +54,14 @@ fn softhsm_available() -> bool {
 }
 
 fn require_softhsm_in_ci() {
-    if std::env::var_os("CI").is_some() {
+    if std::env::var_os("TATARUS_REQUIRE_SOFTHSM").is_some() {
         assert!(
             softhsm_available(),
-            "CI must install SoftHSM so the PKCS#11 tests run"
+            "TATARUS_REQUIRE_SOFTHSM is set, so SoftHSM must be installed for the PKCS#11 tests"
         );
         assert!(
             std::env::var_os("SOFTHSM2_CONF").is_some(),
-            "CI must set SOFTHSM2_CONF"
+            "TATARUS_REQUIRE_SOFTHSM is set, so SOFTHSM2_CONF must be set"
         );
     }
 }
