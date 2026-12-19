@@ -697,10 +697,19 @@ evidence:
   - tatarus-envoy::lib::config::tests::full_duplex_streamed_requires_server_hold_back_and_exempts_message_timeout
   - tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration
   - tatarus-envoy::lib::config::tests::response_headers_and_body_must_reach_the_processing_server
+  - tatarus-extproc-server::server_path::a_stream_whose_bodies_are_not_buffered_is_refused_at_its_request_headers
+  - tatarus-extproc-server::server_path::a_buffered_stream_is_continued_at_its_request_headers
+  - tatarus-envoy-grpc::lib::path::tests::a_body_mode_that_is_not_buffered_is_refused
+  - tatarus-envoy-grpc::lib::path::tests::a_stream_that_does_not_report_its_modes_is_refused
   shows: '`ExtProcBodyMode::is_permitted`, `audit_envoy_config` and `audit_stream_settings` accept, for
     the request body and for the response body independently, only `Buffered` and `FullDuplexStreamed
     { server_holds_body_until_checked: true }`, rejecting `FullDuplexStreamed { server_holds_body_until_checked:
-    false }` and every other mode in either direction.
+    false }` and every other mode in either direction. Both ext_proc servers refuse a stream whose reported
+    body modes are not BUFFERED, or that reports none, at its request headers, before any `CONTINUE`: in
+    `NONE` mode Envoy sends no body, in `STREAMED` and `BUFFERED_PARTIAL` mode it forwards the headers
+    and then the body in pieces, and in `FULL_DUPLEX_STREAMED` mode it waits for no reply, so a `CONTINUE`
+    would let the request reach the backend with no Engine decision. The tests send nothing after the headers, as Envoy would not, and
+    fail if the headers are answered `CONTINUE`.
 
     '
   not_shown: 'Streaming chunks through a live Envoy full-duplex route to confirm no byte reaches a backend
@@ -2201,8 +2210,9 @@ evidence:
     once the origin checks pass, and a cross-origin target is still refused as `CrossOriginRedirectForbidden`.
     The approval records the injection itself, so `validate_redirect_target_with_ips` refuses a redirect
     of a credentialed approval even when the transport reports no credential; the flag can only add the
-    refusal. An approval with no credential may still be redirected to its own origin, and is refused
-    when the transport reports a credential.'
+    refusal. Redirects are disabled (`TG-AUD-090`): an approval with no credential is refused as `RedirectsDisabled`
+    even on its own origin, and both functions return `Result<Infallible, _>`, so no redirect can be
+    followed without a reviewed change of their signatures.'
   not_shown: 'A transport that follows redirects. The gateway decides whether a redirect hop may be dialled;
     the HTTP client that would issue the second request, and the 302 fixture the requirement names, are
     not built here.'
@@ -6884,8 +6894,16 @@ evidence:
   covers: partial
   tests:
   - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  - tatarus-engine::lib::budget::tests::a_tree_count_is_kept_until_no_token_of_the_tree_can_be_valid
+  - tatarus-engine::lib::budget::tests::a_tree_with_a_live_call_is_never_dropped
+  - tatarus-engine::lib::budget::tests::replaced_pods_and_ended_trees_do_not_grow_the_ledger
+  - tatarus-engine::lib::budget::tests::a_replaced_pods_spend_stops_counting_toward_its_identity_once_its_window_ends
+  - tatarus-engine::lib::budget::tests::an_identity_scoped_reset_leaves_its_replaced_pods_sweepable
   shows: BudgetLedger enforces the default 200-call cap per delegation tree (Txn), refusing the 201st
-    call with TxnCallCapExhausted.
+    call with TxnCallCapExhausted. A tree's count is kept for TREE_CALLS_RETENTION (the longest tree
+    life plus a clock margin) after the ledger first saw the tree, and while any of its calls is live,
+    so dropping it never reopens the cap of a tree that can still present a valid token; the ledger
+    stays bounded by the trees and identities still in use.
   not_shown: Distributed call-count synchronization across multiple nodes.
 - requirement: DEP-268
   covers: partial

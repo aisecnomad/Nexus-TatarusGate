@@ -5,6 +5,7 @@
 //! `OBS-126`, `DEL-080`, `REV-032`, `DEP-035`, `RMP-055`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -340,16 +341,14 @@ pub enum EgressDialError {
 /// Only [`EgressGateway`] builds one, and only after the hop has passed the
 /// kill, allowlist, pool and agentic checks:
 /// [`EgressGateway::prepare_outbound`] puts one in every
-/// [`ApprovedEgressRequest`], and
-/// [`EgressGateway::validate_redirect_target_with_ips`] returns one for a
-/// redirect hop of an approved request.
+/// [`ApprovedEgressRequest`]. A redirect gets none: redirects are disabled
+/// (`TG-AUD-090`), and a redirect target is a new request through
+/// [`EgressGateway::prepare_outbound`].
 ///
 /// The identity is every field of the request those checks read: the
 /// [`workload`](Self::workload), the [`txn`](Self::txn), the
 /// [`traffic_kind`](Self::traffic_kind) and the
-/// [`pinned_origin`](Self::pinned_origin). A redirect hop is admitted again for
-/// the identity of the approval it follows, and its permit carries the same
-/// identity.
+/// [`pinned_origin`](Self::pinned_origin).
 ///
 /// The addresses are the ones the gateway was shown, in the order it was
 /// shown them:
@@ -381,8 +380,7 @@ pub struct DialPermit {
 /// reads the workload, the origin's route and the traffic kind.
 ///
 /// [`EgressGateway::prepare_outbound`] admits a request for this identity and
-/// stores the same value in the approval's [`DialPermit`], so a redirect hop
-/// is admitted for exactly what the first hop was.
+/// stores the same value in the approval's [`DialPermit`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HopIdentity {
     workload: SpiffeId,
@@ -488,10 +486,11 @@ impl DialPermit {
 /// [`vetted_ips`](Self::vetted_ips), MUST check every address with
 /// [`check_dial`](Self::check_dial) before connecting, and MUST NOT resolve
 /// the host again. The TLS server name (SNI) is the host of
-/// [`pinned_origin`](Self::pinned_origin). A redirect is followed only after
-/// [`EgressGateway::validate_redirect_target`], dialing these same addresses,
-/// or [`EgressGateway::validate_redirect_target_with_ips`] on this approval,
-/// dialing only the addresses of the [`DialPermit`] it returns.
+/// [`pinned_origin`](Self::pinned_origin). A redirect is never followed:
+/// [`EgressGateway::validate_redirect_target`] and
+/// [`EgressGateway::validate_redirect_target_with_ips`] name the refusal, and
+/// a redirect target is sent only as a new request through
+/// [`EgressGateway::prepare_outbound`] (`TG-AUD-090`).
 ///
 /// The destination and the headers, `host` included, are read-only: a
 /// transport reads them through [`destination`](Self::destination) and
@@ -839,35 +838,29 @@ impl EgressGateway {
         std::mem::take(&mut self.receipt_log)
     }
 
-    /// Evaluates an HTTP redirect target against the original pinned origin (`SUP-056`, `OPS-030`).
+    /// Names the refusal of an HTTP redirect from the original pinned origin
+    /// (`SUP-056`, `OPS-030`).
     ///
-    /// Redirects are disabled. A different origin, and a redirect back to the
-    /// pinned origin, both require a new request through the complete egress
-    /// policy. A request that carried a brokered credential is refused as
-    /// [`EgressDenyReason::RedirectAfterCredentialInjection`]; every other
-    /// redirect is [`EgressDenyReason::RedirectsDisabled`] (`IDN-128`,
-    /// `TG-AUD-090`).
-    ///
-    /// This checks the origin only: it vets no addresses and runs no kill,
-    /// pool or agentic check. A transport that follows the redirect after it
-    /// dials only the original approval's
-    /// [`ApprovedEgressRequest::vetted_ips`]. One that resolves the host again,
-    /// or that must see a kill issued since the first hop, uses
-    /// [`validate_redirect_target_with_ips`](Self::validate_redirect_target_with_ips)
-    /// instead.
+    /// Redirects are disabled (`TG-AUD-090`). A different origin, and a
+    /// redirect back to the pinned origin, both require a new request through
+    /// the complete egress policy ([`Self::prepare_outbound`]). The result is
+    /// always an `Err`: its `Ok` type is uninhabited, so following a redirect
+    /// cannot compile, and enabling redirects is a change of this signature,
+    /// reviewed as such, not a change of a branch.
     ///
     /// # Errors
-    /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on any origin change
-    /// or malformed redirect origin,
-    /// [`EgressDenyReason::RedirectAfterCredentialInjection`] for a redirect of
-    /// a credentialed request, and [`EgressDenyReason::RedirectsDisabled`] for
-    /// a same-origin redirect with no credential.
+    /// Always. [`EgressDenyReason::CrossOriginRedirectForbidden`] on any
+    /// origin change, a malformed redirect origin or an origin with no route;
+    /// [`EgressDenyReason::RedirectAfterCredentialInjection`] for a redirect
+    /// of a credentialed request (`IDN-128`); and
+    /// [`EgressDenyReason::RedirectsDisabled`] for a same-origin redirect with
+    /// no credential.
     pub fn validate_redirect_target(
         &self,
         original_origin: &PinnedOrigin,
         redirect_raw_origin: &str,
         credential_was_injected: bool,
-    ) -> Result<(), EgressDenyReason> {
+    ) -> Result<Infallible, EgressDenyReason> {
         let Ok(target) = PinnedOrigin::parse(redirect_raw_origin) else {
             return Err(EgressDenyReason::CrossOriginRedirectForbidden);
         };
@@ -883,59 +876,39 @@ impl EgressGateway {
         Err(EgressDenyReason::RedirectsDisabled)
     }
 
-    /// Evaluates an HTTP redirect of `approved`, the approval the first hop
-    /// was given, and re-validates the redirect target's freshly resolved IP
-    /// addresses against DNS-rebinding / SSRF when the route is external
-    /// (`SUP-056`, `OPS-030`).
-    ///
-    /// The redirect is a new hop of the same request. It takes no request of
-    /// its own: the workload, tree, traffic kind and origin are the ones
-    /// `approved` was admitted for (see [`DialPermit`]), so no other identity
-    /// can be put in their place. The redirect must stay on that pinned
-    /// origin, and steps 1 to 5 of [`prepare_outbound`](Self::prepare_outbound)
-    /// run again for that identity as the gateway stands now: workload and
-    /// tree kills, the allowlist, the pool and the agentic registration. A
-    /// workload or tree killed between the hops gets no permit. Then the same
-    /// address rule applies: the returned [`DialPermit`] holds the addresses
-    /// that passed and the same identity, and the transport MUST dial only
-    /// those addresses for the redirect hop.
+    /// Names the refusal of an HTTP redirect of `approved`, the approval the
+    /// first hop was given, as [`Self::validate_redirect_target`] does for its
+    /// pinned origin.
     ///
     /// A redirect of a request into which the gateway injected a brokered
-    /// credential is refused whatever `credential_was_injected` says: the
-    /// approval records the injection, and the flag can only add the refusal
-    /// (`IDN-128`).
+    /// credential is refused as such whatever `credential_was_injected` says:
+    /// the approval records the injection, and the flag can only add the
+    /// refusal (`IDN-128`).
+    ///
+    /// `resolved_ips` is not consulted. No redirect is followed, so no
+    /// address is vetted or dialed for one; a transport that has resolved the
+    /// redirect target sends it, if at all, as a new request through
+    /// [`Self::prepare_outbound`], which vets those addresses.
     ///
     /// # Errors
-    /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on origin
-    /// mismatch, [`EgressDenyReason::RedirectAfterCredentialInjection`] for a
-    /// redirect of a credentialed request, the refusal of the first of steps 1 to 5 that fails, and
-    /// [`EgressDenyReason::SsrfBlocked`] if the IP set is empty, or holds a
-    /// non-globally-routable address on an external route or a loopback,
-    /// unspecified, link-local, multicast or cloud-metadata address on an
-    /// internal one.
+    /// Always, with the refusals of [`Self::validate_redirect_target`].
     pub fn validate_redirect_target_with_ips(
         &self,
         approved: &ApprovedEgressRequest,
         redirect_raw_origin: &str,
         resolved_ips: &[IpAddr],
         credential_was_injected: bool,
-    ) -> Result<DialPermit, EgressDenyReason> {
-        let hop = &approved.dial.hop;
+    ) -> Result<Infallible, EgressDenyReason> {
+        let _not_consulted = resolved_ips;
         self.validate_redirect_target(
-            &hop.origin,
+            &approved.dial.hop.origin,
             redirect_raw_origin,
             credential_was_injected || approved.credential_injected,
-        )?;
-        let route = self.admit_hop(hop).map_err(|(_, detail)| detail)?;
-        DialPermit::vet(hop.clone(), route.class, resolved_ips)
-            .map_err(EgressDenyReason::SsrfBlocked)
+        )
     }
 
     /// Steps 1 to 5 of [`Self::prepare_outbound`] for one hop admitted for
-    /// `hop`, as the gateway's state stands now. Every hop runs them, a
-    /// redirect hop included ([`Self::validate_redirect_target_with_ips`]),
-    /// so a kill or a change of registration between hops applies to the next
-    /// one.
+    /// `hop`, as the gateway's state stands now.
     fn admit_hop(
         &self,
         hop: &HopIdentity,

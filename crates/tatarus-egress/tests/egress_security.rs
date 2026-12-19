@@ -401,13 +401,11 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
     // credential cannot have the redirect followed with it.
     assert!(approved.credential_injected());
     assert_eq!(
-        gw.validate_redirect_target_with_ips(&approved, "https://api.saas-a.example", &ips, false)
-            .map(|permit| permit.vetted_ips().to_vec()),
+        gw.validate_redirect_target_with_ips(&approved, "https://api.saas-a.example", &ips, false),
         Err(EgressDenyReason::RedirectAfterCredentialInjection)
     );
     assert_eq!(
-        gw.validate_redirect_target_with_ips(&approved, "https://api.saas-b.example", &ips, false)
-            .map(|permit| permit.vetted_ips().to_vec()),
+        gw.validate_redirect_target_with_ips(&approved, "https://api.saas-b.example", &ips, false),
         Err(EgressDenyReason::CrossOriginRedirectForbidden)
     );
 }
