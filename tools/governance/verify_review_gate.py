@@ -28,6 +28,7 @@ from pathlib import Path
 PR_PARAMETERS = (
     "required_approving_review_count",
     "dismiss_stale_reviews_on_push",
+    "required_reviewers",
     "require_code_owner_review",
     "require_last_push_approval",
     "required_review_thread_resolution",
@@ -49,12 +50,17 @@ STRICT_WHEN_TRUE = frozenset(
     }
 )
 
+# Parameters where False is the stricter setting; True in the baseline asks
+# for nothing, so either live value meets it.
+STRICT_WHEN_FALSE = frozenset({"do_not_enforce_on_create"})
+
 # Code-scanning thresholds from least to most strict: a later value blocks a
 # merge on more alerts. An unknown value ranks below all of them, so it is a
 # finding rather than a pass.
 THRESHOLDS = {
     "security_alerts_threshold": ("none", "critical", "high_or_higher", "medium_or_higher", "all"),
     "alerts_threshold": ("none", "errors", "errors_and_warnings", "all"),
+    "severity": ("none", "errors", "errors_and_warnings", "all"),
 }
 
 
@@ -74,10 +80,20 @@ def _at_least(name, live_value, expected_value):
             isinstance(live_value, int)
             and not isinstance(live_value, bool)
             and isinstance(expected_value, int)
+            and not isinstance(expected_value, bool)
             and live_value >= expected_value
+            and live_value >= 1
         )
     if name in STRICT_WHEN_TRUE:
         return live_value is True or expected_value is not True
+    if name in STRICT_WHEN_FALSE:
+        return live_value is False or expected_value is not False
+    if name == "required_reviewers":
+        if not isinstance(live_value, list):
+            return False
+        if not expected_value:
+            return True
+        return all(item in live_value for item in expected_value)
     if name == "allowed_merge_methods":
         # Fewer methods is stricter, but none at all would block every merge.
         live_methods = set(live_value or [])
@@ -86,18 +102,30 @@ def _at_least(name, live_value, expected_value):
 
 
 def _index_rules(rules):
-    """Map rule type to parameters; parameters may be absent for simple rules."""
-    return {rule["type"]: rule.get("parameters") for rule in rules}
+    """Map rule type to parameters while detecting duplicate or malformed rules."""
+    indexed = {}
+    duplicates = []
+    malformed = False
+    for rule in rules:
+        if not isinstance(rule, dict) or not isinstance(rule.get("type"), str):
+            malformed = True
+            continue
+        rule_type = rule["type"]
+        if rule_type in indexed:
+            duplicates.append(rule_type)
+            continue
+        indexed[rule_type] = rule.get("parameters")
+    return indexed, duplicates, malformed
 
 
 def check(live: dict, expected: dict) -> list[str]:
     """Every way ``live`` is weaker than ``expected``; empty means compliant."""
     problems: list[str] = []
-    if live.get("enforcement") != expected.get("enforcement"):
-        problems.append(
-            "enforcement: expected %r, live is %r"
-            % (expected.get("enforcement"), live.get("enforcement"))
-        )
+    for field in ("name", "target", "enforcement"):
+        if expected.get(field) is not None and live.get(field) != expected.get(field):
+            problems.append(
+                "%s: expected %r, live is %r" % (field, expected.get(field), live.get(field))
+            )
     live_bypass = live.get("bypass_actors") or []
     if live_bypass:
         problems.append(
@@ -113,8 +141,14 @@ def check(live: dict, expected: dict) -> list[str]:
                 "conditions.ref_name.%s: expected %r, live is %r"
                 % (key, expected_conditions.get(key), live_conditions.get(key))
             )
-    live_rules = _index_rules(live.get("rules") or [])
-    expected_rules = _index_rules(expected.get("rules") or [])
+    live_rules, live_dups, live_malformed = _index_rules(live.get("rules") or [])
+    expected_rules, expected_dups, expected_malformed = _index_rules(expected.get("rules") or [])
+    if live_malformed or expected_malformed:
+        problems.append("rules: malformed rule entry missing string type")
+    for dup in sorted(set(live_dups)):
+        problems.append("rule %r: duplicate rule entry in live ruleset" % dup)
+    for dup in sorted(set(expected_dups)):
+        problems.append("rule %r: duplicate rule entry in expected baseline" % dup)
     for rule_type, expected_params in expected_rules.items():
         if rule_type not in live_rules:
             problems.append("rule %r: expected, but missing from the live ruleset" % rule_type)
@@ -147,27 +181,52 @@ def check(live: dict, expected: dict) -> list[str]:
                     "required_status_checks: expected checks %r, live has %r"
                     % (sorted(expected_checks), sorted(live_checks))
                 )
-            for flag in ("strict_required_status_checks_policy",):
-                if not _at_least(flag, live_params.get(flag), expected_params.get(flag)):
+            for flag in ("strict_required_status_checks_policy", "do_not_enforce_on_create"):
+                if flag in expected_params and not _at_least(
+                    flag, live_params.get(flag), expected_params.get(flag)
+                ):
                     problems.append(
                         "required_status_checks.%s: expected %r, live is %r"
                         % (flag, expected_params.get(flag), live_params.get(flag))
                     )
         elif rule_type == "code_scanning":
-            live_tools = {
-                t.get("tool"): t for t in live_params.get("code_scanning_tools", [])
-            }
+            live_tools_list = live_params.get("code_scanning_tools", [])
+            if not isinstance(live_tools_list, list):
+                problems.append("code_scanning: code_scanning_tools must be a list")
+                continue
+            live_tools = {}
+            dup_tools = set()
+            for t in live_tools_list:
+                tool_name = t.get("tool") if isinstance(t, dict) else None
+                if tool_name in live_tools:
+                    dup_tools.add(tool_name)
+                else:
+                    live_tools[tool_name] = t
+            if dup_tools:
+                problems.append(
+                    "code_scanning: duplicate tool entries %r" % sorted(dup_tools)
+                )
             for tool in expected_params.get("code_scanning_tools", []):
                 found = live_tools.get(tool.get("tool"))
                 weaker = found is None or any(
                     _rank(THRESHOLDS[key], found.get(key)) < _rank(THRESHOLDS[key], tool.get(key))
-                    for key in THRESHOLDS
+                    for key in ("security_alerts_threshold", "alerts_threshold")
                 )
                 if weaker:
                     problems.append(
                         "code_scanning: expected %r at least as strict as %r, live has %r"
                         % (tool.get("tool"), tool, found)
                     )
+        elif rule_type == "code_quality":
+            expected_sev = expected_params.get("severity")
+            live_sev = live_params.get("severity")
+            if expected_sev is not None and _rank(THRESHOLDS["severity"], live_sev) < _rank(
+                THRESHOLDS["severity"], expected_sev
+            ):
+                problems.append(
+                    "code_quality.severity: expected at least %r, live is %r"
+                    % (expected_sev, live_sev)
+                )
         else:
             for name, expected_value in expected_params.items():
                 if live_params.get(name) != expected_value:
@@ -205,7 +264,12 @@ def patch_live_ruleset(live: dict, expected: dict) -> dict:
     if the patched ruleset still fails ``check(patched, expected)``.
     """
     patched = sanitize_for_put(live)
-    expected_rules = _index_rules(expected.get("rules") or [])
+    expected_rules, expected_dups, expected_malformed = _index_rules(expected.get("rules") or [])
+    if expected_dups or expected_malformed:
+        raise ValueError("expected baseline has duplicate or malformed rules")
+    _, live_dups, live_malformed = _index_rules(patched["rules"])
+    if live_dups or live_malformed:
+        raise ValueError("live ruleset has duplicate or malformed rules")
     expected_pr = expected_rules.get("pull_request")
     if not isinstance(expected_pr, dict):
         raise ValueError("expected baseline is missing pull_request rule parameters")

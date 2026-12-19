@@ -42,7 +42,7 @@ api() { gh api "repos/$REPO/rulesets/$RULESET_ID" "$@"; }
 
 if [[ "$mode" == "restore" ]]; then
   [[ -f "$snapshot" ]] || { echo "snapshot not found: $snapshot" >&2; exit 2; }
-  restore_payload="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-restore.XXXXXXXX.json")"
+  restore_payload="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-restore.XXXXXXXX")"
   trap 'rm -f "$restore_payload"' EXIT
   python3 -I "$here/verify_review_gate.py" --prepare-restore "$snapshot" > "$restore_payload"
   api -X PUT --input "$restore_payload" >/dev/null
@@ -66,8 +66,8 @@ if [[ "$mode" == "apply" ]]; then
   fi
 
   umask 077
-  snapshot="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-backup.XXXXXXXX.json")"
-  patched="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-patched.XXXXXXXX.json")"
+  snapshot="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-backup.XXXXXXXX")"
+  patched="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-patched.XXXXXXXX")"
   trap 'rm -f "$patched"' EXIT
   api > "$snapshot"
   echo "exported the current ruleset to $snapshot (keep it; --restore puts it back)"
@@ -80,7 +80,7 @@ if [[ "$mode" == "apply" ]]; then
   echo "applied the two independent-review settings to ruleset $RULESET_ID"
 fi
 
-fresh="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-verify.XXXXXXXX.json")"
+fresh="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-verify.XXXXXXXX")"
 trap 'rm -f "$fresh" "${patched:-}"' EXIT
 api > "$fresh"
 python3 -I "$here/verify_review_gate.py" --expected "$EXPECTED" "$fresh"

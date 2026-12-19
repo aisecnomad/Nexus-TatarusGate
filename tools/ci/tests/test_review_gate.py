@@ -312,6 +312,63 @@ class TestCli(unittest.TestCase):
         self.assertNotIn("id", restored)
         self.assertNotIn("current_user_can_bypass", restored)
 
+    def test_parity_checks_name_target_duplicates_create_gate_and_types(self):
+        from verify_review_gate import patch_live_ruleset
+
+        wrong_name = live_export()
+        wrong_name["name"] = "release"
+        self.assertTrue(any("name:" in p for p in check(wrong_name, EXPECTED)))
+
+        wrong_target = live_export()
+        wrong_target["target"] = "tag"
+        self.assertTrue(any("target:" in p for p in check(wrong_target, EXPECTED)))
+
+        dup_rule = live_export()
+        dup_rule["rules"].append(
+            {"type": "pull_request", "parameters": {"required_approving_review_count": 0}}
+        )
+        self.assertTrue(any("duplicate rule" in p for p in check(dup_rule, EXPECTED)))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            patch_live_ruleset(dup_rule, EXPECTED)
+
+        create_weak = live_export()
+        sc = next(r for r in create_weak["rules"] if r["type"] == "required_status_checks")
+        sc["parameters"]["do_not_enforce_on_create"] = True
+        self.assertTrue(any("do_not_enforce_on_create" in p for p in check(create_weak, EXPECTED)))
+
+        bool_count = live_export()
+        next(r for r in bool_count["rules"] if r["type"] == "pull_request")["parameters"][
+            "required_approving_review_count"
+        ] = True
+        self.assertTrue(
+            any("required_approving_review_count" in p for p in check(bool_count, EXPECTED))
+        )
+
+        bad_reviewers = live_export()
+        next(r for r in bad_reviewers["rules"] if r["type"] == "pull_request")["parameters"][
+            "required_reviewers"
+        ] = "invalid"
+        self.assertTrue(any("required_reviewers" in p for p in check(bad_reviewers, EXPECTED)))
+
+        dup_scan = live_export()
+        scan = next(r for r in dup_scan["rules"] if r["type"] == "code_scanning")
+        scan["parameters"]["code_scanning_tools"].append(
+            {"tool": "CodeQL", "security_alerts_threshold": "none", "alerts_threshold": "none"}
+        )
+        self.assertTrue(any("duplicate tool" in p for p in check(dup_scan, EXPECTED)))
+
+        stricter_cq = live_export()
+        next(r for r in stricter_cq["rules"] if r["type"] == "code_quality")["parameters"][
+            "severity"
+        ] = "all"
+        self.assertEqual(check(stricter_cq, EXPECTED), [])
+
+    def test_apply_script_uses_portable_mktemp_templates(self):
+        script = (ROOT / "tools" / "governance" / "apply-review-gate.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotRegex(script, r"mktemp[^\n]*X+\.")
+
 
 if __name__ == "__main__":
     unittest.main()
