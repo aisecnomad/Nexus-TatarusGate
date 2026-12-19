@@ -394,6 +394,29 @@ they are declared to differ, and what the corpus does not show.
 | JCS-4 | Info | The corpus holds each implementation to the class of a refusal as well as the fact of it. The Rust kernel has no lone-surrogate error and reports `syntax`. For input with two faults the corpus pins the order only for the combinations it contains (a duplicate before broken input, the node cap before a missing bracket, size before a byte order mark or ill-formed UTF-8, depth before a missing bracket). | Act on a refusal, not on its class. | Add a case with each differential the fuzzer or a review finds, as the corpus rules require. |
 | JCS-5 | Info | The differential fuzzer (`contracts/jcs/difffuzz`) compares three implementations: the Rust kernel, the Go verifier and the Python oracle. The Go oracle, the reference gateway and the TypeScript kernel are held to the corpus only. | Read "zero mismatches" as a statement about those three. | Add the Go oracle and the reference gateway to the fuzzer's comparison. |
 
+## Task grants
+
+[ADR 0030](../adr/0030-a-task-is-authorized-by-a-signed-grant.md) is still
+proposed. What exists is a library path: a registered workflow or an owner
+signs a grant, `tatarus-approval` verifies it against the signed Registry, and
+the Engine decides each dispatch against it. The
+[Engine test](../../crates/tatarus-engine/tests/task_grants.rs)
+`a_workflow_grant_binds_each_dispatch_to_its_tool_record_amount_time_and_caller`
+takes a workflow-signed grant through that path and tries each bound from
+outside: the tool, the record, the amount in one call and in total, both ends
+of the validity interval, the tree, the subject and the agent. The
+[release contract](../release-contract.md) states this as RC-4, shown in a
+library.
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| GR-1 | High | The `tatarus-extproc-server` binary cannot be given a grant. It has no ingress for one, and it builds the Engine without a grant counter or a record check. `Deployment::install_task_grant` and the approval host are reachable only from a program that embeds the gateway. Under the Release 1a floor a write therefore has no grant to be covered by and is held for an approval the standalone binary cannot stage either. The binary is safe in this state and cannot do the thing grants are for. | Run the standalone binary for governed reads. Embed the gateway, with a `GrantJournal` and a `RecordCheck`, to exercise grants. | An authenticated ingress for verified grants on the binary, the counter and the record check in its configuration, and the gateway path under a live test. |
+| GR-2 | Medium | The gateway keeps installed grants in memory, keyed by tree and agent. A restart empties the store: every call that needed a grant is held until the grant is installed again. The amounts already charged are kept by the `GrantJournal` under the grant's digest, so installing the same grant again does not restore its total. | Re-install grants after a restart, from the workflow that issued them. | Recover live grants from the receipt log, where a grant is written before each intent it covers. |
+| GR-3 | Medium | A grant names one agent, and that is the whole of its delegation rule. A second agent in the same tree, for the same subject, has no grant and is held; the test above pins this at the Engine, and the gateway looks a grant up by the tree and the Registry agent its credential check resolved, never by a name the request supplies. There is no sub-grant: an agent cannot pass on a narrower part of its grant, and a workflow that wants a delegate to act must sign that delegate its own grant. The grant does not bound depth either. Its agent may use it at any depth of the tree that the token's hop count allows. | Have the workflow sign one grant for each agent that is to act, each as narrow as that agent's part. Bound depth with the token's hop count. | Decide in ADR 0030 whether a grant should carry a delegation rule (a maximum depth, or attenuated sub-grants signed by the workflow), and add it to the signed subject as an optional member that older verifiers refuse. |
+| GR-4 | Low | The earlier grant tracker (`tatarus-engine/src/task_grant.rs`, issue 238) is a second implementation beside ADR 0030's. It does have narrowing (`WidensParent`), a call count and a flat key list in place of the Registry, and it has no agent field. Nothing in the gateway registers a grant with it. The deterministic benchmark's BM-02 and BM-04 measure this tracker, not the ADR 0030 path. | Read BM-02 and BM-04 as statements about the tracker. | Fold the tracker's call count and narrowing into ADR 0030's grant, or remove the tracker. |
+| GR-5 | Low | A grant's nonce makes its digest unique and is not kept in a spent set. What stands against replay is narrower: the gateway refuses to replace a live grant for the same tree and agent, an expired grant is refused wherever it is presented, and charges follow the digest. A grant that was withdrawn by restarting the gateway can be installed again until it expires, at most seven days after issue. | Issue grants with the shortest lifetime the task allows. Revoke the tree to stop a grant early. | A revocation selector for a grant digest, checked where the grant is looked up. |
+| GR-6 | Info | A call outside its grant is held for approval, not denied: the floor's rule is `platform::outside-task-needs-approval`. An approval of that exact call releases it once. This is the design, and it means a grant bounds what an agent does unattended, not what a person may approve. | Treat the approver group for that rule as part of the task's authority. | None. |
+
 ## The behaviour monitor's default profile
 
 The Engine's behaviour monitor (`tatarus-behaviour-detector`, `THR-050`) is
