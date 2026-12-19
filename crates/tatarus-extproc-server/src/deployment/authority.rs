@@ -20,7 +20,7 @@ use super::{Deployment, ExchangeSource};
 
 const CAPACITY: usize = 4096;
 
-type WriteKey = (Txn, SpiffeId, Sha256Digest);
+pub(crate) type WriteKey = (Txn, SpiffeId, Sha256Digest);
 
 #[derive(Default)]
 pub(super) struct Authority {
@@ -146,13 +146,17 @@ impl<X: ExchangeSource> Deployment<X> {
     }
 
     /// Atomically publishes both a task grant and a prepared one-shot write
-    /// approval under a fixed `grants -> writes` lock order after the Token
-    /// Service has accepted the ticket.
+    /// approval under a fixed `grants -> writes` lock order.
+    ///
+    /// Returns whether this call inserted the grant. The caller publishes
+    /// before handing the ticket to the Token Service, and rolls the
+    /// publication back if that handoff fails, so a refused handoff cannot
+    /// leave a held ticket with no local approval.
     pub(crate) fn commit_prepared_approval(
         &self,
         grant: VerifiedTaskGrant,
         prepared: PreparedWrite,
-    ) -> Result<(), ApprovalError> {
+    ) -> Result<bool, ApprovalError> {
         let invalid = || ApprovalError::Invalid("unbound write approval");
         let now = self.shared.now();
         let registry = &self.trust().registry;
@@ -181,9 +185,40 @@ impl<X: ExchangeSource> Deployment<X> {
         if writes.len() >= CAPACITY || writes.contains_key(&prepared.key) {
             return Err(invalid());
         }
+        let inserted = !grants.contains_key(&grant_key);
         grants.entry(grant_key).or_insert(grant);
         writes.insert(prepared.key, prepared.write);
-        Ok(())
+        Ok(inserted)
+    }
+
+    /// Removes a grant and write this ceremony published when the Token
+    /// Service then refuses the ticket. A grant that was already present is
+    /// left in place.
+    pub(crate) fn rollback_prepared_approval(
+        &self,
+        txn: &Txn,
+        actor: &SpiffeId,
+        grant_digest: Sha256Digest,
+        inserted_grant: bool,
+        write_key: &WriteKey,
+        expected_h: Sha256Digest,
+    ) {
+        if inserted_grant && let Ok(mut grants) = self.shared.authority.grants.lock() {
+            let key = (txn.clone(), actor.clone());
+            if grants
+                .get(&key)
+                .is_some_and(|existing| existing.digest() == grant_digest)
+            {
+                grants.remove(&key);
+            }
+        }
+        if let Ok(mut writes) = self.shared.authority.writes.lock()
+            && writes
+                .get(write_key)
+                .is_some_and(|existing| existing.h == expected_h)
+        {
+            writes.remove(write_key);
+        }
     }
 }
 
@@ -192,6 +227,16 @@ impl<X: ExchangeSource> Deployment<X> {
 pub(crate) struct PreparedWrite {
     key: WriteKey,
     write: ApprovedWrite,
+}
+
+impl PreparedWrite {
+    pub(crate) fn key(&self) -> &WriteKey {
+        &self.key
+    }
+
+    pub(crate) const fn h(&self) -> Sha256Digest {
+        self.write.h
+    }
 }
 
 impl<X: ExchangeSource> Deployment<X> {

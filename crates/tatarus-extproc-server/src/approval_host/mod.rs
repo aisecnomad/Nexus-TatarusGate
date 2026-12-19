@@ -296,12 +296,30 @@ impl<X: ExchangeSource> ApprovalHost<X> {
                 .deployment
                 .prepare_approved_write(&mut ticket, exclusions, &pending.body, pending.proof)
                 .map_err(HostError::Approval)?;
-            if self.endpoint.hold_approval_ticket(ticket).is_err() {
-                return Err(HostError::TokenService);
-            }
-            self.deployment
+            let grant_txn = pending.grant.txn().clone();
+            let grant_actor = pending.grant.subject().actor.clone();
+            let grant_digest = pending.grant.digest();
+            let write_key = prepared.key().clone();
+            let write_h = prepared.h();
+            // Publish locally before the Token Service holds the ticket. A
+            // hold that then fails can roll the publication back. Holding
+            // first and failing the local commit would leave a ticket the
+            // service will not accept again and no grant the engine can use.
+            let inserted = self
+                .deployment
                 .commit_prepared_approval(pending.grant, prepared)
                 .map_err(HostError::Approval)?;
+            if self.endpoint.hold_approval_ticket(ticket).is_err() {
+                self.deployment.rollback_prepared_approval(
+                    &grant_txn,
+                    &grant_actor,
+                    grant_digest,
+                    inserted,
+                    &write_key,
+                    write_h,
+                );
+                return Err(HostError::TokenService);
+            }
         }
         Ok(progress)
     }
