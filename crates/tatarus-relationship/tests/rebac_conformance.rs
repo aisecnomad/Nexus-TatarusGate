@@ -1209,3 +1209,86 @@ fn late_authoritative_deny_evicts_cached_allow_and_denies_immediately() {
     );
     assert_eq!(adapter.cache_len(), 0);
 }
+
+/// A bound adapter used to trust whatever port it was handed, as long as the
+/// query named the bound store. A port that attests a different store must
+/// be refused before it is asked, and a matching attestation must still be
+/// asked (`RS5`).
+#[test]
+fn a_port_that_attests_another_store_is_refused_before_it_is_asked() {
+    struct AttestingStore {
+        attested: StoreId,
+        calls: usize,
+    }
+
+    impl RelationshipStorePort for AttestingStore {
+        fn attested_store_id(&self) -> Option<&StoreId> {
+            Some(&self.attested)
+        }
+
+        fn check(
+            &mut self,
+            _subject: &Subject,
+            _relation: &Relation,
+            _record: &RecordRef,
+            _task_id: &TaskId,
+            _deadline: Duration,
+        ) -> Result<StoreCheckReply, StoreError> {
+            self.calls += 1;
+            Ok(StoreCheckReply {
+                user_has_relationship: true,
+                record_in_task_scope: true,
+                elapsed: Duration::from_millis(1),
+            })
+        }
+    }
+
+    let t = tenant("finance");
+    let ours = store_id("store-finance-1");
+    let theirs = store_id("store-other-9");
+    let subj = user();
+    let rel = viewer();
+    let tid = task("task_rs5");
+    let r = rec("doc:ledger");
+    let query = RelationshipQuery {
+        tenant: &t,
+        store_id: &ours,
+        route_requires_check: true,
+        subject: &subj,
+        relation: &rel,
+        record: Some(&r),
+        task_id: &tid,
+        token_task_scope: None,
+        tool_effect: Effect::ReadOnly,
+    };
+
+    let mut adapter = RelationshipAdapter::default().bind_scope(t.clone(), ours.clone());
+    let mut foreign = AttestingStore {
+        attested: theirs,
+        calls: 0,
+    };
+    assert_eq!(
+        adapter.evaluate(&query, &mut foreign, T0),
+        RelationshipOutcome::Denied {
+            http_status: 403,
+            reason: Reason::PolicyDenied,
+            detail: RelationshipDenyReason::NoRelationshipAndOutsideTaskScope,
+            record_in_task_scope: false,
+        }
+    );
+    assert_eq!(foreign.calls, 0);
+    assert_eq!(adapter.cache_len(), 0);
+
+    let mut matching = AttestingStore {
+        attested: ours.clone(),
+        calls: 0,
+    };
+    assert_eq!(
+        adapter.evaluate(&query, &mut matching, T0),
+        RelationshipOutcome::Allowed {
+            record_in_task_scope: true,
+            served_from_cache: false,
+        }
+    );
+    assert_eq!(matching.calls, 1);
+}

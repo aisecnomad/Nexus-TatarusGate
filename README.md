@@ -17,6 +17,8 @@
 
 **Pre-Release 1a (in engineering).** Distributed artifacts are unsigned; **0 of 10** [release claims](docs/release-contract.md) are qualified on a deployment. [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md).
 
+**Boundary.** Deterministic policy can refuse a call the policy does not allow. It does not stop prompt injection, goal drift, or a jailbreak inside an action that identity, policy, and the route already permit ([security policy](SECURITY.md)). Middleware and tool hooks are advisory and bypassable. Content inspection, live taint on the processing server, global revocation, and every Release 1a deployment claim are not qualified.
+
 </div>
 
 ---
@@ -82,7 +84,7 @@ Current prompt-injection defenses fall into four families. Published external ev
 
 In December 2025, [Forrester formally recognized the Agent Control Plane](https://www.forrester.com/blogs/announcing-our-evaluation-of-the-agent-control-plane-market/) as an enterprise control layer that [inventories, governs, orchestrates, and assures heterogeneous AI agents](https://www.forrester.com/blogs/agent-control-planes-still-need-a-robust-standards-stack/) across five pillars: (1) Agent Inventory & Identity, (2) Policies & Guardrails, (3) Monitoring & Insights, (4) Control & Coordination, and (5) Risk, Compliance & Auditing.
 
-**TatarusGate implements the Agent Control Plane as concrete runtime middleware** sitting between agents and every external system (models, tools, MCP servers, APIs, databases, sub-agents). It decouples deterministic enforcement from non-deterministic model reasoning so agents retain utility on open-ended tasks while high-impact actions stay strictly bounded.
+**TatarusGate is the in-progress implementation of an Agent Control Plane**, meant to sit between agents and external systems (models, tools, MCP servers, APIs, databases, sub-agents). The principles below are the design target. What runs today is the libraries and the engineering pilots in the quick start. Neither a Core nor an Enterprise edition has shipped, and no deployment claim is qualified.
 
 #### Five core ACP principles
 
@@ -93,6 +95,8 @@ In December 2025, [Forrester formally recognized the Agent Control Plane](https:
 5. **OASIS XACML extended for consequence-aware authorization:** Separates **PEP** (Gateway, Egress Proxy, Sandbox, Kill Switch), **PDP** (Cedar Engine, Inspection), **PIP** (Registry, SPIFFE Identity, AgentBOM, Observability), and **PAP** (signed CI/CD policy bundles) to evaluate *what an action will do*, not merely *which credential arrived*.
 
 #### Five operational characteristics
+
+Design targets, not a qualified deployment. A characteristic is enforced only where the [release contract](docs/release-contract.md) marks it shown on the path. That count is 0 of 10.
 
 - **Middleware enforcement:** Intercepts every governed tool call and API request in real time before external side effects occur.
 - **Deterministic policy:** Software-enforced Cedar rules categorically block forbidden actions regardless of what a hijacked model attempts.

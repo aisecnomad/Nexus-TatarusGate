@@ -520,6 +520,10 @@ fn wait_for<T>(answer: &mpsc::Receiver<T>, deadline: Instant) -> Result<T, Store
 }
 
 impl RelationshipStorePort for OpenFgaStore {
+    fn attested_store_id(&self) -> Option<&StoreId> {
+        Some(self.contract.store_id())
+    }
+
     fn check(
         &mut self,
         subject: &Subject,

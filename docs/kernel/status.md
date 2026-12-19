@@ -1,8 +1,12 @@
 # Status of the Rust kernel workspace
 
-The historical counts below come from the report at `c4137d6` for `main@202b2b2`
-(7 December 2026, Rust `1.100.0`, MSRV `1.97.0`). Later additions are listed
-separately. See [measurements](measurements.md) for shared-runner timings.
+The table below is a historical measurement, not the current tree and not a
+release qualification. It comes from the report at `c4137d6` for `main@202b2b2`
+(7 December 2026, Rust `1.100.0`, MSRV `1.97.0`). `crates/` now has 70 members
+(see [crate status](crate-status.md)). Release 1a is still **0 of 10** claims
+shown on a deployment ([release contract](../release-contract.md)); the
+acceptance matrix has no candidate. Do not read "38 crates" or the test totals
+below as the size or the assurance of `main` today.
 
 | Lane | Count |
 |------|-------|

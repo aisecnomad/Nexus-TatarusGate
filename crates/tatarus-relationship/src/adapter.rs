@@ -94,6 +94,16 @@ pub trait RelationshipStorePort {
         task_id: &TaskId,
         deadline: Duration,
     ) -> Result<StoreCheckReply, StoreError>;
+
+    /// Store this port will actually query (`RS5`).
+    ///
+    /// Production adapters return the store id fixed in their contract.
+    /// `None` means the port does not attest one, so a mis-paired adapter
+    /// cannot be told from the right one. In-memory and scripted doubles
+    /// may return `None`. A port that talks to a remote store must not.
+    fn attested_store_id(&self) -> Option<&StoreId> {
+        None
+    }
 }
 
 /// Why a Gate 5 relationship check denied a call (`POL-010`, `POL-129`).
@@ -306,6 +316,21 @@ impl RelationshipAdapter {
             record: record.clone(),
             task_id: query.task_id.clone(),
         };
+
+        // The query names a store. A port that attests a different one would
+        // answer for that other store (`RS5`). Refuse before `check`, so the
+        // foreign store is never asked and a cached allow is never served
+        // in its place. A port that attests nothing is unchanged.
+        if let Some(attested) = store.attested_store_id()
+            && attested != query.store_id
+        {
+            return RelationshipOutcome::Denied {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: RelationshipDenyReason::NoRelationshipAndOutsideTaskScope,
+                record_in_task_scope: false,
+            };
+        }
 
         // 3. Query OpenFGA with strict 50 ms deadline (`DEP-126`), verifying BOTH
         //    wall-clock elapsed time and store-reported elapsed time (`TG-AUD-096`).
