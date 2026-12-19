@@ -97,8 +97,10 @@ impl<X: ExchangeSource> VaultBrokerExchange<X> {
     /// [`GatewayReleaseAuthority`] for the named backends.
     ///
     /// # Errors
-    /// Returns [`super::DeploymentError::Randomness`] if the release proof key
-    /// cannot be drawn.
+    /// Returns [`super::DeploymentError::InvalidVaultTenant`] if `tenant` is
+    /// not a valid RFC 1123 namespace, or
+    /// [`super::DeploymentError::Randomness`] if the release proof key cannot
+    /// be drawn.
     pub fn new(
         fallback: X,
         broker: VaultBroker,
@@ -107,7 +109,10 @@ impl<X: ExchangeSource> VaultBrokerExchange<X> {
         tenant: impl Into<String>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, super::DeploymentError> {
-        let tenant = Arc::<str>::from(tenant.into());
+        let tenant = tenant.into();
+        tatarus_core::Namespace::parse(&tenant)
+            .map_err(|_| super::DeploymentError::InvalidVaultTenant)?;
+        let tenant = Arc::<str>::from(tenant);
         let backends: BTreeSet<BackendName> = routes.keys().cloned().collect();
         Ok(Self {
             fallback,
@@ -147,7 +152,7 @@ impl<X: ExchangeSource> ExchangeSource for VaultBrokerExchange<X> {
             let Some(entry) = registry.backend_by_name(backend) else {
                 return Err(backend.clone());
             };
-            if !tenant_matches_backend(self.tenant.as_ref(), registry, entry) {
+            if !tenant_matches_backend(self.tenant.as_ref(), entry) {
                 return Err(backend.clone());
             }
         }
@@ -169,21 +174,10 @@ impl<X: ExchangeSource> ExchangeSource for VaultBrokerExchange<X> {
     }
 }
 
-/// Checks whether a vault broker's configured `tenant` authorizes `backend` in
-/// `registry` (`R2-H6`). When `tenant` is an RFC 1123 [`tatarus_core::Namespace`]
-/// (required by `SecurityAdapters::load`), the backend's Registry namespace MUST
-/// match it; otherwise (trust-domain scoped programmatic embeddings), the
-/// Registry's trust domain MUST match `tenant`.
-fn tenant_matches_backend(
-    tenant: &str,
-    registry: &Registry,
-    backend: &tatarus_registry::BackendEntry,
-) -> bool {
-    if tatarus_core::Namespace::parse(tenant).is_ok() {
-        backend.namespace.as_str() == tenant
-    } else {
-        registry.trust_domain().as_str() == tenant
-    }
+/// Checks whether a vault broker's validated RFC 1123 namespace `tenant`
+/// authorizes `backend` (`R2-H6`). Never widens to trust-domain scope.
+fn tenant_matches_backend(tenant: &str, backend: &tatarus_registry::BackendEntry) -> bool {
+    backend.namespace.as_str() == tenant
 }
 
 /// Per-call Gate 7 exchange port backed by [`VaultBrokerExchange`].
@@ -313,7 +307,7 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
             .facts
             .take_acknowledged_for(request.operation)
             .ok_or(PortFailure::Malformed)?;
-        if !tenant_matches_backend(self.tenant.as_ref(), &self.registry, backend) {
+        if !tenant_matches_backend(self.tenant.as_ref(), backend) {
             return Err(PortFailure::Malformed);
         }
         // Also fail closed on any approval-bearing read so an approval ticket

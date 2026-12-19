@@ -20,10 +20,12 @@ use super::{Deployment, ExchangeSource};
 
 const CAPACITY: usize = 4096;
 
+type WriteKey = (Txn, SpiffeId, Sha256Digest);
+
 #[derive(Default)]
 pub(super) struct Authority {
     grants: Mutex<BTreeMap<(Txn, SpiffeId), VerifiedTaskGrant>>,
-    writes: Mutex<BTreeMap<(Txn, SpiffeId, Sha256Digest), ApprovedWrite>>,
+    writes: Mutex<BTreeMap<WriteKey, ApprovedWrite>>,
 }
 
 pub(super) struct ApprovedWrite {
@@ -122,61 +124,86 @@ impl<X: ExchangeSource> Deployment<X> {
         Some(true)
     }
 
-    /// Removes a newly installed task grant when a subsequent atomic ceremony
-    /// commit step fails, leaving any pre-existing grant untouched.
-    pub(crate) fn remove_task_grant_if_digest(
-        &self,
-        txn: &Txn,
-        actor: &SpiffeId,
-        expected_digest: Sha256Digest,
-    ) {
-        if let Ok(mut grants) = self.shared.authority.grants.lock() {
-            let key = (txn.clone(), actor.clone());
-            if grants
-                .get(&key)
-                .is_some_and(|existing| existing.digest() == expected_digest)
-            {
-                grants.remove(&key);
-            }
+    /// Validates a grant against the active Registry, lifetime, and table
+    /// capacity without publishing it.
+    pub(crate) fn check_task_grant_installable(&self, grant: &VerifiedTaskGrant) -> Option<()> {
+        let now = self.shared.now();
+        let registry = &self.trust().registry;
+        if grant.registry_digest() != *registry.digest()
+            || grant.issued_at() > now
+            || grant.expires_at() <= now
+        {
+            return None;
         }
+        let mut grants = self.shared.authority.grants.lock().ok()?;
+        grants
+            .retain(|_, old| old.expires_at() > now && old.registry_digest() == *registry.digest());
+        let key = (grant.txn().clone(), grant.subject().actor.clone());
+        if let Some(existing) = grants.get(&key) {
+            return (existing.digest() == grant.digest()).then_some(());
+        }
+        (grants.len() < CAPACITY).then_some(())
     }
 
-    /// Removes a staged approved write when subsequent Token Service handoff
-    /// fails, matching the exact ticket digest `h`.
-    pub(crate) fn remove_staged_write_if_h(
+    /// Atomically publishes both a task grant and a prepared one-shot write
+    /// approval under a fixed `grants -> writes` lock order after the Token
+    /// Service has accepted the ticket.
+    pub(crate) fn commit_prepared_approval(
         &self,
-        txn: &Txn,
-        actor: &SpiffeId,
-        body: &[u8],
-        expected_h: Sha256Digest,
-    ) {
-        if let Ok(mut writes) = self.shared.authority.writes.lock() {
-            let key = (txn.clone(), actor.clone(), sha256(body));
-            if writes
-                .get(&key)
-                .is_some_and(|existing| existing.h == expected_h)
-            {
-                writes.remove(&key);
-            }
+        grant: VerifiedTaskGrant,
+        prepared: PreparedWrite,
+    ) -> Result<(), ApprovalError> {
+        let invalid = || ApprovalError::Invalid("unbound write approval");
+        let now = self.shared.now();
+        let registry = &self.trust().registry;
+        if grant.registry_digest() != *registry.digest()
+            || grant.issued_at() > now
+            || grant.expires_at() <= now
+            || prepared.write.registry != *registry.digest()
+            || prepared.write.subject.expires_at <= now
+        {
+            return Err(invalid());
         }
+        let mut grants = self.shared.authority.grants.lock().map_err(|_| invalid())?;
+        let mut writes = self.shared.authority.writes.lock().map_err(|_| invalid())?;
+        grants
+            .retain(|_, old| old.expires_at() > now && old.registry_digest() == *registry.digest());
+        writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
+
+        let grant_key = (grant.txn().clone(), grant.subject().actor.clone());
+        if let Some(existing) = grants.get(&grant_key) {
+            if existing.digest() != grant.digest() {
+                return Err(invalid());
+            }
+        } else if grants.len() >= CAPACITY {
+            return Err(invalid());
+        }
+        if writes.len() >= CAPACITY || writes.contains_key(&prepared.key) {
+            return Err(invalid());
+        }
+        grants.entry(grant_key).or_insert(grant);
+        writes.insert(prepared.key, prepared.write);
+        Ok(())
     }
 }
 
+/// Validated one-shot approved write waiting for Token Service confirmation
+/// before publication into [`Authority`].
+pub(crate) struct PreparedWrite {
+    key: WriteKey,
+    write: ApprovedWrite,
+}
+
 impl<X: ExchangeSource> Deployment<X> {
-    /// Check the approved retry against the exact canonical MCP message.
-    /// The verifier then hands the same ticket to the Token Service. The
-    /// agent's proof is checked there against these bytes and its own SVID.
-    ///
-    /// # Errors
-    /// Refuses stale or mismatched evidence, an unsupported write, a second
-    /// outstanding approval for this call, or an unavailable store.
-    pub fn stage_approved_write(
+    /// Validates an approved write against the exact canonical MCP message and
+    /// Registry without publishing it into [`Authority`].
+    pub(crate) fn prepare_approved_write(
         &self,
         ticket: &mut Ticket,
         exclusions: &ExclusionContext,
         body: &[u8],
         proof: String,
-    ) -> Result<(), ApprovalError> {
+    ) -> Result<PreparedWrite, ApprovalError> {
         let invalid = || ApprovalError::Invalid("unbound write approval");
         let now = self.shared.now();
         let trust = self.trust();
@@ -236,14 +263,22 @@ impl<X: ExchangeSource> Deployment<X> {
         };
         let rules = ticket.verify_for_engine(&subject, caller, registry, exclusions, now)?;
         let key = (subject.txn.clone(), actor.clone(), sha256(body));
-        let mut writes = self.shared.authority.writes.lock().map_err(|_| invalid())?;
-        writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
-        if writes.len() >= CAPACITY || writes.contains_key(&key) {
+        let writes = self.shared.authority.writes.lock().map_err(|_| invalid())?;
+        let live_count = writes
+            .values()
+            .filter(|w| w.subject.expires_at > now && w.registry == *registry.digest())
+            .count();
+        if live_count >= CAPACITY
+            || writes
+                .get(&key)
+                .is_some_and(|w| w.subject.expires_at > now && w.registry == *registry.digest())
+        {
             return Err(invalid());
         }
-        writes.insert(
+        drop(writes);
+        Ok(PreparedWrite {
             key,
-            ApprovedWrite {
+            write: ApprovedWrite {
                 registry: *registry.digest(),
                 subject,
                 rules,
@@ -251,7 +286,33 @@ impl<X: ExchangeSource> Deployment<X> {
                 preview,
                 proof,
             },
-        );
+        })
+    }
+
+    /// Check the approved retry against the exact canonical MCP message.
+    /// The verifier then hands the same ticket to the Token Service. The
+    /// agent's proof is checked there against these bytes and its own SVID.
+    ///
+    /// # Errors
+    /// Refuses stale or mismatched evidence, an unsupported write, a second
+    /// outstanding approval for this call, or an unavailable store.
+    pub fn stage_approved_write(
+        &self,
+        ticket: &mut Ticket,
+        exclusions: &ExclusionContext,
+        body: &[u8],
+        proof: String,
+    ) -> Result<(), ApprovalError> {
+        let invalid = || ApprovalError::Invalid("unbound write approval");
+        let prepared = self.prepare_approved_write(ticket, exclusions, body, proof)?;
+        let now = self.shared.now();
+        let registry = &self.trust().registry;
+        let mut writes = self.shared.authority.writes.lock().map_err(|_| invalid())?;
+        writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
+        if writes.len() >= CAPACITY || writes.contains_key(&prepared.key) {
+            return Err(invalid());
+        }
+        writes.insert(prepared.key, prepared.write);
         Ok(())
     }
 }

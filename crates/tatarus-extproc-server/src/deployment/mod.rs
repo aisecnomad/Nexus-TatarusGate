@@ -175,6 +175,9 @@ pub enum DeploymentError {
     /// A vault binding names a backend absent from the signed Registry.
     #[error("vault backend {0} is absent from the signed Registry")]
     MissingVaultBackend(tatarus_core::BackendName),
+    /// A vault broker tenant is not a valid RFC 1123 namespace.
+    #[error("vault tenant must be a valid RFC 1123 namespace")]
+    InvalidVaultTenant,
     /// An internal security-state lock was poisoned.
     #[error(transparent)]
     Poisoned(#[from] LockPoisoned),
