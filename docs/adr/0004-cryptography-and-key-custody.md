@@ -44,9 +44,9 @@ custody exists only in the unpublished lab crate that the tests use.
 
 ## Consequences
 
-- The shipped binaries refuse high-impact calls. This is intended. A
-  deployment that wants them must add a `KeyManager` adapter for its HSM or
-  KMS, and the refusal makes the gap impossible to miss.
+- The shipped binaries refuse high-impact calls on evaluation custody. This
+  is intended. A deployment that wants them must use a PKCS#11 slot that
+  reports hardware custody. Cloud KMS adapters are not built.
 - An auditor has one crate to read for cryptography.
 - `aws-lc-rs` brings a C library into the build. It is the provider with a
   FIPS-validated variant, which the specification's FIPS build needs; the

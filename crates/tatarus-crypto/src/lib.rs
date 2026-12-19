@@ -91,7 +91,7 @@ pub use rsa::RsaPublicKey;
 pub use secret::Secret;
 pub use sig::{
     JwkError, KeyError, PublicKey, SignError, SignatureAlgorithm, SignatureError, Signer,
-    SigningKey,
+    SigningKey, normalize_s_low_p256,
 };
 /// Bytes that are erased when dropped. Returned where this crate hands out a
 /// copy of secret material, such as [`SigningKey::to_pkcs8`].

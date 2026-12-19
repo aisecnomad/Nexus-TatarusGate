@@ -36,8 +36,13 @@ static NEXT_TOKEN: AtomicU32 = AtomicU32::new(0);
 const PIN: &str = "123456";
 
 fn module_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("SOFTHSM2_MODULE") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
     [
         "/usr/lib/x86_64-linux-gnu/softhsm/libsofthsm2.so",
+        "/usr/lib/aarch64-linux-gnu/softhsm/libsofthsm2.so",
         "/usr/lib/softhsm/libsofthsm2.so",
     ]
     .into_iter()
@@ -351,6 +356,22 @@ fn a_master_that_was_once_extractable_is_refused() {
         session
             .update_attributes(handle, &[Attribute::Extractable(false)])
             .unwrap();
+    });
+}
+
+#[test]
+fn a_module_group_or_others_can_write_is_refused() {
+    with_token(|token| {
+        let copy = token.config.pin_file.with_file_name("libsofthsm2.so");
+        fs::copy(module_path().unwrap(), &copy).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o666)).unwrap();
+        let mut config = token.config.clone();
+        config.module = copy;
+        let err = Pkcs11KeyManager::open(&config).unwrap_err();
+        assert!(
+            matches!(err, tatarus_keymanager_pkcs11::Pkcs11Error::Module),
+            "{err:?}"
+        );
     });
 }
 

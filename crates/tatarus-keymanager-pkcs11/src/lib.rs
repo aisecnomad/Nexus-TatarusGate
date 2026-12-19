@@ -21,7 +21,6 @@
 
 #![forbid(unsafe_code)]
 
-mod low_s;
 mod manager;
 mod pin;
 mod point;

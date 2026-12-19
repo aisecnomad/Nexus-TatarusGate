@@ -12,11 +12,10 @@ use cryptoki::types::{AuthPin, Ulong};
 use tatarus_core::{KeyCustody, SpiffeId};
 use tatarus_crypto::{
     AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
-    frame_fields, sha256,
+    frame_fields, normalize_s_low_p256, sha256,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::low_s::normalize_s_low_p256;
 use crate::pin::read_pin_file;
 use crate::point::public_key_from_ec_point;
 
@@ -258,11 +257,15 @@ impl KeyManager for Pkcs11KeyManager {
         // length-framed info. Distinct field lists stay distinct.
         let mut data = Vec::from(derivation_label(master));
         data.extend_from_slice(&frame_fields(info));
-        let mac = session
+        let mut mac = session
             .sign(&Mechanism::Sha256Hmac, self.masters.get(master), &data)
             .map_err(|_| KeyManagerError::Unavailable)?;
-        let bytes = <[u8; 32]>::try_from(mac.as_slice()).map_err(|_| KeyManagerError::Failed)?;
-        Secret::from_slice(&bytes).ok_or(KeyManagerError::Failed)
+        let converted = <[u8; 32]>::try_from(mac.as_slice());
+        mac.zeroize();
+        let mut bytes = converted.map_err(|_| KeyManagerError::Failed)?;
+        let secret = Secret::from_slice(&bytes).ok_or(KeyManagerError::Failed);
+        bytes.zeroize();
+        secret
     }
 }
 
@@ -270,8 +273,8 @@ fn open_session(
     config: &Pkcs11Config,
     pin: &Zeroizing<Vec<u8>>,
 ) -> Result<(Pkcs11, Session, KeyCustody), Pkcs11Error> {
-    check_module(&config.module)?;
-    let pkcs11 = Pkcs11::new(&config.module).map_err(|_| Pkcs11Error::Token)?;
+    let module = check_module(&config.module)?;
+    let pkcs11 = Pkcs11::new(&module).map_err(|_| Pkcs11Error::Token)?;
     match pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
         Ok(()) => {}
         Err(cryptoki::error::Error::Pkcs11(
@@ -309,22 +312,26 @@ fn open_session(
         .open_rw_session(slot)
         .map_err(|_| Pkcs11Error::Token)?;
     let pin_text = std::str::from_utf8(pin).map_err(|_| Pkcs11Error::Token)?;
-    session
-        .login(
-            UserType::User,
-            Some(&AuthPin::new(pin_text.to_owned().into_boxed_str())),
-        )
-        .map_err(|_| Pkcs11Error::Token)?;
+    match session.login(
+        UserType::User,
+        Some(&AuthPin::new(pin_text.to_owned().into_boxed_str())),
+    ) {
+        Ok(()) => {}
+        // Login state is per application. A second manager in this process
+        // finds the user already logged in, and that is the state it needs.
+        Err(cryptoki::error::Error::Pkcs11(cryptoki::error::RvError::UserAlreadyLoggedIn, _)) => {}
+        Err(_) => return Err(Pkcs11Error::Token),
+    }
     Ok((pkcs11, session, custody))
 }
 
-fn check_module(path: &Path) -> Result<(), Pkcs11Error> {
+fn check_module(path: &Path) -> Result<PathBuf, Pkcs11Error> {
     if !path.is_absolute() {
         return Err(Pkcs11Error::Module);
     }
-    // Distro packages install the module as a symlink. Resolve it once and
-    // require the target to be a regular file that group and others cannot
-    // write. A writable module is a code-execution path into this process.
+    // Distro packages install the module as a symlink. Resolve it once, check
+    // the target, and load that target. Loading the unresolved path would
+    // follow a symlink replaced after the check.
     let resolved = std::fs::canonicalize(path).map_err(|_| Pkcs11Error::Module)?;
     let meta = std::fs::metadata(&resolved).map_err(|_| Pkcs11Error::Module)?;
     if !meta.is_file() {
@@ -333,11 +340,28 @@ fn check_module(path: &Path) -> Result<(), Pkcs11Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.mode() & 0o022 != 0 {
+        // A module, or a directory that can replace it, writable by group or
+        // others is a code-execution path into the signer. The owner must be
+        // root or this process: an unprivileged account must not supply the
+        // code that holds the keys.
+        if meta.mode() & 0o022 != 0 || !owned_by_root_or_self(meta.uid()) {
+            return Err(Pkcs11Error::Module);
+        }
+        let parent = resolved.parent().ok_or(Pkcs11Error::Module)?;
+        let parent_meta = std::fs::metadata(parent).map_err(|_| Pkcs11Error::Module)?;
+        if !parent_meta.is_dir()
+            || parent_meta.mode() & 0o022 != 0
+            || !owned_by_root_or_self(parent_meta.uid())
+        {
             return Err(Pkcs11Error::Module);
         }
     }
-    Ok(())
+    Ok(resolved)
+}
+
+#[cfg(unix)]
+fn owned_by_root_or_self(uid: u32) -> bool {
+    uid == 0 || uid == rustix::process::geteuid().as_raw()
 }
 
 fn root_label(class: RootKeyClass) -> String {

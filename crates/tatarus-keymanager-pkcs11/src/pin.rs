@@ -50,7 +50,9 @@ pub fn read_pin_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, PinError> {
     if meta.mode() & 0o077 != 0 {
         return Err(PinError::InsecurePermissions);
     }
-    let mut buf = Zeroizing::new(Vec::new());
+    // Capacity covers the bounded read, so the PIN is not copied into a
+    // larger buffer that drop would leave unwiped.
+    let mut buf = Zeroizing::new(Vec::with_capacity(257));
     file.by_ref()
         .take(257)
         .read_to_end(&mut buf)

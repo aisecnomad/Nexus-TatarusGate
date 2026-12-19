@@ -125,7 +125,7 @@ The proposed chart repository, CRDs and commands below remain design targets. Se
 |-----------|---------|---------|
 | Kubernetes | `1.28+` | Runtime platform (with verified default-deny CNI) |
 | SPIRE | `1.16+` | Workload identity (SPIFFE SVIDs bound to image digests) |
-| Key manager | FIPS 140-3 Level 3 (AWS KMS, Azure Key Vault Managed HSM, Cloud KMS HSM, or PKCS#11 HSM) | Root key custody |
+| Key manager | PKCS#11 HSM. Cloud KMS adapters are not implemented. | Root key custody |
 | PostgreSQL | `17+` | Registry, delegation records, cumulative limits, audit index |
 | Valkey | `8+` | Separate instances for security state and volatile caches |
 | Cedar CLI | Latest | Local Cedar syntax and type checks |
