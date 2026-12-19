@@ -838,9 +838,11 @@ async fn read_request(stream: &mut Stream, check: &AuthzRequest) -> Result<Inbou
     }
     // The enforcement refuses any stream whose bodies are not BUFFERED, but
     // only once the body is read. It must be refused before the headers are
-    // answered: Envoy sends no request body in `NONE` mode and does not wait
-    // for the reply to a `STREAMED` one, so after `CONTINUE` the request goes
-    // upstream with no Engine decision and no WAL intent.
+    // answered: Envoy sends no request body in `NONE` mode, forwards the
+    // headers and then the body in pieces in `STREAMED` and
+    // `BUFFERED_PARTIAL` mode, and waits for no reply in
+    // `FULL_DUPLEX_STREAMED` mode, so after `CONTINUE` the request reaches
+    // the backend with no Engine decision and no WAL intent.
     if !bodies_buffered(stream.observed()) {
         return Err(Stop::Refuse(Reason::PolicyError, Stage::Validate));
     }

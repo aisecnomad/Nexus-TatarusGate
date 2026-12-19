@@ -1374,6 +1374,41 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_pods_spend_stops_counting_toward_its_identity_once_its_window_ends() {
+        // NTG-SWARM-028: the identity's cap is shared by its pods. A pod that
+        // settles spend and is then replaced never reserves again, so no roll
+        // of its own window ever expires that spend; only the sweep can.
+        let mut ledger = small_ledger();
+        let identity = key("tenant-a", "usr_0000000000000001", None);
+        let old_pod = pod_key(1);
+        let new_pod = pod_key(2);
+        let r = ledger
+            .reserve(&old_pod, &txn(), 90, OutageShare::CONNECTED, T0)
+            .unwrap();
+        assert!(ledger.settle(r, 90));
+
+        // Inside the old pod's window its spend still counts for the identity,
+        // so the replacement is held to the 10 units left.
+        let window = Duration::from_secs(60);
+        let inside = UnixMillis(after(T0, window).0 - 1);
+        assert_eq!(ledger.total_used(&identity), 90);
+        assert!(matches!(
+            ledger.reserve(&new_pod, &tree(2), 20, OutageShare::CONNECTED, inside),
+            Err(BudgetDenyReason::IdentityBudgetExhausted { .. })
+        ));
+
+        // Once that window has ended, the next reservation's own sweep drops
+        // the old pod's entry, and the identity's whole cap is free again.
+        let ended = after(T0, window);
+        let r = ledger
+            .reserve(&new_pod, &tree(3), 100, OutageShare::CONNECTED, ended)
+            .unwrap();
+        assert!(!ledger.identities.contains_key(&old_pod));
+        assert_eq!(ledger.total_used(&identity), 100);
+        assert!(ledger.settle(r, 100));
+    }
+
+    #[test]
     fn spend_recorded_at_or_after_now_and_never_expiring_spend_are_kept() {
         // A signed consume event may be recorded a little ahead of the local
         // clock; a roll at `now` keeps it, so it is not dropped.

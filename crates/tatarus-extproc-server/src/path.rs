@@ -128,18 +128,28 @@ impl<G: Gateway> Waiting<G> {
     }
 
     /// Whether the stream's bodies will both be BUFFERED, the one mode this
-    /// server serves, given the body modes Envoy reported on the stream.
+    /// server serves, as Envoy reported them on the stream.
     ///
     /// The request path makes the same check once the body arrives. It
-    /// must also be made at the request headers, before `CONTINUE`. Envoy
-    /// sends no request body in `NONE` mode and does not wait for a
-    /// `STREAMED` body's reply, so the request would go upstream on the
-    /// headers' `CONTINUE` with no Engine decision and no WAL intent. A
-    /// filter changed behind the operator's back is refused here, at the
-    /// first message that shows it.
+    /// must also be made at the request headers, before `CONTINUE`. In
+    /// `NONE` mode Envoy sends no request body at all. In `STREAMED` and
+    /// `BUFFERED_PARTIAL` mode it forwards the headers on `CONTINUE` and then
+    /// the body in pieces, so the backend has the start of the request before
+    /// any whole body can be decided. In `FULL_DUPLEX_STREAMED` mode it does
+    /// not wait for replies at all. Each would let the request leave without
+    /// an Engine decision and a WAL intent. A filter changed behind the
+    /// operator's back is refused here, at the first message that shows it.
+    ///
+    /// A stream that reports no modes is refused too, as `tatarus-envoy-grpc`
+    /// refuses it: the Envoy this server is qualified against reports them on
+    /// the first message of every stream, and the route's configuration says
+    /// what the filter should do, not what it does.
     pub(crate) fn serves_bodies(&self, protocol: Option<&ProtocolConfiguration>) -> bool {
+        let Some(protocol) = protocol else {
+            return false;
+        };
         let mut settings = self.configured.clone();
-        apply_reported_body_modes(&mut settings, protocol);
+        apply_reported_body_modes(&mut settings, Some(protocol));
         buffered_both_ways(&settings)
     }
 

@@ -690,28 +690,41 @@ async fn a_stream_in_observability_mode_is_refused_before_the_engine() {
     harness.stop().await;
 }
 
-/// Envoy sends no request body in `NONE` mode and does not wait for the
-/// reply to a `STREAMED` or `BUFFERED_PARTIAL` body: the request goes
-/// upstream on the request headers' `CONTINUE`. A stream whose reported body
-/// modes are not BUFFERED both ways is refused at its request headers, before
-/// any `CONTINUE`, so no request leaves without the Engine's decision. The
-/// stream sends nothing after the headers, as Envoy in `NONE` mode would not.
+/// Envoy sends no request body in `NONE` mode, forwards the headers and then
+/// the body in pieces in `STREAMED` and `BUFFERED_PARTIAL` mode, and waits
+/// for no reply in `FULL_DUPLEX_STREAMED` mode: after the request headers'
+/// `CONTINUE` the request reaches the backend before any whole body is
+/// decided. A stream whose reported body modes are not BUFFERED both ways, or
+/// that reports none, is refused at its request headers, before any
+/// `CONTINUE`, so no request leaves without the Engine's decision. The stream
+/// sends nothing after the headers, as Envoy in `NONE` mode would not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_whose_bodies_are_not_buffered_is_refused_at_its_request_headers() {
     use tatarus_extproc_server::proto::{ProtocolConfiguration, body_send_mode};
     const BUFFERED: i32 = body_send_mode::BUFFERED;
+    let reported = |request_body_mode, response_body_mode| {
+        Some(ProtocolConfiguration {
+            request_body_mode,
+            response_body_mode,
+            send_body_without_waiting_for_header_response: false,
+        })
+    };
+    // The route is configured BUFFERED both ways, so the last case, a
+    // stream that reports no modes, is refused for not saying so and not
+    // because of the route.
     let cases = [
-        (body_send_mode::NONE, BUFFERED),
-        (body_send_mode::STREAMED, BUFFERED),
-        (body_send_mode::BUFFERED_PARTIAL, BUFFERED),
-        (body_send_mode::FULL_DUPLEX_STREAMED, BUFFERED),
-        (99, BUFFERED),
-        (BUFFERED, body_send_mode::NONE),
-        (BUFFERED, body_send_mode::STREAMED),
+        reported(body_send_mode::NONE, BUFFERED),
+        reported(body_send_mode::STREAMED, BUFFERED),
+        reported(body_send_mode::BUFFERED_PARTIAL, BUFFERED),
+        reported(body_send_mode::FULL_DUPLEX_STREAMED, BUFFERED),
+        reported(99, BUFFERED),
+        reported(BUFFERED, body_send_mode::NONE),
+        reported(BUFFERED, body_send_mode::STREAMED),
+        None,
     ];
     let harness = Harness::start(Script::default()).await;
     let mut envoy = harness.envoy().await;
-    for (index, (request_mode, response_mode)) in cases.into_iter().enumerate() {
+    for (index, protocol) in cases.into_iter().enumerate() {
         let check = envoy
             .check(&check_request(
                 Some(harness.caller_certificate()),
@@ -721,25 +734,18 @@ async fn a_stream_whose_bodies_are_not_buffered_is_refused_at_its_request_header
             .await;
         let tag = tag_of(&check.message.unwrap());
         let mut headers = request_headers(&tag, "/mcp");
-        headers.protocol_config = Some(ProtocolConfiguration {
-            request_body_mode: request_mode,
-            response_body_mode: response_mode,
-            send_body_without_waiting_for_header_response: false,
-        });
+        headers.protocol_config = protocol;
         let mut stream = envoy.process().await;
         stream.send(&headers).await;
         let reply = stream.next().await.expect("a reply to the request headers");
         // No body has been read, so there is no JSON-RPC id to answer: the
         // refusal is the same bare `403` as any other request-headers refusal.
         let (status, _body) = immediate_status(&reply);
-        assert_eq!(
-            status, 403,
-            "request {request_mode}, response {response_mode}: refused, not CONTINUE"
-        );
+        assert_eq!(status, 403, "{protocol:?}: refused, not CONTINUE");
         assert_eq!(stream.finish().await, 0);
         assert!(
             eventually(|| harness.gateway.seen().settled.len() == index + 1).await,
-            "request {request_mode}, response {response_mode}: the reservation came back"
+            "{protocol:?}: the reservation came back"
         );
     }
     assert_eq!(harness.server.waiting(), 0, "every admitted call was spent");
@@ -757,38 +763,35 @@ async fn a_stream_whose_bodies_are_not_buffered_is_refused_at_its_request_header
 }
 
 /// The check above must not refuse what the server serves: a stream that
-/// reports BUFFERED both ways, or reports nothing and relies on the route's
-/// configured BUFFERED modes, is answered `CONTINUE` at its headers.
+/// reports BUFFERED both ways is answered `CONTINUE` at its headers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_buffered_or_unreported_stream_is_continued_at_its_request_headers() {
+async fn a_buffered_stream_is_continued_at_its_request_headers() {
     let harness = Harness::start(Script::default()).await;
     let mut envoy = harness.envoy().await;
-    for reported in [true, false] {
-        let check = envoy
-            .check(&check_request(
-                Some(harness.caller_certificate()),
-                Some(ROUTE),
-                &caller_headers(),
-            ))
-            .await;
-        let tag = tag_of(&check.message.unwrap());
-        let mut headers = request_headers(&tag, "/mcp");
-        if !reported {
-            headers.protocol_config = None;
-        }
-        let mut stream = envoy.process().await;
-        stream.send(&headers).await;
-        let reply = stream.next().await.expect("a reply to the request headers");
-        let Some(EnvoyResponse::RequestHeaders(common)) = &reply.response else {
-            panic!("reported {reported}: not CONTINUE on the request headers: {reply:?}");
-        };
-        assert_eq!(
-            common.response.as_ref().map(|r| r.status),
-            Some(response_status::CONTINUE),
-            "reported {reported}"
-        );
-        drop(stream);
-    }
+    let check = envoy
+        .check(&check_request(
+            Some(harness.caller_certificate()),
+            Some(ROUTE),
+            &caller_headers(),
+        ))
+        .await;
+    let tag = tag_of(&check.message.unwrap());
+    let headers = request_headers(&tag, "/mcp");
+    assert!(
+        headers.protocol_config.is_some(),
+        "the fixture reports its modes, as Envoy does"
+    );
+    let mut stream = envoy.process().await;
+    stream.send(&headers).await;
+    let reply = stream.next().await.expect("a reply to the request headers");
+    let Some(EnvoyResponse::RequestHeaders(common)) = &reply.response else {
+        panic!("not CONTINUE on the request headers: {reply:?}");
+    };
+    assert_eq!(
+        common.response.as_ref().map(|r| r.status),
+        Some(response_status::CONTINUE)
+    );
+    drop(stream);
     harness.stop().await;
 }
 

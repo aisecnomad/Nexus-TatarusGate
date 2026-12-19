@@ -1188,7 +1188,7 @@ async fn refused_after_check(
 
 /// A stream refused at its request headers, before any `CONTINUE`: nothing
 /// is sent after the headers, as Envoy in `NONE` mode sends nothing more and
-/// in `STREAMED` mode does not wait for the reply.
+/// a refused stream gets no body in any mode.
 async fn refused_at_headers(first: &ProcessingRequest) -> (ProcessingResponse, Log) {
     let mut rig = Rig::start(Scenario::new());
     let (claim, _) = rig.allowed().await;
