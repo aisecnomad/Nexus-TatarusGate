@@ -39,9 +39,9 @@ use tatarus_token::{
     ActorProof, CalleeKind, Caller, Commit, Committed, Confirmation, Counter, DelegationClaims,
     ExchangeRequest, Holder, Intent, IntentField, Issued, IssuerKeys, Limit, LimitError, LimitId,
     Lineage, MAX_LIMIT_ID_LEN, MAX_LIMITS, MintEntry, MintError, MintInputs, MintPorts,
-    Reservation, Scope, Snapshot, Spend, Standing, Step, Stored, Target, ToolLimit, Total,
-    TotalKey, TotalsRead, TreeRecord, TreeSpec, Unavailable, VerifiedToken, Version, WorkingKey,
-    mint, sign, verify,
+    OperationEnvelope, Reservation, Scope, Snapshot, Spend, Standing, Step, Stored, Target,
+    ToolLimit, Total, TotalKey, TotalsRead, TreeRecord, TreeSpec, Unavailable, VerifiedToken,
+    Version, WorkingKey, mint, sign, verify,
 };
 
 const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
@@ -668,13 +668,34 @@ impl World {
         ports: &mut Ports<'_>,
         now: UnixMillis,
     ) -> Result<Issued, MintError> {
+        self.exchange_for(
+            parent, caller, resource, scope, limits, spend, approval, None, ports, now,
+        )
+    }
+
+    /// `exchange_under`, with the operation envelope the Token Service bound
+    /// the token to, if any.
+    #[allow(clippy::too_many_arguments)]
+    fn exchange_for(
+        &self,
+        parent: &VerifiedToken,
+        caller: &Caller,
+        resource: &str,
+        scope: &str,
+        limits: &[Limit],
+        spend: Option<Spend<'_>>,
+        approval: Option<Sha256Digest>,
+        operation: Option<&OperationEnvelope>,
+        ports: &mut Ports<'_>,
+        now: UnixMillis,
+    ) -> Result<Issued, MintError> {
         let request = ExchangeRequest {
             resources: vec![resource.to_owned()],
             scope: Some(scope.to_owned()),
             lifetime: None,
         };
         let inputs = MintInputs {
-            operation: None,
+            operation,
             issuer: &self.issuer,
             caller,
             audience_identity: self
@@ -1906,6 +1927,71 @@ fn an_intent_for_another_call_is_refused_before_any_other_read() {
             NOW,
         )
         .unwrap();
+}
+
+/// The envelope the Token Service binds a token to, for `operation` and the
+/// request whose digest is `request`.
+fn envelope(operation: &OperationId, request: Sha256Digest) -> OperationEnvelope {
+    OperationEnvelope {
+        operation_id: operation.clone(),
+        request_digest: request,
+        intent_digest: sha256(b"attested WAL record"),
+        backend: BackendName::parse("erp").unwrap(),
+        tool: ToolName::parse("ledger.write").unwrap(),
+        tool_pin: sha256(b"definition"),
+        registry_version: 24,
+        policy_bundle_versions: [(Namespace::parse("platform").unwrap(), 42)].into(),
+        expected_preview: None,
+    }
+}
+
+#[test]
+fn the_envelope_a_token_carries_must_be_for_the_operation_and_request_of_its_intent() {
+    let world = World::new();
+    let limits = [per_user()];
+    let operation = op(1);
+    let bytes = payment(600);
+    world.write(world.intent(ALICE_1, Agent::Coordinator, &operation, &bytes, NOW));
+    let spend = Spend {
+        operation: &operation,
+        amount: 600,
+        request: sha256(&bytes),
+    };
+    let (parent, caller) = world.party(ALICE_1, Agent::Coordinator);
+    let issue = |envelope: Option<&OperationEnvelope>| {
+        world.exchange_for(
+            parent,
+            &caller,
+            ERP,
+            "ledger:write",
+            &limits,
+            Some(spend),
+            None,
+            envelope,
+            &mut world.ports(),
+            NOW,
+        )
+    };
+    let before = world.state();
+
+    // An envelope for another operation: the token would authorize a dispatch
+    // its reservation is not for. Refused as the operator's intent mismatch,
+    // and nothing is reserved.
+    let error = issue(Some(&envelope(&op(2), sha256(&bytes)))).unwrap_err();
+    refused_for_its_intent(error, MintError::IntentMismatch(IntentField::Operation));
+    assert_eq!(world.state(), before);
+
+    // An envelope for another request than the intent's.
+    let error = issue(Some(&envelope(&operation, sha256(b"another request")))).unwrap_err();
+    refused_for_its_intent(error, MintError::IntentMismatch(IntentField::Request));
+    assert_eq!(world.state(), before);
+
+    // The envelope of the intent's own operation and request is carried.
+    let issued = issue(Some(&envelope(&operation, sha256(&bytes)))).unwrap();
+    assert_eq!(
+        issued.claims.operation.as_ref().map(|e| &e.operation_id),
+        Some(&operation)
+    );
 }
 
 #[test]

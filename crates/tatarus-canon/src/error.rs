@@ -15,9 +15,13 @@ pub enum EncodeError {
     /// `null` in its place would change what a signature covers.
     #[error("a number is NaN or infinite")]
     NotFinite,
-    /// An integer is beyond 2^53 - 1 in magnitude. A parser that reads
-    /// numbers as doubles cannot tell it from its neighbours.
-    #[error("an integer is outside the range -(2^53 - 1) to 2^53 - 1")]
+    /// An integer is beyond 2^53 - 1 in magnitude, or a double is from 2^53
+    /// up to 10^21 in magnitude. A parser that reads numbers as doubles
+    /// cannot tell such an integer from its neighbours, and
+    /// [`parse`](crate::parse) refuses such a number however it is written,
+    /// so writing one would make bytes that the strict parser does not read
+    /// back.
+    #[error("a number is outside the range -(2^53 - 1) to 2^53 - 1 and below 10^21 in magnitude")]
     IntegerOutOfRange,
     /// A map key is not a string. JSON object names are strings, and turning
     /// another type into one is a choice the caller has to make in the type.
@@ -56,15 +60,20 @@ pub enum DecodeError {
         max: usize,
     },
     /// The value does not have the shape the type asks for: a missing field,
-    /// a field of the wrong kind, an unknown field the type forbids. The text
-    /// is the type's own message, escaped and cut to a fixed length.
-    #[error("the value does not fit the type: {0}")]
-    Mismatch(String),
+    /// a field of the wrong kind, an unknown field the type forbids. The
+    /// message `serde` composes for these quotes the member names and the
+    /// values of the document being read, and an error message ends up in
+    /// logs and receipts, so it is not kept: the error says only that the
+    /// value does not fit.
+    #[error(
+        "the value does not fit the type: a member is missing, of the wrong kind, or not one the type allows"
+    )]
+    Mismatch,
 }
 
 impl serde::de::Error for DecodeError {
-    fn custom<T: std::fmt::Display>(message: T) -> Self {
-        Self::Mismatch(excerpt(&message))
+    fn custom<T: std::fmt::Display>(_message: T) -> Self {
+        Self::Mismatch
     }
 }
 

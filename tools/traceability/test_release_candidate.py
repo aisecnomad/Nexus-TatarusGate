@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import os
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -71,6 +72,8 @@ class Review(unittest.TestCase):
         ).stdout.strip()
 
     def sign(self, role, record, namespace, *, key=None):
+        if not (shutil.which("ssh-keygen") or os.environ.get("CI")):
+            self.skipTest("ssh-keygen is not installed (set CI=1 to fail instead of skipping)")
         if key is None:
             key = role
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key],

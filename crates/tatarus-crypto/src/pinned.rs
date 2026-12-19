@@ -128,6 +128,11 @@ impl PinnedKey {
     /// the header says, because there is no other to choose. Otherwise the
     /// header must carry a `kid`, and it must equal the `kid` of a pinned
     /// key exactly.
+    ///
+    /// A key without a `kid` pinned beside other keys is therefore never
+    /// selected: no header can name it. That fails closed, and it is a
+    /// configuration mistake, so the loaders of a configuration should
+    /// refuse it rather than pin a key that can verify nothing.
     #[must_use]
     pub fn select<'k>(keys: &'k [PinnedKey], kid: Option<&str>) -> KeySelection<'k> {
         if let [only] = keys
@@ -200,6 +205,39 @@ mod tests {
             PinnedKey::select(&one_named, Some("b")),
             KeySelection::NotPinned
         );
+    }
+
+    #[test]
+    fn an_unnamed_key_beside_a_named_one_is_never_selected() {
+        let named = IssuerKey::es256(p256().public_key()).unwrap();
+        let unnamed = IssuerKey::es256(p256().public_key()).unwrap();
+        let keys = [
+            PinnedKey {
+                kid: Some("a".into()),
+                key: named.clone(),
+            },
+            PinnedKey {
+                kid: None,
+                key: unnamed,
+            },
+        ];
+        // The named key is reachable by its kid, and by nothing else.
+        assert_eq!(
+            PinnedKey::select(&keys, Some("a")),
+            KeySelection::Key(&named)
+        );
+        // The unnamed key is reachable by no header at all: not by a missing
+        // kid, not by an empty one, not by any other spelling.
+        assert_eq!(PinnedKey::select(&keys, None), KeySelection::KidMissing);
+        assert_eq!(PinnedKey::select(&keys, Some("")), KeySelection::NotPinned);
+        assert_eq!(PinnedKey::select(&keys, Some("b")), KeySelection::NotPinned);
+        // The same with the unnamed key first, so order does not decide.
+        let reversed = [keys[1].clone(), keys[0].clone()];
+        assert_eq!(
+            PinnedKey::select(&reversed, Some("a")),
+            KeySelection::Key(&named)
+        );
+        assert_eq!(PinnedKey::select(&reversed, None), KeySelection::KidMissing);
     }
 
     #[test]

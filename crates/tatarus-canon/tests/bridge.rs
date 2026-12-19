@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{
     DecodeError, EncodeError, Limits, Number, ParseAsError, ParseError, Value, canonical_bytes_of,
-    from_serde_json, from_value, parse, parse_as, to_serde_json, to_value,
+    from_serde_json, from_value, parse, parse_as, to_canonical_bytes, to_serde_json, to_value,
 };
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -257,7 +257,7 @@ fn parse_as_refuses_what_parse_refuses_and_what_the_type_refuses() {
     ));
     assert!(matches!(
         parse_as::<Call>(br#"{"tool":"a"}"#, &limits),
-        Err(ParseAsError::Decode(DecodeError::Mismatch(_)))
+        Err(ParseAsError::Decode(DecodeError::Mismatch))
     ));
     let ok = br#"{"tool":"pay","amount":500.50,"count":2,"note":null,"tags":["a","b"]}"#;
     assert_eq!(parse_as::<Call>(ok, &limits).unwrap(), call());
@@ -273,12 +273,12 @@ fn unknown_fields_are_refused_when_the_type_says_so() {
     }
     assert!(matches!(
         parse_as::<Strict>(br#"{"a":1,"b":2}"#, &Limits::DEFAULT),
-        Err(ParseAsError::Decode(DecodeError::Mismatch(_)))
+        Err(ParseAsError::Decode(DecodeError::Mismatch))
     ));
 }
 
 #[test]
-fn decode_errors_escape_and_cut_what_they_quote() {
+fn a_hostile_document_leaves_a_decode_error_short_and_printable() {
     #[derive(Debug, Deserialize)]
     struct OnlyNumber {
         #[allow(dead_code)]
@@ -335,6 +335,12 @@ fn serde_json_conversions_are_exact_and_apply_the_number_rules() {
     }
     let json: serde_json::Value = serde_json::from_str("1.0").unwrap();
     assert_eq!(from_serde_json(&json).unwrap().as_i64(), Some(1));
+    // 1e20 is a double `serde_json` keeps as a float. Its canonical spelling
+    // is plain digits, which `parse` refuses, so the bridge must refuse it too.
+    let json: serde_json::Value = serde_json::from_str("1e20").unwrap();
+    assert_eq!(from_serde_json(&json), Err(EncodeError::IntegerOutOfRange));
+    let json: serde_json::Value = serde_json::from_str("1e21").unwrap();
+    assert!(from_serde_json(&json).is_ok());
     let mut deep = serde_json::Value::Null;
     for _ in 0..127 {
         deep = serde_json::Value::Array(vec![deep]);
@@ -347,9 +353,89 @@ fn serde_json_conversions_are_exact_and_apply_the_number_rules() {
 
 #[test]
 fn canonical_bytes_of_a_value_that_holds_a_large_double_is_the_rfc_spelling() {
+    // The one way to such bytes is a `Value` built by hand: `to_value`
+    // refuses the double, and `parse` refuses the bytes.
     let value = Value::Number(Number::from_f64(1e20).unwrap());
+    assert_eq!(to_canonical_bytes(&value), b"100000000000000000000");
     assert_eq!(
-        canonical_bytes_of(&value).unwrap(),
-        b"100000000000000000000"
+        canonical_bytes_of(&value).unwrap_err(),
+        EncodeError::IntegerOutOfRange
     );
+    assert!(matches!(
+        parse(b"100000000000000000000", &Limits::DEFAULT),
+        Err(ParseError::NumberOutOfRange { .. })
+    ));
+}
+
+#[test]
+fn a_decode_error_never_quotes_the_document() {
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Strict {
+        #[allow(dead_code)]
+        amount: u64,
+    }
+    // An unknown member name, a value of the wrong kind and a missing member
+    // each make serde compose a message that quotes the document. None of
+    // what the document says reaches the error, however it is displayed.
+    let documents: [&[u8]; 3] = [
+        br#"{"amount":1,"token-shaped-member":2}"#,
+        br#"{"amount":"not-for-the-log"}"#,
+        br#"{"other":"not-for-the-log"}"#,
+    ];
+    for document in documents {
+        let error = parse_as::<Strict>(document, &Limits::DEFAULT).unwrap_err();
+        assert_eq!(error, ParseAsError::Decode(DecodeError::Mismatch));
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(!text.contains("not-for-the-log"), "{text}");
+            assert!(!text.contains("token-shaped-member"), "{text}");
+            assert!(!text.contains("amount"), "{text}");
+        }
+    }
+    let value = parse(br#"{"amount":"not-for-the-log"}"#, &Limits::DEFAULT).unwrap();
+    let error = from_value::<Strict>(&value).unwrap_err();
+    assert_eq!(error, DecodeError::Mismatch);
+    assert!(!error.to_string().contains("not-for-the-log"));
+}
+
+#[test]
+fn to_value_refuses_a_double_that_parse_would_refuse_when_written() {
+    // 2^53 and above, below 10^21: written as plain digits that the strict
+    // parser refuses (decision V9), so they are refused here instead.
+    for refused in [
+        9_007_199_254_740_992.0_f64,
+        -9_007_199_254_740_992.0,
+        1e20,
+        123_456_789_012_345_680_000.0,
+        999_999_999_999_999_900_000.0,
+    ] {
+        assert_eq!(
+            to_value(&refused).unwrap_err(),
+            EncodeError::IntegerOutOfRange,
+            "{refused}"
+        );
+    }
+    // A single-precision float is widened through its shortest decimal, and
+    // the same rule applies to what that names.
+    assert_eq!(
+        to_value(&1e20_f32).unwrap_err(),
+        EncodeError::IntegerOutOfRange
+    );
+    // Everything else that is written reads back as the same value.
+    for accepted in [
+        9_007_199_254_740_991.0_f64,
+        -9_007_199_254_740_991.0,
+        1e21,
+        1.5e22,
+        0.5,
+        1e-7,
+    ] {
+        let value = to_value(&accepted).unwrap();
+        let bytes = canonical_bytes_of(&accepted).unwrap();
+        assert_eq!(
+            parse(&bytes, &Limits::DEFAULT).unwrap(),
+            value,
+            "{accepted}"
+        );
+    }
 }

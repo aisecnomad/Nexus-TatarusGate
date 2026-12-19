@@ -2508,6 +2508,7 @@ dependencies = [
  "base64",
  "hex",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "tatarus-core",
