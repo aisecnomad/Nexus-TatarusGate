@@ -108,15 +108,18 @@ index 1cb79eff..ae01d3a5 100644
 +[[package]]
  name = "rustc-literal-escaper"
 diff --git a/Cargo.toml b/Cargo.toml
-index 1b0f6f9d..b47ff4eb 100644
+index 6e4ae602..b47ff4eb 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -49,10 +49,10 @@
+@@ -50,13 +50,13 @@
  # Third-party crates: cryptography and TLS. All cryptography goes through
  # tatarus-crypto, which is the only crate that names aws-lc-rs. A FIPS build
  # swaps the `aws-lc-sys` feature for `fips` on this one line.
 -aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 +aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["fips"] }
+ # PKCS#11 client for the hardware KeyManager adapter. It loads a vendor module
+ # and never implements a primitive of its own.
+ cryptoki = { version = "=0.12.1", default-features = false }
  zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
  # No `tls12` feature: TLS 1.2 is not compiled in.
 -rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
