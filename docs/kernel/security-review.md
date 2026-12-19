@@ -249,11 +249,11 @@ reason = "brings its own TLS, proxy and redirect behaviour; use tatarus-net"
   `\u` escape, and refuses any `crit`, because this module understands no
   extension (RFC 7515 section 4.1.11). `verify_compact` is unchanged, so no
   other branch breaks.
-- Structural fix, not done: make `verify_compact` crate-private once its
-  callers have moved. `tatarus-token` on `zealous-bardeen`'s branch calls it
-  and makes its own check (`AlgNotPinned`, `AlgRefused`), so removing it now
-  would break that branch. Residual risk until then: a caller that picks the
-  unpinned function gets the gap back.
+- Structural fix (done): `verify_compact` is private to `tatarus-crypto`
+  (`pub(crate)`), and `tatarus-token` verifies through
+  `verify_compact_pinned_low_s`. No crate outside `tatarus-crypto` can call the
+  check that does not read the header, so the residual risk recorded here, a
+  caller that picks the unpinned function, no longer exists.
 - Verify: `cargo test -p tatarus-crypto --lib jws`; the seven tests are listed
   under `DEL-012` in `docs/traceability/evidence.md`.
 - Maps to: CWE-347; RFC 8725 section 3.1.

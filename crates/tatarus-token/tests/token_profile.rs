@@ -208,11 +208,22 @@ fn the_decoder_refuses_every_other_shape() {
             ClaimsError::Shape,
         ),
         (
-            "sub twice, once escaped",
+            "sub twice",
             replace_once(
                 &good,
                 r#""client_id":"#,
                 r#""sub":"usr_0000000000000000","client_id":"#,
+            ),
+            ClaimsError::Shape,
+        ),
+        (
+            // `\u0073ub` is `sub` to every JSON parser. A duplicate check on
+            // the raw text would let the second spelling through.
+            "sub twice, once escaped",
+            replace_once(
+                &good,
+                r#""client_id":"#,
+                r#""\u0073ub":"usr_0000000000000000","client_id":"#,
             ),
             ClaimsError::Shape,
         ),
