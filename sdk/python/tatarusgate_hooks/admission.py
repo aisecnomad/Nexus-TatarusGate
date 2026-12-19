@@ -84,8 +84,13 @@ def _manifest(name: str, bundle: bytes, anchor: bytes) -> dict[str, str]:
     _require(envelope["payloadType"] == _PAYLOAD)
     signed = _only(envelope["signatures"])
     _require(set(signed) == {"keyid", "sig"} and signed["keyid"] == "")
-    signature = base64.b64decode(signed["sig"], validate=True)
-    payload = base64.b64decode(envelope["payload"], validate=True)
+    sig_b64 = signed["sig"]
+    payload_b64 = envelope["payload"]
+    _require(isinstance(sig_b64, str) and isinstance(payload_b64, str))
+    signature = base64.b64decode(sig_b64, validate=True)
+    payload = base64.b64decode(payload_b64, validate=True)
+    _require(base64.b64encode(signature).decode("ascii") == sig_b64)
+    _require(base64.b64encode(payload).decode("ascii") == payload_b64)
     prefix = f"DSSEv1 {len(_PAYLOAD)} {_PAYLOAD} {len(payload)} ".encode("ascii")
     key.verify(signature, prefix + payload, ec.ECDSA(hashes.SHA256()))
 
