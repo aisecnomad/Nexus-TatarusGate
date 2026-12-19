@@ -87,7 +87,9 @@ export async function registerVercel({ python, socketPath, daemonUid, txn }) {
   const handle = await exchange(python, { ...endpoint, op: "register", txn });
   if (typeof handle?.session !== "string" || !Number.isFinite(handle.expires)) throw unavailable();
   return definitions => bindTools(definitions, async request => {
-    const response = await exchange(python, { ...request, ...endpoint, ...handle });
+    const response = await exchange(python, {
+      ...request, ...endpoint, session: handle.session, expires: handle.expires,
+    });
     if (response?.allowed !== true) throw unavailable();
   });
 }

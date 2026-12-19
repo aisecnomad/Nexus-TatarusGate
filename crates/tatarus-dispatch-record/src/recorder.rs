@@ -150,8 +150,13 @@ impl DispatchRecorder {
     }
 
     /// Validates and installs `next`, running `commit` under the signer write
-    /// lock so a companion signer (such as the receipt spool's) can rotate
-    /// atomically. If `commit` returns `Err`, the previous signer remains active.
+    /// lock before the install so a companion signer (such as the receipt
+    /// spool's) can be rotated first. If `commit` returns `Err`, the previous
+    /// signer remains active. This is atomic only with respect to this
+    /// recorder's readers and a synchronous `commit`: a companion whose
+    /// rotation is queued asynchronously (the receipt spool's writer thread)
+    /// still flips after this signer is installed, and can fail after `commit`
+    /// has returned `Ok`.
     ///
     /// # Errors
     /// Returns [`PairedRotationError::Signer`] if `next` fails rotation checks,

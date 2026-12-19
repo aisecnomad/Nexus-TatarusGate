@@ -109,18 +109,29 @@
       "properties": {
         "requests": {
           "type": "object",
-          "additionalProperties": false,
+          "additionalProperties": {"type": ["string", "number"]},
           "properties": {
             "cpu": {"type": ["string", "number"]},
-            "memory": {"type": "string", "minLength": 1}
+            "memory": {"type": ["string", "number"]}
           }
         },
         "limits": {
           "type": "object",
-          "additionalProperties": false,
+          "additionalProperties": {"type": ["string", "number"]},
           "properties": {
             "cpu": {"type": ["string", "number"]},
-            "memory": {"type": "string", "minLength": 1}
+            "memory": {"type": ["string", "number"]}
+          }
+        },
+        "claims": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {"type": "string", "minLength": 1},
+              "request": {"type": "string"}
+            }
           }
         }
       }
