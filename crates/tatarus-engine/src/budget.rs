@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tatarus_core::limits::delegation::TREE_MAX_TTL;
 use tatarus_core::{KeyId, PodUid, Sha256Digest, Subject, Txn, UnixMillis};
 use tatarus_crypto::{PublicKey, SignError, Signer, frame_fields, sha256};
 use tatarus_pep::Reservation;
@@ -304,6 +305,26 @@ pub fn sign_window_reset_event(
 /// Most distinct consumption timestamps one identity ledger keeps for window resets.
 const MAX_CONSUMED_TIMESTAMPS: usize = 4_096;
 
+/// How long a delegation tree's call count is kept after the ledger first saw
+/// the tree. No tree lives longer than [`TREE_MAX_TTL`] from its root, and the
+/// ledger cannot see a tree before its root, so once this has passed no token
+/// of the tree is valid and its count can be dropped without reopening its
+/// call cap. The margin covers clock disagreement between the Token Service
+/// and this node.
+pub const TREE_CALLS_RETENTION: Duration =
+    Duration::from_secs(TREE_MAX_TTL.as_secs() + TREE_CALLS_CLOCK_MARGIN.as_secs());
+
+/// Clock disagreement allowed for in [`TREE_CALLS_RETENTION`].
+const TREE_CALLS_CLOCK_MARGIN: Duration = Duration::from_secs(5 * 60);
+
+/// Entries of each map one reservation examines for eviction, round-robin.
+/// Each reservation adds at most one identity entry and one tree entry and
+/// examines this many of each, so an expired entry waits at most
+/// `len / SWEEP_PER_RESERVE` reservations: each map holds at most
+/// `live * k / (k - 1)` entries, `k` this constant and `live` the entries
+/// still in use (`BudgetLedger::sweep`).
+const SWEEP_PER_RESERVE: usize = 4;
+
 #[derive(Debug, Clone)]
 struct IdentityLedger {
     /// Settled units: always the sum of `consumed`.
@@ -313,7 +334,14 @@ struct IdentityLedger {
     /// `reserved_units`: a key with any live reservation is never pruned.
     live_reservations: u64,
     window_start: UnixMillis,
+    /// When the current window began by a reset, local or signed: consume
+    /// events recorded before it are stale.
     last_reset_at: Option<UnixMillis>,
+    /// Whether a signed window reset was applied. Its watermark keeps
+    /// rejecting a replay of that reset, a permissive event, so the entry is
+    /// never dropped. A local roll's watermark only rejects restrictive consume
+    /// events: dropping it can only count more spend, never less.
+    signed_reset: bool,
     /// Settled units by the time they were consumed (milliseconds), so a window reset
     /// clears only what predates `new_window_start`. Bounded by
     /// [`MAX_CONSUMED_TIMESTAMPS`]: the oldest entry is folded into its successor, which
@@ -329,6 +357,7 @@ impl IdentityLedger {
             live_reservations: 0,
             window_start,
             last_reset_at: None,
+            signed_reset: false,
             consumed: BTreeMap::new(),
         }
     }
@@ -362,6 +391,60 @@ impl IdentityLedger {
         self.window_start = new_window_start;
         self.last_reset_at = Some(new_window_start);
     }
+
+    /// Starts a new window on an authority-signed reset.
+    fn start_signed_window(&mut self, new_window_start: UnixMillis) {
+        self.start_window(new_window_start);
+        self.signed_reset = true;
+    }
+
+    /// Whether the entry holds nothing a later call or event depends on, so
+    /// that dropping it changes no decision: no live reservation (even a
+    /// zero-unit one, whose settlement must still be recorded), no signed
+    /// reset watermark, and no settled spend that counts at `now`.
+    ///
+    /// Settled spend counts until its window ends. With `window_secs` zero
+    /// spend never expires. Otherwise a window that has ended is rolled at
+    /// `now` by the next reservation, which keeps only spend consumed at or
+    /// after `now`: an entry whose window ended and that holds no such spend
+    /// is what the roll would leave empty.
+    fn is_idle(&self, now: UnixMillis, window_secs: u32) -> bool {
+        if self.live_reservations != 0 || self.reserved_units != 0 || self.signed_reset {
+            return false;
+        }
+        if self.settled_units == 0 {
+            return true;
+        }
+        if window_secs == 0 {
+            return false;
+        }
+        let end = self
+            .window_start
+            .plus(Duration::from_secs(u64::from(window_secs)));
+        now.0 >= end.0
+            && self
+                .consumed
+                .last_key_value()
+                .is_none_or(|(at, _)| *at < now.0)
+    }
+}
+
+/// Calls counted for one delegation tree (`DEP-246`).
+#[derive(Debug, Clone, Copy)]
+struct TreeCalls {
+    /// Calls reserved and not released: live and settled ones.
+    calls: u64,
+    /// Calls reserved and neither settled nor released.
+    live: u64,
+    /// When the ledger first counted a call of the tree.
+    first_seen: UnixMillis,
+}
+
+impl TreeCalls {
+    /// Whether the tree has ended for certain, so its count can be dropped.
+    fn has_expired(&self, now: UnixMillis) -> bool {
+        self.live == 0 && now.0 >= self.first_seen.plus(TREE_CALLS_RETENTION).0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -385,7 +468,11 @@ pub struct BudgetLedger {
     default_policy: BudgetPolicy,
     overrides: BTreeMap<BudgetKey, BudgetPolicy>,
     identities: BTreeMap<BudgetKey, IdentityLedger>,
-    txn_calls: BTreeMap<(String, String), u64>,
+    txn_calls: BTreeMap<(String, String), TreeCalls>,
+    /// Where the next sweep of `identities` resumes.
+    identity_cursor: Option<BudgetKey>,
+    /// Where the next sweep of `txn_calls` resumes.
+    txn_cursor: Option<(String, String)>,
     reservations: BTreeMap<u64, ActiveReservation>,
     next_reservation_id: u64,
     authority_key: Option<PublicKey>,
@@ -409,6 +496,8 @@ impl BudgetLedger {
             overrides: BTreeMap::new(),
             identities: BTreeMap::new(),
             txn_calls: BTreeMap::new(),
+            identity_cursor: None,
+            txn_cursor: None,
             reservations: BTreeMap::new(),
             next_reservation_id: 1,
             authority_key: None,
@@ -482,16 +571,110 @@ impl BudgetLedger {
 
     /// Drops the ledger of `key` once it holds nothing: no settled or reserved units, no
     /// live reservation (even a zero-unit one, whose settlement must still be recorded)
-    /// and no applied reset whose watermark must keep rejecting stale events.
+    /// and no applied signed reset whose watermark must keep rejecting its replay.
     fn prune_if_idle(&mut self, key: &BudgetKey) {
         if self.identities.get(key).is_some_and(|l| {
             l.settled_units == 0
                 && l.reserved_units == 0
                 && l.live_reservations == 0
-                && l.last_reset_at.is_none()
+                && !l.signed_reset
         }) {
             self.identities.remove(key);
         }
+    }
+
+    /// Drops every entry that no longer bears on a decision at `now`: identity ledgers
+    /// whose spend has expired with their window and that hold no reservation or signed
+    /// reset, and delegation trees past [`TREE_CALLS_RETENTION`] with no live call.
+    ///
+    /// Each [`Self::reserve`] sweeps a few entries of each map in turn, which bounds
+    /// both maps by the identities and trees still in use. This sweeps them whole, for
+    /// an operator's periodic task. A clock that runs backwards drops nothing early: an
+    /// entry is dropped only once `now` is past its end.
+    pub fn sweep(&mut self, now: UnixMillis) {
+        let idle: Vec<BudgetKey> = self
+            .identities
+            .iter()
+            .filter(|(key, ledger)| ledger.is_idle(now, self.policy_for(key).window_secs))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in idle {
+            self.identities.remove(&key);
+        }
+        self.txn_calls.retain(|_, tree| !tree.has_expired(now));
+        self.identity_cursor = None;
+        self.txn_cursor = None;
+    }
+
+    /// Examines up to [`SWEEP_PER_RESERVE`] entries of each map after its cursor,
+    /// wrapping at the end, and drops those [`Self::sweep`] would drop.
+    fn sweep_some(&mut self, now: UnixMillis) {
+        let start = self.identity_cursor.take();
+        let candidates: Vec<BudgetKey> = match &start {
+            Some(after) => self
+                .identities
+                .range::<BudgetKey, _>((
+                    std::ops::Bound::Excluded(after),
+                    std::ops::Bound::Unbounded,
+                ))
+                .chain(self.identities.iter())
+                .take(SWEEP_PER_RESERVE)
+                .map(|(key, _)| key.clone())
+                .collect(),
+            None => self
+                .identities
+                .keys()
+                .take(SWEEP_PER_RESERVE)
+                .cloned()
+                .collect(),
+        };
+        for key in &candidates {
+            let window_secs = self.policy_for(key).window_secs;
+            if self
+                .identities
+                .get(key)
+                .is_some_and(|ledger| ledger.is_idle(now, window_secs))
+            {
+                self.identities.remove(key);
+            }
+        }
+        self.identity_cursor = candidates.last().cloned();
+
+        let start = self.txn_cursor.take();
+        let candidates: Vec<(String, String)> = match &start {
+            Some(after) => self
+                .txn_calls
+                .range::<(String, String), _>((
+                    std::ops::Bound::Excluded(after),
+                    std::ops::Bound::Unbounded,
+                ))
+                .chain(self.txn_calls.iter())
+                .take(SWEEP_PER_RESERVE)
+                .map(|(key, _)| key.clone())
+                .collect(),
+            None => self
+                .txn_calls
+                .keys()
+                .take(SWEEP_PER_RESERVE)
+                .cloned()
+                .collect(),
+        };
+        for key in &candidates {
+            if self
+                .txn_calls
+                .get(key)
+                .is_some_and(|tree| tree.has_expired(now))
+            {
+                self.txn_calls.remove(key);
+            }
+        }
+        self.txn_cursor = candidates.last().cloned();
+    }
+
+    /// How many identity ledgers and delegation-tree counts the ledger holds.
+    #[must_use]
+    pub fn tracked_entries(&self) -> (usize, usize) {
+        (self.identities.len(), self.txn_calls.len())
     }
 
     /// Total settled + currently reserved units for `key`.
@@ -523,8 +706,7 @@ impl BudgetLedger {
     pub fn txn_call_count(&self, tenant_id: &str, txn: &Txn) -> u64 {
         self.txn_calls
             .get(&(tenant_id.to_owned(), txn.as_str().to_owned()))
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |tree| tree.calls)
     }
 
     fn roll_elapsed_window(&mut self, key: &BudgetKey, now: UnixMillis, window_secs: u32) {
@@ -583,6 +765,10 @@ impl BudgetLedger {
         let eff_call_cap =
             outage.effective_cap(policy.txn_call_cap.min(identity_policy.txn_call_cap));
 
+        // Entries that no longer bear on any decision are dropped a few at a
+        // time, so neither map grows with identities or trees no longer in use.
+        self.sweep_some(now);
+
         // A window that has ended drops settled spend locally. An authority
         // reset remains the backstop for a clock that runs backwards.
         self.roll_elapsed_window(key, now, policy.window_secs);
@@ -591,7 +777,7 @@ impl BudgetLedger {
         }
 
         let txn_key = (key.tenant_id.clone(), txn.as_str().to_owned());
-        let current_calls = self.txn_calls.get(&txn_key).copied().unwrap_or(0);
+        let current_calls = self.txn_calls.get(&txn_key).map_or(0, |tree| tree.calls);
         if current_calls.saturating_add(1) > eff_call_cap {
             return Err(BudgetDenyReason::TxnCallCapExhausted {
                 retry_after_secs: policy.window_secs.max(1),
@@ -642,8 +828,13 @@ impl BudgetLedger {
             .or_insert_with(|| IdentityLedger::new(now));
         ledger.reserved_units = ledger.reserved_units.saturating_add(estimated_units);
         ledger.live_reservations = ledger.live_reservations.saturating_add(1);
-        self.txn_calls
-            .insert(txn_key.clone(), current_calls.saturating_add(1));
+        let tree = self.txn_calls.entry(txn_key.clone()).or_insert(TreeCalls {
+            calls: 0,
+            live: 0,
+            first_seen: now,
+        });
+        tree.calls = tree.calls.saturating_add(1);
+        tree.live = tree.live.saturating_add(1);
 
         let id = self.mint_reservation_id(key, now);
         self.reservations.insert(
@@ -669,9 +860,10 @@ impl BudgetLedger {
             ledger.live_reservations = ledger.live_reservations.saturating_sub(1);
         }
         self.prune_if_idle(&active.key);
-        let remove_txn = if let Some(calls) = self.txn_calls.get_mut(&active.txn_key) {
-            *calls = calls.saturating_sub(1);
-            *calls == 0
+        let remove_txn = if let Some(tree) = self.txn_calls.get_mut(&active.txn_key) {
+            tree.calls = tree.calls.saturating_sub(1);
+            tree.live = tree.live.saturating_sub(1);
+            tree.calls == 0
         } else {
             false
         };
@@ -698,6 +890,10 @@ impl BudgetLedger {
         let Some(active) = self.reservations.remove(&reservation.0) else {
             return false;
         };
+        // The call stays counted against its tree; it is no longer live.
+        if let Some(tree) = self.txn_calls.get_mut(&active.txn_key) {
+            tree.live = tree.live.saturating_sub(1);
+        }
         let policy = self.policy_for(&active.key);
         let identity_policy = self.policy_for(&active.key.identity_scope());
         let mut within_key_cap = true;
@@ -918,7 +1114,7 @@ impl BudgetLedger {
                         .last_reset_at
                         .is_none_or(|prev| prev.0 < event.new_window_start.0)
                 {
-                    pod_ledger.start_window(event.new_window_start);
+                    pod_ledger.start_signed_window(event.new_window_start);
                 }
             }
         }
@@ -926,7 +1122,7 @@ impl BudgetLedger {
         self.identities
             .entry(event.key.clone())
             .or_insert_with(|| IdentityLedger::new(event.new_window_start))
-            .start_window(event.new_window_start);
+            .start_signed_window(event.new_window_start);
         Ok(())
     }
 }
@@ -989,12 +1185,13 @@ mod tests {
         assert!(ledger.settle(r, 10));
         assert_eq!(ledger.identities.len(), 1);
 
-        // An entry carrying a reset watermark is never pruned.
+        // An entry carrying a signed reset watermark is never pruned.
         let mut ledger = small_ledger();
         ledger.identities.insert(
             k.clone(),
             IdentityLedger {
                 last_reset_at: Some(T0),
+                signed_reset: true,
                 ..IdentityLedger::new(T0)
             },
         );
@@ -1066,5 +1263,187 @@ mod tests {
         assert_eq!(early.settled_units, u64::try_from(total).unwrap());
         ledger.start_window(UnixMillis(T0.0 + total));
         assert_eq!(ledger.settled_units, 0);
+    }
+
+    fn tree(n: u64) -> Txn {
+        Txn::parse(&format!("del-00000000-0000-4000-8000-{n:012}")).unwrap()
+    }
+
+    fn pod_key(n: u64) -> BudgetKey {
+        BudgetKey {
+            tenant_id: "tenant-a".to_owned(),
+            subject: Subject::parse("usr_0000000000000001").unwrap(),
+            pod: Some(PodUid::parse(&format!("00000000-0000-4000-8000-{n:012}")).unwrap()),
+        }
+    }
+
+    fn after(at: UnixMillis, d: Duration) -> UnixMillis {
+        at.plus(d)
+    }
+
+    #[test]
+    fn a_tree_count_is_kept_until_no_token_of_the_tree_can_be_valid() {
+        let mut ledger = small_ledger();
+        let k = key("tenant-a", "usr_0000000000000001", None);
+        for _ in 0..10 {
+            let r = ledger
+                .reserve(&k, &txn(), 1, OutageShare::CONNECTED, T0)
+                .unwrap();
+            assert!(ledger.settle(r, 1));
+        }
+        // At its cap. A sweep any time before the retention ends keeps the
+        // count, so the cap is not reopened while the tree may still be live.
+        let just_before = UnixMillis(after(T0, TREE_CALLS_RETENTION).0 - 1);
+        ledger.sweep(just_before);
+        assert_eq!(ledger.txn_call_count("tenant-a", &txn()), 10);
+        assert!(matches!(
+            ledger.reserve(&k, &txn(), 1, OutageShare::CONNECTED, just_before),
+            Err(BudgetDenyReason::TxnCallCapExhausted { .. })
+        ));
+        // The retention covers the longest tree life with a margin.
+        assert!(TREE_CALLS_RETENTION > TREE_MAX_TTL);
+        ledger.sweep(after(T0, TREE_CALLS_RETENTION));
+        assert_eq!(ledger.txn_call_count("tenant-a", &txn()), 0);
+        assert_eq!(ledger.tracked_entries().1, 0);
+    }
+
+    #[test]
+    fn a_tree_with_a_live_call_is_never_dropped() {
+        let mut ledger = small_ledger();
+        let k = key("tenant-a", "usr_0000000000000001", None);
+        let live = ledger
+            .reserve(&k, &txn(), 1, OutageShare::CONNECTED, T0)
+            .unwrap();
+        let far = after(T0, TREE_CALLS_RETENTION.saturating_mul(4));
+        ledger.sweep(far);
+        assert_eq!(ledger.txn_call_count("tenant-a", &txn()), 1);
+        assert!(ledger.settle(live, 1));
+        ledger.sweep(far);
+        assert_eq!(ledger.txn_call_count("tenant-a", &txn()), 0);
+    }
+
+    #[test]
+    fn a_clock_that_runs_backwards_drops_nothing() {
+        let mut ledger = small_ledger();
+        let k = key("tenant-a", "usr_0000000000000001", None);
+        let r = ledger
+            .reserve(&k, &txn(), 10, OutageShare::CONNECTED, T0)
+            .unwrap();
+        assert!(ledger.settle(r, 10));
+        ledger.sweep(UnixMillis(T0.0 - 3_600_000));
+        assert_eq!(ledger.tracked_entries(), (1, 1));
+        assert_eq!(ledger.total_used(&k), 10);
+    }
+
+    #[test]
+    fn settled_spend_is_dropped_only_once_its_window_has_ended() {
+        let mut ledger = small_ledger();
+        let k = key("tenant-a", "usr_0000000000000001", None);
+        let r = ledger
+            .reserve(&k, &txn(), 90, OutageShare::CONNECTED, T0)
+            .unwrap();
+        assert!(ledger.settle(r, 90));
+        let window = Duration::from_secs(60);
+        let inside = UnixMillis(after(T0, window).0 - 1);
+        ledger.sweep(inside);
+        assert_eq!(
+            ledger.total_used(&k),
+            90,
+            "spend counts for its whole window"
+        );
+        assert!(matches!(
+            ledger.reserve(&k, &tree(2), 20, OutageShare::CONNECTED, inside),
+            Err(BudgetDenyReason::IdentityBudgetExhausted { .. })
+        ));
+        // Once the window has ended, dropping the entry leaves what the next
+        // reservation's roll would have left: nothing.
+        let ended = after(T0, window);
+        ledger.sweep(ended);
+        assert_eq!(ledger.tracked_entries().0, 0);
+        assert!(
+            ledger
+                .reserve(&k, &tree(2), 100, OutageShare::CONNECTED, ended)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn spend_recorded_at_or_after_now_and_never_expiring_spend_are_kept() {
+        // A signed consume event may be recorded a little ahead of the local
+        // clock; a roll at `now` keeps it, so it is not dropped.
+        let mut ledger = small_ledger();
+        let k = key("tenant-a", "usr_0000000000000001", None);
+        let ended = after(T0, Duration::from_secs(60));
+        let mut entry = IdentityLedger::new(T0);
+        entry.record_settled(ended, 5);
+        ledger.identities.insert(k.clone(), entry);
+        ledger.sweep(ended);
+        assert_eq!(ledger.total_used(&k), 5);
+
+        // A policy with no window never expires spend.
+        let mut ledger = BudgetLedger::new(BudgetPolicy {
+            unit_cap: 100,
+            txn_call_cap: 10,
+            window_secs: 0,
+        });
+        let r = ledger
+            .reserve(&k, &txn(), 10, OutageShare::CONNECTED, T0)
+            .unwrap();
+        assert!(ledger.settle(r, 10));
+        ledger.sweep(after(T0, Duration::from_secs(365 * 24 * 3600)));
+        assert_eq!(ledger.total_used(&k), 10);
+    }
+
+    #[test]
+    fn a_signed_reset_watermark_is_never_dropped_and_still_refuses_its_replay() {
+        let signer =
+            tatarus_crypto::SigningKey::generate(tatarus_crypto::SignatureAlgorithm::Ed25519)
+                .unwrap();
+        let mut ledger = small_ledger();
+        ledger.set_authority_key(signer.public_key().clone());
+        let k = key("tenant-a", "usr_0000000000000001", None);
+        let reset = sign_window_reset_event(&signer, k.clone(), T0).unwrap();
+        ledger.apply_signed_window_reset(&reset).unwrap();
+        ledger.sweep(after(T0, TREE_CALLS_RETENTION.saturating_mul(4)));
+        assert_eq!(ledger.tracked_entries().0, 1);
+        assert!(matches!(
+            ledger.apply_signed_window_reset(&reset),
+            Err(BudgetStateError::StaleOrReplayedEvent)
+        ));
+    }
+
+    /// Every call from a new pod in a new tree, as when pods are replaced: the
+    /// maps stay bounded by what is still in use, with no explicit sweep.
+    #[test]
+    fn replaced_pods_and_ended_trees_do_not_grow_the_ledger() {
+        let mut ledger = BudgetLedger::new(BudgetPolicy {
+            unit_cap: u64::MAX / 4,
+            txn_call_cap: 10,
+            window_secs: 60,
+        });
+        let step = Duration::from_secs(61);
+        let mut now = T0;
+        let mut peak = (0, 0);
+        for n in 0..5_000_u64 {
+            let r = ledger
+                .reserve(&pod_key(n), &tree(n), 1, OutageShare::CONNECTED, now)
+                .unwrap();
+            assert!(ledger.settle(r, 1));
+            let (identities, trees) = ledger.tracked_entries();
+            peak = (peak.0.max(identities), peak.1.max(trees));
+            now = after(now, step);
+        }
+        // An identity entry lives one window (a call apart here); a tree count
+        // lives TREE_CALLS_RETENTION, which spans `alive` calls. The sweep
+        // visits each entry once every `len / SWEEP_PER_RESERVE` calls, so at
+        // most that many expired entries wait: len <= alive * k / (k - 1).
+        let alive = usize::try_from(TREE_CALLS_RETENTION.as_secs() / step.as_secs()).unwrap() + 2;
+        let bound = alive * SWEEP_PER_RESERVE / (SWEEP_PER_RESERVE - 1) + SWEEP_PER_RESERVE;
+        assert!(peak.0 <= 4, "identity entries peaked at {}", peak.0);
+        assert!(
+            peak.1 <= bound,
+            "tree counts peaked at {}, expected at most {bound}",
+            peak.1
+        );
     }
 }
