@@ -1,5 +1,6 @@
 """Unit and repository-ground-truth tests for tools/ci/crate_status.py."""
 
+import json
 import sys
 import tempfile
 import unittest
@@ -252,10 +253,191 @@ class CrateStatus(unittest.TestCase):
             [problem for problem, _ in problems.values()],
             ["is linked into a binary and still says it is library-only"],
         )
+        # The crate declared a tier, so a person promotes it first (the tests below).
+        manifest = self.root / "crates" / "island" / "Cargo.toml"
+        _write(manifest, cs.with_declared_tier(manifest.read_text(encoding="utf-8"), cs.SHIPPED))
         self.assertEqual(cs.main(["--root", str(self.root), "--write"]), 0)
         self.assertEqual(cs.main(["--root", str(self.root)]), 0)
         self.assertEqual(lib.read_text(encoding="utf-8"), "//! An island.\n")
         self.assertNotEqual(said, "//! An island.\n")
+
+    # ---- The boundary: tiers, their declarations, default-members, the manifest ----
+
+    def _settled(self) -> None:
+        _write(self.root / cs.PAGE, "stale\n")
+        self.assertEqual(cs.main(["--root", str(self.root), "--write"]), 0)
+        self.assertEqual(cs.main(["--root", str(self.root)]), 0)
+
+    def _tiers(self) -> dict[str, str]:
+        return {name: info["tier"] for name, info in cs.survey(self.root).items()}
+
+    def test_the_boundary_in_the_repository_is_what_the_dependency_graph_says(self):
+        crates = cs.survey(ROOT)
+        crossings, rewrites = cs.tier_problems(ROOT, crates)
+        self.assertEqual(crossings, [])
+        self.assertEqual(sorted(str(path.relative_to(ROOT)) for path in rewrites), [])
+        self.assertEqual(cs.default_members(ROOT), cs.shipped_paths(crates))
+        self.assertEqual((ROOT / cs.MANIFEST).read_text(encoding="utf-8"), cs.manifest_json(crates))
+        # Read the manifests directly as well: a crate declares a tier exactly when
+        # no binary links it.
+        for name, info in crates.items():
+            text = (ROOT / info["path"] / "Cargo.toml").read_text(encoding="utf-8")
+            self.assertEqual(cs.TIER_TABLE in text, not info["linked_by"], name)
+        self.assertEqual(cs.main(["--root", str(ROOT)]), 0)
+
+    def test_a_crate_is_shipped_test_support_or_experimental(self):
+        _crate(self.root, "app", 'core = { path = "../core" }', '[dev-dependencies]\nfixtures = { path = "../fixtures" }', main=True)
+        _crate(self.root, "core", extra='[target."cfg(unix)".dev-dependencies]\nclock = { path = "../clock" }')
+        # What a test-support crate links is test support too.
+        _crate(self.root, "fixtures", 'keys = { path = "../keys" }')
+        _crate(self.root, "keys")
+        _crate(self.root, "clock")
+        # The tests of a crate that does not ship make nothing test support.
+        _crate(self.root, "island", extra='[dev-dependencies]\nraft = { path = "../raft" }')
+        _crate(self.root, "raft")
+        self.assertEqual(
+            self._tiers(),
+            {
+                "app": "shipped",
+                "core": "shipped",
+                "fixtures": "test-support",
+                "keys": "test-support",
+                "clock": "test-support",
+                "island": "experimental",
+                "raft": "experimental",
+            },
+        )
+
+    def test_write_declares_the_tier_of_every_crate_outside_the_trusted_computing_base(self):
+        _crate(self.root, "app", extra='[dev-dependencies]\nfixtures = { path = "../fixtures" }', main=True)
+        _crate(self.root, "fixtures")
+        _crate(self.root, "island")
+        self._settled()
+        declared = {name: info["declared"] for name, info in cs.survey(self.root).items()}
+        self.assertEqual(declared, {"app": None, "fixtures": "test-support", "island": "experimental"})
+        self.assertTrue(
+            (self.root / "crates" / "island" / "Cargo.toml")
+            .read_text(encoding="utf-8")
+            .endswith('\n[package.metadata.tatarus]\ntier = "experimental"\n')
+        )
+        # A crate that moves between the two declared tiers is rewritten.
+        _crate(self.root, "app", main=True)
+        self.assertEqual(cs.main(["--root", str(self.root)]), 1)
+        self.assertEqual(cs.main(["--root", str(self.root), "--write"]), 0)
+        self.assertEqual(cs.survey(self.root)["fixtures"]["declared"], "experimental")
+        self.assertEqual(cs.main(["--root", str(self.root)]), 0)
+        # A declaration that is deleted is caught.
+        manifest = self.root / "crates" / "island" / "Cargo.toml"
+        _write(manifest, cs.with_declared_tier(manifest.read_text(encoding="utf-8"), cs.SHIPPED))
+        self.assertEqual(cs.main(["--root", str(self.root)]), 1)
+
+    def test_a_binary_may_not_link_an_experimental_crate_and_write_does_not_promote_it(self):
+        _crate(self.root, "app", main=True)
+        _crate(self.root, "island")
+        self._settled()
+        written = {
+            path: (self.root / path).read_text(encoding="utf-8")
+            for path in ("Cargo.toml", str(cs.PAGE), str(cs.MANIFEST), "crates/island/Cargo.toml", "crates/island/src/lib.rs")
+        }
+        # Through a crate in between, which is how it would happen.
+        _crate(self.root, "app", 'mid = { path = "../mid" }', main=True)
+        _crate(self.root, "mid", 'island = { path = "../island" }')
+        crossings, rewrites = cs.tier_problems(self.root, cs.survey(self.root))
+        self.assertEqual(len(crossings), 1)
+        self.assertIn('`island` declares tier "experimental" and is linked by app', crossings[0])
+        self.assertEqual(rewrites, {})
+        for arguments in (["--root", str(self.root)], ["--root", str(self.root), "--write"]):
+            self.assertEqual(cs.main(arguments), 1)
+            # Nothing is written while the boundary is crossed.
+            for path, text in written.items():
+                self.assertEqual((self.root / path).read_text(encoding="utf-8"), text, path)
+        # A person promotes the crate by deleting its declaration; then write settles the rest.
+        manifest = self.root / "crates" / "island" / "Cargo.toml"
+        _write(manifest, manifest.read_text(encoding="utf-8").replace('\n[package.metadata.tatarus]\ntier = "experimental"\n', ""))
+        self.assertEqual(cs.main(["--root", str(self.root)]), 1)
+        self.assertEqual(cs.main(["--root", str(self.root), "--write"]), 0)
+        self.assertEqual(cs.main(["--root", str(self.root)]), 0)
+        self.assertEqual(self._tiers(), {"app": "shipped", "mid": "shipped", "island": "shipped"})
+        self.assertNotIn("Status: library-only", (self.root / "crates/island/src/lib.rs").read_text(encoding="utf-8"))
+
+    def test_default_members_is_the_shipped_crates_and_nothing_else(self):
+        _crate(self.root, "app", 'core = { path = "../core" }', main=True)
+        _crate(self.root, "core")
+        _crate(self.root, "island")
+        self._settled()
+        self.assertEqual(cs.default_members(self.root), ["crates/app", "crates/core"])
+        root = self.root / "Cargo.toml"
+        settled = root.read_text(encoding="utf-8")
+        for edited in (
+            settled.replace('    "crates/core",\n', ""),  # a shipped crate left out
+            settled.replace('    "crates/core",\n', '    "crates/core",\n    "crates/island",\n'),  # one too many
+            settled.replace('    "crates/app",\n    "crates/core",\n', '    "crates/core",\n    "crates/app",\n'),
+            '[workspace]\nmembers = ["crates/*"]\n',  # none at all
+        ):
+            self.assertNotEqual(edited, settled)
+            _write(root, edited)
+            self.assertEqual(cs.main(["--root", str(self.root)]), 1, edited)
+            self.assertEqual(cs.main(["--root", str(self.root), "--write"]), 0)
+            self.assertEqual(root.read_text(encoding="utf-8"), settled)
+        with self.assertRaises(cs.CrateStatusError):
+            cs.with_default_members('[workspace]\nresolver = "3"\n', ["crates/app"])
+        _write(root, '[workspace]\nmembers = ["crates/*"]\ndefault-members = "crates/app"\n')
+        self.assertEqual(cs.main(["--root", str(self.root)]), 2)
+
+    def test_the_declaration_is_written_once_and_taken_out_whole(self):
+        plain = '[package]\nname = "x"\n\n[dependencies]\na = "1"\n'
+        experimental = cs.with_declared_tier(plain, cs.EXPERIMENTAL)
+        self.assertEqual(experimental, plain + '\n[package.metadata.tatarus]\ntier = "experimental"\n')
+        self.assertEqual(cs.with_declared_tier(experimental, cs.EXPERIMENTAL), experimental)
+        support = cs.with_declared_tier(experimental, cs.TEST_SUPPORT)
+        self.assertEqual(support, plain + '\n[package.metadata.tatarus]\ntier = "test-support"\n')
+        self.assertEqual(cs.with_declared_tier(support, cs.SHIPPED), plain)
+        self.assertEqual(cs.with_declared_tier(plain, cs.SHIPPED), plain)
+        # A declaration in the middle of the manifest is taken out where it stands.
+        middle = '[package]\nname = "x"\n\n[package.metadata.tatarus]\ntier = "experimental"\n\n[dependencies]\na = "1"\n'
+        self.assertEqual(cs.with_declared_tier(middle, cs.SHIPPED), plain)
+        # One written another way is a person's to change, never guessed at.
+        for other in (
+            '[package]\nname = "x"\nmetadata.tatarus.tier = "experimental"\n',
+            '[package]\nname = "x"\n\n[package.metadata.tatarus]\nowner = "a"\ntier = "experimental"\n',
+            '[package]\nname = "x"\n\n[package.metadata]\ntatarus = { tier = "experimental" }\n',
+        ):
+            with self.assertRaises(cs.CrateStatusError, msg=other):
+                cs.with_declared_tier(other, cs.TEST_SUPPORT)
+
+    def test_a_tier_that_is_not_one_of_the_two_is_an_error_and_never_a_pass(self):
+        _crate(self.root, "app", main=True)
+        self._settled()
+        for table in ('tier = "shipped"', 'tier = "stable"', "tier = 1", 'owner = "a"'):
+            _crate(self.root, "island", extra=f"[package.metadata.tatarus]\n{table}")
+            for arguments in (["--root", str(self.root)], ["--root", str(self.root), "--write"]):
+                self.assertEqual(cs.main(arguments), 2, table)
+
+    def test_the_manifest_lists_each_binary_with_its_crates_and_each_crate_with_its_tier(self):
+        _crate(self.root, "app", 'core = { path = "../core" }', '[dev-dependencies]\nfixtures = { path = "../fixtures" }', main=True)
+        _crate(self.root, "tool", main=True)
+        _crate(self.root, "core")
+        _crate(self.root, "fixtures")
+        _crate(self.root, "island")
+        self._settled()
+        record = json.loads((self.root / cs.MANIFEST).read_text(encoding="utf-8"))
+        self.assertEqual(record["schema"], "tatarus.trusted-computing-base.v1")
+        self.assertEqual(record["binaries"], {"app": ["app", "core"], "tool": ["tool"]})
+        self.assertEqual(
+            {name: (crate["tier"], crate["linked_by"]) for name, crate in record["crates"].items()},
+            {
+                "app": ("shipped", ["app"]),
+                "core": ("shipped", ["app"]),
+                "fixtures": ("test-support", []),
+                "island": ("experimental", []),
+                "tool": ("shipped", ["tool"]),
+            },
+        )
+        # A manifest that is edited or deleted fails the check.
+        _write(self.root / cs.MANIFEST, json.dumps({**record, "binaries": {}}, indent=2) + "\n")
+        self.assertEqual(cs.main(["--root", str(self.root)]), 1)
+        (self.root / cs.MANIFEST).unlink()
+        self.assertEqual(cs.main(["--root", str(self.root)]), 1)
 
     def test_what_cannot_be_read_is_an_error_and_never_a_pass(self):
         _crate(self.root, "app", main=True)

@@ -19,6 +19,26 @@ itself: its crate documentation in `src/lib.rs` ends with a "Status: library-onl
 section, which rustdoc renders. The tool writes and removes that section with the page
 and fails when a library-only crate lacks it or a linked crate still carries it.
 
+That is still a fact someone has to look up. The boundary is also written where the
+build reads it, so that nothing crosses it by accident:
+
+- Every crate has a tier. `shipped`: a binary links it; these crates are the trusted
+  computing base of what this repository builds. `test-support`: no binary links it, and
+  the tests of a shipped crate do. `experimental`: neither.
+- A crate outside the trusted computing base declares its tier in its own manifest:
+  `[package.metadata.tatarus]` with `tier = "experimental"` or `tier = "test-support"`.
+  A shipped crate declares nothing.
+- A binary may not link a crate that declares a tier. This is the one thing `--write`
+  does not put right: it fails and names the binary, and the crate is promoted by
+  deleting its declaration by hand, in a change a reviewer sees. Every other difference
+  (a new crate that nothing links, a crate that nothing links any more, a crate whose
+  tier moved between the two declared ones) `--write` writes.
+- `default-members` in the root manifest lists the shipped crates and nothing else, so
+  a plain `cargo build` or `cargo test` covers the trusted computing base and the rest
+  takes `--workspace` or `-p`. CI names its packages or passes `--workspace` everywhere.
+- docs/kernel/trusted-computing-base.json is the same list for a program: each binary
+  with the workspace crates in it, and each crate with its tier.
+
 What the tool cannot see: whether a linked crate's code is reached at run time. A
 linked crate behind a configuration switch that is off is listed as linked. Optional
 dependencies are counted as linked for the same reason, so the page can overstate what
@@ -37,6 +57,8 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -44,6 +66,24 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = Path("docs/kernel/crate-status.md")
+MANIFEST = Path("docs/kernel/trusted-computing-base.json")
+SHIPPED = "shipped"
+TEST_SUPPORT = "test-support"
+EXPERIMENTAL = "experimental"
+# The tiers a crate declares. A shipped crate declares nothing.
+DECLARED_TIERS = (EXPERIMENTAL, TEST_SUPPORT)
+TIER_TABLE = "[package.metadata.tatarus]"
+# The declaration exactly as this tool writes it, which is the only form it rewrites.
+_TIER_BLOCK = re.compile(
+    r"(?:\A|\n)\n?" + re.escape(TIER_TABLE) + r'\ntier = "(?:' + "|".join(DECLARED_TIERS) + r')"\n'
+)
+DEFAULT_MEMBERS_COMMENT = (
+    "# The crates a shipped binary links: the trusted computing base. A plain `cargo build`",
+    "# or `cargo test` covers these; the crates outside it take `--workspace` or `-p`.",
+    "# Written and checked by tools/ci/crate_status.py.",
+)
+_DEFAULT_MEMBERS_BLOCK = re.compile(r"(?:^#[^\n]*\n)*^default-members = \[[^\]]*\]\n", re.MULTILINE)
+_MEMBERS_LINE = re.compile(r"^members = \[[^\]]*\]\n", re.MULTILINE)
 # Sections whose crates end up in the artifact. `dev-dependencies` are left out on
 # purpose: a crate that only a test links is not shipped.
 LINK_SECTIONS = ("dependencies", "build-dependencies")
@@ -95,6 +135,31 @@ def _link_tables(doc: dict[str, Any]) -> list[dict[str, Any]]:
             if isinstance(target, dict):
                 tables.extend(target[s] for s in LINK_SECTIONS if isinstance(target.get(s), dict))
     return tables
+
+
+def _test_tables(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    tables = [doc["dev-dependencies"]] if isinstance(doc.get("dev-dependencies"), dict) else []
+    targets = doc.get("target")
+    if isinstance(targets, dict):
+        for target in targets.values():
+            if isinstance(target, dict) and isinstance(target.get("dev-dependencies"), dict):
+                tables.append(target["dev-dependencies"])
+    return tables
+
+
+def _declared_tier(manifest: Path, doc: dict[str, Any]) -> str | None:
+    """The tier a crate declares in `[package.metadata.tatarus]`, or None."""
+    metadata = doc.get("package", {}).get("metadata", {})
+    table = metadata.get("tatarus") if isinstance(metadata, dict) else None
+    if table is None:
+        return None
+    tier = table.get("tier") if isinstance(table, dict) else None
+    if tier not in DECLARED_TIERS:
+        raise CrateStatusError(
+            f"{manifest}: {TIER_TABLE} must set tier to one of {', '.join(DECLARED_TIERS)}; "
+            "a shipped crate has no such table"
+        )
+    return tier
 
 
 def _package_of(key: str, spec: Any, workspace_deps: dict[str, Any]) -> str:
@@ -201,6 +266,7 @@ def survey(root: Path) -> dict[str, dict[str, Any]]:
 
     crates: dict[str, dict[str, Any]] = {}
     raw_links: dict[str, set[str]] = {}
+    raw_test_links: dict[str, set[str]] = {}
     for member in _member_dirs(root, workspace):
         doc = _load(member / "Cargo.toml")
         name = doc.get("package", {}).get("name")
@@ -212,9 +278,13 @@ def survey(root: Path) -> dict[str, dict[str, Any]]:
             "path": member.relative_to(root.resolve()).as_posix(),
             "binaries": _binaries(member, doc, name),
             "linked_by": [],
+            "declared": _declared_tier(member / "Cargo.toml", doc),
         }
         raw_links[name] = {
             _package_of(key, spec, workspace_deps) for table in _link_tables(doc) for key, spec in table.items()
+        }
+        raw_test_links[name] = {
+            _package_of(key, spec, workspace_deps) for table in _test_tables(doc) for key, spec in table.items()
         }
     if not crates:
         raise CrateStatusError("the workspace has no members")
@@ -234,12 +304,141 @@ def survey(root: Path) -> dict[str, dict[str, Any]]:
             crates[reached]["linked_by"].extend(info["binaries"])
     for info in crates.values():
         info["linked_by"].sort()
+
+    # What the tests of a shipped crate link, and what that links in turn.
+    test_support: set[str] = set()
+    stack = sorted(
+        {dep for name, deps in raw_test_links.items() if crates[name]["linked_by"] for dep in deps & crates.keys()}
+    )
+    while stack:
+        name = stack.pop()
+        if name in test_support:
+            continue
+        test_support.add(name)
+        stack.extend(links[name])
+    for name, info in crates.items():
+        if info["linked_by"]:
+            info["tier"] = SHIPPED
+        elif name in test_support:
+            info["tier"] = TEST_SUPPORT
+        else:
+            info["tier"] = EXPERIMENTAL
     return crates
+
+
+def default_members(root: Path) -> list[str] | None:
+    """`default-members` of the root manifest as written, or None when it has none."""
+    members = _load(root / "Cargo.toml").get("workspace", {}).get("default-members")
+    if members is None:
+        return None
+    if not isinstance(members, list) or not all(isinstance(member, str) for member in members):
+        raise CrateStatusError(f"{root / 'Cargo.toml'}: default-members is not a list of paths")
+    return members
+
+
+def shipped_paths(crates: dict[str, dict[str, Any]]) -> list[str]:
+    return sorted(info["path"] for info in crates.values() if info["tier"] == SHIPPED)
+
+
+def with_default_members(text: str, paths: list[str]) -> str:
+    """The root manifest with `default-members` set to `paths`, after `members`."""
+    block = "\n".join(
+        [*DEFAULT_MEMBERS_COMMENT, "default-members = [", *(f'    "{path}",' for path in paths), "]", ""]
+    )
+    if _DEFAULT_MEMBERS_BLOCK.search(text):
+        return _DEFAULT_MEMBERS_BLOCK.sub(lambda _: block, text, count=1)
+    after = _MEMBERS_LINE.search(text)
+    if after is None:
+        raise CrateStatusError("the root manifest has no `members = [...]` line to write default-members after")
+    return text[: after.end()] + block + text[after.end() :]
+
+
+def with_declared_tier(text: str, tier: str) -> str:
+    """A crate manifest that declares `tier`, or declares nothing when it is shipped.
+
+    Only the declaration this tool writes is rewritten. One written another way (an
+    inline table, a dotted key, more keys in the table) is left for a person."""
+    without = _TIER_BLOCK.sub(lambda found: "\n" if found.group(0).startswith("\n") else "", text, count=1)
+    # Asked of the manifest as TOML reads it, so that no spelling of the table hides.
+    if _tatarus_metadata(without) is not None:
+        raise CrateStatusError(
+            f"the tier is declared in a form this tool does not rewrite; write it as\n{TIER_TABLE}\ntier = \"...\""
+        )
+    if tier == SHIPPED:
+        return without
+    written = without.rstrip("\n") + f'\n\n{TIER_TABLE}\ntier = "{tier}"\n'
+    if _tatarus_metadata(written) != {"tier": tier}:
+        raise CrateStatusError("the manifest does not read back with the tier that was written")
+    return written
+
+
+def _tatarus_metadata(text: str) -> Any:
+    """`package.metadata.tatarus` of a manifest given as text, or None."""
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as err:
+        raise CrateStatusError(f"not a manifest: {err}") from err
+    metadata = doc.get("package", {}).get("metadata", {}) if isinstance(doc.get("package"), dict) else {}
+    return metadata.get("tatarus") if isinstance(metadata, dict) else None
+
+
+def tier_problems(root: Path, crates: dict[str, dict[str, Any]]) -> tuple[list[str], dict[Path, str]]:
+    """What is wrong with the declared tiers: the crossings of the boundary, which only
+    a person puts right, and the manifests `--write` would rewrite, with their text."""
+    crossings: list[str] = []
+    rewrites: dict[Path, str] = {}
+    for name, info in sorted(crates.items()):
+        declared, tier = info["declared"], info["tier"]
+        if (declared or SHIPPED) == tier:
+            continue
+        manifest = root / info["path"] / "Cargo.toml"
+        if tier == SHIPPED:
+            crossings.append(
+                f"{manifest.relative_to(root)}: `{name}` declares tier \"{declared}\" and is linked by "
+                f"{', '.join(info['linked_by'])}. A binary may not link a crate outside the trusted "
+                "computing base. To promote the crate, delete its tier declaration by hand in a change "
+                "that says why; to keep it out, remove the dependency"
+            )
+            continue
+        try:
+            current = manifest.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as err:
+            raise CrateStatusError(f"{manifest}: {err}") from err
+        try:
+            rewrites[manifest] = with_declared_tier(current, tier)
+        except CrateStatusError as err:
+            raise CrateStatusError(f"{manifest}: {err}") from err
+    return crossings, rewrites
+
+
+def manifest_json(crates: dict[str, dict[str, Any]]) -> str:
+    """The trusted computing base for a program: binaries with their crates, crates with their tiers."""
+    binaries: dict[str, list[str]] = {}
+    for name, info in sorted(crates.items()):
+        for binary in info["linked_by"]:
+            binaries.setdefault(binary, []).append(name)
+    record = {
+        "schema": "tatarus.trusted-computing-base.v1",
+        "generated_by": "tools/ci/crate_status.py --write",
+        "note": (
+            "Workspace crates only. A crate is in a binary when the binary's package depends on it "
+            "through [dependencies] or [build-dependencies], optional ones included. Third-party "
+            "crates are in the SBOM, not here."
+        ),
+        "binaries": dict(sorted(binaries.items())),
+        "crates": {
+            name: {"path": info["path"], "tier": info["tier"], "linked_by": info["linked_by"]}
+            for name, info in sorted(crates.items())
+        },
+    }
+    return json.dumps(record, indent=2) + "\n"
 
 
 def render(crates: dict[str, dict[str, Any]]) -> str:
     linked = {n: c for n, c in crates.items() if c["linked_by"]}
     library_only = {n: c for n, c in crates.items() if not c["linked_by"]}
+    experimental = sum(1 for c in library_only.values() if c["tier"] == EXPERIMENTAL)
+    test_support = len(library_only) - experimental
     binaries = sorted({b for c in crates.values() for b in c["binaries"]})
     lines = [
         "# Crate status: what a shipped binary links",
@@ -262,12 +461,39 @@ def render(crates: dict[str, dict[str, Any]]) -> str:
         "(optional ones included). It does not say the code is reached at run time: "
         "a linked crate behind a switch that is off is still listed as linked.",
         "",
+        "## The boundary",
+        "",
+        f"The {len(linked)} linked crates are the trusted computing base of what this repository builds: "
+        "an audit of a deployment reads those and the third-party crates in the SBOM. "
+        "Every crate has one of three tiers.",
+        "",
+        "| Tier | Crates | What it means |",
+        "|---|---|---|",
+        f"| `{SHIPPED}` | {len(linked)} | A binary links it. |",
+        f"| `{TEST_SUPPORT}` | {test_support} | No binary links it. The tests of a shipped crate do. |",
+        f"| `{EXPERIMENTAL}` | {experimental} | No binary links it and no test of a shipped crate does. |",
+        "",
+        "The boundary is written where the build reads it, and this tool checks each part:",
+        "",
+        f"- A crate outside the trusted computing base declares its tier in its own manifest, under `{TIER_TABLE}`. "
+        "A shipped crate declares nothing.",
+        "- **A binary may not link a crate that declares a tier.** The check fails and names the binary. "
+        "The crate is promoted by deleting its declaration by hand, in a change a reviewer sees; "
+        "`--write` does not do it.",
+        "- `default-members` in the root `Cargo.toml` lists the shipped crates and nothing else. "
+        "A plain `cargo build` or `cargo test` covers the trusted computing base; "
+        "the other crates take `--workspace` or `-p`, which is how CI runs.",
+        f"- [`{MANIFEST.name}`]({MANIFEST.name}) is this page for a program: "
+        "each binary with the workspace crates in it, and each crate with its tier.",
+        "",
         "## Library-only crates",
         "",
-        "| Crate | Path |",
-        "|---|---|",
+        "| Crate | Tier | Path |",
+        "|---|---|---|",
     ]
-    lines.extend(f"| `{name}` | `{info['path']}` |" for name, info in sorted(library_only.items()))
+    lines.extend(
+        f"| `{name}` | `{info['tier']}` | `{info['path']}` |" for name, info in sorted(library_only.items())
+    )
     lines.extend(["", "## Linked crates", "", "| Crate | Binaries that link it |", "|---|---|"])
     for name, info in sorted(linked.items()):
         lines.append(f"| `{name}` | {', '.join(f'`{b}`' for b in info['linked_by'])} |")
@@ -360,44 +586,99 @@ def status_sources(root: Path, crates: dict[str, dict[str, Any]]) -> dict[Path, 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "--write", action="store_true", help=f"rewrite {PAGE} and the status sections in src/lib.rs"
+        "--write",
+        action="store_true",
+        help=f"rewrite {PAGE}, {MANIFEST}, default-members, the tier declarations and the status sections",
     )
     parser.add_argument("--root", type=Path, default=ROOT)
     args = parser.parse_args(argv)
+    root_manifest = args.root / "Cargo.toml"
     try:
         crates = survey(args.root)
+        crossings, tiers = tier_problems(args.root, crates)
         wanted = render(crates)
+        wanted_json = manifest_json(crates)
         stale = status_sources(args.root, crates)
-    except CrateStatusError as err:
+        members = default_members(args.root)
+        wanted_members = shipped_paths(crates)
+        wanted_root = None
+        if members != wanted_members:
+            wanted_root = with_default_members(root_manifest.read_text(encoding="utf-8"), wanted_members)
+    except (CrateStatusError, OSError, UnicodeDecodeError) as err:
         print(f"crate_status: {err}", file=sys.stderr)
         return 2
+    # A binary that links a crate outside the trusted computing base is never
+    # written away: nothing is written until a person has decided.
+    for crossing in crossings:
+        print(f"crate_status: {crossing}", file=sys.stderr)
+    if crossings:
+        return 1
     page = args.root / PAGE
+    manifest = args.root / MANIFEST
     if args.write:
         page.write_text(wanted, encoding="utf-8")
         print(f"wrote {PAGE}")
-        for source, (_, text) in stale.items():
-            source.write_text(text, encoding="utf-8")
-            print(f"wrote {source.relative_to(args.root)}")
+        manifest.write_text(wanted_json, encoding="utf-8")
+        print(f"wrote {MANIFEST}")
+        if wanted_root is not None:
+            root_manifest.write_text(wanted_root, encoding="utf-8")
+            print("wrote default-members in Cargo.toml")
+        for path, text in [*tiers.items(), *((source, text) for source, (_, text) in stale.items())]:
+            path.write_text(text, encoding="utf-8")
+            print(f"wrote {path.relative_to(args.root)}")
+        # What was written is read again: a manifest this tool cannot rewrite into
+        # the form it checks is an error here and not a pass later.
+        try:
+            again = survey(args.root)
+            unsettled = tier_problems(args.root, again)[1] or default_members(args.root) != shipped_paths(again)
+        except CrateStatusError as err:
+            print(f"crate_status: {err}", file=sys.stderr)
+            return 2
+        if unsettled:
+            print("crate_status: what was written does not read back as it should", file=sys.stderr)
+            return 2
         return 0
     try:
         current = page.read_text(encoding="utf-8")
     except OSError as err:
         print(f"crate_status: {page}: {err}", file=sys.stderr)
         return 2
+    try:
+        current_json = manifest.read_text(encoding="utf-8")
+    except OSError:
+        current_json = None
+    fix = "run tools/ci/crate_status.py --write"
     failed = False
     if current != wanted:
-        print(f"crate_status: {PAGE} is out of date; run tools/ci/crate_status.py --write", file=sys.stderr)
+        print(f"crate_status: {PAGE} is out of date; {fix}", file=sys.stderr)
         failed = True
-    for source, (problem, _) in stale.items():
+    if current_json != wanted_json:
+        print(f"crate_status: {MANIFEST} is missing or out of date; {fix}", file=sys.stderr)
+        failed = True
+    if wanted_root is not None:
         print(
-            f"crate_status: {source.relative_to(args.root)} {problem}; "
-            "run tools/ci/crate_status.py --write",
+            "crate_status: default-members in Cargo.toml is not the list of shipped crates "
+            f"({'absent' if members is None else f'{len(members)} listed'}, {len(wanted_members)} shipped); {fix}",
             file=sys.stderr,
         )
         failed = True
+    for path in tiers:
+        info = next(info for info in crates.values() if args.root / info["path"] / "Cargo.toml" == path)
+        print(
+            f"crate_status: {path.relative_to(args.root)} declares tier "
+            f"{info['declared'] or 'none'} and the crate is {info['tier']}; {fix}",
+            file=sys.stderr,
+        )
+        failed = True
+    for source, (problem, _) in stale.items():
+        print(f"crate_status: {source.relative_to(args.root)} {problem}; {fix}", file=sys.stderr)
+        failed = True
     if failed:
         return 1
-    print(f"ok: {PAGE} is current and every library-only crate says so in its documentation")
+    print(
+        f"ok: {PAGE} and {MANIFEST} are current, every crate outside the trusted computing base "
+        "declares its tier and says so in its documentation, and default-members is the shipped crates"
+    )
     return 0
 
 

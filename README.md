@@ -166,7 +166,7 @@ go -C contracts/jcs/go test -count=1 ./...
 
 Every request traverses an **eight-gate lifecycle**: `Authenticate → Verify Token → Admit → Validate → Authorize → Inspect Request → Preview / Approve / Dispatch → Inspect & Record Response`. Failure or evaluation error at any gate denies the call. Post-dispatch checks can withhold a response, never undo a committed backend action.
 
-The workspace currently holds **70 Rust crates** building **11 binaries** (`51` linked into at least one binary; `19` library-only). See [Crate Status](docs/kernel/crate-status.md), [Kernel Status](docs/kernel/status.md), [Component Map](docs/traceability/coverage.md), and [Known Limits](docs/kernel/known-limits.md) to distinguish shipped binary paths from library-only code.
+The workspace currently holds **70 Rust crates** building **11 binaries** (`51` linked into at least one binary: the trusted computing base, which is also the workspace's `default-members`; `19` library-only, each declaring its tier in its own manifest: `18` experimental and `1` test support, and a binary that links one fails CI until the crate is promoted by hand). See [Crate Status](docs/kernel/crate-status.md) and its machine-readable form, [`trusted-computing-base.json`](docs/kernel/trusted-computing-base.json), [Kernel Status](docs/kernel/status.md), [Component Map](docs/traceability/coverage.md), and [Known Limits](docs/kernel/known-limits.md) to distinguish shipped binary paths from library-only code.
 
 ### Control plane layers
 

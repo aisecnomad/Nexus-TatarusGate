@@ -1,6 +1,62 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The crates a shipped binary links: the trusted computing base. A plain `cargo build`
+# or `cargo test` covers these; the crates outside it take `--workspace` or `-p`.
+# Written and checked by tools/ci/crate_status.py.
+default-members = [
+    "crates/tatarus-advisor-opa",
+    "crates/tatarus-approval",
+    "crates/tatarus-approval-verifier",
+    "crates/tatarus-audit-ledger",
+    "crates/tatarus-behaviour-detector",
+    "crates/tatarus-canon",
+    "crates/tatarus-connector",
+    "crates/tatarus-core",
+    "crates/tatarus-crypto",
+    "crates/tatarus-dispatch-record",
+    "crates/tatarus-edge-auth",
+    "crates/tatarus-engine",
+    "crates/tatarus-engined",
+    "crates/tatarus-envoy",
+    "crates/tatarus-exchange-proof",
+    "crates/tatarus-extproc",
+    "crates/tatarus-extproc-server",
+    "crates/tatarus-federation",
+    "crates/tatarus-idp-events",
+    "crates/tatarus-idp-session",
+    "crates/tatarus-inference",
+    "crates/tatarus-inspectd",
+    "crates/tatarus-inspection",
+    "crates/tatarus-mcp",
+    "crates/tatarus-middleware",
+    "crates/tatarus-net",
+    "crates/tatarus-node-state",
+    "crates/tatarus-pap",
+    "crates/tatarus-pep",
+    "crates/tatarus-policy",
+    "crates/tatarus-postgres-replay",
+    "crates/tatarus-receipt-spool",
+    "crates/tatarus-registry",
+    "crates/tatarus-relationship",
+    "crates/tatarus-relationship-openfga",
+    "crates/tatarus-revocation",
+    "crates/tatarus-revocation-api",
+    "crates/tatarus-revocation-state",
+    "crates/tatarus-schema",
+    "crates/tatarus-sidecar",
+    "crates/tatarus-token",
+    "crates/tatarus-token-api",
+    "crates/tatarus-token-service",
+    "crates/tatarus-tokend",
+    "crates/tatarus-trace",
+    "crates/tatarus-trust",
+    "crates/tatarus-vault",
+    "crates/tatarus-vault-hashicorp",
+    "crates/tatarus-wal",
+    "crates/tatarus-wald",
+    "crates/tatarusctl",
+]
 
 [workspace.package]
 version = "0.1.0"
