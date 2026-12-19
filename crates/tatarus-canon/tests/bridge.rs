@@ -335,6 +335,12 @@ fn serde_json_conversions_are_exact_and_apply_the_number_rules() {
     }
     let json: serde_json::Value = serde_json::from_str("1.0").unwrap();
     assert_eq!(from_serde_json(&json).unwrap().as_i64(), Some(1));
+    // 1e20 is a double `serde_json` keeps as a float. Its canonical spelling
+    // is plain digits, which `parse` refuses, so the bridge must refuse it too.
+    let json: serde_json::Value = serde_json::from_str("1e20").unwrap();
+    assert_eq!(from_serde_json(&json), Err(EncodeError::IntegerOutOfRange));
+    let json: serde_json::Value = serde_json::from_str("1e21").unwrap();
+    assert!(from_serde_json(&json).is_ok());
     let mut deep = serde_json::Value::Null;
     for _ in 0..127 {
         deep = serde_json::Value::Array(vec![deep]);

@@ -95,10 +95,17 @@ pub fn to_serde_json(value: &Value) -> Result<serde_json::Value, EncodeError> {
 ///
 /// # Errors
 /// [`EncodeError::IntegerOutOfRange`] for an integer beyond 2^53 - 1 in
-/// magnitude and [`EncodeError::TooDeep`] for nesting beyond 126 levels.
+/// magnitude, for a double from 2^53 up to 10^21, and
+/// [`EncodeError::TooDeep`] for nesting beyond 126 levels.
 pub fn from_serde_json(value: &serde_json::Value) -> Result<Value, EncodeError> {
     from_json(value, 0)
 }
+
+/// 2^53: the first double that `parse` refuses as an integer (decision V9).
+const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
+/// 10^21: from here on a double is written with an exponent, which `parse`
+/// reads back.
+const TEN_POW_21: f64 = 1e21;
 
 fn enter(depth: usize) -> Result<usize, EncodeError> {
     match depth.checked_add(1) {
@@ -150,6 +157,11 @@ fn from_json(value: &serde_json::Value, depth: usize) -> Result<Value, EncodeErr
             } else if let Some(n) = number.as_u64() {
                 Number::from_u64(n)
             } else if let Some(x) = number.as_f64() {
+                // A double in this band is written as plain digits that name
+                // an integer `parse` refuses, so the value would not read back.
+                if x.abs() >= TWO_POW_53 && x.abs() < TEN_POW_21 {
+                    return Err(EncodeError::IntegerOutOfRange);
+                }
                 Number::from_f64(x)
             } else {
                 return Err(EncodeError::NotFinite);
