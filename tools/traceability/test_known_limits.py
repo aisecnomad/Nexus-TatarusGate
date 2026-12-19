@@ -1,5 +1,6 @@
 """Tests for known_limits.py. Run: python3 -m unittest discover tools/traceability"""
 
+import contextlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,8 +20,19 @@ mod rotation {
     fn stacked_attributes_count() {}
 }
 
-#[tokio::test]
+#[tokio::test(
+    flavor = "multi_thread",
+    worker_threads = 2,
+)]
 async fn an_async_test_counts() {}
+
+#[test]
+fn prev_test() {}
+const NOT_AN_ATTR: (i32, i32) = (
+    1,
+    2,
+);
+fn comma_helper_is_not_a_test() {}
 
 proptest! {
     fn a_property_counts(x in 0..10) {}
@@ -31,24 +43,31 @@ PYTHON = "def test_a_python_test():\n    pass\n\ndef not_a_test():\n    pass\n"
 GO = "package p\n\nfunc TestAGoTest(t *testing.T) {}\n\nfunc notATest() {}\n"
 
 
-def make_repo(doc: str) -> Path:
-    root = Path(tempfile.mkdtemp())
-    (root / "crates" / "tatarus-demo" / "src").mkdir(parents=True)
-    (root / "crates" / "tatarus-demo" / "tests").mkdir()
-    (root / "crates" / "tatarus-demo" / "Cargo.toml").write_text("[package]\nname='tatarus-demo'\n")
-    (root / "crates" / "tatarus-demo" / "src" / "lib.rs").write_text(RUST)
-    (root / "crates" / "tatarus-demo" / "tests" / "admission.rs").write_text("#[test]\nfn plain_test() {}\n")
-    (root / "reference").mkdir()
-    (root / "reference" / "test_x.py").write_text(PYTHON)
-    (root / "controller").mkdir()
-    (root / "controller" / "x_test.go").write_text(GO)
-    (root / "docs" / "kernel").mkdir(parents=True)
-    (root / known_limits.DOC).write_text(doc)
-    return root
+@contextlib.contextmanager
+def make_repo(doc: str):
+    with tempfile.TemporaryDirectory(prefix="known-limits-") as tmp:
+        root = Path(tmp)
+        (root / "crates" / "tatarus-demo" / "src").mkdir(parents=True)
+        (root / "crates" / "tatarus-demo" / "tests").mkdir()
+        (root / "crates" / "tatarus-demo" / "Cargo.toml").write_text(
+            "[package]\nname='tatarus-demo'\n"
+        )
+        (root / "crates" / "tatarus-demo" / "src" / "lib.rs").write_text(RUST)
+        (root / "crates" / "tatarus-demo" / "tests" / "admission.rs").write_text(
+            "#[test]\nfn plain_test() {}\n"
+        )
+        (root / "reference").mkdir()
+        (root / "reference" / "test_x.py").write_text(PYTHON)
+        (root / "controller").mkdir()
+        (root / "controller" / "x_test.go").write_text(GO)
+        (root / "docs" / "kernel").mkdir(parents=True)
+        (root / known_limits.DOC).write_text(doc)
+        yield root
 
 
 def problems(doc: str) -> list[str]:
-    return known_limits.check(make_repo(doc))
+    with make_repo(doc) as root:
+        return known_limits.check(root)
 
 
 class Resolution(unittest.TestCase):
@@ -79,13 +98,14 @@ class Resolution(unittest.TestCase):
         found = problems("| a | Pinned by `helper_that_is_not_a_test`. |\n")
         self.assertEqual(len(found), 1)
         self.assertIn("not as a test", found[0])
+        self.assertTrue(problems("| a | Pinned by `comma_helper_is_not_a_test`. |\n"))
         self.assertTrue(problems("| a | Pinned by `not_a_test`. |\n"))
         self.assertTrue(problems("| a | Pinned by `notATest`. |\n"))
 
     def test_a_markdown_stem_is_not_a_module(self):
-        root = make_repo("| a | Pinned by `README::plain_test`. |\n")
-        (root / "README.md").write_text("not a module\n")
-        found = known_limits.check(root)
+        with make_repo("| a | Pinned by `README::plain_test`. |\n") as root:
+            (root / "README.md").write_text("not a module\n")
+            found = known_limits.check(root)
         self.assertEqual(len(found), 1)
         self.assertIn("`README`", found[0])
 

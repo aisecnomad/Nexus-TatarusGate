@@ -60,9 +60,6 @@ RUST_MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_
 RUST_TEST_ATTR = re.compile(r"#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*test\b")
 PY_DEF = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)")
 GO_FUNC = re.compile(r"^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)")
-# A line that may sit between an attribute and its function: another attribute (possibly spread over
-# several lines), a comment or the tail of a multi-line attribute. A blank line or any other item ends it.
-ATTRIBUTE_BLOCK_LINE = re.compile(r"^\s*(?:#\[|#!\[|//|\)|\]|.*,\s*$)")
 
 
 @dataclass
@@ -100,9 +97,28 @@ def _sources(root: Path):
 def _has_test_attribute(lines: list[str], function_line: int) -> bool:
     """Whether a test attribute is attached to the function that starts at `function_line`."""
     number = function_line - 1
-    while number >= 0 and ATTRIBUTE_BLOCK_LINE.match(lines[number]):
-        if RUST_TEST_ATTR.search(lines[number]):
+    bracket_depth = 0
+    while number >= 0:
+        line = lines[number]
+        stripped = line.strip()
+        if bracket_depth == 0:
+            if not stripped:
+                break
+            if stripped.startswith("//"):
+                number -= 1
+                continue
+            if stripped.startswith("#["):
+                if RUST_TEST_ATTR.search(line):
+                    return True
+                number -= 1
+                continue
+            if not (stripped.endswith("]") or stripped.endswith(")")):
+                break
+        if RUST_TEST_ATTR.search(line):
             return True
+        bracket_depth += line.count("]") + line.count(")") - line.count("[") - line.count("(")
+        if bracket_depth < 0:
+            break
         number -= 1
     return False
 
