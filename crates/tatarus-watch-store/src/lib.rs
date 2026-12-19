@@ -1,4 +1,10 @@
 //! Encrypted watch-list events inside the compliance control room.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;

@@ -128,6 +128,51 @@ class CandidateBuild(unittest.TestCase):
             self.assertEqual(call["env"]["CARGO_NET_OFFLINE"], "true")
         self.assertFalse(list(self.output.glob(".incomplete-*")))
 
+    def test_no_builder_path_reaches_the_compilers_unmapped(self):
+        builder.build(self.args)
+        builds = [c for c in self.calls() if c["args"][0] in ("build", "metadata")]
+        self.assertEqual(len(builds), 10)
+        for call in builds:
+            env = call["env"]
+            target = env["CARGO_TARGET_DIR"]
+            self.assertEqual(Path(target).parent, self.output)
+            self.assertEqual(env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), [
+                f"--remap-path-prefix={target}=/target", f"--remap-path-prefix={self.source}=/src",
+                f"--remap-path-prefix={self.cache}=/cargo"])
+            self.assertEqual(env["CFLAGS"], f"-ffile-prefix-map={target}=/target "
+                             f"-ffile-prefix-map={self.source}=/src -ffile-prefix-map={self.cache}=/cargo")
+            self.assertEqual(env["CC_SHELL_ESCAPED_FLAGS"], "1")
+        # The version probes run before any target exists and compile nothing.
+        for call in self.calls():
+            if call["args"][0] not in ("build", "metadata"):
+                self.assertFalse({"CARGO_ENCODED_RUSTFLAGS", "CFLAGS"} & call["env"].keys())
+
+    def test_remapping_covers_a_linked_cache_and_refuses_ambiguous_paths(self):
+        real = self.root / "real cache"
+        real.mkdir()
+        link = self.root / "linked-cache"
+        link.symlink_to(real)
+        target = self.root / "out" / "target-x"
+        flags = builder.remap(self.source, str(link), target)
+        self.assertEqual(flags["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")[2:], [
+            f"--remap-path-prefix={link}=/cargo", f"--remap-path-prefix={real}=/cargo"])
+        # One shell word for each mapping, even with a space in the path.
+        self.assertIn(f"'-ffile-prefix-map={real}=/cargo'", flags["CFLAGS"])
+        for checkout, cache, out in (
+            (self.source, str(self.source / "cache"), target),
+            (self.source / "nested", str(self.cache), self.source),
+            (self.source, str(self.cache), self.cache / "target"),
+            (self.source, str(self.source), target),
+            (self.root / "a=b", str(self.cache), target),
+            (self.source, str(self.root / "cache=x"), target),
+            (self.source, str(self.cache), self.root / "line\nbreak"),
+        ):
+            with self.subTest(checkout=checkout, cache=cache, out=out):
+                with self.assertRaisesRegex(ValueError, "separate paths"):
+                    builder.remap(checkout, cache, out)
+        # A shared prefix in the name is not nesting.
+        builder.remap(self.root / "src", str(self.root / "src-cache"), self.root / "src-out")
+
     def test_private_home_preserves_default_rustup_location(self):
         with patch.dict(os.environ, {"HOME": str(self.root)}):
             os.environ.pop("RUSTUP_HOME", None)

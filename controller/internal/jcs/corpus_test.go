@@ -5,9 +5,10 @@ package jcs_test
 // see corpus/README.md. Both entry points are exercised: ParseStrict's
 // verdict and CanonicalizeJSON's verdict + canonical bytes must agree
 // with the corpus, so a parse-only caller cannot accept what
-// canonicalisation refuses. The count assertion is the anti-silent-skip
-// guard: this harness must execute exactly the cases whose applies list
-// names go.
+// canonicalisation refuses. The count assertions are the anti-silent-skip
+// guard: the generator writes, in corpus.counts.json, how many cases each
+// implementation is to accept and to refuse, and this harness must have
+// taken exactly that many down each branch.
 
 import (
 	"bytes"
@@ -87,14 +88,46 @@ func corpusErrorClass(err error) string {
 	}
 }
 
+// corpusMinCases is a floor under the count: the corpus is append-only, so
+// it never has fewer cases than it had when this floor was last raised.
+const corpusMinCases = 760
+
+type corpusCounts struct {
+	Cases  int `json:"cases"`
+	Accept int `json:"accept"`
+	Refuse int `json:"refuse"`
+}
+
+// corpusExpectedCounts reads how many cases the generator says tag
+// accepts and refuses.
+func corpusExpectedCounts(t *testing.T, dir, tag string) corpusCounts {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "corpus.counts.json"))
+	if err != nil {
+		t.Fatalf("read corpus counts: %v", err)
+	}
+	var all struct {
+		Implementations map[string]corpusCounts `json:"implementations"`
+	}
+	if err := json.Unmarshal(data, &all); err != nil {
+		t.Fatalf("bad corpus counts: %v", err)
+	}
+	want, ok := all.Implementations[tag]
+	if !ok || want.Cases == 0 || want.Cases != want.Accept+want.Refuse {
+		t.Fatalf("corpus.counts.json has no usable entry for %s: %+v", tag, want)
+	}
+	return want
+}
+
 func TestSharedCorpus(t *testing.T) {
 	const tag = "go"
-	data, err := os.ReadFile(filepath.Join("..", "..", "..",
-		"contracts", "jcs", "corpus", "corpus.ndjson"))
+	dir := filepath.Join("..", "..", "..",
+		"contracts", "jcs", "corpus")
+	data, err := os.ReadFile(filepath.Join(dir, "corpus.ndjson"))
 	if err != nil {
 		t.Fatalf("read corpus: %v", err)
 	}
-	ran, mine := 0, 0
+	accepted, refused := 0, 0
 	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 		var c corpusCase
 		if err := json.Unmarshal([]byte(line), &c); err != nil {
@@ -109,8 +142,6 @@ func TestSharedCorpus(t *testing.T) {
 		if !applies {
 			continue
 		}
-		mine++
-		ran++
 		var raw []byte
 		if c.InputRepeat != nil {
 			raw = c.InputRepeat.expand(t)
@@ -158,6 +189,7 @@ func TestSharedCorpus(t *testing.T) {
 					t.Errorf("%s: sha256 mismatch", c.ID)
 				}
 			}
+			accepted++
 		} else {
 			if parseErr == nil {
 				t.Errorf("%s: ParseStrict accepted, want refuse %s", c.ID, errorClass)
@@ -169,12 +201,15 @@ func TestSharedCorpus(t *testing.T) {
 			} else if cls := corpusErrorClass(err); cls != errorClass {
 				t.Errorf("%s: error class %s (%v), want %s", c.ID, cls, err, errorClass)
 			}
+			refused++
 		}
 	}
-	if mine < 500 {
-		t.Fatalf("corpus shrank or applies tags broke: %d cases for %s", mine, tag)
+	if accepted+refused < corpusMinCases {
+		t.Fatalf("corpus shrank or applies tags broke: %d cases for %s", accepted+refused, tag)
 	}
-	if ran != mine {
-		t.Fatalf("ran %d of %d corpus cases", ran, mine)
+	want := corpusExpectedCounts(t, dir, tag)
+	if accepted != want.Accept || refused != want.Refuse {
+		t.Fatalf("took %d cases down the accept branch and %d down the refuse branch; corpus.counts.json says %d and %d",
+			accepted, refused, want.Accept, want.Refuse)
 	}
 }

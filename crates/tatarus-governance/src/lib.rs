@@ -3,6 +3,12 @@
 //! Inventory evidence authenticates facts. Only the verified Registry and
 //! platform policy grant authority. Discovery starts in audit mode and may
 //! emit a bounded, short-lived hold only for independently attested workloads.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 pub mod admission;
 pub mod discovery;

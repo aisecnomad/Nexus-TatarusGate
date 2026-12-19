@@ -16,7 +16,7 @@ use tatarus_pap::{
     lint_bundle, prove_team_bundle, sign_platform_bundle,
 };
 use tatarus_policy::{
-    ANNOTATION_SEMANTICS, BundleOwner, BundleSource, BundleVersion, Decision, evaluate,
+    ANNOTATION_SEMANTICS, BundleOwner, BundleSource, BundleVersion, Decision, FindingKind, evaluate,
 };
 use tatarus_registry::ToolEntry;
 use tatarus_registry::pin::pin_tool_definition;
@@ -1063,18 +1063,20 @@ fn pol070_currency_must_be_the_sibling_of_the_compared_amount() {
 #[test]
 fn pol070_an_amount_read_through_a_computed_record_is_uninspectable() {
     // `(if c then context.input else context.input).amount` reads the amount through a record the
-    // proof cannot name, so no currency attribute can be shown to be its sibling. (`amount` is
-    // required here so that the policy validates and reaches the proof.)
+    // proof cannot name, so no currency attribute can be shown to be its sibling. (Every argument
+    // is required here so that the policy loads and reaches the proof: the loader refuses a whole
+    // use of a record that has an optional attribute, which the next test pins.)
     let properties = r#"{
         "invoice_id": { "type": "string" },
         "amount": { "type": "number" },
         "currency": { "type": "string" }
     }"#;
+    let all_required = r#"["invoice_id", "amount", "currency"]"#;
     let condition = r#"context.input has currency && context.input.currency == "USD" &&
         (if true then context.input else context.input).amount.lessThan(decimal("100.0000"))"#;
     let err = prove_finance_rule_requiring(
         properties,
-        r#"["invoice_id", "amount"]"#,
+        all_required,
         true,
         &finance_permit("computed", condition),
     )
@@ -1089,7 +1091,7 @@ fn pol070_an_amount_read_through_a_computed_record_is_uninspectable() {
         {"a": context.input}.a.amount.lessThan(decimal("100.0000"))"#;
     let err = prove_finance_rule_requiring(
         properties,
-        r#"["invoice_id", "amount"]"#,
+        all_required,
         true,
         &finance_permit("literal", condition),
     )
@@ -1098,6 +1100,47 @@ fn pol070_an_amount_read_through_a_computed_record_is_uninspectable() {
         matches!(err, ProofError::UninspectablePolicy(_)),
         "record literal: expected UninspectablePolicy, got {err:?}"
     );
+}
+
+#[test]
+fn pol070_a_computed_record_with_an_optional_argument_is_refused_at_load() {
+    // The same two rules over arguments of which `currency` may be left out. `context.input` then
+    // stands as a whole value that has an optional attribute, and `tatarus-policy` refuses that in
+    // every policy before any proof runs: a comparison of such a record changes when a request
+    // leaves the attribute out, and the loader does not tell a read through the record from one.
+    let properties = r#"{
+        "invoice_id": { "type": "string" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string" }
+    }"#;
+    for (id, condition) in [
+        (
+            "computed",
+            r#"context.input has currency && context.input.currency == "USD" &&
+               (if true then context.input else context.input).amount.lessThan(decimal("100.0000"))"#,
+        ),
+        (
+            "literal",
+            r#"context.input has currency && context.input.currency == "USD" &&
+               {"a": context.input}.a.amount.lessThan(decimal("100.0000"))"#,
+        ),
+    ] {
+        let err = prove_finance_rule_requiring(
+            properties,
+            r#"["invoice_id", "amount"]"#,
+            true,
+            &finance_permit(id, condition),
+        )
+        .unwrap_err();
+        let ProofError::EngineLoad { error, .. } = &err else {
+            panic!("{id}: expected EngineLoad, got {err:?}");
+        };
+        assert!(
+            error.findings().iter().all(|finding| finding.kind
+                == FindingKind::WholeValueWithOptionalAttribute("context.input".to_owned())),
+            "{id}: {err:?}"
+        );
+    }
 }
 
 #[test]

@@ -15,6 +15,12 @@
 //!    a team from awarding itself a trust tier.
 //! 3. **Most-restrictive wins.** When both a request and a grant exist,
 //!    the gateway applies whichever is more restrictive.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 mod component;
 mod envelope;

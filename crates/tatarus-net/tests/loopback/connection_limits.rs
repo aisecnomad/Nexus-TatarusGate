@@ -780,6 +780,50 @@ async fn a_flood_of_refused_connections_writes_a_bounded_number_of_log_events() 
     full.server.stop().await;
 }
 
+#[tokio::test]
+async fn a_flood_at_a_listener_whose_own_certificate_has_ended_writes_a_bounded_number_of_log_events()
+ {
+    // Found by review. The listener refuses every connection once its own
+    // certificate has ended, before it reads a byte, and it reported the
+    // expiry at error level each time: one event for every connection that
+    // anyone who can reach the port opened.
+    let pki = Pki::new();
+    let clock = Arc::new(ManualClock::new(NOW));
+    let source = IdentitySource::fixed(
+        pki.identity(&pki.issue(&spiffe("backend"), None)),
+        clock.clone(),
+    );
+    let server = TestServer::start(
+        server_tls(&source, false),
+        ServerLimits::default(),
+        describe,
+    )
+    .await;
+    clock.advance(HOUR * 2);
+
+    let (events, _guard) = count_log_events();
+    for _ in 0..200 {
+        let mut tcp = TcpStream::connect(server.addr).await.unwrap();
+        let mut byte = [0_u8; 1];
+        // Closed at once: a read ends, with end of file or a reset.
+        drop(
+            tokio::time::timeout(PATIENCE, tcp.read(&mut byte))
+                .await
+                .unwrap(),
+        );
+    }
+    let written = events.load(Ordering::SeqCst);
+    assert!(
+        written >= 1,
+        "an operator is told that the certificate has ended"
+    );
+    assert!(
+        written <= 6,
+        "200 refused connections wrote {written} log events at info level or above"
+    );
+    server.stop().await;
+}
+
 #[test]
 fn the_defaults_bound_what_one_peer_can_hold() {
     let limits = ServerLimits::default();

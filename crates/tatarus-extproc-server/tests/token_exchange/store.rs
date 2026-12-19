@@ -82,11 +82,32 @@ impl SocketStore {
 
     // End the listener and release the exclusive directory lock before
     // checking recovered state. No live store can answer a recovery query.
+    //
+    // The lock goes with the last handle on the store, and the listener
+    // having drained does not make this the last one: the server runs each
+    // store call to its end on a blocking thread, whether or not the
+    // connection that asked is still there (`at_store`), and that call holds
+    // a handle until it returns. Reopening while one is still running finds
+    // the directory locked. So wait for the handle to be the only one.
     pub(super) async fn stop(self) -> Files {
         self.stop.send(()).unwrap();
         let report = self.server.await.unwrap().unwrap();
         assert_eq!(report.connections_cut_off, 0);
-        drop(self.data);
+        let mut data = self.data;
+        let waited = tokio::time::timeout(GENEROUS, async {
+            loop {
+                match Arc::try_unwrap(data) {
+                    Ok(last) => break drop(last),
+                    Err(shared) => data = shared,
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "a store call was still running long after the listener had stopped"
+        );
         self.files
     }
 }

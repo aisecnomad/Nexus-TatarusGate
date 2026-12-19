@@ -9,7 +9,7 @@ from .client import (
     EngineClient,
     EngineSession,
     ProtocolError,
-    _encode_canonical,
+    _encode_for_correlation,
     _text,
     decode,
 )
@@ -67,7 +67,7 @@ class CodingHooks:
         key = "single" if sequential else event.get("tool_use_id")
         if not _text(key):
             raise ProtocolError("missing_tool_id")
-        canonical_args = _encode_canonical(args)
+        sorted_args = _encode_for_correlation(args)
         async with self._lock:
             if phase == before:
                 if key in self._pending or key in self._used:
@@ -82,10 +82,10 @@ class CodingHooks:
                     "call_id": call_id, "kind": "tool", "name": name,
                     "phase": "before", "input": args,
                 })
-                self._pending[key] = (call_id, name, canonical_args)
+                self._pending[key] = (call_id, name, sorted_args)
             else:
                 pending = self._pending.pop(key, None)
-                if not pending or pending[1:] != (name, canonical_args):
+                if not pending or pending[1:] != (name, sorted_args):
                     raise ProtocolError("unbound_tool_result")
                 await self._session._check({
                     "call_id": pending[0], "kind": "tool", "name": name,

@@ -127,8 +127,15 @@ def _encode(value: Any, *, max_depth: int = MAX_DEPTH, sort_keys: bool = False) 
     return payload
 
 
-def _encode_canonical(value: Any, *, max_depth: int = MAX_DEPTH) -> bytes:
-    """Encode validated JSON deterministically with sorted keys for correlation."""
+def _encode_for_correlation(value: Any, *, max_depth: int = MAX_DEPTH) -> bytes:
+    """Encode validated JSON with sorted keys, to compare two values in this process.
+
+    This is not RFC 8785 and not the canonical wire profile: Python orders member
+    names by code point and spells numbers its own way, where the profile orders
+    by UTF-16 code unit and spells numbers as ECMAScript does. The bytes are
+    compared only with other bytes this function made. Never hash them into
+    evidence, sign them or send them where a kernel digest is expected.
+    """
     return _encode(value, max_depth=max_depth, sort_keys=True)
 
 

@@ -12,11 +12,13 @@
 //! of `none`, or `HS256` with the public key as the MAC key. Here the header
 //! never chooses. [`verify_compact_pinned`] takes a [`PublicKey`], the key's own
 //! algorithm is the only one tried, and the module has no MAC and no
-//! unsigned mode. That function does not read the header at all, so a token
-//! whose header lies about its algorithm still verifies under it, and other
-//! verifiers of the same token will then disagree. Call
-//! [`verify_compact_pinned`], which also requires the authenticated header to
-//! name the key's algorithm, unless the caller has its own header policy.
+//! unsigned mode. Once the signature has verified, the function also requires
+//! the authenticated header to name the key's algorithm. A token whose header
+//! lies about its algorithm is therefore refused here, as it is by a verifier
+//! that honours the header, and the two cannot disagree about it. The check
+//! that stops at the signature and does not read the header is private to
+//! this crate, so no caller outside it can accept a token without the header
+//! rule.
 //!
 //! A token an identity provider signed with RSA is checked by
 //! [`verify_compact_rs256_pinned`] under an [`RsaPublicKey`], with the same

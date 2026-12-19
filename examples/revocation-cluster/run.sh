@@ -66,4 +66,20 @@ cluster_started=true
 "$kind_bin" load docker-image "$image" --name "$cluster" >&2
 docker exec -i "$cluster-control-plane" kubectl --kubeconfig=/etc/kubernetes/admin.conf \
     --namespace=kube-system rollout status daemonset/kindnet --timeout=90s >&2
+# This cluster is a rehearsal: its nodes are containers on this host. The release qualifier
+# must refuse the inventory a real kind cluster reports, for the reasons kind gives it.
+docker exec -i "$cluster-control-plane" kubectl --kubeconfig=/etc/kubernetes/admin.conf \
+    get nodes -o json > "$scratch/nodes.json"
+if refusal=$(python3 -I -B "$fixture_dir/../../tools/traceability/cluster_record.py" \
+    --nodes "$scratch/nodes.json" 2>&1); then
+    echo "The release qualifier accepted a kind cluster as a deployment" >&2
+    exit 1
+fi
+echo "$refusal" >&2
+for reason in 'created by kind' 'share a running kernel'; do
+    if ! grep -Fq -- "$reason" <<< "$refusal"; then
+        echo "The kind inventory was not refused for this reason: $reason" >&2
+        exit 1
+    fi
+done
 python3 -B "$fixture_dir/rehearse.py" "$cluster" "$image" "$cli" "$issuer"

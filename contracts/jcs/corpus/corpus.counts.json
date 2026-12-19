@@ -1,0 +1,35 @@
+{
+  "cases": 775,
+  "implementations": {
+    "go": {
+      "accept": 381,
+      "cases": 775,
+      "refuse": 394
+    },
+    "go-oracle": {
+      "accept": 381,
+      "cases": 775,
+      "refuse": 394
+    },
+    "python": {
+      "accept": 381,
+      "cases": 775,
+      "refuse": 394
+    },
+    "reference": {
+      "accept": 371,
+      "cases": 775,
+      "refuse": 404
+    },
+    "rust": {
+      "accept": 381,
+      "cases": 775,
+      "refuse": 394
+    },
+    "ts": {
+      "accept": 316,
+      "cases": 649,
+      "refuse": 333
+    }
+  }
+}

@@ -21,6 +21,23 @@ import time
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+
+# The chart this runner installs and reads. It was folded into
+# deploy/helm/tatarusgate, whose values have another shape, and this runner and
+# the fixture it loads were not moved with it (known limit DOC-6).
+PER_SERVICE_CHART = ROOT / "charts/tatarusgate"
+
+
+def require_per_service_chart(chart: Path = PER_SERVICE_CHART) -> None:
+    """Stop before anything is created when the chart this runner is for is gone."""
+    if not (chart / "Chart.yaml").is_file() or not (chart / "values.yaml").is_file():
+        raise SystemExit(
+            f"{chart.relative_to(ROOT)} is not in this checkout: the per-service chart was "
+            "folded into deploy/helm/tatarusgate and this rehearsal was not ported to it. "
+            "Nothing was created. Use deploy/rehearsal/commission/README.md instead "
+            "(docs/kernel/known-limits.md, DOC-6)."
+        )
+
 SERVICES = {"extproc": "tatarus-extproc-server", "connector": "tatarus-connector",
             "tokend": "tatarus-tokend", "wald": "tatarus-wald", "ctl": "tatarusctl"}
 
@@ -139,6 +156,7 @@ def main() -> int:
     parser.add_argument("--helm", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    require_per_service_chart()
     artifact_root = args.artifacts.resolve(strict=True)
     distribution = artifact_root / "distribution"
     fixture_helper = args.fixture_helper.resolve(strict=True)
@@ -319,7 +337,7 @@ def main() -> int:
             raise RuntimeError("loopback port forwards did not become ready")
         before = probe("route-before-restart")
         agent_namespace = namespace + "-agents"
-        helper = yaml.safe_load((ROOT / "charts/tatarusgate/values.yaml").read_text())["images"]["init"]
+        helper = yaml.safe_load((PER_SERVICE_CHART / "values.yaml").read_text())["images"]["init"]
         helper_image = helper["repository"] + "@" + helper["digest"]
         agent = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "isolation-probe", "namespace": agent_namespace,
                  "labels": {"app.kubernetes.io/name": "tatarus-agent"}}, "spec": {

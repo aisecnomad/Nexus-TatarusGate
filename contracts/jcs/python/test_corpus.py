@@ -1,8 +1,10 @@
 """Replay the shared JCS corpus (contracts/jcs/corpus) against this oracle.
 
 Every implementation runs the same corpus; see corpus/README.md. The
-count assertion is the anti-silent-skip guard: this harness must execute
-exactly the cases whose `applies` list names `python`.
+count assertions are the anti-silent-skip guard: the generator writes, in
+corpus.counts.json, how many cases each implementation is to accept and
+to refuse, and this harness must have taken exactly that many down each
+branch.
 """
 
 import base64
@@ -14,8 +16,11 @@ from pathlib import Path
 from canon import CanonError, canonicalize
 
 CORPUS = Path(__file__).resolve().parents[1] / "corpus" / "corpus.ndjson"
+COUNTS = CORPUS.with_name("corpus.counts.json")
 TAG = "python"
-MIN_CASES = 500
+# The corpus is append-only, so it never has fewer cases than it had when
+# this floor was last raised.
+MIN_CASES = 760
 
 
 def expand(spec):
@@ -58,9 +63,8 @@ class SharedCorpus(unittest.TestCase):
         mine = [c for c in cases if TAG in c["applies"]]
         self.assertGreaterEqual(len(mine), MIN_CASES,
                                 "corpus shrank or applies tags broke")
-        ran = 0
+        accepted = refused = 0
         for case in mine:
-            ran += 1
             raw = (expand(case["input_repeat"]) if "input_repeat" in case
                    else base64.b64decode(case["input_b64"]))
             expect = case.get("overrides", {}).get(TAG, case)
@@ -76,12 +80,19 @@ class SharedCorpus(unittest.TestCase):
                     if "sha256" in case:
                         self.assertEqual(
                             hashlib.sha256(got).hexdigest(), case["sha256"])
+                    accepted += 1
                 else:
                     with self.assertRaises(CanonError) as ctx:
                         canonicalize(raw)
                     self.assertEqual(error_class(str(ctx.exception)),
                                      expect["error_class"])
-        self.assertEqual(ran, len(mine))
+                    refused += 1
+        want = json.loads(COUNTS.read_text())["implementations"][TAG]
+        self.assertEqual(want["cases"], want["accept"] + want["refuse"])
+        self.assertEqual(
+            {"accept": accepted, "refuse": refused},
+            {"accept": want["accept"], "refuse": want["refuse"]},
+            "cases accepted and refused differ from corpus.counts.json")
 
 
 if __name__ == "__main__":
