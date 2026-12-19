@@ -1122,4 +1122,22 @@ mod tests {
         let after_expired = expired_end.plus(Duration::from_secs(1));
         assert!(vouching.holds(&id, after_expired));
     }
+
+    #[test]
+    fn all_expired_anchors_still_trigger_reverification_and_withdraw_vouching() {
+        let ca = authority();
+        let unchanged = identity(&ca, ca.bundle_pem());
+        let anchor_end = unchanged.next_anchor_not_after(NOW).unwrap();
+        let past_all_anchors = anchor_end.plus(Duration::from_secs(60));
+        assert_eq!(
+            unchanged.next_anchor_not_after(past_all_anchors),
+            Some(anchor_end)
+        );
+        let vouching = Vouching::new(
+            Vec::new(),
+            *unchanged.trust_bundle_digest(),
+            unchanged.next_anchor_not_after(past_all_anchors),
+        );
+        assert!(!vouching.holds(&unchanged, past_all_anchors));
+    }
 }

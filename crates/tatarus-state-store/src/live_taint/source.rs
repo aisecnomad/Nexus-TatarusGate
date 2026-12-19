@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use tatarus_core::{Namespace, TaintFlags, TaintView, Txn, UnixMillis};
@@ -63,6 +63,9 @@ pub enum TaintCacheError {
     /// The snapshot carried a revision below 1.
     #[error("taint snapshot revision must be at least 1")]
     InvalidRevision,
+    /// The snapshot's `(tenant, tree)` did not match the requested scope.
+    #[error("taint snapshot scope did not match the requested (tenant, tree)")]
+    ScopeMismatch,
     /// The snapshot's revision was older than the revision already recorded
     /// for this `(tenant, tree)`.
     #[error("taint snapshot revision regressed below the recorded monotonic minimum")]
@@ -75,7 +78,7 @@ pub enum TaintCacheError {
     /// recorded for this `(tenant, tree)`.
     #[error("taint observation clock moved backward relative to the recorded observation")]
     ClockRollback,
-    /// The cache's internal mutex was poisoned by a prior panic.
+    /// The cache's internal lock was poisoned by a prior panic.
     #[error("taint cache lock poisoned; failing closed")]
     LockPoisoned,
 }
@@ -129,7 +132,7 @@ impl CachedObservation {
 pub struct MonotonicTaintCache {
     max_age: Duration,
     capacity: usize,
-    entries: Mutex<BTreeMap<(Namespace, Txn), CachedObservation>>,
+    entries: RwLock<BTreeMap<(Namespace, Txn), CachedObservation>>,
 }
 
 impl fmt::Debug for MonotonicTaintCache {
@@ -158,7 +161,7 @@ impl MonotonicTaintCache {
         Ok(Self {
             max_age,
             capacity,
-            entries: Mutex::new(BTreeMap::new()),
+            entries: RwLock::new(BTreeMap::new()),
         })
     }
 
@@ -169,7 +172,7 @@ impl MonotonicTaintCache {
         Self {
             max_age: DEFAULT_TAINT_CACHE_MAX_AGE,
             capacity: MAX_CACHED_TREES,
-            entries: Mutex::new(BTreeMap::new()),
+            entries: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -206,7 +209,7 @@ impl MonotonicTaintCache {
         let incoming = snapshot.exposure.flags;
         let mut map = self
             .entries
-            .lock()
+            .write()
             .map_err(|_| TaintCacheError::LockPoisoned)?;
 
         if let Some(existing) = map.get(&key) {
@@ -271,13 +274,33 @@ impl MonotonicTaintCache {
         Ok(())
     }
 
+    /// Validates that `snapshot` matches `expected` `(tenant, tree)` scope
+    /// before recording it monotonically at `observed_at`.
+    ///
+    /// # Errors
+    /// Returns [`TaintCacheError::ScopeMismatch`] if `snapshot.scope.tenant` or
+    /// `snapshot.scope.tree` differs from `expected`, or any error returned by
+    /// [`Self::record`].
+    pub fn record_for_scope(
+        &self,
+        expected: &Scope,
+        snapshot: &Snapshot,
+        observed_at: UnixMillis,
+    ) -> Result<(), TaintCacheError> {
+        if snapshot.scope.tenant != expected.tenant || snapshot.scope.tree != expected.tree {
+            return Err(TaintCacheError::ScopeMismatch);
+        }
+        self.record(snapshot, observed_at)
+    }
+
     /// Queries the authoritative primary [`Authority`] for `scope`, records
     /// the verified snapshot monotonically at `observed_at`, and returns the
     /// resulting [`TaintView`].
     ///
     /// # Errors
     /// Returns [`Unavailable`] if the primary authority is unreachable, times
-    /// out, reports a rollback, or the cache rejects the observation.
+    /// out, returns a mismatched scope, reports a rollback, or the cache
+    /// rejects the observation.
     pub async fn refresh_from_authority(
         &self,
         authority: &Authority,
@@ -285,7 +308,7 @@ impl MonotonicTaintCache {
         observed_at: UnixMillis,
     ) -> Result<TaintView, Unavailable> {
         let snapshot = authority.sink_snapshot(scope).await?;
-        self.record(&snapshot, observed_at)
+        self.record_for_scope(scope, &snapshot, observed_at)
             .map_err(|_| Unavailable)?;
         // `Snapshot::view` does not apply the cache freshness or clock checks.
         // The cache view is the monotonic, fail-closed answer.
@@ -296,11 +319,11 @@ impl MonotonicTaintCache {
     /// lookups fail closed to [`TaintView::Unknown`] until refreshed.
     ///
     /// # Errors
-    /// Returns [`TaintCacheError::LockPoisoned`] if the cache mutex is poisoned.
+    /// Returns [`TaintCacheError::LockPoisoned`] if the cache lock is poisoned.
     pub fn invalidate(&self, tenant: &Namespace, tree: &Txn) -> Result<(), TaintCacheError> {
         let mut map = self
             .entries
-            .lock()
+            .write()
             .map_err(|_| TaintCacheError::LockPoisoned)?;
         map.remove(&(tenant.clone(), tree.clone()));
         Ok(())
@@ -309,11 +332,11 @@ impl MonotonicTaintCache {
     /// Number of currently cached `(tenant, tree)` entries.
     ///
     /// # Errors
-    /// Returns [`TaintCacheError::LockPoisoned`] if the cache mutex is poisoned.
+    /// Returns [`TaintCacheError::LockPoisoned`] if the cache lock is poisoned.
     pub fn len(&self) -> Result<usize, TaintCacheError> {
         let map = self
             .entries
-            .lock()
+            .read()
             .map_err(|_| TaintCacheError::LockPoisoned)?;
         Ok(map.len())
     }
@@ -321,7 +344,7 @@ impl MonotonicTaintCache {
     /// Whether the cache holds no entries.
     ///
     /// # Errors
-    /// Returns [`TaintCacheError::LockPoisoned`] if the cache mutex is poisoned.
+    /// Returns [`TaintCacheError::LockPoisoned`] if the cache lock is poisoned.
     pub fn is_empty(&self) -> Result<bool, TaintCacheError> {
         Ok(self.len()? == 0)
     }
@@ -329,7 +352,7 @@ impl MonotonicTaintCache {
 
 impl TaintSource for MonotonicTaintCache {
     fn taint_view(&self, tenant: &Namespace, tree: &Txn, now: UnixMillis) -> TaintView {
-        let Ok(map) = self.entries.lock() else {
+        let Ok(map) = self.entries.read() else {
             return TaintView::Unknown;
         };
         let Some(entry) = map.get(&(tenant.clone(), tree.clone())) else {
@@ -618,6 +641,40 @@ mod tests {
         assert_eq!(
             cache.taint_view(&ns("alpha"), &txn(1), UnixMillis(1_500)),
             TaintView::Unknown
+        );
+    }
+
+    #[test]
+    fn record_for_scope_rejects_mismatched_tenant_or_tree() {
+        let cache = MonotonicTaintCache::new(Duration::from_secs(10), 16).unwrap();
+        let expected = Scope {
+            tenant: ns("alpha"),
+            tree: txn(1),
+            minimum: 1,
+        };
+        let wrong_tenant = snapshot("beta", 1, 1, TaintFlags::CLEAN, false);
+        assert_eq!(
+            cache
+                .record_for_scope(&expected, &wrong_tenant, UnixMillis(1_000))
+                .unwrap_err(),
+            TaintCacheError::ScopeMismatch
+        );
+        let wrong_tree = snapshot("alpha", 2, 1, TaintFlags::CLEAN, false);
+        assert_eq!(
+            cache
+                .record_for_scope(&expected, &wrong_tree, UnixMillis(1_000))
+                .unwrap_err(),
+            TaintCacheError::ScopeMismatch
+        );
+        assert!(cache.is_empty().unwrap());
+
+        let matching = snapshot("alpha", 1, 1, TaintFlags::CLEAN, false);
+        cache
+            .record_for_scope(&expected, &matching, UnixMillis(1_000))
+            .unwrap();
+        assert_eq!(
+            cache.taint_view(&ns("alpha"), &txn(1), UnixMillis(1_500)),
+            TaintView::Known(TaintFlags::CLEAN)
         );
     }
 }

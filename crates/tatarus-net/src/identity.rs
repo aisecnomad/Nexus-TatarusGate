@@ -566,13 +566,20 @@ impl WorkloadIdentity {
     }
 
     /// Earliest `notAfter` among trust anchors in this bundle that have not yet
-    /// expired at `now` (`N3`).
+    /// expired at `now` (`N3`), or the latest `notAfter` if all anchors have
+    /// already expired so callers still detect expiration and re-verify.
     pub(crate) fn next_anchor_not_after(&self, now: UnixMillis) -> Option<UnixMillis> {
         self.anchor_windows
             .iter()
             .map(|&(_, not_after)| not_after)
             .filter(|&not_after| not_after >= now)
             .min()
+            .or_else(|| {
+                self.anchor_windows
+                    .iter()
+                    .map(|&(_, not_after)| not_after)
+                    .max()
+            })
     }
 
     /// Trust anchors whose validity window still covers `now`. webpki does not
