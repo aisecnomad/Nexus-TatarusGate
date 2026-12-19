@@ -13,6 +13,12 @@ the list. This tool writes it (`--write`) and fails when it is out of date (`--c
 the default), so that a crate cannot move from one group to the other without the page
 changing in the same commit.
 
+The page is one click away from the code, which is one click too many for someone
+reading a crate's own documentation. So each library-only crate also says it of
+itself: its crate documentation in `src/lib.rs` ends with a "Status: library-only"
+section, which rustdoc renders. The tool writes and removes that section with the page
+and fails when a library-only crate lacks it or a linked crate still carries it.
+
 What the tool cannot see: whether a linked crate's code is reached at run time. A
 linked crate behind a configuration switch that is off is listed as linked. Optional
 dependencies are counted as linked for the same reason, so the page can overstate what
@@ -41,6 +47,17 @@ PAGE = Path("docs/kernel/crate-status.md")
 # Sections whose crates end up in the artifact. `dev-dependencies` are left out on
 # purpose: a crate that only a test links is not shipped.
 LINK_SECTIONS = ("dependencies", "build-dependencies")
+
+
+# The section a library-only crate's documentation ends with. The first line is
+# what is looked for; the rest is written with it and removed with it.
+STATUS_SECTION = (
+    "//! # Status: library-only",
+    "//!",
+    "//! No binary in this repository links this crate, so nothing it implements is in",
+    "//! force in a deployment built from this repository. See",
+    "//! `docs/kernel/crate-status.md`.",
+)
 
 
 class CrateStatusError(Exception):
@@ -237,7 +254,9 @@ def render(crates: dict[str, dict[str, Any]]) -> str:
         "",
         "**A library-only crate enforces nothing in a deployment built from this repository.** "
         "Read a claim about a control in one of them as a claim about tested library code, "
-        "not about a running system. A host that links the crate itself is outside what this page can see.",
+        "not about a running system. A host that links the crate itself is outside what this page can see. "
+        "Each of them says the same at the end of its own crate documentation, under "
+        "\"Status: library-only\"; this tool writes that section and fails when it is missing.",
         "",
         "Linked is a build-time fact, taken from `[dependencies]` and `[build-dependencies]` "
         "(optional ones included). It does not say the code is reached at run time: "
@@ -267,13 +286,88 @@ def render(crates: dict[str, dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def has_status_section(text: str) -> bool:
+    return STATUS_SECTION[0] in text.split("\n")
+
+
+def with_status_section(text: str) -> str:
+    """`text` with the status section at the end of the crate documentation: the
+    first run of `//!` lines. A file with no crate documentation gets the section
+    as its first lines, where it becomes that documentation."""
+    if has_status_section(text):
+        return text
+    lines = text.split("\n")
+    start = next((i for i, line in enumerate(lines) if line.startswith("//!")), None)
+    if start is None:
+        return "\n".join([*STATUS_SECTION, *lines])
+    end = start
+    while end < len(lines) and lines[end].startswith("//!"):
+        end += 1
+    return "\n".join([*lines[:end], "//!", *STATUS_SECTION, *lines[end:]])
+
+
+def without_status_section(text: str) -> str:
+    """`text` without the status section and the blank doc line written before it."""
+    lines = text.split("\n")
+    if STATUS_SECTION[0] not in lines:
+        return text
+    start = lines.index(STATUS_SECTION[0])
+    end = start
+    for expected in STATUS_SECTION:
+        if end < len(lines) and lines[end] == expected:
+            end += 1
+    if start > 0 and lines[start - 1] == "//!":
+        start -= 1
+    return "\n".join([*lines[:start], *lines[end:]])
+
+
+def wanted_source(text: str, library_only: bool) -> str:
+    """A crate's `src/lib.rs` as its group requires it."""
+    if not library_only:
+        return without_status_section(text)
+    # Written afresh, so a section whose wording has drifted is put right too.
+    return with_status_section(without_status_section(text))
+
+
+def status_sources(root: Path, crates: dict[str, dict[str, Any]]) -> dict[Path, tuple[str, str]]:
+    """Each crate's `src/lib.rs` whose text differs from what its group requires:
+    the path, with what is wrong with it and the text it should have."""
+    stale: dict[Path, tuple[str, str]] = {}
+    for name, info in sorted(crates.items()):
+        source = root / info["path"] / "src" / "lib.rs"
+        library_only = not info["linked_by"]
+        if not source.is_file():
+            if library_only:
+                raise CrateStatusError(f"{source}: library-only crate `{name}` has no src/lib.rs")
+            continue
+        try:
+            current = source.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as err:
+            raise CrateStatusError(f"{source}: {err}") from err
+        wanted = wanted_source(current, library_only)
+        if wanted == current:
+            continue
+        if not library_only:
+            problem = "is linked into a binary and still says it is library-only"
+        elif has_status_section(current):
+            problem = "has a status section that differs from the one this tool writes"
+        else:
+            problem = "is library-only and its crate documentation does not say so"
+        stale[source] = (problem, wanted)
+    return stale
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--write", action="store_true", help=f"rewrite {PAGE}")
+    parser.add_argument(
+        "--write", action="store_true", help=f"rewrite {PAGE} and the status sections in src/lib.rs"
+    )
     parser.add_argument("--root", type=Path, default=ROOT)
     args = parser.parse_args(argv)
     try:
-        wanted = render(survey(args.root))
+        crates = survey(args.root)
+        wanted = render(crates)
+        stale = status_sources(args.root, crates)
     except CrateStatusError as err:
         print(f"crate_status: {err}", file=sys.stderr)
         return 2
@@ -281,16 +375,29 @@ def main(argv: list[str] | None = None) -> int:
     if args.write:
         page.write_text(wanted, encoding="utf-8")
         print(f"wrote {PAGE}")
+        for source, (_, text) in stale.items():
+            source.write_text(text, encoding="utf-8")
+            print(f"wrote {source.relative_to(args.root)}")
         return 0
     try:
         current = page.read_text(encoding="utf-8")
     except OSError as err:
         print(f"crate_status: {page}: {err}", file=sys.stderr)
         return 2
+    failed = False
     if current != wanted:
         print(f"crate_status: {PAGE} is out of date; run tools/ci/crate_status.py --write", file=sys.stderr)
+        failed = True
+    for source, (problem, _) in stale.items():
+        print(
+            f"crate_status: {source.relative_to(args.root)} {problem}; "
+            "run tools/ci/crate_status.py --write",
+            file=sys.stderr,
+        )
+        failed = True
+    if failed:
         return 1
-    print(f"ok: {PAGE} is current")
+    print(f"ok: {PAGE} is current and every library-only crate says so in its documentation")
     return 0
 
 

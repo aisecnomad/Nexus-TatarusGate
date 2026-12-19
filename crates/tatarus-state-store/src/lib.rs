@@ -21,6 +21,12 @@
 //!   and keeps a reserve for light workloads (`CCA-056`), and holds
 //!   `sub -> PersonId` in one erasable record
 //!   (`DEP-092`, `DEP-093`, `DEP-153`, `CMP-067`).
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 pub mod fenced_db;
 pub mod live_taint;

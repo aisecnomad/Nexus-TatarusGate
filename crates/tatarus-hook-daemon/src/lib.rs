@@ -21,6 +21,12 @@
 //! 4. **Lower-assurance receipts.** Hook verdicts are cooperative — the
 //!    OS sandbox is the real boundary — so receipts are marked
 //!    accordingly.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 mod bundle;
 #[cfg(target_os = "linux")]

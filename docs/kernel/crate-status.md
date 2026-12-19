@@ -5,7 +5,7 @@
 
 The workspace has 70 crates and builds 11 binaries. 51 crates are linked into at least one binary. 19 are library-only: they compile and their tests run, but no binary in this repository contains their code.
 
-**A library-only crate enforces nothing in a deployment built from this repository.** Read a claim about a control in one of them as a claim about tested library code, not about a running system. A host that links the crate itself is outside what this page can see.
+**A library-only crate enforces nothing in a deployment built from this repository.** Read a claim about a control in one of them as a claim about tested library code, not about a running system. A host that links the crate itself is outside what this page can see. Each of them says the same at the end of its own crate documentation, under "Status: library-only"; this tool writes that section and fails when it is missing.
 
 Linked is a build-time fact, taken from `[dependencies]` and `[build-dependencies]` (optional ones included). It does not say the code is reached at run time: a linked crate behind a switch that is off is still listed as linked.
 

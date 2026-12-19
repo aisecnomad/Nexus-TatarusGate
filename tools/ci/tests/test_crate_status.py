@@ -174,6 +174,89 @@ class CrateStatus(unittest.TestCase):
         _crate(self.root, "new-island")
         self.assertEqual(cs.main(["--root", str(self.root)]), 1)
 
+    def test_every_library_only_crate_in_the_repository_says_so_and_no_linked_crate_does(self):
+        crates = cs.survey(ROOT)
+        self.assertEqual(
+            {str(path.relative_to(ROOT)): problem for path, (problem, _) in cs.status_sources(ROOT, crates).items()},
+            {},
+            "run python3 tools/ci/crate_status.py --write",
+        )
+        # The check above is only as good as the marker it looks for: read the
+        # sources directly as well.
+        for name, info in crates.items():
+            source = ROOT / info["path"] / "src" / "lib.rs"
+            if not source.is_file():
+                self.assertTrue(info["linked_by"], name)
+                continue
+            said = "//! # Status: library-only" in source.read_text(encoding="utf-8").split("\n")
+            self.assertEqual(said, not info["linked_by"], name)
+
+    def test_the_section_is_written_at_the_end_of_the_crate_documentation(self):
+        source = "//! A guard.\n//!\n//! It guards.\n\nmod guard;\n"
+        written = cs.with_status_section(source)
+        self.assertEqual(
+            written,
+            "//! A guard.\n//!\n//! It guards.\n//!\n"
+            + "\n".join(cs.STATUS_SECTION)
+            + "\n\nmod guard;\n",
+        )
+        self.assertEqual(cs.with_status_section(written), written)
+        self.assertEqual(cs.without_status_section(written), source)
+        self.assertEqual(cs.without_status_section(source), source)
+
+    def test_only_the_first_run_of_doc_lines_is_the_crate_documentation(self):
+        source = "#![forbid(unsafe_code)]\n//! Crate.\nmod a {\n    //! Module.\n}\n"
+        written = cs.with_status_section(source)
+        self.assertTrue(written.startswith("#![forbid(unsafe_code)]\n//! Crate.\n//!\n//! # Status: library-only\n"))
+        self.assertTrue(written.endswith("mod a {\n    //! Module.\n}\n"))
+        self.assertEqual(cs.without_status_section(written), source)
+
+    def test_a_crate_without_documentation_gets_the_section_as_its_documentation(self):
+        for source in ("", "mod a;\n"):
+            written = cs.with_status_section(source)
+            self.assertEqual(written, "\n".join(cs.STATUS_SECTION) + "\n" + source)
+            self.assertEqual(cs.without_status_section(written), source)
+
+    def test_a_library_only_crate_that_does_not_say_so_fails_the_check(self):
+        _crate(self.root, "app", main=True)
+        _crate(self.root, "island")
+        _write(self.root / cs.PAGE, "stale\n")
+        self.assertEqual(cs.main(["--root", str(self.root), "--write"]), 0)
+        self.assertEqual(cs.main(["--root", str(self.root)]), 0)
+        lib = self.root / "crates" / "island" / "src" / "lib.rs"
+        self.assertIn("//! # Status: library-only", lib.read_text(encoding="utf-8"))
+        # Deleting the section, or one line of it, is caught.
+        _write(lib, "//! An island.\n")
+        self.assertEqual(cs.main(["--root", str(self.root)]), 1)
+        self.assertEqual(cs.main(["--root", str(self.root), "--write"]), 0)
+        text = lib.read_text(encoding="utf-8")
+        _write(lib, text.replace("//! force in a deployment built from this repository. See\n", ""))
+        self.assertEqual(cs.main(["--root", str(self.root)]), 1)
+        self.assertEqual(cs.main(["--root", str(self.root), "--write"]), 0)
+        self.assertEqual(lib.read_text(encoding="utf-8"), text)
+
+    def test_a_crate_that_becomes_linked_must_stop_saying_it_is_library_only(self):
+        _crate(self.root, "app", main=True)
+        _crate(self.root, "island")
+        _write(self.root / cs.PAGE, "stale\n")
+        self.assertEqual(cs.main(["--root", str(self.root), "--write"]), 0)
+        lib = self.root / "crates" / "island" / "src" / "lib.rs"
+        _write(lib, "//! An island.\n" + lib.read_text(encoding="utf-8"))
+        self.assertEqual(cs.main(["--root", str(self.root), "--write"]), 0)
+        said = lib.read_text(encoding="utf-8")
+        # The binary starts to depend on it: the page and the crate both change.
+        _crate(self.root, "app", 'island = { path = "../island" }', main=True)
+        self.assertEqual(cs.main(["--root", str(self.root)]), 1)
+        problems = cs.status_sources(self.root, cs.survey(self.root))
+        self.assertEqual(
+            [problem for problem, _ in problems.values()],
+            ["is linked into a binary and still says it is library-only"],
+        )
+        self.assertEqual(cs.main(["--root", str(self.root), "--write"]), 0)
+        self.assertEqual(cs.main(["--root", str(self.root)]), 0)
+        self.assertEqual(lib.read_text(encoding="utf-8"), "//! An island.\n")
+        self.assertNotEqual(said, "//! An island.\n")
+
     def test_what_cannot_be_read_is_an_error_and_never_a_pass(self):
         _crate(self.root, "app", main=True)
         self.assertEqual(cs.main(["--root", str(self.root)]), 2)  # no page

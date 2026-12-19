@@ -17,6 +17,12 @@
 //! The adapter can label content the agent assembles (e.g. a retrieved
 //! document placed in a prompt). Its label can lower a zone and never
 //! raise one, because code in the agent's process can change it.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 mod config;
 mod handshake;

@@ -19,6 +19,12 @@
 //!    A scratchpad entry never promotes itself to curated.
 //! 4. **Expiry and tombstones.** Every entry has a TTL. Erasure creates
 //!    a tombstone that persists until all replicas confirm deletion.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 mod entry;
 mod guard;
