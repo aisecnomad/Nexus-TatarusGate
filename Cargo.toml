@@ -51,6 +51,9 @@ thiserror = { version = "=2.0.21", default-features = false, features = ["std"] 
 # tatarus-crypto, which is the only crate that names aws-lc-rs. A FIPS build
 # swaps the `aws-lc-sys` feature for `fips` on this one line.
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
+# PKCS#11 client for the hardware KeyManager adapter. It loads a vendor module
+# and never implements a primitive of its own.
+cryptoki = { version = "=0.12.1", default-features = false }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 # No `tls12` feature: TLS 1.2 is not compiled in.
 rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
