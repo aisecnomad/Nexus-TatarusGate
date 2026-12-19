@@ -265,7 +265,7 @@ func TestBufferedMessageTimeoutExceedsSelectedInspectionDeadlines(t *testing.T) 
 }
 
 func TestControlPlaneReconciler_RegistryQuorumRollbackAndQuarantine(t *testing.T) {
-	rec := NewControlPlaneReconciler(60 * time.Second)
+	rec := newUnsignedTestReconciler(60 * time.Second)
 
 	// 1. Single reviewer refused (RMP-051).
 	err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
@@ -352,7 +352,7 @@ func TestControlPlaneReconciler_RegistryQuorumRollbackAndQuarantine(t *testing.T
 
 func TestControlPlaneReconciler_PolicyCanaryRollbackAndConvergence(t *testing.T) {
 	t0 := time.Date(2026, 12, 6, 2, 0, 0, 0, time.UTC)
-	rec := NewControlPlaneReconciler(60 * time.Second)
+	rec := newUnsignedTestReconciler(60 * time.Second)
 	thresholds := CanaryThresholds{
 		MinSamples:               100,
 		MaxDenialRateIncreaseBPS: 200,
@@ -488,7 +488,7 @@ func TestControlPlaneReconciler_PolicyCanaryRollbackAndConvergence(t *testing.T)
 }
 
 func TestControlPlaneReconciler_ConcurrentRaceSafety(t *testing.T) {
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "deadbeef",
@@ -566,7 +566,7 @@ func TestEdgeHeaderStrippingSliceIsolationAndRollbackConvergence(t *testing.T) {
 	}
 
 	// 2. Returned route and snapshot slice mutations must not alias internal state.
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "deadbeef",
@@ -621,7 +621,7 @@ func TestRegistryDSSEQuorumParentContinuityAndPersistentQuarantine(t *testing.T)
 	pubB, privB := deterministicEd25519Key(t, 0x22)
 	_, privRogue := deterministicEd25519Key(t, 0x33)
 
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
 		{KeyID: "rev-a", PersonID: "alice", PublicKey: pubA},
 		{KeyID: "rev-b", PersonID: "bob", PublicKey: pubB},
@@ -696,7 +696,7 @@ func TestRegistryDSSEQuorumParentContinuityAndPersistentQuarantine(t *testing.T)
 }
 
 func TestCrossNamespaceShadowingHostBackendGrantsAndStageConvergence(t *testing.T) {
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "1111",
@@ -805,7 +805,7 @@ func TestCrossNamespaceShadowingHostBackendGrantsAndStageConvergence(t *testing.
 }
 
 func TestBindHostAndBackendNamespacesEvictAlreadyAdmittedRoutes(t *testing.T) {
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "1111",
@@ -900,7 +900,7 @@ func TestObserveCanaryAndAbortUseClockAndCheckpointRestoresRestartContinuity(t *
 	}
 
 	// Unsigned snapshot followed by ConfigureRegistryTrust must fail closed rather than wedging silently.
-	unsignedRec := NewControlPlaneReconciler(30 * time.Second)
+	unsignedRec := newUnsignedTestReconciler(30 * time.Second)
 	if err := unsignedRec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "deadbeef",
@@ -920,7 +920,7 @@ func TestObserveCanaryAndAbortUseClockAndCheckpointRestoresRestartContinuity(t *
 
 	// Signed reconciler exports checkpoint, restarts cleanly, blocks v1 rollback, preserves quarantine, and chains v3.
 	signers := map[string][]byte{"rev-1": priv1, "rev-2": priv2}
-	rec1 := NewControlPlaneReconciler(30 * time.Second)
+	rec1 := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec1.ConfigureRegistryTrust([]RegistryReviewerKey{
 		{KeyID: "rev-1", PersonID: "alice", PublicKey: pub1},
 		{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
@@ -938,7 +938,7 @@ func TestObserveCanaryAndAbortUseClockAndCheckpointRestoresRestartContinuity(t *
 	}
 	cp := rec1.ExportRegistryCheckpoint()
 
-	rec2 := NewControlPlaneReconciler(30 * time.Second)
+	rec2 := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec2.ConfigureRegistryTrust([]RegistryReviewerKey{
 		{KeyID: "rev-1", PersonID: "alice", PublicKey: pub1},
 		{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
@@ -1079,7 +1079,7 @@ func TestControlPlaneReconciler_StrictDSSEEnvelopeAndCanonicalHex(t *testing.T) 
 	pub1, priv1 := deterministicEd25519Key(t, 0x31)
 	pub2, priv2 := deterministicEd25519Key(t, 0x32)
 	pub3, priv3 := deterministicEd25519Key(t, 0x33)
-	rec := NewControlPlaneReconciler(60 * time.Second)
+	rec := newUnsignedTestReconciler(60 * time.Second)
 
 	// Two keys belonging to the same PersonID must fail quorum configuration.
 	if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
@@ -1325,7 +1325,7 @@ func TestCrossLanguageRustRegistryDSSEFixture(t *testing.T) {
 		})
 	}
 
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ConfigureRegistryTrust(reviewers); err != nil {
 		t.Fatalf("ConfigureRegistryTrust from Rust trust-roots: %v", err)
 	}
@@ -1511,7 +1511,7 @@ func TestSignedReconcilerTrustImmutabilityAndDSSEAttackCases(t *testing.T) {
 }
 
 func TestRollbackConvergenceGraceWindowAndMonotonicClock(t *testing.T) {
-	rec := NewControlPlaneReconciler(60 * time.Second)
+	rec := newUnsignedTestReconciler(60 * time.Second)
 	t0 := time.Unix(1700000000, 0).UTC()
 	rec.RegisterEngines(map[string]uint64{"e1": 0, "e2": 0})
 	thresholds := CanaryThresholds{MinSamples: 10, MaxDenialRateIncreaseBPS: 50, MaxErrorRateIncreaseBPS: 50}
@@ -1603,7 +1603,7 @@ func TestConfigureRegistryTrustRejectsNonCanonicalEd25519Key(t *testing.T) {
 	nonCanon[0] = 0xef
 	nonCanon[31] = 0x7f
 
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
 		{KeyID: "k-valid", PersonID: "alice", PublicKey: validPub},
 		{KeyID: "k-noncanon", PersonID: "bob", PublicKey: nonCanon},
@@ -1614,7 +1614,7 @@ func TestConfigureRegistryTrustRejectsNonCanonicalEd25519Key(t *testing.T) {
 }
 
 func TestBindBackendNamespacesExplicitGrantAndCrossNamespaceHostPolicy(t *testing.T) {
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "aaaa",
@@ -1700,7 +1700,7 @@ func TestConfigureRegistryTrustRejectsEmptyCaseVariantAndInvalidPersonID(t *test
 	pub3, _ := deterministicEd25519Key(t, 0xa3)
 
 	// Empty PersonID must be refused (no fallback to KeyID).
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
 		{KeyID: "rev-1", PersonID: "", PublicKey: pub1},
 		{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
@@ -1765,5 +1765,94 @@ func TestStrictJSONAlignsWithV9CanonicalProfile(t *testing.T) {
 	// 4. Object keys count toward maxNodes (object + 2 keys + 2 values = 5 nodes; cap 4 must fail).
 	if _, err := parseStrictJSON([]byte(`{"a":1,"b":2}`), 1<<20, 64, 4); err == nil {
 		t.Fatal("expected parseStrictJSON to count object keys toward maxNodes")
+	}
+}
+
+// Package-test-only constructors for unit tests that exercise reconciliation
+// state transitions without constructing full DSSE envelopes. No unsigned mode
+// exists outside package tests.
+func newUnsignedTestReconciler(rolloutWindow time.Duration) *ControlPlaneReconciler {
+	return newUnsignedTestReconcilerWithClock(rolloutWindow, time.Now)
+}
+
+func newUnsignedTestReconcilerWithClock(rolloutWindow time.Duration, clock func() time.Time) *ControlPlaneReconciler {
+	r := NewControlPlaneReconcilerWithClock(rolloutWindow, clock)
+	r.allowUnsignedSnapshots = true
+	return r
+}
+
+func TestNewControlPlaneReconcilerFailsClosedByDefault(t *testing.T) {
+	rec := NewControlPlaneReconciler(30 * time.Second)
+	digest := strings.Repeat("a", 64)
+	err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:               1,
+		PayloadDigestHex:      digest,
+		VerifiedReviewerCount: 2,
+		Backends:              []string{"payments"},
+		BackendNamespaces:     map[string]string{"payments": "billing"},
+	})
+	if !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected unconfigured NewControlPlaneReconciler snapshot to fail with ErrInvalidTransition, got %v", err)
+	}
+	// Restoring a checkpoint before trust roots are pinned must also fail
+	// without advancing registryVersion and locking out ConfigureRegistryTrust.
+	cp := RegistryCheckpoint{
+		Version:           5,
+		DigestHex:         digest,
+		Backends:          []string{"payments"},
+		BackendNamespaces: map[string]string{"payments": "billing"},
+	}
+	if err := rec.RestoreRegistryCheckpoint(cp); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected unconfigured RestoreRegistryCheckpoint to fail with ErrInvalidTransition, got %v", err)
+	}
+	pub1, _ := deterministicEd25519Key(t, 0x71)
+	pub2, _ := deterministicEd25519Key(t, 0x72)
+	reviewers := []RegistryReviewerKey{
+		{KeyID: "rev-1", PersonID: "alice", PublicKey: pub1},
+		{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
+	}
+	if err := rec.ConfigureRegistryTrust(reviewers); err != nil {
+		t.Fatalf("expected once-only trust root pinning to succeed on fresh fail-closed reconciler: %v", err)
+	}
+	if err := rec.ConfigureRegistryTrust(reviewers); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected second ConfigureRegistryTrust to fail with ErrInvalidTransition, got %v", err)
+	}
+	if err := rec.RestoreRegistryCheckpoint(cp); err != nil {
+		t.Fatalf("expected RestoreRegistryCheckpoint to succeed after trust roots are pinned: %v", err)
+	}
+	err = rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:               6,
+		ParentDigestHex:       digest,
+		PayloadDigestHex:      strings.Repeat("b", 64),
+		VerifiedReviewerCount: 2,
+		Backends:              []string{"payments"},
+		BackendNamespaces:     map[string]string{"payments": "billing"},
+	})
+	if !errors.Is(err, ErrInsufficientReviewers) && !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected unsigned snapshot after checkpoint restore to be refused, got %v", err)
+	}
+}
+
+func TestZeroValueControlPlaneReconcilerFailsClosed(t *testing.T) {
+	var rec ControlPlaneReconciler
+	digest := strings.Repeat("a", 64)
+	err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:               1,
+		PayloadDigestHex:      digest,
+		VerifiedReviewerCount: 2,
+		Backends:              []string{"payments"},
+		BackendNamespaces:     map[string]string{"payments": "billing"},
+	})
+	if !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected zero-value reconciler to fail closed with ErrInvalidTransition, got %v", err)
+	}
+	cp := RegistryCheckpoint{
+		Version:           1,
+		DigestHex:         digest,
+		Backends:          []string{"payments"},
+		BackendNamespaces: map[string]string{"payments": "billing"},
+	}
+	if err := rec.RestoreRegistryCheckpoint(cp); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected zero-value reconciler checkpoint restore to fail with ErrInvalidTransition, got %v", err)
 	}
 }
