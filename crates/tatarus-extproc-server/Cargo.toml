@@ -41,6 +41,7 @@ tatarus-revocation.workspace = true
 tatarus-revocation-state.workspace = true
 tatarus-revocation-api = { path = "../tatarus-revocation-api", version = "0.1.0" }
 tatarus-schema = { path = "../tatarus-schema", version = "0.1.0" }
+tatarus-state-store = { path = "../tatarus-state-store", version = "0.1.0" }
 tatarus-token = { path = "../tatarus-token", version = "0.1.0" }
 tatarus-token-service = { path = "../tatarus-token-service", version = "0.1.0" }
 tatarus-token-api = { path = "../tatarus-token-api", version = "0.1.0" }

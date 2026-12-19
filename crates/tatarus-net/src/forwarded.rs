@@ -177,7 +177,8 @@ impl WorkloadIdentity {
         // The extraction rules of a connection's certificate read the leaf here too, so that a
         // forwarded chain and a handshake cannot be read as two different workloads. The value
         // is read and dropped: it is never handed out as a `PeerIdentity`.
-        let read = PeerIdentity::from_validated_leaf(leaf).map_err(|_| ForwardedSvidError)?;
+        let read = PeerIdentity::from_validated_chain(leaf, intermediates)
+            .map_err(|_| ForwardedSvidError)?;
         if read.spiffe_id() != actor || read.pod_uid() != Some(pod) {
             return Err(ForwardedSvidError);
         }

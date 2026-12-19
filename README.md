@@ -166,7 +166,7 @@ go -C contracts/jcs/go test -count=1 ./...
 
 Every request traverses an **eight-gate lifecycle**: `Authenticate → Verify Token → Admit → Validate → Authorize → Inspect Request → Preview / Approve / Dispatch → Inspect & Record Response`. Failure or evaluation error at any gate denies the call. Post-dispatch checks can withhold a response, never undo a committed backend action.
 
-The workspace currently holds **70 Rust crates** building **11 binaries** (`51` linked into at least one binary; `19` library-only). See [Crate Status](docs/kernel/crate-status.md), [Kernel Status](docs/kernel/status.md), [Component Map](docs/traceability/coverage.md), and [Known Limits](docs/kernel/known-limits.md) to distinguish shipped binary paths from library-only code.
+The workspace currently holds **70 Rust crates** building **11 binaries** (`52` linked into at least one binary; `18` library-only). See [Crate Status](docs/kernel/crate-status.md), [Kernel Status](docs/kernel/status.md), [Component Map](docs/traceability/coverage.md), and [Known Limits](docs/kernel/known-limits.md) to distinguish shipped binary paths from library-only code.
 
 ### Control plane layers
 
@@ -276,7 +276,7 @@ This table describes the longer-term design. Neither edition has shipped.
 ## Release 1a
 
 - [Release 1a contract](docs/release-contract.md) · [Acceptance dashboard](docs/traceability/acceptance.md) · [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md) · [Qualification guide](docs/how-to/qualify-release-1a.md) · [Candidate review](docs/how-to/review-release-candidate.md)
-- [Single-image build](docs/how-to/build-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [Debian 13 `fb040fe`](docs/engineering-results/fb040fe.md)) · [Per-service build](docs/how-to/install-pre-release-1a.md) ([chart](charts/tatarusgate/README.md), [cluster rehearsal](examples/release-1a/README.md)) · [Commissioned build](deploy/distribution/README.md) ([chart](deploy/helm/commissioned-tatarusgate/README.md), [`kind` exercise](deploy/rehearsal/commission/README.md)) · [Evaluation bundle](docs/how-to/install-evaluation-bundle.md)
+- [Single-image build](docs/how-to/build-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [Debian 13 `fb040fe`](docs/engineering-results/fb040fe.md)) · [Per-service build](docs/how-to/install-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [cluster rehearsal](examples/release-1a/README.md)) · [Commissioned build](deploy/distribution/README.md) ([chart](deploy/helm/tatarusgate/README.md), [`kind` exercise](deploy/rehearsal/commission/README.md)) · [Evaluation bundle](docs/how-to/install-evaluation-bundle.md)
 - [Stock Envoy pilot](docs/how-to/qualify-the-read-pilot.md) · [Isolated Docker pilot](docs/getting-started.md#isolated-docker-pilot) · [Embedded approval host](docs/how-to/service-approval-ceremony.md#embed-the-trusted-processor-approval-host) · [Backend replacement rehearsal](deploy/rehearsal/README.md) · [Isolated Envoy timings](docs/traceability/envoy-isolated/README.md) · [Route latency guide](docs/how-to/measure-route-latency.md) · [Revocation collector](docs/how-to/collect-revocation-evidence.md)
 
 ---
