@@ -1114,7 +1114,13 @@ impl BudgetLedger {
                         .last_reset_at
                         .is_none_or(|prev| prev.0 < event.new_window_start.0)
                 {
-                    pod_ledger.start_signed_window(event.new_window_start);
+                    // The pod ledger takes the window and the `last_reset_at`
+                    // watermark, not the `signed_reset` flag: the replay check
+                    // above reads the `event.key` entry alone, and a pod entry
+                    // that kept the flag would never be idle, so every pod the
+                    // identity ever ran would stay in `identities` after one
+                    // identity-scoped reset.
+                    pod_ledger.start_window(event.new_window_start);
                 }
             }
         }
@@ -1408,6 +1414,44 @@ mod tests {
         assert_eq!(ledger.tracked_entries().0, 1);
         assert!(matches!(
             ledger.apply_signed_window_reset(&reset),
+            Err(BudgetStateError::StaleOrReplayedEvent)
+        ));
+    }
+
+    #[test]
+    fn an_identity_scoped_reset_leaves_its_replaced_pods_sweepable() {
+        let signer =
+            tatarus_crypto::SigningKey::generate(tatarus_crypto::SignatureAlgorithm::Ed25519)
+                .unwrap();
+        let mut ledger = small_ledger();
+        ledger.set_authority_key(signer.public_key().clone());
+        let identity = key("tenant-a", "usr_0000000000000001", None);
+        let reset = sign_window_reset_event(&signer, identity.clone(), T0).unwrap();
+        ledger.apply_signed_window_reset(&reset).unwrap();
+
+        // Pods that are replaced after the reset settle spend and then go away.
+        let at = after(T0, Duration::from_secs(1));
+        for n in 0_u64..8 {
+            let pod = pod_key(n);
+            let r = ledger
+                .reserve(&pod, &txn(), 1, OutageShare::CONNECTED, at)
+                .unwrap();
+            assert!(ledger.settle(r, 1));
+        }
+        // A second identity-scoped reset cascades to every pod ledger.
+        let later =
+            sign_window_reset_event(&signer, identity.clone(), after(T0, Duration::from_secs(2)))
+                .unwrap();
+        ledger.apply_signed_window_reset(&later).unwrap();
+        assert_eq!(ledger.tracked_entries().0, 9);
+
+        // Once their windows have ended the pod entries bear on no decision, and
+        // only the identity's own watermark remains, still refusing its replay.
+        ledger.sweep(after(T0, TREE_CALLS_RETENTION.saturating_mul(4)));
+        assert_eq!(ledger.tracked_entries().0, 1);
+        assert!(ledger.identities.contains_key(&identity));
+        assert!(matches!(
+            ledger.apply_signed_window_reset(&later),
             Err(BudgetStateError::StaleOrReplayedEvent)
         ));
     }
