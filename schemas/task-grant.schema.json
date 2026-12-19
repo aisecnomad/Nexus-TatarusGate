@@ -185,12 +185,8 @@
           }
         },
         {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["unbounded"],
-          "properties": {
-            "unbounded": { "const": true, "description": "Permit every value for the named argument." }
-          }
+          "const": "unbounded",
+          "description": "Permit every value for the named argument. A unit variant, so serde writes the bare string."
         }
       ]
     },

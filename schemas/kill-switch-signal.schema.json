@@ -58,12 +58,15 @@
     "sequence": {
       "type": "integer",
       "description": "Strictly increasing sequence number for replay protection.",
-      "minimum": 0
+      "minimum": 0,
+      "maximum": 18446744073709551615
     },
     "nonce": {
-      "type": "string",
-      "description": "Base64-encoded 32-byte unique nonce.",
-      "pattern": "^[A-Za-z0-9+/]{43}=$"
+      "type": "array",
+      "description": "The 32-byte unique nonce. serde writes a byte array as an array of 32 integers, not as base64.",
+      "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+      "minItems": 32,
+      "maxItems": 32
     },
     "issued_at": {
       "type": "integer",
@@ -71,8 +74,9 @@
       "minimum": 0
     },
     "signature": {
-      "type": "string",
-      "description": "Base64-encoded cryptographic signature over the canonical payload."
+      "type": "array",
+      "description": "Signature over the canonical payload. serde writes a byte vector as an array of integers, not as base64.",
+      "items": { "type": "integer", "minimum": 0, "maximum": 255 }
     }
   }
 }

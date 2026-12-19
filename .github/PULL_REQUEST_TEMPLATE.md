@@ -22,7 +22,7 @@
 - [ ] No hardcoded secrets, keys, or credentials
 - [ ] Errors deny by default (no fail-open paths)
 - [ ] Model output is treated as untrusted data
-- [ ] New dependencies reviewed per [docs/how-to/add-a-dependency.md](docs/how-to/add-a-dependency.md)
+- [ ] New dependencies reviewed per [docs/how-to/add-a-dependency.md](https://github.com/aisecnomad/Nexus-TatarusGate/blob/main/docs/how-to/add-a-dependency.md)
 
 ## Related
 

@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "TatarusGate agent manifest",
-  "description": "Wire JSON for a parsed AgentBOM manifest, aligned with crates/tatarus-agentbom/src/manifest.rs::AgentManifest. The manifest separates facts (checked against evidence) from requests (need a signed grant). Every request reaches configuration only through a signed grant.",
+  "description": "Wire JSON for a parsed AgentBOM manifest, aligned with crates/tatarus-agentbom/src/manifest.rs::AgentManifest. The manifest separates facts (checked against evidence) from requests (need a signed grant). Every request reaches configuration only through a signed grant. serde writes an unset optional member as null, and reading accepts it absent or null.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["workload_id", "tool_pins", "components"],
+  "required": ["workload_id", "tool_pins", "requested_egress_domains", "components"],
   "properties": {
     "workload_id": {
       "type": "string",
@@ -17,16 +17,14 @@
       "items": { "$ref": "#/$defs/ToolPin" }
     },
     "requested_trust_tier": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "Requested trust tier (0-3).",
       "minimum": 0,
       "maximum": 3
     },
     "requested_autonomy_level": {
-      "type": "integer",
-      "description": "Requested autonomy level (1-5).",
-      "minimum": 1,
-      "maximum": 5
+      "description": "Requested autonomy level, written as the variant name of tatarus_core::AutonomyLevel.",
+      "enum": ["L1", "L2", "L3", "L4", "L5", null]
     },
     "requested_egress_domains": {
       "type": "array",
@@ -37,15 +35,16 @@
       }
     },
     "requested_max_hops": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "Requested maximum delegation hops. Platform ceiling is 3.",
       "minimum": 0,
       "maximum": 3
     },
     "requested_max_spend": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "description": "Requested maximum spend per trace, in hundredths of a cent.",
-      "minimum": 0
+      "minimum": 0,
+      "maximum": 18446744073709551615
     },
     "components": {
       "type": "array",
@@ -76,26 +75,35 @@
       }
     },
     "AgentComponent": {
+      "description": "One component of the BOM, aligned with crates/tatarus-agentbom/src/component.rs::AgentComponent.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "version"],
+      "required": ["bom_ref", "kind", "name"],
       "properties": {
+        "bom_ref": {
+          "type": "string",
+          "description": "CycloneDX bom-ref."
+        },
+        "kind": {
+          "description": "What kind of component, written as the variant name of ComponentKind.",
+          "enum": ["Agent", "Application", "Model", "Data", "Library"]
+        },
         "name": {
           "type": "string",
           "description": "Component name."
         },
         "version": {
-          "type": "string",
-          "description": "Component version."
-        },
-        "purl": {
-          "type": "string",
-          "description": "Package URL (purl) identifier."
+          "type": ["string", "null"],
+          "description": "Component version, if the BOM records one."
         },
         "digest": {
-          "type": "string",
-          "description": "Hex-encoded digest of the component.",
+          "type": ["string", "null"],
+          "description": "Hex-encoded digest of the component, if the BOM records one.",
           "pattern": "^[0-9a-f]{64}$"
+        },
+        "hash_scheme": {
+          "type": ["string", "null"],
+          "description": "The scheme the digest was computed with."
         }
       }
     }

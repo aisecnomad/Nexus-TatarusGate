@@ -7,32 +7,49 @@
   "required": ["reason", "stage"],
   "properties": {
     "reason": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["kind"],
-      "properties": {
-        "kind": {
-          "type": "string",
-          "enum": [
-            "denied",
-            "scope_exceeded",
-            "not_found",
-            "revoked",
-            "expired",
-            "invalid",
-            "inspection_failed",
-            "approval_pending",
-            "approval_denied",
-            "rate_limited",
-            "budget_exceeded",
-            "outcome_unknown",
-            "upstream_error",
-            "outage",
-            "kill_switch"
-          ],
-          "description": "Fixed reason from the closed list. A refusal and an outage must look different to the caller."
-        }
-      }
+      "type": "string",
+      "description": "Fixed reason from the closed list in crates/tatarus-core/src/reason.rs (Reason::ALL), written as its snake_case name. A refusal and an outage must look different to the caller.",
+      "enum": [
+        "unauthenticated",
+        "invalid_token",
+        "revoked",
+        "proof_required",
+        "tree_expired",
+        "rate_limited",
+        "call_budget_exhausted",
+        "budget_exhausted",
+        "overloaded",
+        "route_forbidden",
+        "malformed_request",
+        "header_body_mismatch",
+        "too_large",
+        "invalid_arguments",
+        "tool_unavailable",
+        "unsupported_operation",
+        "policy_denied",
+        "policy_error",
+        "insufficient_scope",
+        "invalid_target",
+        "hop_budget_exhausted",
+        "tree_suspended",
+        "evaluation_key_custody",
+        "inspection_blocked",
+        "approval_required",
+        "approval_pending_group",
+        "approval_denied",
+        "approval_expired",
+        "approval_void",
+        "approver_unavailable",
+        "approval_limit",
+        "approval_capacity",
+        "dependency_unavailable",
+        "record_unavailable",
+        "stale_freshness",
+        "stale_bundle",
+        "backend_unavailable",
+        "outcome_unknown",
+        "response_withheld"
+      ]
     },
     "stage": {
       "type": "string",
@@ -56,7 +73,8 @@
     "retry_after_secs": {
       "type": "integer",
       "description": "Present exactly when the reason is one a caller should retry (outage or throttle).",
-      "minimum": 0
+      "minimum": 0,
+      "maximum": 4294967295
     },
     "operation_id": {
       "type": "string",
