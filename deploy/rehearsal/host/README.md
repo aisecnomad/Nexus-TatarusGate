@@ -2,7 +2,7 @@
 
 Use an always-on Linux amd64 machine with Docker, Python 3.11 or later, free disk space for three Kubernetes nodes, and persistent local storage for both Docker and your home directory. The API binds to `127.0.0.1`. The setup publishes no application ports. Run it from a trusted repository checkout under the same operating-system account on every invocation. Anyone with access to the Docker daemon can control the cluster.
 
-On a retained host the cluster stays up when the operator signs out. A GitHub-hosted runner discards its containers at the end of the job. Preserve the node containers and Docker volumes on your retained host, keep the daemon running and exclude them from prune jobs. The configuration uses one control plane and two workers on one physical host. A live gateway route, observations and independent review are required to qualify release claims. [Release observations](../../../docs/how-to/qualify-release-1a.md)
+On a retained host the cluster stays up when the operator signs out. A GitHub-hosted runner discards its containers at the end of the job. Preserve the node containers and Docker volumes on your retained host, keep the daemon running and exclude them from prune jobs. The configuration uses one control plane and two workers on one physical host. A live gateway route, observations and independent review are required to qualify release claims, and this cluster cannot supply them: its nodes are containers that share this host's kernel, so the release checker refuses its inventory as a deployment. Use it to rehearse. [The cluster record](../../../docs/how-to/qualify-release-1a.md#the-cluster-record)
 
 ## Prepare the host
 

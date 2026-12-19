@@ -67,8 +67,49 @@ def route(root, candidate):
             "runs": {name: pair for name in ("normal", "mint", "wal")}}
 
 
+def node(name, **changes):
+    """One Node as `kubectl get nodes -o json` lists it, with facts unique to its name."""
+    info = {"bootID": "boot-" + name, "machineID": "machine-" + name, "systemUUID": "uuid-" + name,
+            "kubeletVersion": "v1.37.0", "containerRuntimeVersion": "containerd://2.2.0",
+            "kernelVersion": "6.8.0"}
+    info.update(changes)
+    return {"apiVersion": "v1", "kind": "Node", "metadata": {"name": name},
+            "spec": {"providerID": "example://zone/" + name},
+            "status": {"conditions": [{"type": "MemoryPressure", "status": "False"},
+                                      {"type": "Ready", "status": "True"}],
+                       "nodeInfo": {key: value for key, value in info.items() if value is not None}}}
+
+
+def pod(name, on, *, component="wal", phase="Running"):
+    return {"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "namespace": "gateway",
+                         "labels": {"app.kubernetes.io/component": component}},
+            "spec": {"nodeName": on}, "status": {"phase": phase}}
+
+
+def inventory(names=("north", "south", "west")):
+    """Three machines, one log replica on each, and the other workloads beside them."""
+    nodes = {"apiVersion": "v1", "kind": "List", "items": [node(name) for name in names]}
+    pods = {"apiVersion": "v1", "kind": "List", "items": [
+        *(pod(f"gateway-wal-{index}", name) for index, name in enumerate(names)),
+        pod("gateway-processor-0", names[0], component="processor"),
+        pod("gateway-connector-0", names[0], component="connector"),
+    ]}
+    return nodes, pods
+
+
+def stage_cluster(root, candidate, nodes=None, pods=None):
+    default = inventory()
+    return write(root / "cluster", {
+        "schema": "tatarus.cluster-record.v1", "candidate": candidate, "scope": "measured",
+        "nodes_sha256": write(root / "cluster.nodes", default[0] if nodes is None else nodes),
+        "pods_sha256": write(root / "cluster.pods", default[1] if pods is None else pods),
+    })
+
+
 def stage(root, dashboard):
     candidate = dashboard["candidate"]
+    stage_cluster(root, candidate)
     floor = review.read(review.FLOOR)[1]
     operations = {name: {step: {"operation": name, "body_sha256": "4" * 64, "audience": "connector"}
                          for step in ("decision", "intent", "mint", "dispatch", "backend")}
@@ -177,6 +218,9 @@ class Review(unittest.TestCase):
         result = self.check()
         self.assertIs(result["release_authorized"], False)
         self.assertEqual(len(result["reports_sha256"]), 10)
+        self.assertEqual(result["cluster"], {
+            "record_sha256": hashlib.sha256((self.root / "cluster").read_bytes()).hexdigest(),
+            "nodes": 3, "log_replica_nodes": 3})
         self.assertEqual(result["measurements"]["RC-10"]["normal"]["p99_difference_ns"], 11)
         self.assertEqual(result["measurements"]["RC-6"]["connected_pairs"], 4)
         args = ["--deployment", self.root / "manifest", "--environment", "lab",

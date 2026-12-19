@@ -18,7 +18,7 @@ import release_gate  # noqa: E402
 import release_rebuild as rebuild  # noqa: E402
 
 BUILD = "binary-rebuild-v1@tatarusgate"
-REVIEW = "candidate-review-v2@tatarusgate"
+REVIEW = "candidate-review-v3@tatarusgate"
 BINARIES = (
     "tatarus-connector", "tatarus-extproc-server", "tatarus-tokend", "tatarus-wald", "tatarusctl",
 )
@@ -93,10 +93,13 @@ def review_record(build: dict, dashboard: dict, deployment: Path, environment: s
     ruleset = main_ruleset_digest(trust)
     # A stable reference can still serve different bytes after review. Sign
     # the exact report or signed evidence index for each claim as well.
-    reports = qualify_1a.collect(proofs, candidate, claims)["reports_sha256"]
+    # The maintainers also sign which node and Pod inventory was accepted as
+    # the deployment, so a later review reads the same cluster record.
+    checked = qualify_1a.collect(proofs, candidate, claims)
     return encode({
         "schema": REVIEW, "build": build, "candidate": candidate, **tree_pin,
-        "claims": claims, "reports_sha256": reports, "main_ruleset_sha256": ruleset,
+        "claims": claims, "reports_sha256": checked["reports_sha256"],
+        "cluster_sha256": checked["cluster"]["record_sha256"], "main_ruleset_sha256": ruleset,
     })
 
 

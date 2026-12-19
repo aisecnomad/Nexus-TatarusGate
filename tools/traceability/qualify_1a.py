@@ -1,4 +1,4 @@
-"""Check the ten Release 1a observation files offline before requesting deployment review."""
+"""Check the ten Release 1a observation files and the cluster inventory offline before deployment review."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
 import acceptance  # noqa: E402
+import cluster_record  # noqa: E402
 import release_drills  # noqa: E402
 import release_rebuild  # noqa: E402
 import route_latency  # noqa: E402
@@ -288,6 +289,12 @@ def inspect(proofs, claim, candidate, expected=None, series=False):
 
 def collect(proofs, candidate, claims=None, *, series=False, selected=acceptance.RELEASE_1A):
     expected = {row["id"]: row["result"] for row in claims} if claims is not None else {}
+    # A claim is shown on the path only on separate machines. Decide that
+    # before reading any observation, for one claim as for all ten.
+    try:
+        cluster = cluster_record.inspect(proofs, candidate, document)
+    except (ValueError, RecursionError, OverflowError) as error:
+        raise ValueError(f"cluster inventory refused: {error}") from error
     results, pins, computed = {}, {}, {}
     for claim in selected:
         try:
@@ -305,7 +312,7 @@ def collect(proofs, candidate, claims=None, *, series=False, selected=acceptance
                 "RC-9 differs from the reviewed operations")
         require({dispatch["annotation"], recovered} <= set(joined["approved"]),
                 "RC-9 lacks approval for a reviewed annotation")
-    return {"candidate": candidate, "results": results, "reports_sha256": pins,
+    return {"candidate": candidate, "cluster": cluster, "results": results, "reports_sha256": pins,
             "measurements": computed, "release_authorized": False}
 
 
@@ -327,7 +334,7 @@ def main(argv=None):
         message = str(error) if isinstance(error, ValueError) else "missing or unreadable input"
         if isinstance(error, OSError) and error.filename:
             name = Path(error.filename).name
-            if name.split(".")[0] in acceptance.RELEASE_1A:
+            if name.split(".")[0] in (*acceptance.RELEASE_1A, "cluster"):
                 message = f"{name.split('.')[0]} missing or unreadable input"
         print("Observation review refused:", message, file=sys.stderr)
         return 1

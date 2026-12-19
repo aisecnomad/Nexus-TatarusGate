@@ -118,7 +118,9 @@ keys, independently of the release inputs. Use a regular file of at most
 1 MiB. Compare the protected digest with the fresh export before signing
 or verifying. Stop on any difference and repeat both reviews against the
 new export. Both signatures cover `main_ruleset_sha256`, including changes
-to whitespace. Earlier v1 signatures cannot approve a v2 review.
+to whitespace. They also cover `cluster_sha256`, the digest of the
+[cluster record](qualify-release-1a.md#the-cluster-record) the preflight
+accepted. Earlier v1 and v2 signatures cannot approve a v3 review.
 
 The offline verifier checks policy and binds the supplied bytes. It cannot
 authenticate the export, establish its freshness, or prove who approved
@@ -156,7 +158,7 @@ review_candidate review > "$OUT/review.json"
 After review, each maintainer signs the exact file independently.
 
 ```sh
-ssh-keygen -Y sign -n candidate-review-v2@tatarusgate -f "$REVIEWER_SIGNER" "$OUT/review.json"
+ssh-keygen -Y sign -n candidate-review-v3@tatarusgate -f "$REVIEWER_SIGNER" "$OUT/review.json"
 ```
 
 Store the signatures as `maintainer-1.sig` and `maintainer-2.sig` under

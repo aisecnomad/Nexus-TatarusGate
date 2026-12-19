@@ -429,6 +429,17 @@ what its default profile does to benign reads.
 | BM-2 | Low | A repetition or loop denial reaches the caller as 403 `policy_denied` at gate 5, the reason a Cedar denial gives. The decision record names the anomaly (`EngineDecisionRecord::anomaly`); the response does not, and it carries no `Retry-After`. An operator reading refusals cannot tell a policy that forbids a call from a monitor that has seen it too often. | Read the decision record, not the response, to tell them apart. | Give the two a reason of their own, as the frequency and concurrency denials (429 `rate_limited`) already have. |
 | BM-3 | Low | `tatarus-extproc-server` builds the Engine with `DecisionEngine::new`, which takes the default profile. `with_behaviour_profile` exists and the binary has no flag or configuration that reaches it. | Embed the Engine to set another profile. | A profile in the signed configuration the binary loads, validated with `Profile::validate`. |
 
+## Release artifacts and qualification
+
+No Release 1a artifact has been published and no claim is shown on the path.
+The [release contract](../release-contract.md) counts 0 of 10. The tooling
+below decides what a release would have to carry; these are its limits.
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| QL-1 | High | Five of the ten claims cannot be observed on the chart as it ships. The chart installs the read path, and the standalone binary takes neither a grant nor an approval (GR-1). The [observation checker](../how-to/qualify-release-1a.md) requires an approved annotation for RC-1, RC-5, RC-7 and RC-9 and a granted call for RC-4. Of the other five, RC-6 needs thirty days of drills and RC-10 a route that meets its budget. | Collect RC-2, RC-3 and RC-8 first, on separate machines. | The ingress of GR-1 on the binary and an approval service in the chart. |
+| QL-2 | Medium | The [cluster record](../how-to/qualify-release-1a.md#the-cluster-record) is the collector's own copy of what the cluster reported. The checker refuses a kind cluster and any nodes that share a kernel. It cannot tell an edited inventory from a true one, nor one cluster's inventory from another's, and virtual machines on one physical host pass. It does not read the API server's address. | Have the independent reviewer compare the record with the provider's inventory of the machines. | An inventory signed by the party that provisioned the machines, checked against a key the reviewer holds. |
+
 ## The workspace as a whole
 
 From the [security review](security-review.md), which has the evidence and the
