@@ -640,7 +640,7 @@ pub(super) async fn check_reversal_evidence(version: u64) {
     assert!(records.approval_uses.is_empty());
     assert!(pilot.store.data.journal().is_empty());
     harness.stop().await;
-    assert!(pilot.store.stop().await.reopen().journal().is_empty());
+    assert!(pilot.store.stop().await.reopen().await.journal().is_empty());
 }
 
 pub(super) async fn run(unreadable: bool) {
@@ -744,7 +744,7 @@ pub(super) async fn run(unreadable: bool) {
     drop(pilot.connector);
     pilot.tokens.stop().await;
     let files = pilot.store.stop().await;
-    let reopened = files.reopen();
+    let reopened = files.reopen().await;
     assert_eq!(
         reopened.commit(&intent.operation_id).as_ref(),
         Some(&commit)
@@ -794,7 +794,7 @@ async fn an_unrecorded_write_is_recovered_without_a_second_effect() {
     pilot.tokens.stop().await;
     let files = pilot.store.stop().await;
     pilot.recovery.unwrap().recover(world, before).await;
-    assert_eq!(files.reopen().journal(), commits);
+    assert_eq!(files.reopen().await.journal(), commits);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -849,7 +849,7 @@ async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
     gateway.settle(cleared.abandon());
     assert!(pilot.store.data.journal().is_empty());
     assert_eq!(world.replicas.appends_attempted(), 0);
-    assert!(pilot.store.stop().await.reopen().journal().is_empty());
+    assert!(pilot.store.stop().await.reopen().await.journal().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1026,7 +1026,7 @@ async fn run_write_pilot(scenario: WriteCase) {
         stop.send(()).unwrap();
         serving.await.unwrap();
         pilot.tokens.stop().await;
-        assert!(pilot.store.stop().await.reopen().journal().is_empty());
+        assert!(pilot.store.stop().await.reopen().await.journal().is_empty());
         if scenario != WriteCase::WalUnavailable {
             world.replicas.verify_recovery(2).await;
         }
@@ -1080,7 +1080,7 @@ async fn run_write_pilot(scenario: WriteCase) {
 
     // Reconcile the recovered transaction with the gateway's evidence.
     // The operator retracts the note only after this first restart.
-    let restored = files.reopen();
+    let restored = files.reopen().await;
     assert_eq!(restored.journal(), vec![commit.clone()]);
     assert_eq!(restored.read(&commit.record).await.unwrap(), before);
     restored.retract(&commit.record, commit.note.id).unwrap();
@@ -1088,7 +1088,7 @@ async fn run_write_pilot(scenario: WriteCase) {
 
     // A second restart must preserve both the retraction and the original
     // operation. The journal is still the authority for an uncertain reply.
-    let restored = files.reopen();
+    let restored = files.reopen().await;
     assert!(
         restored
             .read(&commit.record)
