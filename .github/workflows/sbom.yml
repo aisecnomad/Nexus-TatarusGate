@@ -14,6 +14,9 @@ jobs:
   sbom:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # The artifact upload authenticates with the runner's own
+    # ACTIONS_RUNTIME_TOKEN, not GITHUB_TOKEN, so the job needs no write
+    # scope at all.
     permissions:
       contents: read
     steps:

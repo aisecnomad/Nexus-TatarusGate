@@ -113,6 +113,15 @@ class FetchSyftTests(unittest.TestCase):
         self.assertIn("invalid syft executable", out)
         self.assertFalse(self.ran.exists())
 
+    def test_mismatched_version_is_refused(self):
+        wrong_bin = b'#!/bin/sh\necho "syft 9.9.90"\n'
+        archive = make_tar([("syft", wrong_bin, tarfile.REGTYPE)])
+        self.write_lock(hashlib.sha256(archive).hexdigest())
+        code, out = self.run_script(archive)
+        self.assertNotEqual(code, 0)
+        self.assertIn("unexpected syft version", out)
+        self.assertFalse((self.dest / "syft").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

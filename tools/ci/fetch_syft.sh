@@ -43,4 +43,11 @@ with tarfile.open(sys.argv[1], "r:gz") as archive:
     target.chmod(0o500)
 PY
 mv -f -- "$staging/syft" "$dest/syft"
-"$dest/syft" version
+actual_version="$("$dest/syft" version)"
+printf '%s\n' "$actual_version"
+escaped_version="${SYFT_VERSION//./\\.}"
+if ! printf '%s\n' "$actual_version" | grep -Eq "(^|[^0-9.])${escaped_version}([^0-9.]|$)"; then
+  echo "unexpected syft version (expected $SYFT_VERSION)" >&2
+  rm -f -- "$dest/syft"
+  exit 1
+fi
