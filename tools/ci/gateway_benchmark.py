@@ -344,7 +344,9 @@ def figures(row):
 
 
 def endings(counts):
-    return "; ".join(f"{n} {name}" for name, n in counts.items())
+    # A retained report has its members sorted; say so here too, so that a
+    # report renders the same before it is saved and after.
+    return "; ".join(f"{n:,} {name}" for name, n in sorted(counts.items()))
 
 
 PORT_NAMES = {
@@ -380,11 +382,11 @@ def render(report):
         f"### Added latency, {lat['calls']:,} released reads\n\n"
         "Inside the gateway, by port of the enforcement point:\n\n"
         + table(["Port", *TIMES],
-                [[PORT_NAMES[name], *figures(row)] for name, row in lat["ports"].items()])
+                [[PORT_NAMES[name], *figures(lat["ports"][name])] for name in PORTS])
         + "\n\nAs the client saw it, over loopback with mutual TLS:\n\n"
         + table(["Phase", *TIMES],
-                [[PHASE_NAMES[name], *figures(row)]
-                 for name, row in lat["seen_by_the_client"].items()]),
+                [[PHASE_NAMES[name], *figures(lat["seen_by_the_client"][name])]
+                 for name in PHASES]),
         f"### Revocation, {rev['rounds']} delegation trees\n\n"
         + table(["Interval", *TIMES], [
             ["Sign the entry and a heartbeat, apply both to the node's copy",

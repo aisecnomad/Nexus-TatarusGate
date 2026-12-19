@@ -394,6 +394,18 @@ they are declared to differ, and what the corpus does not show.
 | JCS-4 | Info | The corpus holds each implementation to the class of a refusal as well as the fact of it. The Rust kernel has no lone-surrogate error and reports `syntax`. For input with two faults the corpus pins the order only for the combinations it contains (a duplicate before broken input, the node cap before a missing bracket, size before a byte order mark or ill-formed UTF-8, depth before a missing bracket). | Act on a refusal, not on its class. | Add a case with each differential the fuzzer or a review finds, as the corpus rules require. |
 | JCS-5 | Info | The differential fuzzer (`contracts/jcs/difffuzz`) compares three implementations: the Rust kernel, the Go verifier and the Python oracle. The Go oracle, the reference gateway and the TypeScript kernel are held to the corpus only. | Read "zero mismatches" as a statement about those three. | Add the Go oracle and the reference gateway to the fuzzer's comparison. |
 
+## The behaviour monitor's default profile
+
+The Engine's behaviour monitor (`tatarus-behaviour-detector`, `THR-050`) is
+always on. The [gateway benchmark](../benchmark-results-gateway.md) measured
+what its default profile does to benign reads.
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| BM-1 | Medium | `DEFAULT_PROFILE` denies the sixth consecutive call to one tool in a delegation tree, the fourth call with the same tool and arguments, the twenty-first call of a tree in ten seconds, the eleventh concurrent call and the 201st call of a tree. In the benchmark a task of ten distinct reads through one tool lost its last five calls, and a read repeated five times lost its last two. An agent that pages through a list, or retries a read, meets this in ordinary work. The limit is an availability cost, not a way past a control: every case is a refusal. | Give a task that needs more than five consecutive calls to one tool a new delegation tree for each batch, or interleave another tool. Do not retry an identical read more than twice in a tree. | Decide the Release 1a thresholds from recorded traffic of the pilot's agents, and let a route or a Registry entry set its own profile. |
+| BM-2 | Low | A repetition or loop denial reaches the caller as 403 `policy_denied` at gate 5, the reason a Cedar denial gives. The decision record names the anomaly (`EngineDecisionRecord::anomaly`); the response does not, and it carries no `Retry-After`. An operator reading refusals cannot tell a policy that forbids a call from a monitor that has seen it too often. | Read the decision record, not the response, to tell them apart. | Give the two a reason of their own, as the frequency and concurrency denials (429 `rate_limited`) already have. |
+| BM-3 | Low | `tatarus-extproc-server` builds the Engine with `DecisionEngine::new`, which takes the default profile. `with_behaviour_profile` exists and the binary has no flag or configuration that reaches it. | Embed the Engine to set another profile. | A profile in the signed configuration the binary loads, validated with `Profile::validate`. |
+
 ## The workspace as a whole
 
 From the [security review](security-review.md), which has the evidence and the

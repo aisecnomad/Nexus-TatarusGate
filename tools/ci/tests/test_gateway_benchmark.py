@@ -244,6 +244,18 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(bench.percent(2, 3), "66.67 %")
         self.assertEqual(bench.percent(1000, 2000), "50.00 %")
 
+    def test_a_report_renders_the_same_before_it_is_saved_and_after(self):
+        report = fixture()
+        saved = json.loads(json.dumps(report, sort_keys=True))
+        page = bench.render(report)
+        self.assertEqual(bench.render(saved), page)
+        rows = [line for line in page.splitlines() if line.startswith("| ")]
+        names = [bench.PORT_NAMES[name] for name in bench.PORTS]
+        self.assertEqual([row.split(" | ")[0][2:] for row in rows[2:12]], names)
+        self.assertIn("| `ten_reads_a_task` | 100 | 1,000 | 500 | 50.00 % |", page)
+        self.assertIn("| two refuse | no | 4 refused at request: 503 record_unavailable/gate7 | 0 |",
+                      page)
+
     def test_a_saved_report_reads_back_and_is_never_replaced(self):
         report = fixture()
         with tempfile.TemporaryDirectory() as directory:
@@ -281,6 +293,32 @@ class HarnessTests(unittest.TestCase):
         for name in (*bench.PORTS, *bench.PHASES, *bench.SHAPES, bench.DIRECTORY,
                      bench.UNRECORDED, *(scenario for scenario, _ in bench.SCENARIOS)):
             self.assertIn(f'"{name}"', harness, name)
+
+
+class PublishedRunTests(unittest.TestCase):
+    """The page shows a retained run, and shows it as the runner renders it."""
+
+    def blocks(self):
+        text = PAGE.read_text(encoding="utf-8")
+        found = re.findall(
+            r"<!-- gateway-benchmark:begin ([0-9a-f]{40}) ([0-9a-f]{64}) -->\n(.*?)"
+            + re.escape(END), text, flags=re.DOTALL)
+        self.assertEqual(text.count("gateway-benchmark:begin"), len(found))
+        self.assertEqual(text.count("gateway-benchmark:end"), len(found))
+        return found
+
+    def test_every_retained_run_is_on_the_page_and_the_other_way_round(self):
+        blocks = self.blocks()
+        self.assertTrue(blocks, "the page shows no run")
+        self.assertEqual(sorted(f"gateway-{revision}.json" for revision, _, _ in blocks),
+                         [path.name for path in retained()])
+
+    def test_the_tables_are_the_ones_the_runner_renders_from_the_retained_run(self):
+        for revision, sha256, shown in self.blocks():
+            report, _ = bench.read_measurement(RETAINED / f"gateway-{revision}.json", sha256)
+            self.assertEqual(report["source"]["revision"], revision)
+            bench.validate(report, report["source"])
+            self.assertEqual(shown, bench.render(report))
 
 
 if __name__ == "__main__":
