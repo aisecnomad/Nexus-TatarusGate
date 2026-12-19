@@ -212,6 +212,10 @@ def scan_double_quoted_keys_and_decode(
                     break
                 j += 1
             if j >= n:
+                if code.rstrip().endswith("\\"):
+                    errors.append(
+                        f"{path}:{line_no}: double-quoted YAML line continuation is forbidden"
+                    )
                 out.append(code[i:])
                 break
             raw_inner = code[i + 1 : j]
@@ -1112,6 +1116,10 @@ BARE_OR_MULTILINE_IMAGE_RE = re.compile(
     r"""^\s*["']?image["']?\s*:\s*(?:[|>][+-0-9]*\s*)?$""",
     re.IGNORECASE,
 )
+IMAGE_ANY_RE = re.compile(
+    r"""^\s*(?:![^\s]+\s+)?["']?image["']?\s*:""",
+    re.IGNORECASE,
+)
 
 
 def _check_flow_docker_images(manifest_path: Path, node: Any, errors: list[str]) -> None:
@@ -1197,6 +1205,10 @@ def _check_action_manifest_docker_image(manifest_path: Path, errors: list[str]) 
                 errors.append(
                     f"{manifest_path}:{line_no}: local Docker action image `{image}` is not pinned by a full @sha256:<64-hex> digest"
                 )
+        elif IMAGE_ANY_RE.match(code):
+            errors.append(
+                f"{manifest_path}:{line_no}: unrecognized or multiline `image:` syntax in local action manifest"
+            )
         idx += 1
 
 
@@ -1214,11 +1226,9 @@ def _find_flow_start(masked: str) -> int:
             val = after_dash.lstrip(" \t")
             if val and val[0] in ("{", "["):
                 return lead + 1 + (len(after_dash) - len(val))
-    m = re.search(r":[ \t]+", masked)
+    m = re.search(r":[ \t]*(?=[{\[])", masked)
     if m is not None:
-        rest = masked[m.end() :]
-        if rest and rest[0] in ("{", "["):
-            return m.end()
+        return m.end()
     return -1
 
 
@@ -1418,6 +1428,10 @@ def check_file(
                     except FlowParseError as exc:
                         errors.append(f"{path}:{exc.line_no}: {exc.message}")
                     idx = max(idx + 1, end_idx + 1)
+                    continue
+                else:
+                    errors.append(f"{path}:{number}: unterminated flow collection")
+                    idx += 1
                     continue
 
         raw_code = strip_yaml_comment(line)

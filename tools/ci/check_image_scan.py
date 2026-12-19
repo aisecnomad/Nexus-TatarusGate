@@ -168,7 +168,23 @@ def read_envoy_pin(values_path: Path) -> str:
     except ModuleNotFoundError:
         envoy = _read_envoy_pin_stdlib(text)
     else:
-        parsed = yaml.safe_load(text)
+        class _UniqueKeyLoader(yaml.SafeLoader):
+            pass
+
+        def _construct_unique_mapping(loader, node, deep=False):
+            mapping = {}
+            for key_node, value_node in node.value:
+                key = loader.construct_object(key_node, deep=deep)
+                if key in mapping:
+                    raise ValueError(f"duplicate key {key!r} in values.yaml")
+                mapping[key] = loader.construct_object(value_node, deep=deep)
+            return mapping
+
+        _UniqueKeyLoader.add_constructor(
+            yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+            _construct_unique_mapping,
+        )
+        parsed = yaml.load(text, Loader=_UniqueKeyLoader)
         require(isinstance(parsed, dict), "invalid values.yaml root")
         images = parsed.get("images")
         require(isinstance(images, dict), "missing images map in values.yaml")
@@ -200,8 +216,9 @@ def validate_report_envelope(
 ) -> list[dict]:
     require(report.get("SchemaVersion") == 2, f"{context}: unsupported Trivy SchemaVersion")
     require(report.get("ArtifactType") == "container_image", f"{context}: unexpected ArtifactType")
+    trivy = report.get("Trivy")
     require(
-        report.get("Trivy", {}).get("Version") == TRIVY_VERSION,
+        isinstance(trivy, dict) and trivy.get("Version") == TRIVY_VERSION,
         f"{context}: Trivy.Version must be {TRIVY_VERSION}",
     )
     require_no_suppressions(report, context)
@@ -232,6 +249,7 @@ def tally_findings(
     unexcepted_severe = False
     for result in results:
         result_class = result.get("Class")
+        result_type = result.get("Type")
         vulnerabilities = result.get("Vulnerabilities")
         if vulnerabilities is None:
             vulnerabilities = []
@@ -261,6 +279,7 @@ def tally_findings(
                     entry is not None
                     and severity == "HIGH"
                     and result_class == "os-pkgs"
+                    and result_type == "debian"
                     and (not requires_unfixed or is_unfixed)
                 )
                 if eligible and entry is not None:
@@ -373,8 +392,9 @@ def check(
                 "invalid image pin",
             )
             results = validate_report_envelope(report, updated, now, service)
+            service_meta = report.get("Metadata")
             require(
-                report.get("Metadata", {}).get("ImageID") == expected,
+                isinstance(service_meta, dict) and service_meta.get("ImageID") == expected,
                 "scan does not identify the expected image and scanner",
             )
             os_results = [row for row in results if row.get("Class") == "os-pkgs"]
@@ -383,7 +403,8 @@ def check(
                 for row in results
                 if row.get("Class") == "lang-pkgs"
                 and row.get("Type") == "cargo"
-                and row.get("Target", "").lstrip("/") == f"usr/share/tatarusgate/{service}.cdx.json"
+                and isinstance(row.get("Target"), str)
+                and row["Target"].lstrip("/") == f"usr/share/tatarusgate/{service}.cdx.json"
             ]
             require(
                 len(os_results) == 1
@@ -418,8 +439,9 @@ def check(
         scan_file = scans if scans.is_file() else scans / "services.json"
         report, pin = read_measurement(scan_file, None)
         results = validate_report_envelope(report, updated, now, "services")
+        services_meta = report.get("Metadata")
         require(
-            report.get("Metadata", {}).get("ImageID") == expected,
+            isinstance(services_meta, dict) and services_meta.get("ImageID") == expected,
             "scan report does not match the expected image_config_digest",
         )
         os_results = [row for row in results if row.get("Class") == "os-pkgs" and row.get("Type") == "debian"]
@@ -428,7 +450,8 @@ def check(
             for row in results
             if row.get("Class") == "lang-pkgs"
             and row.get("Type") == "cargo"
-            and row.get("Target", "").lstrip("/") == "usr/share/tatarusgate/cargo.cdx.json"
+            and isinstance(row.get("Target"), str)
+            and row["Target"].lstrip("/") == "usr/share/tatarusgate/cargo.cdx.json"
         ]
         require(
             len(os_results) >= 1 and len(cargo_results) == 1,

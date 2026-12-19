@@ -486,6 +486,61 @@ class ImageScanTests(unittest.TestCase):
                 f"images:\n  envoy: {ENVOY_PIN}\n  envoy: {ENVOY_PIN}\n"
             )
 
+    def test_non_debian_os_pkgs_cannot_use_exception_and_null_fields_raise_value_error(self):
+        # 1. Non-Debian os-pkgs results must not consume Debian distroless/envoy exceptions.
+        base_exc = {
+            "schema": "tatarusgate/image-scan-exceptions/v1",
+            "exceptions": [
+                {
+                    "image": "distroless-base",
+                    "cve": "CVE-2026-146838",
+                    "package": "libc6",
+                    "severity": "HIGH",
+                    "unfixed_only": True,
+                    "expires_at": "2027-01-17T00:00:00Z",
+                    "justification": "Unfixed upstream Debian 13 glibc issue; non-reachable in UTF-8 distroless Rust.",
+                }
+            ],
+        }
+        self.write("base-exc.json", base_exc)
+        non_deb_report = dict(self.reports["tatarusctl"])
+        non_deb_report["Results"] = [
+            *self.reports["tatarusctl"]["Results"],
+            {
+                "Class": "os-pkgs",
+                "Type": "alpine",
+                "Vulnerabilities": [
+                    {
+                        "VulnerabilityID": "CVE-2026-146838",
+                        "PkgName": "libc6",
+                        "Severity": "HIGH",
+                    }
+                ],
+            },
+        ]
+        counts, applied, safe = scan.tally_findings(
+            non_deb_report["Results"],
+            exceptions={("CVE-2026-146838", "libc6", "HIGH"): base_exc["exceptions"][0]},
+            os_pkgs_unfixed_only=True,
+        )
+        self.assertEqual(counts["HIGH"], 1)
+        self.assertEqual(applied, [])
+        self.assertIs(safe, False)
+
+        # 2. Explicit JSON null in Trivy, Metadata, or Target raises ValueError, never AttributeError.
+        for field in ("Trivy", "Metadata"):
+            bad = dict(self.reports["tatarusctl"])
+            bad[field] = None
+            self.write("tatarusctl.json", bad)
+            with self.subTest(null_field=field), self.assertRaises(ValueError):
+                self.check()
+        self.write("tatarusctl.json", self.reports["tatarusctl"])
+        bad_target = json.loads(json.dumps(self.reports["tatarusctl"]))
+        bad_target["Results"][1]["Target"] = None
+        self.write("tatarusctl.json", bad_target)
+        with self.assertRaises(ValueError):
+            self.check()
+
 
 if __name__ == "__main__":
     unittest.main()
