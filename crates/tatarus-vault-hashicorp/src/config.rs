@@ -237,7 +237,7 @@ pub(crate) fn validate(config: &HashiCorpConfig) -> Result<(LoginRequest, Table)
         body: format!("{{\"name\":\"{}\"}}", login.role),
     };
     let mut table = Table::default();
-    let mut tenant_of_path: BTreeMap<String, &str> = BTreeMap::new();
+    let mut tenant_of_path: BTreeMap<PathKey<'_>, &str> = BTreeMap::new();
     for (index, spec) in config.secrets.iter().enumerate() {
         VaultSecretRef::new(
             ExternalVaultKind::HashiCorpVault,
@@ -332,24 +332,30 @@ fn is_readable(path: &str) -> bool {
         })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PathKey<'a> {
+    Exact(&'a str),
+    RoleAlias { mount: &'a str, role: &'a str },
+}
+
 /// Normalizes `<mount>/creds/<role>` and `<mount>/sts/<role>` to a single key
 /// for cross-tenant collision detection so Vault role aliases cannot be split
-/// across two tenants.
-fn canonical_role_key(vault_path: &str) -> String {
+/// across two tenants, without colliding with any literal Vault path segment.
+fn canonical_role_key(vault_path: &str) -> PathKey<'_> {
     let mut parts = vault_path.rsplitn(3, '/');
     let (Some(role), Some(verb), Some(mount)) = (parts.next(), parts.next(), parts.next()) else {
-        return vault_path.to_owned();
+        return PathKey::Exact(vault_path);
     };
     if verb == "creds" || verb == "sts" {
-        format!("{mount}/creds-or-sts/{role}")
+        PathKey::RoleAlias { mount, role }
     } else {
-        vault_path.to_owned()
+        PathKey::Exact(vault_path)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_engine, is_name, is_readable};
+    use super::{PathKey, is_engine, is_name, is_readable};
 
     #[test]
     fn an_engine_whose_values_are_stored_is_refused() {
@@ -449,6 +455,13 @@ mod tests {
             canonical_role_key("aws/creds/deploy"),
             canonical_role_key("aws/creds/other")
         );
-        assert_eq!(canonical_role_key("kv/data/app"), "kv/data/app");
+        assert_ne!(
+            canonical_role_key("aws/creds/deploy"),
+            canonical_role_key("aws/creds-or-sts/deploy")
+        );
+        assert_eq!(
+            canonical_role_key("kv/data/app"),
+            PathKey::Exact("kv/data/app")
+        );
     }
 }
