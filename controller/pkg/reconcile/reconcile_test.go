@@ -265,7 +265,7 @@ func TestBufferedMessageTimeoutExceedsSelectedInspectionDeadlines(t *testing.T) 
 }
 
 func TestControlPlaneReconciler_RegistryQuorumRollbackAndQuarantine(t *testing.T) {
-	rec := NewControlPlaneReconciler(60 * time.Second)
+	rec := newUnsignedReconcilerForTest(60 * time.Second)
 
 	// 1. Single reviewer refused (RMP-051).
 	err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
@@ -488,7 +488,7 @@ func TestControlPlaneReconciler_PolicyCanaryRollbackAndConvergence(t *testing.T)
 }
 
 func TestControlPlaneReconciler_ConcurrentRaceSafety(t *testing.T) {
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedReconcilerForTest(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "deadbeef",
@@ -566,7 +566,7 @@ func TestEdgeHeaderStrippingSliceIsolationAndRollbackConvergence(t *testing.T) {
 	}
 
 	// 2. Returned route and snapshot slice mutations must not alias internal state.
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedReconcilerForTest(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "deadbeef",
@@ -696,7 +696,7 @@ func TestRegistryDSSEQuorumParentContinuityAndPersistentQuarantine(t *testing.T)
 }
 
 func TestCrossNamespaceShadowingHostBackendGrantsAndStageConvergence(t *testing.T) {
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedReconcilerForTest(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "1111",
@@ -805,7 +805,7 @@ func TestCrossNamespaceShadowingHostBackendGrantsAndStageConvergence(t *testing.
 }
 
 func TestBindHostAndBackendNamespacesEvictAlreadyAdmittedRoutes(t *testing.T) {
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedReconcilerForTest(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "1111",
@@ -900,7 +900,7 @@ func TestObserveCanaryAndAbortUseClockAndCheckpointRestoresRestartContinuity(t *
 	}
 
 	// Unsigned snapshot followed by ConfigureRegistryTrust must fail closed rather than wedging silently.
-	unsignedRec := NewControlPlaneReconciler(30 * time.Second)
+	unsignedRec := newUnsignedReconcilerForTest(30 * time.Second)
 	if err := unsignedRec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "deadbeef",
@@ -1614,7 +1614,7 @@ func TestConfigureRegistryTrustRejectsNonCanonicalEd25519Key(t *testing.T) {
 }
 
 func TestBindBackendNamespacesExplicitGrantAndCrossNamespaceHostPolicy(t *testing.T) {
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedReconcilerForTest(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "aaaa",
@@ -1765,5 +1765,56 @@ func TestStrictJSONAlignsWithV9CanonicalProfile(t *testing.T) {
 	// 4. Object keys count toward maxNodes (object + 2 keys + 2 values = 5 nodes; cap 4 must fail).
 	if _, err := parseStrictJSON([]byte(`{"a":1,"b":2}`), 1<<20, 64, 4); err == nil {
 		t.Fatal("expected parseStrictJSON to count object keys toward maxNodes")
+	}
+}
+
+// The exported constructors accept no Registry state until reviewer keys are
+// pinned: an unsigned snapshot whose caller claims any number of reviewers,
+// and a checkpoint, are both refused, and nothing is applied.
+func TestExportedReconcilerRefusesRegistryStateBeforeTrustIsPinned(t *testing.T) {
+	for name, rec := range map[string]*ControlPlaneReconciler{
+		"NewControlPlaneReconciler":          NewControlPlaneReconciler(30 * time.Second),
+		"NewControlPlaneReconcilerWithClock": NewControlPlaneReconcilerWithClock(30*time.Second, nil),
+	} {
+		for _, reviewers := range []int{0, 2, 100} {
+			err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+				Version:               1,
+				PayloadDigestHex:      "deadbeef",
+				VerifiedReviewerCount: reviewers,
+				Backends:              []string{"payments"},
+			})
+			if !errors.Is(err, ErrRegistryTrustNotConfigured) {
+				t.Fatalf("%s: unsigned snapshot claiming %d reviewers: got %v", name, reviewers, err)
+			}
+		}
+		err := rec.RestoreRegistryCheckpoint(RegistryCheckpoint{
+			Version:   1,
+			DigestHex: "deadbeef",
+			Backends:  []string{"payments"},
+		})
+		if !errors.Is(err, ErrRegistryTrustNotConfigured) {
+			t.Fatalf("%s: checkpoint before trust: got %v", name, err)
+		}
+		if cp := rec.ExportRegistryCheckpoint(); cp.Version != 0 || len(cp.Backends) != 0 {
+			t.Fatalf("%s: refused state was applied: %+v", name, cp)
+		}
+		// Pinning trust is still possible afterwards: nothing was applied.
+		pub1, _ := deterministicEd25519Key(t, 0x51)
+		pub2, _ := deterministicEd25519Key(t, 0x52)
+		if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
+			{KeyID: "rev-1", PersonID: "alice", PublicKey: pub1},
+			{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
+		}); err != nil {
+			t.Fatalf("%s: ConfigureRegistryTrust after refusals: %v", name, err)
+		}
+		// With trust pinned, an unsigned snapshot is refused as unverified.
+		err = rec.ApplyRegistrySnapshot(RegistrySnapshot{
+			Version:               1,
+			PayloadDigestHex:      "deadbeef",
+			VerifiedReviewerCount: 2,
+		})
+		if err == nil || errors.Is(err, ErrRegistryTrustNotConfigured) {
+			t.Fatalf("%s: unsigned snapshot after trust: got %v", name, err)
+		}
 	}
 }

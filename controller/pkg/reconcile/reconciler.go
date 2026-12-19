@@ -55,6 +55,11 @@ var (
 	ErrInvalidTransition = errors.New("reconcile: invalid rollout state transition")
 	// ErrInvalidThresholds is returned when canary rollout thresholds are invalid (e.g., MinSamples == 0).
 	ErrInvalidThresholds = errors.New("reconcile: canary MinSamples must be at least 1")
+	// ErrRegistryTrustNotConfigured is returned when a Registry snapshot or
+	// checkpoint is presented before ConfigureRegistryTrust pinned the reviewer
+	// keys. Without pinned keys nothing can verify who reviewed a snapshot, and
+	// a reviewer count the caller supplies is not evidence of a review.
+	ErrRegistryTrustNotConfigured = errors.New("reconcile: registry reviewer trust roots are not pinned; call ConfigureRegistryTrust first")
 )
 
 // BackendStatus represents the reconciled health/drift status of a registered backend.
@@ -239,6 +244,11 @@ type ControlPlaneReconciler struct {
 	registryDigest         string
 	prevRegistryDigest     string
 	requireSignedSnapshots bool
+	// allowUnsignedSnapshots is set only by test code in this package. It lets
+	// a snapshot without a DSSE envelope through on its VerifiedReviewerCount,
+	// so the routing and rollout rules can be tested without signing every
+	// snapshot. No exported constructor sets it.
+	allowUnsignedSnapshots bool
 	trustedReviewers       map[string]trustedReviewer
 	discovery              *discoveryGuard
 
@@ -264,6 +274,11 @@ type ControlPlaneReconciler struct {
 
 // NewControlPlaneReconciler creates an initialized reconciler with no active
 // backends or routes (fail-closed empty state) using time.Now as its clock.
+//
+// It accepts no Registry snapshot or checkpoint until ConfigureRegistryTrust
+// has pinned the reviewer keys (ErrRegistryTrustNotConfigured), so every
+// Registry state it applies carries verified reviewer signatures.
+// NewSignedControlPlaneReconciler does both steps at once.
 func NewControlPlaneReconciler(rolloutWindow time.Duration) *ControlPlaneReconciler {
 	return NewControlPlaneReconcilerWithClock(rolloutWindow, time.Now)
 }
@@ -418,6 +433,9 @@ func (r *ControlPlaneReconciler) RestoreRegistryCheckpoint(cp RegistryCheckpoint
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if !r.requireSignedSnapshots && !r.allowUnsignedSnapshots {
+		return ErrRegistryTrustNotConfigured
+	}
 	if r.discovery != nil {
 		return fmt.Errorf("%w: discovery checkpoint must be pinned at construction", ErrInvalidTransition)
 	}
@@ -559,6 +577,9 @@ func (r *ControlPlaneReconciler) ApplyRegistrySnapshot(snap RegistrySnapshot) er
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if !r.requireSignedSnapshots && !r.allowUnsignedSnapshots {
+		return ErrRegistryTrustNotConfigured
+	}
 	var material registryMaterial
 	if r.requireSignedSnapshots || len(snap.DSSEEnvelopeJSON) > 0 {
 		verifiedCount, err := verifyRegistrySnapshotDSSE(&snap, r.trustedReviewers, &material)
