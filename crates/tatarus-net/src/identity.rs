@@ -13,9 +13,9 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;
@@ -671,6 +671,66 @@ pub struct IdentitySource {
     separation: Option<Separation>,
     withdrawn: AtomicBool,
     workload_task: OnceLock<AbortHandle>,
+    expiry_reports: ExpiryReports,
+}
+
+/// The most often an expired certificate of this workload is reported at
+/// error level.
+const EXPIRY_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Counts the times this workload declined to present its own certificate
+/// because it has expired, and says when a report of them is due: at most
+/// once in [`EXPIRY_REPORT_INTERVAL`].
+///
+/// A listener asks for the certificate for every connection it accepts, before
+/// it reads a byte, and a client for every request. One error for each would
+/// let anyone who can reach the port of a node whose rotation lapsed write to
+/// its log at the rate of their network connection, which is the state in
+/// which an operator most needs that log. The first refusal is reported at
+/// once, the detail of each is logged at debug level, and the totals are
+/// never lost.
+struct ExpiryReports {
+    epoch: Instant,
+    /// When the next report is due, in milliseconds after `epoch`.
+    next_report: AtomicU64,
+    /// The refusals since the last report.
+    refused: AtomicU64,
+}
+
+impl ExpiryReports {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            next_report: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+        }
+    }
+
+    /// Counts one refusal. Returns the refusals since the last report when a
+    /// report is due, and the caller then writes it.
+    fn note(&self) -> Option<u64> {
+        self.note_at(u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// As [`ExpiryReports::note`], at `now` milliseconds after the start.
+    fn note_at(&self, now: u64) -> Option<u64> {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+        let due = self.next_report.load(Ordering::Relaxed);
+        if now < due {
+            return None;
+        }
+        let interval = u64::try_from(EXPIRY_REPORT_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        // Whoever moves the due time reports; the others have nothing to do.
+        self.next_report
+            .compare_exchange(
+                due,
+                now.saturating_add(interval),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .ok()?;
+        Some(self.refused.swap(0, Ordering::Relaxed))
+    }
 }
 
 impl IdentitySource {
@@ -688,6 +748,7 @@ impl IdentitySource {
             separation: None,
             withdrawn: AtomicBool::new(false),
             workload_task: OnceLock::new(),
+            expiry_reports: ExpiryReports::new(),
         })
     }
 
@@ -807,6 +868,7 @@ impl IdentitySource {
             separation,
             withdrawn: AtomicBool::new(false),
             workload_task: OnceLock::new(),
+            expiry_reports: ExpiryReports::new(),
         })
     }
 
@@ -955,17 +1017,32 @@ impl IdentitySource {
     /// An expired certificate is never presented. A peer would refuse it
     /// anyway; declining here makes "a node whose rotation lapses stops
     /// serving" a property of this node and not of its peers' diligence.
+    ///
+    /// The refusal is reported at error level at most once in
+    /// [`EXPIRY_REPORT_INTERVAL`], with the number of refusals it stands for,
+    /// and each one at debug level.
     pub(crate) fn presentable(&self) -> Option<Arc<CertifiedKey>> {
         if self.is_withdrawn() {
             return None;
         }
         let identity = self.current();
         if identity.own.is_expired_at(self.clock.now()) {
-            tracing::error!(
+            tracing::debug!(
                 spiffe_id = %identity.spiffe_id(),
                 not_after = identity.not_after().as_millis(),
                 "own workload certificate has expired; refusing to present it"
             );
+            // Every accepted connection and every outgoing request comes
+            // here, so the error is written at a bounded rate and carries
+            // the count of what it stands for.
+            if let Some(refusals) = self.expiry_reports.note() {
+                tracing::error!(
+                    spiffe_id = %identity.spiffe_id(),
+                    not_after = identity.not_after().as_millis(),
+                    refusals,
+                    "own workload certificate has expired; refusing to present it"
+                );
+            }
             return None;
         }
         Some(identity.certified_key.clone())
@@ -1255,6 +1332,24 @@ mod tests {
     use tatarus_core::{ManualClock, TrustDomain};
 
     use tatarus_devpki::{DevCa, LeafTemplate};
+
+    #[test]
+    fn an_expired_certificate_is_reported_at_once_and_then_once_in_an_interval_with_the_count() {
+        let reports = ExpiryReports::new();
+        let interval = u64::try_from(EXPIRY_REPORT_INTERVAL.as_millis()).unwrap();
+        // The first refusal is reported when it happens.
+        assert_eq!(reports.note_at(0), Some(1));
+        // The ones that follow inside the interval are counted and not written.
+        for now in 1..interval {
+            assert_eq!(reports.note_at(now), None, "{now}");
+        }
+        // The next report says how many it stands for, itself included.
+        assert_eq!(reports.note_at(interval), Some(interval));
+        assert_eq!(reports.note_at(interval.saturating_add(1)), None);
+        // A due time that cannot be moved further still reports and counts.
+        assert_eq!(reports.note_at(u64::MAX), Some(2));
+        assert_eq!(reports.note_at(u64::MAX), Some(1));
+    }
 
     #[test]
     fn a_file_is_under_control_when_it_is_the_processs_own_or_roots() {
