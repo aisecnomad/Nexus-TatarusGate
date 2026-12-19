@@ -1,0 +1,163 @@
+"""verify_review_gate.py accepts the committed baseline and rejects weakening.
+
+Runs in the Verified CI lane "The checker's own tests", so the verifier the
+maintainer uses to apply the independent-review gate is itself exercised on
+every gate run. Each test below maps to one setting named in
+docs/governance/recommended-ruleset.json, the two of which SECURITY.md
+requires before publication (one approving review, approval of the latest
+push) included.
+"""
+
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "tools" / "governance"))
+from verify_review_gate import check  # noqa: E402
+
+EXPECTED = json.loads(
+    (ROOT / "docs" / "governance" / "recommended-ruleset.json").read_text(encoding="utf-8")
+)
+
+
+def live_export():
+    """A plausible live export that enforces the baseline: the API adds
+    top-level fields and omits null rule parameters, none of which may count
+    as a difference."""
+    live = json.loads(json.dumps(EXPECTED))
+    live.update(
+        {
+            "id": 28669761,
+            "source_type": "Repository",
+            "source": "aisecnomad/Nexus-TatarusGate",
+            "created_at": "2026-12-03T15:35:36.587Z",
+            "updated_at": "2026-12-19T09:00:00.000Z",
+            "node_id": "RRS_lACqUmVwb3NpdG9yec5YUYruzgG1d0E",
+            "_links": {"self": {"href": "https://api.github.example/rulesets/28669761"}},
+        }
+    )
+    return live
+
+
+class TestBaseline(unittest.TestCase):
+    def test_committed_baseline_is_compliant(self):
+        self.assertEqual(check(live_export(), EXPECTED), [])
+
+    def test_expected_file_targets_main_only(self):
+        self.assertEqual(
+            EXPECTED["conditions"]["ref_name"]["include"],
+            ["~DEFAULT_BRANCH", "refs/heads/main"],
+        )
+        self.assertEqual(EXPECTED["bypass_actors"], [])
+
+
+class TestWeakeningsAreFindings(unittest.TestCase):
+    def mutate(self, path, value):
+        live = live_export()
+        node = live
+        for key in path[:-1]:
+            node = node[key]
+        node[path[-1]] = value
+        return check(live, EXPECTED)
+
+    def pull_request_rule(self, live):
+        return next(r for r in live["rules"] if r["type"] == "pull_request")
+
+    def test_zero_approving_reviews_is_a_finding(self):
+        live = live_export()
+        self.pull_request_rule(live)["parameters"]["required_approving_review_count"] = 0
+        problems = check(live, EXPECTED)
+        self.assertTrue(any("required_approving_review_count" in p for p in problems), problems)
+
+    def test_last_push_approval_off_is_a_finding(self):
+        problems = self.mutate(
+            ["rules", 2, "parameters", "require_last_push_approval"], False
+        )
+        self.assertTrue(any("require_last_push_approval" in p for p in problems), problems)
+
+    def test_thread_resolution_off_is_a_finding(self):
+        problems = self.mutate(
+            ["rules", 2, "parameters", "required_review_thread_resolution"], False
+        )
+        self.assertTrue(any("required_review_thread_resolution" in p for p in problems), problems)
+
+    def test_extra_push_method_is_a_finding(self):
+        problems = self.mutate(
+            ["rules", 2, "parameters", "allowed_merge_methods"],
+            ["merge", "squash", "rebase", "fast_forward"],
+        )
+        self.assertTrue(any("allowed_merge_methods" in p for p in problems), problems)
+
+    def test_bypass_actor_is_a_finding(self):
+        problems = self.mutate(
+            ["bypass_actors"], [{"actor_id": 5, "actor_type": "Integration", "bypass_mode": "always"}]
+        )
+        self.assertTrue(any("bypass_actors" in p for p in problems), problems)
+
+    def test_missing_pull_request_rule_is_a_finding(self):
+        live = live_export()
+        live["rules"] = [r for r in live["rules"] if r["type"] != "pull_request"]
+        problems = check(live, EXPECTED)
+        self.assertTrue(any("pull_request" in p for p in problems), problems)
+
+    def test_missing_verified_ci_check_is_a_finding(self):
+        live = live_export()
+        for rule in live["rules"]:
+            if rule["type"] == "required_status_checks":
+                rule["parameters"]["required_status_checks"] = []
+        problems = check(live, EXPECTED)
+        self.assertTrue(any("required_status_checks" in p for p in problems), problems)
+
+    def test_extra_status_check_is_still_compliant(self):
+        live = live_export()
+        for rule in live["rules"]:
+            if rule["type"] == "required_status_checks":
+                rule["parameters"]["required_status_checks"].append(
+                    {"context": "Coverage", "integration_id": 15368}
+                )
+        self.assertEqual(check(live, EXPECTED), [])
+
+    def test_inactive_enforcement_is_a_finding(self):
+        problems = self.mutate(["enforcement"], "evaluate")
+        self.assertTrue(any("enforcement" in p for p in problems), problems)
+
+    def test_extra_ref_target_is_a_finding(self):
+        problems = self.mutate(
+            ["conditions", "ref_name", "include"],
+            ["~DEFAULT_BRANCH", "refs/heads/main", "refs/heads/develop"],
+        )
+        self.assertTrue(any("ref_name" in p for p in problems), problems)
+
+
+class TestCli(unittest.TestCase):
+    def test_cli_accepts_compliant_export_on_stdin(self):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "governance" / "verify_review_gate.py"),
+             "--expected", "docs/governance/recommended-ruleset.json", "-"],
+            input=json.dumps(live_export()), cwd=ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_cli_refuses_weakened_export(self):
+        live = live_export()
+        live["bypass_actors"] = [{"actor_id": 5, "actor_type": "Integration", "bypass_mode": "always"}]
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8"
+        ) as tmp:
+            json.dump(live, tmp)
+            path = tmp.name
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "governance" / "verify_review_gate.py"),
+             "--expected", "docs/governance/recommended-ruleset.json", path],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("bypass_actors", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
