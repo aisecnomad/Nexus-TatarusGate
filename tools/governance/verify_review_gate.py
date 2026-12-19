@@ -178,13 +178,87 @@ def check(live: dict, expected: dict) -> list[str]:
     return problems
 
 
+# Writable top-level keys accepted by `PUT /repos/{owner}/{repo}/rulesets/{id}`.
+# Server-generated response fields (`id`, `source`, `source_type`, `node_id`,
+# `created_at`, `updated_at`, `_links`, `current_user_can_bypass`) are stripped
+# so both apply and --restore send clean payloads.
+PUT_FIELDS = ("name", "target", "enforcement", "conditions", "rules", "bypass_actors")
+
+
+def sanitize_for_put(ruleset: dict) -> dict:
+    """Return a deep copy of ``ruleset`` containing only GitHub PUT-writable fields."""
+    if not isinstance(ruleset, dict):
+        raise ValueError("ruleset payload must be a JSON object")
+    copied = json.loads(json.dumps(ruleset))
+    cleaned = {key: copied[key] for key in PUT_FIELDS if key in copied}
+    if "rules" not in cleaned or not isinstance(cleaned["rules"], list):
+        raise ValueError("ruleset payload is missing a rules array")
+    return cleaned
+
+
+def patch_live_ruleset(live: dict, expected: dict) -> dict:
+    """Apply only the two deferred review settings onto a sanitized live ruleset.
+
+    Preserves every stronger live setting (higher approval count, stricter
+    CodeQL thresholds, extra required checks, code-owner review, narrower merge
+    methods) per ``docs/governance/branch-protection.md``. Raises ``ValueError``
+    if the patched ruleset still fails ``check(patched, expected)``.
+    """
+    patched = sanitize_for_put(live)
+    expected_rules = _index_rules(expected.get("rules") or [])
+    expected_pr = expected_rules.get("pull_request")
+    if not isinstance(expected_pr, dict):
+        raise ValueError("expected baseline is missing pull_request rule parameters")
+
+    expected_count = expected_pr.get("required_approving_review_count")
+    if not isinstance(expected_count, int) or isinstance(expected_count, bool) or expected_count < 1:
+        raise ValueError("expected baseline has invalid required_approving_review_count")
+
+    pr_rule = next(
+        (r for r in patched["rules"] if isinstance(r, dict) and r.get("type") == "pull_request"),
+        None,
+    )
+    if pr_rule is None:
+        raise ValueError("live ruleset is missing a pull_request rule")
+    params = pr_rule.get("parameters")
+    if not isinstance(params, dict):
+        raise ValueError("live pull_request rule is missing parameters")
+
+    live_count = params.get("required_approving_review_count", 0)
+    if isinstance(live_count, bool) or not isinstance(live_count, int) or live_count < 0:
+        raise ValueError("live ruleset has invalid required_approving_review_count")
+    params["required_approving_review_count"] = max(live_count, expected_count)
+
+    if expected_pr.get("require_last_push_approval") is True:
+        params["require_last_push_approval"] = True
+
+    problems = check(patched, expected)
+    if problems:
+        detail = "; ".join(problems)
+        raise ValueError(
+            "refusing to apply: live ruleset remains weaker than baseline outside the two "
+            f"review settings ({detail})"
+        )
+    return patched
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--expected",
         type=Path,
-        required=True,
         help="committed ruleset baseline, e.g. docs/governance/recommended-ruleset.json",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--prepare-apply",
+        action="store_true",
+        help="patch only the two review settings onto a sanitized live ruleset and print JSON",
+    )
+    mode.add_argument(
+        "--prepare-restore",
+        action="store_true",
+        help="strip read-only API fields from a ruleset snapshot and print PUT-ready JSON",
     )
     parser.add_argument(
         "live",
@@ -192,11 +266,35 @@ def main(argv: list[str] | None = None) -> int:
         help="live ruleset export JSON; use - for standard input",
     )
     args = parser.parse_args(argv)
-    expected = json.loads(args.expected.read_text(encoding="utf-8"))
     if str(args.live) == "-":
         live = json.load(sys.stdin)
     else:
         live = json.loads(args.live.read_text(encoding="utf-8"))
+
+    if args.prepare_restore:
+        try:
+            sanitized = sanitize_for_put(live)
+        except ValueError as exc:
+            print(f"invalid restore snapshot: {exc}", file=sys.stderr)
+            return 2
+        json.dump(sanitized, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    if args.expected is None:
+        parser.error("--expected is required unless --prepare-restore is set")
+    expected = json.loads(args.expected.read_text(encoding="utf-8"))
+
+    if args.prepare_apply:
+        try:
+            patched = patch_live_ruleset(live, expected)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        json.dump(patched, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
     problems = check(live, expected)
     if problems:
         print("the live ruleset is weaker than the expected baseline:", file=sys.stderr)

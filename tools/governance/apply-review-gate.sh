@@ -42,9 +42,12 @@ api() { gh api "repos/$REPO/rulesets/$RULESET_ID" "$@"; }
 
 if [[ "$mode" == "restore" ]]; then
   [[ -f "$snapshot" ]] || { echo "snapshot not found: $snapshot" >&2; exit 2; }
-  api -X PUT --input "$snapshot" >/dev/null
+  restore_payload="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-restore.XXXXXXXX.json")"
+  trap 'rm -f "$restore_payload"' EXIT
+  python3 -I "$here/verify_review_gate.py" --prepare-restore "$snapshot" > "$restore_payload"
+  api -X PUT --input "$restore_payload" >/dev/null
   echo "restored the ruleset from $snapshot; verifying against the snapshot itself"
-  api | python3 "$here/verify_review_gate.py" --expected "$snapshot" -
+  api | python3 -I "$here/verify_review_gate.py" --expected "$snapshot" -
   exit 0
 fi
 
@@ -62,12 +65,25 @@ if [[ "$mode" == "apply" ]]; then
     exit 2
   fi
 
+  umask 077
   snapshot="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-backup.XXXXXXXX.json")"
+  patched="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-patched.XXXXXXXX.json")"
+  trap 'rm -f "$patched"' EXIT
   api > "$snapshot"
   echo "exported the current ruleset to $snapshot (keep it; --restore puts it back)"
 
-  api -X PUT --input "$EXPECTED" >/dev/null
-  echo "applied $EXPECTED to ruleset $RULESET_ID"
+  # Patch only the two deferred review settings onto the live ruleset so
+  # stronger live protections (higher review count, stricter CodeQL, extra
+  # status checks) are never overwritten (docs/governance/branch-protection.md).
+  python3 -I "$here/verify_review_gate.py" --prepare-apply --expected "$EXPECTED" "$snapshot" > "$patched"
+  api -X PUT --input "$patched" >/dev/null
+  echo "applied the two independent-review settings to ruleset $RULESET_ID"
 fi
 
-api | python3 "$here/verify_review_gate.py" --expected "$EXPECTED" -
+fresh="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-verify.XXXXXXXX.json")"
+trap 'rm -f "$fresh" "${patched:-}"' EXIT
+api > "$fresh"
+python3 -I "$here/verify_review_gate.py" --expected "$EXPECTED" "$fresh"
+if [[ -f "$root/tools/ci/check_main_ruleset.py" && "$REPO" == "aisecnomad/Nexus-TatarusGate" && "$RULESET_ID" == "28669761" ]]; then
+  python3 -I "$root/tools/ci/check_main_ruleset.py" "$fresh"
+fi

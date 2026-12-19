@@ -215,6 +215,100 @@ class TestCli(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("bypass_actors", proc.stderr)
 
+    def test_prepare_apply_patches_only_review_settings_and_preserves_stricter_live_rules(self):
+        from verify_review_gate import PUT_FIELDS, patch_live_ruleset, sanitize_for_put
+
+        live = live_export()
+        live["current_user_can_bypass"] = "never"
+        pr_rule = next(r for r in live["rules"] if r["type"] == "pull_request")
+        pr_rule["parameters"]["required_approving_review_count"] = 0
+        pr_rule["parameters"]["require_last_push_approval"] = False
+        pr_rule["parameters"]["require_code_owner_review"] = True
+        scan_rule = next(r for r in live["rules"] if r["type"] == "code_scanning")
+        scan_rule["parameters"]["code_scanning_tools"][0]["security_alerts_threshold"] = "all"
+
+        patched = patch_live_ruleset(live, EXPECTED)
+        self.assertTrue(set(patched.keys()) <= set(PUT_FIELDS))
+        self.assertNotIn("id", patched)
+        self.assertNotIn("current_user_can_bypass", patched)
+        patched_pr = next(r for r in patched["rules"] if r["type"] == "pull_request")["parameters"]
+        self.assertEqual(patched_pr["required_approving_review_count"], 1)
+        self.assertIs(patched_pr["require_last_push_approval"], True)
+        self.assertIs(patched_pr["require_code_owner_review"], True)
+        patched_scan = next(r for r in patched["rules"] if r["type"] == "code_scanning")
+        self.assertEqual(
+            patched_scan["parameters"]["code_scanning_tools"][0]["security_alerts_threshold"],
+            "all",
+        )
+
+        # Never lower a live approval count that is already stricter than baseline.
+        stricter = live_export()
+        next(r for r in stricter["rules"] if r["type"] == "pull_request")["parameters"][
+            "required_approving_review_count"
+        ] = 2
+        self.assertEqual(
+            next(
+                r for r in patch_live_ruleset(stricter, EXPECTED)["rules"] if r["type"] == "pull_request"
+            )["parameters"]["required_approving_review_count"],
+            2,
+        )
+
+        # Refuse to apply if another live control is weakened (e.g., bypass_actors present).
+        weakened = live_export()
+        weakened["bypass_actors"] = [
+            {"actor_id": 5, "actor_type": "Integration", "bypass_mode": "always"}
+        ]
+        with self.assertRaisesRegex(ValueError, "bypass_actors"):
+            patch_live_ruleset(weakened, EXPECTED)
+
+        # sanitize_for_put strips read-only fields for --restore payloads.
+        restored = sanitize_for_put(live)
+        self.assertTrue(set(restored.keys()) <= set(PUT_FIELDS))
+        self.assertNotIn("node_id", restored)
+        self.assertNotIn("_links", restored)
+
+    def test_cli_prepare_apply_and_prepare_restore(self):
+        live = live_export()
+        live["current_user_can_bypass"] = "never"
+        next(r for r in live["rules"] if r["type"] == "pull_request")["parameters"][
+            "required_approving_review_count"
+        ] = 0
+        proc_apply = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "tools" / "governance" / "verify_review_gate.py"),
+                "--prepare-apply",
+                "--expected",
+                "docs/governance/recommended-ruleset.json",
+                "-",
+            ],
+            input=json.dumps(live),
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc_apply.returncode, 0, proc_apply.stderr)
+        patched = json.loads(proc_apply.stdout)
+        self.assertNotIn("id", patched)
+        self.assertEqual(check(patched, EXPECTED), [])
+
+        proc_restore = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "tools" / "governance" / "verify_review_gate.py"),
+                "--prepare-restore",
+                "-",
+            ],
+            input=json.dumps(live),
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc_restore.returncode, 0, proc_restore.stderr)
+        restored = json.loads(proc_restore.stdout)
+        self.assertNotIn("id", restored)
+        self.assertNotIn("current_user_can_bypass", restored)
+
 
 if __name__ == "__main__":
     unittest.main()
