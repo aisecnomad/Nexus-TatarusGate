@@ -18,6 +18,19 @@ use crate::reason::{Reason, ReasonKind, Stage};
 /// The type has no message field on purpose. Anything worth telling an
 /// operator belongs in the receipt, which the operator reads with the trace
 /// ID given here.
+///
+/// # Examples
+///
+/// ```
+/// use tatarus_core::{Reason, Refusal, Stage};
+///
+/// let r = Refusal::new(Reason::PolicyDenied, Stage::Authorize);
+/// assert_eq!(r.stage, Stage::Authorize);
+/// assert!(r.retry_after_secs.is_none()); // policy denials are not retried
+///
+/// let outage = Refusal::new(Reason::DependencyUnavailable, Stage::VerifyTokens);
+/// assert!(outage.retry_after_secs.is_some()); // outages carry a retry hint
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Refusal {

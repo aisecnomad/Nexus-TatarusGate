@@ -21,6 +21,43 @@
 //!
 //! The crate has no cryptography and no I/O, and depends only on `serde` and
 //! `thiserror`.
+//!
+//! # Examples
+//!
+//! Parse a SPIFFE identity and inspect its trust domain:
+//!
+//! ```
+//! use tatarus_core::SpiffeId;
+//!
+//! let id = SpiffeId::parse("spiffe://prod.example/ns/agents/sa/recon")?;
+//! assert_eq!(id.trust_domain(), "prod.example");
+//! assert_eq!(id.path(), "/ns/agents/sa/recon");
+//! # Ok::<(), tatarus_core::SpiffeIdError>(())
+//! ```
+//!
+//! Track taint across a delegation tree:
+//!
+//! ```
+//! use tatarus_core::TaintFlags;
+//!
+//! let after_web_scrape = TaintFlags { untrusted_content: true, ..TaintFlags::CLEAN };
+//! let after_pii_read   = TaintFlags { sensitive_data: true,    ..TaintFlags::CLEAN };
+//!
+//! let combined = after_web_scrape.join(after_pii_read);
+//! assert!(combined.is_exfiltration_risk());
+//! ```
+//!
+//! Data zones decide whether content may instruct an agent:
+//!
+//! ```
+//! use tatarus_core::DataZone;
+//!
+//! assert!(DataZone::Zone1.may_instruct());   // pinned system prompt
+//! assert!(!DataZone::Zone3.may_instruct());  // web page — data only
+//!
+//! // Combining zones takes the less trusted one.
+//! assert_eq!(DataZone::Zone1.combine(DataZone::Zone3), DataZone::Zone3);
+//! ```
 
 mod action;
 mod custody;

@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TatarusGate kill-switch signal",
+  "description": "Wire JSON for an out-of-band kill-switch state transition, aligned with crates/tatarus-core/src/kill_switch.rs::KillSwitchSignal. A signed signal arrives over a channel that does not traverse the gateway, so any component with the verification key can check it independently.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["state", "channel", "sequence", "nonce", "issued_at", "signature"],
+  "properties": {
+    "state": {
+      "description": "The requested new kill-switch state.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state"],
+          "properties": {
+            "state": { "const": "armed" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "reason", "tripped_at", "tripped_by"],
+          "properties": {
+            "state": { "const": "tripped" },
+            "reason": {
+              "type": "string",
+              "description": "Why the switch was tripped.",
+              "maxLength": 1024
+            },
+            "tripped_at": {
+              "type": "integer",
+              "description": "When the switch was tripped, in milliseconds since the Unix epoch.",
+              "minimum": 0
+            },
+            "tripped_by": {
+              "type": "string",
+              "description": "Operator identifier.",
+              "maxLength": 256
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state"],
+          "properties": {
+            "state": { "const": "disarmed" }
+          }
+        }
+      ]
+    },
+    "channel": {
+      "type": "string",
+      "enum": ["out_of_band", "in_band"],
+      "description": "How the signal reached the verifier. Out-of-band does not traverse the gateway."
+    },
+    "sequence": {
+      "type": "integer",
+      "description": "Strictly increasing sequence number for replay protection.",
+      "minimum": 0
+    },
+    "nonce": {
+      "type": "string",
+      "description": "Base64-encoded 32-byte unique nonce.",
+      "pattern": "^[A-Za-z0-9+/]{43}=$"
+    },
+    "issued_at": {
+      "type": "integer",
+      "description": "When the signal was created, in milliseconds since the Unix epoch.",
+      "minimum": 0
+    },
+    "signature": {
+      "type": "string",
+      "description": "Base64-encoded cryptographic signature over the canonical payload."
+    }
+  }
+}

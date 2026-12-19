@@ -49,6 +49,16 @@ pub struct TrustDomain(String);
 impl TrustDomain {
     /// Parses a trust domain name.
     ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tatarus_core::TrustDomain;
+    ///
+    /// let td = TrustDomain::parse("prod.corp.example")?;
+    /// assert_eq!(td.as_str(), "prod.corp.example");
+    /// # Ok::<(), tatarus_core::SpiffeIdError>(())
+    /// ```
+    ///
     /// # Errors
     /// Returns [`SpiffeIdError::TrustDomain`] when the name is empty, longer
     /// than 255 bytes or has a character outside `[a-z0-9._-]`.
@@ -105,6 +115,19 @@ pub struct SpiffeId {
 
 impl SpiffeId {
     /// Parses a SPIFFE ID in canonical form.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tatarus_core::SpiffeId;
+    ///
+    /// let id = SpiffeId::parse("spiffe://prod.example/ns/agents/sa/recon")?;
+    /// assert_eq!(id.trust_domain(), "prod.example");
+    ///
+    /// // Uppercase, percent-encoding and fragments are rejected.
+    /// assert!(SpiffeId::parse("spiffe://PROD.EXAMPLE/sa/recon").is_err());
+    /// # Ok::<(), tatarus_core::SpiffeIdError>(())
+    /// ```
     ///
     /// # Errors
     /// Returns [`SpiffeIdError`] when the value is not a canonical workload

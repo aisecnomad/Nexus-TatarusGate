@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TatarusGate task grant",
+  "description": "Wire JSON for a task grant (ADR 0030), aligned with crates/tatarus-core/src/grant.rs::TaskGrant. A task grant is the signed authority that allows a workload to call tools with bounded arguments on behalf of an authenticated subject.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "txn",
+    "sub",
+    "actor",
+    "registry_digest",
+    "issuer",
+    "issued_at",
+    "expires_at",
+    "nonce",
+    "clauses"
+  ],
+  "properties": {
+    "txn": {
+      "type": "string",
+      "description": "Delegation tree transaction identifier.",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "sub": {
+      "type": "string",
+      "description": "Authenticated subject of the delegation tree.",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "actor": {
+      "type": "string",
+      "description": "SPIFFE ID of the workload authorized to use this grant.",
+      "pattern": "^spiffe://[^/]+/.+"
+    },
+    "registry_digest": {
+      "type": "string",
+      "description": "Hex-encoded SHA-256 digest of the signed Registry snapshot.",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "issuer": {
+      "description": "Who issued the grant and on what basis.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["owner"],
+          "properties": {
+            "owner": {
+              "type": "string",
+              "description": "Registry person identifier of the task owner."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["workflow"],
+          "properties": {
+            "workflow": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["workflow", "record", "sources"],
+              "properties": {
+                "workflow": {
+                  "type": "string",
+                  "description": "SPIFFE ID of the registered workflow.",
+                  "pattern": "^spiffe://[^/]+/.+"
+                },
+                "record": {
+                  "type": "string",
+                  "description": "Hex-encoded SHA-256 digest of the source record.",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "sources": {
+                  "type": "array",
+                  "items": { "$ref": "#/$defs/GrantSource" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "issued_at": {
+      "type": "integer",
+      "description": "Inclusive start of the validity interval, in milliseconds since the Unix epoch.",
+      "minimum": 0
+    },
+    "expires_at": {
+      "type": "integer",
+      "description": "Exclusive end of the validity interval, in milliseconds since the Unix epoch.",
+      "minimum": 0
+    },
+    "nonce": {
+      "type": "string",
+      "description": "Unique grant ticket identifier.",
+      "minLength": 1
+    },
+    "clauses": {
+      "type": "array",
+      "description": "An empty list authorizes no writes.",
+      "items": { "$ref": "#/$defs/GrantClause" }
+    }
+  },
+  "$defs": {
+    "GrantClause": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["selector", "argument", "bound"],
+      "properties": {
+        "selector": { "$ref": "#/$defs/GrantSelector" },
+        "argument": {
+          "type": "string",
+          "description": "Exact argument name."
+        },
+        "bound": { "$ref": "#/$defs/GrantBound" }
+      }
+    },
+    "GrantSelector": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tool"],
+          "properties": {
+            "tool": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["backend", "tool"],
+              "properties": {
+                "backend": { "type": "string", "description": "Registry backend name." },
+                "tool": { "type": "string", "description": "Local tool name." }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["class"],
+          "properties": {
+            "class": { "type": "string", "description": "Registry action classification." }
+          }
+        }
+      ]
+    },
+    "GrantBound": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["equals"],
+          "properties": {
+            "equals": { "type": "string", "description": "Equality to one RFC 8785 canonical JSON value." }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["one_of"],
+          "properties": {
+            "one_of": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string" },
+              "description": "Membership in a non-empty list of RFC 8785 values."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_minor_units"],
+          "properties": {
+            "max_minor_units": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["max", "window_ms"],
+              "properties": {
+                "max": { "type": "integer", "minimum": 0, "description": "Greatest permitted cumulative total." },
+                "window_ms": { "type": "integer", "minimum": 0, "description": "Accounting window in milliseconds." }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["unbounded"],
+          "properties": {
+            "unbounded": { "const": true, "description": "Permit every value for the named argument." }
+          }
+        }
+      ]
+    },
+    "GrantSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["field", "origin"],
+      "properties": {
+        "field": { "type": "string", "description": "Reviewed structured field name." },
+        "origin": {
+          "type": "string",
+          "enum": ["person", "system_of_record"],
+          "description": "Who supplied the field."
+        }
+      }
+    }
+  }
+}

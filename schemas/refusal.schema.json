@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TatarusGate refusal",
+  "description": "Wire JSON for a denied request, aligned with crates/tatarus-core/src/refusal.rs::Refusal. A refusal carries a reason from a fixed list, the gate that decided, and a trace ID for operator lookup. It never carries policy text or internal error messages.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["reason", "stage"],
+  "properties": {
+    "reason": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "denied",
+            "scope_exceeded",
+            "not_found",
+            "revoked",
+            "expired",
+            "invalid",
+            "inspection_failed",
+            "approval_pending",
+            "approval_denied",
+            "rate_limited",
+            "budget_exceeded",
+            "outcome_unknown",
+            "upstream_error",
+            "outage",
+            "kill_switch"
+          ],
+          "description": "Fixed reason from the closed list. A refusal and an outage must look different to the caller."
+        }
+      }
+    },
+    "stage": {
+      "type": "string",
+      "enum": [
+        "authenticate",
+        "verify_tokens",
+        "admit",
+        "validate",
+        "authorize",
+        "inspect_request",
+        "dispatch",
+        "inspect_and_record"
+      ],
+      "description": "The gate (1-8) that produced this refusal."
+    },
+    "trace_id": {
+      "type": "string",
+      "description": "The trace to quote to an operator for receipt lookup.",
+      "pattern": "^[0-9a-f-]+$"
+    },
+    "retry_after_secs": {
+      "type": "integer",
+      "description": "Present exactly when the reason is one a caller should retry (outage or throttle).",
+      "minimum": 0
+    },
+    "operation_id": {
+      "type": "string",
+      "description": "The operation whose outcome is unknown, for outcome_unknown refusals."
+    }
+  }
+}

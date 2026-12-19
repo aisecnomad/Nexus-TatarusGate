@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TatarusGate agent manifest",
+  "description": "Wire JSON for a parsed AgentBOM manifest, aligned with crates/tatarus-agentbom/src/manifest.rs::AgentManifest. The manifest separates facts (checked against evidence) from requests (need a signed grant). Every request reaches configuration only through a signed grant.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["workload_id", "tool_pins", "components"],
+  "properties": {
+    "workload_id": {
+      "type": "string",
+      "description": "The workload's SPIFFE ID.",
+      "pattern": "^spiffe://[^/]+/.+"
+    },
+    "tool_pins": {
+      "type": "array",
+      "description": "Per-tool definition digests.",
+      "items": { "$ref": "#/$defs/ToolPin" }
+    },
+    "requested_trust_tier": {
+      "type": "integer",
+      "description": "Requested trust tier (0-3).",
+      "minimum": 0,
+      "maximum": 3
+    },
+    "requested_autonomy_level": {
+      "type": "integer",
+      "description": "Requested autonomy level (1-5).",
+      "minimum": 1,
+      "maximum": 5
+    },
+    "requested_egress_domains": {
+      "type": "array",
+      "description": "Requested egress domain allowlist.",
+      "items": {
+        "type": "string",
+        "description": "A DNS domain name."
+      }
+    },
+    "requested_max_hops": {
+      "type": "integer",
+      "description": "Requested maximum delegation hops. Platform ceiling is 3.",
+      "minimum": 0,
+      "maximum": 3
+    },
+    "requested_max_spend": {
+      "type": "integer",
+      "description": "Requested maximum spend per trace, in hundredths of a cent.",
+      "minimum": 0
+    },
+    "components": {
+      "type": "array",
+      "description": "All components described in the BOM.",
+      "items": { "$ref": "#/$defs/AgentComponent" }
+    }
+  },
+  "$defs": {
+    "ToolPin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "digest", "scheme"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The tool's name.",
+          "minLength": 1
+        },
+        "digest": {
+          "type": "string",
+          "description": "Hex-encoded digest of the tool's canonical definition.",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "scheme": {
+          "type": "string",
+          "description": "The hash scheme (e.g. rfc8785-jcs-v2)."
+        }
+      }
+    },
+    "AgentComponent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Component name."
+        },
+        "version": {
+          "type": "string",
+          "description": "Component version."
+        },
+        "purl": {
+          "type": "string",
+          "description": "Package URL (purl) identifier."
+        },
+        "digest": {
+          "type": "string",
+          "description": "Hex-encoded digest of the component.",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  }
+}
