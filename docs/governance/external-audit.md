@@ -176,7 +176,9 @@ Facts of the current model, so they are not rediscovered:
 | Signal | Why it is low | What closes it |
 |---|---|---|
 | OSSF Scorecard `Code-Review` | Recent commits have no review by a second person | M1–M4 above |
+| OSSF Scorecard `Branch-Protection` | The `main` ruleset is active but requires zero approving reviews | M1–M4 above |
 | OSSF Scorecard `Contributors` | One human account commits | M1 |
+| OSSF Scorecard `Maintained` | Reported low in the published results of 2026-12-19 despite daily commits; re-read the next scan before treating it as a fact | Verify the next published scan |
 | OSSF Scorecard `CII-Best-Practices` | No badge is claimed | Claim the OpenSSF Best Practices badge, then its Silver tier, with this page as evidence |
 | OSSF Scorecard `Pinned-Dependencies` (2 alerts) | Structural, accepted: the SLSA generator requires a `vX.Y.Z` tag ref and refuses a commit SHA, and the container template's `@BASE@` is a placeholder that [`runtime.lock.json`](../../packaging/container/runtime.lock.json) resolves to a digest-pinned image at materialisation | Both documented; see [security policy](../../SECURITY.md#dependencies-and-workflow-permissions) and [tools/ci](../../tools/ci/README.md) |
 | OSSF Scorecard `Signed-Releases` | No release is published; the signal is not applicable until one is | H2, H4, H6 above |
