@@ -1,9 +1,9 @@
 //! The spool's directory and segment files: opening, recovery after a crash,
 //! appending and reading frames.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use tatarus_audit_ledger::merkle::hash_leaf;
@@ -69,7 +69,16 @@ impl Directory {
                 });
             }
         }
-        let lock = File::open(path).map_err(io_error("opening the spool directory"))?;
+        let lock = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|source| io_error("opening the spool directory")(source.into()))?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => return Err(SpoolError::InUse),
@@ -93,11 +102,19 @@ impl Directory {
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
+    let dir = File::from(rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?);
+    dir.sync_all()
 }
 
-/// Checks that `path` is a plain directory or file, not a link, that only its
-/// owner can use.
+/// Checks that `path` is a plain directory or file, not a link, owned by the
+/// current effective user, that only its owner can use.
 fn check_plain(path: &Path, directory: bool) -> Result<(), SpoolError> {
     let metadata =
         fs::symlink_metadata(path).map_err(io_error("inspecting an entry of the spool"))?;
@@ -108,6 +125,9 @@ fn check_plain(path: &Path, directory: bool) -> Result<(), SpoolError> {
     };
     if !kind {
         return Err(SpoolError::NotPlain);
+    }
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(SpoolError::InsecurePermissions);
     }
     if metadata.mode() & OTHERS_MASK != 0 {
         return Err(SpoolError::InsecurePermissions);
@@ -213,10 +233,18 @@ pub(crate) fn recover(
                 cut,
             } => {
                 if cut > 0 && repair {
-                    let file = OpenOptions::new()
-                        .write(true)
-                        .open(&path)
-                        .map_err(io_error("opening a segment to cut its tail"))?;
+                    let file = rustix::fs::open(
+                        &path,
+                        rustix::fs::OFlags::WRONLY
+                            | rustix::fs::OFlags::NOFOLLOW
+                            | rustix::fs::OFlags::NONBLOCK
+                            | rustix::fs::OFlags::CLOEXEC,
+                        rustix::fs::Mode::empty(),
+                    )
+                    .map(File::from)
+                    .map_err(|source| {
+                        io_error("opening a segment to cut its tail")(source.into())
+                    })?;
                     file.set_len(segment.len)
                         .map_err(io_error("cutting a partly written frame"))?;
                     file.sync_all()
@@ -292,14 +320,42 @@ fn scan_segment(
     before: Option<&ChainState>,
     is_last: bool,
 ) -> Result<Scanned, SpoolError> {
-    let mut file = File::open(path).map_err(io_error("opening a segment"))?;
+    let file = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|source| io_error("opening a segment")(source.into()))?;
     let metadata = file.metadata().map_err(io_error("inspecting a segment"))?;
     if !metadata.is_file() || metadata.nlink() != 1 {
         return Err(SpoolError::NotPlain);
     }
+    if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & OTHERS_MASK != 0 {
+        return Err(SpoolError::InsecurePermissions);
+    }
+    // The writer rotates once active.len >= segment_bytes (<= MAX_SEGMENT_BYTES),
+    // so a legitimate segment never exceeds MAX_SEGMENT_BYTES plus one sealed frame.
+    let frame_overhead =
+        u64::try_from(LENGTH_PREFIX.saturating_add(MAX_SEALED_BYTES)).unwrap_or(u64::MAX);
+    let max_bytes = crate::MAX_SEGMENT_BYTES.saturating_add(frame_overhead);
+    let damaged_at = |offset: u64| SpoolError::Damaged {
+        first_index,
+        offset,
+    };
+    if metadata.len() > max_bytes {
+        return Err(damaged_at(max_bytes));
+    }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(io_error("reading a segment"))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(damaged_at(max_bytes));
+    }
 
     let damaged = |offset: usize| SpoolError::Damaged {
         first_index,
@@ -509,12 +565,20 @@ pub(crate) fn create_segment(
     let frame =
         seal_frame(key, stream, first_index, first_index, &header).map_err(|_| SpoolError::Key)?;
     let path = dir.path.join(segment_name(first_index));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .append(true)
-        .mode(FILE_MODE)
-        .open(&path)
-        .map_err(io_error("creating a segment"))?;
+    let mut file = File::from(
+        rustix::fs::open(
+            &path,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::APPEND
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from_raw_mode(FILE_MODE),
+        )
+        .map_err(|source| io_error("creating a segment")(source.into()))?,
+    );
     file.write_all(&frame)
         .map_err(io_error("writing a segment header"))?;
     file.sync_data()
@@ -562,10 +626,17 @@ pub(crate) fn compact(
 
 /// Opens the last segment to append to it.
 pub(crate) fn reopen_for_append(segment: &Segment) -> Result<File, SpoolError> {
-    OpenOptions::new()
-        .append(true)
-        .open(&segment.path)
-        .map_err(io_error("opening the last segment"))
+    rustix::fs::open(
+        &segment.path,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::APPEND
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|source| io_error("opening the last segment")(source.into()))
 }
 
 /// Removes a segment the ledger holds, and makes the removal durable before
@@ -589,7 +660,16 @@ pub(crate) struct SegmentReader {
 impl SegmentReader {
     /// A reader at the start of `segment`.
     pub(crate) fn open(segment: &Segment) -> Result<Self, SpoolError> {
-        let file = File::open(&segment.path).map_err(io_error("opening a segment to read"))?;
+        let file = rustix::fs::open(
+            &segment.path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|source| io_error("opening a segment to read")(source.into()))?;
         Ok(Self {
             file,
             first_index: segment.first_index,

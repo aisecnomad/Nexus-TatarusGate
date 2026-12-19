@@ -16,6 +16,33 @@ use tatarus_wal::{Durable, NodeSigner, SignerError, Statement, WalClient, WalErr
 
 use crate::facts::{IntentFacts, RecorderConfig};
 
+/// Failure while rotating the node signer alongside a companion signer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairedRotationError<E> {
+    /// The primary [`NodeSigner`] failed validation before the companion ran.
+    Signer(SignerError),
+    /// The companion signer failed to rotate; the primary signer was left unchanged.
+    Companion(E),
+}
+
+impl<E: fmt::Display> fmt::Display for PairedRotationError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Signer(error) => fmt::Display::fmt(error, f),
+            Self::Companion(error) => write!(f, "companion signer rotation failed: {error}"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for PairedRotationError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Signer(error) => Some(error),
+            Self::Companion(error) => Some(error),
+        }
+    }
+}
+
 // ---- The recorder -----------------------------------------------------------
 
 struct Inner {
@@ -115,12 +142,34 @@ impl DispatchRecorder {
     /// [`SignerError::KeyNotInForce`] if `next` is not valid at the current clock or does not
     /// extend key validity relative to the current signer.
     pub fn rotate_signer(&self, next: NodeSigner) -> Result<(), SignerError> {
+        self.rotate_signer_with(next, || Ok::<(), std::convert::Infallible>(()))
+            .map_err(|err| match err {
+                PairedRotationError::Signer(signer) => signer,
+                PairedRotationError::Companion(infallible) => match infallible {},
+            })
+    }
+
+    /// Validates and installs `next`, running `commit` under the signer write
+    /// lock so a companion signer (such as the receipt spool's) can rotate
+    /// atomically. If `commit` returns `Err`, the previous signer remains active.
+    ///
+    /// # Errors
+    /// Returns [`PairedRotationError::Signer`] if `next` fails rotation checks,
+    /// or [`PairedRotationError::Companion`] if `commit` fails.
+    pub fn rotate_signer_with<F, E>(
+        &self,
+        next: NodeSigner,
+        commit: F,
+    ) -> Result<(), PairedRotationError<E>>
+    where
+        F: FnOnce() -> Result<(), E>,
+    {
         if next.subject() != &self.inner.subject {
-            return Err(SignerError::NodeMismatch);
+            return Err(PairedRotationError::Signer(SignerError::NodeMismatch));
         }
         let now = self.inner.clock.now();
         if !next.is_valid_at(now) {
-            return Err(SignerError::KeyNotInForce);
+            return Err(PairedRotationError::Signer(SignerError::KeyNotInForce));
         }
         let mut guard = self
             .inner
@@ -128,11 +177,12 @@ impl DispatchRecorder {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         if self.inner.journal.is_some() && next.writer() != guard.writer() {
-            return Err(SignerError::NodeMismatch);
+            return Err(PairedRotationError::Signer(SignerError::NodeMismatch));
         }
         if next.not_after() < guard.not_after() {
-            return Err(SignerError::KeyNotInForce);
+            return Err(PairedRotationError::Signer(SignerError::KeyNotInForce));
         }
+        commit().map_err(PairedRotationError::Companion)?;
         *guard = Arc::new(next);
         Ok(())
     }

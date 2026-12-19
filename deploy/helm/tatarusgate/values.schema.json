@@ -103,7 +103,28 @@
     },
     "securityAdaptersConfig": {"type": "string", "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]*$"},
     "evaluationAdapters": {"type": "boolean"},
-    "resources": {"type": "object"},
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requests": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "cpu": {"type": ["string", "number"]},
+            "memory": {"type": "string", "minLength": 1}
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "cpu": {"type": ["string", "number"]},
+            "memory": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    },
     "client": {"$ref": "#/definitions/callerSelectors"},
     "tokenEntry": {"$ref": "#/definitions/callerSelectors"},
     "inputRevision": {"type": "string"}

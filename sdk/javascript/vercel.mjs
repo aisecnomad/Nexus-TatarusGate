@@ -24,7 +24,7 @@ function snapshot(value) {
     if (depth > MAX_SNAPSHOT_DEPTH || --budget < 0) invalid();
     if (x === null || typeof x === "boolean") return x;
     if (typeof x === "string") {
-      size += x.length;
+      size += Buffer.byteLength(x, "utf8");
       if (size > limit || !x.isWellFormed()) invalid();
       return x;
     }
@@ -52,7 +52,7 @@ function snapshot(value) {
       if (!array) {
         if (key === RESERVED_KEY || --budget < 0) invalid();
       }
-      size += key.length;
+      size += Buffer.byteLength(key, "utf8");
       const desc = Object.getOwnPropertyDescriptor(x, key);
       if (size > limit || !desc.enumerable || !Object.hasOwn(desc, "value")) invalid();
       out[key] = copy(desc.value, depth + 1);
@@ -80,13 +80,14 @@ function exchange(python, request) {
 
 /** Register once at startup. Bind tools by the actual map key used by the SDK. */
 export async function registerVercel({ python, socketPath, daemonUid, txn }) {
-  if (!isAbsolute(python) || !isAbsolute(socketPath) || !Number.isSafeInteger(daemonUid) ||
+  if (!isAbsolute(python) || !isAbsolute(socketPath) ||
+      !Number.isSafeInteger(daemonUid) || daemonUid < 0 || daemonUid > 0xFFFFFFFF ||
       typeof txn !== "string" || txn.length === 0) invalid();
   const endpoint = { socketPath, daemonUid };
   const handle = await exchange(python, { ...endpoint, op: "register", txn });
   if (typeof handle?.session !== "string" || !Number.isFinite(handle.expires)) throw unavailable();
   return definitions => bindTools(definitions, async request => {
-    const response = await exchange(python, { ...endpoint, ...handle, ...request });
+    const response = await exchange(python, { ...request, ...endpoint, ...handle });
     if (response?.allowed !== true) throw unavailable();
   });
 }

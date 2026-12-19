@@ -885,14 +885,18 @@ impl DecisionEngine {
             return;
         }
 
+        // Upstream identity layers must bind tenant IDs to provisioned tenants
+        // well below MAX_FINALIZED_TENANTS. If the table ever saturates, evict
+        // the smallest tenant bucket (tie-breaking by LRU) rather than wiping
+        // a busy tenant's finalized replay history for a single-entry churn key.
         if !self.finalized_operations.contains_key(&tenant_id)
             && self.finalized_operations.len() >= MAX_FINALIZED_TENANTS
-            && let Some(lru_key) = self
+            && let Some(victim_key) = self
                 .finalized_operations
                 .iter()
-                .min_by_key(|(_, bucket)| bucket.last_active_seq)
+                .min_by_key(|(_, bucket)| (bucket.entries.len(), bucket.last_active_seq))
                 .map(|(k, _)| k.clone())
-            && let Some(removed) = self.finalized_operations.remove(&lru_key)
+            && let Some(removed) = self.finalized_operations.remove(&victim_key)
         {
             self.finalized_total = self.finalized_total.saturating_sub(removed.entries.len());
         }

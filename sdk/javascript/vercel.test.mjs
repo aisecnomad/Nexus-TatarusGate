@@ -97,3 +97,15 @@ test("snapshot enforces reserved key, V9 float band, key+value node budget, and 
   assert.equal((await tools.notes.execute(depth30)).ok, true);
   assert.equal(calls, 1);
 });
+
+test("registerVercel rejects negative or >uint32 daemonUid and snapshot counts UTF-8 bytes", async () => {
+  for (const daemonUid of [-1, 0x100000000, 1.5, NaN]) {
+    await assert.rejects(registerVercel({
+      python: process.execPath, socketPath: "/nonexistent/tatarus.sock", daemonUid, txn: "test",
+    }), /unsupported_tool_value/);
+  }
+  const tools = bindTools(definitions(async () => ({ ok: true })), async () => {});
+  // 400_000 3-byte UTF-8 chars is 400k UTF-16 code units (<1 MiB) but 1.2 MB UTF-8 (>1 MiB).
+  const multibyte = "\u4e2d".repeat(400_000);
+  await assert.rejects(tools.notes.execute(multibyte), /unsupported_tool_value/);
+});

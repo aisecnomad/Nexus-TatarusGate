@@ -597,6 +597,14 @@ class CheckActionPins(unittest.TestCase):
                 errors, _ = cap.check_file(wf, root=self.root)
                 self.assertTrue(any(expected_substr in e for e in errors), errors)
 
+    def test_read_all_permissions_rejected(self):
+        wf = write_workflow(
+            self.root,
+            "permissions: read-all\njobs:\n  a:\n    steps:\n      - run: echo ok\n",
+        )
+        errors, _ = cap.check_file(wf, root=self.root)
+        self.assertTrue(any("read-all" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

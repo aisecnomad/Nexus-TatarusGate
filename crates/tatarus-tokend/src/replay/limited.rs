@@ -1,4 +1,5 @@
 //! Exercise cumulative admission through the normal mTLS entry point.
+#![cfg(test)]
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::sync::Arc;

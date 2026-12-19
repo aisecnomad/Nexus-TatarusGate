@@ -88,9 +88,9 @@
 //! crash after it leaves the new one, and [`FramedLog::open`] removes
 //! whatever the other side left behind.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -285,16 +285,30 @@ impl SegmentWriter for OsSegment {
 
 impl SegmentOpener for OsSegments {
     fn create(&self, path: &Path) -> io::Result<Box<dyn SegmentWriter>> {
-        let file = OpenOptions::new()
-            .create_new(true)
-            .append(true)
-            .mode(FILE_MODE)
-            .open(path)?;
+        let file = File::from(rustix::fs::open(
+            path,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::APPEND
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from_raw_mode(FILE_MODE),
+        )?);
         Ok(Box::new(OsSegment(file)))
     }
 
     fn append(&self, path: &Path) -> io::Result<Box<dyn SegmentWriter>> {
-        let file = OpenOptions::new().append(true).open(path)?;
+        let file = File::from(rustix::fs::open(
+            path,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::APPEND
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?);
         Ok(Box::new(OsSegment(file)))
     }
 }
@@ -684,7 +698,15 @@ fn parse_segment_name(name: &str) -> Option<(u64, u64)> {
 }
 
 fn sync_directory(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+    let file = File::from(rustix::fs::open(
+        dir,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?);
+    file.sync_all()
 }
 
 // ---- Recovery ------------------------------------------------------------
@@ -741,7 +763,17 @@ fn prepare_directory(dir: &Path) -> Result<(), LogError> {
 /// releases it when the process ends, however it ends: a crashed process
 /// leaves nothing behind that blocks its successor.
 fn lock_directory(dir: &Path) -> Result<File, LogError> {
-    let file = File::open(dir).map_err(io_error("opening the log directory to lock it"))?;
+    let file = File::from(
+        rustix::fs::open(
+            dir,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|source| io_error("opening the log directory to lock it")(source.into()))?,
+    );
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(fs::TryLockError::WouldBlock) => Err(LogError::InUse),
@@ -871,10 +903,17 @@ where
 }
 
 fn truncate(path: &Path, len: u64) -> Result<(), LogError> {
-    let file = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(io_error("opening the last segment to repair it"))?;
+    let file = File::from(
+        rustix::fs::open(
+            path,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|source| io_error("opening the last segment to repair it")(source.into()))?,
+    );
     file.set_len(len)
         .map_err(io_error("truncating the last segment"))?;
     file.sync_all()
@@ -996,7 +1035,16 @@ where
     E: From<LogError>,
     F: FnMut(u64, &[u8]) -> Result<(), E>,
 {
-    let file = File::open(path).map_err(io_error("opening a segment"))?;
+    let file = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|source| io_error("opening a segment")(source.into()))?;
     let file_len = file
         .metadata()
         .map_err(io_error("reading a segment's size"))?
@@ -1067,7 +1115,17 @@ fn read_entries(
             None => (0, 0),
         };
         let mut seq = segment.first_seq.saturating_add(skipped_records);
-        let mut file = match File::open(&segment.path) {
+        let mut file = match rustix::fs::open(
+            &segment.path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(io::Error::from)
+        {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(LogError::Replaced);
