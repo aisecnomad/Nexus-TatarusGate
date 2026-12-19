@@ -46,8 +46,10 @@ download or missing tool stops verification.
 ## Prepare unsigned inventories in the builder
 
 For a new candidate, both isolated builders should use the following
-per-service recipe from the start. Use the same toolchain, cache, linker
-and absolute paths on both builders. Single-package builds can resolve
+per-service recipe from the start. Use the same toolchain, cache contents
+and linker on both builders. Their checkout, cache and output paths may
+differ: the recipe maps them to fixed names inside the binaries.
+Single-package builds can resolve
 different features from a joint build. Qualify the exact binaries obtained
 here, then use those same bytes for the [independent comparison and
 reviews](review-release-candidate.md#rebuild-and-review). Never substitute

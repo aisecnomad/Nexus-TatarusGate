@@ -30,7 +30,11 @@ and can select different Cargo features. Each build needs its own evidence.
 
 Each builder builds from its own clean checkout of the requested commit,
 including no untracked or ignored files. Use the reviewed toolchain and
-dependency cache, the same absolute paths, target, OS and linker. Set
+dependency cache, the same target, OS and linker. The recipe maps the
+checkout, the cache and the output directory to fixed names inside the
+binaries, so the two builders need not share a directory layout. Keep the
+three in separate directories whose paths contain no equals sign; the builder
+refuses nested ones. Set
 `CARGO_HOME` to an absolute path containing the preloaded, reviewed cache;
 keep its configuration under the builder operator's control. The builder
 locates rustup in the operator's `$HOME/.rustup` before setting a private
@@ -66,6 +70,30 @@ revocation feed. The verifier reads regular files of at most 1 GiB each.
 Preserve outputs in immutable storage. Reproducibility is an observation on
 an actual build pair. Different build IDs or a one-byte difference stop the
 comparison. Retain both builds and investigate mismatches.
+
+One pair is recorded for the recipe's independence from the directory
+layout. At `5a9e9ca`, the recipe ran twice on one host: from two checkouts at
+different paths, with two copies of the dependency cache at different paths,
+and into two output directories, one with a space in its name. Both runs
+produced these five binaries, byte for byte, with the same `inventory.json`,
+`build.json` and five unsigned bills of materials.
+
+| Binary | SHA-256 |
+| --- | --- |
+| `tatarus-connector` | `6556866369331de98438e30f7b733479e2f87306013a0ed95bef4f3dcc26466f` |
+| `tatarus-extproc-server` | `8923f8120506973edd561735ff84e1db4e3c6f9dcda4688c3926a9095efe5ba1` |
+| `tatarus-tokend` | `2d72b15aef414dfbc12ed1ce6b5d4f49689f9a0e3517341694bebf7570f57023` |
+| `tatarus-wald` | `257dfe6e9984dc728be323f57d2d5d6f5583b2ffc6797836e38e0694b134ab5b` |
+| `tatarusctl` | `c32093b5b7df39fa0899ea779b0a2349b189da07f17c0cd4326a588fef22d5b3` |
+
+The host ran Ubuntu 24.04.5 with rustc 1.100.0, GNU ld 2.42 and GCC 13.3.0.
+Without the path mapping, `tatarusctl` built from the same two checkouts
+differed in size and digest and carried 2,560 strings naming the builder's
+directories; with it, none. The pair shows that the directory layout no longer
+reaches the binaries. It shows nothing about two hosts, two toolchain
+installations or two linkers, and these digests are not release digests. The
+[distribution workflow](../../.github/workflows/engineering-distribution.yml)
+repeats the two-path comparison on every run.
 
 For an engineering build of a committed branch, omit `--tag`. That mode
 still requires clean exact source and the canonical origin, but deliberately

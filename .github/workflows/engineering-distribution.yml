@@ -65,6 +65,29 @@ jobs:
           "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/traceability/build_candidate.py \
             --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/candidate-build" \
             > "$RUNNER_TEMP/candidate-build-record.json"
+      # A second builder shares no path with the first: another checkout,
+      # another copy of the cache and another output directory. The five
+      # binaries must still be the same bytes. Both builds run on this one
+      # runner with one toolchain, so this shows nothing about another host.
+      - name: Rebuild from other paths and require the same five binaries
+        run: |
+          set -euo pipefail
+          second="$RUNNER_TEMP/second-builder"
+          mkdir -m 700 "$second"
+          # The first build's binaries are already staged under candidate/.
+          # Its five target directories are several GiB that no later step reads.
+          rm -rf -- "$RUNNER_TEMP"/candidate-build/target-*
+          git worktree add --detach "$second/checkout" "$GITHUB_SHA"
+          cp -a "$CARGO_HOME" "$second/cargo"
+          (
+            cd "$second/checkout"
+            CARGO_HOME="$second/cargo" "$RUNNER_TEMP/distribution-python/bin/python" -I -B \
+              "$GITHUB_WORKSPACE/tools/traceability/build_candidate.py" \
+              --commit "$GITHUB_SHA" --output "$second/build" > /dev/null
+          )
+          cmp "$RUNNER_TEMP/candidate-build/candidate/inventory.json" "$second/build/candidate/inventory.json"
+          git worktree remove --force "$second/checkout"
+          rm -rf -- "$second"
       - name: Package binaries, Debian package and OCI images and exercise each image
         run: |
           "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/traceability/package_candidate.py \

@@ -12,6 +12,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -94,6 +95,34 @@ def environment(output: Path, toolchain: str, epoch: str) -> dict[str, str]:
     return env
 
 
+def remap(checkout: Path, cargo_home: str, target: Path) -> dict[str, str]:
+    """Keep the builder's directory layout out of the binaries.
+
+    Panic locations and line tables otherwise carry the checkout, cache and
+    target paths, and two builders at different paths get different bytes.
+    Cargo reads these flags from the environment before any `rustflags` in a
+    configuration file, so a cache's configuration cannot add to them.
+    """
+    cache = Path(cargo_home)
+    pairs = [(target, "/target"), (checkout, "/src"), (cache, "/cargo")]
+    if cache.resolve() != cache:
+        pairs.append((cache.resolve(), "/cargo"))
+    paths = [str(path) for path, _ in pairs]
+    for index, path in enumerate(paths):
+        # A remapping is PATH=NAME. The compilers split it at an equals sign,
+        # and for nested paths the outcome would depend on their order.
+        if "=" in path or not path.isprintable() or any(
+                (other + "/").startswith(path.rstrip("/") + "/")
+                for other in paths[:index] + paths[index + 1:]):
+            raise ValueError("checkout, Cargo cache and output must be separate paths without an equals sign")
+    return {
+        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(f"--remap-path-prefix={path}={name}" for path, name in pairs),
+        # cc-rs otherwise splits a quoted path at whitespace.
+        "CC_SHELL_ESCAPED_FLAGS": "1",
+        "CFLAGS": shlex.join(f"-ffile-prefix-map={path}={name}" for path, name in pairs),
+    }
+
+
 def capture(command: list[str], env: dict[str, str], output: Path) -> None:
     """Keep diagnostics private; a failed command never emits a completed candidate."""
     with output.open("xb") as stdout, output.with_suffix(output.suffix + ".stderr").open("xb") as stderr:
@@ -142,7 +171,8 @@ def build(args: argparse.Namespace) -> dict:
         for service in candidate.BINARIES:
             target = output / ("target-" + service)
             target.mkdir(mode=0o700)
-            service_env = {**env, "CARGO_TARGET_DIR": str(target)}
+            service_env = {**env, "CARGO_TARGET_DIR": str(target),
+                           **remap(checkout, env["CARGO_HOME"], target)}
             metadata = captures / (service + ".metadata.json")
             messages = captures / (service + ".messages.jsonl")
             capture(["cargo", "metadata", "--format-version", "1", "--frozen",
