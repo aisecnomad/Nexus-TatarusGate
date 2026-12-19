@@ -1186,6 +1186,22 @@ async fn refused_after_check(
     (answer, rig.finish().await)
 }
 
+/// A stream refused at its request headers, before any `CONTINUE`: nothing
+/// is sent after the headers, as Envoy in `NONE` mode sends nothing more and
+/// in `STREAMED` mode does not wait for the reply.
+async fn refused_at_headers(first: &ProcessingRequest) -> (ProcessingResponse, Log) {
+    let mut rig = Rig::start(Scenario::new());
+    let (claim, _) = rig.allowed().await;
+    let mut wire = rig.connect(claim, first, Duration::from_secs(5));
+    let answer = wire.answer().await.unwrap();
+    assert_ne!(
+        kind(&answer),
+        "request_headers",
+        "the request headers were answered CONTINUE: {answer:?}"
+    );
+    (answer, rig.finish().await)
+}
+
 fn asked_nobody(log: &Log) {
     let record = log.lock().unwrap();
     assert!(record.engine_bodies.is_empty(), "the Engine was asked");
@@ -1224,7 +1240,7 @@ async fn a_body_mode_that_is_not_buffered_is_refused() {
                 response_body_mode: response_mode as i32,
                 send_body_without_waiting_for_header_response: false,
             });
-            let (answer, log) = refused_stream(Scenario::new(), &message).await;
+            let (answer, log) = refused_at_headers(&message).await;
             assert_eq!(
                 reason_of(&answer),
                 "policy_error",
@@ -1248,7 +1264,7 @@ async fn a_stream_that_does_not_report_its_modes_is_refused() {
     ] {
         let mut message = first();
         message.protocol_config = config;
-        let (answer, log) = refused_stream(Scenario::new(), &message).await;
+        let (answer, log) = refused_at_headers(&message).await;
         assert_eq!(reason_of(&answer), "policy_error", "{config:?}");
         asked_nobody(&log);
     }

@@ -836,6 +836,14 @@ async fn read_request(stream: &mut Stream, check: &AuthzRequest) -> Result<Inbou
             bodyless,
         });
     }
+    // The enforcement refuses any stream whose bodies are not BUFFERED, but
+    // only once the body is read. It must be refused before the headers are
+    // answered: Envoy sends no request body in `NONE` mode and does not wait
+    // for the reply to a `STREAMED` one, so after `CONTINUE` the request goes
+    // upstream with no Engine decision and no WAL intent.
+    if !bodies_buffered(stream.observed()) {
+        return Err(Stop::Refuse(Reason::PolicyError, Stage::Validate));
+    }
     stream.send(translate::continue_request_headers()).await?;
     match stream.next().await? {
         Some(Event::RequestBody {
@@ -867,6 +875,13 @@ async fn read_request(stream: &mut Stream, check: &AuthzRequest) -> Result<Inbou
         ) => Err(Stop::unexpected()),
         None => Err(Stop::ended()),
     }
+}
+
+/// Whether Envoy reported both bodies BUFFERED, the one mode this server
+/// serves. A mode that was not reported is not BUFFERED.
+fn bodies_buffered(observed: Observed) -> bool {
+    observed.request_body_mode == Some(BodySendMode::Buffered)
+        && observed.response_body_mode == Some(BodySendMode::Buffered)
 }
 
 /// Reads the whole response from the stream, answering the headers so the
