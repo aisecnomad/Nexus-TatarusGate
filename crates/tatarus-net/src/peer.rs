@@ -137,19 +137,34 @@ impl PeerIdentity {
         now > self.not_after
     }
 
-    /// Applies the extraction rules to a leaf certificate.
+    /// Applies the extraction rules to a validated leaf certificate without
+    /// intermediates. Prefer [`Self::from_validated_chain`] whenever
+    /// intermediate certificates are present so an intermediate expiring
+    /// earlier than the leaf bounds [`Self::not_after`] (`N3`).
+    pub(crate) fn from_validated_leaf(
+        leaf: &CertificateDer<'_>,
+    ) -> Result<Self, PeerIdentityError> {
+        Self::from_validated_chain(leaf, &[])
+    }
+
+    /// Applies the extraction rules to a validated certificate chain
+    /// (`leaf` plus `intermediates`) and narrows the tracked validity window
+    /// to the intersection of every certificate in the chain (`N3`).
     ///
     /// The caller has validated the certificate chain. This function trusts
     /// the certificate's contents for exactly that reason and must never be
     /// called on a certificate that has not been through chain validation.
     ///
     /// The rules, each a refusal when broken:
-    /// 1. exactly one URI subject alternative name,
+    /// 1. exactly one URI subject alternative name on the leaf,
     /// 2. which parses as a canonical workload SPIFFE ID,
     /// 3. at most one DNS name with the pod-instance suffix, and it parses
-    ///    with [`PodUid::from_dns_san`].
-    pub(crate) fn from_validated_leaf(
+    ///    with [`PodUid::from_dns_san`],
+    /// 4. every intermediate certificate parses cleanly and narrows the
+    ///    tracked `[not_before, not_after]` interval.
+    pub(crate) fn from_validated_chain(
         leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
     ) -> Result<Self, PeerIdentityError> {
         let facts = x509::leaf_facts(leaf.as_ref())?;
 
@@ -182,12 +197,20 @@ impl PeerIdentity {
             }
         }
 
+        let mut not_before = facts.not_before;
+        let mut not_after = facts.not_after;
+        for intermediate in intermediates {
+            let (ca_not_before, ca_not_after) = x509::validity_window(intermediate.as_ref())?;
+            not_before = not_before.max(ca_not_before);
+            not_after = not_after.min(ca_not_after);
+        }
+
         Ok(Self {
             spiffe_id,
             pod_uid,
             certificate_thumbprint: tatarus_crypto::sha256(leaf.as_ref()),
-            not_before: facts.not_before,
-            not_after: facts.not_after,
+            not_before,
+            not_after,
         })
     }
 }
@@ -455,5 +478,29 @@ mod tests {
             prop_assert_eq!(peer.spiffe_id(), &id);
             prop_assert_eq!(peer.pod_uid(), Some(&pod));
         }
+    }
+
+    #[test]
+    fn an_intermediate_expiring_before_the_leaf_bounds_peer_validity() {
+        let ca = ca();
+        let mut long_leaf = template();
+        long_leaf.not_before = NOW;
+        long_leaf.not_after = NOW.plus(Duration::from_secs(24 * 3600));
+        let leaf = ca.issue_unchecked(&long_leaf).unwrap();
+
+        let mut short_intermediate = template();
+        short_intermediate.not_before = NOW.plus(Duration::from_secs(60));
+        short_intermediate.not_after = NOW.plus(Duration::from_secs(600));
+        let intermediate = ca.issue_unchecked(&short_intermediate).unwrap();
+
+        let peer = PeerIdentity::from_validated_chain(
+            &CertificateDer::from(leaf.certificate_der()),
+            &[CertificateDer::from(intermediate.certificate_der())],
+        )
+        .unwrap();
+        assert_eq!(peer.not_before(), short_intermediate.not_before);
+        assert_eq!(peer.not_after(), short_intermediate.not_after);
+        assert!(!peer.is_expired_at(short_intermediate.not_after));
+        assert!(peer.is_expired_at(short_intermediate.not_after.plus(Duration::from_millis(1))));
     }
 }

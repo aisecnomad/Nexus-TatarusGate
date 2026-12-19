@@ -32,6 +32,12 @@ pub const SINK_WAIT: Duration = Duration::from_secs(2);
 const IO_BUDGET: Duration = Duration::from_millis(500);
 
 pub mod media;
+pub mod source;
+
+pub use source::{
+    DEFAULT_TAINT_CACHE_MAX_AGE, MAX_CACHED_TREES, MonotonicTaintCache, TaintCacheError,
+    TaintSource, UnknownTaintSource,
+};
 
 /// A current tree and the minimum revision from trusted durable state.
 #[derive(Clone, PartialEq, Eq)]

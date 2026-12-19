@@ -438,14 +438,16 @@ impl ServerCertVerifier for SpiffeServerVerifier {
 
 /// The identity of the peer of a finished handshake.
 ///
-/// The certificate here is the one the verifier accepted during the
-/// handshake, so reading its names again cannot fail; if it does, the
-/// connection is refused all the same.
+/// The certificate chain here is the one the verifier accepted during the
+/// handshake, so reading its names and validity bounds again cannot fail; if
+/// it does, the connection is refused all the same. Tracking the full
+/// presented chain ensures an intermediate CA expiring earlier than the leaf
+/// bounds [`PeerIdentity::not_after`] (`N3`).
 fn peer_of(certificates: Option<&[CertificateDer<'_>]>) -> Result<PeerIdentity, HandshakeError> {
-    let leaf = certificates
-        .and_then(<[CertificateDer<'_>]>::first)
+    let (leaf, intermediates) = certificates
+        .and_then(<[CertificateDer<'_>]>::split_first)
         .ok_or(HandshakeError::Identity(PeerIdentityError::NoCertificate))?;
-    PeerIdentity::from_validated_leaf(leaf).map_err(HandshakeError::Identity)
+    PeerIdentity::from_validated_chain(leaf, intermediates).map_err(HandshakeError::Identity)
 }
 
 /// The server side of mutual TLS, built by [`server_config`].
@@ -507,8 +509,19 @@ pub(crate) enum Lapse {
     /// The certificate the peer proved at the handshake has expired.
     PeerCertificate,
     /// The trust bundle was replaced by one that no longer vouches for the
-    /// chain the peer proved.
+    /// chain the peer proved, or the trust anchor that signed it has expired.
     TrustBundle,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VouchState {
+    judged_against: Sha256Digest,
+    /// Earliest `notAfter` among trust anchors in `judged_against` that were
+    /// still valid when the chain was last verified (`N3`). Once `now` passes
+    /// this instant, the chain is re-verified so an anchor expiring before the
+    /// leaf terminates the connection without disturbing peers signed by a
+    /// different, still-valid anchor during rotation.
+    next_anchor_expiry: Option<UnixMillis>,
 }
 
 /// What vouches for the peer of one connection: the chain it proved at the
@@ -517,33 +530,48 @@ pub(crate) enum Lapse {
 /// A replaced trust bundle is not a reason by itself to stop serving a peer.
 /// Rotating authorities starts by adding the next one, and every peer is
 /// still vouched for by the authority that signed it. So when the bundle
-/// differs from the one the chain was judged against, the chain is judged
-/// again against the new bundle: if it still verifies, the connection carries
-/// on under the new bundle; if it does not, the authority that vouched for
-/// the peer is gone, and the connection lapses for good. A lapse is never
-/// undone, so a bundle that comes back does not revive a connection that was
-/// already refused.
+/// differs from the one the chain was judged against — or when a trust anchor
+/// in that bundle reaches its `notAfter` (`N3`) — the chain is judged again
+/// against the current bundle: if it still verifies, the connection carries on;
+/// if it does not, the authority that vouched for the peer is gone or expired,
+/// and the connection lapses for good. A lapse is never undone, so a bundle
+/// that comes back does not revive a connection that was already refused.
 pub(crate) struct Vouching {
     /// The leaf first, then the intermediates, as the peer sent them.
     chain: Vec<CertificateDer<'static>>,
-    judged_against: Mutex<Sha256Digest>,
+    state: Mutex<VouchState>,
     withdrawn: AtomicBool,
 }
 
 impl Vouching {
     /// `judged_against` is the bundle digest read before the handshake began;
-    /// see [`ServerTls::trust_bundle_digest`].
-    pub(crate) fn new(chain: Vec<CertificateDer<'static>>, judged_against: Sha256Digest) -> Self {
+    /// `next_anchor_expiry` is the earliest anchor `notAfter` >= handshake time
+    /// for that bundle (`N3`). See [`ServerTls::trust_bundle_digest`].
+    pub(crate) fn new(
+        chain: Vec<CertificateDer<'static>>,
+        judged_against: Sha256Digest,
+        next_anchor_expiry: Option<UnixMillis>,
+    ) -> Self {
         Self {
             chain,
-            judged_against: Mutex::new(judged_against),
+            state: Mutex::new(VouchState {
+                judged_against,
+                next_anchor_expiry,
+            }),
             withdrawn: AtomicBool::new(false),
         }
     }
 
+    fn next_anchor_expiry(&self) -> Option<UnixMillis> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_anchor_expiry
+    }
+
     /// Whether the bundle of `identity` still vouches for the chain, judging
-    /// the chain again if the bundle is not the one it was last judged
-    /// against. `now` is the time the chain is judged at.
+    /// the chain again if the bundle changed or a trust anchor in it reached
+    /// its `notAfter` (`N3`). `now` is the time the chain is judged at.
     fn holds(&self, identity: &WorkloadIdentity, now: UnixMillis) -> bool {
         if self.withdrawn.load(Ordering::Acquire) {
             return false;
@@ -551,11 +579,9 @@ impl Vouching {
         let current = *identity.trust_bundle_digest();
         // The lock is held through the check so that two callers do not both
         // judge the same chain; the check is a few signatures.
-        let mut judged = self
-            .judged_against
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if *judged == current {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let anchor_elapsed = state.next_anchor_expiry.is_some_and(|ends| now > ends);
+        if state.judged_against == current && !anchor_elapsed {
             return true;
         }
         let verifies = match (self.chain.split_first(), unix_time(now)) {
@@ -564,7 +590,7 @@ impl Vouching {
                     .client_chain_verifier()
                     .verify_client_cert(leaf, intermediates, time)
                     .is_ok()
-                    && PeerIdentity::from_validated_leaf(leaf).is_ok_and(|peer| {
+                    && PeerIdentity::from_validated_chain(leaf, intermediates).is_ok_and(|peer| {
                         identity
                             .verify_client_for_domain(
                                 peer.spiffe_id().trust_domain(),
@@ -579,7 +605,8 @@ impl Vouching {
             _ => false,
         };
         if verifies {
-            *judged = current;
+            state.judged_against = current;
+            state.next_anchor_expiry = identity.next_anchor_not_after(now);
         } else {
             self.withdrawn.store(true, Ordering::Release);
         }
@@ -598,6 +625,13 @@ impl ServerTls {
         *self.source.current().trust_bundle_digest()
     }
 
+    /// The earliest trust-anchor `notAfter` at or after the current clock time,
+    /// used to trigger chain re-verification when a CA expires before a leaf (`N3`).
+    pub(crate) fn next_anchor_not_after(&self) -> Option<UnixMillis> {
+        let now = self.source.clock().now();
+        self.source.current().next_anchor_not_after(now)
+    }
+
     /// The chain the peer of `stream` proved, with the bundle digest read
     /// before its handshake.
     pub(crate) fn vouching<IO>(
@@ -611,7 +645,7 @@ impl ServerTls {
             .peer_certificates()
             .map(<[CertificateDer<'static>]>::to_vec)
             .unwrap_or_default();
-        Vouching::new(chain, judged_against)
+        Vouching::new(chain, judged_against, self.next_anchor_not_after())
     }
 
     /// Whether the authentication a connection completed at its handshake
@@ -620,13 +654,14 @@ impl ServerTls {
     /// The handshake judges both certificates once. An HTTP/2 connection can
     /// stay open for days, and the product's only revocation is a short
     /// certificate lifetime, so a request is served only while both
-    /// certificates are still inside their validity period (Architecture
-    /// specification, "Identity and trust", identity rule 7: a node whose
-    /// rotation lapses stops serving). Without this check an expired or
-    /// revoked-by-expiry caller keeps its authority for as long as it keeps
-    /// the connection open. The same holds for the trust bundle: a peer that
-    /// was verified against an authority that has since left the bundle is
-    /// not served on the strength of that verification.
+    /// certificate chains and their trust anchors are still inside their
+    /// validity period (Architecture specification, "Identity and trust",
+    /// identity rule 7: a node whose rotation lapses stops serving). Without
+    /// this check an expired or revoked-by-expiry caller keeps its authority
+    /// for as long as it keeps the connection open. The same holds for the
+    /// trust bundle: a peer that was verified against an authority that has
+    /// since left the bundle or expired is not served on the strength of that
+    /// verification.
     pub(crate) fn lapse(&self, peer: &PeerIdentity, vouching: &Vouching) -> Option<Lapse> {
         let now = self.source.clock().now();
         let identity = self.source.current();
@@ -642,9 +677,10 @@ impl ServerTls {
         None
     }
 
-    /// How long both certificates stay inside their validity period, judged
-    /// by the identity source's clock; zero when the authentication of the
-    /// connection has already lapsed for any reason in [`Lapse`].
+    /// How long both certificate chains and trust anchors stay inside their
+    /// validity period, judged by the identity source's clock; zero when the
+    /// authentication of the connection has already lapsed for any reason in
+    /// [`Lapse`].
     ///
     /// A replaced trust bundle is found when this is asked again, not at a
     /// time it predicts, so a caller asks at least every few seconds.
@@ -653,7 +689,10 @@ impl ServerTls {
             return Duration::ZERO;
         }
         let now = self.source.clock().now();
-        let ends = peer.not_after().min(self.source.current().not_after());
+        let mut ends = peer.not_after().min(self.source.current().not_after());
+        if let Some(anchor_ends) = vouching.next_anchor_expiry() {
+            ends = ends.min(anchor_ends);
+        }
         // A certificate is valid up to and including its `notAfter`, so it
         // lapses one tick after it.
         ends.since(now).saturating_add(Duration::from_millis(1))
@@ -891,8 +930,10 @@ mod tests {
     }
 
     fn vouched_by(ca: &DevCa) -> (Vouching, Sha256Digest) {
-        let digest = *identity(ca, ca.bundle_pem()).trust_bundle_digest();
-        (Vouching::new(client_chain(ca), digest), digest)
+        let id = identity(ca, ca.bundle_pem());
+        let digest = *id.trust_bundle_digest();
+        let next_anchor = id.next_anchor_not_after(NOW);
+        (Vouching::new(client_chain(ca), digest, next_anchor), digest)
     }
 
     #[test]
@@ -904,7 +945,7 @@ mod tests {
         assert_ne!(&before, grown.trust_bundle_digest());
 
         assert!(vouching.holds(&grown, NOW));
-        let judged = *vouching.judged_against.lock().unwrap();
+        let judged = vouching.state.lock().unwrap().judged_against;
         assert_eq!(&judged, grown.trust_bundle_digest());
     }
 
@@ -927,19 +968,44 @@ mod tests {
             &first,
             &format!("{}{}", first.bundle_pem(), second.bundle_pem()),
         );
-        let digest = *identity(&first, first.bundle_pem()).trust_bundle_digest();
+        let id = identity(&first, first.bundle_pem());
+        let digest = *id.trust_bundle_digest();
+        let next_anchor = id.next_anchor_not_after(NOW);
 
-        assert!(!Vouching::new(Vec::new(), digest).holds(&grown, NOW));
+        assert!(!Vouching::new(Vec::new(), digest, next_anchor).holds(&grown, NOW));
         // A moment before 1970 is no time to judge anything at.
-        assert!(!Vouching::new(client_chain(&first), digest).holds(&grown, UnixMillis(-1)));
+        assert!(
+            !Vouching::new(client_chain(&first), digest, next_anchor).holds(&grown, UnixMillis(-1))
+        );
     }
 
     #[test]
     fn a_bundle_that_has_not_changed_is_not_judged_again() {
         let ca = authority();
         let unchanged = identity(&ca, ca.bundle_pem());
-        // With no chain to judge, only the digest can answer.
-        let vouching = Vouching::new(Vec::new(), *unchanged.trust_bundle_digest());
+        // With no chain to judge, only the digest can answer while anchors are valid.
+        let vouching = Vouching::new(
+            Vec::new(),
+            *unchanged.trust_bundle_digest(),
+            unchanged.next_anchor_not_after(NOW),
+        );
         assert!(vouching.holds(&unchanged, NOW));
+    }
+
+    #[test]
+    fn an_anchor_expiring_before_the_leaf_triggers_reverification_without_a_bundle_change() {
+        let ca = authority();
+        let unchanged = identity(&ca, ca.bundle_pem());
+        let anchor_end = unchanged.next_anchor_not_after(NOW).unwrap();
+        // A chain whose leaf has not been judged yet for a timestamp after anchor expiry:
+        // passing an empty chain proves `holds` actually re-runs chain verification once
+        // `now > anchor_end` even though `trust_bundle_digest()` is unchanged (`N3`).
+        let vouching = Vouching::new(
+            Vec::new(),
+            *unchanged.trust_bundle_digest(),
+            Some(anchor_end),
+        );
+        assert!(vouching.holds(&unchanged, anchor_end));
+        assert!(!vouching.holds(&unchanged, anchor_end.plus(Duration::from_millis(1))));
     }
 }

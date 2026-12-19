@@ -80,6 +80,40 @@ pub(crate) struct LeafFacts<'a> {
     pub(crate) dns_names: Vec<&'a [u8]>,
 }
 
+/// Reads only the validity period (`notBefore`, `notAfter`) of a DER-encoded
+/// X.509 certificate (intermediate CA or trust anchor) without inspecting SAN
+/// extensions (`N3`).
+///
+/// Accepts both v1 certificates (no explicit `[0]` version field) and v2/v3
+/// certificates so legacy root anchors are handled uniformly.
+pub(crate) fn validity_window(der: &[u8]) -> Result<(UnixMillis, UnixMillis), X509Error> {
+    let mut outer = Reader(der);
+    let mut certificate = Reader(outer.expect(SEQUENCE)?);
+    outer.end()?;
+    let mut tbs = Reader(certificate.expect(SEQUENCE)?);
+    certificate.expect(SEQUENCE)?; // signatureAlgorithm
+    certificate.expect(BIT_STRING)?; // signatureValue
+    certificate.end()?;
+
+    // Optional explicit `[0]` version tag (absent in X.509 v1).
+    if tbs.0.first().copied() == Some(VERSION) {
+        tbs.expect(VERSION)?;
+    }
+    tbs.expect(INTEGER)?; // serialNumber
+    tbs.expect(SEQUENCE)?; // signature
+    tbs.expect(SEQUENCE)?; // issuer
+    let mut validity = Reader(tbs.expect(SEQUENCE)?);
+    tbs.expect(SEQUENCE)?; // subject
+    tbs.expect(SEQUENCE)?; // subjectPublicKeyInfo
+
+    let (tag, value) = validity.tlv()?;
+    let not_before = time(tag, value)?;
+    let (tag, value) = validity.tlv()?;
+    let not_after = time(tag, value)?;
+    validity.end()?;
+    Ok((not_before, not_after))
+}
+
 /// Reads the validity period and the subject alternative names of a
 /// certificate.
 pub(crate) fn leaf_facts(der: &[u8]) -> Result<LeafFacts<'_>, X509Error> {

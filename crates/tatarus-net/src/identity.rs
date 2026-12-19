@@ -244,6 +244,7 @@ pub struct WorkloadIdentity {
     domain_verifiers: Option<std::collections::BTreeMap<String, DomainTrust>>,
     bundle: Vec<CertificateDer<'static>>,
     bundle_digest: Sha256Digest,
+    anchor_not_afters: Vec<UnixMillis>,
     own: PeerIdentity,
 }
 
@@ -353,21 +354,33 @@ impl WorkloadIdentity {
         certified_key
             .keys_match()
             .map_err(|_| IdentityError::KeyMismatch)?;
-        let leaf = certified_key.cert.first().ok_or(IdentityError::Empty {
-            part: IdentityPart::CertificateChain,
-        })?;
-        // The leaf is this workload's own certificate, read from its own
-        // configuration, so its contents are trusted here without a chain
-        // check. Peers validate the chain when it is presented to them.
-        let own = PeerIdentity::from_validated_leaf(leaf)
+        let (leaf, intermediates) =
+            certified_key
+                .cert
+                .split_first()
+                .ok_or(IdentityError::Empty {
+                    part: IdentityPart::CertificateChain,
+                })?;
+        // The leaf and its intermediates are this workload's own chain, read
+        // from its own configuration, so its contents are trusted here without
+        // a chain check. Peers validate the chain when it is presented to them.
+        // Passing the intermediates ensures an intermediate expiring earlier
+        // than the leaf bounds `own.not_after()` (`N3`).
+        let own = PeerIdentity::from_validated_chain(leaf, intermediates)
             .map_err(IdentityError::NotAWorkloadCertificate)?;
 
         let mut roots = RootCertStore::empty();
+        let mut anchor_not_afters = Vec::with_capacity(bundle.len());
         for (index, anchor) in bundle.iter().enumerate() {
             roots
                 .add(anchor.clone())
                 .map_err(|_| IdentityError::BadTrustAnchor { index })?;
+            let (_, anchor_not_after) = crate::x509::validity_window(anchor.as_ref())
+                .map_err(|_| IdentityError::BadTrustAnchor { index })?;
+            anchor_not_afters.push(anchor_not_after);
         }
+        anchor_not_afters.sort_unstable();
+        anchor_not_afters.dedup();
         let roots = Arc::new(roots);
         // rustls' own verifier does the chain validation of client
         // certificates. It is built here, once per generation, because it is
@@ -421,6 +434,7 @@ impl WorkloadIdentity {
             domain_verifiers,
             bundle,
             bundle_digest,
+            anchor_not_afters,
             own,
         })
     }
@@ -494,6 +508,15 @@ impl WorkloadIdentity {
     /// peers it vouched for.
     pub(crate) fn trust_bundle_digest(&self) -> &Sha256Digest {
         &self.bundle_digest
+    }
+
+    /// Earliest `notAfter` among trust anchors in this bundle that have not yet
+    /// expired at `now` (`N3`).
+    pub(crate) fn next_anchor_not_after(&self, now: UnixMillis) -> Option<UnixMillis> {
+        self.anchor_not_afters
+            .iter()
+            .copied()
+            .find(|&not_after| not_after >= now)
     }
 
     pub(crate) fn roots(&self) -> &RootCertStore {

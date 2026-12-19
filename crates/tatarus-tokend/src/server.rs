@@ -327,6 +327,20 @@ impl TokenEndpoint {
             .map_err(|_| Reason::ApprovalRequired)
     }
 
+    /// Installs a fail-closed [`tatarus_token_service::TaintSource`] on the
+    /// running Token Service (`DEL-068`). This is an in-process host capability;
+    /// neither exchange bodies nor proxy headers can supply taint evidence.
+    ///
+    /// # Errors
+    /// Returns [`Reason::DependencyUnavailable`] if the service lock is poisoned.
+    pub fn set_taint_source(
+        &self,
+        source: Arc<dyn tatarus_token_service::TaintSource>,
+    ) -> Result<(), Reason> {
+        self.with_service(|service| service.set_taint_source(source))
+            .map_err(|ServiceUnavailable| Reason::DependencyUnavailable)
+    }
+
     /// Hands one page of Receipt WAL records to the service's intent registry, as of `now`.
     ///
     /// # Errors
