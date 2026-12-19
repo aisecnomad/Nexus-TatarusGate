@@ -18,6 +18,21 @@ pub struct DigestParseError;
 ///
 /// Uppercase hexadecimal is rejected, so a digest has one spelling and can be
 /// compared as text wherever it has been serialised.
+///
+/// # Examples
+///
+/// ```
+/// use tatarus_core::Sha256Digest;
+///
+/// let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+/// let d = Sha256Digest::from_hex(hex)?;
+/// assert_eq!(d.to_hex(), hex);
+///
+/// // The prefixed form used in receipts:
+/// let prefixed = format!("sha256:{hex}");
+/// assert_eq!(Sha256Digest::from_prefixed(&prefixed)?, d);
+/// # Ok::<(), tatarus_core::DigestParseError>(())
+/// ```
 #[derive(Clone, Copy, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Sha256Digest([u8; 32]);

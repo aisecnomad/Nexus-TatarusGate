@@ -49,6 +49,20 @@ impl TaintFlags {
     };
 
     /// The least upper bound of two flag sets. Flags are only ever added.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tatarus_core::TaintFlags;
+    ///
+    /// let web   = TaintFlags { untrusted_content: true, ..TaintFlags::CLEAN };
+    /// let pii   = TaintFlags { sensitive_data: true,    ..TaintFlags::CLEAN };
+    /// let both  = web.join(pii);
+    ///
+    /// assert!(both.untrusted_content);
+    /// assert!(both.sensitive_data);
+    /// assert!(both.is_exfiltration_risk());
+    /// ```
     #[must_use]
     pub const fn join(self, other: Self) -> Self {
         Self {

@@ -45,6 +45,31 @@
 //! ECDSA signatures are malleable ((r, s) and (r, n - s) both verify), so nothing in the product may use signature bytes as an identifier or a deduplication key.
 //! Identify a signed object by a digest of what was signed.
 //!
+//! # Examples
+//!
+//! Hash a message and verify the digest round-trips:
+//!
+//! ```
+//! use tatarus_crypto::digest;
+//!
+//! let d = digest::sha256(b"hello world");
+//! assert_eq!(
+//!     d.to_hex(),
+//!     "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+//! );
+//! ```
+//!
+//! Incremental hashing produces the same result:
+//!
+//! ```
+//! use tatarus_crypto::digest::{self, Sha256};
+//!
+//! let mut h = Sha256::new();
+//! h.update(b"hello ");
+//! h.update(b"world");
+//! assert_eq!(h.finish(), digest::sha256(b"hello world"));
+//! ```
+//!
 //! # Failure of the library itself
 //!
 //! Operations that can fail on their inputs return `Result`. The SHA-256 and

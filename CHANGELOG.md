@@ -1,0 +1,68 @@
+# Changelog
+
+All notable changes to Nexus TatarusGate are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+This project uses milestone pre-release identifiers (e.g. `1a`, `1b`)
+until the first stable release.
+
+## [Unreleased]
+
+### Added
+- JSON Schema definitions for TaskGrant, Refusal, KillSwitchSignal,
+  AgentManifest and GatewayRequest wire types (`schemas/`).
+- Community health files: CODE_OF_CONDUCT.md, GOVERNANCE.md, SUPPORT.md,
+  pull request template, issue templates.
+
+## [Engineering checkpoint] - 2026-12-19
+
+Engineering checkpoint on `main`. Release 1a is not qualified: README and
+SECURITY.md record that none of its claims are shown on a deployment, and the
+`v0.1.0` tags are not that release.
+
+### Added
+- 70-crate Rust workspace with layered architecture:
+  core, canon, crypto, policy, token, pep, trust, engine, extproc, envoy,
+  sidecar.
+- Single crypto gateway (`tatarus-crypto`) backed by `aws-lc-rs`.
+  `ring`, `openssl` and `native-tls` banned via `deny.toml`.
+- Cedar policy engine with forbid-only platform floor and team permit
+  bundles (`tatarus-policy`).
+- Proof-carrying types: `Permit` records canonical digest; `VerifiedPayload`
+  prevents unverified data from reaching dispatch.
+- RFC 8785 canonical JSON parser with strict limits (`tatarus-canon`).
+- Hash-chained decision receipts (`tatarus-audit-ledger`).
+- Delegation-tree taint tracking with exfiltration-risk detection
+  (`tatarus-core`).
+- Kill-switch with signed arm/trip/disarm and replay protection
+  (`tatarus-core`).
+- MCP protocol adapter (`tatarus-mcp`).
+- Envoy external processor (`tatarus-extproc`, `tatarus-extproc-server`).
+- OPA advisor integration (`tatarus-advisor-opa`).
+- SPIRE workload identity integration (`tatarus-trust`).
+- Token service with RFC 9068 delegation tokens (`tatarus-token`).
+- Revocation service with cluster-wide propagation
+  (`tatarus-revocation`, `tatarus-revocation-global`).
+- Approval workflow with semantic blast-radius estimation
+  (`tatarus-approval`).
+- Inspection engine for model output validation
+  (`tatarus-inspection`, `tatarus-inspectd`).
+- Discovery service with signed webhook and mTLS scanner auth
+  (`tatarus-discovery`, `tatarus-governance`).
+- 4,600+ tests across all languages.
+- Verified CI: 17 jobs covering fmt, clippy, test, deny, gitleaks and zizmor.
+  CodeQL runs as its own workflow. There is no osv-scanner workflow.
+- JSON Schema definitions for DelegationToken, Receipt and PolicyRule.
+- Getting-started guide, architecture docs, security model, policy guide,
+  ADR log, contributing guide, security policy.
+
+### Security
+- `unsafe_code = "forbid"` at workspace level.
+- Exact dependency version pins in `[workspace.dependencies]`.
+- Hash-pinned Python requirements.
+- SHA-pinned GitHub Actions with 7-day Dependabot quarantine.
+- OpenSSF Scorecard. SLSA provenance covers the source archive on a final
+  version tag. No binary or image is published.
+
+[Unreleased]: https://github.com/aisecnomad/Nexus-TatarusGate/compare/main...HEAD
+[Engineering checkpoint]: https://github.com/aisecnomad/Nexus-TatarusGate/commits/main
