@@ -40,6 +40,14 @@ SKIP_DIRS = {"target", "node_modules", ".venv", ".git", "__pycache__"}
 CITATION = re.compile(r"\b(?:pinned|covered) by\b", re.IGNORECASE)
 TOKEN = re.compile(r"`([^`]+)`")
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# A backticked token in a table row that reads as a test name even without "pinned by": an
+# optionally module-qualified lower-case identifier whose last segment has at least four
+# underscores, the sentence-like shape of this repository's test names. Type and method
+# names (`Store::open`), fields and short helpers do not match, so API names in a row are
+# left alone.
+IMPLICIT = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*([a-z][a-z0-9_]*)$")
+IMPLICIT_UNDERSCORES = 4
+SNAKE_IDENT = re.compile(r"\b[a-z][a-z0-9_]*\b")
 
 RUST_FN = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)")
 RUST_MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)")
@@ -60,6 +68,9 @@ class Index:
     modules: set[str] = field(default_factory=set)
     crates: set[str] = field(default_factory=set)
     paths: list[str] = field(default_factory=list)
+    # Every snake_case identifier with IMPLICIT_UNDERSCORES or more underscores that appears
+    # anywhere in a source file, test or not: what an implicit citation may name.
+    identifiers: set[str] = field(default_factory=set)
 
 
 def _sources(root: Path):
@@ -103,6 +114,10 @@ def build_index(root: Path = REPO_ROOT) -> Index:
         if path.suffix not in SOURCE_SUFFIXES:
             continue
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in lines:
+            index.identifiers.update(
+                word for word in SNAKE_IDENT.findall(line) if word.count("_") >= IMPLICIT_UNDERSCORES
+            )
         if path.suffix == ".rs":
             depth = 0  # brace depth inside a `proptest! { ... }` block; its functions are tests
             for number, line in enumerate(lines):
@@ -142,6 +157,29 @@ def citations(text: str):
             # table pipe. A full stop inside a backticked token (`tests/a.rs`) must not end it.
             segment = _cut_outside_backticks(rest)
             for token in TOKEN.findall(segment):
+                yield number, token
+
+
+def _reads_as_test_name(token: str) -> bool:
+    match = IMPLICIT.match(token)
+    return bool(match) and match.group(1).count("_") >= IMPLICIT_UNDERSCORES
+
+
+def implicit_citations(text: str):
+    """Yield (line number, token) for every backticked token in a table row that reads as a
+    test name but stands outside a "pinned by" or "covered by" citation.
+
+    The page cites tests in other phrasings too ("the test `x` covers", "(live: `x`)", a bare
+    `x` in parentheses). Those names must resolve as well, or a deleted test can stay cited.
+    """
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.startswith("|"):
+            continue
+        explicit = set()
+        for match in CITATION.finditer(line):
+            explicit.update(TOKEN.findall(_cut_outside_backticks(line[match.end() :])))
+        for token in TOKEN.findall(line):
+            if token not in explicit and _reads_as_test_name(token):
                 yield number, token
 
 
@@ -189,6 +227,21 @@ def resolve(token: str, index: Index) -> str | None:
     return f"`{token}` is not defined anywhere in the repository"
 
 
+def resolve_implicit(token: str, index: Index) -> str | None:
+    """Return an error message when an implicitly cited test name does not resolve, or None.
+
+    A name defined as a test passes as a citation does. A name that is some other identifier
+    in the tree (a long field or helper) is left alone: the row may be describing code. Only a
+    name defined nowhere is reported, since that is what a deleted test leaves behind.
+    """
+    problem = resolve(token, index)
+    if problem is None:
+        return None
+    if token.split("::")[-1] in index.identifiers and "no module" not in problem:
+        return None
+    return problem.replace("is not defined anywhere in the repository", "reads as a test name and is defined nowhere in the repository")
+
+
 def check(root: Path = REPO_ROOT, doc: Path = DOC) -> list[str]:
     text = (root / doc).read_text(encoding="utf-8")
     cited = list(citations(text))
@@ -198,6 +251,10 @@ def check(root: Path = REPO_ROOT, doc: Path = DOC) -> list[str]:
     errors = []
     for number, token in cited:
         problem = resolve(token, index)
+        if problem:
+            errors.append(f"{doc.as_posix()}:{number}: {problem}")
+    for number, token in implicit_citations(text):
+        problem = resolve_implicit(token, index)
         if problem:
             errors.append(f"{doc.as_posix()}:{number}: {problem}")
     return errors
