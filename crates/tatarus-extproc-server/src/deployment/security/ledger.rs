@@ -466,15 +466,21 @@ mod tests {
             Err(SecurityAdapterError::Refused(_))
         ));
         // The account is named by what it is and not by its number: the
-        // number of an account does not belong in a log.
-        let account = if policy.uid == 0 { "root" } else { "nobody" };
-        assert!(
-            std::env::var_os("CI").is_none(),
-            "the receipt ledger tests need an ordinary account: {account} is refused as a peer"
-        );
-        eprintln!(
-            "skipped: the receipt ledger refuses {account} as a peer, so the exchange needs an ordinary account"
-        );
+        // number of an account does not belong in a log. Each message is a
+        // fixed literal, so nothing read from the process reaches the output.
+        let (failure, skipped) = if policy.uid == 0 {
+            (
+                "the receipt ledger tests need an ordinary account: root is refused as a peer",
+                "skipped: the receipt ledger refuses root as a peer, so the exchange needs an ordinary account",
+            )
+        } else {
+            (
+                "the receipt ledger tests need an ordinary account: nobody is refused as a peer",
+                "skipped: the receipt ledger refuses nobody as a peer, so the exchange needs an ordinary account",
+            )
+        };
+        assert!(std::env::var_os("CI").is_none(), "{failure}");
+        eprintln!("{skipped}");
         None
     }
 
