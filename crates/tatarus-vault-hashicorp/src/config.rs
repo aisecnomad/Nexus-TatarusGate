@@ -267,7 +267,7 @@ pub(crate) fn validate(config: &HashiCorpConfig) -> Result<(LoginRequest, Table)
             Duration::from_secs(1),
         )
         .map_err(|source| ConfigError::Credential { index, source })?;
-        let share_key = canonical_role_key(&spec.vault_path);
+        let share_key = canonical_role_key(&spec.engine, &spec.vault_path);
         match tenant_of_path.entry(share_key) {
             Entry::Occupied(tenant) if *tenant.get() != spec.tenant_id.as_str() => {
                 return Err(ConfigError::SharedPath { index });
@@ -341,7 +341,13 @@ enum PathKey<'a> {
 /// Normalizes `<mount>/creds/<role>` and `<mount>/sts/<role>` to a single key
 /// for cross-tenant collision detection so Vault role aliases cannot be split
 /// across two tenants, without colliding with any literal Vault path segment.
-fn canonical_role_key(vault_path: &str) -> PathKey<'_> {
+///
+/// Only the `aws` and `database` engines serve those aliases. A key-value path
+/// whose second-to-last segment happens to be `creds` or `sts` stays exact.
+fn canonical_role_key<'a>(engine: &str, vault_path: &'a str) -> PathKey<'a> {
+    if !engine.eq_ignore_ascii_case("aws") && !engine.eq_ignore_ascii_case("database") {
+        return PathKey::Exact(vault_path);
+    }
     let mut parts = vault_path.rsplitn(3, '/');
     let (Some(role), Some(verb), Some(mount)) = (parts.next(), parts.next(), parts.next()) else {
         return PathKey::Exact(vault_path);
@@ -444,24 +450,32 @@ mod tests {
     fn canonical_role_key_maps_creds_and_sts_aliases_together() {
         use super::canonical_role_key;
         assert_eq!(
-            canonical_role_key("aws/creds/deploy"),
-            canonical_role_key("aws/sts/deploy")
+            canonical_role_key("aws", "aws/creds/deploy"),
+            canonical_role_key("aws", "aws/sts/deploy")
         );
         assert_eq!(
-            canonical_role_key("team/aws/creds/deploy"),
-            canonical_role_key("team/aws/sts/deploy")
+            canonical_role_key("database", "team/aws/creds/deploy"),
+            canonical_role_key("database", "team/aws/sts/deploy")
         );
         assert_ne!(
-            canonical_role_key("aws/creds/deploy"),
-            canonical_role_key("aws/creds/other")
+            canonical_role_key("aws", "aws/creds/deploy"),
+            canonical_role_key("aws", "aws/creds/other")
         );
         assert_ne!(
-            canonical_role_key("aws/creds/deploy"),
-            canonical_role_key("aws/creds-or-sts/deploy")
+            canonical_role_key("aws", "aws/creds/deploy"),
+            canonical_role_key("aws", "aws/creds-or-sts/deploy")
         );
         assert_eq!(
-            canonical_role_key("kv/data/app"),
+            canonical_role_key("kv", "kv/data/app"),
             PathKey::Exact("kv/data/app")
+        );
+        assert_eq!(
+            canonical_role_key("kv", "kv/creds/foo"),
+            PathKey::Exact("kv/creds/foo")
+        );
+        assert_ne!(
+            canonical_role_key("kv", "kv/creds/foo"),
+            canonical_role_key("kv", "kv/sts/foo")
         );
     }
 }
