@@ -1768,9 +1768,9 @@ func TestStrictJSONAlignsWithV9CanonicalProfile(t *testing.T) {
 	}
 }
 
-// Test-only constructors for unit tests that exercise reconciliation state
-// transitions without constructing full DSSE envelopes. Production constructors
-// always require signed snapshots.
+// Package-test-only constructors for unit tests that exercise reconciliation
+// state transitions without constructing full DSSE envelopes. No unsigned mode
+// exists outside package tests.
 func newUnsignedTestReconciler(rolloutWindow time.Duration) *ControlPlaneReconciler {
 	return newUnsignedTestReconcilerWithClock(rolloutWindow, time.Now)
 }
@@ -1783,15 +1783,27 @@ func newUnsignedTestReconcilerWithClock(rolloutWindow time.Duration, clock func(
 
 func TestNewControlPlaneReconcilerFailsClosedByDefault(t *testing.T) {
 	rec := NewControlPlaneReconciler(30 * time.Second)
+	digest := strings.Repeat("a", 64)
 	err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
-		PayloadDigestHex:      strings.Repeat("a", 64),
+		PayloadDigestHex:      digest,
 		VerifiedReviewerCount: 2,
 		Backends:              []string{"payments"},
 		BackendNamespaces:     map[string]string{"payments": "billing"},
 	})
-	if !errors.Is(err, ErrInsufficientReviewers) {
-		t.Fatalf("expected unconfigured NewControlPlaneReconciler to fail closed with ErrInsufficientReviewers, got %v", err)
+	if !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected unconfigured NewControlPlaneReconciler snapshot to fail with ErrInvalidTransition, got %v", err)
+	}
+	// Restoring a checkpoint before trust roots are pinned must also fail
+	// without advancing registryVersion and locking out ConfigureRegistryTrust.
+	cp := RegistryCheckpoint{
+		Version:           5,
+		DigestHex:         digest,
+		Backends:          []string{"payments"},
+		BackendNamespaces: map[string]string{"payments": "billing"},
+	}
+	if err := rec.RestoreRegistryCheckpoint(cp); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected unconfigured RestoreRegistryCheckpoint to fail with ErrInvalidTransition, got %v", err)
 	}
 	pub1, _ := deterministicEd25519Key(t, 0x71)
 	pub2, _ := deterministicEd25519Key(t, 0x72)
@@ -1805,18 +1817,42 @@ func TestNewControlPlaneReconcilerFailsClosedByDefault(t *testing.T) {
 	if err := rec.ConfigureRegistryTrust(reviewers); !errors.Is(err, ErrInvalidTransition) {
 		t.Fatalf("expected second ConfigureRegistryTrust to fail with ErrInvalidTransition, got %v", err)
 	}
-}
-
-func TestZeroValueControlPlaneReconcilerFailsClosed(t *testing.T) {
-	var rec ControlPlaneReconciler
-	err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
-		Version:               1,
-		PayloadDigestHex:      strings.Repeat("a", 64),
+	if err := rec.RestoreRegistryCheckpoint(cp); err != nil {
+		t.Fatalf("expected RestoreRegistryCheckpoint to succeed after trust roots are pinned: %v", err)
+	}
+	err = rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:               6,
+		ParentDigestHex:       digest,
+		PayloadDigestHex:      strings.Repeat("b", 64),
 		VerifiedReviewerCount: 2,
 		Backends:              []string{"payments"},
 		BackendNamespaces:     map[string]string{"payments": "billing"},
 	})
-	if !errors.Is(err, ErrInsufficientReviewers) {
-		t.Fatalf("expected zero-value reconciler to fail closed with ErrInsufficientReviewers, got %v", err)
+	if !errors.Is(err, ErrInsufficientReviewers) && !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected unsigned snapshot after checkpoint restore to be refused, got %v", err)
+	}
+}
+
+func TestZeroValueControlPlaneReconcilerFailsClosed(t *testing.T) {
+	var rec ControlPlaneReconciler
+	digest := strings.Repeat("a", 64)
+	err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:               1,
+		PayloadDigestHex:      digest,
+		VerifiedReviewerCount: 2,
+		Backends:              []string{"payments"},
+		BackendNamespaces:     map[string]string{"payments": "billing"},
+	})
+	if !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected zero-value reconciler to fail closed with ErrInvalidTransition, got %v", err)
+	}
+	cp := RegistryCheckpoint{
+		Version:           1,
+		DigestHex:         digest,
+		Backends:          []string{"payments"},
+		BackendNamespaces: map[string]string{"payments": "billing"},
+	}
+	if err := rec.RestoreRegistryCheckpoint(cp); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected zero-value reconciler checkpoint restore to fail with ErrInvalidTransition, got %v", err)
 	}
 }

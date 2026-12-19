@@ -431,6 +431,9 @@ func (r *ControlPlaneReconciler) RestoreRegistryCheckpoint(cp RegistryCheckpoint
 	if r.discovery != nil {
 		return fmt.Errorf("%w: discovery checkpoint must be pinned at construction", ErrInvalidTransition)
 	}
+	if !r.allowUnsignedSnapshots && len(r.trustedReviewers) == 0 {
+		return fmt.Errorf("%w: registry trust roots are not pinned", ErrInvalidTransition)
+	}
 	if r.registryVersion > 0 {
 		return fmt.Errorf("%w: cannot restore checkpoint after snapshots have been applied", ErrInvalidTransition)
 	}
@@ -570,6 +573,9 @@ func (r *ControlPlaneReconciler) ApplyRegistrySnapshot(snap RegistrySnapshot) er
 	defer r.mu.Unlock()
 
 	var material registryMaterial
+	if !r.allowUnsignedSnapshots && len(r.trustedReviewers) == 0 {
+		return fmt.Errorf("%w: registry trust roots are not pinned", ErrInvalidTransition)
+	}
 	if !r.allowUnsignedSnapshots || len(snap.DSSEEnvelopeJSON) > 0 {
 		verifiedCount, err := verifyRegistrySnapshotDSSE(&snap, r.trustedReviewers, &material)
 		if err != nil {
