@@ -232,13 +232,17 @@ type XdsClusterSnapshot struct {
 // Quarantine, version/digest chain, and rejected policy version sets are held
 // in process memory; callers requiring continuity across restarts should persist
 // ExportRegistryCheckpoint() and restore it with RestoreRegistryCheckpoint().
+//
+// allowUnsignedSnapshots is false in the zero value and in every production
+// constructor, so an unconfigured reconciler fails closed; only same-package
+// tests may set it (see newUnsignedTestReconciler).
 type ControlPlaneReconciler struct {
 	mu sync.RWMutex
 
 	registryVersion        uint64
 	registryDigest         string
 	prevRegistryDigest     string
-	requireSignedSnapshots bool
+	allowUnsignedSnapshots bool
 	trustedReviewers       map[string]trustedReviewer
 	discovery              *discoveryGuard
 
@@ -280,7 +284,7 @@ func NewControlPlaneReconcilerWithClock(rolloutWindow time.Duration, clock func(
 		clock = time.Now
 	}
 	return &ControlPlaneReconciler{
-		requireSignedSnapshots:   true,
+		allowUnsignedSnapshots:   false,
 		backends:                 make(map[string]BackendStatus),
 		quarantined:              make(map[string]bool),
 		allowedHostNamespaces:    make(map[string]map[string]bool),
@@ -379,7 +383,7 @@ func (r *ControlPlaneReconciler) ConfigureRegistryTrust(reviewers []RegistryRevi
 		return fmt.Errorf("%w: cannot enable signed Registry verification after unsigned snapshots were applied", ErrInvalidTransition)
 	}
 	r.trustedReviewers = pinned
-	r.requireSignedSnapshots = true
+	r.allowUnsignedSnapshots = false
 	return nil
 }
 
@@ -427,9 +431,6 @@ func (r *ControlPlaneReconciler) RestoreRegistryCheckpoint(cp RegistryCheckpoint
 	if r.discovery != nil {
 		return fmt.Errorf("%w: discovery checkpoint must be pinned at construction", ErrInvalidTransition)
 	}
-	if r.requireSignedSnapshots && len(r.trustedReviewers) == 0 {
-		return fmt.Errorf("%w: registry trust roots are not pinned", ErrInvalidTransition)
-	}
 	if r.registryVersion > 0 {
 		return fmt.Errorf("%w: cannot restore checkpoint after snapshots have been applied", ErrInvalidTransition)
 	}
@@ -441,7 +442,7 @@ func (r *ControlPlaneReconciler) RestoreRegistryCheckpoint(cp RegistryCheckpoint
 		if cp.DigestHex == "" {
 			return ErrRollbackRefused
 		}
-		if r.requireSignedSnapshots {
+		if !r.allowUnsignedSnapshots {
 			if !isCanonicalSHA256Hex(cp.DigestHex) {
 				return fmt.Errorf("%w: checkpoint digest must be canonical lowercase SHA-256 hex", ErrInvalidSnapshotSignature)
 			}
@@ -569,10 +570,7 @@ func (r *ControlPlaneReconciler) ApplyRegistrySnapshot(snap RegistrySnapshot) er
 	defer r.mu.Unlock()
 
 	var material registryMaterial
-	if r.requireSignedSnapshots && len(r.trustedReviewers) == 0 {
-		return fmt.Errorf("%w: registry trust roots are not pinned", ErrInvalidTransition)
-	}
-	if r.requireSignedSnapshots || len(snap.DSSEEnvelopeJSON) > 0 {
+	if !r.allowUnsignedSnapshots || len(snap.DSSEEnvelopeJSON) > 0 {
 		verifiedCount, err := verifyRegistrySnapshotDSSE(&snap, r.trustedReviewers, &material)
 		if err != nil {
 			return err
@@ -604,7 +602,7 @@ func (r *ControlPlaneReconciler) ApplyRegistrySnapshot(snap RegistrySnapshot) er
 		if snap.ParentDigestHex != "" {
 			return fmt.Errorf("%w: initial snapshot must have empty parent digest", ErrParentDigestMismatch)
 		}
-	} else if r.requireSignedSnapshots || snap.ParentDigestHex != "" {
+	} else if !r.allowUnsignedSnapshots || snap.ParentDigestHex != "" {
 		if subtle.ConstantTimeCompare([]byte(snap.ParentDigestHex), []byte(r.registryDigest)) != 1 {
 			return fmt.Errorf("%w: got %q, want %q", ErrParentDigestMismatch, snap.ParentDigestHex, r.registryDigest)
 		}
@@ -713,7 +711,7 @@ func (r *ControlPlaneReconciler) namespaceAllowedForBackendLocked(routeNS, backe
 	}
 	// In signed Registry mode every backend must carry an authenticated owner or
 	// explicit ReferenceGrant; unowned backends fail closed.
-	return !r.requireSignedSnapshots
+	return r.allowUnsignedSnapshots
 }
 
 // ReconcileRoute validates a RouteSpec against all Envoy fail-closed rules
