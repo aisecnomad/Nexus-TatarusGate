@@ -264,17 +264,23 @@ type ControlPlaneReconciler struct {
 
 // NewControlPlaneReconciler creates an initialized reconciler with no active
 // backends or routes (fail-closed empty state) using time.Now as its clock.
+// Signed Registry verification is required by default; callers must pin
+// reviewer trust roots via ConfigureRegistryTrust (or use
+// NewSignedControlPlaneReconciler) before any Registry snapshot is accepted.
 func NewControlPlaneReconciler(rolloutWindow time.Duration) *ControlPlaneReconciler {
 	return NewControlPlaneReconcilerWithClock(rolloutWindow, time.Now)
 }
 
-// NewControlPlaneReconcilerWithClock creates a reconciler with an explicit
-// clock for deterministic testing; a nil clock defaults to time.Now.
+// NewControlPlaneReconcilerWithClock creates a fail-closed reconciler with an
+// explicit clock for deterministic testing; a nil clock defaults to time.Now.
+// Signed Registry verification is required by default until trusted reviewer
+// keys are pinned with ConfigureRegistryTrust.
 func NewControlPlaneReconcilerWithClock(rolloutWindow time.Duration, clock func() time.Time) *ControlPlaneReconciler {
 	if clock == nil {
 		clock = time.Now
 	}
 	return &ControlPlaneReconciler{
+		requireSignedSnapshots:   true,
 		backends:                 make(map[string]BackendStatus),
 		quarantined:              make(map[string]bool),
 		allowedHostNamespaces:    make(map[string]map[string]bool),
@@ -366,7 +372,7 @@ func (r *ControlPlaneReconciler) ConfigureRegistryTrust(reviewers []RegistryRevi
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.requireSignedSnapshots {
+	if len(r.trustedReviewers) > 0 {
 		return fmt.Errorf("%w: registry trust roots are already pinned", ErrInvalidTransition)
 	}
 	if r.registryVersion > 0 {
@@ -1236,6 +1242,9 @@ func pathPrefixesOverlap(a, b string) bool {
 	return strings.HasPrefix(na, nb+"/") || strings.HasPrefix(nb, na+"/")
 }
 
+// Intentionally kept local rather than importing controller/internal/ed25519util:
+// tools/ci/check_go_differential.py forbids controller/pkg/** from importing
+// differential packages under controller/internal/**.
 var smallOrderEd25519Reconcile = [7][ed25519.PublicKeySize]byte{
 	{0x00},
 	{0x01},
