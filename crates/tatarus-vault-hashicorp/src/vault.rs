@@ -719,9 +719,13 @@ impl Link {
 /// A read keeps its token and both deadlines together across a refresh.
 #[derive(Clone)]
 struct Token {
-    /// Kept zeroized at rest; converted into a sensitive `HeaderValue` only
-    /// for the duration of an outbound request so HTTP/2 header compression
-    /// never indexes it and stale sessions zero their secret bytes on drop.
+    /// Zeroized at rest: this copy is wiped when the last session handle
+    /// drops. Each request builds a `HeaderValue` from it, marked sensitive
+    /// so HTTP/2 header compression never indexes it. That value is a
+    /// `Bytes` copy owned by the HTTP stack, which this crate cannot wipe,
+    /// so it can linger in freed memory until reused. Zeroization bounds
+    /// the long-lived copy; it does not promise the token never reaches
+    /// unzeroized memory.
     secret: Arc<Zeroizing<String>>,
     /// When Vault ends the token, counted from when the login was asked
     /// for: no later than the real end. `None` for a token with no expiry.
@@ -742,7 +746,9 @@ impl Session {
     /// `read_login` has already made sure of.
     fn new(login: Login, asked: Instant, now: Instant) -> Option<Self> {
         let Login { token, duration } = login;
-        // Validate header syntax without retaining a non-zeroized HeaderValue.
+        // Validate header syntax. The throwaway `HeaderValue` copies the
+        // token into memory this crate cannot wipe; it is dropped at once,
+        // and the same limit applies to the per-request copy in `Link::get`.
         let mut check = HeaderValue::from_str(token.as_str()).ok()?;
         check.set_sensitive(true);
         drop(check);

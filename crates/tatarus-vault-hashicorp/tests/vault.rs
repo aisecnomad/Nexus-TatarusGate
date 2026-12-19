@@ -1588,6 +1588,41 @@ fn a_configuration_is_checked_before_anything_starts() {
     let vault = start(vec![billing(), spec("billing/other", VAULT_PATH), globex]).unwrap();
     assert_eq!(vault.secrets(), 3);
 
+    // The AWS engine answers `creds/<role>` and `sts/<role>` from one role,
+    // so two tenants may not split the pair between them either. The same
+    // tenant may use both, and different roles never collide.
+    let aws = |tenant: &str, reference: &str, path: &str| tatarus_vault_hashicorp::SecretSpec {
+        tenant_id: tenant.to_owned(),
+        engine: "aws".to_owned(),
+        ..spec(reference, path)
+    };
+    for (first, second) in [
+        ("aws/creds/deploy", "aws/sts/deploy"),
+        ("aws/sts/deploy", "aws/creds/deploy"),
+        ("team/aws/creds/deploy", "team/aws/sts/deploy"),
+    ] {
+        assert_eq!(
+            refused(vec![
+                aws(TENANT, "aws/one", first),
+                aws("globex", "aws/two", second)
+            ]),
+            ConfigError::SharedPath { index: 1 },
+            "{first} vs {second}"
+        );
+    }
+    let same_tenant = start(vec![
+        aws(TENANT, "aws/one", "aws/creds/deploy"),
+        aws(TENANT, "aws/two", "aws/sts/deploy"),
+    ])
+    .unwrap();
+    assert_eq!(same_tenant.secrets(), 2);
+    let other_roles = start(vec![
+        aws(TENANT, "aws/one", "aws/creds/deploy"),
+        aws("globex", "aws/two", "aws/sts/audit"),
+    ])
+    .unwrap();
+    assert_eq!(other_roles.secrets(), 2);
+
     let start_with = |config| {
         HashiCorpVault::start(
             config,

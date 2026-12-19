@@ -124,12 +124,40 @@ class ManagedAdmission(unittest.TestCase):
         with self.assertRaises(ActivationError):
             self.prepare(self.evidence.report)
         self.sig = self.evidence.signature
+        self.refused_signature_variants()
         self.key = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
         with self.assertRaises(ActivationError):
             self.prepare(self.evidence.report)
         self.refused()
         self.assertEqual(len(self.scans), 1)
+
+    def refused_signature_variants(self):
+        """Pin the canonical-base64 rule: bytes that still verify must not be accepted."""
+        signed = json.loads(self.evidence.signature)["dsseEnvelope"]["signatures"][0]["sig"]
+        # The fixture signature is padded with "==", so its last character carries four
+        # unused bits. Setting one keeps the decoded bytes (and the signature) identical
+        # while the text is non-canonical. strict-padding decoders accept it; ours must not.
+        self.assertTrue(signed.endswith("=="), "fixture no longer has trailing slack")
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        last = alphabet.index(signed[-3])
+        self.assertEqual(last & 0x0F, 0, "fixture is not canonical")
+        loose = signed[:-3] + alphabet[last | 0x01] + "=="
+        self.assertNotEqual(loose, signed)
+        self.assertEqual(base64.b64decode(loose, validate=True),
+                         base64.b64decode(signed, validate=True))
+        for field, value in (("sig", loose), ("sig", None), ("sig", 7),
+                             ("payload", None), ("payload", 7), ("payload", [])):
+            obj = json.loads(self.evidence.signature)
+            envelope = obj["dsseEnvelope"]
+            if field == "sig":
+                envelope["signatures"][0]["sig"] = value
+            else:
+                envelope["payload"] = value
+            self.sig = json.dumps(obj).encode()
+            with self.assertRaises(ActivationError, msg=f"{field}={value!r}"):
+                self.prepare(self.evidence.report)
+        self.sig = self.evidence.signature
 
     def test_scan_errors_partial_reports_and_findings_cannot_produce_a_review(self):
         for field, value in [
