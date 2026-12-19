@@ -105,6 +105,15 @@ independent review or the 30-day revocation series.
 
 ## Run the downloaded candidate in a disposable cluster
 
+> **Not runnable at this revision.** The runner in this section installs the
+> per-service chart that was folded into
+> [`deploy/helm/tatarusgate`](../../deploy/helm/tatarusgate/README.md). It was not
+> ported to the consolidated chart and stops at start-up without creating
+> anything ([known limit DOC-6](../kernel/known-limits.md#library-claims-that-are-not-a-live-control-tg-aud-077)).
+> The rehearsal that Verified CI runs against the consolidated chart is the
+> [commissioned `kind` exercise](../../deploy/rehearsal/commission/README.md).
+> The procedure below is kept as the record of how the per-service rehearsal ran.
+
 Use a dedicated Linux amd64 runner with a **local rootful Docker daemon**,
 Python 3.12 with `venv`, Bash, curl, Git, the GitHub CLI and the native build
 prerequisites for the repository's Rust 1.100.0 toolchain. The fixture and

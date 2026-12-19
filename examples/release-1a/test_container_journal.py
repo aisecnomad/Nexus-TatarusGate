@@ -12,6 +12,31 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
+class RunnerWithoutItsChart(unittest.TestCase):
+    """Known limit DOC-6: the chart this runner renders was folded into
+    deploy/helm/tatarusgate. The runner stops before it touches Docker."""
+
+    def test_a_missing_chart_stops_the_run_before_anything_is_created(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = module.ROOT
+            module.ROOT = root
+            try:
+                with self.assertRaises(SystemExit) as stopped:
+                    module.require_per_service_chart(root / "charts/tatarusgate")
+            finally:
+                module.ROOT = original
+        self.assertIn("Nothing was created", str(stopped.exception))
+        self.assertIn("DOC-6", str(stopped.exception))
+
+    def test_the_guard_and_the_tree_agree(self):
+        if (module.PER_SERVICE_CHART / "Chart.yaml").is_file():
+            module.require_per_service_chart()
+        else:
+            with self.assertRaises(SystemExit):
+                module.require_per_service_chart()
+
+
 class JournalSnapshotTests(unittest.TestCase):
     def test_only_the_current_generation_defines_the_backlog(self):
         data = (b"0000000002-00000000000000000001.log 160\n"
