@@ -133,21 +133,17 @@ pub(super) async fn start(
         backend = cluster("records", backend, "egress", &connector())
     );
     fs::write(dir.join("envoy.yaml"), config).unwrap();
-    let mut child = Envoy(
-        Command::new(executable)
-            .current_dir(dir)
-            .args([
-                "-c",
-                "envoy.yaml",
-                "--disable-hot-restart",
-                "--concurrency",
-                "1",
-                "--log-level",
-                "warning",
-            ])
-            .spawn()
-            .unwrap(),
-    );
+    let mut command = Command::new(executable);
+    command.current_dir(dir).args([
+        "-c",
+        "envoy.yaml",
+        "--disable-hot-restart",
+        "--concurrency",
+        "1",
+        "--log-level",
+        "warning",
+    ]);
+    let mut child = Envoy(spawn_written(&mut command).await);
     let port = listener_port(&mut child.0, dir).await;
     listener_tls_ready(&mut child.0, port, workload).await;
     (
@@ -157,6 +153,27 @@ pub(super) async fn start(
             expected: ExpectedServer::Exact(common::envoy::envoy()),
         },
     )
+}
+
+/// Starts the copy of Envoy that this test has just written.
+///
+/// A child that another test starts while the copy is open for writing
+/// inherits the write descriptor and keeps it until that child execs. Until
+/// then Linux refuses to run the file (`ETXTBSY`). Retry only that refusal,
+/// for a bounded time. Every other error is final.
+async fn spawn_written(command: &mut Command) -> Child {
+    tokio::time::timeout(GENEROUS, async {
+        loop {
+            match command.spawn() {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => return result.unwrap(),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the copy of Envoy is still open for writing"))
 }
 
 // Let the child bind port zero. Ask that process for the actual address only
@@ -524,7 +541,7 @@ async fn run_read_pilot(pilot: Pilot) {
         stop.send(()).unwrap();
         task.await.unwrap();
         tokens.stop().await;
-        assert!(store.stop().await.reopen().journal().is_empty());
+        assert!(store.stop().await.reopen().await.journal().is_empty());
         world.replicas.verify_recovery(2).await;
         return;
     }
@@ -545,7 +562,7 @@ async fn run_read_pilot(pilot: Pilot) {
         stop.send(()).unwrap();
         task.await.unwrap();
         tokens.stop().await;
-        assert!(store.stop().await.reopen().journal().is_empty());
+        assert!(store.stop().await.reopen().await.journal().is_empty());
         world.replicas.verify_recovery(2).await;
         timing::write_report(&report);
         return;
@@ -557,7 +574,7 @@ async fn run_read_pilot(pilot: Pilot) {
         stop.send(()).unwrap();
         task.await.unwrap();
         tokens.stop().await;
-        assert!(store.stop().await.reopen().journal().is_empty());
+        assert!(store.stop().await.reopen().await.journal().is_empty());
         world.replicas.verify_recovery(2).await;
         // The retained log has one result per complete trial and the final test status.
         #[allow(clippy::print_stdout)]
@@ -603,7 +620,7 @@ async fn run_read_pilot(pilot: Pilot) {
         stop.send(()).unwrap();
         task.await.unwrap();
         tokens.stop().await;
-        assert!(store.stop().await.reopen().journal().is_empty());
+        assert!(store.stop().await.reopen().await.journal().is_empty());
         // The task hold preceded the first append. Reopen every disk to
         // verify there is no partial record of a dispatch.
         for replica in world.replicas.recovered().await {
@@ -714,7 +731,7 @@ async fn run_read_pilot(pilot: Pilot) {
     harness.stop().await;
     stop.send(()).unwrap();
     task.await.unwrap();
-    assert!(store.stop().await.reopen().journal().is_empty());
+    assert!(store.stop().await.reopen().await.journal().is_empty());
     world.replicas.verify_recovery(2).await;
 }
 
