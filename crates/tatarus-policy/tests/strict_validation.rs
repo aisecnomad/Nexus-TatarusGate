@@ -13,7 +13,8 @@ use common::{
 use serde_json::json;
 use tatarus_core::EnforcementMode;
 use tatarus_policy::{
-    BundleOwner, DecisionInput, DenialDetail, FindingKind, TeamPolicy, evaluate, lint,
+    BASE_SCHEMA, BundleOwner, DecisionInput, DenialDetail, FindingKind, PlatformFloor,
+    PolicySchema, PolicyStore, Severity, TeamPolicy, evaluate, lint,
 };
 
 /// Whether the team bundle is refused for failing open on a missing value.
@@ -299,4 +300,280 @@ fn a_negation_loads_over_the_guard_that_stops_a_missing_argument_and_not_over_th
     assert!(loads(&negated_closed));
     let joined = forbid_when(&format!("({}) && !context.boundary", guard("true")));
     assert!(loads(&joined));
+}
+
+// ---- Whole records that hold an optional attribute ------------------------------
+
+/// The base schema with these declarations of `input`, and a zone for each
+/// name in `zones`.
+fn schema_with(input: &str, zones: &[&str]) -> PolicySchema {
+    let zones: Vec<String> = zones.iter().map(|name| format!("{name}?: Long")).collect();
+    PolicySchema::parse(
+        &BASE_SCHEMA
+            .replace("input: {},", &format!("input: {{ {input} }},"))
+            .replace(
+                "arg_zones: {},",
+                &format!("arg_zones: {{ {} }},", zones.join(", ")),
+            ),
+    )
+    .unwrap()
+}
+
+/// Two accounts, each with a currency that a request may leave out.
+fn transfer_schema() -> PolicySchema {
+    schema_with(
+        "from?: { account: String, currency?: String }, \
+         to?: { account: String, currency?: String }",
+        &["from", "to"],
+    )
+}
+
+/// The values that the loader reports as used whole, for a team bundle of
+/// these policies. Any other error fails the test: a rule that strict
+/// validation refuses says nothing about this check.
+fn used_whole(schema: &PolicySchema, policies: &str) -> Vec<String> {
+    lint(
+        &BundleOwner::Team(namespace("finance")),
+        &source(schema, policies, 2),
+    )
+    .into_iter()
+    .filter(|finding| finding.severity() == Severity::Error)
+    .map(|finding| {
+        let FindingKind::WholeValueWithOptionalAttribute(path) = finding.kind else {
+            panic!("another error: {}\n{policies}", finding.kind);
+        };
+        path
+    })
+    .collect()
+}
+
+#[test]
+fn a_forbid_that_compares_records_cannot_be_dodged_by_leaving_out_an_optional_member() {
+    // Found by review. Records are equal when their attributes are, so this
+    // rule read which optional attributes the two accounts carry without a
+    // `has` test of either. It loaded, it denied a transfer from an account
+    // to itself, and it allowed the same transfer with the currency left out
+    // of one side, which a backend that defaults the currency treats as the
+    // same transfer.
+    let schema = transfer_schema();
+    let both = ["context.input.from", "context.input.to"];
+    for when in [
+        "if context.input has from && context.input has to
+         then context.input.from == context.input.to else true",
+        "if context.input has from && context.input has to
+         then !(context.input.from != context.input.to) else true",
+    ] {
+        assert_eq!(used_whole(&schema, &forbid_when(when)), both, "{when}");
+    }
+
+    // The same rule over the attributes loads and stops both requests.
+    let by_attribute = forbid_when(
+        "if context.input has from && context.input has to
+         then context.input.from.account == context.input.to.account else true",
+    );
+    assert_eq!(used_whole(&schema, &by_attribute), Vec::<String>::new());
+    let floor = PlatformFloor::load(&source(&schema, "", 1)).unwrap();
+    let policies = format!("{PERMIT_REFUNDS}{by_attribute}");
+    let team = TeamPolicy::load(namespace("finance"), &source(&schema, &policies, 2)).unwrap();
+    let store = PolicyStore::new(common::trust_domain(), floor, vec![team]).unwrap();
+    let gateway = EnforcementMode::Gateway;
+    for arguments in [
+        json!({ "from": { "account": "A", "currency": "USD" },
+                "to": { "account": "A", "currency": "USD" } }),
+        // The currency left out of one side: what the refused form let pass.
+        json!({ "from": { "account": "A", "currency": "USD" }, "to": { "account": "A" } }),
+        json!({ "from": { "account": "A" }, "to": { "account": "A" } }),
+    ] {
+        let denial = expect_deny(evaluate(&store, &call(arguments.clone(), gateway)));
+        assert_eq!(denial.detail(), &DenialDetail::Forbidden, "{arguments}");
+    }
+    expect_allow(evaluate(
+        &store,
+        &call(
+            json!({ "from": { "account": "A" }, "to": { "account": "B" } }),
+            gateway,
+        ),
+    ));
+}
+
+#[test]
+fn a_whole_record_with_an_optional_member_is_refused_in_every_rule_and_every_position() {
+    let schema = transfer_schema();
+    let both = ["context.input.from", "context.input.to"];
+    let guarded = |then: &str, otherwise: &str| {
+        format!("if context.input has from && context.input has to then {then} else {otherwise}")
+    };
+    let equal = "context.input.from == context.input.to";
+    let differ = "context.input.from != context.input.to";
+
+    // An approval rule, which is a forbid until it is approved.
+    let hold = format!(
+        r#"@id("x")
+           @effect("require_approval")
+           @approvers("self")
+           forbid (principal, action == Tatarus::Action::"tools/call", resource)
+           when {{ {} }}
+           unless {{ context.approved_rules.contains("finance::x") }};"#,
+        guarded(equal, "true")
+    );
+    assert_eq!(used_whole(&schema, &hold), both);
+
+    // A permit that the comparison limits. Leaving the currency out of one
+    // side makes the two differ, so the first permit would start to match and
+    // the second would lose the clause that holds it back.
+    let permit = |conditions: &str| {
+        format!(
+            r#"@id("x")
+               permit (principal, action == Tatarus::Action::"tools/call", resource)
+               when {{ resource.name == "issue_refund" }} {conditions};"#
+        )
+    };
+    for conditions in [
+        format!("when {{ {} }}", guarded(differ, "false")),
+        format!("unless {{ {} }}", guarded(equal, "true")),
+    ] {
+        assert_eq!(
+            used_whole(&schema, &permit(&conditions)),
+            both,
+            "{conditions}"
+        );
+    }
+
+    // Inside another value, and behind an operator that picks one of the two.
+    for when in [
+        guarded("[context.input.from].contains(context.input.to)", "true"),
+        guarded(
+            "{ a: context.input.from } == { a: context.input.to }",
+            "true",
+        ),
+        guarded(
+            "(if context.boundary then context.input.from else context.input.to) == \
+             context.input.to",
+            "true",
+        ),
+    ] {
+        assert_eq!(used_whole(&schema, &forbid_when(&when)), both, "{when}");
+    }
+
+    // The argument record itself has optional attributes.
+    assert_eq!(
+        used_whole(&schema, &forbid_when("context.input == context.input")),
+        ["context.input"]
+    );
+    assert_eq!(
+        used_whole(
+            &schema,
+            &forbid_when("context.arg_zones == context.arg_zones")
+        ),
+        ["context.arg_zones"]
+    );
+}
+
+#[test]
+fn a_whole_record_with_an_optional_member_is_refused_without_any_has_test() {
+    // Both accounts are required, so nothing needs a guard and the rule holds
+    // no `has` test at all. The currency can still be left out.
+    let schema = schema_with(
+        "from: { account: String, currency?: String }, \
+         to: { account: String, currency?: String }",
+        &["from", "to"],
+    );
+    assert_eq!(
+        used_whole(
+            &schema,
+            &forbid_when("context.input.from == context.input.to")
+        ),
+        ["context.input.from", "context.input.to"]
+    );
+}
+
+#[test]
+fn a_set_test_with_records_that_have_an_optional_member_is_refused() {
+    // The optional attribute is two levels down: in a record in a set, and in
+    // a record in a record.
+    let schema = schema_with(
+        "items: Set<{ sku: String, qty?: Long }>, \
+         item: { sku: String, qty?: Long }, \
+         others: Set<{ sku: String, qty?: Long }>, \
+         order: { id: String, line: { sku: String, qty?: Long } }, \
+         last: { id: String, line: { sku: String, qty?: Long } }",
+        &["items", "item", "others", "order", "last"],
+    );
+    for (when, paths) in [
+        (
+            "context.input.items.contains(context.input.item)",
+            vec!["context.input.item", "context.input.items"],
+        ),
+        (
+            "context.input.items.containsAll(context.input.others)",
+            vec!["context.input.items", "context.input.others"],
+        ),
+        (
+            "context.input.items.containsAny(context.input.others)",
+            vec!["context.input.items", "context.input.others"],
+        ),
+        (
+            "context.input.items == context.input.others",
+            vec!["context.input.items", "context.input.others"],
+        ),
+        (
+            "context.input.order == context.input.last",
+            vec!["context.input.last", "context.input.order"],
+        ),
+        (
+            "context.input.order.line == context.input.item",
+            vec!["context.input.item", "context.input.order.line"],
+        ),
+    ] {
+        assert_eq!(used_whole(&schema, &forbid_when(when)), paths, "{when}");
+    }
+}
+
+#[test]
+fn what_reads_no_optional_member_of_a_record_loads() {
+    let schema = schema_with(
+        "from?: { account: String, currency?: String }, \
+         to?: { account: String, currency?: String }, \
+         payer: { account: String, bank: String }, \
+         payee: { account: String, bank: String }, \
+         tags: Set<String>, \
+         items: Set<{ sku: String, qty?: Long }>",
+        &["from", "to", "payer", "payee", "tags", "items"],
+    );
+    for when in [
+        // An attribute read and a `has` test read one attribute, not the value.
+        "if context.input has from then context.input.from.account == \"A\" else true",
+        "if context.input has from
+         then (if context.input.from has currency
+               then context.input.from.currency == \"USD\" else true)
+         else true",
+        "if context.input has from.currency
+         then context.input.from.currency == \"USD\" else true",
+        // Records in which nothing can be left out.
+        "context.input.payer == context.input.payee",
+        "context.input.payer != context.input.payee",
+        "[context.input.payer].contains(context.input.payee)",
+        // A set of values that are not records.
+        "context.input.tags.contains(\"urgent\")",
+        "context.input.tags == context.input.tags",
+        // Whether a set is empty reads no attribute of its elements.
+        "context.input.items.isEmpty()",
+        // Entities are equal when their identifiers are.
+        "principal == principal",
+    ] {
+        let rule = forbid_when(when);
+        assert_eq!(used_whole(&schema, &rule), Vec::<String>::new(), "{when}");
+        assert!(
+            TeamPolicy::load(namespace("finance"), &source(&schema, &rule, 2)).is_ok(),
+            "{when}"
+        );
+    }
+}
+
+#[test]
+fn the_message_names_the_value_and_what_to_write_instead() {
+    let message =
+        FindingKind::WholeValueWithOptionalAttribute("context.input.from".to_owned()).to_string();
+    assert!(message.contains("`context.input.from`"), "{message}");
+    assert!(message.contains("compare its attributes"), "{message}");
 }

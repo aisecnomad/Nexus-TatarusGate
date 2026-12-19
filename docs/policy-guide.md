@@ -101,6 +101,7 @@ when {
 | `if context.input has x then <cond> else <other>` or `!(if … else true)` | `when` | **Refused** | Fails open when `x` is omitted and `<other>` is false |
 | `!(context.input has x) \|\| <cond>` or `(has x && <cond>) \|\| !(has x)` | `when` | **Refused** | Validator rejects unguarded branch / loader avoids solver dependence |
 | `has` on an undeclared attribute (e.g., typo `context.input.amuont_usd`) | Any | **Refused** | Prevents silent always-false `has` traps; fix spelling or add to schema |
+| `context.input.a == context.input.b` (also `!=`, `contains`, `containsAll`, `containsAny`) where `a` or `b` is a record declared with an optional member, or holds one | Any, in every rule (`permit` included) | **Refused** | Records are equal when their attributes are, so omitting an optional member changes the comparison without a `has` test; compare attributes instead (`context.input.a.account == context.input.b.account`) |
 
 For `permit` rules, invert the rule so a missing value never grants: `when { if context.input has x then <allowed> else false }`.
 
