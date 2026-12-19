@@ -1,5 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tatarusgate.example/schemas/task-grant.json",
   "title": "TatarusGate task grant",
   "description": "Wire JSON for a task grant (ADR 0030), aligned with crates/tatarus-core/src/grant.rs::TaskGrant. A task grant is the signed authority that allows a workload to call tools with bounded arguments on behalf of an authenticated subject.",
   "type": "object",

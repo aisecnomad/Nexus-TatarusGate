@@ -3,7 +3,7 @@
 All notable changes to Nexus TatarusGate are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-This project uses calendar-based pre-release identifiers (e.g. `1a`, `1b`)
+This project uses milestone pre-release identifiers (e.g. `1a`, `1b`)
 until the first stable release.
 
 ## [Unreleased]

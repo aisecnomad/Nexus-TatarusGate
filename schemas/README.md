@@ -19,7 +19,7 @@
 - Timestamps are integers in milliseconds since the Unix epoch (`UnixMillis`).
 - Digests are lowercase hex-encoded SHA-256 (`^[0-9a-f]{64}$`).
 - SPIFFE IDs match `^spiffe://[^/]+/.+`.
-- Optional fields are omitted rather than serialized as `null`, matching the Rust `#[serde(skip_serializing_if = "Option::is_none")]` convention.
+- Optional fields follow the target Rust type's `serde` representation: fields annotated with `#[serde(skip_serializing_if = "Option::is_none")]` (such as `delegation-token` and `refusal`) are omitted when unset, whereas plain `Option<T>` fields (`agent-manifest`) serialize as `null` and accept absent or `null` when read.
 
 ## Validation
 

@@ -1,5 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tatarusgate.example/schemas/gateway-request.json",
   "title": "TatarusGate gateway request",
   "description": "Wire JSON for a gateway request from an SDK client, aligned with crates/tatarus-sdk/src/request.rs::GatewayRequest. The request identifies the tool and the calling agent.",
   "type": "object",

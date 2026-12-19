@@ -54,9 +54,10 @@ representative at an online or offline event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behaviour may be
-reported to the community leaders responsible for enforcement via
+reported privately to the project maintainer using the security-advisory
+private reporting form at
 [GitHub Private Vulnerability Reporting](https://github.com/aisecnomad/Nexus-TatarusGate/security/advisories/new)
-or by opening a confidential issue.
+(label the submission "Code of Conduct") rather than a public issue.
 
 All complaints will be reviewed and investigated promptly and fairly.
 

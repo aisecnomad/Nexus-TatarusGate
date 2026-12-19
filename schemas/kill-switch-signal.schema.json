@@ -1,5 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tatarusgate.example/schemas/kill-switch-signal.json",
   "title": "TatarusGate kill-switch signal",
   "description": "Wire JSON for an out-of-band kill-switch state transition, aligned with crates/tatarus-core/src/kill_switch.rs::KillSwitchSignal. A signed signal arrives over a channel that does not traverse the gateway, so any component with the verification key can check it independently.",
   "type": "object",

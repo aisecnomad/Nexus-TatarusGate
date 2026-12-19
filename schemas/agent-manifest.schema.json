@@ -1,5 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tatarusgate.example/schemas/agent-manifest.json",
   "title": "TatarusGate agent manifest",
   "description": "Wire JSON for a parsed AgentBOM manifest, aligned with crates/tatarus-agentbom/src/manifest.rs::AgentManifest. The manifest separates facts (checked against evidence) from requests (need a signed grant). Every request reaches configuration only through a signed grant. serde writes an unset optional member as null, and reading accepts it absent or null.",
   "type": "object",

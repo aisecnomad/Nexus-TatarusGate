@@ -51,7 +51,6 @@
 //!
 //! ```
 //! use tatarus_crypto::digest;
-//! use tatarus_core::Sha256Digest;
 //!
 //! let d = digest::sha256(b"hello world");
 //! assert_eq!(
