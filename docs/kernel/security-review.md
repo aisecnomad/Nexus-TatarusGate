@@ -249,11 +249,11 @@ reason = "brings its own TLS, proxy and redirect behaviour; use tatarus-net"
   `\u` escape, and refuses any `crit`, because this module understands no
   extension (RFC 7515 section 4.1.11). `verify_compact` is unchanged, so no
   other branch breaks.
-- Structural fix (done since): `verify_compact` is `pub(crate)`. Only
-  `verify_compact_pinned` is exported, so no caller outside the crate can pick
-  the function that skips the header check. The module documentation said
-  until 2026-12-19 that the pinned function "does not read the header at
-  all", the opposite of what it does; corrected in the second review below.
+- Structural fix, not done: make `verify_compact` crate-private once its
+  callers have moved. `tatarus-token` on `zealous-bardeen`'s branch calls it
+  and makes its own check (`AlgNotPinned`, `AlgRefused`), so removing it now
+  would break that branch. Residual risk until then: a caller that picks the
+  unpinned function gets the gap back.
 - Verify: `cargo test -p tatarus-crypto --lib jws`; the seven tests are listed
   under `DEL-012` in `docs/traceability/evidence.md`.
 - Maps to: CWE-347; RFC 8725 section 3.1.
@@ -281,7 +281,7 @@ that adds this section. Nothing Critical, High or Medium was found.
 | R2-6 | Low | `tatarus_net::client` | The HTTP client left the response-head limits at `hyper`'s defaults, while the server sets its request-head limits explicitly. | Fixed: `MAX_RESPONSE_HEADER_BYTES` (32 KiB) and 100 headers, set on both HTTP/1.1 and HTTP/2 connections. Read; the loopback suite passes. |
 | R2-7 | Info | `tatarus_net::uds::create_staging` | The staging directory a socket is created in had a predictable name (pid and attempt), so another user of the directory could pre-create all sixteen and stop a bind. Denial only: creation of an existing name failed closed. | Fixed: six random bytes in the name. Pinned by `pre_created_staging_names_do_not_stop_a_bind`. Verified. |
 | R2-8 | Info | `tatarus_token::signed::HeaderIn` | The token header was read with a derived `Deserialize`, which also accepts a positional array; the JWS layer refused it first, so the profile leaned on another layer. | Fixed: the header is read from an object only, with nothing after it. Pinned by `an_array_header_is_refused_by_this_profile_not_only_by_the_jws_layer`. Verified. |
-| R2-9 | Info | `tatarus_crypto::jws` | The module documentation said `verify_compact_pinned` does not read the header; it does, and the sentence invited a caller to add a check of its own. | Fixed: documentation. Read. |
+| R2-9 | Info | `tatarus_crypto::jws` | The module documentation said `verify_compact_pinned` does not read the header; it does, and the sentence invited a caller to add a check of its own. Finding 8 above still calls the crate-private `verify_compact` a structural fix not done; it is done. | Both corrected by pull request 503, which this review defers to for the files the two changes share. Read. |
 | R2-10 | Info | `tatarus_crypto::pinned::PinnedKey::select` | A key without a `kid` beside named keys is never selected. Fails closed. | Documented and pinned by `an_unnamed_key_beside_a_named_one_is_never_selected`; known limit C2. |
 | R2-11 | Info | `tatarus_crypto::keymanager::derive_user_handle` | The user handle keeps 64 bits of the derivation. | Known limit C3. |
 | R2-12 | Info | `tatarus_net::tls` | A leaf without an Extended Key Usage extension is accepted for either role (`webpki` default). | Known limit N8. |

@@ -25,13 +25,6 @@ SERVICES = {"extproc": "tatarus-extproc-server", "connector": "tatarus-connector
             "tokend": "tatarus-tokend", "wald": "tatarus-wald", "ctl": "tatarusctl"}
 
 
-def digest_reference(value: str) -> str:
-    """An image reference pinned by digest: `<name>@sha256:<64 hex>`, no tag."""
-    if not re.fullmatch(r"[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}", value):
-        raise argparse.ArgumentTypeError("expected an image pinned by digest: name@sha256:<64 hex>")
-    return value
-
-
 def sha(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -145,9 +138,6 @@ def main() -> int:
     parser.add_argument("--fixture-helper", type=Path, required=True)
     parser.add_argument("--helm", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--probe-image", required=True, type=digest_reference,
-                        help="image for the isolation probe pod, pinned by digest "
-                             "(name@sha256:<64 hex>); it must contain /bin/sleep")
     args = parser.parse_args()
     artifact_root = args.artifacts.resolve(strict=True)
     distribution = artifact_root / "distribution"
@@ -329,7 +319,8 @@ def main() -> int:
             raise RuntimeError("loopback port forwards did not become ready")
         before = probe("route-before-restart")
         agent_namespace = namespace + "-agents"
-        helper_image = args.probe_image
+        helper = yaml.safe_load((ROOT / "charts/tatarusgate/values.yaml").read_text())["images"]["init"]
+        helper_image = helper["repository"] + "@" + helper["digest"]
         agent = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "isolation-probe", "namespace": agent_namespace,
                  "labels": {"app.kubernetes.io/name": "tatarus-agent"}}, "spec": {
                  "automountServiceAccountToken": False, "restartPolicy": "Never",
