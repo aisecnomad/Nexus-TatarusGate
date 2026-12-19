@@ -16,9 +16,13 @@ reports hardware custody. Read [the known limits](../kernel/known-limits.md#tata
 
 A PKCS#11 configuration names the module, the token label, a PIN file that
 group and others cannot read, and the access policy. The keys must already
-exist on the token, marked sensitive and non-extractable, under the labels
-`tatarus.root.<class>` and `tatarus.master.<name>`. `tatarus-tokend` does not
-create them.
+exist on the token, under the labels `tatarus.root.<class>` and
+`tatarus.master.<name>`, and must have been generated there as private,
+sensitive and non-extractable keys. Start-up refuses a key that the token does
+not report as `CKA_LOCAL`, `CKA_NEVER_EXTRACTABLE`, `CKA_ALWAYS_SENSITIVE` and
+`CKA_PRIVATE`. So a key imported from software, or one that was ever
+extractable, cannot be used even if it is locked down now. `tatarus-tokend`
+does not create them.
 
 ## Periodic identity checks in an embedded service
 

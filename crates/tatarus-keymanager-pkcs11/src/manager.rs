@@ -67,8 +67,12 @@ pub enum Pkcs11Error {
     /// A required key is missing.
     #[error("the token is missing a required TatarusGate key")]
     KeyMissing,
-    /// A key on the token is extractable or not sensitive.
-    #[error("a TatarusGate key on the token is extractable or not sensitive")]
+    /// A key on the token could have existed outside it: it is extractable
+    /// or was ever extractable, is or was ever not sensitive, was not
+    /// generated on the token, or can be used without logging in.
+    #[error(
+        "a TatarusGate key on the token is extractable, not sensitive, not generated on the token, or not private"
+    )]
     ExtractableKey,
     /// Two objects share a TatarusGate label.
     #[error("the token has two objects with the same TatarusGate label")]
@@ -395,34 +399,57 @@ fn public_key(session: &Session, class: RootKeyClass) -> Result<PublicKey, Pkcs1
     public_key_from_ec_point(&point).map_err(|_| Pkcs11Error::Token)
 }
 
+/// Refuses a key unless the token vouches that it never existed outside the
+/// token and cannot be used without the PIN.
+///
+/// `CKA_EXTRACTABLE` and `CKA_SENSITIVE` describe the key now; a key imported
+/// from software, or created extractable and later switched off, passes them.
+/// So the token must also report `CKA_NEVER_EXTRACTABLE` and
+/// `CKA_ALWAYS_SENSITIVE` (the key was never exportable in plaintext),
+/// `CKA_LOCAL` (it was generated on the token, not imported) and
+/// `CKA_PRIVATE` (a session that has not logged in cannot use it). Any of the
+/// six the token does not report counts as the unsafe value.
 #[allow(clippy::wildcard_enum_match_arm)]
 fn refuse_extractable(session: &Session, handle: ObjectHandle) -> Result<(), Pkcs11Error> {
+    use cryptoki::object::AttributeType;
     let attrs = session
         .get_attributes(
             handle,
             &[
-                cryptoki::object::AttributeType::Extractable,
-                cryptoki::object::AttributeType::Sensitive,
+                AttributeType::Extractable,
+                AttributeType::Sensitive,
+                AttributeType::NeverExtractable,
+                AttributeType::AlwaysSensitive,
+                AttributeType::Local,
+                AttributeType::Private,
             ],
         )
         .map_err(|_| Pkcs11Error::Token)?;
     let mut extractable = true;
     let mut sensitive = false;
+    let mut never_extractable = false;
+    let mut always_sensitive = false;
+    let mut local = false;
+    let mut private = false;
     for attr in attrs {
         match attr {
             Attribute::Extractable(value) => extractable = value,
             Attribute::Sensitive(value) => sensitive = value,
+            Attribute::NeverExtractable(value) => never_extractable = value,
+            Attribute::AlwaysSensitive(value) => always_sensitive = value,
+            Attribute::Local(value) => local = value,
+            Attribute::Private(value) => private = value,
             // cryptoki marks Attribute non-exhaustive, so a future variant
-            // cannot be named here. The two attributes this check asked for
-            // are handled above; anything else is ignored.
+            // cannot be named here. The attributes this check asked for are
+            // handled above; anything else is ignored.
             #[allow(clippy::wildcard_enum_match_arm)]
             _ => {}
         }
     }
-    if extractable || !sensitive {
-        Err(Pkcs11Error::ExtractableKey)
-    } else {
+    if !extractable && sensitive && never_extractable && always_sensitive && local && private {
         Ok(())
+    } else {
+        Err(Pkcs11Error::ExtractableKey)
     }
 }
 
