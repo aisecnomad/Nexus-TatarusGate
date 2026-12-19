@@ -197,6 +197,9 @@ The table lists the 38 crates at `202b2b2`. The Go reconciler under
 By `b06a5eb5`, the [workspace](../../crates/) had 58 crates. Additions
 included `tatarus-extproc`, the `tatarus-extproc-server` binary, the
 `tatarus-token-api` client, `tatarus-tokend` and `tatarus-connector`.
+The current checkout holds **70 crates** building **11 binaries** (`52` linked,
+`18` library-only); see [crate-status.md](crate-status.md) for the live
+CI-verified inventory.
 
 The [stock Envoy pilot](../how-to/qualify-the-read-pilot.md) reads a record by default.
 An optional signed task enables one exact reversible annotation. The

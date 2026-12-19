@@ -146,7 +146,7 @@ impl Federated {
     fn request(&self, credential: String) -> FederatedRootMintRequest {
         FederatedRootMintRequest {
             edge_caller: self.world.edge_spiffe.clone(),
-            edge_pod: None,
+            edge_pod: Some(pod(9)),
             client_id: EDGE_APP.to_owned(),
             provider: ProviderKind::Keycloak,
             flow: AuthFlow::ThreeLegged,
@@ -766,7 +766,7 @@ fn oauth_resource_server_binds_self_entry_tokens_without_actor_chain_to_owning_w
         .mint_root(
             RootMintRequest {
                 edge_caller: world.edge_spiffe.clone(),
-                edge_pod: None,
+                edge_pod: Some(pod(9)),
                 client_id: "edge-cli".to_owned(),
                 sub: Subject::Service(spiffe("finance", "batch")),
                 session_started_at: None,

@@ -163,7 +163,7 @@ impl Approved {
                 RootMintRequest {
                     session: None,
                     edge_caller: world.edge_spiffe.clone(),
-                    edge_pod: None,
+                    edge_pod: Some(pod(9)),
                     client_id: "edge-web".to_owned(),
                     sub: Subject::User(user.clone()),
                     session_started_at: Some(T0),

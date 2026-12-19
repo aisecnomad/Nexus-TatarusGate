@@ -755,6 +755,10 @@ WORKFLOWS = (
             "        run: python3 tools/ci/check_action_pins.py",
         ],
         [
+            "      - name: Local documentation links resolve inside the repository",
+            "        run: python3 tools/ci/check_doc_links.py",
+        ],
+        [
             "      - name: The checker's own tests",
             "        run: python3 -m unittest discover -s tools/ci/tests",
         ],

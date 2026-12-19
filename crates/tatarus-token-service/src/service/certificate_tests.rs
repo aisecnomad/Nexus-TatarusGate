@@ -60,7 +60,7 @@ fn a_certificate_that_names_no_pod_is_refused_inside_its_period() {
 }
 
 #[test]
-fn a_pod_instance_kill_does_not_match_an_edge_that_names_no_pod() {
+fn a_pod_instance_kill_does_not_match_an_unnamed_edge_at_the_matcher() {
     let edge = SpiffeId::parse("spiffe://dev.example/ns/edge/sa/portal")
         .unwrap_or_else(|error| panic!("{error}"));
     let killed = PodUid::parse("pod-00000000-0000-4000-8000-000000000108")

@@ -1183,3 +1183,24 @@ fn refused_exchange_and_renewal_do_not_bind_pod() {
     }
     assert_eq!(svc.store_size().pod_bindings, 3);
 }
+
+/// TS6: a root mint from an edge that names no pod is refused, so a
+/// pod-instance kill can name the edge that would have opened the tree.
+#[test]
+fn a_root_mint_from_an_edge_that_names_no_pod_is_refused() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let mut request = service_root(
+        &world,
+        "planner-agent",
+        &pod(1),
+        cnf_for(b"planner"),
+        "ledger-mcp",
+        &["ledger:read"],
+    );
+    request.edge_pod = None;
+    assert_eq!(
+        support::mint_root(&mut svc, &world, request, &RevocationSet::new(), T0).unwrap_err(),
+        MintError::InvalidParameter("edge certificate must identify its pod"),
+    );
+}

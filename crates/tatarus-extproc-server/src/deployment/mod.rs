@@ -76,7 +76,8 @@ use std::time::Duration;
 use tatarus_advisor_opa::OpaAdvisor;
 use tatarus_audit_ledger::NodeInstanceId;
 use tatarus_core::{
-    Clock, OperationId, Outcome, ResourceUri, RouteId, SpiffeId, TrustDomain, UnixMillis,
+    Clock, Namespace, OperationId, Outcome, ResourceUri, RouteId, SpiffeId, TaintView, TrustDomain,
+    Txn, UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{HmacKey, Secret};
@@ -91,6 +92,7 @@ use tatarus_pep::{Budget, Orphan, Reservation, Target, TargetKind};
 use tatarus_receipt_spool::Recorder as SpoolRecorder;
 use tatarus_registry::Registry;
 use tatarus_revocation_state::revocation::{Block, Kind, Operation, Replica};
+use tatarus_state_store::TaintSource;
 use tatarus_trace::SpanSink;
 use tatarus_trust::TrustRoots;
 use tokio::runtime::Handle;
@@ -201,6 +203,7 @@ pub(crate) struct Shared {
     span_sink: RwLock<Option<SpanSink>>,
     relationship: RwLock<Option<Arc<RelationshipGate>>>,
     receipt_spool: RwLock<Option<Arc<ReceiptSpoolGate>>>,
+    taint_source: RwLock<Option<Arc<dyn TaintSource>>>,
     releases: Option<Arc<release::GatewayReleaseAuthority>>,
 }
 
@@ -256,6 +259,24 @@ impl Shared {
     pub(crate) fn receipt_spool(&self) -> Result<Option<Arc<ReceiptSpoolGate>>, LockPoisoned> {
         let guard = self.receipt_spool.read().map_err(|_| LockPoisoned)?;
         Ok(guard.clone())
+    }
+
+    pub(crate) fn taint_view(
+        &self,
+        tenant: Option<Namespace>,
+        tree: &Txn,
+        now: UnixMillis,
+    ) -> TaintView {
+        let Some(tenant) = tenant else {
+            return TaintView::Unknown;
+        };
+        let Ok(guard) = self.taint_source.read() else {
+            return TaintView::Unknown;
+        };
+        let Some(source) = guard.as_ref() else {
+            return TaintView::Unknown;
+        };
+        source.taint_view(&tenant, tree, now)
     }
 
     pub(crate) fn span_sink(&self) -> Option<SpanSink> {
@@ -334,6 +355,7 @@ impl<X: ExchangeSource> Deployment<X> {
                 span_sink: RwLock::new(None),
                 relationship: RwLock::new(None),
                 receipt_spool: RwLock::new(None),
+                taint_source: RwLock::new(None),
                 releases,
             }),
             exchange,
@@ -394,6 +416,20 @@ impl<X: ExchangeSource> Deployment<X> {
             *slot = Some(gate);
         }
         Ok(self)
+    }
+
+    /// Attaches a fail-closed live [`TaintSource`] (`INV-10`, `RMP-092`) that
+    /// supplies verified per-tree taint views to Gate 5.
+    ///
+    /// Without one (the Release 1a default), every call evaluates with
+    /// [`TaintView::Unknown`] (fully tainted). Missing, stale, pending,
+    /// cross-tenant, or poisoned observations also fail closed to
+    /// [`TaintView::Unknown`].
+    pub fn with_taint_source(self, source: Arc<dyn TaintSource>) -> Self {
+        if let Ok(mut slot) = self.shared.taint_source.write() {
+            *slot = Some(source);
+        }
+        self
     }
 
     /// Stores a [`NodeStateVerifier`] for the embedding application (`M-144-1`).

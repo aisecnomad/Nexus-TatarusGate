@@ -884,12 +884,44 @@ pub(crate) struct Lifetime {
     check_interval: Duration,
 }
 
+/// Maximum downward jitter applied to [`ServerLimits::max_connection_age`]
+/// (10%) so connections opened together spread their reconnects without ever
+/// outliving the configured ceiling (`N4`).
+const MAX_AGE_JITTER_DIVISOR: u128 = 10;
+
+/// Returns a connection age ceiling in `[0.9 * max_age, max_age]` using
+/// uniform CSPRNG jitter (`N4`), while preserving sentinel limits (`ZERO` and
+/// `MAX`).
+fn jittered_max_age(max_age: Duration) -> Duration {
+    if max_age.is_zero() || max_age == Duration::MAX {
+        return max_age;
+    }
+    let span = max_age.as_nanos() / MAX_AGE_JITTER_DIVISOR;
+    if span == 0 {
+        return max_age;
+    }
+    let Ok(span_u64) = u64::try_from(span) else {
+        return max_age;
+    };
+    let Ok(bytes) = tatarus_crypto::random::random_array::<8>() else {
+        return max_age;
+    };
+    let sample = u64::from_le_bytes(bytes);
+    // Unbiased Lemire range reduction into [0, span_u64].
+    let offset_nanos =
+        (u128::from(sample).saturating_mul(u128::from(span_u64).saturating_add(1))) >> 64;
+    let Ok(offset_u64) = u64::try_from(offset_nanos) else {
+        return max_age;
+    };
+    max_age.saturating_sub(Duration::from_nanos(offset_u64))
+}
+
 impl From<&ServerLimits> for Lifetime {
     fn from(limits: &ServerLimits) -> Self {
         Self {
             idle_timeout: limits.idle_timeout,
             first_request_timeout: limits.first_request_timeout,
-            max_age: limits.max_connection_age,
+            max_age: jittered_max_age(limits.max_connection_age),
             request_timeout: limits.request_timeout,
             check_interval: limits.credential_check_interval.max(MIN_CHECK_INTERVAL),
         }
@@ -1707,8 +1739,33 @@ mod tests {
             .unwrap();
         let leaf = CertificateDer::from(caller.certificate_der().to_vec());
         let peer = PeerIdentity::from_validated_leaf(&leaf).unwrap();
-        let vouching = Vouching::new(vec![leaf], tls.trust_bundle_digest());
+        let vouching = Vouching::new(
+            vec![leaf],
+            tls.trust_bundle_digest(),
+            tls.next_anchor_not_after(),
+        );
         (tls, peer, vouching, clock)
+    }
+
+    #[test]
+    fn max_connection_age_jitter_respects_ceiling_bounds_and_spreads() {
+        assert_eq!(jittered_max_age(Duration::ZERO), Duration::ZERO);
+        assert_eq!(jittered_max_age(Duration::MAX), Duration::MAX);
+        let configured = Duration::from_secs(3600);
+        let floor = Duration::from_secs(3240);
+        let mut distinct = std::collections::BTreeSet::new();
+        for _ in 0..256 {
+            let sample = jittered_max_age(configured);
+            assert!(
+                sample >= floor && sample <= configured,
+                "jittered age {sample:?} outside [{floor:?}, {configured:?}]"
+            );
+            distinct.insert(sample);
+        }
+        assert!(
+            distinct.len() > 1,
+            "jitter must spread connections across multiple reconnect times"
+        );
     }
 
     const LONG: Duration = Duration::from_secs(24 * 3600);

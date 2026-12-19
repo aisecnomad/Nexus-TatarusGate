@@ -199,9 +199,17 @@ impl TokenService {
         // Every tree that is opened makes room first, so the store holds the live trees and not
         // every tree there has been. An ended tree mints nothing, so this refuses nobody.
         self.expire_trees(now);
+        // A root mint names the edge instance that opened the tree. A certificate
+        // that names no pod cannot be reached by a pod-instance kill (`REV-017`,
+        // TS6), so the mint is refused rather than opened unnamed.
+        let Some(edge_pod) = req.edge_pod.as_ref() else {
+            return Err(MintError::InvalidParameter(
+                "edge certificate must identify its pod",
+            ));
+        };
         // A revoked edge workload, one in a revoked tenant, or a revoked instance of the edge
         // starts no tree (`REV-016`, `REV-017`, `REV-020`).
-        revocations.check_edge(&req.edge_caller, req.edge_pod.as_ref())?;
+        revocations.check_edge(&req.edge_caller, Some(edge_pod))?;
         // A token for one operation is a terminal dispatch credential, minted only
         // against that call's dispatch intent. An intent names its tree, and this tree has no
         // name until it is opened below, so none can be on record. The exchange checks one.

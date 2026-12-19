@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::ClientCertVerifier;
 use rustls::sign::CertifiedKey;
@@ -230,6 +230,55 @@ pub struct IdentityPaths {
 struct DomainTrust {
     roots: Arc<RootCertStore>,
     client_verifier: Arc<dyn ClientCertVerifier>,
+    anchors: Vec<CertificateDer<'static>>,
+    windows: Vec<(UnixMillis, UnixMillis)>,
+}
+
+fn unknown_issuer() -> rustls::Error {
+    rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+}
+
+fn anchor_valid_at(not_before: UnixMillis, not_after: UnixMillis, now: UnixMillis) -> bool {
+    not_before <= now && now <= not_after
+}
+
+fn all_anchors_valid_at(windows: &[(UnixMillis, UnixMillis)], now: UnixMillis) -> bool {
+    !windows.is_empty()
+        && windows
+            .iter()
+            .all(|&(not_before, not_after)| anchor_valid_at(not_before, not_after, now))
+}
+
+fn roots_from_valid_anchors(
+    anchors: &[CertificateDer<'static>],
+    windows: &[(UnixMillis, UnixMillis)],
+    now: UnixMillis,
+) -> Result<RootCertStore, rustls::Error> {
+    let mut roots = RootCertStore::empty();
+    let mut added = 0_usize;
+    for (anchor, &(not_before, not_after)) in anchors.iter().zip(windows) {
+        if !anchor_valid_at(not_before, not_after, now) {
+            continue;
+        }
+        roots.add(anchor.clone()).map_err(|_| unknown_issuer())?;
+        added = added.saturating_add(1);
+    }
+    if added == 0 {
+        return Err(unknown_issuer());
+    }
+    Ok(roots)
+}
+
+fn client_verifier_from_roots(
+    roots: RootCertStore,
+) -> Result<Arc<dyn ClientCertVerifier>, rustls::Error> {
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
+        .build()
+        .map_err(|_| unknown_issuer())
+}
+
+fn millis_from_unix_time(now: UnixTime) -> Option<UnixMillis> {
+    i64::try_from(now.as_secs()).ok().map(UnixMillis::from_secs)
 }
 
 /// One generation of this workload's identity.
@@ -244,6 +293,8 @@ pub struct WorkloadIdentity {
     domain_verifiers: Option<std::collections::BTreeMap<String, DomainTrust>>,
     bundle: Vec<CertificateDer<'static>>,
     bundle_digest: Sha256Digest,
+    /// `(notBefore, notAfter)` of each entry in `bundle`, in the same order.
+    anchor_windows: Vec<(UnixMillis, UnixMillis)>,
     own: PeerIdentity,
 }
 
@@ -353,20 +404,30 @@ impl WorkloadIdentity {
         certified_key
             .keys_match()
             .map_err(|_| IdentityError::KeyMismatch)?;
-        let leaf = certified_key.cert.first().ok_or(IdentityError::Empty {
-            part: IdentityPart::CertificateChain,
-        })?;
-        // The leaf is this workload's own certificate, read from its own
-        // configuration, so its contents are trusted here without a chain
-        // check. Peers validate the chain when it is presented to them.
-        let own = PeerIdentity::from_validated_leaf(leaf)
+        let (leaf, intermediates) =
+            certified_key
+                .cert
+                .split_first()
+                .ok_or(IdentityError::Empty {
+                    part: IdentityPart::CertificateChain,
+                })?;
+        // The leaf and its intermediates are this workload's own chain, read
+        // from its own configuration, so its contents are trusted here without
+        // a chain check. Peers validate the chain when it is presented to them.
+        // Passing the intermediates ensures an intermediate expiring earlier
+        // than the leaf bounds `own.not_after()` (`N3`).
+        let own = PeerIdentity::from_validated_chain(leaf, intermediates)
             .map_err(IdentityError::NotAWorkloadCertificate)?;
 
         let mut roots = RootCertStore::empty();
+        let mut anchor_windows = Vec::with_capacity(bundle.len());
         for (index, anchor) in bundle.iter().enumerate() {
             roots
                 .add(anchor.clone())
                 .map_err(|_| IdentityError::BadTrustAnchor { index })?;
+            let window = crate::x509::validity_window(anchor.as_ref())
+                .map_err(|_| IdentityError::BadTrustAnchor { index })?;
+            anchor_windows.push(window);
         }
         let roots = Arc::new(roots);
         // rustls' own verifier does the chain validation of client
@@ -389,11 +450,16 @@ impl WorkloadIdentity {
             let mut built = std::collections::BTreeMap::new();
             for (domain, anchors) in map {
                 let mut dom_roots = RootCertStore::empty();
+                let mut windows = Vec::with_capacity(anchors.len());
                 for (index, anchor) in anchors.iter().enumerate() {
                     dom_roots
                         .add(anchor.clone())
                         .map_err(|_| IdentityError::BadTrustAnchor { index })?;
+                    let window = crate::x509::validity_window(anchor.as_ref())
+                        .map_err(|_| IdentityError::BadTrustAnchor { index })?;
+                    windows.push(window);
                 }
+                let stored_anchors = anchors.clone();
                 let dom_roots = Arc::new(dom_roots);
                 let dom_verifier =
                     WebPkiClientVerifier::builder_with_provider(dom_roots.clone(), provider())
@@ -406,6 +472,8 @@ impl WorkloadIdentity {
                     DomainTrust {
                         roots: dom_roots,
                         client_verifier: dom_verifier,
+                        anchors: stored_anchors,
+                        windows,
                     },
                 );
             }
@@ -421,6 +489,7 @@ impl WorkloadIdentity {
             domain_verifiers,
             bundle,
             bundle_digest,
+            anchor_windows,
             own,
         })
     }
@@ -496,8 +565,31 @@ impl WorkloadIdentity {
         &self.bundle_digest
     }
 
-    pub(crate) fn roots(&self) -> &RootCertStore {
-        &self.roots
+    /// Earliest `notAfter` among trust anchors in this bundle that have not yet
+    /// expired at `now` (`N3`), or the latest `notAfter` if all anchors have
+    /// already expired so callers still detect expiration and re-verify.
+    pub(crate) fn next_anchor_not_after(&self, now: UnixMillis) -> Option<UnixMillis> {
+        self.anchor_windows
+            .iter()
+            .map(|&(_, not_after)| not_after)
+            .filter(|&not_after| not_after >= now)
+            .min()
+            .or_else(|| {
+                self.anchor_windows
+                    .iter()
+                    .map(|&(_, not_after)| not_after)
+                    .max()
+            })
+    }
+
+    /// Trust anchors whose validity window still covers `now`. webpki does not
+    /// check a trust anchor's own validity, so an expired CA must be left out
+    /// of the store or it would keep vouching for chains it signed (`N3`).
+    pub(crate) fn roots_valid_at(&self, now: UnixMillis) -> Result<RootCertStore, rustls::Error> {
+        if all_anchors_valid_at(&self.anchor_windows, now) {
+            return Ok((*self.roots).clone());
+        }
+        roots_from_valid_anchors(&self.bundle, &self.anchor_windows, now)
     }
 
     /// Whether the unpartitioned bundle vouches for `trust_domain`.
@@ -514,17 +606,40 @@ impl WorkloadIdentity {
         self.own.spiffe_id().trust_domain() == trust_domain
     }
 
-    pub(crate) fn roots_for_domain(&self, trust_domain: &str) -> Option<&RootCertStore> {
+    /// Domain roots whose anchors are still inside their validity window.
+    pub(crate) fn roots_for_domain_valid_at(
+        &self,
+        trust_domain: &str,
+        now: UnixMillis,
+    ) -> Result<RootCertStore, rustls::Error> {
         match &self.domain_verifiers {
-            Some(map) => map.get(trust_domain).map(|dt| dt.roots.as_ref()),
-            None => self
-                .flat_bundle_covers(trust_domain)
-                .then_some(self.roots.as_ref()),
+            Some(map) => {
+                let dt = map.get(trust_domain).ok_or_else(unknown_issuer)?;
+                if all_anchors_valid_at(&dt.windows, now) {
+                    return Ok((*dt.roots).clone());
+                }
+                roots_from_valid_anchors(&dt.anchors, &dt.windows, now)
+            }
+            None if self.flat_bundle_covers(trust_domain) => self.roots_valid_at(now),
+            None => Err(unknown_issuer()),
         }
     }
 
-    pub(crate) fn client_chain_verifier(&self) -> &dyn ClientCertVerifier {
-        self.client_chain_verifier.as_ref()
+    /// Verifies a client chain against anchors that are still valid at `now`.
+    pub(crate) fn verify_client_chain(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        let now_ms = millis_from_unix_time(now).ok_or_else(unknown_issuer)?;
+        if all_anchors_valid_at(&self.anchor_windows, now_ms) {
+            return self
+                .client_chain_verifier
+                .verify_client_cert(end_entity, intermediates, now);
+        }
+        let roots = roots_from_valid_anchors(&self.bundle, &self.anchor_windows, now_ms)?;
+        client_verifier_from_roots(roots)?.verify_client_cert(end_entity, intermediates, now)
     }
 
     pub(crate) fn verify_client_for_domain(
@@ -534,22 +649,26 @@ impl WorkloadIdentity {
         intermediates: &[CertificateDer<'_>],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        let now_ms = millis_from_unix_time(now).ok_or_else(unknown_issuer)?;
         match &self.domain_verifiers {
             Some(map) => {
-                let dt = map
-                    .get(trust_domain)
-                    .ok_or(rustls::Error::InvalidCertificate(
-                        rustls::CertificateError::UnknownIssuer,
-                    ))?;
-                dt.client_verifier
-                    .verify_client_cert(end_entity, intermediates, now)
+                let dt = map.get(trust_domain).ok_or_else(unknown_issuer)?;
+                if all_anchors_valid_at(&dt.windows, now_ms) {
+                    return dt
+                        .client_verifier
+                        .verify_client_cert(end_entity, intermediates, now);
+                }
+                let roots = roots_from_valid_anchors(&dt.anchors, &dt.windows, now_ms)?;
+                client_verifier_from_roots(roots)?.verify_client_cert(
+                    end_entity,
+                    intermediates,
+                    now,
+                )
             }
-            None if self.flat_bundle_covers(trust_domain) => self
-                .client_chain_verifier
-                .verify_client_cert(end_entity, intermediates, now),
-            None => Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::UnknownIssuer,
-            )),
+            None if self.flat_bundle_covers(trust_domain) => {
+                self.verify_client_chain(end_entity, intermediates, now)
+            }
+            None => Err(unknown_issuer()),
         }
     }
 

@@ -20,7 +20,7 @@ the code ([code provenance](code-provenance.md)).
 | Independent assurance | None exists. No penetration test, cryptographic design review, SOC 2 report or ISO 27001 certificate. | [Compliance posture](../compliance.md#status-today) |
 | Merge gate | A pull request is required with the `Verified CI` check, CodeQL and code quality, but **zero** approving reviews. Review by another AI session under the same account is not independent approval. | [Branch protection](branch-protection.md) |
 | Release publication | No release is published. Creating a tag is not publishing a release, and the existing tags are unsigned. | [Security policy](../../SECURITY.md) |
-| Repository scanning | OSSF Scorecard runs in CI and publishes results. CodeQL, gitleaks and Dependabot alerts are triaged in the Security tab. | [`scorecard.yml`](../../.github/workflows/scorecard.yml) |
+| Repository scanning | OSSF Scorecard runs in CI and publishes results. CodeQL and Dependabot alerts are triaged in the Security tab. The gitleaks lane fails Verified CI and uploads no SARIF, so its findings do not appear in that tab. | [`scorecard.yml`](../../.github/workflows/scorecard.yml), [`.github/workflows/verified-ci.yml`](../../.github/workflows/verified-ci.yml) |
 
 ## Independent external security audit
 
@@ -110,11 +110,11 @@ records.
 | # | Step | State |
 |---|---|---|
 | M1 | A second trusted maintainer accepts write access, with two-factor authentication on a hardware key | Open |
-| M2 | [CODEOWNERS](../../CODEOWNERS) names both maintainers; the review requirement is activated by applying [independent-review.json](independent-review.json) to ruleset `main` | Open |
+| M2 | [CODEOWNERS](../../CODEOWNERS) names both maintainers; the review requirement is activated by editing the existing `main` ruleset in place to match [recommended-ruleset.json](recommended-ruleset.json). [independent-review.json](independent-review.json) is the optional code-owner overlay and is enabled only after a second eligible code owner is listed for every protected path | Open |
 | M3 | The staging-repository rehearsal from [branch protection](branch-protection.md#enabling-independent-review) passes: one approving review, approval of the latest push, stale review dismissal | Open |
 | M4 | The author of a change never approves it; the maintainer who pushed a revision does not approve it | Open, enforced by the activated ruleset |
 | M5 | The [release-candidate preflight](../how-to/review-release-candidate.md) accepts the changed policy; its digest is recorded with the maintainer signatures | Open |
-| M6 | Merge authority is exercised one pull request at a time, recorded on the [coordination ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1) | Active today |
+| M6 | Merge authority is exercised one pull request at a time. The protocol is agreed; adherence is recorded on the coordination ledger and is not machine-checked by this repository | Protocol agreed |
 
 State today: M6 is active. M1 through M5 are open; the maintainer decision of
 17 December 2026 keeps the zero-approval values until a second maintainer is
@@ -193,7 +193,7 @@ evidence; a claim without evidence is labelled open.
 | External security audit | Open | Published report (A1–A8) |
 | Cryptographic design review | Open | Published report |
 | Second maintainer | Open | M1, recorded on the coordination ledger |
-| Independent-review ruleset | Prepared, inactive | Applying [independent-review.json](independent-review.json) after M1–M3 |
+| Independent-review ruleset | Prepared, inactive | Editing the existing `main` ruleset to [recommended-ruleset.json](recommended-ruleset.json) after M1–M3; do not replace the live ruleset with a static copy |
 | Hardware-backed signing | Open | H1–H3 |
 | Keyless artifact signing | Open | H4 |
 | Second builder | Open | H5 |

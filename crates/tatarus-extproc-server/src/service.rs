@@ -752,7 +752,27 @@ impl<G: Gateway> Stream<G> {
             if message.protocol_config.is_some() {
                 self.protocol = message.protocol_config;
             }
-            self.observability_mode |= message.observability_mode;
+            // Envoy ignores the answers to a stream in observability mode, so a
+            // stream that turns it on at any message has stopped being enforced.
+            // The request-path audit refuses the flag on the headers; a later
+            // message must end the stream the same way, including after the
+            // request has been forwarded.
+            if message.observability_mode {
+                self.observability_mode = true;
+                tracing::error!("an ext_proc stream entered observability mode; call refused");
+                // The admitted call is still in the pending table until the
+                // headers are accepted. Dropping it returns the reservation.
+                if let Some(EnvoyRequest::RequestHeaders(headers)) = &message.request {
+                    let pairs = header_pairs(headers.headers.clone());
+                    if let Some(tag) = header_value(&pairs, CallTag::HEADER)
+                        .and_then(|value| CallTag::from_hex(&value))
+                    {
+                        drop(self.server.pending.take(&tag, Instant::now()));
+                    }
+                }
+                drop(self.waiting.take());
+                return Status::new(Code::FAILED_PRECONDITION, "observability mode");
+            }
             let step = match message.request {
                 Some(EnvoyRequest::RequestHeaders(headers)) => {
                     self.request_headers(headers.headers, headers.end_of_stream)
@@ -826,6 +846,17 @@ impl<G: Gateway> Stream<G> {
         if !waiting.matches(&method, &path) {
             // The stream's request is not the one that was admitted;
             // dropping `waiting` abandons the admitted call.
+            drop(waiting);
+            return Step::Last(policy_error(None));
+        }
+        if !waiting.serves_bodies(self.protocol.as_ref()) {
+            // Answered `CONTINUE`, a request whose body Envoy does not
+            // buffer would go upstream without the Engine's decision.
+            // Dropping `waiting` abandons the admitted call.
+            tracing::error!(
+                protocol = ?self.protocol,
+                "the stream's bodies are not BUFFERED, the only mode this server serves; call refused at the request headers"
+            );
             drop(waiting);
             return Step::Last(policy_error(None));
         }

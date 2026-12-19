@@ -377,7 +377,7 @@ fn token_service(
 pub fn root_request(pod_uid: &PodUid, thumbprint: Sha256Digest) -> RootMintRequest {
     RootMintRequest {
         edge_caller: edge(),
-        edge_pod: None,
+        edge_pod: Some(pod("pod-00000000-0000-4000-8000-000000000009")),
         client_id: "edge-web".to_owned(),
         sub: Subject::Service(spiffe("finance", "scheduler")),
         session_started_at: None,

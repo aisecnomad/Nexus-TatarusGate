@@ -66,6 +66,8 @@ impl Code {
     pub const INVALID_ARGUMENT: Self = Self(3);
     /// The stream outlived its allowed lifetime.
     pub const DEADLINE_EXCEEDED: Self = Self(4);
+    /// The stream is not in a state this server will enforce.
+    pub const FAILED_PRECONDITION: Self = Self(9);
     /// The peer may not call this server.
     pub const PERMISSION_DENIED: Self = Self(7);
     /// A message was larger than the server accepts.

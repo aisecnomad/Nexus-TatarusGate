@@ -194,6 +194,8 @@ jobs:
           persist-credentials: false
       - name: Every action pinned by SHA, read-only token, no persisted credentials
         run: python3 tools/ci/check_action_pins.py
+      - name: Local documentation links resolve inside the repository
+        run: python3 tools/ci/check_doc_links.py
       - name: The checker's own tests
         run: python3 -m unittest discover -s tools/ci/tests
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
