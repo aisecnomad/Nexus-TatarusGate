@@ -903,8 +903,9 @@ impl Client {
                 Protocol::Http1 => {
                     let (sender, connection) = http1::Builder::new()
                         .max_headers(MAX_RESPONSE_HEADERS)
+                        .max_header_size(MAX_RESPONSE_HEADER_BYTES)
                         // The read buffer bounds a head that never completes,
-                        // which a count of parsed headers cannot see.
+                        // which the parsed-size check above cannot see.
                         .max_buf_size(MAX_RESPONSE_HEADER_BYTES)
                         .handshake(io)
                         .await

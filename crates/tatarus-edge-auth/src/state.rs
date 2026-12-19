@@ -467,11 +467,13 @@ impl MemoryProofReplay {
     /// remembers every proof acceptable from `memory_since` on, the moment it
     /// is made.
     ///
-    /// The per-principal share follows the capacity so that fewer than
-    /// [`PRINCIPALS_SHARING_CAPACITY`] principals at their share cannot fill
-    /// the store and turn every other principal's proof into `503`: a
-    /// principal at its share is answered `429` and the store keeps serving
-    /// the rest.
+    /// The per-principal share follows the capacity so that for any store of
+    /// at least `PRINCIPALS_SHARING_CAPACITY * MIN_PROOFS_PER_PRINCIPAL`
+    /// (16,384) entries, fewer than [`PRINCIPALS_SHARING_CAPACITY`] principals
+    /// at their share cannot fill the store and turn every other principal's
+    /// proof into `503`: a principal at its share is answered `429` and the
+    /// store keeps serving the rest. Smaller stores keep the
+    /// [`MIN_PROOFS_PER_PRINCIPAL`] burst floor.
     #[must_use]
     pub fn new(capacity: usize, memory_since: UnixMillis) -> Self {
         Self {

@@ -790,6 +790,19 @@ mod tests {
         ));
         let (_parent, dir, _store) = new_store();
         assert!(SoftwareKeyStore::open(&dir).is_ok());
+        // Exercise the real `open -> check_private -> check_ownership` path
+        // against a root-owned directory whenever the test runs non-root.
+        // `/` is owned by uid 0 and mode 0755, so getting `NotOwned` (not
+        // `InsecurePermissions`) proves owner is checked before mode on `open`.
+        if me != 0 {
+            assert!(matches!(
+                SoftwareKeyStore::open(Path::new("/")),
+                Err(KeyStoreError::NotOwned {
+                    what: "store directory",
+                    owner: 0
+                })
+            ));
+        }
     }
 
     #[test]
