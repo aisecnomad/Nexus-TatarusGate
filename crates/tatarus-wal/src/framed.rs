@@ -730,6 +730,9 @@ fn check_plain(path: &Path, directory: bool) -> Result<fs::Metadata, LogError> {
     if !kind_ok {
         return Err(LogError::NotPlain);
     }
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(LogError::InsecurePermissions);
+    }
     if metadata.mode() & OTHERS_MASK != 0 {
         return Err(LogError::InsecurePermissions);
     }
@@ -1045,10 +1048,16 @@ where
     )
     .map(File::from)
     .map_err(|source| io_error("opening a segment")(source.into()))?;
-    let file_len = file
+    let meta = file
         .metadata()
-        .map_err(io_error("reading a segment's size"))?
-        .len();
+        .map_err(io_error("reading a segment's metadata"))?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(LogError::NotPlain.into());
+    }
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & OTHERS_MASK != 0 {
+        return Err(LogError::InsecurePermissions.into());
+    }
+    let file_len = meta.len();
     let mut reader = BufReader::with_capacity(SCAN_BUFFER, file);
     let mut buffer = Vec::new();
     let mut info = SegmentInfo::empty(path.to_path_buf(), first_seq);
@@ -1451,4 +1460,51 @@ fn write_replacement(
     }
     file.sync_data()
         .map_err(io_error("syncing the replacement"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::{check_plain, scan_segment};
+    use crate::LogError;
+
+    #[test]
+    fn check_plain_and_scan_segment_refuse_symlink_hardlink_and_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.wal");
+        std::fs::write(&target, b"").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let link = dir.path().join("link.wal");
+        symlink(&target, &link).unwrap();
+        assert!(matches!(check_plain(&link, false), Err(LogError::NotPlain)));
+        assert!(matches!(
+            scan_segment::<LogError, _>(&link, 1, 1024, &mut |_, _| Ok(())),
+            Err(LogError::Io { .. })
+        ));
+
+        let fifo = dir.path().join("fifo.wal");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(check_plain(&fifo, false), Err(LogError::NotPlain)));
+        assert!(matches!(
+            scan_segment::<LogError, _>(&fifo, 1, 1024, &mut |_, _| Ok(())),
+            Err(LogError::NotPlain)
+        ));
+
+        let alias = dir.path().join("alias.wal");
+        std::fs::hard_link(&target, &alias).unwrap();
+        assert!(matches!(
+            scan_segment::<LogError, _>(&target, 1, 1024, &mut |_, _| Ok(())),
+            Err(LogError::NotPlain)
+        ));
+    }
 }

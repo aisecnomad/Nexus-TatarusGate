@@ -10,7 +10,7 @@
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": []
   },
   "include": ["src/**/*.ts", "test/**/*.ts"]
 }

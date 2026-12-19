@@ -833,4 +833,68 @@ mod tests {
             Err(SpoolError::NotPlain)
         ));
     }
+
+    #[test]
+    fn scan_segment_rejects_oversized_segment_symlink_and_fifo() {
+        use std::os::unix::fs::symlink;
+        use tatarus_audit_ledger::NodeInstanceId;
+        use tatarus_core::{PodUid, SpiffeId};
+        use tatarus_crypto::Secret;
+        use tatarus_crypto::aead::SealingKey;
+
+        use super::{LENGTH_PREFIX, MAX_SEALED_BYTES, check_plain, scan_segment};
+
+        let stream = NodeInstanceId::new(
+            SpiffeId::parse("spiffe://trust.example/ns/sys/sa/spool").unwrap(),
+            Some(PodUid::parse("pod-00000000-0000-4000-8000-000000000001").unwrap()),
+        );
+        let key = SealingKey::new(&Secret::new(&[0x42; 32])).unwrap();
+        let frame_overhead = u64::try_from(LENGTH_PREFIX.saturating_add(MAX_SEALED_BYTES)).unwrap();
+        let max_bytes = crate::MAX_SEGMENT_BYTES.saturating_add(frame_overhead);
+
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = dir.path().join("oversized.spool");
+        {
+            let file = std::fs::File::create(&oversized).unwrap();
+            file.set_len(max_bytes + 1).unwrap();
+        }
+        std::fs::set_permissions(&oversized, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            scan_segment(&oversized, 1, &stream, &key, None, true),
+            Err(SpoolError::Damaged {
+                first_index: 1,
+                offset,
+            }) if offset == max_bytes
+        ));
+
+        let target = private_file(dir.path(), "real.spool");
+        let link = dir.path().join("link.spool");
+        symlink(&target, &link).unwrap();
+        assert!(matches!(
+            check_plain(&link, false),
+            Err(SpoolError::NotPlain)
+        ));
+        assert!(matches!(
+            scan_segment(&link, 1, &stream, &key, None, true),
+            Err(SpoolError::Io { .. })
+        ));
+
+        let fifo = dir.path().join("fifo.spool");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            check_plain(&fifo, false),
+            Err(SpoolError::NotPlain)
+        ));
+        assert!(matches!(
+            scan_segment(&fifo, 1, &stream, &key, None, true),
+            Err(SpoolError::NotPlain)
+        ));
+    }
 }
