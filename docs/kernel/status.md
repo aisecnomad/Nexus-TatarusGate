@@ -24,6 +24,7 @@ cargo test --workspace --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 python3 tools/traceability/validate.py
 python3 tools/traceability/coverage.py --check
+python3 tools/traceability/known_limits.py --check
 python3 tools/traceability/evidence.py --check
 python3 -m unittest discover -s tools/traceability
 ```
