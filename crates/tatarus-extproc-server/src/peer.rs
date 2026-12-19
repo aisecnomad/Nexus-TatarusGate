@@ -148,6 +148,14 @@ pub fn read_leaf_der(
         return Err(PeerCertificateError::Malformed);
     }
 
+    if let Some(bc) = certificate
+        .basic_constraints()
+        .map_err(|_| PeerCertificateError::Malformed)?
+        && bc.value.ca
+    {
+        return Err(PeerCertificateError::Malformed);
+    }
+
     let validity = certificate.validity();
     let not_before = UnixMillis(validity.not_before.timestamp().saturating_mul(1000));
     let not_after = UnixMillis(validity.not_after.timestamp().saturating_mul(1000));

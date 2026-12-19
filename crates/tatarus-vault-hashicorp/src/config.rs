@@ -159,11 +159,9 @@ pub enum ConfigError {
         /// The position of the second one.
         index: usize,
     },
-    /// A secret's Vault path is another tenant's: what Vault issues there
-    /// would be released to both. Two references of one tenant may name
-    /// the same path. Paths are compared as written: two paths that Vault
-    /// serves from one role, such as `aws/creds/<role>` and `aws/sts/<role>`,
-    /// are not found to be the same.
+    /// A secret's Vault path (or its normalized `creds`/`sts` role alias) is
+    /// another tenant's: what Vault issues there would be released to both.
+    /// Two references of one tenant may name the same path.
     #[error("secret {index}: its Vault path is configured for another tenant")]
     SharedPath {
         /// The position of the second one.
@@ -239,7 +237,7 @@ pub(crate) fn validate(config: &HashiCorpConfig) -> Result<(LoginRequest, Table)
         body: format!("{{\"name\":\"{}\"}}", login.role),
     };
     let mut table = Table::default();
-    let mut tenant_of_path: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut tenant_of_path: BTreeMap<String, &str> = BTreeMap::new();
     for (index, spec) in config.secrets.iter().enumerate() {
         VaultSecretRef::new(
             ExternalVaultKind::HashiCorpVault,
@@ -269,7 +267,8 @@ pub(crate) fn validate(config: &HashiCorpConfig) -> Result<(LoginRequest, Table)
             Duration::from_secs(1),
         )
         .map_err(|source| ConfigError::Credential { index, source })?;
-        match tenant_of_path.entry(spec.vault_path.as_str()) {
+        let share_key = canonical_role_key(&spec.vault_path);
+        match tenant_of_path.entry(share_key) {
             Entry::Occupied(tenant) if *tenant.get() != spec.tenant_id.as_str() => {
                 return Err(ConfigError::SharedPath { index });
             }
@@ -331,6 +330,21 @@ fn is_readable(path: &str) -> bool {
                 .iter()
                 .any(|reserved| segment.eq_ignore_ascii_case(reserved))
         })
+}
+
+/// Normalizes `<mount>/creds/<role>` and `<mount>/sts/<role>` to a single key
+/// for cross-tenant collision detection so Vault role aliases cannot be split
+/// across two tenants.
+fn canonical_role_key(vault_path: &str) -> String {
+    let mut parts = vault_path.rsplitn(3, '/');
+    let (Some(role), Some(verb), Some(mount)) = (parts.next(), parts.next(), parts.next()) else {
+        return vault_path.to_owned();
+    };
+    if verb == "creds" || verb == "sts" {
+        format!("{mount}/creds-or-sts/{role}")
+    } else {
+        vault_path.to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -418,5 +432,23 @@ mod tests {
         assert!(!is_name(".", 8));
         assert!(!is_name("..", 8));
         assert!(!is_name("123456789", 8));
+    }
+
+    #[test]
+    fn canonical_role_key_maps_creds_and_sts_aliases_together() {
+        use super::canonical_role_key;
+        assert_eq!(
+            canonical_role_key("aws/creds/deploy"),
+            canonical_role_key("aws/sts/deploy")
+        );
+        assert_eq!(
+            canonical_role_key("team/aws/creds/deploy"),
+            canonical_role_key("team/aws/sts/deploy")
+        );
+        assert_ne!(
+            canonical_role_key("aws/creds/deploy"),
+            canonical_role_key("aws/creds/other")
+        );
+        assert_eq!(canonical_role_key("kv/data/app"), "kv/data/app");
     }
 }

@@ -682,14 +682,17 @@ impl Link {
     /// `GET path` with `token`: the response if its status is `200`.
     async fn get(
         &self,
-        token: &HeaderValue,
+        token: &Zeroizing<String>,
         path: &str,
         deadline: Instant,
     ) -> Result<Response<Incoming>, Refusal> {
+        let mut header =
+            HeaderValue::from_str(token.as_str()).map_err(|_| Refusal::Error(unusable()))?;
+        header.set_sensitive(true);
         let request = Request::builder()
             .method(Method::GET)
             .uri(path)
-            .header(TOKEN_HEADER, token.clone())
+            .header(TOKEN_HEADER, header)
             .body(Full::new(Bytes::new()))
             .map_err(|_| Refusal::Error(VaultError::SecretNotFound))?;
         let response = self.send(request, deadline).await.map_err(Refusal::Error)?;
@@ -703,7 +706,7 @@ impl Link {
     /// What is mounted at `secret`'s path, asked with `token`.
     async fn mount(
         &self,
-        token: &HeaderValue,
+        token: &Zeroizing<String>,
         secret: &Secret,
         deadline: Instant,
     ) -> Result<Mount, Refusal> {
@@ -716,9 +719,10 @@ impl Link {
 /// A read keeps its token and both deadlines together across a refresh.
 #[derive(Clone)]
 struct Token {
-    /// The token as the header it is sent in: made once, and marked
-    /// sensitive so that HTTP/2 header compression does not index it.
-    header: HeaderValue,
+    /// Kept zeroized at rest; converted into a sensitive `HeaderValue` only
+    /// for the duration of an outbound request so HTTP/2 header compression
+    /// never indexes it and stale sessions zero their secret bytes on drop.
+    secret: Arc<Zeroizing<String>>,
     /// When Vault ends the token, counted from when the login was asked
     /// for: no later than the real end. `None` for a token with no expiry.
     expires_at: Option<Instant>,
@@ -738,9 +742,11 @@ impl Session {
     /// `read_login` has already made sure of.
     fn new(login: Login, asked: Instant, now: Instant) -> Option<Self> {
         let Login { token, duration } = login;
-        let mut header = HeaderValue::from_str(token.as_str()).ok()?;
-        drop(token);
-        header.set_sensitive(true);
+        // Validate header syntax without retaining a non-zeroized HeaderValue.
+        let mut check = HeaderValue::from_str(token.as_str()).ok()?;
+        check.set_sensitive(true);
+        drop(check);
+        let secret = Arc::new(token);
         let refresh = if duration.is_zero() {
             // A token with no expiry is still replaced every hour.
             MAX_REFRESH_INTERVAL
@@ -760,7 +766,7 @@ impl Session {
         if duration.is_zero() {
             return Some(Self {
                 token: Token {
-                    header,
+                    secret,
                     expires_at: None,
                     usable_until: None,
                 },
@@ -776,7 +782,7 @@ impl Session {
             .unwrap_or(duration);
         Some(Self {
             token: Token {
-                header,
+                secret,
                 expires_at: asked.checked_add(duration),
                 usable_until: asked.checked_add(usable),
             },
@@ -1174,7 +1180,7 @@ impl Worker {
             Some(serves) => serves,
             None => {
                 let mount = self
-                    .ask(link.mount(&token.header, secret, deadline))
+                    .ask(link.mount(&token.secret, secret, deadline))
                     .await??;
                 let serves = mount.serves(&secret.vault_path, &secret.engine);
                 // A replacement login can settle during discovery. Its
@@ -1201,7 +1207,7 @@ impl Worker {
         let body = self
             .ask(async {
                 let response = link
-                    .get(&token.header, &secret.request_path, deadline)
+                    .get(&token.secret, &secret.request_path, deadline)
                     .await?;
                 body_of(response, deadline).await.map_err(Refusal::Error)
             })

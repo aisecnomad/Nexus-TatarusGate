@@ -117,6 +117,12 @@ class ManagedAdmission(unittest.TestCase):
         self.sig = json.dumps(obj).encode()
         with self.assertRaises(ActivationError):
             self.prepare(self.evidence.report)
+        # Non-canonical base64 (embedded newline/whitespace) must also be refused.
+        obj_ws = json.loads(self.evidence.signature)
+        obj_ws["dsseEnvelope"]["signatures"][0]["sig"] += "\n"
+        self.sig = json.dumps(obj_ws).encode()
+        with self.assertRaises(ActivationError):
+            self.prepare(self.evidence.report)
         self.sig = self.evidence.signature
         self.key = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
