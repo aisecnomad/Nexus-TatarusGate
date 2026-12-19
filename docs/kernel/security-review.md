@@ -249,14 +249,54 @@ reason = "brings its own TLS, proxy and redirect behaviour; use tatarus-net"
   `\u` escape, and refuses any `crit`, because this module understands no
   extension (RFC 7515 section 4.1.11). `verify_compact` is unchanged, so no
   other branch breaks.
-- Structural fix, not done: make `verify_compact` crate-private once its
-  callers have moved. `tatarus-token` on `zealous-bardeen`'s branch calls it
-  and makes its own check (`AlgNotPinned`, `AlgRefused`), so removing it now
-  would break that branch. Residual risk until then: a caller that picks the
-  unpinned function gets the gap back.
+- Structural fix (done since): `verify_compact` is `pub(crate)`. Only
+  `verify_compact_pinned` is exported, so no caller outside the crate can pick
+  the function that skips the header check. The module documentation said
+  until 2026-12-19 that the pinned function "does not read the header at
+  all", the opposite of what it does; corrected in the second review below.
 - Verify: `cargo test -p tatarus-crypto --lib jws`; the seven tests are listed
   under `DEL-012` in `docs/traceability/evidence.md`.
 - Maps to: CWE-347; RFC 8725 section 3.1.
+
+## Second review, 2026-12-19
+
+A second adversarial pass over the crates that hold the trust decisions:
+`tatarus-token` and `tatarus-edge-auth` (tokens and proofs), `tatarus-crypto`
+and `tatarus-trust` (keys and signatures), `tatarus-net` and `tatarus-policy`
+(transport and decisions), `tatarus-canon` and `tatarus-schema` (what is
+parsed). Four reviewers read the code without running it, each with the
+same brief: find a way for untrusted input to bypass a decision, leak a
+secret, or exhaust a process, and name the line. Every finding below was
+then checked against the code by the author of this section, and each that
+was fixed has a test named after it. The tree was the parent of the commit
+that adds this section. Nothing Critical, High or Medium was found.
+
+| # | Severity | Where | Finding | Done |
+| --- | --- | --- | --- | --- |
+| R2-1 | Low | `tatarus_crypto::keystore` | The software key store checked a file's mode but not its owner, so a store that another account owns and keeps at mode 0600 was read. | Fixed: the owner must be the process's effective user (`KeyStoreError::NotOwned`). Pinned by `a_store_that_belongs_to_another_account_is_refused_before_a_key_is_read`. Verified. |
+| R2-2 | Low | `tatarus_token::mint::Plan::bind` | The operation envelope a token carries was not compared with the dispatch intent the spend reserved under: a service that bound a token to one dispatch could reserve for another. The service's own check made this unreachable from outside; the library did not enforce it. | Fixed: the envelope's `operation_id` must be the spend's operation and its `request_digest` the intent's (`IntentField::Operation`, `IntentField::Request`). Pinned by `the_envelope_a_token_carries_must_be_for_the_operation_and_request_of_its_intent`. Verified. |
+| R2-3 | Low | `tatarus_edge_auth::state::MemoryProofReplay` | The default per-principal share of the replay store was 10,000 whatever the capacity, so about a hundred principals, or one attacker with a hundred users' tokens, could fill a 1,000,000-proof store and turn every later proof from anyone into `503`. | Fixed: the default share is the capacity divided by 256, between 64 and 10,000 (`fair_share_per_principal`), so fewer than 256 principals cannot fill the store, and one at its share is told `429` while the rest are served. Pinned by `the_default_per_principal_share_cannot_fill_the_store_with_few_principals`. Verified. |
+| R2-4 | Low | `tatarus_canon::DecodeError::Mismatch` | The error quoted up to 160 escaped characters of `serde`'s message, which quotes member names and values of the document being decoded, so a secret in the wrong field reached logs and receipts. | Fixed: the error carries no text from the document. Pinned by `a_decode_error_never_quotes_the_document`. Verified. |
+| R2-5 | Low | `tatarus_canon::to_value` | A double from 2^53 up to 10^21 was written as plain digits that `parse` refuses (V9), so a signer could make bytes no verifier of this crate reads. | Fixed: `to_value` refuses the double (`EncodeError::IntegerOutOfRange`). Pinned by `to_value_refuses_a_double_that_parse_would_refuse_when_written`. Verified. |
+| R2-6 | Low | `tatarus_net::client` | The HTTP client left the response-head limits at `hyper`'s defaults, while the server sets its request-head limits explicitly. | Fixed: `MAX_RESPONSE_HEADER_BYTES` (32 KiB) and 100 headers, set on both HTTP/1.1 and HTTP/2 connections. Read; the loopback suite passes. |
+| R2-7 | Info | `tatarus_net::uds::create_staging` | The staging directory a socket is created in had a predictable name (pid and attempt), so another user of the directory could pre-create all sixteen and stop a bind. Denial only: creation of an existing name failed closed. | Fixed: six random bytes in the name. Pinned by `pre_created_staging_names_do_not_stop_a_bind`. Verified. |
+| R2-8 | Info | `tatarus_token::signed::HeaderIn` | The token header was read with a derived `Deserialize`, which also accepts a positional array; the JWS layer refused it first, so the profile leaned on another layer. | Fixed: the header is read from an object only, with nothing after it. Pinned by `an_array_header_is_refused_by_this_profile_not_only_by_the_jws_layer`. Verified. |
+| R2-9 | Info | `tatarus_crypto::jws` | The module documentation said `verify_compact_pinned` does not read the header; it does, and the sentence invited a caller to add a check of its own. | Fixed: documentation. Read. |
+| R2-10 | Info | `tatarus_crypto::pinned::PinnedKey::select` | A key without a `kid` beside named keys is never selected. Fails closed. | Documented and pinned by `an_unnamed_key_beside_a_named_one_is_never_selected`; known limit C2. |
+| R2-11 | Info | `tatarus_crypto::keymanager::derive_user_handle` | The user handle keeps 64 bits of the derivation. | Known limit C3. |
+| R2-12 | Info | `tatarus_net::tls` | A leaf without an Extended Key Usage extension is accepted for either role (`webpki` default). | Known limit N8. |
+| R2-13 | Info | `tatarus_net::server` | HTTP/2 flow-control windows are `hyper`'s defaults. | Known limit N9, with the memory formula. |
+| R2-14 | Info | `tatarus_edge_auth::gate` | `htu` is compared with the route endpoint, not the request target. | Known limit E8. |
+| R2-15 | Info | `tatarus_edge_auth::config` | 60 s default clock leeway. | Known limit E9. |
+| R2-16 | Info | `tatarus_schema` | The alias rule reaches nested objects only in branches that are evaluated. | Documentation qualified; known limit S8. S1 corrected: `enum` comparisons are charged. |
+
+Not done in this pass: no fuzzing, no mutation testing, nothing run against a
+deployed edge. The reviewers read the source; the author ran the tests named
+above and the full workspace gates (`cargo fmt --check`, `cargo clippy
+--workspace --all-targets -- -D warnings`, `cargo test --workspace`, the
+Python suites). The six `ledger::tests` in `tatarus-extproc-server` that
+refuse a root peer cannot pass in a container that runs as root; they are
+unchanged and pass in CI.
 
 ## Examined, and nothing found
 

@@ -119,7 +119,7 @@ Major cloud platforms each ship strong single-ecosystem slices, while leaving fo
 
 ### 1. Run a governed MCP call and revocation demo (Python loopback, < 2 min)
 
-Requires Unix, Git, Python 3.12 with `venv` and SQLite, OpenSSL, and network access to the [pinned wheels](reference/requirements.txt).
+Requires Unix, Git, Python 3.12 or newer with `venv` and SQLite, OpenSSL, and network access to the [pinned wheels](reference/requirements.txt).
 
 ```bash
 git clone https://github.com/aisecnomad/Nexus-TatarusGate.git
@@ -276,7 +276,7 @@ This table describes the longer-term design. Neither edition has shipped.
 ## Release 1a
 
 - [Release 1a contract](docs/release-contract.md) · [Acceptance dashboard](docs/traceability/acceptance.md) · [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md) · [Qualification guide](docs/how-to/qualify-release-1a.md) · [Candidate review](docs/how-to/review-release-candidate.md)
-- [Single-image build](docs/how-to/build-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [Debian 13 `fb040fe`](docs/engineering-results/fb040fe.md)) · [Per-service build](docs/how-to/install-pre-release-1a.md) ([chart](charts/tatarusgate/README.md), [cluster rehearsal](examples/release-1a/README.md)) · [Commissioned build](deploy/distribution/README.md) ([chart](deploy/helm/commissioned-tatarusgate/README.md), [`kind` exercise](deploy/rehearsal/commission/README.md)) · [Evaluation bundle](docs/how-to/install-evaluation-bundle.md)
+- [Single-image build](docs/how-to/build-pre-release-1a.md) ([Debian 13 `fb040fe`](docs/engineering-results/fb040fe.md)) · [Per-service build](docs/how-to/install-pre-release-1a.md) ([cluster rehearsal](examples/release-1a/README.md)) · [Commissioned build](deploy/distribution/README.md) ([`kind` exercise](deploy/rehearsal/commission/README.md)) · [Helm chart](deploy/helm/tatarusgate/README.md) (one chart serves all three builds) · [Evaluation bundle](docs/how-to/install-evaluation-bundle.md)
 - [Stock Envoy pilot](docs/how-to/qualify-the-read-pilot.md) · [Isolated Docker pilot](docs/getting-started.md#isolated-docker-pilot) · [Embedded approval host](docs/how-to/service-approval-ceremony.md#embed-the-trusted-processor-approval-host) · [Backend replacement rehearsal](deploy/rehearsal/README.md) · [Isolated Envoy timings](docs/traceability/envoy-isolated/README.md) · [Route latency guide](docs/how-to/measure-route-latency.md) · [Revocation collector](docs/how-to/collect-revocation-evidence.md)
 
 ---

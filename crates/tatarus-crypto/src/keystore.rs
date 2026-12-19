@@ -22,11 +22,11 @@
 //! decoder (none of which is constant time) ever handles them.
 //!
 //! [`SoftwareKeyStore::open`] refuses a directory or a file that anyone but
-//! the owner can read, write or enter, and anything that is a symbolic link
-//! or not a regular file. It does not check *who* the owner is: the standard
-//! library cannot ask for the user of the process, so a store owned by
-//! another user with `0600` files fails at reading, not with a clear refusal,
-//! and a process running as root trusts whatever modes it finds.
+//! the owner can read, write or enter, anything that is a symbolic link or
+//! not a regular file, and anything that another account owns. The owner
+//! check matters most for a privileged process: without it, a process running
+//! as root would trust whatever modes it finds, and whoever could place a
+//! `0700` directory at the configured path would supply its keys.
 //!
 //! This module is Unix-only, because those permission checks are.
 
@@ -105,6 +105,16 @@ pub enum KeyStoreError {
         what: &'static str,
         /// The permission bits found.
         mode: u32,
+    },
+    /// Something in the store belongs to another account than the process.
+    /// Modes alone do not protect a privileged process from a store another
+    /// account planted at the configured path.
+    #[error("the {what} belongs to another account (uid {owner}); refusing to use it")]
+    NotOwned {
+        /// The role of the file or directory.
+        what: &'static str,
+        /// The account that owns it.
+        owner: u32,
     },
     /// A file is larger than anything this store writes.
     #[error("the {what} is larger than a key store file can be")]
@@ -289,7 +299,8 @@ impl SoftwareKeyStore {
     /// Opens an existing store.
     ///
     /// # Errors
-    /// Returns [`KeyStoreError::InsecurePermissions`] when the directory or
+    /// Returns [`KeyStoreError::NotOwned`] when the directory or a file belongs
+    /// to another account, and [`KeyStoreError::InsecurePermissions`] when the directory or
     /// any file in use is readable, writable or executable by group or
     /// others; [`KeyStoreError::NotPlain`] when one of them is a symbolic
     /// link or of the wrong kind; [`KeyStoreError::Manifest`] when the
@@ -313,7 +324,7 @@ impl SoftwareKeyStore {
                 what: "store directory",
             });
         }
-        check_mode(&meta, "store directory")?;
+        check_private(&meta, "store directory")?;
 
         let manifest = read_private_file(dir, MANIFEST_FILE, MAX_MANIFEST_LEN, "manifest")?;
         let manifest: Manifest = serde_json::from_slice(&manifest)
@@ -442,8 +453,19 @@ fn load_master(dir: &Path, master: DerivationMaster) -> Result<Secret<32>, KeySt
 }
 
 /// Refuses a mode that gives group or others any access.
-fn check_mode(meta: &fs::Metadata, what: &'static str) -> Result<(), KeyStoreError> {
-    let mode = meta.mode() & PERMISSION_BITS;
+/// The directory or file is private to this process's account: the owner is
+/// the effective user, and group and others have no permission bit.
+fn check_private(meta: &fs::Metadata, what: &'static str) -> Result<(), KeyStoreError> {
+    check_ownership(meta.uid(), meta.mode(), what)
+}
+
+/// The rule behind [`check_private`], on the raw owner and mode so that it
+/// can be tested without a second account on the machine.
+fn check_ownership(owner: u32, mode: u32, what: &'static str) -> Result<(), KeyStoreError> {
+    if owner != rustix::process::geteuid().as_raw() {
+        return Err(KeyStoreError::NotOwned { what, owner });
+    }
+    let mode = mode & PERMISSION_BITS;
     if mode & GROUP_AND_OTHERS != 0 {
         return Err(KeyStoreError::InsecurePermissions { what, mode });
     }
@@ -469,7 +491,7 @@ fn read_private_file(
     if !before.file_type().is_file() {
         return Err(KeyStoreError::NotPlain { what });
     }
-    check_mode(&before, what)?;
+    check_private(&before, what)?;
 
     let file = File::open(&path).map_err(io_error)?;
     // The checks above were on a name; the read is on an open file. Check
@@ -479,7 +501,7 @@ fn read_private_file(
     if !meta.file_type().is_file() || !is_same_file(&before, &meta) {
         return Err(KeyStoreError::NotPlain { what });
     }
-    check_mode(&meta, what)?;
+    check_private(&meta, what)?;
     if meta.len() > max_len {
         return Err(KeyStoreError::TooLarge { what });
     }
@@ -739,6 +761,35 @@ mod tests {
         }
         chmod(&file, 0o400);
         SoftwareKeyStore::open(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_that_belongs_to_another_account_is_refused_before_a_key_is_read() {
+        // The rule is checked on the raw owner so that the test needs no
+        // second account on the machine; the real path is exercised below.
+        let me = rustix::process::geteuid().as_raw();
+        let other = me.wrapping_add(1);
+        assert!(matches!(
+            check_ownership(other, 0o700, "store directory"),
+            Err(KeyStoreError::NotOwned { what: "store directory", owner }) if owner == other
+        ));
+        // Another account's file is refused for its owner before its mode is
+        // looked at, so a privileged process cannot be talked into a store
+        // that merely has the right modes.
+        assert!(matches!(
+            check_ownership(other, 0o600, "root key"),
+            Err(KeyStoreError::NotOwned {
+                what: "root key",
+                ..
+            })
+        ));
+        assert!(check_ownership(me, 0o700, "store directory").is_ok());
+        assert!(matches!(
+            check_ownership(me, 0o750, "store directory"),
+            Err(KeyStoreError::InsecurePermissions { mode: 0o750, .. })
+        ));
+        let (_parent, dir, _store) = new_store();
+        assert!(SoftwareKeyStore::open(&dir).is_ok());
     }
 
     #[test]

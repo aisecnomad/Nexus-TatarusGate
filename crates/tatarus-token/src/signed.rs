@@ -751,7 +751,12 @@ struct HeaderIn {
 
 impl HeaderIn {
     fn parse(bytes: &[u8]) -> Result<Self, TokenError> {
-        let wire: HeaderWire = serde_json::from_slice(bytes).map_err(|_| TokenError::Header)?;
+        // The header is read from a JSON object only. A derived `Deserialize`
+        // would also take a positional array, which the JWS layer refuses
+        // today; this profile does not lean on that.
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        let wire: HeaderWire = crate::wire::object_only(&mut de).map_err(|_| TokenError::Header)?;
+        de.end().map_err(|_| TokenError::Header)?;
         let (Some(alg), Some(kid), Some(typ)) = (wire.alg, wire.kid, wire.typ) else {
             return Err(TokenError::Header);
         };
@@ -780,6 +785,30 @@ mod tests {
 
     use super::*;
     use crate::{Confirmation, Scope};
+
+    #[test]
+    fn an_array_header_is_refused_by_this_profile_not_only_by_the_jws_layer() {
+        // A positional array spells the three members in order. A derived
+        // reader would take it; this one reads an object and nothing else.
+        let kid = "0".repeat(43);
+        let array = format!(r#"["ES256","{kid}","at+jwt"]"#);
+        assert!(matches!(
+            HeaderIn::parse(array.as_bytes()).map(|_| ()),
+            Err(TokenError::Header)
+        ));
+        let object = format!(r#"{{"alg":"ES256","kid":"{kid}","typ":"at+jwt"}}"#);
+        let header = HeaderIn::parse(object.as_bytes()).unwrap();
+        assert_eq!(
+            (header.alg.as_str(), header.typ.as_str()),
+            ("ES256", "at+jwt")
+        );
+        // Trailing bytes after the object are not a header either.
+        let trailing = format!("{object} 1");
+        assert!(matches!(
+            HeaderIn::parse(trailing.as_bytes()).map(|_| ()),
+            Err(TokenError::Header)
+        ));
+    }
 
     fn claims() -> DelegationClaims {
         DelegationClaims {

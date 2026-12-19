@@ -46,9 +46,9 @@ pub fn from_value<T: DeserializeOwned>(value: &Value) -> Result<T, DecodeError> 
         | EncodeError::IntegerOutOfRange
         | EncodeError::KeyNotString
         | EncodeError::DuplicateKey
-        | EncodeError::Custom(_) => <DecodeError as serde::de::Error>::custom(fault),
+        | EncodeError::Custom(_) => DecodeError::Mismatch,
     })?;
-    serde_json::from_value(json).map_err(<DecodeError as serde::de::Error>::custom)
+    serde_json::from_value(json).map_err(|_| DecodeError::Mismatch)
 }
 
 /// The canonical bytes (RFC 8785) of a Rust value: [`to_value`] followed by

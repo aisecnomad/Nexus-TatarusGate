@@ -6,6 +6,7 @@ from contextlib import chdir
 import hashlib
 import json
 from pathlib import Path
+import os
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -104,6 +105,8 @@ class Distribution(unittest.TestCase):
             (self.args.attachments / (name + suffix)).write_text(json.dumps(data))
 
     def sign(self, role, message, namespace, *, key=None):
+        if not (shutil.which("ssh-keygen") or os.environ.get("CI")):
+            self.skipTest("ssh-keygen is not installed (set CI=1 to fail instead of skipping)")
         signer = key or role
         if not key:
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", role],

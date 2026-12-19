@@ -123,5 +123,20 @@ class CleanupTests(unittest.TestCase):
         self.assertNotIn(("volume", "unrelated-volume"), self.removed)
 
 
+class ChartSourceEvidenceTests(unittest.TestCase):
+    def test_the_composite_chart_source_is_hashed(self):
+        digests = module.chart_source_digests(module.ROOT / module.CHART_RELPATH)
+        self.assertIn("Chart.yaml", digests)
+        self.assertIn("values.yaml", digests)
+        self.assertTrue(all(len(value) == 64 for value in digests.values()))
+
+    def test_a_missing_or_empty_chart_source_is_refused_not_recorded_as_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ValueError):
+                module.chart_source_digests(Path(directory) / "absent")
+            with self.assertRaises(ValueError):
+                module.chart_source_digests(Path(directory))
+
+
 if __name__ == "__main__":
     unittest.main()

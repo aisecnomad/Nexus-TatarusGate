@@ -36,9 +36,11 @@
 //! was written. So every number [`parse`] accepts is written by
 //! [`to_canonical_bytes`] in a form [`parse`] accepts again, and writing what
 //! was read gives the same bytes. A verifier that re-reads the bytes it hashed
-//! therefore hashes the same bytes. The one exception is a [`Value`] built in
-//! code from a double in that range: [`to_canonical_bytes`] writes it as the
-//! RFC says, and [`parse`] refuses what it wrote.
+//! therefore hashes the same bytes. [`to_value`] refuses a double in that
+//! range ([`EncodeError::IntegerOutOfRange`]) for the same reason. The one
+//! exception is a [`Value`] built in code with [`Number::from_f64`] from a
+//! double in that range: [`to_canonical_bytes`] writes it as the RFC says,
+//! and [`parse`] refuses what it wrote.
 //!
 //! ```
 //! use tatarus_canon::{Limits, parse, to_canonical_string};

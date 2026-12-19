@@ -143,25 +143,51 @@ class EvidenceBoundaryChecks(unittest.TestCase):
 
 
 class RequiredRehearsalChecks(unittest.TestCase):
-    def test_artifact_rehearsal_is_nested_in_required_distribution(self):
-        workflow = runner.yaml.safe_load((runner.ROOT / ".github/workflows/engineering-distribution.yml").read_text())
-        job = workflow["jobs"]["deployment-rehearsal"]
-        self.assertEqual(job["needs"], "distribution")
-        self.assertEqual(job["uses"], "$/.github/workflows/deployment-rehearsal.yml")
-        self.assertNotIn("if", job)
-        self.assertNotIn("continue-on-error", job)
-        self.assertNotIn("secrets", job)
+    """The live rehearsal is the `commissioned-rehearsal` job of the engineering
+    distribution workflow, which Verified CI calls. The former `deployment-rehearsal`
+    workflow was folded into it; these checks follow the fold."""
 
-    def test_rehearsal_downloads_same_revision_artifact_and_never_uploads_test_authority(self):
-        workflow = runner.yaml.safe_load((runner.ROOT / ".github/workflows/deployment-rehearsal.yml").read_text())
-        steps = workflow["jobs"]["cluster"]["steps"]
+    WORKFLOW = ".github/workflows/engineering-distribution.yml"
+
+    def setUp(self):
+        self.workflow = runner.yaml.safe_load((runner.ROOT / self.WORKFLOW).read_text())
+        self.job = self.workflow["jobs"]["commissioned-rehearsal"]
+
+    def test_rehearsal_is_gated_by_verified_ci_and_cannot_be_softened(self):
+        verified = runner.yaml.safe_load((runner.ROOT / ".github/workflows/verified-ci.yml").read_text())
+        caller = verified["jobs"]["engineering-distribution"]
+        self.assertEqual(caller["uses"], "$/" + self.WORKFLOW)
+        self.assertNotIn("continue-on-error", caller)
+        self.assertNotIn("if", self.job)
+        self.assertNotIn("continue-on-error", self.job)
+        self.assertNotIn("secrets", self.job)
+        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        self.assertNotIn("permissions", self.job)
+
+    def test_rehearsal_builds_the_checked_out_revision_and_uploads_only_evidence(self):
+        steps = self.job["steps"]
+        checkouts = [step for step in steps if step.get("uses", "").startswith("actions/checkout@")]
+        self.assertEqual(len(checkouts), 1)
+        self.assertIs(checkouts[0]["with"]["persist-credentials"], False)
         downloaded = [step for step in steps if step.get("uses", "").startswith("actions/download-artifact@")]
-        self.assertEqual(len(downloaded), 1)
-        self.assertEqual(downloaded[0]["with"]["name"], "pre-release-1a-${{ github.sha }}")
+        self.assertEqual(downloaded, [], "the rehearsal must build the revision it checks out, not fetch one")
         uploaded = [step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@")]
         self.assertEqual(len(uploaded), 1)
-        self.assertEqual(uploaded[0]["with"]["path"], "${{ runner.temp }}/deployment-rehearsal/evidence")
-        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(uploaded[0]["with"]["name"], "commissioned-engineering-${{ github.sha }}")
+        paths = uploaded[0]["with"]["path"].splitlines()
+        self.assertTrue(paths and all(path.startswith("${{ runner.temp }}/") for path in paths), paths)
+        for path in paths:
+            self.assertNotRegex(path, r"identity|secret|private|fixture|\.key|\.pem",
+                                "generated test authority must never leave the runner")
+
+
+class ProbeImageArgument(unittest.TestCase):
+    def test_only_a_digest_pinned_reference_is_accepted(self):
+        good = "docker.io/library/alpine@sha256:" + "a" * 64
+        self.assertEqual(runner.digest_reference(good), good)
+        for bad in ("alpine:3.25", "alpine@sha256:abc", "Alpine@sha256:" + "a" * 64, "alpine@sha256:" + "g" * 64):
+            with self.subTest(bad=bad), self.assertRaises(runner.argparse.ArgumentTypeError):
+                runner.digest_reference(bad)
 
 
 if __name__ == "__main__":

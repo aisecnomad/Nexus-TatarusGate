@@ -47,7 +47,25 @@ impl ValueSerializer {
             Err(crate::number::NumberError::OutOfSafeRange) => Err(EncodeError::IntegerOutOfRange),
         }
     }
+
+    /// A double as a value: refused where [`crate::parse`] would refuse what
+    /// [`crate::to_canonical_bytes`] writes for it, so that every value this
+    /// serializer makes reads back. A double from 2^53 up to 10^21 in
+    /// magnitude is written as plain digits that name an integer a reader
+    /// of doubles cannot tell from its neighbours (decision V9).
+    fn double(x: f64) -> Result<Value, EncodeError> {
+        if x.is_finite() && x.abs() >= TWO_POW_53 && x.abs() < TEN_POW_21 {
+            return Err(EncodeError::IntegerOutOfRange);
+        }
+        Self::number(Number::from_f64(x))
+    }
 }
+
+/// 2^53: the first double that `parse` refuses as an integer (decision V9).
+const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
+/// 10^21: from here on a double is written with an exponent, which `parse`
+/// reads back.
+const TEN_POW_21: f64 = 1e21;
 
 /// An object with one member: how an enum variant that carries data is
 /// written, as `serde_json` writes it.
@@ -124,13 +142,13 @@ impl ser::Serializer for ValueSerializer {
         // The value the author meant is the shortest decimal that reads back
         // as that `f32`, which is what every other implementation prints.
         match ryu_js::Buffer::new().format_finite(v).parse::<f64>() {
-            Ok(wide) => Self::number(Number::from_f64(wide)),
+            Ok(wide) => Self::double(wide),
             Err(_) => Err(EncodeError::NotFinite),
         }
     }
 
     fn serialize_f64(self, v: f64) -> Result<Value, EncodeError> {
-        Self::number(Number::from_f64(v))
+        Self::double(v)
     }
 
     fn serialize_char(self, v: char) -> Result<Value, EncodeError> {

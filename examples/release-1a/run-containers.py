@@ -24,6 +24,9 @@ import uuid
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+# The one composite chart (deploy/helm/tatarusgate) replaced charts/tatarusgate and the
+# commissioned chart; its source is hashed into the evidence so a run binds the chart it used.
+CHART_RELPATH = "deploy/helm/tatarusgate"
 BINARIES = ("tatarus-connector", "tatarus-extproc-server", "tatarus-tokend", "tatarus-wald", "tatarusctl")
 IMAGE_KEYS = dict(zip(("connector", "extproc", "tokend", "wald", "ctl"), BINARIES))
 COMPONENTS = ("gateway", "envoy", "connector", "tokend", "revocation", "wal-0", "wal-1", "wal-2")
@@ -42,6 +45,25 @@ done
 def digest(path):
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def chart_source_digests(chart_root: Path) -> dict[str, str]:
+    """SHA-256 of every file under the chart source, keyed by relative path.
+
+    A missing or empty chart directory is an error, not an empty map: evidence that
+    names no chart file would otherwise look like a run that bound a chart.
+    """
+    if not chart_root.is_dir():
+        raise ValueError(f"chart source is missing: {chart_root}")
+    chart_files = {}
+    for path in sorted(chart_root.rglob("*")):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError("chart source contains a non-regular entry")
+        if path.is_file():
+            chart_files[str(path.relative_to(chart_root))] = digest(path)
+    if not chart_files:
+        raise ValueError(f"chart source has no files: {chart_root}")
+    return chart_files
 
 
 def journal_snapshot(data: bytes) -> dict:
@@ -209,18 +231,13 @@ def main():
     try:
         evidence["probe_executable_sha256"] = digest(args.probe)
         evidence["helm_executable_sha256"] = digest(args.helm)
-        chart_root = ROOT / "charts/tatarusgate"
-        chart_files = {}
-        for path in sorted(chart_root.rglob("*")):
-            if path.is_symlink() or not (path.is_file() or path.is_dir()):
-                raise ValueError("chart source contains a non-regular entry")
-            if path.is_file():
-                chart_files[str(path.relative_to(chart_root))] = digest(path)
+        chart_files = chart_source_digests(ROOT / CHART_RELPATH)
         revision = run(["git", "-C", str(ROOT), "rev-parse", "HEAD", "HEAD^{tree}"]).decode().splitlines()
         if len(revision) != 2 or any(not re.fullmatch(r"[0-9a-f]{40}", item) for item in revision):
             raise ValueError("cannot bind the local chart source revision")
-        evidence["chart_source"] = {"commit": revision[0], "tree": revision[1], "sha256": chart_files,
-            "tracked_changes": bool(run(["git", "-C", str(ROOT), "status", "--porcelain", "--", "charts/tatarusgate"]))}
+        evidence["chart_source"] = {"path": CHART_RELPATH, "commit": revision[0], "tree": revision[1],
+            "sha256": chart_files,
+            "tracked_changes": bool(run(["git", "-C", str(ROOT), "status", "--porcelain", "--", CHART_RELPATH]))}
         if args.distribution:
             package = args.distribution.resolve(strict=True)
             manifest = json.loads(run([sys.executable, "-I", "-B", str(ROOT / "tools/traceability/package_candidate.py"),

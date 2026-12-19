@@ -52,8 +52,9 @@ pub use metadata::{DPOP_ALGORITHMS, WELL_KNOWN_PATH, metadata_document, metadata
 pub use refusal::{ErrorCode, Reason, Refusal};
 pub use state::{
     DEFAULT_CAPACITY, DEFAULT_PROOFS_PER_KEY, DEFAULT_PROOFS_PER_PRINCIPAL,
-    DEFAULT_SESSIONS_PER_KEY, DpopSessions, MemoryDpopSessions, MemoryProofReplay,
-    ProofReplayStore, ProofUse, SeenProof, SessionHoldError, SessionId, StoreUnavailable,
+    DEFAULT_SESSIONS_PER_KEY, DpopSessions, MIN_PROOFS_PER_PRINCIPAL, MemoryDpopSessions,
+    MemoryProofReplay, PRINCIPALS_SHARING_CAPACITY, ProofReplayStore, ProofUse, SeenProof,
+    SessionHoldError, SessionId, StoreUnavailable, fair_share_per_principal,
 };
 pub use tatarus_crypto::pinned::{IssuerKey, PinnedKey};
 pub use uri::{HttpsUri, MAX_URI_LEN, UriError};

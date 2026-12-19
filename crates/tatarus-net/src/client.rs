@@ -44,6 +44,17 @@ use crate::tls::{
     ExpectedServer, HandshakeError, Protocol, TlsConfigError, client_config, client_protocol,
 };
 
+/// The largest response head a server may send, in bytes: the status line
+/// and all headers in HTTP/1.1, the header list in HTTP/2. The same as the
+/// server's default request-head limit, so that neither side of a call
+/// between two services can make the other buffer more than this for a
+/// head. Set here so that a change of a dependency's default cannot raise
+/// it.
+pub const MAX_RESPONSE_HEADER_BYTES: usize = 32 * 1024;
+/// The most headers a response may carry in HTTP/1.1. `hyper`'s default
+/// today, set here for the same reason.
+const MAX_RESPONSE_HEADERS: usize = 100;
+
 /// The most idle HTTP/1.1 connections kept for one destination.
 const MAX_IDLE_PER_DESTINATION: usize = 8;
 /// The most destinations the pool remembers. Destinations come from
@@ -874,6 +885,9 @@ impl Client {
                 Protocol::Http2 => {
                     let (sender, connection) = http2::Builder::new(TokioExecutor::new())
                         .timer(TokioTimer::new())
+                        .max_header_list_size(
+                            u32::try_from(MAX_RESPONSE_HEADER_BYTES).unwrap_or(u32::MAX),
+                        )
                         .keep_alive_interval(Some(Duration::from_secs(30)))
                         .keep_alive_timeout(Duration::from_secs(10))
                         .keep_alive_while_idle(true)
@@ -887,6 +901,10 @@ impl Client {
                 }
                 Protocol::Http1 => {
                     let (sender, connection) = http1::Builder::new()
+                        .max_headers(MAX_RESPONSE_HEADERS)
+                        // The read buffer bounds a head that never completes,
+                        // which a count of parsed headers cannot see.
+                        .max_buf_size(MAX_RESPONSE_HEADER_BYTES)
                         .handshake(io)
                         .await
                         .map_err(|error| before_send(&link, error))?;
