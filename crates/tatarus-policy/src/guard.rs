@@ -352,6 +352,7 @@ impl<'a> Conditions<'a> {
     pub(crate) fn whole_values_with_an_optional_attribute(
         &self,
         schema: &PolicySchema,
+        tools_list: bool,
     ) -> BTreeSet<Path> {
         let mut found = BTreeSet::new();
         // The stack is explicit so that nesting depth costs heap and not call
@@ -371,7 +372,11 @@ impl<'a> Conditions<'a> {
                         // attribute reads, so only the whole path is a use.
                         if !is_subject
                             && path.len() > 1
-                            && schema.holds_an_optional_attribute(&path)
+                            && if tools_list {
+                                schema.holds_an_optional_attribute_on_list(&path)
+                            } else {
+                                schema.holds_an_optional_attribute(&path)
+                            }
                         {
                             found.insert(path);
                         }

@@ -571,6 +571,57 @@ fn what_reads_no_optional_member_of_a_record_loads() {
 }
 
 #[test]
+fn a_list_context_makes_a_required_call_record_optional_for_the_whole_value_check() {
+    // `tools/list` binds `ListContext`, where every argument is optional.
+    // A forbid that compares two records required on `tools/call` can be
+    // dodged on a listing by leaving a member out, so the loader must see
+    // the list shape as well as the call shape.
+    let call_input = "{ payer: { account: String, bank: String }, \
+                       payee: { account: String, bank: String } }";
+    let list_input = "{ payer?: { account?: String, bank?: String }, \
+                       payee?: { account?: String, bank?: String } }";
+    let call_context = BASE_SCHEMA
+        .split("  type CallContext = {")
+        .nth(1)
+        .and_then(|rest| rest.split("  };").next())
+        .unwrap()
+        .to_owned();
+    let list_context = call_context
+        .replace("input: {},", &format!("input: {list_input},"))
+        .replace("arg_zones: {},", "arg_zones: { amount_usd?: Long },");
+    let text = BASE_SCHEMA
+        .replace(
+            "  action \"tools/call\", \"tools/list\" appliesTo {\n    principal: [Agent],\n    resource: [Tool],\n    context: CallContext,\n  };",
+            &format!(
+                "  type ListContext = {{{list_context}  }};\n\n  action \"tools/call\" appliesTo {{\n    principal: [Agent],\n    resource: [Tool],\n    context: CallContext,\n  }};\n\n  action \"tools/list\" appliesTo {{\n    principal: [Agent],\n    resource: [Tool],\n    context: ListContext,\n  }};"
+            ),
+        )
+        .replace("input: {},", &format!("input: {call_input},"))
+        .replace("arg_zones: {},", "arg_zones: { amount_usd?: Long },");
+    let schema = PolicySchema::parse(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
+    // An unconstrained action is validated against CallContext, where the
+    // members are required, so strict validation lets the comparison load.
+    // The same rule then runs on tools/list, where those members are optional.
+    let rule = r#"@id("x")
+        forbid (principal, action, resource)
+        when {
+          if context.input has payer && context.input has payee
+          then context.input.payer == context.input.payee
+          else true
+        };"#;
+    // The same comparison scoped to tools/call stays legal: those records
+    // are required on a call.
+    let call_only = r#"@id("y")
+        forbid (principal, action == Tatarus::Action::"tools/call", resource)
+        when { context.input.payer == context.input.payee };"#;
+    assert_eq!(used_whole(&schema, call_only), Vec::<String>::new());
+    assert_eq!(
+        used_whole(&schema, rule),
+        ["context.input.payee", "context.input.payer"]
+    );
+}
+
+#[test]
 fn the_message_names_the_value_and_what_to_write_instead() {
     let message =
         FindingKind::WholeValueWithOptionalAttribute("context.input.from".to_owned()).to_string();
