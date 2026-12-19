@@ -4,6 +4,7 @@
 # reference lane's OAuth discovery check pins the same digest a second time
 # before it starts the binary.
 set -euo pipefail
+umask 077
 
 dest="${1:?usage: fetch_agentgateway.sh <dest-file>}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,8 +20,8 @@ staged="$(mktemp "$dest_dir/.agentgateway-stage.XXXXXXXX")"
 trap 'rm -f "$staged"' EXIT
 
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  --retry 2 --max-time 300 --output "$staged" "$url"
+  --retry 2 --max-time 300 --max-filesize 268435456 --output "$staged" "$url"
 
 echo "${AGENTGATEWAY_SHA256}  ${staged}" | sha256sum --check --strict
-chmod 0755 "$staged"
+chmod 0500 "$staged"
 mv -f "$staged" "$dest"

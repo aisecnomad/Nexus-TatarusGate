@@ -1,6 +1,7 @@
 //! Local PostgreSQL primary and physical standby with disposable credentials.
 //! The administrator and replication connections require SCRAM over TLS.
 //! The writer uses its own certificate authority and a restricted role.
+#![cfg(test)]
 #![allow(clippy::unwrap_used)]
 
 use std::fs;

@@ -795,6 +795,12 @@ fn read_credential(path: &Path) -> Result<BackendCredential> {
         path.display(),
         metadata.uid()
     );
+    ensure!(
+        metadata.nlink() == 1,
+        "{} has {} hard links; the backend credential must not have alternate directory entries",
+        path.display(),
+        metadata.nlink()
+    );
     let mode = metadata.mode() & 0o777;
     ensure!(
         mode & 0o077 == 0,
