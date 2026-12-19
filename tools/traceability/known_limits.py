@@ -7,7 +7,9 @@ renamed or deleted either describes a limit that is gone (the row is stale) or o
 gone (the claim is unpinned). Either way a reader is misled, so the build fails.
 
 A citation is a backticked token in the text that follows "pinned by" or "covered by", up to the
-closing parenthesis, the end of the sentence or the end of the table cell. Accepted forms:
+closing parenthesis, the end of the sentence or the end of the table cell. A table row also cites
+a backticked test name written in another phrasing: a `module::test` path, or a bare name with at
+least four underscores. Accepted forms:
 
     name                    a test function defined somewhere in the repository
     tatarus-crate           a workspace crate, cited as "that crate's tests"
@@ -39,6 +41,13 @@ SKIP_DIRS = {"target", "node_modules", ".venv", ".git", "__pycache__"}
 
 CITATION = re.compile(r"\b(?:pinned|covered) by\b", re.IGNORECASE)
 TOKEN = re.compile(r"`([^`]+)`")
+# A module-qualified test, or a bare test name long enough that the page is
+# naming a test rather than a field. Crate paths (`tatarus_token::verify`) and
+# type paths (`WalStore::append`) are not citations.
+TESTISH = re.compile(
+    r"^(?:[a-z_][a-z0-9_]*::)+(?:[a-z][a-z0-9]*_[a-z0-9_]*|\*)$"
+    r"|^[a-z][a-z0-9]*(?:_[a-z0-9]+){4,}$"
+)
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 RUST_FN = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)")
@@ -98,10 +107,10 @@ def build_index(root: Path = REPO_ROOT) -> Index:
     for path in _sources(root):
         rel = path.relative_to(root).as_posix()
         index.paths.append(rel)
-        index.modules.add(path.stem)
         index.modules.update(part for part in Path(rel).parts[:-1])
         if path.suffix not in SOURCE_SUFFIXES:
             continue
+        index.modules.add(path.stem)
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         if path.suffix == ".rs":
             depth = 0  # brace depth inside a `proptest! { ... }` block; its functions are tests
@@ -136,13 +145,26 @@ def build_index(root: Path = REPO_ROOT) -> Index:
 def citations(text: str):
     """Yield (line number, token) for every backticked token in a citation."""
     for number, line in enumerate(text.splitlines(), start=1):
+        seen: set[str] = set()
         for match in CITATION.finditer(line):
             rest = line[match.end() :]
             # The citation ends at `)`, at a full stop followed by a space or the end of the line, or at a
             # table pipe. A full stop inside a backticked token (`tests/a.rs`) must not end it.
             segment = _cut_outside_backticks(rest)
             for token in TOKEN.findall(segment):
+                seen.add(token)
                 yield number, token
+        if not line.startswith("|"):
+            continue
+        for token in TOKEN.findall(line):
+            if token in seen or token.startswith("tatarus_") or not TESTISH.match(token):
+                continue
+            # `WalStore::append` matches the module form and is not a test.
+            # Only a name the index already knows as a test, or a name that
+            # resolves as nothing, is checked: a helper cited as a function
+            # stays out, and a deleted test still fails.
+            seen.add(token)
+            yield number, token
 
 
 def _cut_outside_backticks(rest: str) -> str:
