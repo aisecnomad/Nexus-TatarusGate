@@ -49,12 +49,9 @@ TESTISH = re.compile(
     r"|^[a-z][a-z0-9]*(?:_[a-z0-9]+){4,}$"
 )
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-# A backticked token in a table row that reads as a test name even without "pinned by": an
-# optionally module-qualified lower-case identifier whose last segment has at least four
-# underscores, the sentence-like shape of this repository's test names. Type and method
-# names (`Store::open`), fields and short helpers do not match, so API names in a row are
-# left alone.
-IMPLICIT = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*([a-z][a-z0-9_]*)$")
+# What an implicit citation (TESTISH above) may name besides a test: any snake_case identifier
+# with this many underscores that appears in a source file, so that a row describing a long
+# field or helper is not a finding.
 IMPLICIT_UNDERSCORES = 4
 SNAKE_IDENT = re.compile(r"\b[a-z][a-z0-9_]*\b")
 
@@ -157,42 +154,25 @@ def build_index(root: Path = REPO_ROOT) -> Index:
     return index
 
 
-def citations(text: str):
-    """Yield (line number, token) for every backticked token in a citation."""
+def explicit_citations(text: str):
+    """Yield (line number, token) for every backticked token after "pinned by" or "covered by"."""
     for number, line in enumerate(text.splitlines(), start=1):
-        seen: set[str] = set()
         for match in CITATION.finditer(line):
             rest = line[match.end() :]
             # The citation ends at `)`, at a full stop followed by a space or the end of the line, or at a
             # table pipe. A full stop inside a backticked token (`tests/a.rs`) must not end it.
             segment = _cut_outside_backticks(rest)
             for token in TOKEN.findall(segment):
-                seen.add(token)
                 yield number, token
-        if not line.startswith("|"):
-            continue
-        for token in TOKEN.findall(line):
-            if token in seen or token.startswith("tatarus_") or not TESTISH.match(token):
-                continue
-            # `WalStore::append` matches the module form and is not a test.
-            # Only a name the index already knows as a test, or a name that
-            # resolves as nothing, is checked: a helper cited as a function
-            # stays out, and a deleted test still fails.
-            seen.add(token)
-            yield number, token
-
-
-def _reads_as_test_name(token: str) -> bool:
-    match = IMPLICIT.match(token)
-    return bool(match) and match.group(1).count("_") >= IMPLICIT_UNDERSCORES
 
 
 def implicit_citations(text: str):
     """Yield (line number, token) for every backticked token in a table row that reads as a
-    test name but stands outside a "pinned by" or "covered by" citation.
+    test name (TESTISH) but stands outside a "pinned by" or "covered by" citation.
 
     The page cites tests in other phrasings too ("the test `x` covers", "(live: `x`)", a bare
     `x` in parentheses). Those names must resolve as well, or a deleted test can stay cited.
+    Crate paths (`tatarus_token::verify`) are API, not tests.
     """
     for number, line in enumerate(text.splitlines(), start=1):
         if not line.startswith("|"):
@@ -200,9 +180,19 @@ def implicit_citations(text: str):
         explicit = set()
         for match in CITATION.finditer(line):
             explicit.update(TOKEN.findall(_cut_outside_backticks(line[match.end() :])))
+        seen: set[str] = set()
         for token in TOKEN.findall(line):
-            if token not in explicit and _reads_as_test_name(token):
+            if token in explicit or token in seen or token.startswith("tatarus_"):
+                continue
+            if TESTISH.match(token):
+                seen.add(token)
                 yield number, token
+
+
+def citations(text: str):
+    """Yield (line number, token) for every citation on the page, explicit then implicit."""
+    yield from explicit_citations(text)
+    yield from implicit_citations(text)
 
 
 def _cut_outside_backticks(rest: str) -> str:
@@ -266,7 +256,7 @@ def resolve_implicit(token: str, index: Index) -> str | None:
 
 def check(root: Path = REPO_ROOT, doc: Path = DOC) -> list[str]:
     text = (root / doc).read_text(encoding="utf-8")
-    cited = list(citations(text))
+    cited = list(explicit_citations(text))
     if not cited:
         return [f"{doc.as_posix()}: no citations found; the checker's pattern or the page has changed"]
     index = build_index(root)
