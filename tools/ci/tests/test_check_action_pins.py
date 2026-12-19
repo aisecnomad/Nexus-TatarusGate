@@ -597,6 +597,43 @@ class CheckActionPins(unittest.TestCase):
                 errors, _ = cap.check_file(wf, root=self.root)
                 self.assertTrue(any(expected_substr in e for e in errors), errors)
 
+    def test_no_space_flow_collections_are_still_checked(self):
+        for case, body in (
+            ("permissions", '"permissions":{"contents":"write"}\njobs:\n  a:\n    steps:\n      - run: echo ok\n'),
+            ("jobs", 'permissions: {}\n"jobs":{"a":{"steps":[{"uses":"evil/action@main"}]}}\n'),
+            ("steps", 'permissions: {}\njobs:\n  a:\n    "steps":[{"uses":"evil/action@main"}]\n'),
+        ):
+            with self.subTest(case=case):
+                wf = write_workflow(self.root, body)
+                errors, _ = cap.check_file(wf, root=self.root)
+                self.assertTrue(errors, f"expected errors for {case}")
+
+    def test_no_space_docker_manifest_and_line_continuations_rejected(self):
+        for case, body in (
+            ("no-space-runs", 'name: d\n"runs":{"using":"docker","image":"docker://alpine:latest"}\n'),
+            ("escaped-multiline-image", 'name: d\nruns:\n  using: docker\n  image: "docker://\\\n    alpine:latest"\n'),
+        ):
+            with self.subTest(case=case):
+                act = self.root / ".github" / "actions" / case
+                act.mkdir(parents=True, exist_ok=True)
+                (act / "action.yml").write_text(body, encoding="utf-8")
+                wf = write_workflow(
+                    self.root,
+                    f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/{case}\n",
+                )
+                errors, _ = cap.check_file(wf, root=self.root)
+                self.assertTrue(errors, f"expected errors for {case}")
+
+        wf = write_workflow(
+            self.root,
+            'permissions: {}\njobs:\n  a:\n    steps:\n'
+            '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n'
+            '        with:\n          persist-credentials: false\n'
+            '          "persist-\\\n          credentials": true\n',
+        )
+        errors, _ = cap.check_file(wf, root=self.root)
+        self.assertTrue(any("line continuation" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()
