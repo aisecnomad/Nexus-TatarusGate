@@ -418,7 +418,8 @@ async fn a_full_duplex_streamed_body_is_refused_before_the_engine() {
     let mut envoy = harness.envoy().await;
 
     // Whether Envoy reports the mode on the stream or only the route's
-    // configuration says it, the stream is refused.
+    // configuration says it, the stream is refused, at its request headers:
+    // no `CONTINUE` is given for a body this server cannot serve.
     let reported = ProtocolConfiguration {
         request_body_mode: body_send_mode::FULL_DUPLEX_STREAMED,
         response_body_mode: body_send_mode::FULL_DUPLEX_STREAMED,
@@ -430,8 +431,6 @@ async fn a_full_duplex_streamed_body_is_refused_before_the_engine() {
         let mut headers = request_headers(&tag, "/mcp");
         headers.protocol_config = protocol;
         stream.send(&headers).await;
-        request_continued(stream.next().await.unwrap());
-        stream.send(&request_body(CALLER_BODY)).await;
         assert_eq!(immediate_status(&stream.next().await.unwrap()), 403);
         assert_eq!(stream.finish().await, 0);
         assert!(eventually(|| harness.gateway.seen().settled.len() == calls).await);

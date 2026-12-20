@@ -115,12 +115,42 @@ pub(crate) struct Waiting<G: Gateway> {
     sender: SyncSender<Stage2<G>>,
     method: Vec<u8>,
     path: Vec<u8>,
+    /// The route's configured stream settings, as `Check` found them. The
+    /// stream's request headers are checked against them before the server
+    /// answers `CONTINUE`.
+    configured: StreamSettings,
 }
 
 impl<G: Gateway> Waiting<G> {
     /// Whether the stream's request is the one `Check` admitted.
     pub(crate) fn matches(&self, method: &[u8], path: &[u8]) -> bool {
         self.method == method && self.path == path
+    }
+
+    /// Whether the stream's bodies will both be BUFFERED, the one mode this
+    /// server serves, as Envoy reported them on the stream.
+    ///
+    /// The request path makes the same check once the body arrives. It
+    /// must also be made at the request headers, before `CONTINUE`. In
+    /// `NONE` mode Envoy sends no request body at all. In `STREAMED` and
+    /// `BUFFERED_PARTIAL` mode it forwards the headers on `CONTINUE` and then
+    /// the body in pieces, so the backend has the start of the request before
+    /// any whole body can be decided. In `FULL_DUPLEX_STREAMED` mode it does
+    /// not wait for replies at all. Each would let the request leave without
+    /// an Engine decision and a WAL intent. A filter changed behind the
+    /// operator's back is refused here, at the first message that shows it.
+    ///
+    /// A stream that reports no modes is refused too, as `tatarus-envoy-grpc`
+    /// refuses it: the Envoy this server is qualified against reports them on
+    /// the first message of every stream, and the route's configuration says
+    /// what the filter should do, not what it does.
+    pub(crate) fn serves_bodies(&self, protocol: Option<&ProtocolConfiguration>) -> bool {
+        let Some(protocol) = protocol else {
+            return false;
+        };
+        let mut settings = self.configured.clone();
+        apply_reported_body_modes(&mut settings, Some(protocol));
+        buffered_both_ways(&settings)
     }
 
     /// Hands the stream's input to the call's thread. Fails when the thread
@@ -244,6 +274,7 @@ pub(crate) fn run_call<G: Gateway>(
         sender,
         method: header_value(&input.headers, ":method").unwrap_or_default(),
         path: header_value(&input.headers, ":path").unwrap_or_default(),
+        configured: parts.route.configured.clone(),
     };
     let tag = match pending.register(waiting, Instant::now()) {
         Ok(tag) => tag,
@@ -535,19 +566,28 @@ fn buffered_both_ways(settings: &StreamSettings) -> bool {
 
 /// The configured settings with what the stream shows written over them.
 fn observed_settings(mut settings: StreamSettings, stream: &StreamInput) -> StreamSettings {
-    if let Some(protocol) = &stream.protocol {
-        let configured = settings.processing_mode;
-        settings.processing_mode.request_body_mode =
-            body_mode(protocol.request_body_mode, configured.request_body_mode);
-        settings.processing_mode.response_body_mode =
-            body_mode(protocol.response_body_mode, configured.response_body_mode);
-    }
+    apply_reported_body_modes(&mut settings, stream.protocol.as_ref());
     settings.observability_mode = stream.observability_mode;
     settings.inbound_authorization_stripped &= !stream
         .headers
         .iter()
         .any(|(name, _)| tatarus_envoy::is_authorization_alias(name));
     settings
+}
+
+/// Writes the body modes Envoy reported, when it did, over the configured
+/// ones.
+fn apply_reported_body_modes(
+    settings: &mut StreamSettings,
+    protocol: Option<&ProtocolConfiguration>,
+) {
+    if let Some(protocol) = protocol {
+        let configured = settings.processing_mode;
+        settings.processing_mode.request_body_mode =
+            body_mode(protocol.request_body_mode, configured.request_body_mode);
+        settings.processing_mode.response_body_mode =
+            body_mode(protocol.response_body_mode, configured.response_body_mode);
+    }
 }
 
 /// The body mode Envoy reports, as the audit names it. Full-duplex
