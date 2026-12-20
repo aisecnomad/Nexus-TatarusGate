@@ -683,7 +683,12 @@ def validate_flow_permissions(
         if stripped == "write-all":
             errors.append(f"{path}:{line_no}: permissive `permissions: write-all` is forbidden")
             return
-        if stripped in ("read-all", ""):
+        if stripped == "read-all":
+            errors.append(
+                f"{path}:{line_no}: permissive `permissions: read-all` is forbidden; declare explicit least-privilege scopes"
+            )
+            return
+        if stripped == "":
             return
         errors.append(
             f"{path}:{line_no}: unrecognized `permissions:` specification `{perm_val}`"
@@ -1002,6 +1007,10 @@ def check_permissions(
                 if parsed == "write-all":
                     errors.append(
                         f"{path}:{line_no}: permissive `permissions: write-all` is forbidden"
+                    )
+                elif parsed == "read-all":
+                    errors.append(
+                        f"{path}:{line_no}: permissive `permissions: read-all` is forbidden; declare explicit least-privilege scopes"
                     )
                 elif isinstance(parsed, dict):
                     for scope, level in parsed.items():

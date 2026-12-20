@@ -2416,6 +2416,7 @@ name = "tatarus-audit-ledger"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "tatarus-canon",
@@ -2609,6 +2610,7 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "tatarus-approval",
@@ -3130,6 +3132,7 @@ dependencies = [
 name = "tatarus-receipt-spool"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde",
  "tatarus-audit-ledger",
  "tatarus-canon",
@@ -3303,6 +3306,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "tatarus-core",

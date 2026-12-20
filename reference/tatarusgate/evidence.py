@@ -14,6 +14,7 @@ import fcntl
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -177,8 +178,14 @@ def _sync_anchor_locked(db_path, key, target, *, allow_active_change=False):
 def _exclusive_anchor_lock(target):
     lock_path = Path(target).with_suffix(".lock")
     with _ANCHOR_LOCK:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        fd = os.open(lock_path, flags, 0o600)
         try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise ValueError("anchor lockfile must be a plain single-link regular file")
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:

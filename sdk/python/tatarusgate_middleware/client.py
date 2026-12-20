@@ -18,6 +18,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 MAX_FRAME = 1024 * 1024
@@ -144,6 +145,8 @@ def _parse_int(token: str) -> int:
 
 
 def _parse_float(token: str) -> float:
+    if len(token) > 4096:
+        raise ProtocolError("json_number_precision")
     value = float(token)
     if not math.isfinite(value):
         raise ProtocolError("non_finite_json")
@@ -153,6 +156,17 @@ def _parse_float(token: str) -> float:
         mantissa = token.split("e", 1)[0].split("E", 1)[0]
         if any(ch in "123456789" for ch in mantissa):
             raise ProtocolError("json_number_precision")
+        return value
+    if abs(value) >= 2**53:
+        if abs(value) < 1e21 or len(token) > 64 or ("e" not in token and "E" not in token):
+            raise ProtocolError("json_number_precision")
+        # Require the canonical float spelling to denote the exact decimal value written.
+        canonical = json.dumps(value, allow_nan=False)
+        try:
+            if Decimal(token) != Decimal(canonical):
+                raise ProtocolError("json_number_precision")
+        except InvalidOperation:
+            raise ProtocolError("json_number_precision") from None
     return value
 
 

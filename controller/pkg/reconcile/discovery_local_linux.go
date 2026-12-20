@@ -31,7 +31,12 @@ func lockStream(path, stream string) (*localCursors, error) {
 		return nil, err
 	}
 	info, err := dir.Stat()
-	if err != nil || info.Mode().Perm() != 0700 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) ||
+	if err != nil {
+		dir.Close()
+		return nil, ErrPromotionFrozen
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || info.Mode().Perm() != 0700 || stat.Uid != uint32(os.Geteuid()) ||
 		syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 		dir.Close()
 		return nil, ErrPromotionFrozen

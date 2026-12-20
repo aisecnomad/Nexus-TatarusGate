@@ -88,9 +88,9 @@
 //! crash after it leaves the new one, and [`FramedLog::open`] removes
 //! whatever the other side left behind.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -285,16 +285,30 @@ impl SegmentWriter for OsSegment {
 
 impl SegmentOpener for OsSegments {
     fn create(&self, path: &Path) -> io::Result<Box<dyn SegmentWriter>> {
-        let file = OpenOptions::new()
-            .create_new(true)
-            .append(true)
-            .mode(FILE_MODE)
-            .open(path)?;
+        let file = File::from(rustix::fs::open(
+            path,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::APPEND
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from_raw_mode(FILE_MODE),
+        )?);
         Ok(Box::new(OsSegment(file)))
     }
 
     fn append(&self, path: &Path) -> io::Result<Box<dyn SegmentWriter>> {
-        let file = OpenOptions::new().append(true).open(path)?;
+        let file = File::from(rustix::fs::open(
+            path,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::APPEND
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?);
         Ok(Box::new(OsSegment(file)))
     }
 }
@@ -684,7 +698,15 @@ fn parse_segment_name(name: &str) -> Option<(u64, u64)> {
 }
 
 fn sync_directory(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+    let file = File::from(rustix::fs::open(
+        dir,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?);
+    file.sync_all()
 }
 
 // ---- Recovery ------------------------------------------------------------
@@ -707,6 +729,9 @@ fn check_plain(path: &Path, directory: bool) -> Result<fs::Metadata, LogError> {
     };
     if !kind_ok {
         return Err(LogError::NotPlain);
+    }
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(LogError::InsecurePermissions);
     }
     if metadata.mode() & OTHERS_MASK != 0 {
         return Err(LogError::InsecurePermissions);
@@ -741,7 +766,17 @@ fn prepare_directory(dir: &Path) -> Result<(), LogError> {
 /// releases it when the process ends, however it ends: a crashed process
 /// leaves nothing behind that blocks its successor.
 fn lock_directory(dir: &Path) -> Result<File, LogError> {
-    let file = File::open(dir).map_err(io_error("opening the log directory to lock it"))?;
+    let file = File::from(
+        rustix::fs::open(
+            dir,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|source| io_error("opening the log directory to lock it")(source.into()))?,
+    );
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(fs::TryLockError::WouldBlock) => Err(LogError::InUse),
@@ -871,10 +906,17 @@ where
 }
 
 fn truncate(path: &Path, len: u64) -> Result<(), LogError> {
-    let file = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(io_error("opening the last segment to repair it"))?;
+    let file = File::from(
+        rustix::fs::open(
+            path,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|source| io_error("opening the last segment to repair it")(source.into()))?,
+    );
     file.set_len(len)
         .map_err(io_error("truncating the last segment"))?;
     file.sync_all()
@@ -996,11 +1038,26 @@ where
     E: From<LogError>,
     F: FnMut(u64, &[u8]) -> Result<(), E>,
 {
-    let file = File::open(path).map_err(io_error("opening a segment"))?;
-    let file_len = file
+    let file = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|source| io_error("opening a segment")(source.into()))?;
+    let meta = file
         .metadata()
-        .map_err(io_error("reading a segment's size"))?
-        .len();
+        .map_err(io_error("reading a segment's metadata"))?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(LogError::NotPlain.into());
+    }
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & OTHERS_MASK != 0 {
+        return Err(LogError::InsecurePermissions.into());
+    }
+    let file_len = meta.len();
     let mut reader = BufReader::with_capacity(SCAN_BUFFER, file);
     let mut buffer = Vec::new();
     let mut info = SegmentInfo::empty(path.to_path_buf(), first_seq);
@@ -1067,7 +1124,17 @@ fn read_entries(
             None => (0, 0),
         };
         let mut seq = segment.first_seq.saturating_add(skipped_records);
-        let mut file = match File::open(&segment.path) {
+        let mut file = match rustix::fs::open(
+            &segment.path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(io::Error::from)
+        {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(LogError::Replaced);
@@ -1393,4 +1460,51 @@ fn write_replacement(
     }
     file.sync_data()
         .map_err(io_error("syncing the replacement"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::{check_plain, scan_segment};
+    use crate::LogError;
+
+    #[test]
+    fn check_plain_and_scan_segment_refuse_symlink_hardlink_and_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.wal");
+        std::fs::write(&target, b"").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let link = dir.path().join("link.wal");
+        symlink(&target, &link).unwrap();
+        assert!(matches!(check_plain(&link, false), Err(LogError::NotPlain)));
+        assert!(matches!(
+            scan_segment::<LogError, _>(&link, 1, 1024, &mut |_, _| Ok(())),
+            Err(LogError::Io { .. })
+        ));
+
+        let fifo = dir.path().join("fifo.wal");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(check_plain(&fifo, false), Err(LogError::NotPlain)));
+        assert!(matches!(
+            scan_segment::<LogError, _>(&fifo, 1, 1024, &mut |_, _| Ok(())),
+            Err(LogError::NotPlain)
+        ));
+
+        let alias = dir.path().join("alias.wal");
+        std::fs::hard_link(&target, &alias).unwrap();
+        assert!(matches!(
+            scan_segment::<LogError, _>(&target, 1, 1024, &mut |_, _| Ok(())),
+            Err(LogError::NotPlain)
+        ));
+    }
 }

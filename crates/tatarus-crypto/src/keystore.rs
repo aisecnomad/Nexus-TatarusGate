@@ -493,7 +493,16 @@ fn read_private_file(
     }
     check_private(&before, what)?;
 
-    let file = File::open(&path).map_err(io_error)?;
+    let file = rustix::fs::open(
+        &path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|source| io_error(source.into()))?;
     // The checks above were on a name; the read is on an open file. Check
     // the open file too, and that it is the file that was examined, so that
     // swapping the name for a link in between gains nothing.

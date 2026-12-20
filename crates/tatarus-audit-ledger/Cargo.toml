@@ -18,6 +18,7 @@ tatarus-canon.workspace = true
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
 tatarus-trust.workspace = true
+rustix.workspace = true
 tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
 
 [dev-dependencies]

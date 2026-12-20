@@ -107,6 +107,6 @@ pub use facts::{
 };
 pub use recorder::{
     AnsweredIntent, BackendOutcome, BackendResult, CallByDigest, Closed, DispatchRecorder,
-    IntentByDigest, IntentRefused, OpenIntent, OutcomeRecord, PendingOutcome, RecordRefused,
-    Recorded, RetryError, UnrecordedCause,
+    IntentByDigest, IntentRefused, OpenIntent, OutcomeRecord, PairedRotationError, PendingOutcome,
+    RecordRefused, Recorded, RetryError, UnrecordedCause,
 };

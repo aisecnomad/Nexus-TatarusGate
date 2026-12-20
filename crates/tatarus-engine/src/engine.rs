@@ -885,14 +885,18 @@ impl DecisionEngine {
             return;
         }
 
+        // Upstream identity layers must bind tenant IDs to provisioned tenants
+        // well below MAX_FINALIZED_TENANTS. If the table ever saturates, evict
+        // the smallest tenant bucket (tie-breaking by LRU) rather than wiping
+        // a busy tenant's finalized replay history for a single-entry churn key.
         if !self.finalized_operations.contains_key(&tenant_id)
             && self.finalized_operations.len() >= MAX_FINALIZED_TENANTS
-            && let Some(lru_key) = self
+            && let Some(victim_key) = self
                 .finalized_operations
                 .iter()
-                .min_by_key(|(_, bucket)| bucket.last_active_seq)
+                .min_by_key(|(_, bucket)| (bucket.entries.len(), bucket.last_active_seq))
                 .map(|(k, _)| k.clone())
-            && let Some(removed) = self.finalized_operations.remove(&lru_key)
+            && let Some(removed) = self.finalized_operations.remove(&victim_key)
         {
             self.finalized_total = self.finalized_total.saturating_sub(removed.entries.len());
         }
@@ -1560,5 +1564,52 @@ mod tests {
             &tatarus_canon::Limits::DEFAULT,
         ).unwrap();
         assert!(!super::is_bare_arguments(&disguised));
+    }
+
+    #[test]
+    fn finalized_tenant_eviction_preserves_busy_tenant_under_singleton_churn() {
+        use super::{
+            BudgetLedger, DecisionEngine, MAX_FINALIZED_TENANTS, OperationId, PolicyStore, Txn,
+        };
+        use tatarus_core::TrustDomain;
+        use tatarus_policy::{
+            ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleSource, BundleVersion, PlatformFloor,
+            PolicySchema,
+        };
+
+        let schema = PolicySchema::parse(BASE_SCHEMA).unwrap();
+        let floor = PlatformFloor::load(&BundleSource {
+            policies: "",
+            version: BundleVersion(1),
+            schema: &schema,
+            annotation_semantics: ANNOTATION_SEMANTICS,
+        })
+        .unwrap();
+        let store =
+            PolicyStore::new(TrustDomain::parse("corp.example").unwrap(), floor, []).unwrap();
+        let mut engine = DecisionEngine::new(store, BudgetLedger::default());
+        let tree_a = Txn::from_random([1; 16]);
+        let tree_b = Txn::from_random([2; 16]);
+        let op1 = OperationId::from_random([3; 16]);
+        let op2 = OperationId::from_random([4; 16]);
+
+        // Populate a busy tenant first (oldest last_active_seq, 2 entries).
+        engine.record_finalized("busy".to_owned(), tree_a.clone(), op1.clone());
+        engine.record_finalized("busy".to_owned(), tree_b.clone(), op2.clone());
+
+        // Fill remaining slots up to MAX_FINALIZED_TENANTS with single-entry tenants.
+        for i in 1..MAX_FINALIZED_TENANTS {
+            engine.record_finalized(format!("churn-{i}"), tree_a.clone(), op1.clone());
+        }
+        assert_eq!(engine.finalized_operations.len(), MAX_FINALIZED_TENANTS);
+
+        // One more churn tenant must evict the oldest singleton ("churn-1"), not "busy".
+        engine.record_finalized("churn-overflow".to_owned(), tree_a.clone(), op1.clone());
+        assert_eq!(engine.finalized_operations.len(), MAX_FINALIZED_TENANTS);
+        assert!(engine.is_finalized("busy", &tree_a, &op1));
+        assert!(engine.is_finalized("busy", &tree_b, &op2));
+        assert!(!engine.is_finalized("churn-1", &tree_a, &op1));
+        assert!(engine.is_finalized("churn-overflow", &tree_a, &op1));
+        assert_eq!(engine.finalized_total, MAX_FINALIZED_TENANTS + 1);
     }
 }

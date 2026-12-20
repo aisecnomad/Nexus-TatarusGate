@@ -270,8 +270,16 @@ fn check_credentials(probe: &BoundaryProbe<'_>) -> Result<(), String> {
 }
 
 fn check_ruleset(path: &Path, expected: &Sha256Digest) -> Result<(), String> {
-    let file = File::open(path)
-        .map_err(|error| format!("{} cannot be opened: {error}", path.display()))?;
+    let file = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|error| format!("{} cannot be opened: {error}", path.display()))?;
     let metadata = file
         .metadata()
         .map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
