@@ -1584,6 +1584,16 @@ fn a_configuration_is_checked_before_anything_starts() {
         ]),
         ConfigError::SharedPath { index: 2 }
     );
+    // Exact paths remain exclusive even when only one of the two declared
+    // engines recognizes the role alias. Check both insertion orders.
+    let mut other_engine = globex.clone();
+    other_engine.engine = "azure".to_owned();
+    for secrets in [
+        vec![billing(), other_engine.clone()],
+        vec![other_engine, billing()],
+    ] {
+        assert_eq!(refused(secrets), ConfigError::SharedPath { index: 1 });
+    }
     globex.vault_path = "database/creds/globex".to_owned();
     let vault = start(vec![billing(), spec("billing/other", VAULT_PATH), globex]).unwrap();
     assert_eq!(vault.secrets(), 3);

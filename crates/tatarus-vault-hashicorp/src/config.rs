@@ -267,14 +267,14 @@ pub(crate) fn validate(config: &HashiCorpConfig) -> Result<(LoginRequest, Table)
             Duration::from_secs(1),
         )
         .map_err(|source| ConfigError::Credential { index, source })?;
-        let share_key = canonical_role_key(&spec.engine, &spec.vault_path);
-        match tenant_of_path.entry(share_key) {
-            Entry::Occupied(tenant) if *tenant.get() != spec.tenant_id.as_str() => {
+        // Always reserve the literal path. A mismatched engine declaration
+        // must not put the same path into a different tenant's namespace.
+        let exact = PathKey::Exact(&spec.vault_path);
+        let alias = canonical_role_key(&spec.engine, &spec.vault_path);
+        for key in std::iter::once(exact).chain((alias != exact).then_some(alias)) {
+            let tenant = tenant_of_path.entry(key).or_insert(spec.tenant_id.as_str());
+            if *tenant != spec.tenant_id.as_str() {
                 return Err(ConfigError::SharedPath { index });
-            }
-            Entry::Occupied(_) => {}
-            Entry::Vacant(slot) => {
-                slot.insert(spec.tenant_id.as_str());
             }
         }
         let references = table.0.entry(spec.tenant_id.clone()).or_default();
