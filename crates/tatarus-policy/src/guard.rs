@@ -573,6 +573,18 @@ enum Clause {
     Unless,
 }
 
+impl Clause {
+    /// Negation swaps which constant value is vacuous: a `when { !e }` is
+    /// vacuous iff `e` is always false, which is the same polarity as
+    /// `unless { e }`.
+    const fn flip(self) -> Self {
+        match self {
+            Self::When => Self::Unless,
+            Self::Unless => Self::When,
+        }
+    }
+}
+
 /// Whether `expression` narrows a permit in `clause`.
 ///
 /// A shape this analysis cannot classify does not, so an unmodelled
@@ -613,7 +625,10 @@ fn clause_restricts(
         }
     };
     Ok(match operator.as_str() {
-        "!" => child(body.get("arg"))?,
+        "!" => match body.get("arg") {
+            Some(inner) => clause_restricts(inner, schema, below, clause.flip())?,
+            None => false,
+        },
         "&&" | "||" => {
             let (left, right) = (child(body.get("left"))?, child(body.get("right"))?);
             // A disjunction scopes a `when` only when both sides can refuse:
@@ -626,14 +641,16 @@ fn clause_restricts(
             }
         }
         "if-then-else" => {
-            let condition = truth(
-                body.get("if").unwrap_or(&Value::Null),
-                &space,
-                schema,
-                below,
-            )?;
-            let then_branch = child(body.get("then"))?;
-            let else_branch = child(body.get("else"))?;
+            let cond_expr = body.get("if").unwrap_or(&Value::Null);
+            let condition = truth(cond_expr, &space, schema, below)?;
+            let then_expr = body
+                .get("then")
+                .map(|t| substitute_assumption(t, cond_expr, true, 0));
+            let else_expr = body
+                .get("else")
+                .map(|e| substitute_assumption(e, cond_expr, false, 0));
+            let then_branch = child(then_expr.as_ref())?;
+            let else_branch = child(else_expr.as_ref())?;
             if condition.t == space.all {
                 then_branch
             } else if condition.f == space.all {
@@ -762,6 +779,9 @@ fn truth(
         },
         "!" => operand("arg")?.not(),
         "&&" => {
+            if schema.is_some() && is_and_contradiction(expression, schema) {
+                return Ok(Tri::constant(false, &space.all));
+            }
             let (left, right) = (operand("left")?, operand("right")?);
             Tri {
                 t: left.t.and(&right.t),
@@ -780,7 +800,25 @@ fn truth(
         }
         "if-then-else" => {
             let condition = operand("if")?;
-            let (then, otherwise) = (operand("then")?, operand("else")?);
+            let (then, otherwise) = if let Some(cond_expr) = body.get("if") {
+                let then_val = match body.get("then") {
+                    Some(t) => {
+                        let sub = substitute_assumption(t, cond_expr, true, 0);
+                        truth(&sub, space, schema, below)?
+                    }
+                    None => Tri::unknown(),
+                };
+                let else_val = match body.get("else") {
+                    Some(e) => {
+                        let sub = substitute_assumption(e, cond_expr, false, 0);
+                        truth(&sub, space, schema, below)?
+                    }
+                    None => Tri::unknown(),
+                };
+                (then_val, else_val)
+            } else {
+                (operand("then")?, operand("else")?)
+            };
             // Where the condition is unknown, the result is known only if
             // both branches agree.
             let unknown = space.all.without(&condition.t.or(&condition.f));
@@ -905,6 +943,11 @@ fn truth(
                 // (`principal == principal`, `principal.namespace == principal.namespace`,
                 // `decimal("1.0") == decimal("1.0")`, etc.) holds on every request.
                 equal = Tri::constant(true, &space.all);
+            } else if schema.is_some()
+                && let Some(val) =
+                    eval_bounded_int_comparison("==", body.get("left"), body.get("right"))
+            {
+                equal = Tri::constant(val, &space.all);
             }
             if operator == "==" { equal } else { equal.not() }
         }
@@ -1066,6 +1109,24 @@ fn eval_bounded_int_comparison(
                     None
                 }
             }
+            "==" => {
+                if lit < min_v || lit > max_v {
+                    Some(false)
+                } else if min_v == max_v && min_v == lit {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            "!=" => {
+                if lit < min_v || lit > max_v {
+                    Some(true)
+                } else if min_v == max_v && min_v == lit {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
     }
@@ -1075,6 +1136,8 @@ fn eval_bounded_int_comparison(
             "<=" => ">=",
             ">" => "<",
             ">=" => "<=",
+            "==" => "==",
+            "!=" => "!=",
             _ => return None,
         };
         return eval_bounded_int_comparison(flipped, right, left);
@@ -1340,6 +1403,242 @@ fn is_or_tautology(expr: &Value, schema: Option<&PolicySchema>) -> bool {
     }
 
     false
+}
+
+fn flatten_and<'a>(expr: &'a Value, out: &mut Vec<&'a Value>, depth: usize) {
+    if depth <= 64
+        && let Some(obj) = expr.as_object()
+        && obj.len() == 1
+        && let Some(and_body) = obj.get("&&").and_then(Value::as_object)
+        && let (Some(l), Some(r)) = (and_body.get("left"), and_body.get("right"))
+    {
+        flatten_and(l, out, depth.saturating_add(1));
+        flatten_and(r, out, depth.saturating_add(1));
+        return;
+    }
+    out.push(expr);
+}
+
+/// Detects structural boolean contradictions across flattened `&&` conjuncts
+/// (the De Morgan dual of [`is_or_tautology`]):
+/// - `P && !P` for total error-free `P`
+/// - `A == B && A != B` for total error-free `A, B`
+/// - `A < B && A >= B`, `A <= B && A > B`, and `A < B && B < A` for total error-free `A, B`
+/// - Exhaustive exclusion `action != tools/call && action != tools/list`
+fn is_and_contradiction(expr: &Value, schema: Option<&PolicySchema>) -> bool {
+    let mut conjuncts = Vec::new();
+    flatten_and(expr, &mut conjuncts, 0);
+    if conjuncts.len() < 2 {
+        return false;
+    }
+
+    // 1. `P && !P`
+    for c in &conjuncts {
+        if let Some(neg_arg) = c
+            .as_object()
+            .filter(|o| o.len() == 1)
+            .and_then(|o| o.get("!"))
+            .and_then(Value::as_object)
+            .and_then(|b| b.get("arg"))
+            && is_total_pure_expr(neg_arg, 0)
+            && conjuncts.contains(&neg_arg)
+        {
+            return true;
+        }
+    }
+
+    // 2. `A == B && A != B` and contradictory inequalities (`<` vs `>=`, `<=` vs `>`, `A < B && B < A`).
+    let mut eq_pairs: Vec<(&Value, &Value)> = Vec::new();
+    let mut neq_pairs: Vec<(&Value, &Value)> = Vec::new();
+    let mut lt_pairs: Vec<(&Value, &Value)> = Vec::new();
+    let mut ge_pairs: Vec<(&Value, &Value)> = Vec::new();
+    for c in &conjuncts {
+        let Some(obj) = c.as_object().filter(|o| o.len() == 1) else {
+            continue;
+        };
+        let Some((op, body)) = obj.iter().next() else {
+            continue;
+        };
+        let Some(bmap) = body.as_object() else {
+            continue;
+        };
+        let (Some(l), Some(r)) = (bmap.get("left"), bmap.get("right")) else {
+            continue;
+        };
+        if !is_total_pure_expr(l, 0) || !is_total_pure_expr(r, 0) {
+            continue;
+        }
+        match op.as_str() {
+            "==" => eq_pairs.push((l, r)),
+            "!=" => neq_pairs.push((l, r)),
+            "<" => lt_pairs.push((l, r)),
+            ">" => lt_pairs.push((r, l)),
+            ">=" => ge_pairs.push((l, r)),
+            "<=" => ge_pairs.push((r, l)),
+            _ => {}
+        }
+    }
+    for (el, er) in &eq_pairs {
+        if neq_pairs
+            .iter()
+            .any(|(nl, nr)| (nl == el && nr == er) || (nl == er && nr == el))
+        {
+            return true;
+        }
+    }
+    for (ll, lr) in &lt_pairs {
+        if ge_pairs.iter().any(|(gl, gr)| gl == ll && gr == lr)
+            || lt_pairs.iter().any(|(ol, or)| ol == lr && or == ll)
+        {
+            return true;
+        }
+    }
+
+    // 3. Exhaustive schema action exclusion (`action != tools/call && action != tools/list`).
+    if let Some(schema) = schema {
+        let call_type = schema.tools_call().type_name().to_string();
+        let call_id = schema.tools_call().id().escaped();
+        let list_type = schema.tools_list().type_name().to_string();
+        let list_id = schema.tools_list().id().escaped();
+        let mut excludes_call = false;
+        let mut excludes_list = false;
+        for c in &conjuncts {
+            let Some(obj) = c.as_object().filter(|o| o.len() == 1) else {
+                continue;
+            };
+            if let Some(neq_b) = obj.get("!=").and_then(Value::as_object) {
+                let uid = if scope_var(neq_b.get("left")) == Some("action") {
+                    neq_b.get("right").and_then(entity_uid_literal)
+                } else if scope_var(neq_b.get("right")) == Some("action") {
+                    neq_b.get("left").and_then(entity_uid_literal)
+                } else {
+                    None
+                };
+                if let Some((ty, id)) = uid {
+                    if ty == call_type && id == call_id {
+                        excludes_call = true;
+                    }
+                    if ty == list_type && id == list_id {
+                        excludes_list = true;
+                    }
+                }
+            }
+        }
+        if excludes_call && excludes_list {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn bool_value_node(value: bool) -> Value {
+    let mut map = serde_json::Map::with_capacity(1);
+    map.insert("Value".to_owned(), Value::Bool(value));
+    Value::Object(map)
+}
+
+/// Whether `a` and `b` are exact boolean complements of each other (assuming
+/// both evaluate without error).
+fn are_complementary_exprs(a: &Value, b: &Value) -> bool {
+    fn neg_of(expr: &Value) -> Option<&Value> {
+        expr.as_object()
+            .filter(|o| o.len() == 1)?
+            .get("!")?
+            .as_object()?
+            .get("arg")
+    }
+    if neg_of(a) == Some(b) || neg_of(b) == Some(a) {
+        return true;
+    }
+    fn cmp_parts(expr: &Value) -> Option<(&str, &Value, &Value)> {
+        let obj = expr.as_object().filter(|o| o.len() == 1)?;
+        let (op, body) = obj.iter().next()?;
+        let map = body.as_object()?;
+        Some((op.as_str(), map.get("left")?, map.get("right")?))
+    }
+    let (Some((op_a, al, ar)), Some((op_b, bl, br))) = (cmp_parts(a), cmp_parts(b)) else {
+        return false;
+    };
+    match (op_a, op_b) {
+        ("==", "!=") | ("!=", "==") => (al == bl && ar == br) || (al == br && ar == bl),
+        ("<", ">=") | (">=", "<") | ("<=", ">") | (">", "<=") => al == bl && ar == br,
+        ("<", "<=") | ("<=", "<") | (">", ">=") | (">=", ">") => al == br && ar == bl,
+        _ => false,
+    }
+}
+
+/// Substitutes an already-established boolean condition `cond == assumed` into
+/// a branch expression of `if cond then ... else ...`. Because Cedar
+/// expressions are pure and deterministic within a request, evaluating `cond`
+/// (or its complement) again inside the branch yields the known boolean value.
+fn substitute_assumption(expr: &Value, cond: &Value, assumed: bool, depth: usize) -> Value {
+    if depth > MAX_EXPRESSION_DEPTH {
+        return expr.clone();
+    }
+    if expr == cond {
+        return bool_value_node(assumed);
+    }
+    if are_complementary_exprs(expr, cond) {
+        return bool_value_node(!assumed);
+    }
+    let Some(obj) = expr.as_object().filter(|o| o.len() == 1) else {
+        return expr.clone();
+    };
+    let Some((op, body)) = obj.iter().next() else {
+        return expr.clone();
+    };
+    let next = depth.saturating_add(1);
+    let Some(body_map) = body.as_object() else {
+        return expr.clone();
+    };
+    match op.as_str() {
+        "!" => {
+            let mut new_body = body_map.clone();
+            if let Some(arg) = body_map.get("arg") {
+                new_body.insert(
+                    "arg".to_owned(),
+                    substitute_assumption(arg, cond, assumed, next),
+                );
+            }
+            let mut outer = serde_json::Map::with_capacity(1);
+            outer.insert(op.clone(), Value::Object(new_body));
+            Value::Object(outer)
+        }
+        "&&" | "||" | "==" | "!=" => {
+            let mut new_body = body_map.clone();
+            if let Some(left) = body_map.get("left") {
+                new_body.insert(
+                    "left".to_owned(),
+                    substitute_assumption(left, cond, assumed, next),
+                );
+            }
+            if let Some(right) = body_map.get("right") {
+                new_body.insert(
+                    "right".to_owned(),
+                    substitute_assumption(right, cond, assumed, next),
+                );
+            }
+            let mut outer = serde_json::Map::with_capacity(1);
+            outer.insert(op.clone(), Value::Object(new_body));
+            Value::Object(outer)
+        }
+        "if-then-else" => {
+            let mut new_body = body_map.clone();
+            for field in ["if", "then", "else"] {
+                if let Some(sub) = body_map.get(field) {
+                    new_body.insert(
+                        field.to_owned(),
+                        substitute_assumption(sub, cond, assumed, next),
+                    );
+                }
+            }
+            let mut outer = serde_json::Map::with_capacity(1);
+            outer.insert(op.clone(), Value::Object(new_body));
+            Value::Object(outer)
+        }
+        _ => expr.clone(),
+    }
 }
 
 /// Whether `expression` is a literal set of entity UIDs that includes every

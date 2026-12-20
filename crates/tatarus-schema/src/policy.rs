@@ -76,7 +76,9 @@ pub enum PolicyType {
 pub enum OpaqueReason {
     /// The subschema does not prove one of the types policy can read: it is a
     /// union (`"type": ["string", "integer"]`), an array of anything other
-    /// than one scalar type, a `oneOf`, or has no type at all.
+    /// than one scalar type, a `oneOf`, a `$ref` beside `properties`,
+    /// `allOf`, `anyOf` or `oneOf` that could declare members the target does
+    /// not list, or has no type at all.
     UnreadableType,
     /// The name is not a Cedar identifier (`[A-Za-z_][A-Za-z0-9_]*`).
     NotAnIdentifier,
@@ -176,12 +178,7 @@ impl<'n> Derive<'n> {
         for _ in 0..=self.max_hops {
             let rules = self.rules(id)?;
             match rules.reference {
-                Some(target)
-                    if rules.properties.is_empty()
-                        && rules.all_of.is_empty()
-                        && rules.any_of.is_empty()
-                        && rules.one_of.is_empty() =>
-                {
+                Some(target) if !declares_beside_reference(rules) => {
                     id = target;
                 }
                 Some(_) | None => return Some(rules),
@@ -419,6 +416,15 @@ impl<'n> Derive<'n> {
             };
         }
         match rules.reference {
+            // In Draft 2020-12 a `$ref` applies beside its siblings, and a
+            // sibling `properties`, `allOf`, `anyOf` or `oneOf` can declare
+            // members that pass validation but that the target's record does
+            // not list. Following the target would drop them from the
+            // projection without listing them as opaque (`CCA-031`), so the
+            // property as a whole is opaque, as `root_rules` treats the root.
+            Some(_) if declares_beside_reference(rules) => {
+                Class::Opaque(OpaqueReason::UnreadableType)
+            }
             // Whatever else this subschema says only narrows what the
             // target accepts.
             Some(target) if hops < self.max_hops => {
@@ -515,6 +521,16 @@ impl<'n> Derive<'n> {
     }
 }
 
+/// Whether a subschema declares property names next to its `$ref`, through
+/// `properties` or a composition branch. Such a subschema accepts members
+/// that the target alone does not list, so it is not read as the target.
+fn declares_beside_reference(rules: &Rules) -> bool {
+    !rules.properties.is_empty()
+        || !rules.all_of.is_empty()
+        || !rules.any_of.is_empty()
+        || !rules.one_of.is_empty()
+}
+
 /// The scalar type of a set of exactly one type name.
 fn scalar_of(types: TypeSet) -> Option<PolicyType> {
     if types == TypeSet::of(TypeSet::STRING) {
@@ -567,7 +583,8 @@ fn is_identifier(name: &str) -> bool {
 /// the top-level `properties` of the schema.
 ///
 /// The derivation runs once, in [`compile`](crate::compile). A property is
-/// readable when, after following a local `$ref` and taking the nullable
+/// readable when, after following a local `$ref` that has no sibling
+/// `properties`, `allOf`, `anyOf` or `oneOf` and taking the nullable
 /// form (`anyOf: [T, {"type": "null"}]` or `"type": [T, "null"]`) apart, its
 /// subschema is one of:
 ///

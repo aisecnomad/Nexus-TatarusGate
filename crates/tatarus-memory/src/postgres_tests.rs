@@ -8,6 +8,8 @@ mod custody;
 mod fixture;
 #[path = "postgres_tests/holds.rs"]
 mod holds;
+#[path = "postgres_tests/upgrade.rs"]
+mod upgrade;
 
 use approval_fixture::{TestWorld, build_es256_assertion, self_hold};
 use fixture::{DATABASE, Database, WRITER};
@@ -231,6 +233,7 @@ async fn tls_store_persists_encrypted_records_and_preserves_tombstones() {
         GRANT EXECUTE ON FUNCTION tatarus_memory.put(bytea, bytea, text, bytea),
             tatarus_memory.put_with_lineage(bytea, bytea, text, bytea, bytea[], bytea[]) TO tatarus_writer",
     );
+    upgrade::upgrade_section_rehardens_earlier_functions(&db);
     let identity = WorkloadIdentity::from_pem(
         client_cert.cert_chain_pem().as_bytes(),
         client_cert.private_key_pem().as_bytes(),

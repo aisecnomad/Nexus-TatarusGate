@@ -487,4 +487,62 @@ mod tests {
                 .contains("a memory write requires 32-byte addresses, key_id and ciphertext")
         );
     }
+
+    /// Returns the `CREATE FUNCTION` statement for `name` in `migration`,
+    /// through the closing `$$;`.
+    fn function_definition<'a>(migration: &'a str, name: &str) -> &'a str {
+        let start = migration
+            .find(&format!("CREATE FUNCTION tatarus_memory.{name}("))
+            .unwrap();
+        let end = start
+            .saturating_add(migration[start..].find("\n$$;\n").unwrap())
+            .saturating_add("\n$$;\n".len());
+        &migration[start..end]
+    }
+
+    #[test]
+    fn lineage_upgrade_section_recreates_hardened_earlier_functions_verbatim() {
+        const ERASURE: &str = include_str!("../sql/erasure.sql");
+        const PROMOTION: &str = include_str!("../sql/promotion.sql");
+        const DERIVED: &str = include_str!("../sql/derived.sql");
+        let section = &DERIVED[DERIVED
+            .find("-- For an existing derived table, apply from here")
+            .unwrap()..];
+        for (migration, name) in [
+            (ERASURE, "lock_subject"),
+            (ERASURE, "lock_partition"),
+            (ERASURE, "set_legal_hold"),
+            (ERASURE, "put"),
+            (PROMOTION, "promote"),
+        ] {
+            let replacement = function_definition(migration, name).replacen(
+                "CREATE FUNCTION",
+                "CREATE OR REPLACE FUNCTION",
+                1,
+            );
+            assert!(
+                section.contains(&replacement),
+                "the derived.sql upgrade section must re-create {name} exactly as the base migration"
+            );
+        }
+        for revoke in [
+            "REVOKE ALL ON FUNCTION tatarus_memory.lock_subject(text, text) FROM PUBLIC;",
+            "REVOKE ALL ON FUNCTION tatarus_memory.lock_partition(bytea) FROM PUBLIC;",
+            "REVOKE ALL ON FUNCTION tatarus_memory.put(bytea, bytea, text, bytea) FROM PUBLIC;",
+            "REVOKE ALL ON FUNCTION tatarus_memory.promote(text, text, bytea, bytea, text, bytea, bytea, bytea, text, bytea, bigint) FROM PUBLIC;",
+            "REVOKE ALL ON FUNCTION tatarus_memory.set_legal_hold(text, text, boolean) FROM PUBLIC;",
+        ] {
+            assert!(section.contains(revoke), "missing {revoke}");
+        }
+        // holds.sql drops the three-argument legal hold; the section may only
+        // replace it where it still exists.
+        let guard = section
+            .find("IF to_regprocedure('tatarus_memory.set_legal_hold(text,text,boolean)') IS NOT NULL")
+            .unwrap();
+        let hold = section
+            .find("CREATE OR REPLACE FUNCTION tatarus_memory.set_legal_hold(")
+            .unwrap();
+        assert!(guard < hold);
+        assert!(!section.contains("ALTER FUNCTION tatarus_memory.put("));
+    }
 }

@@ -9,11 +9,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use tatarus_core::limits::audit::INTENT_WITHOUT_OUTCOME_AFTER;
 use tatarus_core::{Jti, OperationId, Outcome, Sha256Digest, UnixMillis};
 use tatarus_wal::reconcile::{
-    Finding, FindingKind, RECEIPT_GRACE, ReceiptSummary, UnverifiedRecord, VerifiedRecords,
+    Attested, Finding, FindingKind, RECEIPT_GRACE, ReceiptSummary, UnverifiedRecord,
+    VerifiedRecords,
 };
-use tatarus_wal::statement::DispatchIntent;
+use tatarus_wal::statement::{DispatchIntent, DispatchOutcome};
 use tatarus_wal::{ReplicaUnion, VerifiedRecord, WalAccess, WalRecord, Writer};
 
 use crate::chain::{AuditLedger, ReceiptBody, ReceiptDecision};
@@ -119,7 +121,7 @@ pub fn reconcile_replica_union(
 fn matches_dispatch(
     writer: &Writer,
     receipt: &ReceiptBody,
-    attested: &tatarus_wal::reconcile::Attested<DispatchIntent>,
+    attested: &Attested<DispatchIntent>,
 ) -> bool {
     let intent = attested.statement();
     writer == attested.writer()
@@ -135,6 +137,65 @@ fn matches_dispatch(
 fn is_valid_execution_receipt(receipt: &ReceiptBody) -> bool {
     receipt.decision == ReceiptDecision::Allow
         && matches!(receipt.dispatch_outcome, None | Some(Outcome::Committed))
+}
+
+/// Whether a receipt's `dispatch_outcome` agrees with the Receipt WAL's authoritative
+/// outcome for its operation. An empty set of outcomes never agrees by default.
+///
+/// The receipt and the WAL outcome that closes the intent are both written by the
+/// instance that dispatched the call, and both say how the dispatch ended. The
+/// authority is chosen in this order:
+///
+/// 1. The outcomes with no `resolved_by` that `writer` signed: how the dispatch ended.
+///    The receipt must equal every one of them. An outcome signed by another instance
+///    closes nothing on the WAL side either, so it cannot vouch for this receipt.
+/// 2. Failing those, the resolutions that settle the operation (any outcome but
+///    `unknown`), by a person or by `writer`. The dispatch-ended outcome can be lost
+///    for good when its journal sets it aside as undeliverable, and a person then
+///    decides. A receipt of `unknown` is what such a resolution settles; any other
+///    receipt must equal every settling resolution.
+/// 3. Failing both, the WAL holds nothing to compare with. The outcome is delivered
+///    from a durable journal and may trail the receipt, so this agrees only while an
+///    intent `writer` signed is still inside the window after which the WAL itself
+///    reports it as an intent without outcome (`OBS-080`,
+///    [`INTENT_WITHOUT_OUTCOME_AFTER`]). Past it, the receipt names an outcome the WAL
+///    does not hold.
+fn outcome_agrees(
+    writer: &Writer,
+    receipt_outcome: Outcome,
+    intents: &[&Attested<DispatchIntent>],
+    outcomes: Option<&[&Attested<DispatchOutcome>]>,
+    now: UnixMillis,
+) -> bool {
+    let outcomes = outcomes.unwrap_or_default();
+    let mut ended = outcomes
+        .iter()
+        .filter(|o| o.statement().resolved_by.is_none() && o.writer() == writer)
+        .map(|o| o.statement().outcome)
+        .peekable();
+    if ended.peek().is_some() {
+        return ended.all(|o| o == receipt_outcome);
+    }
+    let mut settled = outcomes
+        .iter()
+        .filter(|o| {
+            let s = o.statement();
+            s.resolved_by.is_some()
+                && s.outcome != Outcome::Unknown
+                && (s.is_persons_decision() || o.writer() == writer)
+        })
+        .map(|o| o.statement().outcome)
+        .peekable();
+    if settled.peek().is_some() {
+        return receipt_outcome == Outcome::Unknown || settled.all(|o| o == receipt_outcome);
+    }
+    intents.iter().any(|i| {
+        i.writer() == writer
+            && now
+                < i.statement()
+                    .call_deadline
+                    .plus(INTENT_WITHOUT_OUTCOME_AFTER)
+    })
 }
 
 /// Pure completeness reconciliation over already-partitioned [`VerifiedRecords`] and [`UnverifiedRecord`]s.
@@ -340,12 +401,11 @@ pub fn reconcile_verified_records(
                     matches_dispatch(inst, receipt, attested)
                 }
             });
-            let outcome_match = match (receipt.dispatch_outcome, op_outcomes) {
-                (Some(r_out), Some(outcomes)) => outcomes
-                    .iter()
-                    .filter(|o| o.statement().resolved_by.is_none())
-                    .all(|o| o.statement().outcome == r_out),
-                _ => true,
+            let outcome_match = match receipt.dispatch_outcome {
+                Some(r_out) => {
+                    outcome_agrees(inst, r_out, op_intents, op_outcomes.map(Vec::as_slice), now)
+                }
+                None => true,
             };
             let jti_match = match &receipt.minted_jti {
                 Some(rjti) => op_mints.is_some_and(|set| set.contains(rjti)),

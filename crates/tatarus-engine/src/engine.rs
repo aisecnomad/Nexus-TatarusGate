@@ -74,6 +74,7 @@ fn resolve_string_zone(raw: &str, index: &ArgZoneIndex, key: &HmacKey) -> DataZo
     for kind in [ValueKind::Identifier, ValueKind::Url, ValueKind::Path] {
         let res = index.resolve(key, raw, kind);
         if res.forced_zone3
+            || res.matched_schema_literal
             || !res.all_seen_zones.is_empty()
             || (!generic_matched && res.confusable_of_trusted_value)
         {
@@ -84,9 +85,9 @@ fn resolve_string_zone(raw: &str, index: &ArgZoneIndex, key: &HmacKey) -> DataZo
 }
 
 /// Checks whether `raw` matches any observed Zone 3 entry, confusable skeleton,
-/// or `tenant_forced_zone3` entry across all `ValueKind`s without forcing
-/// short schema keys (e.g. `"id"`) or benign numeric literals (e.g. `10`) to
-/// Zone 3 on an untainted ephemeral tree.
+/// `tenant_forced_zone3` entry, or pinned schema/prompt literal (`INS-094`)
+/// across all `ValueKind`s without forcing short schema keys (e.g. `"id"`) or
+/// benign numeric literals (e.g. `10`) to Zone 3 on an untainted ephemeral tree.
 fn resolve_matched_or_unmatched_zone(raw: &str, index: &ArgZoneIndex, key: &HmacKey) -> DataZone {
     if tatarus_inspection::has_stealth_chars(raw)
         || raw.len() > tatarus_inspection::MAX_NORMALIZE_BYTES
@@ -96,12 +97,17 @@ fn resolve_matched_or_unmatched_zone(raw: &str, index: &ArgZoneIndex, key: &Hmac
     let mut worst = index.unmatched_zone();
     let generic = index.resolve(key, raw, ValueKind::Generic);
     let generic_matched = !generic.all_seen_zones.is_empty();
-    if generic.forced_zone3 || generic_matched || generic.confusable_of_trusted_value {
+    if generic.forced_zone3
+        || generic.matched_schema_literal
+        || generic_matched
+        || generic.confusable_of_trusted_value
+    {
         worst = worst.combine(generic.effective_zone);
     }
     for kind in [ValueKind::Identifier, ValueKind::Url, ValueKind::Path] {
         let res = index.resolve(key, raw, kind);
         if res.forced_zone3
+            || res.matched_schema_literal
             || !res.all_seen_zones.is_empty()
             || (!generic_matched && res.confusable_of_trusted_value)
         {
