@@ -165,7 +165,7 @@ def _parse_float(token: str) -> float:
             raise ProtocolError("json_number_precision")
         return value
     if abs(value) >= 2**53:
-        if abs(value) < 1e21 or len(token) > 64 or not any(ch in token for ch in ".eE"):
+        if abs(value) < 1e21 or len(token) > 64 or ("e" not in token and "E" not in token):
             raise ProtocolError("json_number_precision")
         # Require the canonical float spelling to denote the exact decimal value written.
         canonical = json.dumps(value, allow_nan=False)
