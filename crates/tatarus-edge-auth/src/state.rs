@@ -25,10 +25,49 @@ pub struct StoreUnavailable;
 /// store: about 140 requests a second, sustained, for one client key.
 pub const DEFAULT_PROOFS_PER_KEY: usize = 10_000;
 
-/// The default number of live proofs one authenticated `(issuer, subject)`
-/// principal may hold across all of its DPoP keys combined (`CC-SWARM-030`),
-/// preventing a single user minting fresh DPoP keys from exhausting global capacity.
+/// The most live proofs one authenticated `(issuer, subject)` principal may
+/// hold across all of its DPoP keys combined (`CC-SWARM-030`), so that one
+/// user minting fresh DPoP keys cannot use up the store. [`MemoryProofReplay::new`]
+/// takes this or [`fair_share_per_principal`] of the capacity, whichever is
+/// smaller: 10,000 proofs is one principal's share only of a store that holds
+/// at least 2,560,000.
 pub const DEFAULT_PROOFS_PER_PRINCIPAL: usize = 10_000;
+
+/// How many principals the default per-principal share lets fill the store
+/// together before it refuses every proof with `503`, once the capacity is at
+/// least `PRINCIPALS_SHARING_CAPACITY * MIN_PROOFS_PER_PRINCIPAL` (16,384).
+/// Below that capacity the [`MIN_PROOFS_PER_PRINCIPAL`] floor applies, so
+/// fewer principals can fill the store (for example, 16 at capacity 1,000).
+/// Below this share, each principal is held to its own limit and answered
+/// `429` instead, and the rest are served.
+pub const PRINCIPALS_SHARING_CAPACITY: usize = 256;
+
+/// The smallest default per-principal share, so that a tiny store, as tests
+/// and a single-user deployment use, still lets a principal send a burst.
+pub const MIN_PROOFS_PER_PRINCIPAL: usize = 64;
+
+/// The default per-principal share of a store of `capacity` live proofs:
+/// [`DEFAULT_PROOFS_PER_PRINCIPAL`], or [`capacity`](MemoryProofReplay::new)
+/// divided by [`PRINCIPALS_SHARING_CAPACITY`] and no less than
+/// [`MIN_PROOFS_PER_PRINCIPAL`], whichever is smaller. With the default
+/// capacity it is 3,906, about 55 requests a second sustained for one user
+/// across all of their keys; a deployment that needs more sets
+/// [`MemoryProofReplay::with_per_principal_limit`] and sizes the capacity
+/// with it.
+#[must_use]
+pub const fn fair_share_per_principal(capacity: usize) -> usize {
+    let share = capacity / PRINCIPALS_SHARING_CAPACITY;
+    let share = if share < MIN_PROOFS_PER_PRINCIPAL {
+        MIN_PROOFS_PER_PRINCIPAL
+    } else {
+        share
+    };
+    if share < DEFAULT_PROOFS_PER_PRINCIPAL {
+        share
+    } else {
+        DEFAULT_PROOFS_PER_PRINCIPAL
+    }
+}
 
 /// The default number of live held sessions one key may hold in the in-memory
 /// session store, preventing a single key from exhausting global capacity.
@@ -424,15 +463,24 @@ fn release_one(counts: &mut HashMap<Sha256Digest, usize>, owner: &Sha256Digest) 
 impl MemoryProofReplay {
     /// A store that holds at most `capacity` live proofs, at most
     /// [`DEFAULT_PROOFS_PER_KEY`] of them from one key, at most
-    /// [`DEFAULT_PROOFS_PER_PRINCIPAL`] from one principal, and remembers every
-    /// proof acceptable from `memory_since` on, the moment it is made.
+    /// [`fair_share_per_principal`]`(capacity)` from one principal, and
+    /// remembers every proof acceptable from `memory_since` on, the moment it
+    /// is made.
+    ///
+    /// The per-principal share follows the capacity so that for any store of
+    /// at least `PRINCIPALS_SHARING_CAPACITY * MIN_PROOFS_PER_PRINCIPAL`
+    /// (16,384) entries, fewer than [`PRINCIPALS_SHARING_CAPACITY`] principals
+    /// at their share cannot fill the store and turn every other principal's
+    /// proof into `503`: a principal at its share is answered `429` and the
+    /// store keeps serving the rest. Smaller stores keep the
+    /// [`MIN_PROOFS_PER_PRINCIPAL`] burst floor.
     #[must_use]
     pub fn new(capacity: usize, memory_since: UnixMillis) -> Self {
         Self {
             state: Mutex::new(ReplayState::default()),
             capacity,
             per_key: DEFAULT_PROOFS_PER_KEY,
-            per_principal: DEFAULT_PROOFS_PER_PRINCIPAL,
+            per_principal: fair_share_per_principal(capacity),
             memory_since,
         }
     }
@@ -1127,6 +1175,58 @@ mod tests {
     }
 
     #[test]
+    fn the_default_per_principal_share_cannot_fill_the_store_with_few_principals() {
+        // Default shares: capped, scaled, and floored.
+        assert_eq!(
+            fair_share_per_principal(DEFAULT_CAPACITY),
+            DEFAULT_CAPACITY / PRINCIPALS_SHARING_CAPACITY
+        );
+        assert_eq!(
+            fair_share_per_principal(PRINCIPALS_SHARING_CAPACITY * DEFAULT_PROOFS_PER_PRINCIPAL),
+            DEFAULT_PROOFS_PER_PRINCIPAL
+        );
+        assert_eq!(
+            fair_share_per_principal(usize::MAX),
+            DEFAULT_PROOFS_PER_PRINCIPAL
+        );
+        assert_eq!(fair_share_per_principal(100), MIN_PROOFS_PER_PRINCIPAL);
+        assert_eq!(fair_share_per_principal(0), MIN_PROOFS_PER_PRINCIPAL);
+
+        // A store for 256 x 100 proofs: one principal at its default share
+        // of 100 is told 429, and the store still has room for everyone
+        // else. Before, the default share was 10,000 whatever the capacity,
+        // so three principals could fill such a store and every later proof,
+        // from anyone, was 503.
+        let capacity = PRINCIPALS_SHARING_CAPACITY * 100;
+        let store = MemoryProofReplay::new(capacity, at(-100)).with_per_key_limit(usize::MAX);
+        assert_eq!(store.per_principal, 100);
+        let (k_alice, k_bob) = (key(1), key(2));
+        let jtis: Vec<String> = (0..=100).map(|n| format!("jti-{n}")).collect();
+        let mk = |k, n: usize, user| SeenProof {
+            key: k,
+            jti: &jtis[n],
+            principal: Some(("https://idp.example", user)),
+            accepted_from: at(0).minus(Duration::from_secs(10)),
+            until: at(0).plus(Duration::from_secs(60)),
+        };
+        for n in 0..100 {
+            assert_eq!(
+                store.use_proof(&mk(&k_alice, n, "alice"), at(0)),
+                Ok(ProofUse::First)
+            );
+        }
+        assert_eq!(
+            store.use_proof(&mk(&k_alice, 100, "alice"), at(0)),
+            Ok(ProofUse::OverQuota)
+        );
+        assert_eq!(
+            store.use_proof(&mk(&k_bob, 0, "bob"), at(0)),
+            Ok(ProofUse::First)
+        );
+        assert_eq!(store.len(), 101);
+    }
+
+    #[test]
     fn an_expired_proof_refused_to_another_principal_leaves_every_count_exact() {
         // Review of PR 166: an expired entry presented again under a second
         // principal who is at its share was refused, but kept naming the
@@ -1392,5 +1492,16 @@ mod tests {
         let other = SessionId::of_sid("https://idp.example", "other-session");
         assert_eq!(restarted.is_held(&other, at(4_599)), Err(StoreUnavailable));
         assert_eq!(restarted.is_held(&other, at(4_600)), Ok(false));
+    }
+
+    #[test]
+    fn fair_share_per_principal_bounds_floor_and_ceiling() {
+        assert_eq!(fair_share_per_principal(1_000), MIN_PROOFS_PER_PRINCIPAL);
+        assert_eq!(fair_share_per_principal(16_384), 64);
+        assert_eq!(fair_share_per_principal(25_600), 100);
+        assert_eq!(
+            fair_share_per_principal(10_000_000),
+            DEFAULT_PROOFS_PER_PRINCIPAL
+        );
     }
 }

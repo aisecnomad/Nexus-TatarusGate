@@ -326,6 +326,92 @@ impl<'a> Conditions<'a> {
         Ok(paths)
     }
 
+    /// The values that the conditions use whole although a request may leave
+    /// out an attribute inside them: a record that the schema declares with an
+    /// optional attribute, or a record or a set that holds such a record at any
+    /// depth. Each is returned as its path from a variable, such as
+    /// `context.input.from`.
+    ///
+    /// Cedar compares records by their attributes, so `a == b`, `a != b` and
+    /// the set tests `contains`, `containsAll` and `containsAny` read which
+    /// optional attributes of their operands are there, and no `has` test
+    /// says so. A forbid `when { context.input.from == context.input.to }`
+    /// stops matching when a request leaves out an optional attribute of one
+    /// of the two, and a permit `when { context.input.from != context.input.to
+    /// }` starts to. The two analyses of missing values do not see that: both
+    /// follow `has` tests.
+    ///
+    /// A value is used whole wherever it stands, except as the subject of an
+    /// attribute read or a `has` test, which read one attribute and not the
+    /// value, and as the subject of `isEmpty`, which reads no attribute at
+    /// all. The walk does not interpret any other operator, so one that this
+    /// code has never seen counts as a use. A variable is never reported:
+    /// `principal` and `resource` are entities, which are equal when their
+    /// identifiers are, and `context` as a whole value is refused by the
+    /// loader for every policy.
+    pub(crate) fn whole_values_with_an_optional_attribute(
+        &self,
+        schema: &PolicySchema,
+        tools_list: bool,
+    ) -> BTreeSet<Path> {
+        let mut found = BTreeSet::new();
+        // The stack is explicit so that nesting depth costs heap and not call
+        // stack. The flag says that the value is the subject of a node that
+        // does not read it whole.
+        let mut pending: Vec<(&Value, bool)> = self
+            .when
+            .iter()
+            .chain(&self.unless)
+            .map(|body| (*body, false))
+            .collect();
+        while let Some((value, is_subject)) = pending.pop() {
+            match value {
+                Value::Object(members) => {
+                    if let Some(path) = path_of(value) {
+                        // The prefixes of a path are subjects of its own
+                        // attribute reads, so only the whole path is a use.
+                        if !is_subject
+                            && path.len() > 1
+                            && if tools_list {
+                                schema.holds_an_optional_attribute_on_list(&path)
+                            } else {
+                                schema.holds_an_optional_attribute(&path)
+                            }
+                        {
+                            found.insert(path);
+                        }
+                        continue;
+                    }
+                    for (operator, operand) in members {
+                        let subject = match operator.as_str() {
+                            "." | "has" => "left",
+                            "isEmpty" => "arg",
+                            _ => {
+                                pending.push((operand, false));
+                                continue;
+                            }
+                        };
+                        match operand {
+                            Value::Object(fields) => pending.extend(
+                                fields
+                                    .iter()
+                                    .map(|(field, inner)| (inner, field == subject)),
+                            ),
+                            Value::Array(_)
+                            | Value::Null
+                            | Value::Bool(_)
+                            | Value::Number(_)
+                            | Value::String(_) => pending.push((operand, false)),
+                        }
+                    }
+                }
+                Value::Array(items) => pending.extend(items.iter().map(|item| (item, false))),
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+            }
+        }
+        found
+    }
+
     /// Whether the conditions are such that the rule cannot match for some
     /// request that leaves out one or more of the attributes the rule tests
     /// with `has`, whatever the other facts of the request are.
@@ -1328,6 +1414,13 @@ impl Shape {
     /// test further out, which is judged where it stands. A read with no such
     /// test is a validation error, and raises an error where it is not
     /// refused, which counts for the rule applying.
+    ///
+    /// One thing does read which attributes are there without a `has` test: a
+    /// comparison of a whole record that has an optional attribute. This
+    /// analysis does not look for it. The loader refuses every policy that
+    /// uses such a value whole
+    /// ([`Conditions::whole_values_with_an_optional_attribute`]), so no
+    /// condition that reaches a loaded bundle holds one.
     const FREE: Self = Self {
         free: true,
         stays_true: true,
@@ -1399,9 +1492,12 @@ fn mentions_has(value: &Value) -> bool {
 
 /// What an expression does when an attribute is left out of the request.
 ///
-/// A `has` test is the only thing that reads whether an attribute is there,
-/// so the forms below are all there is to know. Every proof is by cases on
-/// the request with the attribute and the same request without it:
+/// A `has` test is the only thing this analysis follows that reads whether an
+/// attribute is there. The other one, a comparison of a whole record that has
+/// an optional attribute, is refused by the loader before a bundle loads (see
+/// [`Shape::FREE`]), so the forms below are all there is to know. Every proof
+/// is by cases on the request with the attribute and the same request without
+/// it:
 ///
 /// - `x has a` is true only if the attribute is there: it can lose its truth.
 /// - `!a` swaps the two ways. `a && b` and `a || b` keep what both parts keep.

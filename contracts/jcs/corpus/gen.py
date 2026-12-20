@@ -3,8 +3,10 @@
 
 One corpus, executed by every implementation: Rust `tatarus-canon`, the
 Go verifier `controller/internal/jcs`, the Go oracle `contracts/jcs/go`, the
-Python oracle `contracts/jcs/python`, and the TypeScript conformance kernel
-(its declared safe-integer subset, tagged in the data).
+Python oracle `contracts/jcs/python`, the Python reference gateway
+`reference/tatarusgate/protocol.py` (its narrower depth limit and its
+order of checks, stated as overrides in the data), and the TypeScript
+conformance kernel (its declared safe-integer subset, tagged in the data).
 
 Expectations come from, in order of authority: the pre-existing shared
 vectors, the RFC 8785 fixtures, JSONTestSuite (with `i_` cases decided
@@ -16,7 +18,8 @@ of canonising the oracle's answer. The other implementations are checked
 by their harnesses against the committed corpus, so an oracle bug cannot
 silently become the expectation for everyone.
 
-Usage: gen.py [--check]   (default: rewrite corpus.ndjson + corpus.sha256)
+Usage: gen.py [--check]   (default: rewrite corpus.ndjson, corpus.counts.json
+                           and corpus.sha256)
 """
 
 import base64
@@ -32,7 +35,7 @@ sys.path.insert(0, str(ROOT / "contracts" / "jcs" / "python"))
 from canon import CanonError, canonicalize  # noqa: E402
 
 PROFILE = "range-v9"
-ALL = ["rust", "go", "go-oracle", "python"]
+ALL = ["rust", "go", "go-oracle", "python", "reference"]
 
 # Closed error taxonomy. Harnesses map internal errors onto these classes;
 # a class mismatch is a failure. One documented equivalence exists: Rust
@@ -137,6 +140,9 @@ def add(case_id, raw, verdict, canonical=None, error_class=None, note="",
         return  # first statement of an input wins; duplicates add nothing
     SEEN_INPUTS[expanded] = case_id
     case["applies"], overrides = ts_applicability(expanded, verdict, canon)
+    reference = reference_expectation(expanded, verdict, error_class)
+    if reference:
+        overrides = {**(overrides or {}), "reference": reference}
     if overrides:
         case["overrides"] = overrides
     CASES.append(case)
@@ -151,6 +157,67 @@ def expand(spec):
 def repeat_spec(prefix: bytes, unit: bytes, count: int, suffix: bytes):
     return {"prefix_b64": b64(prefix), "unit_b64": b64(unit),
             "count": count, "suffix_b64": b64(suffix)}
+
+
+# --- Reference gateway expectations ---------------------------------------
+# reference/tatarusgate/protocol.py reads every case. It is held to the
+# corpus verdict and canonical bytes, with two declared differences, and
+# both are worked out here from the input alone:
+#
+#   1. It bounds nesting at 32, not 64, and it counts brackets over the
+#      raw bytes before it reads anything else. So whatever opens more
+#      than 32 containers at once is refused for depth, whether or not
+#      the rest is JSON. Only the size limit is judged earlier.
+#   2. It counts values and member names after it has read the whole
+#      document. So a document that is over the node cap and also not
+#      JSON is refused as not JSON.
+#
+# It gives one reason, `invalid_json`, for every class other than
+# `size-cap`, `depth` and `node-cap`; its harness says so.
+
+REFERENCE_MAX_DEPTH = 32
+
+
+def most_open(raw: bytes) -> int:
+    """The most containers open at once, by brackets outside strings.
+
+    Counted over bytes that need not be JSON: a closing bracket lowers
+    the count even with nothing open, as it does in the reference.
+    """
+    depth = deepest = 0
+    in_string = escaped = False
+    for byte in raw:
+        if escaped:
+            escaped = False
+        elif in_string:
+            if byte == 0x5C:
+                escaped = True
+            elif byte == 0x22:
+                in_string = False
+        elif byte == 0x22:
+            in_string = True
+        elif byte in b"{[":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif byte in b"}]":
+            depth -= 1
+    return deepest
+
+
+def reference_expectation(raw, verdict, error_class):
+    """The `overrides.reference` entry for one case, or None."""
+    if error_class == "size-cap":
+        return None
+    if most_open(raw) > REFERENCE_MAX_DEPTH:
+        if (verdict, error_class) == ("refuse", "depth"):
+            return None
+        return {"verdict": "refuse", "error_class": "depth"}
+    if error_class == "node-cap":
+        try:
+            json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            return {"verdict": "refuse", "error_class": "syntax"}
+    return None
 
 
 # --- TypeScript subset tagging -------------------------------------------
@@ -545,22 +612,319 @@ def seed_generated():
             note="generated duplicate key", source="generated")
 
 
+# --- 6. Edge cases a second implementation is most likely to read differently
+# Appended after every earlier section, so the cases above keep their
+# place in the file. Same shape as HAND: (id, input, verdict,
+# canonical-or-error-class, note).
+
+def _u8(text):
+    return text.encode("utf-8")
+
+
+_MIXED_64 = b'[{"a":' * 32 + b"0" + b"}]" * 32
+_NESTED_63 = b"[" * 63 + b"]" * 63
+
+EDGES = [
+    # Numbers: zero, and exponents no machine integer holds.
+    ("edge-num-zero-exp", b"[0e0,0E+0,-0e-0,0.0e-999,-0.0e+400]", "accept", b"[0,0,0,0,0]", "every spelling of zero is 0, whatever its exponent"),
+    ("edge-num-zero-huge-exp", b"[0e99999999999999999999999999]", "accept", b"[0]", "zero with an exponent past 64 bits is still zero"),
+    ("edge-num-underflow-huge-exp", b"[1e-99999999999999999999999999]", "accept", b"[0]", "an exponent past 64 bits underflows to zero, as 1e-400 does"),
+    ("edge-num-overflow-huge-exp", b"[1e99999999999999999999999999]", "refuse", "unsafe-number", "an exponent past 64 bits is not a finite double"),
+    ("edge-num-neg-overflow-huge-exp", b"[-1e99999999999999999999999999]", "refuse", "unsafe-number", "the same below zero"),
+    # Numbers: the ends of the double range.
+    ("edge-num-max-double-neg", b"[-1.7976931348623157e308]", "accept", b"[-1.7976931348623157e+308]", "smallest finite double"),
+    ("edge-num-max-double-inexact", b"[1.7976931348623158e308]", "refuse", "unsafe-number", "rounds down to the largest double, which is not the decimal written"),
+    ("edge-num-past-max-double", b"[1.7976931348623159e308]", "refuse", "unsafe-number", "past the rounding point of the largest double: not finite"),
+    ("edge-num-min-normal", b"[2.2250738585072014e-308]", "accept", b"[2.2250738585072014e-308]", "smallest normal double"),
+    ("edge-num-max-subnormal", b"[2.2250738585072011e-308]", "accept", b"[2.225073858507201e-308]", "largest subnormal double, from the spelling that hung older parsers"),
+    ("edge-num-subnormal-nearest", b"[4.9e-324]", "accept", b"[5e-324]", "nearest double to 4.9e-324 is the smallest subnormal"),
+    ("edge-num-below-half-subnormal", b"[2.4703282292062327e-324]", "accept", b"[0]", "just under half the smallest subnormal rounds to zero"),
+    ("edge-num-above-half-subnormal", b"[2.4703282292062328e-324]", "accept", b"[5e-324]", "just over half the smallest subnormal rounds up to it"),
+    # Numbers: rounding at the edge of the refused band.
+    ("edge-num-tie-below-band", b"[9007199254740990.5]", "accept", b"[9007199254740990]", "a tie rounds to the even neighbour, under 2^53"),
+    ("edge-num-fraction-below-band", b"[9007199254740991.4]", "accept", b"[9007199254740991]", "rounds down to the largest safe integer"),
+    ("edge-num-tie-into-band", b"[9007199254740991.5]", "refuse", "unsafe-number", "a tie rounds to the even neighbour, which is 2^53"),
+    ("edge-num-band-top", b"[999999999999999900000]", "refuse", "unsafe-number", "largest double under 1e21"),
+    ("edge-num-rounds-to-1e21", b"[999999999999999999999]", "refuse", "unsafe-number", "rounds to 1e21, and plain digits are not that spelling"),
+    ("edge-num-1e21-respelled", b"[1.0e21,10e20,0.1e22,1e+21,1E21,1000000000000000000000.0]", "accept", b"[1e+21,1e+21,1e+21,1e+21,1e+21,1e+21]", "every non-plain spelling that means exactly 1e21"),
+    ("edge-num-large-64-chars", b"[1." + b"0" * 59 + b"e21]", "accept", b"[1e+21]", "large-number literal of exactly 64 characters"),
+    ("edge-num-large-65-chars", b"[1." + b"0" * 60 + b"e21]", "refuse", "unsafe-number", "large-number literal of 65 characters"),
+    ("edge-num-large-plain-309", b"[1" + b"0" * 308 + b"]", "refuse", "unsafe-number", "1e308 written as 309 plain digits"),
+    # Numbers: the ECMAScript spelling thresholds.
+    ("edge-num-fraction-forms", b"[0.1,0.30000000000000004,1.5e-7,0.00001,123e-2,100e-2,1E+2]", "accept", b"[0.1,0.30000000000000004,1.5e-7,0.00001,1.23,1,100]", "fixed and exponent spellings each side of 1e-7"),
+    ("edge-num-exponent-leading-zeros", b"[1e0000000000000000000000000000000000000001]", "accept", b"[10]", "leading zeros in an exponent are grammar, and do not change it"),
+    # Numbers: digits that are not ASCII digits.
+    ("edge-num-arabic-indic-digit", _u8("[\u0661]"), "refuse", "syntax", "ARABIC-INDIC DIGIT ONE is not a JSON digit"),
+    ("edge-num-fullwidth-fraction", _u8("[1.\uff15]"), "refuse", "syntax", "a fraction needs an ASCII digit"),
+    ("edge-num-fullwidth-exponent", _u8("[1e\uff11]"), "refuse", "syntax", "an exponent needs an ASCII digit"),
+    ("edge-num-fullwidth-minus", _u8("[\uff0d1]"), "refuse", "syntax", "FULLWIDTH HYPHEN-MINUS is not a sign"),
+    ("edge-num-underscore", b"[1_000]", "refuse", "syntax", "digit separators are not JSON"),
+    ("edge-num-double-minus", b"[--1]", "refuse", "syntax", "two signs"),
+    ("edge-num-empty-exponent", b"[1e]", "refuse", "syntax", "exponent with no digits"),
+    ("edge-num-signed-empty-exponent", b"[1e+]", "refuse", "syntax", "signed exponent with no digits"),
+    ("edge-num-fraction-then-dot", b"[1.5.5]", "refuse", "syntax", "second decimal point"),
+    # Duplicate members, by every route two spellings reach one name.
+    ("edge-dup-empty-key", b'{"":1,"":2}', "refuse", "duplicate-key", "the empty name twice"),
+    ("edge-dup-not-adjacent", b'{"a":1,"b":2,"c":3,"a":4}', "refuse", "duplicate-key", "duplicate after other members"),
+    ("edge-dup-hex-case", b'{"\\u00e9":1,"\\u00E9":2}', "refuse", "duplicate-key", "escapes that differ only in hex case"),
+    ("edge-dup-escape-vs-utf8", _u8('{"\u00e9":1,"\\u00e9":2}'), "refuse", "duplicate-key", "UTF-8 bytes against the escape of the same character"),
+    ("edge-dup-short-escape-newline", b'{"\\n":1,"\\u000a":2}', "refuse", "duplicate-key", "short escape against \\u escape"),
+    ("edge-dup-short-escape-tab", b'{"\\t":1,"\\u0009":2}', "refuse", "duplicate-key", "short escape against \\u escape"),
+    ("edge-dup-escaped-quote", b'{"\\"":1,"\\u0022":2}', "refuse", "duplicate-key", "escaped quote against its \\u escape"),
+    ("edge-dup-escaped-backslash", b'{"\\\\":1,"\\u005c":2}', "refuse", "duplicate-key", "escaped backslash against its \\u escape"),
+    ("edge-dup-nul", b'{"\\u0000":1,"\\u0000":2}', "refuse", "duplicate-key", "the NUL name twice"),
+    ("edge-dup-astral-escape-case", b'{"\\uD83D\\uDE00":1,"\\ud83d\\ude00":2}', "refuse", "duplicate-key", "surrogate-pair escapes that differ only in hex case"),
+    ("edge-dup-nested-deep", b'[{"a":{"b":[{"c":1,"c":2}]}}]', "refuse", "duplicate-key", "duplicate four levels down"),
+    ("edge-dup-in-later-sibling", b'[{"a":1},{"a":1,"b":2,"a":3}]', "refuse", "duplicate-key", "duplicate in the second object of an array"),
+    ("edge-dup-proto", b'{"__proto__":1,"__proto__":2}', "refuse", "duplicate-key", "a name some languages treat specially, twice"),
+    ("edge-dup-value-is-object", b'{"a":{"x":1},"a":{"x":1}}', "refuse", "duplicate-key", "duplicate whose values are objects"),
+    ("edge-dup-before-missing-colon", b'{"a":1,"a"', "refuse", "duplicate-key", "a duplicate name is refused where it is read, before what follows it"),
+    ("edge-dup-before-bad-value", b'{"a":1,"a":]', "refuse", "duplicate-key", "a duplicate name is refused before its value is read"),
+    # The one member name the profile reserves. serde_json spells an
+    # arbitrary-precision number as an object with this single member, so
+    # a document that carries it could be read as a number by a Rust
+    # build with that feature on. Every implementation refuses it.
+    ("edge-reserved-member-name", b'{"$serde_json::private::Number":"1"}', "refuse", "syntax", "the reserved member name, alone in an object"),
+    ("edge-reserved-member-name-nested", b'[{"a":{"$serde_json::private::Number":"1e999","b":2}}]', "refuse", "syntax", "the reserved member name among others, nested"),
+    ("edge-reserved-member-name-escaped", b'{"\\u0024serde_json::private::Number":"1"}', "refuse", "syntax", "the reserved member name with its first character escaped"),
+    ("edge-reserved-member-name-as-value", b'["$serde_json::private::Number"]', "accept", b'["$serde_json::private::Number"]', "the same text as a string value is data"),
+    ("edge-reserved-member-name-near-miss", b'{"$serde_json::private::number":"1","$serde_json::private::Number ":2}', "accept", b'{"$serde_json::private::Number ":2,"$serde_json::private::number":"1"}', "names that differ from the reserved one by a letter's case or a space are ordinary"),
+    # Names that are not duplicates.
+    ("edge-nodup-nul-suffix", b'{"a":1,"a\\u0000":2}', "accept", b'{"a":1,"a\\u0000":2}', "a trailing NUL makes a different name"),
+    ("edge-nodup-nfc-nfd", _u8('{"\u00e9":1,"e\u0301":2}'), "accept", _u8('{"e\u0301":2,"\u00e9":1}'), "composed and decomposed spellings are different names: nothing is normalised"),
+    ("edge-nodup-fullwidth", _u8('{"a":1,"\uff41":2}'), "accept", _u8('{"a":1,"\uff41":2}'), "a compatibility character is a different name"),
+    ("edge-nodup-number-like", b'{"1":1,"1.0":2,"01":3}', "accept", b'{"01":3,"1":1,"1.0":2}', "names are text, not numbers"),
+    ("edge-nodup-whitespace", b'{"a":1," a":2,"a ":3}', "accept", b'{" a":2,"a":1,"a ":3}', "white space is part of a name"),
+    ("edge-nodup-case", _u8('{"\u00e9":1,"\u00c9":2}'), "accept", _u8('{"\u00c9":2,"\u00e9":1}'), "case is part of a name"),
+    # Member order is by UTF-16 code unit, which differs from UTF-8 byte
+    # order and from code point order only between U+E000..U+FFFF and
+    # the characters above U+FFFF.
+    ("edge-order-astral-before-e000", _u8('{"\ue000":1,"\U00010000":2}'), "accept", _u8('{"\U00010000":2,"\ue000":1}'), "U+10000 is D800 DC00, before U+E000"),
+    ("edge-order-astral-after-d7ff", _u8('{"\U00010000":1,"\ud7ff":2}'), "accept", _u8('{"\ud7ff":2,"\U00010000":1}'), "U+D7FF is before D800 DC00"),
+    ("edge-order-max-astral-before-ffff", _u8('{"\uffff":1,"\U0010ffff":2}'), "accept", _u8('{"\U0010ffff":2,"\uffff":1}'), "U+10FFFF is DBFF DFFF, before U+FFFF"),
+    ("edge-order-among-astral", _u8('{"\U0010ffff":1,"\U00010000":2,"\U0001f600":3}'), "accept", _u8('{"\U00010000":2,"\U0001f600":3,"\U0010ffff":1}'), "astral names order by their surrogates"),
+    ("edge-order-astral-second-unit", _u8('{"a\uffff":1,"a\U0001f600":2,"a":3,"aa":4}'), "accept", _u8('{"a":3,"aa":4,"a\U0001f600":2,"a\uffff":1}'), "the rule holds after a shared prefix"),
+    ("edge-order-astral-escaped", b'{"\\ue000":1,"\\ud800\\udc00":2,"\\uffff":3}', "accept", _u8('{"\U00010000":2,"\ue000":1,"\uffff":3}'), "the rule holds for escaped names"),
+    ("edge-order-prefix", b'{"ab":1,"a":2,"":3,"abc":4}', "accept", b'{"":3,"a":2,"ab":1,"abc":4}', "a prefix sorts before its extensions, the empty name first"),
+    ("edge-order-nested", b'{"b":{"z":1,"y":2},"a":[{"d":1,"c":2}]}', "accept", b'{"a":[{"c":2,"d":1}],"b":{"y":2,"z":1}}', "members are ordered at every level; array order is kept"),
+    ("edge-order-integer-like", b'{"10":1,"9":2,"1":3,"-1":4,"01":5}', "accept", b'{"-1":4,"01":5,"1":3,"10":1,"9":2}', "names that look like integers are ordered as text"),
+    ("edge-order-proto", b'{"toString":3,"constructor":2,"__proto__":1,"hasOwnProperty":4}', "accept", b'{"__proto__":1,"constructor":2,"hasOwnProperty":4,"toString":3}', "names some languages treat specially are ordinary members"),
+    ("edge-order-controls", b'{"\\u001f":1,"\\u0000":2," ":3,"\\u007f":4}', "accept", b'{"\\u0000":2,"\\u001f":1," ":3,"\x7f":4}', "control-character names are ordered by code unit"),
+    # String output.
+    ("edge-str-noncharacters", _u8('["\ufffe\uffff"]'), "accept", _u8('["\ufffe\uffff"]'), "noncharacters are data"),
+    ("edge-str-noncharacters-escaped", b'["\\ufffe\\uffff"]', "accept", _u8('["\ufffe\uffff"]'), "escaped noncharacters are written as UTF-8"),
+    ("edge-str-line-separators", b'["\\u2028\\u2029"]', "accept", _u8('["\u2028\u2029"]'), "U+2028 and U+2029 are not escaped in canonical form"),
+    ("edge-str-short-escapes", b'["\\u0008\\u000c\\u000a\\u000d\\u0009"]', "accept", b'["\\b\\f\\n\\r\\t"]', "the five controls with a short escape use it"),
+    ("edge-str-upper-hex", b'["\\u001F\\u000B\\u001A"]', "accept", b'["\\u001f\\u000b\\u001a"]', "control escapes are written in lower-case hex"),
+    ("edge-str-escaped-ascii", b'["\\u0022\\u005c\\u002F\\u0041"]', "accept", b'["\\"\\\\/A"]', "escaped ASCII is written as itself, quote and backslash escaped"),
+    ("edge-str-del-escaped", b'["\\u007f"]', "accept", b'["\x7f"]', "DEL is not a control character under RFC 8259"),
+    ("edge-str-c1", b'["\\u0080\\u009f"]', "accept", _u8('["\u0080\u009f"]'), "C1 controls are written as UTF-8"),
+    ("edge-str-nfd-kept", _u8('["e\u0301"]'), "accept", _u8('["e\u0301"]'), "a decomposed string is not composed"),
+    ("edge-str-pair-upper", b'["\\uD83D\\uDE00"]', "accept", _u8('["\U0001f600"]'), "surrogate pair in upper-case hex"),
+    ("edge-str-pair-min", b'["\\ud800\\udc00"]', "accept", _u8('["\U00010000"]'), "lowest surrogate pair"),
+    ("edge-str-pair-max", b'["\\udbff\\udfff"]', "accept", _u8('["\U0010ffff"]'), "highest surrogate pair"),
+    ("edge-str-astral-utf8", _u8('["\U00010000\U0010ffff"]'), "accept", _u8('["\U00010000\U0010ffff"]'), "four-byte UTF-8 at both ends of its range"),
+    # Surrogates that are not a pair.
+    ("edge-surrogate-high-then-char", b'["\\ud83dx"]', "refuse", "lone-surrogate", "high surrogate followed by a character"),
+    ("edge-surrogate-high-at-end", b'["a\\ud83d"]', "refuse", "lone-surrogate", "high surrogate at the end of a string"),
+    ("edge-surrogate-reversed", b'["\\udc00\\ud800"]', "refuse", "lone-surrogate", "low surrogate first"),
+    ("edge-surrogate-two-high", b'["\\ud800\\ud800"]', "refuse", "lone-surrogate", "two high surrogates"),
+    ("edge-surrogate-two-low", b'["\\udc00\\udc00"]', "refuse", "lone-surrogate", "two low surrogates"),
+    ("edge-surrogate-high-then-escaped-backslash", b'["\\ud800\\\\udc00"]', "refuse", "lone-surrogate", "an escaped backslash before udc00 is text, not the low half"),
+    ("edge-surrogate-in-value", b'{"a":"\\udfff"}', "refuse", "lone-surrogate", "lone low surrogate in a member value"),
+    ("edge-surrogate-pair-then-lone", b'["\\ud83d\\ude00\\ud83d"]', "refuse", "lone-surrogate", "a valid pair does not excuse the lone half after it"),
+    # Bytes that are not UTF-8.
+    ("edge-utf8-encoded-pair", b'["\xed\xa0\xbd\xed\xb8\x80"]', "refuse", "invalid-utf8", "a surrogate pair encoded as six bytes (CESU-8)"),
+    ("edge-utf8-past-10ffff", b'["\xf4\x90\x80\x80"]', "refuse", "invalid-utf8", "past U+10FFFF"),
+    ("edge-utf8-overlong-3", b'["\xe0\x80\xaf"]', "refuse", "invalid-utf8", "three-byte overlong"),
+    ("edge-utf8-overlong-4", b'["\xf0\x80\x80\xaf"]', "refuse", "invalid-utf8", "four-byte overlong"),
+    ("edge-utf8-overlong-nul", b'["\xc0\x80"]', "refuse", "invalid-utf8", "two-byte NUL (modified UTF-8)"),
+    ("edge-utf8-five-byte", b'["\xf8\x88\x80\x80\x80"]', "refuse", "invalid-utf8", "five-byte form"),
+    ("edge-utf8-lone-continuation", b'["\x80"]', "refuse", "invalid-utf8", "continuation byte alone"),
+    ("edge-utf8-truncated-2", b'["\xc3"]', "refuse", "invalid-utf8", "two-byte form cut short"),
+    ("edge-utf8-truncated-3", b'["\xe2\x82"]', "refuse", "invalid-utf8", "three-byte form cut short"),
+    ("edge-utf8-in-key", b'{"\xff":1}', "refuse", "invalid-utf8", "invalid byte in a member name"),
+    ("edge-utf8-utf16le", b"\xff\xfe[\x00]\x00", "refuse", "invalid-utf8", "UTF-16 input"),
+    ("edge-utf8-latin1", b'["caf\xe9"]', "refuse", "invalid-utf8", "Latin-1 input"),
+    # Byte order marks and white space that is not JSON white space.
+    ("edge-bom-twice", b"\xef\xbb\xbf\xef\xbb\xbf[]", "refuse", "bom", "two byte order marks"),
+    ("edge-bom-after-value", b"[]\xef\xbb\xbf", "refuse", "trailing-data", "U+FEFF after the value is trailing data"),
+    ("edge-bom-inside-array", b"[\xef\xbb\xbf]", "refuse", "syntax", "U+FEFF between tokens is not white space"),
+    ("edge-ws-line-separator", _u8("\u2028[]"), "refuse", "syntax", "U+2028 is not JSON white space"),
+    ("edge-ws-nel", _u8("\u0085[]"), "refuse", "syntax", "U+0085 is not JSON white space"),
+    ("edge-ws-ideographic", _u8("[\u30001]"), "refuse", "syntax", "U+3000 is not JSON white space"),
+    ("edge-ws-zero-width", _u8("[\u200b]"), "refuse", "syntax", "U+200B is not JSON white space"),
+    ("edge-ws-everywhere", b'\r\n\t {\r\n\t "a"\r\n\t :\r\n\t [\r\n\t 1\r\n\t ,\r\n\t 2\r\n\t ]\r\n\t }\r\n\t ', "accept", b'{"a":[1,2]}', "the four JSON white-space bytes between every token"),
+    # Depth: 64 containers are accepted and 65 refused, whatever they are.
+    ("edge-depth-mixed-64", _MIXED_64, "accept", _MIXED_64, "arrays and objects alternating, 64 deep"),
+    ("edge-depth-mixed-65", b"[" + _MIXED_64 + b"]", "refuse", "depth", "arrays and objects alternating, 65 deep"),
+    ("edge-depth-empty-array-64", b"[" * 64 + b"]" * 64, "accept", b"[" * 64 + b"]" * 64, "the innermost array is empty and is the 64th"),
+    ("edge-depth-empty-array-65", b"[" * 65 + b"]" * 65, "refuse", "depth", "an empty array as the 65th container"),
+    ("edge-depth-empty-object-64", b"[" * 63 + b"{}" + b"]" * 63, "accept", b"[" * 63 + b"{}" + b"]" * 63, "an empty object as the 64th container"),
+    ("edge-depth-empty-object-65", b"[" * 64 + b"{}" + b"]" * 64, "refuse", "depth", "an empty object as the 65th container"),
+    ("edge-depth-siblings-64", b"[" * 63 + b'[0],[1],{"a":2}' + b"]" * 63, "accept", b"[" * 63 + b'[0],[1],{"a":2}' + b"]" * 63, "siblings at the cap: depth is not a count of containers"),
+    ("edge-depth-returns", b"[" + _NESTED_63 + b"," + _NESTED_63 + b"," + _NESTED_63 + b"]", "accept", b"[" + _NESTED_63 + b"," + _NESTED_63 + b"," + _NESTED_63 + b"]", "depth falls when a container closes"),
+    ("edge-depth-brackets-in-string", b'["' + b"[{" * 100 + b'"]', "accept", b'["' + b"[{" * 100 + b'"]', "brackets inside a string are text"),
+    ("edge-depth-whitespace", b"[\n" * 64 + b"0" + b"\n]" * 64, "accept", b"[" * 64 + b"0" + b"]" * 64, "white space between containers does not change depth"),
+    ("edge-depth-65-unclosed", b"[" * 65, "refuse", "depth", "the 65th container is refused where it opens"),
+    ("edge-depth-64-unclosed", b"[" * 64, "refuse", "syntax", "64 open containers and no more input"),
+    ("edge-depth-32", b"[" * 32 + b"0" + b"]" * 32, "accept", b"[" * 32 + b"0" + b"]" * 32, "32 deep: the most the reference gateway reads"),
+    ("edge-depth-33", b"[" * 33 + b"0" + b"]" * 33, "accept", b"[" * 33 + b"0" + b"]" * 33, "33 deep: read here, refused by the reference gateway (overrides.reference)"),
+    ("edge-depth-mixed-33", b'{"a":' + b'[{"a":' * 16 + b"0" + b"}]" * 16 + b"}", "accept", b'{"a":' + b'[{"a":' * 16 + b"0" + b"}]" * 16 + b"}", "33 deep, arrays and objects alternating"),
+    ("edge-depth-65-in-value", b'{"a":' * 64 + b"[]" + b"}" * 64, "refuse", "depth", "an array as the 65th container, under 64 objects"),
+]
+
+
+def seed_edges():
+    for case_id, raw, verdict, expect, note in EDGES:
+        if verdict == "accept":
+            add(case_id, raw, "accept", expect, note=note)
+        else:
+            add(case_id, raw, "refuse", error_class=expect, note=note)
+    # Node count. Every value is one node and every member name is one
+    # more, so the cap is reached the same way whatever the values are.
+    for name, unit, last in (("empty-arrays", b"[],", b"[]]"),
+                             ("empty-objects", b"{},", b"{}]"),
+                             ("empty-strings", b'"",', b'""]'),
+                             ("nulls", b"null,", b"null]")):
+        at_cap = repeat_spec(b"[", unit, 199_998, last)
+        add(f"edge-nodes-{name}-at-cap", None, "accept",
+            repeat=at_cap, canonical_repeat=at_cap,
+            note="1 array + 199999 values = 200000 nodes, at cap")
+        add(f"edge-nodes-{name}-over-cap", None, "refuse",
+            error_class="node-cap",
+            repeat=repeat_spec(b"[", unit, 199_999, last),
+            note="200001 nodes, over cap")
+    members = repeat_spec(b"[", b'{"a":0},', 66_666, b"0]")
+    add("edge-nodes-members-at-cap", None, "accept",
+        repeat=members, canonical_repeat=members,
+        note="1 + 66666 objects of 3 nodes + 1 = 200000: member names count")
+    add("edge-nodes-members-over-cap", None, "refuse", error_class="node-cap",
+        repeat=repeat_spec(b"[", b'{"a":0},', 66_666, b"0,0]"),
+        note="200001 nodes, the last a scalar after 66666 objects")
+    nested = repeat_spec(b"[", b'{"a":[0]},', 49_999, b"0,0,0]")
+    add("edge-nodes-nested-at-cap", None, "accept",
+        repeat=nested, canonical_repeat=nested,
+        note="1 + 49999 units of 4 nodes + 3 = 200000")
+    add("edge-nodes-nested-over-cap", None, "refuse", error_class="node-cap",
+        repeat=repeat_spec(b"[", b'{"a":[0]},', 49_999, b"0,0,0,0]"),
+        note="200001 nodes")
+    add("edge-nodes-over-cap-unclosed", None, "refuse", error_class="node-cap",
+        repeat=repeat_spec(b"[", b"0,", 200_000, b"0"),
+        note="the 200001st node is refused where it is read, before the missing bracket")
+    add("edge-nodes-at-cap-then-trailing", None, "refuse",
+        error_class="trailing-data",
+        repeat=repeat_spec(b"[", b"0,", 199_998, b"0] x"),
+        note="a document at the node cap is complete: what follows is trailing data")
+    add("edge-nodes-over-cap-in-name", None, "refuse", error_class="node-cap",
+        repeat=repeat_spec(b"[", b"0,", 199_997, b'{"a":0}]'),
+        note="1 + 199997 + object + name = 200000; the member value is the 200001st")
+    # Numbers: many literals, each at the per-literal cap. No cap is on
+    # their sum short of the input size.
+    literal_at_cap = b"1." + b"0" * 4094
+    add("edge-num-run-of-literals-at-cap", None, "accept",
+        repeat=repeat_spec(b"[", literal_at_cap + b",", 254, b"1]"),
+        canonical_repeat=repeat_spec(b"[", b"1,", 254, b"1]"),
+        note="254 number literals of exactly 4096 characters, 1040639 bytes in all")
+    add("edge-num-run-then-literal-over-cap", None, "refuse",
+        error_class="unsafe-number",
+        repeat=repeat_spec(b"[", literal_at_cap + b",", 200,
+                           literal_at_cap + b"0]"),
+        note="a 4097-character literal after 200 at the cap")
+    add("edge-num-exponent-zeros-at-cap", None, "accept",
+        repeat=repeat_spec(b"[1e", b"0", 4093, b"1]"),
+        canonical=b"[10]",
+        note="exponent of 4094 digits, all but the last zero: the literal is 4096 characters and means 10")
+    add("edge-num-negative-exponent-zeros", None, "accept",
+        repeat=repeat_spec(b"[1e-", b"0", 4000, b"1]"),
+        canonical=b"[0.1]",
+        note="negative exponent with 4000 leading zeros means 0.1")
+    # Size: every byte counts, white space included, and the size is
+    # judged before the content.
+    add("edge-size-whitespace-at-cap", None, "accept",
+        repeat=repeat_spec(b"[", b" ", 1_048_574, b"]"),
+        canonical=b"[]",
+        note="exactly 1 MiB, nearly all of it white space")
+    add("edge-size-whitespace-over-cap", None, "refuse", error_class="size-cap",
+        repeat=repeat_spec(b"[", b" ", 1_048_575, b"]"),
+        note="1 MiB + 1 of white space")
+    add("edge-size-over-cap-with-bom", None, "refuse", error_class="size-cap",
+        repeat=repeat_spec(b"\xef\xbb\xbf[", b" ", 1_048_573, b"]"),
+        note="1 MiB + 1 that also starts with a byte order mark: size is judged first")
+    add("edge-size-over-cap-not-utf8", None, "refuse", error_class="size-cap",
+        repeat=repeat_spec(b'"', b"\xff", 1_048_575, b'"'),
+        note="1 MiB + 1 of bytes that are not UTF-8: size is judged first")
+    add("edge-size-at-cap-trailing-newline", None, "accept",
+        repeat=repeat_spec(b'"', b"a", 1_048_573, b'"\n'),
+        canonical_repeat=repeat_spec(b'"', b"a", 1_048_573, b'"'),
+        note="a trailing newline counts toward the size and is at the cap")
+    # Member order over names drawn from each side of the surrogate
+    # range. The expected order is computed here from UTF-16 code units,
+    # not taken from the oracle.
+    rng = random.Random(20261219)
+    pool = ["", "a", "aa", "\u007f", "\u0080", "\u07ff", "\u0800", "\ud7ff",
+            "\ue000", "\uf8ff", "\ufffd", "\uffff", "\U00010000",
+            "\U0001f600", "\U000e0001", "\U0010ffff", "a\ue000",
+            "a\U00010000", "\ue000a", "\U00010000a", "\uffff\U00010000",
+            "\U00010000\uffff"]
+    for i in range(24):
+        chosen = rng.sample(pool, rng.randint(3, 9))
+        raw = ("{" + ",".join(
+            f"{json.dumps(k, ensure_ascii=i % 2 == 0)}:{n}"
+            for n, k in enumerate(chosen)) + "}").encode()
+        ordered = sorted(range(len(chosen)), key=lambda n: [
+            int.from_bytes(chosen[n].encode("utf-16-be")[at:at + 2], "big")
+            for at in range(0, 2 * len(chosen[n].encode("utf-16-be")) // 2, 2)])
+        canon = ("{" + ",".join(
+            f"{json.dumps(chosen[n], ensure_ascii=False)}:{n}"
+            for n in ordered) + "}").encode()
+        add(f"edge-order-gen-{i:02d}", raw, "accept", canon,
+            note="generated names each side of the surrogate range, in UTF-16 code-unit order",
+            source="generated")
+
+
+def counts_manifest():
+    """What each harness must have run, as JSON text.
+
+    A harness counts the cases it took down its accept branch and down
+    its refuse branch and compares both with this file. The numbers are
+    worked out here, from the expectation each implementation is held to
+    (its `overrides` entry where it has one), so a harness that skips
+    cases, reads the wrong tag or stops early does not agree with them.
+    """
+    tags = sorted({tag for case in CASES for tag in case["applies"]})
+    per = {}
+    for tag in tags:
+        mine = [c.get("overrides", {}).get(tag, c)["verdict"]
+                for c in CASES if tag in c["applies"]]
+        per[tag] = {"cases": len(mine), "accept": mine.count("accept"),
+                    "refuse": mine.count("refuse")}
+    return json.dumps({"cases": len(CASES), "implementations": per},
+                      indent=2, sort_keys=True) + "\n"
+
+
 def main():
     seed_existing_vectors()
     seed_rfc8785()
     seed_jsontestsuite()
     seed_hand()
     seed_generated()
+    seed_edges()
     ids = [c["id"] for c in CASES]
     assert len(ids) == len(set(ids)), "duplicate case ids"
     lines = [json.dumps(c, ensure_ascii=False, sort_keys=True,
                         separators=(",", ":")) for c in CASES]
     body = "\n".join(lines) + "\n"
-    manifest = f"{hashlib.sha256(body.encode()).hexdigest()}  corpus.ndjson\n"
+    counts = counts_manifest()
+    manifest = "".join(
+        f"{hashlib.sha256(text.encode()).hexdigest()}  {name}\n"
+        for name, text in (("corpus.ndjson", body),
+                           ("corpus.counts.json", counts)))
+    files = (("corpus.ndjson", body), ("corpus.counts.json", counts),
+             ("corpus.sha256", manifest))
     if "--check" in sys.argv:
         ok = True
-        for name, want in (("corpus.ndjson", body),
-                           ("corpus.sha256", manifest)):
+        for name, want in files:
             path = HERE / name
             if not path.exists() or path.read_text() != want:
                 print(f"{name} differs from generator output; run gen.py",
@@ -570,8 +934,8 @@ def main():
             return 1
         print(f"corpus check ok: {len(CASES)} cases")
         return 0
-    (HERE / "corpus.ndjson").write_text(body)
-    (HERE / "corpus.sha256").write_text(manifest)
+    for name, text in files:
+        (HERE / name).write_text(text)
     from collections import Counter
     print(f"wrote {len(CASES)} cases",
           dict(Counter(c['source'] for c in CASES)),

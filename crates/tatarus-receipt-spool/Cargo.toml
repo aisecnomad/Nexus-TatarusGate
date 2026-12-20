@@ -17,6 +17,7 @@ tatarus-audit-ledger = { path = "../tatarus-audit-ledger", version = "0.1.0" }
 tatarus-canon.workspace = true
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
+rustix.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

@@ -434,6 +434,56 @@ mod tests {
         Spooled::Checkpoint(SignedCheckpoint::sign(data, &key).unwrap())
     }
 
+    /// The account a fixture's listener answers as: this process's own, when it
+    /// is one the ledger takes as a peer.
+    ///
+    /// The ledger refuses a root or `nobody` peer (Finding 4 / N5), so a test
+    /// process running as either cannot stand up the peer it talks to. This
+    /// then checks that the refusal is what stops it, says that the exchange
+    /// was skipped, and returns `None`. An ordinary account runs every test.
+    ///
+    /// A build server never skips: under `CI` the same condition fails the
+    /// test, so a lane that starts running as root cannot go green with these
+    /// tests not run.
+    fn ordinary_peer() -> Option<PeerCredPolicy> {
+        // The effective account, read without a socket so that a test with no
+        // runtime can ask as well.
+        let policy = PeerCredPolicy {
+            uid: rustix::process::geteuid().as_raw(),
+            gid: None,
+        };
+        if policy.uid != 0 && policy.uid != NOBODY_UID {
+            return Some(policy);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            SocketLedger::new_checked(
+                dir.path().join("ledger.sock"),
+                policy.uid,
+                policy.uid ^ 1,
+                stream()
+            ),
+            Err(SecurityAdapterError::Refused(_))
+        ));
+        // The account is named by what it is and not by its number: the
+        // number of an account does not belong in a log. Each message is a
+        // fixed literal, so nothing read from the process reaches the output.
+        let (failure, skipped) = if policy.uid == 0 {
+            (
+                "the receipt ledger tests need an ordinary account: root is refused as a peer",
+                "skipped: the receipt ledger refuses root as a peer, so the exchange needs an ordinary account",
+            )
+        } else {
+            (
+                "the receipt ledger tests need an ordinary account: nobody is refused as a peer",
+                "skipped: the receipt ledger refuses nobody as a peer, so the exchange needs an ordinary account",
+            )
+        };
+        assert!(std::env::var_os("CI").is_none(), "{failure}");
+        eprintln!("{skipped}");
+        None
+    }
+
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Query {
@@ -448,9 +498,11 @@ mod tests {
     // A protocol peer for exercising the real transport. It cannot act as
     // an audit ledger, and never receives anything except the test checkpoint.
     async fn fixture_body(encode: fn(&Ack) -> Vec<u8>, accepted: bool) {
+        let Some(policy) = ordinary_peer() else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.sock");
-        let policy = PeerCredPolicy::current_process().unwrap();
         let listener = UdsListener::bind(&path, SocketMode::OwnerOnly).unwrap();
         let handler = move |request: Request<Incoming>, _| async move {
             assert_eq!(request.method(), http::Method::POST);
@@ -524,9 +576,11 @@ mod tests {
     }
 
     async fn fixture(change: fn(&mut Ack), accepted: bool) {
+        let Some(policy) = ordinary_peer() else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.sock");
-        let policy = PeerCredPolicy::current_process().unwrap();
         let listener = UdsListener::bind(&path, SocketMode::OwnerOnly).unwrap();
         let handler = move |request: Request<Incoming>, _| async move {
             let body = read_limited(request.into_body(), MAX_REQUEST)
@@ -666,12 +720,14 @@ mod tests {
     /// the next UDS request must fail closed before connecting.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn parent_directory_tampered_after_startup_is_refused_before_connect() {
+        let Some(policy) = ordinary_peer() else {
+            return;
+        };
         let dir = tempfile::tempdir().unwrap();
         let sock_dir = dir.path().join("receiver");
         std::fs::create_dir(&sock_dir).unwrap();
         std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
         let path = sock_dir.join("ledger.sock");
-        let policy = PeerCredPolicy::current_process().unwrap();
         let listener = UdsListener::bind(&path, SocketMode::OwnerOnly).unwrap();
         let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let served_clone = std::sync::Arc::clone(&served);
@@ -736,13 +792,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reply_validation_guards_pin_status_headers_empty_deliver_and_deadline() {
         async fn run_reply_case(
+            policy: PeerCredPolicy,
             status: StatusCode,
             content_type: &'static str,
             content_encoding: Option<&'static str>,
         ) -> Result<Position, LinkError> {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("ledger.sock");
-            let policy = PeerCredPolicy::current_process().unwrap();
             let listener = UdsListener::bind(&path, SocketMode::OwnerOnly).unwrap();
             let handler = move |request: Request<Incoming>, _| async move {
                 let body = read_limited(request.into_body(), MAX_REQUEST)
@@ -792,35 +848,44 @@ mod tests {
             outcome
         }
 
+        let Some(policy) = ordinary_peer() else {
+            return;
+        };
+
         // 5xx -> Unavailable (retryable).
         assert_eq!(
-            run_reply_case(StatusCode::SERVICE_UNAVAILABLE, "application/json", None).await,
+            run_reply_case(
+                policy,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "application/json",
+                None
+            )
+            .await,
             Err(LinkError::Unavailable)
         );
         // Non-200 non-5xx -> Refused.
         assert!(matches!(
-            run_reply_case(StatusCode::BAD_REQUEST, "application/json", None).await,
+            run_reply_case(policy, StatusCode::BAD_REQUEST, "application/json", None).await,
             Err(LinkError::Refused(_))
         ));
         assert!(matches!(
-            run_reply_case(StatusCode::ACCEPTED, "application/json", None).await,
+            run_reply_case(policy, StatusCode::ACCEPTED, "application/json", None).await,
             Err(LinkError::Refused(_))
         ));
         // Content-Encoding present -> Refused.
         assert!(matches!(
-            run_reply_case(StatusCode::OK, "application/json", Some("gzip")).await,
+            run_reply_case(policy, StatusCode::OK, "application/json", Some("gzip")).await,
             Err(LinkError::Refused(_))
         ));
         // Wrong Content-Type -> Refused.
         assert!(matches!(
-            run_reply_case(StatusCode::OK, "text/plain", None).await,
+            run_reply_case(policy, StatusCode::OK, "text/plain", None).await,
             Err(LinkError::Refused(_))
         ));
 
         // Empty deliver slice is refused, and already-elapsed deadline returns Unavailable.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty.sock");
-        let policy = PeerCredPolicy::current_process().unwrap();
         let mut ledger =
             SocketLedger::new_checked(path, policy.uid, policy.uid ^ 1, stream()).unwrap();
         ledger.held = Some(Head {
@@ -836,9 +901,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answering_wrong_uid_peer_and_silent_or_missing_receivers_never_confirm_entries() {
+        let Some(policy) = ordinary_peer() else {
+            return;
+        };
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("unresponsive.sock");
-        let policy = PeerCredPolicy::current_process().unwrap();
         let uid = policy.uid;
         let mut ledger = SocketLedger::new_checked(path.clone(), uid, uid ^ 1, stream()).unwrap();
         assert_eq!(ledger.position(), Err(LinkError::Unavailable));
@@ -950,8 +1017,12 @@ mod tests {
         assert_eq!(held.checkpoints, 0);
 
         // Request exceeding MAX_REQUEST (3 MiB) is refused locally before network I/O.
+        // The checks above need no peer and run under every account.
+        let Some(policy) = ordinary_peer() else {
+            return;
+        };
+        let uid = policy.uid;
         let dir = tempfile::tempdir().unwrap();
-        let uid = rustix::process::geteuid().as_raw();
         let ledger =
             SocketLedger::new_checked(dir.path().join("oversized.sock"), uid, uid ^ 1, stream())
                 .unwrap();

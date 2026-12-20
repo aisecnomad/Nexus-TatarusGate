@@ -1,0 +1,29 @@
+//! PKCS#11 [`KeyManager`] for Nexus TatarusGate.
+//!
+//! Root signing keys and derivation masters are generated on the token and
+//! marked sensitive and non-extractable. [`Pkcs11KeyManager::open`] refuses a
+//! key unless the token also reports that it was generated there
+//! (`CKA_LOCAL`), was never extractable or readable (`CKA_NEVER_EXTRACTABLE`,
+//! `CKA_ALWAYS_SENSITIVE`) and needs a logged-in session (`CKA_PRIVATE`), so
+//! an imported key or one that was once exportable is never reported as held
+//! by the token. The adapter never asks the token for private material. Access control is the same [`AccessPolicy`] the software
+//! store uses: one SPIFFE ID per key, checked before the token is touched.
+//!
+//! Custody is [`KeyCustody::Hardware`] only when the slot reports
+//! `CKF_HW_SLOT`. SoftHSM and other software tokens report
+//! [`KeyCustody::Evaluation`], so high-impact calls stay refused. A missing
+//! module, PIN, token or key fails closed; there is no fallback to a file key.
+//!
+//! [`KeyManager`]: tatarus_crypto::KeyManager
+//! [`AccessPolicy`]: tatarus_crypto::AccessPolicy
+//! [`KeyCustody::Hardware`]: tatarus_core::KeyCustody::Hardware
+//! [`KeyCustody::Evaluation`]: tatarus_core::KeyCustody::Evaluation
+
+#![forbid(unsafe_code)]
+
+mod manager;
+mod pin;
+mod point;
+
+pub use manager::{Pkcs11Config, Pkcs11Error, Pkcs11KeyManager};
+pub use pin::{PinError, read_pin_file};

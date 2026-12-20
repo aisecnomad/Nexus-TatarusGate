@@ -21,3 +21,6 @@ x509-parser.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.tatarus]
+tier = "test-support"

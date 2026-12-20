@@ -423,10 +423,16 @@ class JsonTests(unittest.TestCase):
             b"1e400",
             b"9007199254740993",
             b"1" + b"0" * 25,
+            b"1e20",
+            b"1.23456789012345678e30",
+            b"1" + b"0" * 21 + b".0",
+            b"1." + b"0" * 62 + b"e+21",
+            b"1." + b"0" * 4096 + b"e+21",
         ):
             with self.subTest(raw_num=raw_num):
                 with self.assertRaises(ProtocolError):
                     decode(b'{"v":' + raw_num + b"}")
+        self.assertEqual(decode(b'{"v":1e+21}'), {"v": 1e21})
 
 
 if __name__ == "__main__":

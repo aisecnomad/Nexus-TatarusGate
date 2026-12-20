@@ -337,7 +337,17 @@ impl Config {
 /// Reads a regular file of at most [`MAX_CONFIG_BYTES`], checking the handle
 /// and not the path.
 fn read_bounded(path: &Path) -> Result<Vec<u8>> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let file = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(std::io::Error::from)
+    .with_context(|| format!("open {}", path.display()))?;
     let metadata = file
         .metadata()
         .with_context(|| format!("read {}", path.display()))?;

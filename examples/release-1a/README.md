@@ -1,5 +1,15 @@
 # Disposable Pre-Release 1a service rehearsal
 
+> **Not runnable at this revision.** These runners and the `chart_fixture`
+> helper install the per-service chart `charts/tatarusgate`. That chart was
+> folded into [`deploy/helm/tatarusgate`](../../deploy/helm/tatarusgate/README.md),
+> whose values have another shape, and this rehearsal was not ported to it.
+> `run_cluster.py` and `run-containers.py` stop at start-up and create nothing.
+> Use the [commissioned `kind` exercise](../../deploy/rehearsal/commission/README.md),
+> which Verified CI runs against the consolidated chart. This is
+> [known limit DOC-6](../../docs/kernel/known-limits.md#library-claims-that-are-not-a-live-control-tg-aud-077);
+> the text below describes the rehearsal as it ran against the removed chart.
+
 These tools generate fresh **test trust**, then exercise the packaged services.
 They do not create production authority or satisfy Release 1a qualification.
 No private keys are checked in. Every generated file is private; keep the output

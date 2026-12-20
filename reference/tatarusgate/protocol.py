@@ -9,7 +9,14 @@ from jsonschema import Draft202012Validator
 
 MAX_BODY = 1024 * 1024
 MAX_DEPTH = 32
+# Every value is one node and every member name is one more, as the kernel
+# counts them (`tatarus-canon`, `contracts/jcs/python/canon.py`).
+MAX_NODES = 200_000
 MAX_NUMBER_SPELLING = 4096
+# serde_json writes an arbitrary-precision number as an object with this one
+# member. The kernel refuses the name so that no build can read such an object
+# as a number; the reference refuses it too, so the profile has one verdict.
+RESERVED_MEMBER_NAME = "$serde_json::private::Number"
 VERSION = "2025-11-25"
 TOOL = {
     "name": "catalog_lookup",
@@ -38,8 +45,32 @@ def unique(pairs):
     for key, value in pairs:
         if key in obj:
             raise ValueError("duplicate key")
+        if key == RESERVED_MEMBER_NAME:
+            raise ValueError("reserved member name")
         obj[key] = value
     return obj
+
+
+def _check_node_count(value):
+    """Refuse a document of more than MAX_NODES values and member names.
+
+    The body is at most MAX_BODY bytes, so the document is already bounded
+    when this runs; the count keeps the reference's verdict the kernel's.
+    Whatever is waiting on the stack is a value still to be counted, so the
+    walk stops as soon as counted and waiting together pass the limit.
+    """
+    counted = 0
+    waiting = [value]
+    while waiting:
+        item = waiting.pop()
+        counted += 1
+        if isinstance(item, dict):
+            counted += len(item)
+            waiting.extend(item.values())
+        elif isinstance(item, list):
+            waiting.extend(item)
+        if counted + len(waiting) > MAX_NODES:
+            raise Refusal(413, "node_limit")
 
 
 def _parse_int(token):
@@ -96,6 +127,7 @@ def parse(data):
             parse_int=_parse_int,
             parse_float=_parse_float,
         )
+        _check_node_count(obj)
         # Also rejects non-finite values, invalid scalars and non-I-JSON integers.
         rfc8785.dumps(obj)
         return obj

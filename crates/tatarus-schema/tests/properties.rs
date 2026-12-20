@@ -175,7 +175,7 @@ fn integer() -> impl Strategy<Value = Json> {
         // Whole numbers that JSON Schema calls integers and that no `Long`
         // holds exactly.
         Just(json!(1e300)),
-        Just(json!(-1e20)),
+        Just(json!(-1e21)),
     ]
 }
 

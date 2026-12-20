@@ -104,7 +104,8 @@ fn type_integer_accepts_any_number_with_a_zero_fractional_part() {
         json!(-0.0),
         json!(1e3),
         json!(1e300),
-        json!(9007199254740992.0),
+        json!(1e21),
+        json!(-1e21),
     ] {
         assert!(accepts(&schema, instance.clone()), "{instance}");
     }
@@ -378,10 +379,10 @@ fn numeric_bounds_are_exact_at_the_edge_of_the_safe_integers() {
     assert!(accepts(&schema, json!(max_safe)));
     assert!(accepts(&schema, json!(max_safe - 1)));
     assert!(accepts(&schema, json!(-max_safe)));
-    // The next double above the largest safe integer is 2^53, and it is above
-    // the bound.
-    assert!(!accepts(&schema, json!(9_007_199_254_740_992.0)));
-    assert!(!accepts(&schema, json!(-9_007_199_254_740_992.0)));
+    // The first canonical doubles above/below the safe-integer range (`>= 10^21`)
+    // exceed the bounds.
+    assert!(!accepts(&schema, json!(1e21)));
+    assert!(!accepts(&schema, json!(-1e21)));
     let tight = compiled(json!({"exclusiveMaximum": max_safe}));
     assert!(accepts(&tight, json!(max_safe - 1)));
     assert!(!accepts(&tight, json!(max_safe)));
@@ -407,14 +408,15 @@ fn multiple_of_an_integer_divisor() {
         ],
         &[json!(1), json!(4), json!(-1), json!(3.5), json!(0.5)],
     );
-    // 2^60 is a multiple of 2 and not of 3, and the remainder of two doubles
-    // is exact.
+    // 2^70 (>= 10^21) is a multiple of 2 and not of 3, and the remainder of two
+    // doubles is exact.
+    let two_pow_70 = json!((2.0_f64).powi(70));
     let two = compiled(json!({"multipleOf": 2}));
-    assert!(accepts(&two, json!(1152921504606846976.0)));
+    assert!(accepts(&two, two_pow_70.clone()));
     // Every double of this size is an even integer.
     assert!(accepts(&two, json!(1e300)));
     let three = compiled(json!({"multipleOf": 3}));
-    assert!(!accepts(&three, json!(1152921504606846976.0)));
+    assert!(!accepts(&three, two_pow_70));
     assert!(accepts(&compiled(json!({"multipleOf": 1})), json!(7)));
     assert!(!accepts(&compiled(json!({"multipleOf": 1})), json!(7.5)));
 }

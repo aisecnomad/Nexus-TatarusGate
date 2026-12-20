@@ -1030,3 +1030,43 @@ fn signed_cumulative_limits_cannot_boot_with_process_local_totals() {
         2
     );
 }
+
+#[test]
+fn key_store_and_pkcs11_cannot_both_be_set() {
+    let deployment = Deployment::new();
+    let mut cfg = deployment.config();
+    cfg["pkcs11"] = json!({
+        "module": "/usr/lib/x86_64-linux-gnu/softhsm/libsofthsm2.so",
+        "token_label": "tatarus",
+        "pin_file": deployment.path("pin"),
+        "access": {
+            "issuer": spiffe("tatarus-system", "issuer"),
+            "revocation": spiffe("tatarus-system", "revocation"),
+            "freshness": spiffe("tatarus-system", "freshness"),
+            "enrolment": spiffe("tatarus-system", "enrolment"),
+            "ledger_checkpoint": spiffe("tatarus-system", "ledger"),
+            "agent_card": spiffe("tatarus-system", "registry"),
+            "argument_hash": spiffe("tatarus-system", "gateway-hash"),
+            "session_seal": spiffe("tatarus-system", "gateway-session"),
+            "approval_code": spiffe("tatarus-system", "approvals"),
+            "subject_map": spiffe("tatarus-system", "subject-map"),
+        }
+    });
+    let Err(err) = deployment.load(&cfg) else {
+        panic!("a config with both key managers must be refused");
+    };
+    let message = format!("{err:#}");
+    assert!(message.contains("cannot both be set"), "{message}");
+}
+
+#[test]
+fn a_config_with_neither_key_store_nor_pkcs11_is_refused() {
+    let deployment = Deployment::new();
+    let mut cfg = deployment.config();
+    cfg.as_object_mut().unwrap().remove("key_store");
+    let Err(err) = deployment.load(&cfg) else {
+        panic!("a config with no key manager must be refused");
+    };
+    let message = format!("{err:#}");
+    assert!(message.contains("key_store or pkcs11"), "{message}");
+}

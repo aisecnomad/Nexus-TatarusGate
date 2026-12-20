@@ -24,6 +24,12 @@
 //!    platform floor, team Cedar bundles, compiled JSON rules, `@effect("require_approval")` holds
 //!    and verified approvals, canonical `Permit::covers` request binding, taint floors, and
 //!    fail-closed error-to-deny evaluation in CI on every change.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 pub mod cedar_scenarios;
 pub mod pin_gate;

@@ -65,4 +65,7 @@ pub use tatarus_idp_session::{
     SessionKey, SessionPolicy, Signals, TreeEnding, TreeRevocationSink,
 };
 pub use tatarus_registry::CumulativeLimit;
+pub use tatarus_state_store::{
+    MonotonicTaintCache, TaintCacheError, TaintSource, UnknownTaintSource,
+};
 pub use tatarus_token::{ActorChain, Confirmation, IssuerKeys, Scope, VerifiedToken, WorkingKey};

@@ -28,6 +28,7 @@ tatarus-idp-events.workspace = true
 tatarus-idp-session = { path = "../tatarus-idp-session", version = "0.1.0" }
 tatarus-net.workspace = true
 tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
+tatarus-state-store = { path = "../tatarus-state-store", version = "0.1.0" }
 tatarus-token = { path = "../tatarus-token", version = "0.1.0" }
 tatarus-trust.workspace = true
 tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }

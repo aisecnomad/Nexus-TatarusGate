@@ -823,13 +823,16 @@ where
                     })
                     .map_err(anyhow::Error::from)
                     .and_then(|(next_node, next_audit)| {
-                        recorder.rotate_signer(next_node)?;
                         if let Some(spool_recorder) = &spool_recorder {
-                            spool_recorder.rotate_signer(next_audit)?;
+                            recorder.rotate_signer_with(next_node, || {
+                                spool_recorder.rotate_signer(next_audit)
+                            })?;
                             eprintln!(
                                 "tatarus-extproc-server: node audit key reloaded for the \
                                  receipt spool"
                             );
+                        } else {
+                            recorder.rotate_signer(next_node)?;
                         }
                         Ok(())
                     }) {

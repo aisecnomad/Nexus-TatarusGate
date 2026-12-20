@@ -27,6 +27,7 @@ tatarus-behaviour-detector = { path = "../tatarus-behaviour-detector", version =
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 tatarus-trust.workspace = true

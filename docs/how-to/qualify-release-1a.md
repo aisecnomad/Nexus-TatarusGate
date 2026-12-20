@@ -12,12 +12,16 @@ claim to its required observation and describes the artifact, configuration
 and state boundaries to retain. Installing its chart or passing its build
 checks does not create a deployment result.
 
-A newly provisioned isolated test cluster can be the named environment.
-Record what was actually installed there and submit observations for
-individual claims as they become available. A different cluster, manifest
-or commit needs its own record. The
-[retained test cluster](../../deploy/rehearsal/host/README.md) can run on an
-always-on Linux Docker host. The setup verifies the cluster identity on each use.
+A newly provisioned isolated test cluster can be the named environment if
+its nodes are separate machines. Record what was actually installed there and
+submit observations for individual claims as they become available. A
+different cluster, manifest or commit needs its own record.
+
+The [retained test cluster](../../deploy/rehearsal/host/README.md) is a
+rehearsal. kind runs its three nodes as containers on one Docker host, so
+they share one kernel and one failure. Use it to rehearse collection. The
+checker refuses its inventory as [the cluster record](#the-cluster-record)
+of a deployment, and a result from it stays integration evidence.
 
 The same path, candidate identity, manifest and observation requirements
 apply to a disposable environment. The separate
@@ -46,8 +50,9 @@ check_observations --include-series > "$OUT/observations.json"
 
 The first command checks one claim in isolation. The second requires all ten,
 joins the reviewed operations across claims and includes the slowest connected
-gateway per drill. Any missing or inconsistent input stops the check with
-nonzero status. Discard incomplete output. On success the output contains
+gateway per drill. Both first require an accepted
+[cluster record](#the-cluster-record). Any missing or inconsistent input stops
+the check with nonzero status. Discard incomplete output. On success the output contains
 candidate, proposed results, index hashes and computed measurements.
 `release_authorized` is always false. The checker contacts no service and
 writes no acceptance status.
@@ -85,6 +90,53 @@ For RC-1 through RC-9, the capture fields are `schema` equal to
 route capture directly. The verifier accepts only a passing observation on
 the declared deployment. Keep lower-level evidence and failed runs in the
 engineering register and evidence store.
+
+## The cluster record
+
+A claim is shown on the path only when the deployment ran on separate
+machines. Save the node and Pod inventory of the cluster under test while the
+observed release is installed, and check it before collecting anything else.
+
+```sh
+kubectl get nodes -o json > "$PROOFS/cluster.nodes"
+kubectl get pods --namespace "$NAMESPACE" -o json > "$PROOFS/cluster.pods"
+python3 -I "$POLICY/tools/traceability/cluster_record.py" \
+  --nodes "$PROOFS/cluster.nodes" --pods "$PROOFS/cluster.pods"
+```
+
+The file `cluster` commits to both inventories for one candidate.
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | `tatarus.cluster-record.v1` |
+| `candidate` | The same `candidate` as every capture |
+| `scope` | `measured` |
+| `nodes_sha256` | Digest of `cluster.nodes` |
+| `pods_sha256` | Digest of `cluster.pods` |
+
+The checker refuses the record, and with it every claim, when:
+
+* the cluster has fewer than three nodes, or a node is not Ready;
+* a node was created by kind (`providerID` starting `kind://`);
+* two nodes report the same `bootID`, `machineID` or `systemUUID`, or a node
+  reports none. Containers on one host read the same kernel boot ID whatever
+  their names, so this also refuses other tools that run nodes as containers;
+* the namespace does not hold exactly three Running Pods labelled
+  `app.kubernetes.io/component=wal`, as the
+  [chart](../../deploy/helm/tatarusgate/README.md) labels its log replicas,
+  each on a different listed node.
+
+A refusal gives every reason at once and names no node or Pod. On success the
+checker's output includes the record digest under `cluster`, and the
+[candidate preflight](review-release-candidate.md) signs it as `cluster_sha256`.
+
+The record is what the collector saved. The checker cannot establish who
+saved it, that it was not edited, or that the observations came from the
+cluster it describes. Virtual machines on one physical host each run their own
+kernel and pass, although they share that host's failure. A cluster whose
+machines were cloned with one `machine-id`, or whose firmware reports no
+system UUID, is refused until that is corrected. The independent reviewer
+compares the record with the provider's own inventory.
 
 ## Observation fields
 

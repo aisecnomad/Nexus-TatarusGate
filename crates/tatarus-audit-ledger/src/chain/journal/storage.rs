@@ -1,9 +1,9 @@
 //! The independent VersionGuard is the commit point. Encrypted data is flushed first.
 //! Replay validates a second, externally retained minimum in case both files were restored.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 
 use tatarus_core::Sha256Digest;
 use tatarus_crypto::{
@@ -73,19 +73,21 @@ impl<'a> Storage<'a> {
             config.identity.as_str().as_bytes(),
             config.partition.as_str().as_bytes(),
         ]));
-        if create {
-            if commit.highest(KIND, "tip")?.is_some() {
-                return Err(Error::Mismatch);
-            }
-        } else if !fs::symlink_metadata(&path)?.is_file() {
+        if create && commit.highest(KIND, "tip")?.is_some() {
             return Err(Error::Mismatch);
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create_new(create)
-            .mode(0o600)
-            .open(path)?;
+        let mut flags = rustix::fs::OFlags::RDWR
+            | rustix::fs::OFlags::APPEND
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC;
+        if create {
+            flags |= rustix::fs::OFlags::CREATE | rustix::fs::OFlags::EXCL;
+        }
+        let file = File::from(
+            rustix::fs::open(&path, flags, rustix::fs::Mode::from_raw_mode(0o600))
+                .map_err(std::io::Error::from)?,
+        );
         let meta = file.metadata()?;
         if !meta.is_file()
             || meta.nlink() != 1
@@ -95,7 +97,18 @@ impl<'a> Storage<'a> {
             return Err(Error::Mismatch);
         }
         if create {
-            File::open(config.data_dir)?.sync_all()?;
+            let dir = File::from(
+                rustix::fs::open(
+                    config.data_dir,
+                    rustix::fs::OFlags::RDONLY
+                        | rustix::fs::OFlags::DIRECTORY
+                        | rustix::fs::OFlags::NOFOLLOW
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .map_err(std::io::Error::from)?,
+            );
+            dir.sync_all()?;
         }
         Ok(Self {
             _writer: writer,

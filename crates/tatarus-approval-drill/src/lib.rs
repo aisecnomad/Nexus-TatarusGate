@@ -54,6 +54,12 @@
 //! has to apply when it builds the next one for that group. An attack loop can
 //! do that for its own drill tickets only, and nothing in this repository
 //! calls this crate yet.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 mod catalogue;
 mod error;

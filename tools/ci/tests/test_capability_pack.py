@@ -213,7 +213,7 @@ class CapabilityPackTests(unittest.TestCase):
              "approved::an_approved_write_through_stock_envoy_commits_once"),
             pack.REQUIRED,
         )
-        self.assertEqual(len(pack.MEASUREMENTS), 5)
+        self.assertEqual(len(pack.MEASUREMENTS), 9)
         self.assertEqual(len(pack.SPIRE), 2)
         live_taint = groups["tatarus-state-store", "live_taint"]
         self.assertEqual(len(live_taint), 10)

@@ -108,6 +108,7 @@ DEPLOYMENT = {
 # These suites exercise the observation checkers with synthetic inputs.
 FIXTURES = (
     "tools/traceability/test_qualify_1a.py",
+    "tools/traceability/test_cluster_record.py",
     "tools/traceability/test_revocation_capture.py",
     "tools/traceability/test_route_capture.py",
     "tools/ci/tests/test_route_latency.py",

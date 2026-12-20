@@ -13,7 +13,7 @@ use tatarus_audit_ledger::ReceiptDecision;
 use tatarus_canon::to_canonical_bytes;
 use tatarus_core::{
     BackendName, EnforcementMode, OperationId, Reason, Refusal, ResourceUri, RouteId, Stage,
-    TaintView, ToolName, UnixMillis,
+    ToolName, UnixMillis,
 };
 use tatarus_crypto::random::random_array;
 use tatarus_dispatch_record::IntentFacts;
@@ -551,9 +551,15 @@ impl RoutePorts {
             sub: verified.claims.sub.clone(),
             pod: peer.pod_uid().cloned(),
             scope: verified.claims.scope.names().cloned().collect(),
-            // No taint evidence reaches a Release 1a gateway: the tree is
-            // evaluated as fully tainted.
-            tree_taint: TaintView::Unknown,
+            // Consult the configured fail-closed taint source using only the
+            // cryptographically verified agent namespace and tree (`INV-10`).
+            // Without a live taint source (Release 1a default), or on any
+            // missing/stale/pending/poisoned state, this returns `Unknown`.
+            tree_taint: self.shared.taint_view(
+                verified.agent.spiffe_id.namespace(),
+                &verified.claims.txn,
+                now,
+            ),
             registry: self.trust.registry.clone(),
             request_payload: forward.body(),
             task_grant: self.shared.authority.grant(

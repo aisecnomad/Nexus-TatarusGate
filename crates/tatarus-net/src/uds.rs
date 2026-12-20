@@ -37,6 +37,9 @@ use crate::server::{
 
 /// How many names are tried for the private directory a socket is created in.
 const STAGING_ATTEMPTS: u32 = 16;
+/// How many random bytes name that directory. Short, because the socket's
+/// path inside it is limited to about a hundred bytes.
+const STAGING_RANDOM_BYTES: usize = 6;
 /// The name of the socket inside its staging directory. Short, because a
 /// socket path is limited to about a hundred bytes.
 const STAGED_NAME: &str = "s";
@@ -399,10 +402,17 @@ fn lock_directory(parent: &Path) -> io::Result<fs::File> {
 }
 
 /// Creates a directory under `parent` that only this user can enter.
+///
+/// The name carries random bytes, so that another user of the directory
+/// cannot know it ahead of time and take every name a binder would try;
+/// creating a name that exists fails, so a directory someone else prepared
+/// is never used either way.
 fn create_staging(parent: &Path) -> io::Result<PathBuf> {
     let process = std::process::id();
-    for attempt in 0..STAGING_ATTEMPTS {
-        let directory = parent.join(format!(".tatarus-{process}-{attempt}"));
+    for _ in 0..STAGING_ATTEMPTS {
+        let nonce: [u8; STAGING_RANDOM_BYTES] =
+            tatarus_crypto::random::random_array().map_err(io::Error::other)?;
+        let directory = parent.join(format!(".tatarus-{process}-{}", hex(&nonce)));
         // Creation fails if the name exists, so a directory someone else
         // prepared is never used.
         match fs::DirBuilder::new().mode(0o700).create(&directory) {
@@ -412,6 +422,11 @@ fn create_staging(parent: &Path) -> io::Result<PathBuf> {
         }
     }
     Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+/// Lower-case hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Binds a socket at `staged`, restricts it, and links it to `path` without
@@ -805,6 +820,40 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn pre_created_staging_names_do_not_stop_a_bind() {
+        // Another user of the directory who knows the binder's pid could
+        // once create every staging name it would try. With random names
+        // there is nothing to guess: the bind goes through, uses none of the
+        // prepared directories, and leaves them to their owner.
+        let dir = tempfile::tempdir().unwrap();
+        let process = std::process::id();
+        let mut prepared: Vec<String> = (0..STAGING_ATTEMPTS)
+            .map(|attempt| format!(".tatarus-{process}-{attempt}"))
+            .collect();
+        prepared.sort();
+        for name in &prepared {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let path = dir.path().join("s.sock");
+        let listener = UdsListener::bind(&path, SocketMode::OwnerOnly).unwrap();
+        let mut expected: Vec<String> = prepared.clone();
+        expected.push("s.sock".to_owned());
+        expected.sort();
+        assert_eq!(names(dir.path()), expected, "nothing else is left behind");
+        for name in &prepared {
+            assert!(
+                fs::read_dir(dir.path().join(name))
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        }
+        // The listener takes its socket with it and nothing else.
+        drop(listener);
+        assert_eq!(names(dir.path()), prepared);
     }
 
     #[test]

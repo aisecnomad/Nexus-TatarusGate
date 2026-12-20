@@ -1,0 +1,75 @@
+# Builds the gateway benchmark harness in release mode from a clean checkout,
+# runs its self-checks and its four measurements, and verifies the report:
+# every percentile is worked out again from the retained samples, a revoked
+# credential that got through fails the run, and so does a call that reached
+# the backend without a quorum of the receipt log.
+#
+# A hosted runner is a shared machine. Its figures are an engineering record
+# of this commit on that runner, kept for 30 days. They are not the published
+# run in docs/benchmark-results-gateway.md and they gate nothing but the
+# properties above.
+name: Gateway benchmark
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/gateway-benchmark.yml'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'tools/ci/gateway_benchmark.py'
+      - 'tools/ci/tests/test_gateway_benchmark.py'
+      - 'tools/ci/reference_rig.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/gateway-benchmark.yml'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'tools/ci/gateway_benchmark.py'
+      - 'tools/ci/tests/test_gateway_benchmark.py'
+      - 'tools/ci/reference_rig.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gateway-benchmark-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  measure:
+    name: Measure the gateway over loopback and verify the report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the four measurements and verify the report
+        run: |
+          report="$RUNNER_TEMP/gateway-benchmark.json"
+          python3 -B tools/ci/gateway_benchmark.py run "$report" --revision "$GITHUB_SHA"
+          digest="$(sha256sum < "$report")"
+          {
+            printf 'Engineering run on `%s`, a shared runner, with report SHA-256 `%s`\n\n' \
+              "$GITHUB_SHA" "${digest%% *}"
+            python3 -B tools/ci/gateway_benchmark.py render "$report" \
+              --revision "$GITHUB_SHA" --sha256 "${digest%% *}"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain the unsigned report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gateway-benchmark-${{ github.sha }}
+          path: ${{ runner.temp }}/gateway-benchmark.json
+          if-no-files-found: error
+          retention-days: 30

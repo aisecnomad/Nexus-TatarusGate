@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import sys
@@ -37,6 +38,8 @@ class IndependentRebuild(unittest.TestCase):
         self.keygen("-t", "ed25519", "-N", "", "-f", "independent")
 
     def keygen(self, *args):
+        if not (shutil.which("ssh-keygen") or os.environ.get("CI")):
+            self.skipTest("ssh-keygen is not installed (set CI=1 to fail instead of skipping)")
         subprocess.run(["ssh-keygen", "-q", *args], cwd=self.repo, capture_output=True, check=True)
 
     def run_cli(self, *args, expected=0, reason=b"REFUSED", cwd=None, command=COMMAND):

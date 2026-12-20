@@ -70,6 +70,12 @@
 //! day default may be set below a six-month floor. [`RetentionPolicy`] takes
 //! the four periods as values and applies no floor; the deployment's
 //! configuration validation is where a floor belongs once it is decided.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 mod authority;
 mod error;

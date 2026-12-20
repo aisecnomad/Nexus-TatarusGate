@@ -19,7 +19,7 @@ the deployed path must demonstrate.
 | D6 | The receipt envelope is compatible with `nexus-symbiote/runtime-receipt/v1` and carries the specification's fields. | A receipt is a v1 record whose `request_digest` commits to a TatarusGate detail record that holds the other fields. | The Nexus-Symbiote verifier accepts exactly the 28 v1 members. | [0009](../adr/0009-receipts.md) |
 | D7 | Receipts and kill entries are verified by the Audit Ledger service. | Library verification, RFC 6962 checkpoints, and 3-way WAL reconciliation exist in `tatarus-audit-ledger` alongside offline `tatarusctl receipt-verify`; the networked Audit Ledger service binary is not built yet. | Service deployment follows library qualification. | [0002](../adr/0002-scope-of-the-first-release.md) |
 | D8 | Node audit keys are enrolled through the SPIRE-attested path. | `tatarus-audit-ledger` and `tatarus-node-state` implement SVID-attested node audit key enrolment; live SPIRE cluster integration remains deployment work. | Phased integration with live SPIRE infrastructure. | [0004](../adr/0004-cryptography-and-key-custody.md) |
-| D9 | Keys live in an HSM or a managed key service. | Only a software key store is built, which always reports `Evaluation` custody so high-impact calls fail closed until a production HSM/KMS adapter is wired. | No HSM or KMS in CI. A deployment adds a `KeyManager` adapter. | [0004](../adr/0004-cryptography-and-key-custody.md) |
+| D9 | Keys live in an HSM or a managed key service. | The Token Service loads keys from a software store or a PKCS#11 token. SoftHSM and other slots that do not report `CKF_HW_SLOT` stay `Evaluation`, so high-impact calls fail closed. A cloud KMS adapter is not built. | CI installs SoftHSM and checks the PKCS#11 path. Hardware custody still needs a slot that reports `CKF_HW_SLOT` and keys the token says were generated there and never extractable. | [0004](../adr/0004-cryptography-and-key-custody.md) |
 | D10 | The identity provider's keys are fetched and refreshed. | A static, pinned JWK set from configuration. | Fetching is a network trust decision that is not built. | [0006](../adr/0006-delegation-tokens-at-a-gateway.md) |
 | D11 | The Approval Verifier signs users in through the identity provider. | `tatarus-approval` implements WebAuthn verification over the exact digest, lanes, and rotas as a library; the own-origin Approval Verifier HTTP/IdP frontend is not built yet. | Phased Phase 3a delivery. | [0012](../adr/0012-human-approval.md) |
 | D12 | Delegation of kill authority per namespace. | Kill authority is global, by role (with per-tenant automated capacity caps in `tatarus-revocation-state` PR `#149`). | Scoped operator delegation remains future work. | [0011](../adr/0011-revocation-and-freshness.md) |
@@ -61,7 +61,7 @@ and [test evidence](../traceability/evidence.md) for the scope of later work.
   budget, MNPI information barriers & processing-domain matrix, audio/video
   conversion, erasure orchestrator, OCSF export & `tatarusctl evidence export`
   CLI wiring, Admin Console, and qualified FIPS build.
-- **Live external client drivers & hardware custody:** KMS/HSM `KeyManager`
+- **Live external client drivers & hardware custody:** cloud KMS `KeyManager`
   backends, live Valkey / OpenFGA / external vault / OPA sidecar network
   clients, and full A2A v1.0 / OpenAPI translation.
 

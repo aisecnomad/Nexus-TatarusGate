@@ -84,7 +84,7 @@ impl Profile {
 
 /// The default profile for Release 1a.
 ///
-/// Conservative: 200 calls per tree, 20 calls/s in a 10 s window, at most
+/// Conservative: 200 calls per tree, 20 calls in any 10 s window, at most
 /// 5 consecutive calls to the same tool, at most 3 identical
 /// (tool + arguments) calls, and at most 10 concurrent calls.
 pub const DEFAULT_PROFILE: Profile = Profile {
