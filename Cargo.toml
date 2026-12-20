@@ -71,8 +71,9 @@ keywords = ["ai-agents", "security", "gateway", "mcp", "authorization"]
 categories = ["authentication", "network-programming"]
 
 # Every third-party crate is declared here once, with its version pinned exactly
-# and its feature set fixed. Member crates write `foo.workspace = true` and never
-# add features of their own. Two things follow: a dependency change is one
+# and its feature set fixed. Member crates write `foo.workspace = true` and do not
+# add features of their own (except the two reviewed entries allowlisted in
+# `tools/ci/check_workspace_deps.py`). Two things follow: a dependency change is one
 # reviewable line, and every member builds each dependency with the same
 # features, so building one package never rebuilds what another already built.
 #

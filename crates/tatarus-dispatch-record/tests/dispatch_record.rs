@@ -776,6 +776,98 @@ async fn rotate_signer_rejects_invalid_rotations_and_a_key_with_no_pod_cannot_cl
     assert!(stored.iter().all(Result::is_ok), "{stored:?}");
 }
 
+/// The companion of a paired rotation (the receipt spool's signer) is committed
+/// with the dispatch signer or not at all. Which signer is active is observed
+/// through the rule that a rotation may not shorten key validity: the rig's
+/// key lasts nine hours, so after a twelve-hour key is installed a ten-hour key
+/// is refused, and while the nine-hour key stays, a ten-hour key is accepted.
+#[tokio::test]
+async fn a_paired_rotation_installs_the_new_signer_only_when_its_companion_commits() {
+    use std::cell::Cell;
+    use tatarus_dispatch_record::PairedRotationError;
+
+    let rig = rig();
+    let twelve = rig
+        .pki
+        .node_with_window(&engine(), NOW, NOW.plus(HOUR.saturating_mul(12)));
+    let ten = rig
+        .pki
+        .node_with_window(&engine(), NOW, NOW.plus(HOUR.saturating_mul(10)));
+    let runs = Cell::new(0_u32);
+
+    // The companion fails: the error names it, and the old signer stays.
+    let refused = rig
+        .recorder
+        .rotate_signer_with(rig.pki.signer(&twelve), || {
+            runs.set(runs.get() + 1);
+            Err("spool refused")
+        });
+    assert!(matches!(
+        refused,
+        Err(PairedRotationError::Companion("spool refused"))
+    ));
+    assert_eq!(runs.get(), 1);
+    rig.recorder
+        .rotate_signer(rig.pki.signer(&ten))
+        .expect("the nine-hour key is still the active one, so a ten-hour key extends it");
+}
+
+#[tokio::test]
+async fn a_paired_rotation_that_commits_replaces_the_signer() {
+    use std::cell::Cell;
+    use tatarus_wal::SignerError;
+
+    let rig = rig();
+    let twelve = rig
+        .pki
+        .node_with_window(&engine(), NOW, NOW.plus(HOUR.saturating_mul(12)));
+    let ten = rig
+        .pki
+        .node_with_window(&engine(), NOW, NOW.plus(HOUR.saturating_mul(10)));
+    let runs = Cell::new(0_u32);
+    rig.recorder
+        .rotate_signer_with(rig.pki.signer(&twelve), || {
+            runs.set(runs.get() + 1);
+            Ok::<(), &str>(())
+        })
+        .expect("the companion committed");
+    assert_eq!(runs.get(), 1);
+    assert!(matches!(
+        rig.recorder.rotate_signer(rig.pki.signer(&ten)),
+        Err(SignerError::KeyNotInForce)
+    ));
+}
+
+/// A signer that fails the dispatch checks never reaches the companion, so a
+/// refused rotation cannot leave the spool signing with a key the dispatch
+/// recorder did not accept.
+#[tokio::test]
+async fn a_paired_rotation_that_fails_signer_checks_never_runs_its_companion() {
+    use std::cell::Cell;
+    use tatarus_dispatch_record::PairedRotationError;
+    use tatarus_wal::SignerError;
+
+    let rig = rig();
+    let runs = Cell::new(0_u32);
+    let companion = || {
+        runs.set(runs.get() + 1);
+        Ok::<(), &str>(())
+    };
+    let other = rig.pki.node(&spiffe("gateway", "other-engine"));
+    assert!(matches!(
+        rig.recorder
+            .rotate_signer_with(rig.pki.signer(&other), companion),
+        Err(PairedRotationError::Signer(SignerError::NodeMismatch))
+    ));
+    let shorter = rig.pki.node_with_window(&engine(), NOW, NOW.plus(HOUR));
+    assert!(matches!(
+        rig.recorder
+            .rotate_signer_with(rig.pki.signer(&shorter), companion),
+        Err(PairedRotationError::Signer(SignerError::KeyNotInForce))
+    ));
+    assert_eq!(runs.get(), 0, "the companion ran for a refused signer");
+}
+
 /// Ends `open` as a call the backend committed, with its response released.
 async fn committed(open: tatarus_dispatch_record::OpenIntent) -> OutcomeRecord {
     let answered = open.answered();

@@ -729,10 +729,13 @@ impl TaskGrantTracker {
         if !grant.allowed_tools.contains(tool) {
             return Err(TaskGrantDenyReason::ToolNotAllowed);
         }
-        if let Some(aud) = audience
-            && !grant.allowed_audiences.contains(aud)
-        {
-            return Err(TaskGrantDenyReason::AudienceNotAllowed);
+        if !grant.allowed_audiences.is_empty() {
+            let Some(aud) = audience else {
+                return Err(TaskGrantDenyReason::AudienceNotAllowed);
+            };
+            if !grant.allowed_audiences.contains(aud) {
+                return Err(TaskGrantDenyReason::AudienceNotAllowed);
+            }
         }
         let Value::Object(args_obj) = canonical_args else {
             return Err(TaskGrantDenyReason::InvalidArguments);
@@ -1065,5 +1068,34 @@ mod tests {
         );
         assert!(tracker.for_dispatch("tenant-a", &txn).is_some());
         assert!(tracker.for_dispatch("tenant-b", &txn).is_some());
+    }
+
+    #[test]
+    fn missing_audience_is_denied_when_grant_restricts_audiences() {
+        let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let now = UnixMillis(1_000_000);
+        let grant = sample_grant();
+        let verified =
+            verify_task_grant(&grant.sign(&key).unwrap(), &[key.public_key()], now).unwrap();
+        let mut tracker = TaskGrantTracker::new();
+        tracker.register(verified, now).unwrap();
+        let args = tatarus_canon::parse(
+            br#"{"order_id":"184","destination":"original_payment_method","amount_cents":1000}"#,
+            &CanonLimits::DEFAULT,
+        )
+        .unwrap();
+        let err = tracker
+            .check_and_reserve(
+                &grant.txn,
+                &grant.tenant_id,
+                &grant.subject,
+                grant.allowed_backends.first().unwrap(),
+                grant.allowed_tools.first().unwrap(),
+                None,
+                &args,
+                UnixMillis(1_100_000),
+            )
+            .unwrap_err();
+        assert_eq!(err, TaskGrantDenyReason::AudienceNotAllowed);
     }
 }

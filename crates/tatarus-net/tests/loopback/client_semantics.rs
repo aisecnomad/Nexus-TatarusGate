@@ -831,3 +831,90 @@ async fn a_pooled_connection_whose_trust_bundle_is_replaced_is_retired_before_se
     );
     server.stop().await;
 }
+
+#[tokio::test]
+async fn oversized_response_headers_are_refused_on_http1_and_http2() {
+    let pki = Pki::new();
+    let server_source = pki.workload("backend", None);
+    let tls = server_tls(&server_source, false);
+    let client = Client::new(pki.workload("agent", None));
+
+    // 1. HTTP/2: 20 KiB header exceeds MAX_HTTP2_HEADER_LIST_BYTES (16 KiB)
+    //    even though it is below HTTP/1.1's 32 KiB cap, pinning that HTTP/2 stays at 16 KiB.
+    let h2_server = TestServer::start(
+        tls.clone(),
+        ServerLimits::default(),
+        |req, _peer| async move {
+            let mut response = json_response(StatusCode::OK, "ok");
+            if req.uri().path() == "/huge" {
+                let value = http::HeaderValue::from_str(&"a".repeat(20 * 1024)).unwrap();
+                response.headers_mut().insert("x-huge", value);
+            }
+            response
+        },
+    )
+    .await;
+
+    let ok = client
+        .send(
+            &destination(h2_server.addr, &spiffe("backend")),
+            get("/small"),
+            PATIENCE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    let err = client
+        .send(
+            &destination(h2_server.addr, &spiffe("backend")),
+            get("/huge"),
+            PATIENCE,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ClientError::AfterSend(_)),
+        "expected HTTP/2 response with 20 KiB header to fail, got {err:?}"
+    );
+    h2_server.stop().await;
+
+    // 2. HTTP/1.1: 40 KiB response head exceeds MAX_RESPONSE_HEADER_BYTES (32 KiB).
+    let mut h1_config = (*tls.rustls_config()).clone();
+    h1_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(h1_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h1_addr = listener.local_addr().unwrap();
+    let h1_task = tokio::spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut stream) = acceptor.accept(tcp).await else {
+            return;
+        };
+        let mut seen = Vec::new();
+        let mut buf = [0_u8; 1024];
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+        let huge_head = format!(
+            "HTTP/1.1 200 OK\r\nX-Huge: {}\r\nContent-Length: 2\r\n\r\nok",
+            "b".repeat(40 * 1024)
+        );
+        if stream.write_all(huge_head.as_bytes()).await.is_ok() {
+            drop(stream.shutdown().await);
+        }
+    });
+
+    let h1_err = send_get(&client, h1_addr, &spiffe("backend"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(h1_err, ClientError::AfterSend(_)),
+        "expected HTTP/1.1 response with 40 KiB header to fail, got {h1_err:?}"
+    );
+    h1_task.abort();
+}

@@ -143,7 +143,11 @@
 //! that ignores case binds the member as `force`, which the schema forbids.
 //! The cost is that a variant is refused where the branch that declares the
 //! name is not taken, and once for each subschema that declares it, up to the
-//! error limit.
+//! error limit. This holds for the members of the value the branch applies
+//! to. The members of a nested object are checked when that object is
+//! evaluated, so a twin inside a nested object that only a branch not taken
+//! reaches is not refused (`known-limits.md`, S8); a closed object at every
+//! level that policy reads is the answer there too.
 //!
 //! Not covered: a member that no `properties` or `required` entry names, which
 //! policy cannot read either way, a name inside a `const` or `enum` value,

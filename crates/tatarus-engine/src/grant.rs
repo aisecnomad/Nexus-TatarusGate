@@ -1,7 +1,9 @@
 //! Task authority checks over the canonical arguments, before Cedar projection
 //! can discard a field or convert a number into a decimal extension.
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
@@ -84,19 +86,31 @@ impl GrantJournal {
     ) -> Option<()> {
         const LIMIT: u64 = 4 * 1024 * 1024;
         let path = self.0.join(grant.to_hex());
-        if let Ok(meta) = std::fs::symlink_metadata(&path)
-            && (!meta.file_type().is_file() || meta.file_type().is_symlink())
-        {
-            return None;
-        }
-        let mut opts = OpenOptions::new();
-        opts.create(true).read(true).append(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&path).ok()?;
+        let mut file = File::from(
+            rustix::fs::open(
+                &path,
+                rustix::fs::OFlags::RDWR
+                    | rustix::fs::OFlags::APPEND
+                    | rustix::fs::OFlags::CREATE
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::from_raw_mode(0o600),
+            )
+            .ok()?,
+        );
+        #[cfg(not(unix))]
+        let mut file = {
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && (!meta.file_type().is_file() || meta.file_type().is_symlink())
+            {
+                return None;
+            }
+            let mut opts = OpenOptions::new();
+            opts.create(true).read(true).append(true);
+            opts.open(&path).ok()?
+        };
         // Evaluation holds the engine lock. A busy journal must decline this
         // debit promptly so unrelated calls can still reach the engine.
         file.try_lock().ok()?;

@@ -98,7 +98,8 @@ class FetchSlsaVerifier(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("stub-verifier 9.9.9", out)
         self.assertTrue(self.ran.exists())
-        self.assertTrue((self.dest / "slsa-verifier").stat().st_mode & stat.S_IXUSR)
+        mode = stat.S_IMODE((self.dest / "slsa-verifier").stat().st_mode)
+        self.assertEqual(mode, 0o500)
 
     def test_the_download_is_https_from_the_projects_release_page_for_the_pinned_version(self):
         self.run_script(GOOD_BINARY)
@@ -107,7 +108,7 @@ class FetchSlsaVerifier(unittest.TestCase):
             "https://github.com/slsa-framework/slsa-verifier/releases/download/v9.9.9/slsa-verifier-linux-amd64",
             args,
         )
-        for flag in ("--fail", "--proto", "--proto-redir", "=https", "--tlsv1.2"):
+        for flag in ("--fail", "--proto", "--proto-redir", "=https", "--tlsv1.2", "--max-filesize", "--retry"):
             with self.subTest(flag=flag):
                 self.assertIn(flag, args)
 
