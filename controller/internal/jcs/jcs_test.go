@@ -932,6 +932,17 @@ func TestCanonicalizeStrictNumberGrammarDepthCycleAndHostileLongMantissas(t *tes
 	if out, err := jcs.Canonicalize(cyclicSlice); !errors.Is(err, jcs.ErrDepthExceeded) || out != nil {
 		t.Fatalf("expected ErrDepthExceeded for cyclic slice, got out=%q err=%v", string(out), err)
 	}
+	nonCyclicSubSlice := make([]any, 2)
+	nonCyclicSubSlice[0] = "ok"
+	nonCyclicSubSlice[1] = nonCyclicSubSlice[:1]
+	if out, err := jcs.Canonicalize(nonCyclicSubSlice); err != nil || string(out) != `["ok",["ok"]]` {
+		t.Fatalf("expected non-cyclic sub-slice to canonicalize, got out=%q err=%v", string(out), err)
+	}
+	cyclicSubSlice := make([]any, 2)
+	cyclicSubSlice[0] = cyclicSubSlice[:1]
+	if out, err := jcs.Canonicalize(cyclicSubSlice); !errors.Is(err, jcs.ErrDepthExceeded) || out != nil {
+		t.Fatalf("expected ErrDepthExceeded for cyclic sub-slice, got out=%q err=%v", string(out), err)
+	}
 	var deep any = 1
 	for i := 0; i < jcs.DefaultMaxDepth+2; i++ {
 		deep = []any{deep}

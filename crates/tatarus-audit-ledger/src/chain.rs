@@ -1759,7 +1759,7 @@ impl AuditLedger {
                         CertificateError::IssuedInFuture,
                     ));
                 }
-                untrusted_payload.body.timestamp
+                untrusted_payload.body.timestamp.min(now)
             }
         };
 

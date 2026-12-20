@@ -196,7 +196,7 @@ impl BearerToken {
                 target_os = "android"
             )))]
             {
-                0
+                compile_error!("unsupported Unix target for O_NOFOLLOW | O_NONBLOCK open flags");
             }
         }
 
@@ -206,10 +206,10 @@ impl BearerToken {
             .open(path)
             .map_err(OpenFgaError::TokenFile)?;
         let meta = file.metadata().map_err(OpenFgaError::TokenFile)?;
-        if !meta.is_file() {
+        if !meta.is_file() || meta.nlink() != 1 {
             return Err(OpenFgaError::TokenFile(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "token path is not a regular file",
+                "token path is not an unlinked regular file",
             )));
         }
         let own_uid = {
@@ -749,6 +749,14 @@ mod bearer_tests {
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(matches!(
             BearerToken::from_private_file(&link),
+            Err(OpenFgaError::TokenFile(_))
+        ));
+
+        // Hard links must be refused (`nlink() != 1`).
+        let hard = dir.path().join("openfga-hard.tok");
+        std::fs::hard_link(&path, &hard).unwrap();
+        assert!(matches!(
+            BearerToken::from_private_file(&path),
             Err(OpenFgaError::TokenFile(_))
         ));
     }
