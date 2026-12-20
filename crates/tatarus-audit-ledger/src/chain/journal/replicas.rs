@@ -86,23 +86,21 @@ fn attribution_v1_five_field<T>(record: &Attested<T>) -> Sha256Digest {
 
 struct ObservedSet {
     v2: BTreeSet<Sha256Digest>,
-    compatible: BTreeSet<Sha256Digest>,
+    legacy: BTreeSet<Sha256Digest>,
 }
 
 fn collect_attributions<T>(records: &[Attested<T>], out: &mut ObservedSet) {
     for record in records {
-        let v2 = attribution_v2(record);
-        out.v2.insert(v2);
-        out.compatible.insert(v2);
-        out.compatible.insert(attribution_v1_legacy(record));
-        out.compatible.insert(attribution_v1_five_field(record));
+        out.v2.insert(attribution_v2(record));
+        out.legacy.insert(attribution_v1_legacy(record));
+        out.legacy.insert(attribution_v1_five_field(record));
     }
 }
 
 fn observations(records: &VerifiedRecords) -> ObservedSet {
     let mut out = ObservedSet {
         v2: BTreeSet::new(),
-        compatible: BTreeSet::new(),
+        legacy: BTreeSet::new(),
     };
     collect_attributions(&records.task_grants, &mut out);
     collect_attributions(&records.intents, &mut out);
@@ -115,7 +113,10 @@ fn observations(records: &VerifiedRecords) -> ObservedSet {
 
 impl History {
     fn check(&self, next: &ScanEvidence, observed: &ObservedSet) -> Result<(), Error> {
-        if !self.seen.is_subset(&observed.compatible)
+        if self
+            .seen
+            .iter()
+            .any(|digest| !observed.v2.contains(digest) && !observed.legacy.contains(digest))
             || next.heads.is_empty()
             || next.heads.iter().any(|(id, h)| *id != h.replica)
         {
@@ -138,6 +139,26 @@ impl History {
     pub(super) fn record(&mut self, scan: ScanEvidence, added: Vec<Sha256Digest>) {
         self.seen.extend(added);
         self.last = Some(scan);
+    }
+
+    pub(super) fn record_upgrade(
+        &mut self,
+        scan: ScanEvidence,
+        added: Vec<Sha256Digest>,
+        retired: Vec<Sha256Digest>,
+    ) -> Result<(), Error> {
+        if retired
+            .iter()
+            .any(|digest| !self.seen.contains(digest) || added.contains(digest))
+        {
+            return Err(Error::Mismatch);
+        }
+        for digest in &retired {
+            self.seen.remove(digest);
+        }
+        self.seen.extend(added);
+        self.last = Some(scan);
+        Ok(())
     }
 }
 
@@ -172,18 +193,44 @@ impl DurableAuditLedger<'_> {
         };
         let observed = observations(union.records());
         self.history.check(&scan, &observed)?;
-        let added = observed
+        let added: Vec<Sha256Digest> = observed
             .v2
             .difference(&self.history.seen)
             .copied()
             .collect();
-        let event = Event::Scan(scan, added);
-        let encoded = super::storage::encode(&event)?;
-        let Event::Scan(scan, added) = event else {
-            return Err(Error::Encoding);
-        };
-        self.persist(&encoded)?;
-        self.history.record(scan, added);
+        let retired: Vec<Sha256Digest> = self
+            .history
+            .seen
+            .intersection(&observed.legacy)
+            .filter(|digest| !observed.v2.contains(*digest))
+            .copied()
+            .collect();
+        if retired.is_empty() {
+            let event = Event::Scan(scan, added);
+            let encoded = super::storage::encode(&event)?;
+            let Event::Scan(scan, added) = event else {
+                return Err(Error::Encoding);
+            };
+            self.persist(&encoded)?;
+            self.history.record(scan, added);
+        } else {
+            let event = Event::ScanUpgrade {
+                scan,
+                added,
+                retired,
+            };
+            let encoded = super::storage::encode(&event)?;
+            let Event::ScanUpgrade {
+                scan,
+                added,
+                retired,
+            } = event
+            else {
+                return Err(Error::Encoding);
+            };
+            self.persist(&encoded)?;
+            self.history.record_upgrade(scan, added, retired)?;
+        }
         Ok(report)
     }
 
@@ -194,5 +241,96 @@ impl DurableAuditLedger<'_> {
     pub fn last_scan(&self) -> Result<Option<&ScanEvidence>, Error> {
         self.ready()?;
         Ok(self.history.last.as_ref())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn sample_scan(at_ms: i64) -> ScanEvidence {
+        let replica = SpiffeId::parse("spiffe://tatarus.local/ns/audit/sa/wal-1").unwrap();
+        ScanEvidence {
+            receipts_through: JournalHead {
+                bytes: 1,
+                digest: sha256(b"head"),
+            },
+            at: UnixMillis(at_ms),
+            heads: BTreeMap::from([(
+                replica.clone(),
+                HealthReport {
+                    replica,
+                    last_position: 1,
+                    dropped_bytes_at_open: 0,
+                    conflicts_refused: 0,
+                    access_version: 1,
+                    access_digest: sha256(b"access"),
+                },
+            )]),
+            alerts: 0,
+            findings: 0,
+            unverified: 0,
+        }
+    }
+
+    #[test]
+    fn record_upgrade_retires_legacy_v1_and_blocks_key_id_substitution() {
+        let legacy_v1 = sha256(b"legacy-v1-4field");
+        let v2_key1 = sha256(b"v2-key-1");
+        let v2_key2 = sha256(b"v2-key-2");
+
+        let mut history = History::default();
+        history.record(sample_scan(1_000), vec![legacy_v1]);
+
+        let scan1 = sample_scan(2_000);
+        let obs_key1 = ObservedSet {
+            v2: BTreeSet::from([v2_key1]),
+            legacy: BTreeSet::from([legacy_v1]),
+        };
+        history.check(&scan1, &obs_key1).unwrap();
+        history
+            .record_upgrade(scan1, vec![v2_key1], vec![legacy_v1])
+            .unwrap();
+        assert!(!history.seen.contains(&legacy_v1));
+        assert!(history.seen.contains(&v2_key1));
+
+        // Replacing key_id="k1" with key_id="k2" keeps legacy_v1 identical,
+        // but must fail closed because legacy_v1 was durably retired.
+        let scan2 = sample_scan(3_000);
+        let obs_key2 = ObservedSet {
+            v2: BTreeSet::from([v2_key2]),
+            legacy: BTreeSet::from([legacy_v1]),
+        };
+        assert!(matches!(
+            history.check(&scan2, &obs_key2),
+            Err(Error::ReplicaRegression)
+        ));
+
+        // Retiring an unseen digest or one also in `added` must fail closed.
+        assert!(matches!(
+            history.record_upgrade(sample_scan(4_000), vec![v2_key2], vec![legacy_v1]),
+            Err(Error::Mismatch)
+        ));
+        assert!(matches!(
+            history.record_upgrade(sample_scan(4_000), vec![v2_key2], vec![v2_key2]),
+            Err(Error::Mismatch)
+        ));
+    }
+
+    #[test]
+    fn scan_upgrade_event_roundtrips_json() {
+        let event = Event::ScanUpgrade {
+            scan: sample_scan(5_000),
+            added: vec![sha256(b"new-v2")],
+            retired: vec![sha256(b"old-v1")],
+        };
+        let encoded = super::super::storage::encode(&event).unwrap();
+        let decoded: Event = serde_json::from_slice(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            Event::ScanUpgrade { added, retired, .. }
+            if added == vec![sha256(b"new-v2")] && retired == vec![sha256(b"old-v1")]
+        ));
     }
 }

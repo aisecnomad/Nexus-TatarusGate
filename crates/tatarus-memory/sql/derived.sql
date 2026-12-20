@@ -126,6 +126,7 @@ BEGIN
        octet_length(p_source) IS DISTINCT FROM 32 OR octet_length(p_destination) IS DISTINCT FROM 32 OR
        p_source_partition = p_destination_partition OR p_source = p_destination OR
        p_source_key IS NULL OR p_destination_key IS NULL OR
+       char_length(p_source_key) NOT BETWEEN 1 AND 128 OR
        char_length(p_destination_key) NOT BETWEEN 1 AND 128 OR
        p_source_ciphertext IS NULL OR p_destination_ciphertext IS NULL OR
        p_tenant IS NULL OR p_owner IS NULL OR p_valid_until IS NULL OR
@@ -149,6 +150,15 @@ BEGIN
            WHERE address = p_source AND partition_address = p_source_partition
              AND key_id = p_source_key AND ciphertext = p_source_ciphertext
              AND promoted_from_entry IS NULL) OR
+       NOT EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
+           WHERE origin.partition_address = p_source_partition
+             AND origin.entry_address = p_source) OR
+       EXISTS (SELECT FROM tatarus_memory.derived AS d
+           WHERE d.partition_address = p_source_partition
+             AND d.address = p_source
+             AND NOT EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
+                 WHERE origin.partition_address = d.origin_partition
+                   AND origin.entry_address = d.origin_address)) OR
        EXISTS (SELECT FROM tatarus_memory.tombstone AS t
            WHERE ((t.partition_address = p_source_partition
                    AND t.entry_address IN (p_source, '\x'::bytea))

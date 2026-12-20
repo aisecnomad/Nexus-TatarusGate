@@ -201,11 +201,12 @@ pub fn check_read(
     tombstones: &[Tombstone],
     stored_digest: Option<&Sha256Digest>,
 ) -> ReadVerdict {
-    // Tombstone check: a partition tombstone blocks entries owned by that
-    // erased data subject, while an explicit write-digest tombstone blocks
-    // that exact content digest wherever it appears.
+    // Tombstone check: a partition tombstone blocks entries owned or authored
+    // by that erased data subject, while an explicit write-digest tombstone
+    // blocks that exact content digest wherever it appears.
     for ts in tombstones {
-        if (ts.subject() == entry.scope().owner() && ts.blocks_partition(entry.partition()))
+        if ((ts.subject() == entry.scope().owner() || ts.subject() == entry.provenance().author())
+            && ts.blocks_partition(entry.partition()))
             || ts.blocks_digest(entry.digest())
         {
             return ReadVerdict::Deny(ReadDeny::TombstoneBlocked);
@@ -592,6 +593,23 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn author_partition_tombstone_blocks_entry_in_another_owners_scope() {
+        let prov = Provenance::new(bob(), tree(), DataZone::Zone2, UnixMillis(50_000));
+        let entry = MemoryEntry::new(
+            digest_a(),
+            Partition::Curated,
+            MemoryScope::user(alice()),
+            prov,
+            None,
+        )
+        .expect("valid");
+        let bob_partition_ts =
+            Tombstone::new(bob(), vec![Partition::Curated], vec![], UnixMillis(90_000));
+        let v = check_read(&read_ctx_alice(), &entry, &[bob_partition_ts], None);
+        assert!(matches!(v, ReadVerdict::Deny(ReadDeny::TombstoneBlocked)));
     }
 
     #[test]

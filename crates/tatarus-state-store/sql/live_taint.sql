@@ -112,7 +112,7 @@ BEGIN
         END IF;
         BEGIN
             parsed_label := raw_label::jsonb;
-        EXCEPTION WHEN others THEN
+        EXCEPTION WHEN data_exception THEN
             RAISE EXCEPTION 'taint request refused';
         END;
         IF jsonb_typeof(parsed_label) <> 'object'
@@ -136,7 +136,12 @@ BEGIN
                   AND (SELECT count(*) FROM jsonb_object_keys(inner_class)) = 1
                   AND inner_class ? 'custom'
                   AND jsonb_typeof(inner_class -> 'custom') = 'string' THEN
-                IF raw_label <> ('{"class":{"custom":' || to_json(inner_class ->> 'custom')::text || '}}') THEN
+                -- Match Rust str::trim (Unicode White_Space), independent of
+                -- the database locale. Match whole UTF-8 sequences, including
+                -- tabs, nonbreaking spaces and U+2000 through U+200A.
+                IF encode(convert_to(inner_class ->> 'custom', 'UTF8'), 'hex') COLLATE "C"
+                       ~ '^(09|0[a-d]|20|c285|c2a0|e19a80|e2808[0-9a]|e280a[89f]|e2819f|e38080)*$'
+                   OR raw_label <> ('{"class":{"custom":' || to_json(inner_class ->> 'custom')::text || '}}') THEN
                     RAISE EXCEPTION 'taint request refused';
                 END IF;
             ELSE

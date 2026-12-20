@@ -215,7 +215,11 @@ async fn concurrent_read_and_commit_use_one_database_authority() {
                     '{{\"compartment\":\"UPPER_BAD\"}}',
                     '{{\"class\":\"secret\",\"extra\":1}}',
                     '{{\"class\":{{\"custom\":\"a\"}},\"class\":{{\"custom\":\"b\"}}}}',
-                    '{{\"class\":{{\"custom\":\"a\",\"custom\":\"b\"}}}}'
+                    '{{\"class\":{{\"custom\":\"a\",\"custom\":\"b\"}}}}',
+                    '{{\"class\":{{\"custom\":\"\"}}}}',
+                    '{{\"class\":{{\"custom\":\"   \"}}}}',
+                    '{{\"class\":{{\"custom\":\"\\t\\n\"}}}}',
+                    '{{\"class\":{{\"custom\":\"\u{a0}\u{2009}\"}}}}'
                 ]) LOOP
                     BEGIN
                         PERFORM tatarus_taint.step('shop', '{}', 1, 'raise', NULL, 0, true, false, ARRAY[bad_label]);

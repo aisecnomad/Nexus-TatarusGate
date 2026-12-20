@@ -228,3 +228,41 @@ class ReceiptExport(unittest.TestCase):
             self.assertEqual(count, 1)
         finally:
             self.db.parent.chmod(0o755)
+
+    def test_anchored_transaction_rolls_back_invariant_violations_and_rejects_symlink_lock_and_gaps(self):
+        anchor_path = self.db.parent / evidence.ANCHOR_FILENAME
+        lock_path = anchor_path.with_suffix(".lock")
+        with evidence.anchored_transaction(self.db, self.key, allow_active_change=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO active(singleton, generation, id) VALUES (1, 1, 'a0')")
+            evidence.append(conn, self.key, {"reason": "seed"})
+
+        # Mutating active without allow_active_change must roll back SQLite instead of committing stale state.
+        with self.assertRaisesRegex(ValueError, "active route differs"):
+            with evidence.anchored_transaction(self.db, self.key) as conn:
+                conn.execute("UPDATE active SET id='rolled-back' WHERE singleton=1")
+                evidence.append(conn, self.key, {"reason": "must_rollback"})
+        with evidence.transaction(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT id FROM active WHERE singleton=1").fetchone()[0], "a0")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM receipt").fetchone()[0], 1)
+
+        # Gaps (seq > COUNT(*)) must fail closed in sync_anchor.
+        with evidence.transaction(self.db, write=True) as conn:
+            row = conn.execute("SELECT body,signature,wire FROM receipt WHERE seq=1").fetchone()
+            conn.execute("INSERT INTO receipt VALUES (2, ?, ?, ?)", row)
+            conn.execute("DELETE FROM receipt WHERE seq=1")
+        with self.assertRaisesRegex(ValueError, "gaps or inconsistent row count"):
+            evidence.sync_anchor(self.db, self.key)
+
+        # Symlink lock file must be refused by both exclusive and shared lock helpers.
+        target = self.db.parent / "victim"
+        target.write_bytes(b"")
+        if lock_path.exists():
+            lock_path.unlink()
+        lock_path.symlink_to(target)
+        try:
+            with self.assertRaises(OSError):
+                evidence.sync_anchor(self.db, self.key)
+            with self.assertRaises(OSError):
+                evidence.verify(self.db, self.key.public_key(), anchor_path=anchor_path)
+        finally:
+            lock_path.unlink()
