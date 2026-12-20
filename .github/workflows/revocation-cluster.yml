@@ -13,6 +13,8 @@ on:
       - 'examples/revocation_latency.py'
       - 'examples/revocation-cluster/**'
       - 'examples/upstream-cluster/cluster.yaml'
+      - 'tools/ci/reference_rig.py'
+      - 'tools/traceability/cluster_record.py'
   push:
     branches: [main]
     paths:
@@ -26,6 +28,8 @@ on:
       - 'examples/revocation_latency.py'
       - 'examples/revocation-cluster/**'
       - 'examples/upstream-cluster/cluster.yaml'
+      - 'tools/ci/reference_rig.py'
+      - 'tools/traceability/cluster_record.py'
 permissions:
   contents: read
 concurrency:

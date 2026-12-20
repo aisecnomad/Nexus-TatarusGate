@@ -619,6 +619,13 @@ pub async fn connect(
     let tcp = TcpStream::connect(addr)
         .await
         .map_err(|error| format!("connect: {error}"))?;
+    // A unary call is two small writes, the headers and then the message.
+    // With Nagle's algorithm on, the second waits for the acknowledgement of
+    // the first, which the server's kernel delays by some 40 ms because it
+    // has nothing to send yet. That is a wait in this client and not in the
+    // gateway, and it would be most of every Check a test times.
+    tcp.set_nodelay(true)
+        .map_err(|error| format!("TCP_NODELAY: {error}"))?;
     let (stream, _server) = tls
         .connect(tcp)
         .await

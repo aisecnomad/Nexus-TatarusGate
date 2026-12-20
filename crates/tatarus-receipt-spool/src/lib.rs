@@ -84,8 +84,8 @@ pub const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(10);
 /// The smallest segment size the writer accepts.
 pub const MIN_SEGMENT_BYTES: u64 = 64 * 1024;
 
-/// The largest segment the writer may be told to fill: a segment is read
-/// whole by `open` and `read_spool`.
+/// The largest rotation threshold. The writer finishes its current batch
+/// before rotating, and recovery reads the resulting segment frame by frame.
 pub const MAX_SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// How many entries, headers included, one sealing key seals in one

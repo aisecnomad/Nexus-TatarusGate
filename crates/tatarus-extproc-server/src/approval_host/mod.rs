@@ -285,45 +285,16 @@ impl<X: ExchangeSource> ApprovalHost<X> {
         if progress == TicketProgress::AllRulesApproved {
             let pending = self.pending.remove(id).ok_or(HostError::Unavailable)?;
             let mut ticket = pending.handler.into_approved()?;
-            let grant_txn = pending.grant.txn().clone();
-            let grant_actor = pending.grant.subject().actor.clone();
-            let grant_digest = pending.grant.digest();
-            let ticket_h = *ticket.h();
-            let Some(inserted_grant) = self.deployment.install_task_grant_checked(pending.grant)
-            else {
-                return Err(HostError::Unavailable);
-            };
-            if let Err(error) = self.deployment.stage_approved_write(
-                &mut ticket,
-                exclusions,
-                &pending.body,
-                pending.proof,
-            ) {
-                if inserted_grant {
-                    self.deployment.remove_task_grant_if_digest(
-                        &grant_txn,
-                        &grant_actor,
-                        grant_digest,
-                    );
-                }
-                return Err(HostError::Approval(error));
-            }
-            if self.endpoint.hold_approval_ticket(ticket).is_err() {
-                self.deployment.remove_staged_write_if_h(
-                    &grant_txn,
-                    &grant_actor,
-                    &pending.body,
-                    ticket_h,
-                );
-                if inserted_grant {
-                    self.deployment.remove_task_grant_if_digest(
-                        &grant_txn,
-                        &grant_actor,
-                        grant_digest,
-                    );
-                }
-                return Err(HostError::TokenService);
-            }
+            let prepared = self
+                .deployment
+                .prepare_approved_write(&mut ticket, exclusions, &pending.body, pending.proof)
+                .map_err(HostError::Approval)?;
+            self.deployment.commit_prepared_approval(
+                pending.grant,
+                prepared,
+                ticket,
+                &self.endpoint,
+            )?;
         }
         Ok(progress)
     }

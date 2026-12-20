@@ -55,30 +55,46 @@ SLSA_BUILDER_RE = re.compile(
 RELEASE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 TAG_COMMENT_RE = re.compile(r"#\s*v?\d+(\.\d+)*")
 BLOCK_USES_RE = re.compile(
-    r"""^(?P<indent>\s*)(?P<dash>-\s+)?["']?uses["']?\s*:\s*(?P<quote>["']?)(?P<ref>[^\s"'#|>][^\s"'#]*)(?P=quote)\s*(?P<comment>#.*)?$"""
+    r"""^(?P<indent>\s*)(?P<dash>-\s+)?["']?uses["']?\s*:\s*(?P<quote>["']?)(?P<ref>[^\s"'#|>][^\s"'#]*)(?P=quote)\s*(?P<comment>#.*)?$""",
+    re.IGNORECASE,
 )
 BARE_OR_MULTILINE_USES_RE = re.compile(
-    r"""^(?P<indent>\s*)(?P<dash>-\s+)?["']?uses["']?\s*:\s*(?P<scalar>[|>][+-0-9]*)?\s*$"""
+    r"""^(?P<indent>\s*)(?P<dash>-\s+)?["']?uses["']?\s*:\s*(?P<scalar>[|>][+-0-9]*)?\s*$""",
+    re.IGNORECASE,
 )
 USES_ANY_RE = re.compile(
-    r"""^\s*(?:-\s+)?(?:![^\s]+\s+)?["']?uses["']?\s*:"""
+    r"""^\s*(?:-\s+)?(?:![^\s]+\s+)?["']?uses["']?\s*:""",
+    re.IGNORECASE,
 )
 STEP_START_RE = re.compile(r"^(\s*)-(?:\s|$)")
 SEQ_PREFIX_RE = re.compile(r"^(\s*-\s+)")
-JOBS_KEY_RE = re.compile(r"""^["']?jobs["']?\s*:\s*(?P<rest>.*)$""")
+JOBS_KEY_RE = re.compile(r"""^["']?jobs["']?\s*:\s*(?P<rest>.*)$""", re.IGNORECASE)
 MAPPING_KEY_RE = re.compile(
     r"""^(?P<indent>\s*)(?P<q>["']?)(?P<name>[A-Za-z0-9_-]+)(?P=q)\s*:\s*(?P<rest>.*)$"""
 )
 PERM_KEY_RE = re.compile(
-    r"""^(?P<indent>\s*)["']?permissions["']?\s*:\s*(?P<val>.*?)\s*$"""
+    r"""^(?P<indent>\s*)["']?permissions["']?\s*:\s*(?P<val>.*?)\s*$""",
+    re.IGNORECASE,
 )
+# Scope names stay case-sensitive on purpose: a non-canonical scope spelling
+# is refused as an unrecognized entry instead of being interpreted.
 PERM_ENTRY_RE = re.compile(
     r"""^\s*["']?(?P<scope>[a-z][a-z0-9-]*)["']?\s*:\s*["']?(?P<level>[^\s"',}]+)["']?\s*$"""
 )
-ON_KEY_RE = re.compile(r"""^["']?on["']?\s*:(?P<rest>.*)$""")
+ON_KEY_RE = re.compile(r"""^["']?on["']?\s*:(?P<rest>.*)$""", re.IGNORECASE)
+# Deliberately case-sensitive: only the canonical `run:` spelling earns the
+# anchor/alias scan exemption; `Run:` is refused by the keyword-case check.
 RUN_KEY_RE = re.compile(r"""^\s*(?:-\s+)?["']?run["']?\s*:""")
 FORBIDDEN_TRIGGER_RE = re.compile(
-    r"""["']?\b(?P<trig>pull_request_target|workflow_run)\b["']?"""
+    r"""["']?\b(?P<trig>pull_request_target|workflow_run)\b["']?""",
+    re.IGNORECASE,
+)
+# Any block-style mapping key at the start of a YAML line, after optional
+# sequence dashes and an optional tag. Used for keyword-case and manifest
+# `runs:` extraction; deliberately over-inclusive (it also matches plain
+# scalars containing `:`), which can only produce extra fail-closed errors.
+YAML_KEY_RE = re.compile(
+    r"""^(?P<indent>[ ]*)(?P<dashes>(?:-[ \t]+)*)(?:![^\s]*[ \t]+)?(?P<q>["']?)(?P<name>[^\s"'#:{}\[\],&*!|>%@`][^\s"':{}\[\],]*)(?P=q)[ \t]*:(?P<rest>.*)$"""
 )
 ANCHOR_OR_ALIAS_RE = re.compile(r"""(?:^|[\s:\[,{]|-\s+)(?P<tok>[&*][A-Za-z0-9_-]+)""")
 YAML_TAG_RE = re.compile(r"""(?:^|[\s:\[,{]|-\s+)(?P<tok>!(?:![A-Za-z0-9_/-]+|<[^>]+>))""")
@@ -212,6 +228,10 @@ def scan_double_quoted_keys_and_decode(
                     break
                 j += 1
             if j >= n:
+                if code.rstrip().endswith("\\"):
+                    errors.append(
+                        f"{path}:{line_no}: double-quoted YAML line continuation is forbidden"
+                    )
                 out.append(code[i:])
                 break
             raw_inner = code[i + 1 : j]
@@ -680,10 +700,15 @@ def validate_flow_permissions(
 ) -> None:
     if isinstance(perm_val, str):
         stripped = perm_val.strip("\"'")
-        if stripped == "write-all":
+        if stripped.lower() == "write-all":
             errors.append(f"{path}:{line_no}: permissive `permissions: write-all` is forbidden")
             return
-        if stripped in ("read-all", ""):
+        if stripped == "read-all":
+            errors.append(
+                f"{path}:{line_no}: permissive `permissions: read-all` is forbidden; declare explicit least-privilege scopes"
+            )
+            return
+        if stripped == "":
             return
         errors.append(
             f"{path}:{line_no}: unrecognized `permissions:` specification `{perm_val}`"
@@ -701,11 +726,12 @@ def validate_flow_permissions(
     )
     seen_scopes: set[str] = set()
     for scope, level_val, entry_line in perm_val[1]:
-        if scope in seen_scopes:
+        scope_key = scope.lower()
+        if scope_key in seen_scopes:
             errors.append(
                 f"{path}:{entry_line}: duplicate permission scope `{scope}` is forbidden"
             )
-        seen_scopes.add(scope)
+        seen_scopes.add(scope_key)
         if not isinstance(level_val, str):
             errors.append(
                 f"{path}:{entry_line}: invalid permission level `{scope}: {level_val}`"
@@ -715,7 +741,7 @@ def validate_flow_permissions(
             errors.append(
                 f"{path}:{entry_line}: invalid permission level `{scope}: {level_val}`"
             )
-        elif level_val == "write" and scope not in allowed_writes:
+        elif level_val == "write" and scope_key not in allowed_writes:
             where_scope = "top-level" if is_top else f"job `{current_job}`"
             errors.append(
                 f"{path}:{entry_line}: unallowlisted write permission `{scope}: write` in {where_scope}"
@@ -744,8 +770,10 @@ PERSIST_CRED_ANY_RE = re.compile(
 )
 
 
-def _block_step_has_persist_credentials_false(step_lines: list[str]) -> bool:
-    """Return True only when a single `with:` mapping directly sets `persist-credentials: false` (`R2-M8`)."""
+def _block_step_has_persist_credentials_false(
+    step_lines: list[str], step_key_indent: int
+) -> bool:
+    """Return True only when a single step-level `with:` directly sets `persist-credentials: false` (`R2-M8`, `CA-H1`)."""
     i = 0
     total = len(step_lines)
     with_blocks = 0
@@ -756,8 +784,12 @@ def _block_step_has_persist_credentials_false(step_lines: list[str]) -> bool:
         if not wm:
             i += 1
             continue
-        with_blocks += 1
         with_indent = len(wm.group("indent")) + (len(wm.group("dash")) if wm.group("dash") else 0)
+        if with_indent != step_key_indent:
+            # Ignore nested `with:` keys inside sibling mappings such as `env:`.
+            i += 1
+            continue
+        with_blocks += 1
         rest = wm.group("rest").strip()
         if rest.startswith("{"):
             try:
@@ -800,15 +832,16 @@ def validate_flow_triggers(
     path: Path, node: Any, fallback_line: int, errors: list[str]
 ) -> None:
     if isinstance(node, str):
+        lowered = node.lower()
         for trig in FORBIDDEN_TRIGGERS:
-            if node == trig:
+            if lowered == trig:
                 errors.append(f"{path}:{fallback_line}: `{trig}` workflow trigger is forbidden")
     elif isinstance(node, tuple) and node[0] == "seq":
         for item, ln in node[1]:
             validate_flow_triggers(path, item, ln, errors)
     elif isinstance(node, tuple) and node[0] == "map":
         for k, v, ln in node[1]:
-            if k in FORBIDDEN_TRIGGERS:
+            if k.lower() in FORBIDDEN_TRIGGERS:
                 errors.append(f"{path}:{ln}: `{k}` workflow trigger is forbidden")
             validate_flow_triggers(path, v, ln, errors)
 
@@ -864,18 +897,19 @@ def validate_flow_ast(
         return False
 
     for k, v, ln in entries:
-        if k == "on" or context == "on":
-            if k in FORBIDDEN_TRIGGERS:
+        kl = k.lower()
+        if kl == "on" or context == "on":
+            if kl in FORBIDDEN_TRIGGERS:
                 errors.append(f"{path}:{ln}: `{k}` workflow trigger is forbidden")
             validate_flow_triggers(path, v, ln, errors)
             continue
-        if k == "permissions":
+        if kl == "permissions":
             is_top = context == "root"
             if is_top:
                 seen_top_permissions = True
             validate_flow_permissions(path, ln, v, is_top, current_job, errors)
             continue
-        if k == "jobs":
+        if kl == "jobs":
             validate_flow_ast(
                 path,
                 v,
@@ -887,7 +921,7 @@ def validate_flow_ast(
                 root=root,
             )
             continue
-        if k == "steps":
+        if kl == "steps":
             validate_flow_ast(
                 path,
                 v,
@@ -899,7 +933,7 @@ def validate_flow_ast(
                 root=root,
             )
             continue
-        if k == "uses":
+        if kl == "uses":
             if not isinstance(v, str) or not v:
                 errors.append(
                     f"{path}:{ln}: multiline or empty `uses:` is forbidden; place `uses: owner/repo@<40-hex-sha>` on one line"
@@ -1003,6 +1037,10 @@ def check_permissions(
                     errors.append(
                         f"{path}:{line_no}: permissive `permissions: write-all` is forbidden"
                     )
+                elif parsed == "read-all":
+                    errors.append(
+                        f"{path}:{line_no}: permissive `permissions: read-all` is forbidden; declare explicit least-privilege scopes"
+                    )
                 elif isinstance(parsed, dict):
                     for scope, level in parsed.items():
                         entries.append((scope, level, line_no))
@@ -1099,11 +1137,15 @@ def _validate_repo_local_target(
                 f"{where}: local action directory `{ref}` must contain action.yml or action.yaml"
             )
             return
-        _check_action_manifest_docker_image(manifest_path, errors)
+        _check_action_manifest_docker_image(manifest_path, errors, root=root)
         return
     errors.append(f"{where}: local reference `{ref}` target is neither a file nor an action directory")
 
 
+RUNS_USING_RE = re.compile(
+    r"""^\s*["']?using["']?\s*:\s*(?P<quote>["']?)(?P<using>[^\s"'#]+)(?P=quote)\s*(?:#.*)?$""",
+    re.IGNORECASE,
+)
 RUNS_IMAGE_RE = re.compile(
     r"""^\s*["']?image["']?\s*:\s*(?P<quote>["']?)(?P<image>[^\s"'#]+)(?P=quote)\s*(?:#.*)?$""",
     re.IGNORECASE,
@@ -1112,34 +1154,184 @@ BARE_OR_MULTILINE_IMAGE_RE = re.compile(
     r"""^\s*["']?image["']?\s*:\s*(?:[|>][+-0-9]*\s*)?$""",
     re.IGNORECASE,
 )
+IMAGE_ANY_RE = re.compile(
+    r"""^\s*(?:![^\s]+\s+)?["']?image["']?\s*:""",
+    re.IGNORECASE,
+)
+DOCKERFILE_IMAGE_PIN_RE = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 
 
-def _check_flow_docker_images(manifest_path: Path, node: Any, errors: list[str]) -> None:
+def _check_dockerfile_from_pins(
+    manifest_path: Path,
+    image: str,
+    line_no: int,
+    errors: list[str],
+    *,
+    root: Path | None = None,
+) -> None:
+    """Inspect a local Docker action's Dockerfile fail-closed: every FROM must be @sha256-pinned (`CA-H1`)."""
+    where = f"{manifest_path}:{line_no}"
+    rel = Path(image)
+    if (
+        not image
+        or rel.is_absolute()
+        or image.startswith("~")
+        or "\x00" in image
+        or any(part == ".." for part in rel.parts)
+    ):
+        errors.append(
+            f"{where}: local Docker action Dockerfile path `{image}` must be a relative path inside the action directory"
+        )
+        return
+    action_dir = manifest_path.parent.resolve()
+    candidate = manifest_path.parent / rel
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        errors.append(
+            f"{where}: local Docker action Dockerfile `{image}` does not exist or cannot be resolved"
+        )
+        return
+    if not resolved.is_relative_to(action_dir) or (
+        root is not None and not resolved.is_relative_to(root.resolve())
+    ):
+        errors.append(
+            f"{where}: local Docker action Dockerfile `{image}` escapes the action directory"
+        )
+        return
+    if not resolved.is_file():
+        errors.append(
+            f"{where}: local Docker action Dockerfile `{image}` is not a regular file"
+        )
+        return
+    try:
+        raw_lines = resolved.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        errors.append(f"{where}: unable to read local Docker action Dockerfile `{image}`")
+        return
+
+    # Join Dockerfile backslash line continuations while preserving starting line numbers.
+    logical_lines: list[tuple[int, str]] = []
+    acc = ""
+    start_ln = 0
+    for idx, raw in enumerate(raw_lines, start=1):
+        stripped = raw.strip()
+        if not acc:
+            if not stripped or stripped.startswith("#"):
+                continue
+            start_ln = idx
+        elif stripped.startswith("#"):
+            # Dockerfile ignores comment lines inside a line continuation.
+            continue
+        if raw.rstrip().endswith("\\"):
+            acc += raw.rstrip()[:-1] + " "
+        else:
+            acc += raw
+            logical_lines.append((start_ln, acc.strip()))
+            acc = ""
+    if acc:
+        logical_lines.append((start_ln, acc.strip()))
+
+    stages: set[str] = set()
+    from_count = 0
+    for df_ln, stmt in logical_lines:
+        tokens = stmt.split()
+        if not tokens or tokens[0].upper() != "FROM":
+            continue
+        from_count += 1
+        pos = 1
+        while pos < len(tokens) and tokens[pos].startswith("--"):
+            pos += 1
+        if pos >= len(tokens):
+            errors.append(f"{resolved}:{df_ln}: malformed Dockerfile `FROM` instruction")
+            continue
+        base_image = tokens[pos]
+        stage_name: str | None = None
+        if pos + 2 < len(tokens) and tokens[pos + 1].upper() == "AS":
+            stage_name = tokens[pos + 2].lower()
+        base_lower = base_image.lower()
+        if base_lower != "scratch" and base_lower not in stages:
+            if "$" in base_image:
+                errors.append(
+                    f"{resolved}:{df_ln}: Dockerfile `FROM {base_image}` uses build-arg interpolation; pin a literal @sha256:<64-hex> digest"
+                )
+            elif not DOCKERFILE_IMAGE_PIN_RE.fullmatch(base_image):
+                errors.append(
+                    f"{resolved}:{df_ln}: local Docker action Dockerfile image `{base_image}` is not pinned by a full @sha256:<64-hex> digest"
+                )
+        if stage_name is not None:
+            stages.add(stage_name)
+
+    if from_count == 0:
+        errors.append(f"{resolved}: local Docker action Dockerfile contains no `FROM` instruction")
+
+
+def _validate_manifest_image_value(
+    manifest_path: Path,
+    image: str,
+    line_no: int,
+    *,
+    is_docker_action: bool,
+    errors: list[str],
+    root: Path | None = None,
+) -> None:
+    if image.lower().startswith("docker://"):
+        if not DOCKER_PIN_RE.fullmatch(image):
+            errors.append(
+                f"{manifest_path}:{line_no}: local Docker action image `{image}` is not pinned by a full @sha256:<64-hex> digest"
+            )
+    elif is_docker_action:
+        _check_dockerfile_from_pins(manifest_path, image, line_no, errors, root=root)
+
+
+def _check_flow_docker_images(
+    manifest_path: Path,
+    node: Any,
+    errors: list[str],
+    *,
+    is_docker_action: bool = False,
+    root: Path | None = None,
+) -> None:
     if not isinstance(node, tuple):
         return
     kind, items = node
     if kind == "seq":
         for elem in items:
-            _check_flow_docker_images(manifest_path, elem, errors)
+            _check_flow_docker_images(
+                manifest_path, elem, errors, is_docker_action=is_docker_action, root=root
+            )
         return
     if kind != "map":
         return
+    map_is_docker = is_docker_action or any(
+        k.lower() == "using" and isinstance(v, str) and v.lower() == "docker"
+        for k, v, _ in items
+    )
     for k, v, ln in items:
         if k.lower() == "image":
             if not isinstance(v, str) or not v:
                 errors.append(
                     f"{manifest_path}:{ln}: local Docker action `image:` must be a single-line string"
                 )
-            elif v.lower().startswith("docker://") and not DOCKER_PIN_RE.fullmatch(v):
-                errors.append(
-                    f"{manifest_path}:{ln}: local Docker action image `{v}` is not pinned by a full @sha256:<64-hex> digest"
+            else:
+                _validate_manifest_image_value(
+                    manifest_path,
+                    v,
+                    ln,
+                    is_docker_action=map_is_docker,
+                    errors=errors,
+                    root=root,
                 )
         else:
-            _check_flow_docker_images(manifest_path, v, errors)
+            _check_flow_docker_images(
+                manifest_path, v, errors, is_docker_action=map_is_docker, root=root
+            )
 
 
-def _check_action_manifest_docker_image(manifest_path: Path, errors: list[str]) -> None:
-    """Ensure local Docker action manifests pin external `docker://` images by sha256 digest (`R2-L8`)."""
+def _check_action_manifest_docker_image(
+    manifest_path: Path, errors: list[str], *, root: Path | None = None
+) -> None:
+    """Ensure local Docker action manifests pin both `docker://` images and local Dockerfile `FROM` images by sha256 digest (`R2-L8`, `CA-H1`)."""
     try:
         manifest_lines = manifest_path.read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -1156,6 +1348,13 @@ def _check_action_manifest_docker_image(manifest_path: Path, errors: list[str]) 
         for idx, raw in enumerate(manifest_lines)
     ]
     errors.extend(decode_errors)
+
+    is_docker_action = any(
+        is_yaml[i]
+        and (um := RUNS_USING_RE.match(decoded_lines[i])) is not None
+        and um.group("using").lower() == "docker"
+        for i in range(len(decoded_lines))
+    )
 
     idx = 0
     total = len(decoded_lines)
@@ -1181,7 +1380,9 @@ def _check_action_manifest_docker_image(manifest_path: Path, errors: list[str]) 
             except FlowParseError as exc:
                 errors.append(f"{manifest_path}:{line_no}: malformed flow syntax in action manifest: {exc}")
             else:
-                _check_flow_docker_images(manifest_path, ast, errors)
+                _check_flow_docker_images(
+                    manifest_path, ast, errors, is_docker_action=is_docker_action, root=root
+                )
             idx = end_idx + 1
             continue
         if BARE_OR_MULTILINE_IMAGE_RE.match(code):
@@ -1192,11 +1393,18 @@ def _check_action_manifest_docker_image(manifest_path: Path, errors: list[str]) 
             continue
         im = RUNS_IMAGE_RE.match(code)
         if im:
-            image = im.group("image")
-            if image.lower().startswith("docker://") and not DOCKER_PIN_RE.fullmatch(image):
-                errors.append(
-                    f"{manifest_path}:{line_no}: local Docker action image `{image}` is not pinned by a full @sha256:<64-hex> digest"
-                )
+            _validate_manifest_image_value(
+                manifest_path,
+                im.group("image"),
+                line_no,
+                is_docker_action=is_docker_action,
+                errors=errors,
+                root=root,
+            )
+        elif IMAGE_ANY_RE.match(code):
+            errors.append(
+                f"{manifest_path}:{line_no}: unrecognized or multiline `image:` syntax in local action manifest"
+            )
         idx += 1
 
 
@@ -1214,11 +1422,9 @@ def _find_flow_start(masked: str) -> int:
             val = after_dash.lstrip(" \t")
             if val and val[0] in ("{", "["):
                 return lead + 1 + (len(after_dash) - len(val))
-    m = re.search(r":[ \t]+", masked)
+    m = re.search(r":[ \t]*(?=[{\[])", masked)
     if m is not None:
-        rest = masked[m.end() :]
-        if rest and rest[0] in ("{", "["):
-            return m.end()
+        return m.end()
     return -1
 
 
@@ -1250,7 +1456,7 @@ def validate_uses_ref(
         elif root is not None:
             _validate_repo_local_target(where, ref, ref[2:], root, errors)
         return None
-    if ref.startswith("docker://"):
+    if ref.lower().startswith("docker://"):
         if not DOCKER_PIN_RE.fullmatch(ref):
             errors.append(
                 f"{where}: docker image `{ref}` is not pinned by a full @sha256:<64-hex> digest"
@@ -1294,7 +1500,7 @@ def check_file(
     if not is_action:
         check_permissions(path, lines, decoded_lines, is_yaml, errors)
     else:
-        _check_action_manifest_docker_image(path, errors)
+        _check_action_manifest_docker_image(path, errors, root=root)
 
     # Reject YAML anchors/aliases, explicit tags (`!!str`, `!<...>`), and explicit `?`
     # complex mapping keys across every non-`run:` YAML line BEFORE the flow-skipping loop.
@@ -1419,6 +1625,10 @@ def check_file(
                         errors.append(f"{path}:{exc.line_no}: {exc.message}")
                     idx = max(idx + 1, end_idx + 1)
                     continue
+                else:
+                    errors.append(f"{path}:{number}: unterminated flow collection")
+                    idx += 1
+                    continue
 
         raw_code = strip_yaml_comment(line)
         comment = line[len(raw_code) :].strip() if len(raw_code) < len(line) else ""
@@ -1461,7 +1671,10 @@ def check_file(
                             break
                         preceding.append(prev_code)
                 block = step_block(decoded_lines, is_yaml, idx, step_indent)
-                if not _block_step_has_persist_credentials_false(list(reversed(preceding)) + block):
+                step_key_indent = uses_indent + (len(bm.group("dash")) if bm.group("dash") else 0)
+                if not _block_step_has_persist_credentials_false(
+                    list(reversed(preceding)) + block, step_key_indent
+                ):
                     errors.append(
                         f"{path}:{number}: actions/checkout without `persist-credentials: false`"
                     )

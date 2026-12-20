@@ -558,7 +558,7 @@ class Gateway(unittest.TestCase):
                 conn.execute("INSERT INTO revoked VALUES (?)", (txn,))
                 evidence.append(conn, key, {"reason": "local_revocation", "txn": txn})
                 evidence.append(conn, key, {"reason": "allow", "txn": txn})
-            evidence.sync_anchor(node_dir / "evidence.db", key)
+            evidence.sync_anchor(node_dir / "evidence.db", key, allow_revoked_change=True)
             # Startup succeeds when intact.
             Node(node_dir)
 

@@ -5,7 +5,10 @@
  * profile cannot represent are excluded in the data (`applies`), and
  * where its verdict differs from the Range profile the difference is an
  * explicit `overrides.ts` entry — never a harness special-case. The
- * count assertion is the anti-silent-skip guard.
+ * count assertions are the anti-silent-skip guard: the generator writes,
+ * in corpus.counts.json, how many cases each implementation is to accept
+ * and to refuse, and this harness must have taken exactly that many down
+ * each branch.
  *
  * The kernel canonicalises values, not text, so the harness JSON.parse()s
  * the input first. Corpus tagging only includes cases where that parse
@@ -18,6 +21,16 @@ import test from "node:test";
 import { canonicalize, CanonicalError, type Json } from "../src/canonical.ts";
 
 const TAG = "ts";
+// The corpus is append-only, so it never has fewer cases for this
+// profile than it had when this floor was last raised.
+const MIN_CASES = 640;
+
+interface Counts {
+  implementations: Record<
+    string,
+    { cases: number; accept: number; refuse: number }
+  >;
+}
 
 interface Repeat {
   prefix_b64: string;
@@ -69,10 +82,13 @@ test("shared JCS corpus (safe-integer subset)", () => {
     .filter((l) => l.trim())
     .map((l) => JSON.parse(l) as Case);
   const mine = cases.filter((c) => c.applies.includes(TAG));
-  assert.ok(mine.length >= 400, `corpus shrank or applies tags broke: ${mine.length}`);
-  let ran = 0;
+  assert.ok(
+    mine.length >= MIN_CASES,
+    `corpus shrank or applies tags broke: ${mine.length}`,
+  );
+  let accepted = 0;
+  let refused = 0;
   for (const c of mine) {
-    ran += 1;
     const raw = c.input_repeat
       ? expand(c.input_repeat)
       : Buffer.from(c.input_b64 ?? "", "base64");
@@ -90,6 +106,7 @@ test("shared JCS corpus (safe-integer subset)", () => {
         ? expand(c.canonical_repeat).toString("utf8")
         : Buffer.from(c.canonical_b64 ?? "", "base64").toString("utf8");
       assert.equal(got, want, `${c.id}: canonical mismatch`);
+      accepted += 1;
     } else {
       assert.notEqual(err, undefined, `${c.id}: accepted as ${got}, want refuse`);
       assert.equal(
@@ -97,7 +114,21 @@ test("shared JCS corpus (safe-integer subset)", () => {
         expect.error_class,
         `${c.id}: error class mismatch (${String(err)})`,
       );
+      refused += 1;
     }
   }
-  assert.equal(ran, mine.length);
+  const counts = JSON.parse(
+    readFileSync(
+      new URL("../../contracts/jcs/corpus/corpus.counts.json", import.meta.url),
+      "utf8",
+    ),
+  ) as Counts;
+  const want = counts.implementations[TAG];
+  assert.ok(want !== undefined, `corpus.counts.json has no entry for ${TAG}`);
+  assert.equal(want.cases, want.accept + want.refuse);
+  assert.deepEqual(
+    { accept: accepted, refuse: refused },
+    { accept: want.accept, refuse: want.refuse },
+    "cases accepted and refused differ from corpus.counts.json",
+  );
 });

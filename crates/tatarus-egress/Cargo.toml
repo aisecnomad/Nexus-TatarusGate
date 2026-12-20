@@ -21,3 +21,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+
+[package.metadata.tatarus]
+tier = "experimental"

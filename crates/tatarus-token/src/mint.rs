@@ -259,6 +259,10 @@ pub enum IntentField {
     /// the Token Service did not verify, names none where the service verified
     /// one, or names another.
     Approval,
+    /// The operation envelope the token would carry is for another operation
+    /// than the one the spend reserves for, so the token would authorize a
+    /// dispatch its reservation and its intent are not about.
+    Operation,
 }
 
 /// A store, the mint log or the source of identifiers did not answer
@@ -712,6 +716,22 @@ impl<'a> Plan<'a> {
                 IntentField::Target,
             ),
             (intent.request == self.spend.request, IntentField::Request),
+            // The envelope the token carries is checked against the same
+            // intent, so a service that bound a token to one dispatch cannot
+            // reserve for another by mistake: the token's operation is the
+            // spend's, and its request digest is the intent's.
+            (
+                inputs
+                    .operation
+                    .is_none_or(|envelope| envelope.operation_id == *self.spend.operation),
+                IntentField::Operation,
+            ),
+            (
+                inputs
+                    .operation
+                    .is_none_or(|envelope| envelope.request_digest == intent.request),
+                IntentField::Request,
+            ),
             (intent.high_impact, IntentField::HighImpact),
             (now < intent.call_deadline, IntentField::Deadline),
             (intent.approval == inputs.approval, IntentField::Approval),

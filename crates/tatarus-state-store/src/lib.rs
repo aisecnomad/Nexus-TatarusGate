@@ -31,6 +31,10 @@ pub use fenced_db::{
     ClusterDbState, FencedTokenDatabase, FencingEpoch, MintCommitReceipt, MintTransaction,
     PRIMARY_DB_DEADLINE, PRIMARY_LOSS_TREE_SURVIVAL, PrimaryLease, StateStoreError, TxnRecord,
 };
+pub use live_taint::{
+    DEFAULT_TAINT_CACHE_MAX_AGE, MAX_CACHED_TREES, MonotonicTaintCache, TaintCacheError,
+    TaintSource, UnknownTaintSource,
+};
 pub use topology::{
     MAX_ZONE_NAME_LEN, MIN_POSTGRES_ZONES, StoreDeploymentConfig, StoreEncryptionConfig,
     TopologyError, normalize_zone_name,

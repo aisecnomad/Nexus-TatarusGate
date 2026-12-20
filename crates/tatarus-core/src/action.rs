@@ -17,6 +17,18 @@ use serde::{Deserialize, Serialize};
 ///
 /// The first five classes are high-impact. A tool that falls in more than one
 /// class is registered under each and carries the safeguards of all of them.
+///
+/// # Examples
+///
+/// ```
+/// use tatarus_core::ActionClass;
+///
+/// assert!(ActionClass::CodeExecution.is_high_impact());
+/// assert!(ActionClass::FinancialTransaction.is_high_impact());
+/// assert!(!ActionClass::InternalRecord.is_high_impact());
+///
+/// assert_eq!(ActionClass::HIGH_IMPACT.len(), 5);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionClass {

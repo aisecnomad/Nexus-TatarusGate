@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -142,26 +143,52 @@ class EvidenceBoundaryChecks(unittest.TestCase):
                 runner.strict_object(path)
 
 
-class RequiredRehearsalChecks(unittest.TestCase):
-    def test_artifact_rehearsal_is_nested_in_required_distribution(self):
-        workflow = runner.yaml.safe_load((runner.ROOT / ".github/workflows/engineering-distribution.yml").read_text())
-        job = workflow["jobs"]["deployment-rehearsal"]
-        self.assertEqual(job["needs"], "distribution")
-        self.assertEqual(job["uses"], "$/.github/workflows/deployment-rehearsal.yml")
-        self.assertNotIn("if", job)
-        self.assertNotIn("continue-on-error", job)
-        self.assertNotIn("secrets", job)
+class RunnerWithoutItsChart(unittest.TestCase):
+    """The per-service chart was folded into deploy/helm/tatarusgate and this
+    runner was not ported (known limit DOC-6). It must say so and create
+    nothing, instead of failing part-way with a cluster already up."""
 
-    def test_rehearsal_downloads_same_revision_artifact_and_never_uploads_test_authority(self):
-        workflow = runner.yaml.safe_load((runner.ROOT / ".github/workflows/deployment-rehearsal.yml").read_text())
-        steps = workflow["jobs"]["cluster"]["steps"]
-        downloaded = [step for step in steps if step.get("uses", "").startswith("actions/download-artifact@")]
-        self.assertEqual(len(downloaded), 1)
-        self.assertEqual(downloaded[0]["with"]["name"], "pre-release-1a-${{ github.sha }}")
-        uploaded = [step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@")]
-        self.assertEqual(len(uploaded), 1)
-        self.assertEqual(uploaded[0]["with"]["path"], "${{ runner.temp }}/deployment-rehearsal/evidence")
-        self.assertEqual(workflow["permissions"], {"contents": "read"})
+    def test_a_missing_chart_stops_the_run_and_names_the_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "charts/tatarusgate"
+            with patch.object(runner, "ROOT", Path(directory)):
+                with self.assertRaises(SystemExit) as stopped:
+                    runner.require_per_service_chart(missing)
+        message = str(stopped.exception)
+        self.assertIn("charts/tatarusgate", message)
+        self.assertIn("Nothing was created", message)
+        self.assertIn("deploy/rehearsal/commission/README.md", message)
+        self.assertIn("DOC-6", message)
+
+    def test_a_present_chart_lets_the_run_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            chart = Path(directory) / "charts/tatarusgate"
+            chart.mkdir(parents=True)
+            (chart / "Chart.yaml").write_text("name: tatarusgate\n")
+            (chart / "values.yaml").write_text("{}\n")
+            runner.require_per_service_chart(chart)
+
+    def test_main_checks_for_the_chart_before_it_reads_or_creates_anything(self):
+        arguments = ["run_cluster.py", "--artifacts", "/nonexistent/artifacts",
+                     "--fixture-helper", "/nonexistent/helper", "--helm", "/nonexistent/helm",
+                     "--output", "/nonexistent/output"]
+        with patch.object(sys, "argv", arguments), \
+                patch.object(runner, "require_per_service_chart",
+                                  side_effect=SystemExit("stopped first")) as guard:
+            with self.assertRaises(SystemExit) as stopped:
+                runner.main()
+        guard.assert_called_once_with()
+        self.assertEqual(str(stopped.exception), "stopped first")
+
+    def test_the_guard_and_the_tree_agree(self):
+        # While the chart is absent the guard refuses; once a port restores a
+        # chart at this path it passes. Either way the runner tells the truth.
+        present = (runner.PER_SERVICE_CHART / "Chart.yaml").is_file()
+        if present:
+            runner.require_per_service_chart()
+        else:
+            with self.assertRaises(SystemExit):
+                runner.require_per_service_chart()
 
 
 if __name__ == "__main__":

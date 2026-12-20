@@ -349,11 +349,17 @@ pub enum FindingKind {
     /// - A `has` test whose subject is not a variable or a chain of attribute
     ///   reads is [`NotInspectable`](FindingKind::NotInspectable), and so is
     ///   a rule that tests more than ten distinct attributes.
-    /// - Permits are not checked. A permit that does not match when a value
-    ///   is missing grants nothing, which is the safe side. A permit that
-    ///   *does* match then, by a limit that is written as `unless { has x &&
-    ///   x > 100 }`, grants a call that leaves `x` out. Write the limit as
-    ///   `when { if has x then x <= 100 else false }`. Pinned by a unit test.
+    /// - Permits are not checked here. A permit that does not match when a
+    ///   value is missing grants nothing, which is the safe side. A permit
+    ///   that *does* match then, by a limit that is written as `unless { has
+    ///   x && x > 100 }`, is refused as
+    ///   [`PermitUnlessFailsOpen`](FindingKind::PermitUnlessFailsOpen). Write
+    ///   the limit as `when { if has x then x <= 100 else false }`.
+    /// - A comparison of a whole record that has an optional attribute reads
+    ///   which attributes are there without a `has` test. It is refused in
+    ///   every policy as
+    ///   [`WholeValueWithOptionalAttribute`](FindingKind::WholeValueWithOptionalAttribute),
+    ///   which is what lets these two checks follow `has` tests alone.
     #[error(
         "restricting rule can fail to match when an attribute it tests with `has` is missing; write `if x has a then ... else true`"
     )]
@@ -379,6 +385,33 @@ pub enum FindingKind {
         "`has` tests `{0}`, which the schema does not declare, so the test is false for every request; check the spelling"
     )]
     UndeclaredAttribute(String),
+    /// A policy uses as a whole value a record that the schema declares with
+    /// an optional attribute, or a record or a set that holds one at any depth:
+    /// it compares the value (`==`, `!=`), tests a set with it (`contains`,
+    /// `containsAll`, `containsAny`) or passes it on in any other way than by
+    /// reading one of its attributes.
+    ///
+    /// Cedar compares records by their attributes, so two records that differ
+    /// only in an optional attribute that one of them leaves out are different
+    /// values. A request chooses which optional attributes it carries. A
+    /// forbid `when { context.input.from == context.input.to }` over
+    /// `{ account: String, currency?: String }` therefore stops matching when
+    /// the request leaves `currency` out of one of the two, and a permit
+    /// `when { context.input.from != context.input.to }` starts to. No `has`
+    /// test is involved, so strict validation accepts the rule and the checks
+    /// behind [`FailsOpenOnMissingValue`](FindingKind::FailsOpenOnMissingValue)
+    /// do not see it. Compare the attributes instead, each optional one behind
+    /// its guard: `context.input.from.account == context.input.to.account`.
+    ///
+    /// The check applies to every policy, whatever its effect, and wherever
+    /// the value stands in a condition. It asks only how the value is used,
+    /// so it also refuses a comparison that happens to be safe. `isEmpty` on
+    /// a set is accepted, because it reads no attribute. The text is the path
+    /// of the value, as written from the variable.
+    #[error(
+        "policy uses `{0}` as a whole value, and a request may leave out an attribute inside it, so the comparison changes when the attribute is left out; compare its attributes instead"
+    )]
+    WholeValueWithOptionalAttribute(String),
     /// The policy could not be converted to the form in which its structure
     /// is inspected.
     #[error("policy structure cannot be inspected: {0}")]
@@ -448,6 +481,7 @@ impl FindingKind {
             | Self::FailsOpenOnMissingValue
             | Self::PermitUnlessFailsOpen
             | Self::UndeclaredAttribute(_)
+            | Self::WholeValueWithOptionalAttribute(_)
             | Self::NotInspectable(_)
             | Self::Validation(_)
             | Self::FloorRuleNeverApplies(_)
@@ -1242,6 +1276,37 @@ fn approval_clause(rule: &RuleId) -> Value {
     })
 }
 
+/// Whether this policy can run on a `tools/list` request. An action scope of
+/// `tools/call` alone cannot. Anything else, including an unconstrained
+/// action, can, and is checked against `ListContext` as well.
+fn may_apply_to_tools_list(json: &Value) -> bool {
+    let Some(action) = json.get("action") else {
+        return true;
+    };
+    match action.get("op").and_then(Value::as_str) {
+        Some("==") => {
+            action
+                .get("entity")
+                .and_then(|entity| entity.get("id"))
+                .and_then(Value::as_str)
+                != Some(crate::schema::ACTION_TOOLS_CALL)
+        }
+        Some("in") => {
+            let ids = action
+                .get("entities")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .chain(action.get("entity"));
+            ids.filter_map(|entity| entity.get("id").and_then(Value::as_str))
+                .any(|id| id == crate::schema::ACTION_TOOLS_LIST)
+                || action.get("entities").is_none() && action.get("entity").is_none()
+        }
+        Some("All") | Some("all") | None => true,
+        Some(_) => true,
+    }
+}
+
 /// Checks the rules that depend on a policy's structure and not on its
 /// annotations alone.
 ///
@@ -1324,6 +1389,19 @@ fn inspect_structure(
                 reported = Some(path);
             }
         }
+    }
+
+    // Records are compared by their attributes, so a comparison of a whole
+    // record that has an optional attribute reads which attributes a request
+    // carries, and no `has` test says so. The checks below follow `has` tests
+    // and take every other condition as one that a missing attribute does not
+    // change. This is what makes that true.
+    for path in
+        conditions.whole_values_with_an_optional_attribute(schema, may_apply_to_tools_list(&json))
+    {
+        kinds.push(FindingKind::WholeValueWithOptionalAttribute(sanitize(
+            &path.join("."),
+        )));
     }
 
     // A forbid that does not match when an optional attribute is missing

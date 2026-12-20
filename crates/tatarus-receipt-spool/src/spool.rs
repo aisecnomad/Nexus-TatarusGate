@@ -485,7 +485,9 @@ impl Spool {
         }
     }
 
-    /// Replaces the spool's audit signing key on the writer thread.
+    /// Queues a change of the spool's audit signing key on the writer thread.
+    /// Success confirms enqueueing. A later writer failure stops admission
+    /// and raises [`SpoolAlert::WriterFailed`].
     ///
     /// Receipts already queued are sealed under the previous key; the writer
     /// then switches to `next` and opens a fresh segment whose header records
@@ -630,7 +632,9 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Replaces the spool's audit signing key on the writer thread.
+    /// Queues a change of the spool's audit signing key on the writer thread.
+    /// Success confirms enqueueing. A later writer failure stops admission
+    /// and raises [`SpoolAlert::WriterFailed`].
     ///
     /// # Errors
     /// [`SpoolError::InvalidConfig`] when `next` is not Ed25519, or

@@ -38,8 +38,10 @@ use serde::Deserialize;
 use tatarus_canon::{Limits, parse_as};
 use tatarus_core::{Clock, ResourceUri, Sha256Digest, SpiffeId, SystemClock};
 use tatarus_crypto::{
-    KeyManager, PublicKey, SignatureAlgorithm, SigningKey, SoftwareKeyStore, Zeroizing,
+    AccessPolicy, KeyManager, PublicKey, SignatureAlgorithm, SigningKey, SoftwareKeyStore,
+    Zeroizing,
 };
+use tatarus_keymanager_pkcs11::{Pkcs11Config, Pkcs11KeyManager};
 use tatarus_net::{
     Address, Client, IdentityPaths, IdentitySource, ServerLimits, ServerTls, ServerTlsPolicy,
     server_config,
@@ -255,6 +257,28 @@ struct GrantFiles {
     kinds: Vec<StatementKind>,
 }
 
+/// PKCS#11 token settings. The PIN stays in `pin_file`; it is never a member
+/// of this document.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pkcs11Files {
+    module: PathBuf,
+    token_label: String,
+    pin_file: PathBuf,
+    access: AccessPolicy,
+}
+
+impl Pkcs11Files {
+    fn manager_config(&self) -> Pkcs11Config {
+        Pkcs11Config {
+            module: self.module.clone(),
+            token_label: self.token_label.clone(),
+            pin_file: self.pin_file.clone(),
+            access: self.access.clone(),
+        }
+    }
+}
+
 /// One kind of caller's allowance, as the file writes it.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -324,8 +348,14 @@ pub struct Config {
     /// How many distinct reviewers must have signed the catalog. The floor in the library
     /// applies when this is lower.
     entry_catalog_reviewers: usize,
-    /// The software key store directory (evaluation custody).
-    key_store: PathBuf,
+    /// The software key store directory (evaluation custody). Required unless
+    /// `pkcs11` is set. The two cannot both be set.
+    #[serde(default)]
+    key_store: Option<PathBuf>,
+    /// A PKCS#11 token that holds the root keys and derivation masters.
+    /// Required unless `key_store` is set.
+    #[serde(default)]
+    pkcs11: Option<Pkcs11Files>,
     /// A directory only this process writes, for the version guard.
     state_dir: PathBuf,
     #[serde(default)]
@@ -362,12 +392,12 @@ impl Checked {
     }
 }
 
-/// The inputs that need no network, loaded and checked first by `serve`. It holds the lock on
+/// The inputs checked before `serve` starts its endpoints. This holds the lock on
 /// the version state, so a process that has one has recorded the catalog it will run on.
 pub struct Verified {
     roots: Arc<TrustRoots>,
     catalog: SignedEntryCatalog,
-    keys: SoftwareKeyStore,
+    keys: Arc<dyn KeyManager>,
     node: NodeSigner,
     replica: Replica,
 }
@@ -503,7 +533,29 @@ impl Config {
                 "intent_feed.poll_ms must be at least {MIN_FEED_POLL_MS}"
             );
         }
+        match (&self.key_store, &self.pkcs11) {
+            (Some(_), None) | (None, Some(_)) => {}
+            (Some(_), Some(_)) => {
+                bail!("key_store and pkcs11 cannot both be set; a process has one key manager")
+            }
+            (None, None) => bail!("set key_store or pkcs11; a process has one key manager"),
+        }
         Ok(())
+    }
+
+    /// Opens the configured key manager. Software custody and PKCS#11 are
+    /// mutually exclusive; [`Self::validate`] already refused every other pair.
+    fn open_keys(&self) -> Result<Arc<dyn KeyManager>> {
+        match (&self.key_store, &self.pkcs11) {
+            (Some(path), None) => Ok(Arc::new(
+                SoftwareKeyStore::open(path).context("open the key store")?,
+            )),
+            (None, Some(pkcs11)) => Ok(Arc::new(
+                Pkcs11KeyManager::open(&pkcs11.manager_config())
+                    .context("open the PKCS#11 key manager")?,
+            )),
+            _ => bail!("set key_store or pkcs11; a process has one key manager"),
+        }
     }
 
     /// The trust roots, checked against their pinned digest, and the entry catalog, checked
@@ -555,8 +607,8 @@ impl Config {
         Ok(())
     }
 
-    /// Everything `serve` checks before it opens a socket, with nothing recorded and nothing
-    /// locked: what `check-config` runs.
+    /// Runs the `check-config` preflight. Opening a PKCS#11 key manager logs in to the
+    /// configured token and may involve network access through the vendor module.
     ///
     /// It reads the version state ([`VersionGuard::observe`]) and refuses a catalog that
     /// [`Config::verify`] would refuse for being older than the node has accepted, but it does
@@ -575,7 +627,7 @@ impl Config {
             read_public_key(&self.revocation.entry_key)?,
             read_public_key(&self.revocation.freshness_key)?,
         )?;
-        SoftwareKeyStore::open(&self.key_store).context("open the key store")?;
+        self.open_keys()?;
         let node = self.node_signer(&roots, now)?;
         Ok(Checked {
             catalog_version: catalog.version(),
@@ -583,7 +635,7 @@ impl Config {
         })
     }
 
-    /// Loads and verifies every input that needs no network, and records the catalog's version
+    /// Loads the signed inputs, key manager and node chain, and records the catalog's version
     /// so that no older one is accepted after it.
     ///
     /// # Errors
@@ -599,7 +651,7 @@ impl Config {
         // Check both records under the guard's lock before either can advance.
         // An older deployment may have a catalog but no stream binding yet.
         self.check_versions(&roots, &catalog)?;
-        let keys = SoftwareKeyStore::open(&self.key_store).context("open the key store")?;
+        let keys = self.open_keys()?;
         let node = self.node_signer(&roots, now)?;
         let versions = Arc::new(versions);
         let replica = Replica::retained(
@@ -672,7 +724,7 @@ impl Config {
             "the node key is certified for another workload than this service's identity"
         );
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let keys: Arc<dyn KeyManager> = Arc::new(verified.keys);
+        let keys = Arc::clone(&verified.keys);
 
         let issuer_algorithm = SignatureAlgorithm::Es256;
         let mut service = TokenService::new(

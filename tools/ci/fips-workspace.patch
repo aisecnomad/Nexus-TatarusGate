@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 1cb79eff..ae01d3a5 100644
+index 12b78641..def03605 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -180,2 +180,17 @@
@@ -20,7 +20,7 @@ index 1cb79eff..ae01d3a5 100644
 +
 +[[package]]
  name = "aws-lc-rs"
-@@ -185,2 +200,3 @@
+@@ -185,2 +200,3 @@ checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
  dependencies = [
 + "aws-lc-fips-sys",
   "aws-lc-sys",
@@ -72,20 +72,7 @@ index 1cb79eff..ae01d3a5 100644
 +
 +[[package]]
  name = "clap"
-@@ -1327,2 +1382,12 @@
- [[package]]
-+name = "libloading"
-+version = "0.8.9"
-+source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
-+dependencies = [
-+ "cfg-if",
-+ "windows-link",
-+]
-+
-+[[package]]
- name = "libredox"
-@@ -1748,2 +1813,12 @@
+@@ -1781,2 +1836,12 @@
  [[package]]
 +name = "prettyplease"
 +version = "0.2.37"
@@ -98,7 +85,7 @@ index 1cb79eff..ae01d3a5 100644
 +
 +[[package]]
  name = "proc-macro2"
-@@ -1933,2 +2008,8 @@
+@@ -1966,2 +2031,8 @@
  [[package]]
 +name = "rustc-hash"
 +version = "2.1.4"
@@ -108,19 +95,16 @@ index 1cb79eff..ae01d3a5 100644
 +[[package]]
  name = "rustc-literal-escaper"
 diff --git a/Cargo.toml b/Cargo.toml
-index 1b0f6f9d..b47ff4eb 100644
+index 6e4ae602..bfa5df55 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -49,10 +49,10 @@
- # Third-party crates: cryptography and TLS. All cryptography goes through
- # tatarus-crypto, which is the only crate that names aws-lc-rs. A FIPS build
+@@ -52,3 +52,3 @@ thiserror = { version = "=2.0.21", default-features = false, features = ["std"]
  # swaps the `aws-lc-sys` feature for `fips` on this one line.
 -aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 +aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["fips"] }
- zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+ # PKCS#11 client for the hardware KeyManager adapter. It loads a vendor module
+@@ -58,3 +58,3 @@ zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
  # No `tls12` feature: TLS 1.2 is not compiled in.
 -rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
 +rustls = { version = "=0.23.49", default-features = false, features = ["fips", "std", "prefer-post-quantum"] }
  tokio-rustls = { version = "=0.26.6", default-features = false }
- rustls-webpki = { version = "=0.103.17", default-features = false, features = ["std"] }
- rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["std"] }

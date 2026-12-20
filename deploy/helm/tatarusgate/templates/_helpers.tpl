@@ -30,10 +30,18 @@ tatarusgate.io/replica: {{ .ordinal | quote }}
 {{- $allConfigMaps = append $allConfigMaps (.Values.backendSeedConfigMap | default (printf "%s-backend-seed" .Release.Name)) -}}
 {{- end -}}
 {{- $allClaims := list -}}
+{{- /* Reserve each StatefulSet's generated PVC name even when the current
+install uses an explicit claim. A prior install's PVC can outlive the release. */ -}}
+{{- $claimOwners := dict -}}
+{{- range $suffix := $suffixes -}}
+{{- $_ := set $claimOwners (printf "state-%s-%s-0" $.Release.Name $suffix) $suffix -}}
+{{- end -}}
 {{- range $suffix := $suffixes -}}
 {{- $allSecrets = append $allSecrets (get $.Values.identitySecrets $suffix | default (printf "%s-%s-identity" $.Release.Name $suffix)) -}}
 {{- $allConfigMaps = append $allConfigMaps (get $.Values.configMaps $suffix | default (printf "%s-%s-config" $.Release.Name $suffix)) -}}
 {{- with (get $.Values.existingClaims $suffix) -}}
+{{- $owner := get $claimOwners . -}}
+{{- if and $owner (ne $owner $suffix) }}{{ fail (printf "existingClaims.%s cannot adopt PVC %s generated for %s" $suffix . $owner) }}{{ end -}}
 {{- $allClaims = append $allClaims . -}}
 {{- end -}}
 {{- end -}}
@@ -45,9 +53,15 @@ tatarusgate.io/replica: {{ .ordinal | quote }}
 {{- range $ids }}{{ if not (hasPrefix (printf "spiffe://%s/" $.Values.trustDomain) .) }}{{ fail "identity is outside trustDomain" }}{{ end }}{{ end -}}
 {{- range $name, $selector := dict "client" .Values.client "tokenEntry" .Values.tokenEntry -}}
 {{- if ne (empty $selector.podLabels) (empty $selector.namespaceLabels) }}{{ fail (printf "set both %s namespaceLabels and podLabels to admit callers" $name) }}{{ end -}}
-{{- if and (not $.Values.evaluationAdapters) (not (empty $selector.namespaceLabels)) (eq (get $selector.namespaceLabels "kubernetes.io/metadata.name") $.Release.Namespace) }}{{ fail (printf "%s namespaceLabels must not select the release namespace" $name) }}{{ end -}}
+{{- if and (not $.Values.evaluationAdapters) (not (empty $selector.namespaceLabels)) -}}
+{{- /* Only kubernetes.io/metadata.name is set by the API server and cannot be
+relabelled, so it is the only namespace label that names one namespace. */ -}}
+{{- $namespace := get $selector.namespaceLabels "kubernetes.io/metadata.name" -}}
+{{- if or (not (kindIs "string" $namespace)) (empty $namespace) }}{{ fail (printf "%s namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" $name) }}{{ end -}}
+{{- if eq $namespace $.Release.Namespace }}{{ fail (printf "%s namespaceLabels must not select the release namespace" $name) }}{{ end -}}
 {{- end -}}
-{{- if and (not .Values.evaluationAdapters) (not (empty .Values.client.namespaceLabels)) (not (empty .Values.tokenEntry.namespaceLabels)) (eq (toJson .Values.client.namespaceLabels) (toJson .Values.tokenEntry.namespaceLabels)) }}{{ fail "client and tokenEntry must select distinct namespaces" }}{{ end -}}
+{{- end -}}
+{{- if and (not .Values.evaluationAdapters) (not (empty .Values.client.namespaceLabels)) (not (empty .Values.tokenEntry.namespaceLabels)) (eq (get .Values.client.namespaceLabels "kubernetes.io/metadata.name") (get .Values.tokenEntry.namespaceLabels "kubernetes.io/metadata.name")) }}{{ fail "client and tokenEntry must select distinct namespaces" }}{{ end -}}
 {{- if or .Values.bootstrap.backend .Values.bootstrap.revocation -}}
 {{- if or (kindIs "invalid" .Values.bootstrap.notAfter) (le (int64 .Values.bootstrap.notAfter) 0) }}{{ fail "bootstrap.notAfter (positive Unix-millisecond timestamp) is required whenever bootstrap.backend or bootstrap.revocation is true" }}{{ end -}}
 {{- end -}}

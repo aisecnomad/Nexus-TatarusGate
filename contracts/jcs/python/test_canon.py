@@ -1,8 +1,11 @@
 """Python and the shared vectors must agree, and accepted output must be a fixed point."""
 
 import json
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from canon import CanonError, canonicalize
 from test_corpus import SharedCorpus  # noqa: F401  (run by unittest.main)

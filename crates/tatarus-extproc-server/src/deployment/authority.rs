@@ -17,13 +17,16 @@ use tatarus_registry::Registry;
 use tatarus_token::DelegationClaims;
 
 use super::{Deployment, ExchangeSource};
+use crate::approval_host::HostError;
 
 const CAPACITY: usize = 4096;
+
+type WriteKey = (Txn, SpiffeId, Sha256Digest);
 
 #[derive(Default)]
 pub(super) struct Authority {
     grants: Mutex<BTreeMap<(Txn, SpiffeId), VerifiedTaskGrant>>,
-    writes: Mutex<BTreeMap<(Txn, SpiffeId, Sha256Digest), ApprovedWrite>>,
+    writes: Mutex<BTreeMap<WriteKey, ApprovedWrite>>,
 }
 
 pub(super) struct ApprovedWrite {
@@ -98,17 +101,16 @@ impl<X: ExchangeSource> Deployment<X> {
     /// was inserted, `Some(false)` if an identical grant was already present,
     /// and `None` if refused.
     pub(crate) fn install_task_grant_checked(&self, grant: VerifiedTaskGrant) -> Option<bool> {
+        let trust = self.shared.trust.read().ok()?;
+        let registry = &trust.registry;
+        let mut grants = self.shared.authority.grants.lock().ok()?;
         let now = self.shared.now();
-        let registry = &self.trust().registry;
         if grant.registry_digest() != *registry.digest()
             || grant.issued_at() > now
             || grant.expires_at() <= now
         {
             return None;
         }
-        let Ok(mut grants) = self.shared.authority.grants.lock() else {
-            return None;
-        };
         grants
             .retain(|_, old| old.expires_at() > now && old.registry_digest() == *registry.digest());
         let key = (grant.txn().clone(), grant.subject().actor.clone());
@@ -122,61 +124,90 @@ impl<X: ExchangeSource> Deployment<X> {
         Some(true)
     }
 
-    /// Removes a newly installed task grant when a subsequent atomic ceremony
-    /// commit step fails, leaving any pre-existing grant untouched.
-    pub(crate) fn remove_task_grant_if_digest(
+    /// Reserve the two local slots under the same locks used by readers.
+    /// Neither slot may be visible until the in-process Token Service accepts
+    /// the ticket. Its synchronous hold takes only the service lock and does
+    /// not call back into the deployment. No fallible local step follows it.
+    pub(crate) fn commit_prepared_approval(
         &self,
-        txn: &Txn,
-        actor: &SpiffeId,
-        expected_digest: Sha256Digest,
-    ) {
-        if let Ok(mut grants) = self.shared.authority.grants.lock() {
-            let key = (txn.clone(), actor.clone());
-            if grants
-                .get(&key)
-                .is_some_and(|existing| existing.digest() == expected_digest)
-            {
-                grants.remove(&key);
-            }
+        grant: VerifiedTaskGrant,
+        prepared: PreparedWrite,
+        ticket: Ticket,
+        endpoint: &tatarus_tokend::TokenEndpoint,
+    ) -> Result<(), HostError> {
+        // Lock order: trust, grants, writes, Token Service.
+        let trust = self
+            .shared
+            .trust
+            .read()
+            .map_err(|_| HostError::Unavailable)?;
+        let registry = &trust.registry;
+        let mut grants = self
+            .shared
+            .authority
+            .grants
+            .lock()
+            .map_err(|_| HostError::Unavailable)?;
+        let mut writes = self
+            .shared
+            .authority
+            .writes
+            .lock()
+            .map_err(|_| HostError::Unavailable)?;
+        let now = self.shared.now();
+        if grant.registry_digest() != *registry.digest()
+            || !grant.applies_to(
+                &prepared.key.0,
+                &prepared.write.subject.sub,
+                &prepared.key.1,
+                now,
+            )
+            || prepared.write.registry != *registry.digest()
+            || prepared.write.subject.expires_at <= now
+            || prepared.write.h != *ticket.h()
+        {
+            return Err(HostError::Unavailable);
         }
-    }
+        grants
+            .retain(|_, old| old.expires_at() > now && old.registry_digest() == *registry.digest());
+        writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
 
-    /// Removes a staged approved write when subsequent Token Service handoff
-    /// fails, matching the exact ticket digest `h`.
-    pub(crate) fn remove_staged_write_if_h(
-        &self,
-        txn: &Txn,
-        actor: &SpiffeId,
-        body: &[u8],
-        expected_h: Sha256Digest,
-    ) {
-        if let Ok(mut writes) = self.shared.authority.writes.lock() {
-            let key = (txn.clone(), actor.clone(), sha256(body));
-            if writes
-                .get(&key)
-                .is_some_and(|existing| existing.h == expected_h)
-            {
-                writes.remove(&key);
+        let grant_key = (grant.txn().clone(), grant.subject().actor.clone());
+        if let Some(existing) = grants.get(&grant_key) {
+            if existing.digest() != grant.digest() {
+                return Err(HostError::Unavailable);
             }
+        } else if grants.len() >= CAPACITY {
+            return Err(HostError::Unavailable);
         }
+        if writes.len() >= CAPACITY || writes.contains_key(&prepared.key) {
+            return Err(HostError::Unavailable);
+        }
+        endpoint
+            .hold_approval_ticket(ticket)
+            .map_err(|_| HostError::TokenService)?;
+        grants.entry(grant_key).or_insert(grant);
+        writes.insert(prepared.key, prepared.write);
+        Ok(())
     }
 }
 
+/// The verified write remains private until its matching ticket is held.
+pub(crate) struct PreparedWrite {
+    key: WriteKey,
+    write: ApprovedWrite,
+}
+
 impl<X: ExchangeSource> Deployment<X> {
-    /// Check the approved retry against the exact canonical MCP message.
-    /// The verifier then hands the same ticket to the Token Service. The
-    /// agent's proof is checked there against these bytes and its own SVID.
-    ///
-    /// # Errors
-    /// Refuses stale or mismatched evidence, an unsupported write, a second
-    /// outstanding approval for this call, or an unavailable store.
-    pub fn stage_approved_write(
+    /// Validates an approved write against the exact canonical MCP message and
+    /// Registry without publishing it into [`Authority`].
+    pub(crate) fn prepare_approved_write(
         &self,
         ticket: &mut Ticket,
         exclusions: &ExclusionContext,
         body: &[u8],
         proof: String,
-    ) -> Result<(), ApprovalError> {
+    ) -> Result<PreparedWrite, ApprovalError> {
         let invalid = || ApprovalError::Invalid("unbound write approval");
         let now = self.shared.now();
         let trust = self.trust();
@@ -236,14 +267,9 @@ impl<X: ExchangeSource> Deployment<X> {
         };
         let rules = ticket.verify_for_engine(&subject, caller, registry, exclusions, now)?;
         let key = (subject.txn.clone(), actor.clone(), sha256(body));
-        let mut writes = self.shared.authority.writes.lock().map_err(|_| invalid())?;
-        writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
-        if writes.len() >= CAPACITY || writes.contains_key(&key) {
-            return Err(invalid());
-        }
-        writes.insert(
+        Ok(PreparedWrite {
             key,
-            ApprovedWrite {
+            write: ApprovedWrite {
                 registry: *registry.digest(),
                 subject,
                 rules,
@@ -251,7 +277,38 @@ impl<X: ExchangeSource> Deployment<X> {
                 preview,
                 proof,
             },
-        );
+        })
+    }
+
+    /// Check the approved retry against the exact canonical MCP message.
+    /// The verifier then hands the same ticket to the Token Service. The
+    /// agent's proof is checked there against these bytes and its own SVID.
+    ///
+    /// # Errors
+    /// Refuses stale or mismatched evidence, an unsupported write, a second
+    /// outstanding approval for this call, or an unavailable store.
+    pub fn stage_approved_write(
+        &self,
+        ticket: &mut Ticket,
+        exclusions: &ExclusionContext,
+        body: &[u8],
+        proof: String,
+    ) -> Result<(), ApprovalError> {
+        let invalid = || ApprovalError::Invalid("unbound write approval");
+        let prepared = self.prepare_approved_write(ticket, exclusions, body, proof)?;
+        let trust = self.shared.trust.read().map_err(|_| invalid())?;
+        let registry = &trust.registry;
+        let mut writes = self.shared.authority.writes.lock().map_err(|_| invalid())?;
+        let now = self.shared.now();
+        if prepared.write.registry != *registry.digest() || prepared.write.subject.expires_at <= now
+        {
+            return Err(invalid());
+        }
+        writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
+        if writes.len() >= CAPACITY || writes.contains_key(&prepared.key) {
+            return Err(invalid());
+        }
+        writes.insert(prepared.key, prepared.write);
         Ok(())
     }
 }

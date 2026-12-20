@@ -19,6 +19,12 @@
 //!   Registry records as a model or an agent to non-agentic callers, blocks killed
 //!   workloads at egress without a token, and isolates a gateway built for the
 //!   untrusted-tier pool from internal backends.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 pub mod gateway;
 pub mod origin;

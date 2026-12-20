@@ -829,6 +829,17 @@ impl<G: Gateway> Stream<G> {
             drop(waiting);
             return Step::Last(policy_error(None));
         }
+        if !waiting.serves_bodies(self.protocol.as_ref()) {
+            // Answered `CONTINUE`, a request whose body Envoy does not
+            // buffer would go upstream without the Engine's decision.
+            // Dropping `waiting` abandons the admitted call.
+            tracing::error!(
+                protocol = ?self.protocol,
+                "the stream's bodies are not BUFFERED, the only mode this server serves; call refused at the request headers"
+            );
+            drop(waiting);
+            return Step::Last(policy_error(None));
+        }
         self.waiting = Some(waiting);
         if end_of_stream {
             return self.run_request_path(Vec::new(), Phase::Headers).await;

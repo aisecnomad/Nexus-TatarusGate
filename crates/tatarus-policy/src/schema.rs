@@ -232,6 +232,10 @@ struct Inner {
     text: String,
     validator: Validator,
     declared: Declared,
+    /// `ListContext`, when the schema declares one. Kept apart from
+    /// `declared` so a `tools/call` policy is still checked against the
+    /// call shape, where those arguments are required.
+    list_context: Option<Declared>,
     agent_type: EntityTypeName,
     tool_type: EntityTypeName,
     tools_call: EntityUid,
@@ -307,6 +311,15 @@ impl PolicySchema {
             .to_json_value()
             .map_err(|e| SchemaError::Parse(sanitize(&e.to_string())))?;
         let base = base_document()?;
+        // `fold_list_context` removes `ListContext` so the rest can be
+        // compared with the base schema. Keep the list shape: on
+        // `tools/list` every argument is optional, and a whole-value
+        // comparison that is safe on `tools/call` can be dodged there.
+        let list_shape = document
+            .get(CEDAR_NAMESPACE)
+            .and_then(|namespace| namespace.get("commonTypes"))
+            .and_then(|common| common.get(LIST_CONTEXT_TYPE))
+            .cloned();
         // The one declaration that the base schema lacks and a schema may
         // have: it is checked here and taken out, so that what remains is
         // compared with the base schema as a whole.
@@ -345,6 +358,20 @@ impl PolicySchema {
         // that check has passed, so that a schema of the wrong shape is still
         // refused for the reason that says so.
         let declared = Declared::of(&document);
+        let list_declared = match &list_shape {
+            Some(shape) => {
+                let common = document
+                    .get(CEDAR_NAMESPACE)
+                    .and_then(|namespace| namespace.get("commonTypes"))
+                    .and_then(Value::as_object)
+                    .ok_or(SchemaError::Internal("common types"))?;
+                Some(
+                    Declared::of_type(shape, common, 0)
+                        .ok_or(SchemaError::Internal("list context"))?,
+                )
+            }
+            None => None,
+        };
         check_shape(document, base)?;
         let declared = declared.ok_or(SchemaError::Internal("declared names"))?;
 
@@ -353,6 +380,7 @@ impl PolicySchema {
                 text: text.to_owned(),
                 validator,
                 declared,
+                list_context: list_declared,
                 agent_type: EntityTypeName::from_str(AGENT_TYPE)
                     .map_err(|_| SchemaError::Internal("agent type name"))?,
                 tool_type: EntityTypeName::from_str(TOOL_TYPE)
@@ -392,6 +420,37 @@ impl PolicySchema {
         self.inner.declared.declares(path)
     }
 
+    /// Whether the value that a path from a variable names holds an attribute
+    /// that a request may leave out: the value is a record with an optional
+    /// attribute, or holds such a record at any depth, as an attribute or as
+    /// an element of a set. `["context", "input", "from"]` for an argument
+    /// declared as `from: { account: String, currency?: String }`.
+    ///
+    /// Two such values that differ only in an attribute that one of them
+    /// leaves out are different values, so a comparison of the whole value
+    /// reads which attributes are there without a `has` test. A path that the
+    /// schema does not declare holds nothing.
+    ///
+    /// The types are those of a `tools/call` request. A policy that can
+    /// also run on `tools/list` is checked with
+    /// [`Self::holds_an_optional_attribute_on_list`].
+    pub(crate) fn holds_an_optional_attribute(&self, path: &[String]) -> bool {
+        self.inner.declared.holds_an_optional_attribute(path)
+    }
+
+    /// Whether a path can be left out on a `tools/list` request. `ListContext`
+    /// makes every argument optional. Without that type, `tools/list` uses
+    /// `CallContext` and this matches [`Self::holds_an_optional_attribute`].
+    pub(crate) fn holds_an_optional_attribute_on_list(&self, path: &[String]) -> bool {
+        if let (Some(list), Some((head, rest))) =
+            (self.inner.list_context.as_ref(), path.split_first())
+            && head == "context"
+        {
+            return list.at(rest).is_some_and(|node| node.optional_inside);
+        }
+        self.holds_an_optional_attribute(path)
+    }
+
     pub(crate) fn agent_type(&self) -> &EntityTypeName {
         &self.inner.agent_type
     }
@@ -418,7 +477,13 @@ impl PolicySchema {
 /// be the base schema except for the argument records, so what it follows is
 /// the base schema's own structure and the argument records.
 #[derive(Debug, Default)]
-struct Declared(BTreeMap<String, Declared>);
+struct Declared {
+    /// The attributes of a record, and nothing for any other value.
+    names: BTreeMap<String, Declared>,
+    /// Whether the value is a record with an optional attribute, or holds one
+    /// at any depth, as an attribute or as an element of a set.
+    optional_inside: bool,
+}
 
 impl Declared {
     fn of(document: &Value) -> Option<Self> {
@@ -426,22 +491,27 @@ impl Declared {
         let common = namespace.get("commonTypes")?.as_object()?;
         let entities = namespace.get("entityTypes")?;
         let entity = |name: &str| Self::of_type(entities.get(name)?.get("shape")?, common, 0);
-        Some(Self(BTreeMap::from([
-            ("principal".to_owned(), entity("Agent")?),
-            ("action".to_owned(), Self::default()),
-            ("resource".to_owned(), entity("Tool")?),
-            (
-                "context".to_owned(),
-                Self::of_type(common.get(CONTEXT_TYPE)?, common, 0)?,
-            ),
-        ])))
+        Some(Self {
+            names: BTreeMap::from([
+                ("principal".to_owned(), entity("Agent")?),
+                ("action".to_owned(), Self::default()),
+                ("resource".to_owned(), entity("Tool")?),
+                (
+                    "context".to_owned(),
+                    Self::of_type(common.get(CONTEXT_TYPE)?, common, 0)?,
+                ),
+            ]),
+            // The root holds the variables and is not itself a value.
+            optional_inside: false,
+        })
     }
 
     /// The names under one type in Cedar's JSON form. A record has a child for
     /// each attribute. A name that the schema defines as a type, such as `Tree`,
     /// is followed to its definition. Everything else ends the path: a scalar,
     /// a set, an extension type, and a kind of type that a later Cedar adds, so
-    /// that a name under one of those is not declared.
+    /// that a name under one of those is not declared. A set has no names and
+    /// holds an optional attribute when its elements do.
     ///
     /// `None` when the types nest deeper than a schema that passed
     /// [`check_shape`] can.
@@ -454,11 +524,27 @@ impl Declared {
         match members.get("type")?.as_str()? {
             "Record" => {
                 let mut names = BTreeMap::new();
+                let mut optional_inside = false;
                 for (name, attribute) in members.get("attributes")?.as_object()? {
-                    names.insert(name.clone(), Self::of_type(attribute, common, below)?);
+                    let inner = Self::of_type(attribute, common, below)?;
+                    // The JSON form marks an optional attribute with
+                    // `"required": false` and leaves the member out otherwise.
+                    optional_inside |= inner.optional_inside
+                        || attribute.get("required") == Some(&Value::Bool(false));
+                    names.insert(name.clone(), inner);
                 }
-                Some(Self(names))
+                Some(Self {
+                    names,
+                    optional_inside,
+                })
             }
+            "Set" => Some(Self {
+                names: BTreeMap::new(),
+                optional_inside: match members.get("element") {
+                    Some(element) => Self::of_type(element, common, below)?.optional_inside,
+                    None => false,
+                },
+            }),
             "EntityOrCommon" => {
                 match members
                     .get("name")?
@@ -473,15 +559,22 @@ impl Declared {
         }
     }
 
-    fn declares(&self, path: &[String]) -> bool {
+    /// The node that a path from a variable names, if every name on it is
+    /// declared.
+    fn at(&self, path: &[String]) -> Option<&Self> {
         let mut node = self;
         for name in path {
-            let Some(next) = node.0.get(name) else {
-                return false;
-            };
-            node = next;
+            node = node.names.get(name)?;
         }
-        true
+        Some(node)
+    }
+
+    fn declares(&self, path: &[String]) -> bool {
+        self.at(path).is_some()
+    }
+
+    fn holds_an_optional_attribute(&self, path: &[String]) -> bool {
+        self.at(path).is_some_and(|node| node.optional_inside)
     }
 }
 
@@ -824,6 +917,61 @@ mod tests {
             .replace("arg_zones: {},", "arg_zones: { amount_usd?: Long },");
         let schema = PolicySchema::parse(&rich).unwrap();
         assert!(!schema.same_as(&base_schema().unwrap()));
+    }
+
+    #[test]
+    fn a_value_holds_an_optional_attribute_when_one_can_be_left_out_at_any_depth() {
+        let rich = BASE_SCHEMA
+            .replace(
+                "input: {},",
+                "input: { plain: { a: Long, b: String }, \
+                  loose: { a: Long, b?: String }, \
+                  deep: { a: { b: { c: Long, d?: Long } } }, \
+                  rows: Set<{ a: Long, b?: String }>, \
+                  sets: Set<Set<{ a: Long, b?: String }>>, \
+                  tags: Set<String>, \
+                  solid: Set<{ a: Long }>, \
+                  amount?: decimal },",
+            )
+            .replace("arg_zones: {},", "arg_zones: { plain: Long },");
+        let schema = PolicySchema::parse(&rich).unwrap();
+        let holds = |path: &str| {
+            let path: Vec<String> = path.split('.').map(str::to_owned).collect();
+            schema.holds_an_optional_attribute(&path)
+        };
+        for path in [
+            "context.input",
+            "context.input.loose",
+            "context.input.deep",
+            "context.input.deep.a",
+            "context.input.deep.a.b",
+            "context.input.rows",
+            "context.input.sets",
+        ] {
+            assert!(holds(path), "{path}");
+        }
+        for path in [
+            // Nothing in these can be left out.
+            "context.input.plain",
+            "context.input.plain.a",
+            "context.input.tags",
+            "context.input.solid",
+            "context.arg_zones",
+            "context.tree",
+            // An optional attribute is not a value that holds one.
+            "context.input.amount",
+            "context.input.loose.b",
+            "context.input.deep.a.b.d",
+            // A name that is not declared holds nothing.
+            "context.input.missing",
+            "context.input.rows.b",
+            // The fixed entities have no optional attribute.
+            "principal",
+            "resource",
+            "action",
+        ] {
+            assert!(!holds(path), "{path}");
+        }
     }
 
     #[test]

@@ -458,14 +458,9 @@ fn a_number_that_is_not_an_exact_four_place_decimal_is_an_error_and_never_rounde
 fn an_integer_beyond_what_policy_reads_exactly_is_an_error() {
     let schema = payments();
     let arguments = |count: Json| json!({"account_id": "a", "mode": "fast", "count": count});
-    // 1e300 is an integer to the schema (a zero fractional part) and cannot be
-    // a `Long`.
-    for count in [
-        json!(1e300),
-        json!(-1e300),
-        json!(9_007_199_254_740_992.0),
-        json!(1.152921504606847e18),
-    ] {
+    // Doubles >= 10^21 with zero fractional part parse as canonical doubles
+    // but exceed the safe integer range of a Cedar `Long`.
+    for count in [json!(1e300), json!(-1e300), json!(1e21), json!(-1e21)] {
         let error = projection_error(&schema, arguments(count.clone()));
         assert_eq!(
             error,

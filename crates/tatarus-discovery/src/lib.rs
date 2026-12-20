@@ -9,6 +9,12 @@
 //! 5% of backends in one hour. A hold expires after 1 hour unless a
 //! human confirms it. Platform identities are exempt. Every new rule
 //! starts in dry-run.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 mod budget;
 mod finding;

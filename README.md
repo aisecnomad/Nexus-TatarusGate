@@ -76,7 +76,7 @@ Current prompt-injection defenses fall into four families. Published external ev
 | **3. Alignment & fine-tuning** | Train instruction/data hierarchy into weights (Meta SecAlign) | Zero runtime latency overhead; strong published trade-off (Meta SecAlign 70B posts 8.98% ASR at 53.4% utility on AgentDyn; ~1.9% ASR on AgentDojo) | Slow and expensive to patch during a zero-day (retraining vs. rule update); still probabilistic against adaptive optimization attacks; cannot make an unauthorized tool call impossible. |
 | **4. System-level defenses** | Constrain action space outside the model (CaMeL, DRIFT, Progent, Tool Filter) | Survives complete model compromise; deterministic containment tied to data provenance | Rigid static plans collapse open-ended utility (self-inflicted DoS). On AgentDyn, CaMeL posts 0.0% ASR at 0.0% utility ("perfectly secure and perfectly useless"); Tool Filter falls under 5% utility; DRIFT's best trade-off (0.8% ASR at 27.1% utility) still sacrifices half of undefended utility. |
 
-*Benchmark note:* The figures above cite published external evaluations (AgentDyn / AgentDojo) illustrating guardrail family trade-offs. For TatarusGate's own benchmarks, see the [in-process deterministic benchmark](docs/benchmark-results-deterministic.md) and the [planned twelve-suite model benchmark plan](docs/benchmarks.md) (no model-suite runs reported yet).
+*Benchmark note:* The figures above cite published external evaluations (AgentDyn / AgentDojo) illustrating guardrail family trade-offs. For TatarusGate's own benchmarks, see the [in-process deterministic benchmark](docs/benchmark-results-deterministic.md), the [gateway benchmark](docs/benchmark-results-gateway.md) (added latency by gate, revocation, receipt log failures and refusals of benign reads, over loopback) and the [planned twelve-suite model benchmark plan](docs/benchmarks.md) (no model-suite runs reported yet).
 
 ### The Agent Control Plane (ACP)
 
@@ -140,7 +140,7 @@ PASS  Verified seven signed records and removed the demo environment.
 Requires Unix with Rust `1.100.0` (pinned in [`rust-toolchain.toml`](rust-toolchain.toml); MSRV `1.97.0`), Python 3.12+, and Go `1.26.12+` with `cgo` and a C compiler for the race detector.
 
 ```bash
-# Build and test the locked Rust workspace (70 crates, 11 binaries)
+# Build and test the locked Rust workspace (71 crates, 11 binaries)
 cargo test --workspace --locked
 cargo build --locked -p tatarusctl
 python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl"
@@ -166,7 +166,7 @@ go -C contracts/jcs/go test -count=1 ./...
 
 Every request traverses an **eight-gate lifecycle**: `Authenticate → Verify Token → Admit → Validate → Authorize → Inspect Request → Preview / Approve / Dispatch → Inspect & Record Response`. Failure or evaluation error at any gate denies the call. Post-dispatch checks can withhold a response, never undo a committed backend action.
 
-The workspace currently holds **70 Rust crates** building **11 binaries** (`51` linked into at least one binary; `19` library-only). See [Crate Status](docs/kernel/crate-status.md), [Kernel Status](docs/kernel/status.md), [Component Map](docs/traceability/coverage.md), and [Known Limits](docs/kernel/known-limits.md) to distinguish shipped binary paths from library-only code.
+The workspace has **71 Rust crates** and builds **11 binaries**. The 53 crates linked into binaries form the trusted computing base and are the workspace's `default-members`. Each of the 18 library-only crates declares its tier in its own manifest. There are 17 experimental crates and one test support crate. CI rejects any binary that links one until a maintainer explicitly promotes the crate. See [Crate Status](docs/kernel/crate-status.md) and its machine-readable form, [`trusted-computing-base.json`](docs/kernel/trusted-computing-base.json), [Kernel Status](docs/kernel/status.md), [Component Map](docs/traceability/coverage.md), and [Known Limits](docs/kernel/known-limits.md) to distinguish shipped binary paths from library-only code.
 
 ### Control plane layers
 
@@ -276,7 +276,7 @@ This table describes the longer-term design. Neither edition has shipped.
 ## Release 1a
 
 - [Release 1a contract](docs/release-contract.md) · [Acceptance dashboard](docs/traceability/acceptance.md) · [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md) · [Qualification guide](docs/how-to/qualify-release-1a.md) · [Candidate review](docs/how-to/review-release-candidate.md)
-- [Single-image build](docs/how-to/build-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [Debian 13 `fb040fe`](docs/engineering-results/fb040fe.md)) · [Per-service build](docs/how-to/install-pre-release-1a.md) ([chart](charts/tatarusgate/README.md), [cluster rehearsal](examples/release-1a/README.md)) · [Commissioned build](deploy/distribution/README.md) ([chart](deploy/helm/commissioned-tatarusgate/README.md), [`kind` exercise](deploy/rehearsal/commission/README.md)) · [Evaluation bundle](docs/how-to/install-evaluation-bundle.md)
+- [Single-image build](docs/how-to/build-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [Debian 13 `fb040fe`](docs/engineering-results/fb040fe.md)) · [Per-service build](docs/how-to/install-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md); its [cluster rehearsal](examples/release-1a/README.md) is [not runnable at this revision](docs/kernel/known-limits.md#library-claims-that-are-not-a-live-control-tg-aud-077)) · [Commissioned build](deploy/distribution/README.md) ([chart](deploy/helm/tatarusgate/README.md), [`kind` exercise](deploy/rehearsal/commission/README.md)) · [Evaluation bundle](docs/how-to/install-evaluation-bundle.md)
 - [Stock Envoy pilot](docs/how-to/qualify-the-read-pilot.md) · [Isolated Docker pilot](docs/getting-started.md#isolated-docker-pilot) · [Embedded approval host](docs/how-to/service-approval-ceremony.md#embed-the-trusted-processor-approval-host) · [Backend replacement rehearsal](deploy/rehearsal/README.md) · [Isolated Envoy timings](docs/traceability/envoy-isolated/README.md) · [Route latency guide](docs/how-to/measure-route-latency.md) · [Revocation collector](docs/how-to/collect-revocation-evidence.md)
 
 ---

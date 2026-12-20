@@ -7,9 +7,35 @@ This page takes you from the files it needs to a running process and says what
 to look at when it refuses.
 
 It is evaluation grade until the Phase 0 key ceremony and a durable store
-exist: its live tree state is in memory and its keys are in the software key
-store. Read [the known limits](../kernel/known-limits.md#tatarus-tokend)
+exist: its live tree state is in memory. Keys come from exactly one of
+`key_store` (the software store, always evaluation custody) or `pkcs11` (a
+token). A software PKCS#11 slot such as SoftHSM still reports evaluation
+custody, so high-impact mints stay refused. A slot that reports `CKF_HW_SLOT`
+reports hardware custody. Read [the known limits](../kernel/known-limits.md#tatarus-tokend)
 (`TD1` to `TD16`) before you give it a task that matters.
+
+A PKCS#11 configuration names the module, token label, PIN file and access
+policy. Use a regular PIN file with a single link, owned by the service or
+root, with no group or other permissions. The PIN may contain up to 255 bytes
+plus an optional LF or CRLF line ending. The keys must already
+exist on the token, under the labels `tatarus.root.<class>` and
+`tatarus.master.<name>`, and must have been generated there as private,
+sensitive and non-extractable keys. Start-up refuses a key that the token does
+not report as `CKA_LOCAL`, `CKA_NEVER_EXTRACTABLE`, `CKA_ALWAYS_SENSITIVE` and
+`CKA_PRIVATE`. So a key imported from software, or one that was ever
+extractable, cannot be used even if it is locked down now. `tatarus-tokend`
+does not create them.
+
+### Changing the key manager
+
+The software store derives keys with HKDF-SHA-256. The PKCS#11 adapter uses
+HMAC-SHA-256 with separate labels for each master. Switching backends changes
+derived values, including the opaque user handles that link federated mints
+to identity-provider revocations. Keep the Token Service and the identity
+event resolver on the same backend and subject-map master. Before switching,
+drain active trees and pending revocations. Verify the new root pins and
+confirm that a test identity resolves to the same handle at mint and
+revocation before resuming traffic.
 
 ## Periodic identity checks in an embedded service
 
@@ -61,7 +87,7 @@ You need six things, each produced by a step this page does not repeat.
 | --- | --- | --- |
 | Trust roots | The root public keys and the registry reviewers, canonical JSON, pinned by its SHA-256 digest | The key ceremony ([key-ceremony.md](../key-ceremony.md)) |
 | Entry catalog | The signed list of agents, backends, scopes and limits, signed by at least two registry reviewers | `tatarus-token-service::sign_minimal_entry_catalog` |
-| Key store | The directory of the software key store (evaluation custody) | `SoftwareKeyStore::create` |
+| Key manager | A software store directory or a provisioned PKCS#11 token with module, PIN file and access policy | `SoftwareKeyStore::create` or `Pkcs11KeyManager::provision` |
 | Node key and chain | An Ed25519 audit key (PKCS#8) for this service and the certificate chain from the enrolment key that vouches for it | `tatarus-trust::issue_node_certificate` |
 | Revocation keys | The two raw 32-byte Ed25519 public keys of the Revocation service: one signs entries, the other signs heartbeats | The Revocation service's key ceremony |
 | A workload identity | A SPIRE Workload API socket, or PEM files that a sidecar rotates | Your SPIRE deployment |
@@ -73,7 +99,8 @@ not start when a check fails. It names the file or the directory that failed.
 | --- | --- |
 | The configuration, trust roots, entry catalog and the two revocation public keys | A regular file owned by the account that runs the process and not writable by group or others |
 | The node key | The same, and not readable by group or others either: mode `0600` or `0400` |
-| The key store directory | Private to that account |
+| The software store directory | Private to that account |
+| The PKCS#11 module | Absolute path. The resolved file and its immediate parent must be owned by root or the service account and deny group and other writes. |
 | `state_dir`, the version state file and its lock file | Each owned by that account and not writable by group or others. This protects the unsigned records of the accepted catalog version and revocation head. Whoever can replace it can have an old catalog accepted again. |
 | PEM identity files, when you use them | Owned by that account or by root and not writable by group or others, the private key readable by its owner alone. A link is followed and the file it leads to is checked, so a mounted secret volume works. |
 
@@ -140,6 +167,7 @@ The members that carry a security decision:
 
 | Member | What it decides |
 | --- | --- |
+| `key_store` or `pkcs11` | Set exactly one. For a token, supply `module`, `token_label`, `pin_file` and `access`. Assign each root and derivation master to its authorised workload in `access`. The service needs `issuer` and, for federated user handles, `subject_map`. |
 | `trust_roots_sha256` | The roots are accepted only if they hash to this value, written as 64 lowercase hexadecimal characters without the `sha256:` prefix that `tatarusctl` takes. Pin it from the ceremony record, not from the file on disk. |
 | `entry_catalog_reviewers` | How many distinct registry reviewers must have signed the catalog. The library's floor of two applies when this is lower. |
 | `state_dir` | Where the highest catalog version the process has accepted is kept, and the [pod binding journal](#pod-binding-journal). A catalog older than that is refused even when it is validly signed, so an old file cannot be put back. Only this process may write there, and the process checks that nobody else can ([Prerequisites](#prerequisites)). |
@@ -174,7 +202,7 @@ write "no limit", and a kind that is left out has its default. The defaults are
 not measured against a deployment: set them from the mint rates your Receipt WAL
 shows ([TD2](../kernel/known-limits.md#tatarus-tokend)).
 
-## Check the files without the network
+## Check the configuration before startup
 
 ```bash
 tatarus-tokend check-config --config /etc/tatarus/tokend.json
@@ -188,9 +216,10 @@ ok: entry catalog version 7, receipt WAL node spiffe://prod.tatarus.internal/ns/
 
 The command loads the configuration, the trust roots (against the pinned
 digest), the catalog (signatures, reviewer floor, and the rollback check
-against `state_dir`), the key store and the node key and chain. It opens no
-socket, writes nothing and takes no lock, so it is safe to run beside a live
-process: it reads the version state as it is, without changing it. Run it as
+against `state_dir`), the key manager and the node key and chain. It leaves
+the version state unchanged and takes no version lock. With `pkcs11` it loads
+the vendor module and logs in to the token. The module may contact a remote
+device, and a failed login may count toward the token's PIN retry limit. Run it as
 the account the process runs as, because the checks on who can change the
 files apply to it too. A failure prints one line that names the file or step
 and exits with a non-zero status. Run it in the deployment's change process

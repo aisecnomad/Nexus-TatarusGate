@@ -24,6 +24,23 @@ import uuid
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+
+# The chart this runner renders and inventories. It was folded into
+# deploy/helm/tatarusgate, whose values have another shape, and this runner and
+# the fixture it loads were not moved with it (known limit DOC-6).
+PER_SERVICE_CHART = ROOT / "charts/tatarusgate"
+
+
+def require_per_service_chart(chart: Path = PER_SERVICE_CHART) -> None:
+    """Stop before anything is created when the chart this runner is for is gone."""
+    if not (chart / "Chart.yaml").is_file() or not (chart / "values.yaml").is_file():
+        raise SystemExit(
+            f"{chart.relative_to(ROOT)} is not in this checkout: the per-service chart was "
+            "folded into deploy/helm/tatarusgate and this rehearsal was not ported to it. "
+            "Nothing was created. Use deploy/rehearsal/commission/README.md instead "
+            "(docs/kernel/known-limits.md, DOC-6)."
+        )
+
 BINARIES = ("tatarus-connector", "tatarus-extproc-server", "tatarus-tokend", "tatarus-wald", "tatarusctl")
 IMAGE_KEYS = dict(zip(("connector", "extproc", "tokend", "wald", "ctl"), BINARIES))
 COMPONENTS = ("gateway", "envoy", "connector", "tokend", "revocation", "wal-0", "wal-1", "wal-2")
@@ -148,6 +165,7 @@ def main():
     parser.add_argument("--token-port", type=int, default=19144)
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args()
+    require_per_service_chart()
     os.umask(0o077)
     if not re.fullmatch(r"unix:///[^\s]+", args.docker_host):
         raise ValueError("use an explicit local Unix Docker endpoint")
@@ -209,7 +227,7 @@ def main():
     try:
         evidence["probe_executable_sha256"] = digest(args.probe)
         evidence["helm_executable_sha256"] = digest(args.helm)
-        chart_root = ROOT / "charts/tatarusgate"
+        chart_root = PER_SERVICE_CHART
         chart_files = {}
         for path in sorted(chart_root.rglob("*")):
             if path.is_symlink() or not (path.is_file() or path.is_dir()):
@@ -220,7 +238,7 @@ def main():
         if len(revision) != 2 or any(not re.fullmatch(r"[0-9a-f]{40}", item) for item in revision):
             raise ValueError("cannot bind the local chart source revision")
         evidence["chart_source"] = {"commit": revision[0], "tree": revision[1], "sha256": chart_files,
-            "tracked_changes": bool(run(["git", "-C", str(ROOT), "status", "--porcelain", "--", "charts/tatarusgate"]))}
+            "tracked_changes": bool(run(["git", "-C", str(ROOT), "status", "--porcelain", "--", str(PER_SERVICE_CHART.relative_to(ROOT))]))}
         if args.distribution:
             package = args.distribution.resolve(strict=True)
             manifest = json.loads(run([sys.executable, "-I", "-B", str(ROOT / "tools/traceability/package_candidate.py"),

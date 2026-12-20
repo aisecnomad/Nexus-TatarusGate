@@ -30,3 +30,6 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.tatarus]
+tier = "experimental"

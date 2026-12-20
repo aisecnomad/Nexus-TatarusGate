@@ -483,16 +483,13 @@ fn parse_object_properties(
     if depth > MAX_SCHEMA_OBJECT_DEPTH {
         return Ok(None);
     }
-    // Mirror `tatarus-schema/src/policy.rs`: explicit sibling `properties` take
-    // precedence over `$ref`; only root schemas without combinators follow `$ref`
-    // here (nested `{"type": "object", "$ref": ...}` stays opaque like `tatarus-schema`).
-    let has_combinator = schema_obj.contains_key("allOf")
-        || schema_obj.contains_key("anyOf")
-        || schema_obj.contains_key("oneOf");
-    let resolved = if schema_obj.contains_key("properties") {
-        schema_obj
-    } else if follow_ref
-        && !has_combinator
+    // Mirror `tatarus-schema/src/policy.rs::root_rules`: a root `$ref` is
+    // followed only when no non-empty sibling `properties`, `allOf`, `anyOf`
+    // or `oneOf` declares members beside it (an empty `"properties": {}` does
+    // not block it); nested `{"type": "object", "$ref": ...}` is read from its
+    // own `properties` only (`follow_ref == false`), like `tatarus-schema`.
+    let resolved = if follow_ref
+        && !declares_beside_reference(schema_obj)
         && let Some(Value::String(target)) = schema_obj.get("$ref")
     {
         if hops >= MAX_LOCAL_REF_HOPS {
@@ -584,43 +581,122 @@ fn extract_required_set(
     Ok(set)
 }
 
-fn extract_type_and_nullable(obj: &Object) -> Option<(&str, bool)> {
-    match obj.get("type")? {
-        Value::String(kind) => Some((kind.as_str(), false)),
-        Value::Array(items) => {
-            let mut non_null: Option<&str> = None;
-            let mut saw_null = false;
+/// What a subschema's `type` keyword proves, mirroring how
+/// `tatarus-schema/src/policy.rs::classify` and `scalar` read its `TypeSet`.
+enum DeclaredType<'a> {
+    /// No `type` keyword: `enum`, the nullable `anyOf` form, or `$ref` decide.
+    Absent,
+    /// `type` is present but proves no single readable kind besides `null`
+    /// (`"null"`, `["null"]`, a union, or a malformed value). Final, like
+    /// `tatarus-schema`: never falls back to `enum` or `$ref`.
+    Unreadable,
+    /// Exactly one non-null kind, and whether `null` is also allowed.
+    Kind(&'a str, bool),
+}
+
+const JSON_SCHEMA_TYPE_NAMES: [&str; 7] = [
+    "null", "boolean", "object", "array", "number", "integer", "string",
+];
+
+fn extract_type_and_nullable(obj: &Object) -> DeclaredType<'_> {
+    let names: Vec<&str> = match obj.get("type") {
+        None => return DeclaredType::Absent,
+        Some(Value::String(kind)) => vec![kind.as_str()],
+        Some(Value::Array(items)) if !items.is_empty() => {
+            let mut names = Vec::with_capacity(items.len());
             for item in items {
-                let Value::String(s) = item else {
-                    return None;
+                let Value::String(kind) = item else {
+                    return DeclaredType::Unreadable;
                 };
-                if s == "null" {
-                    saw_null = true;
-                } else if non_null.is_none() {
-                    non_null = Some(s.as_str());
-                } else if non_null != Some(s.as_str()) {
-                    return None;
+                // `tatarus-schema` refuses a repeated type name.
+                if names.contains(&kind.as_str()) {
+                    return DeclaredType::Unreadable;
                 }
+                names.push(kind.as_str());
             }
-            non_null.map(|kind| (kind, saw_null))
+            names
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => None,
+        Some(_) => return DeclaredType::Unreadable,
+    };
+    if names
+        .iter()
+        .any(|kind| !JSON_SCHEMA_TYPE_NAMES.contains(kind))
+    {
+        return DeclaredType::Unreadable;
+    }
+    let nullable = names.contains(&"null");
+    let mut non_null = names.into_iter().filter(|kind| *kind != "null");
+    match (non_null.next(), non_null.next()) {
+        (Some(kind), None) => DeclaredType::Kind(kind, nullable),
+        _ => DeclaredType::Unreadable,
     }
 }
 
-/// Mirror `tatarus-schema/src/policy.rs::is_null_only`: the null branch must be
-/// strictly `{"type": "null"}` with no `$ref` and no sibling keywords.
+/// Mirror `tatarus-schema/src/policy.rs::is_null_only`, which compares the
+/// compiled rules of the branch with those of `{"type": "null"}`: `type` must
+/// be `"null"` or `["null"]`, and every other member must compile to nothing
+/// (see [`compiles_to_no_rule`]). A `$ref`, `const`, `enum` or any constraint
+/// keeps the branch from being the null half of the nullable form.
 fn is_null_only_branch(schema: &Value) -> bool {
     let Value::Object(obj) = schema else {
         return false;
     };
-    obj.len() == 1 && matches!(obj.get("type"), Some(Value::String(s)) if s == "null")
+    let null_type = match obj.get("type") {
+        Some(Value::String(kind)) => kind == "null",
+        Some(Value::Array(items)) => {
+            matches!(items.as_slice(), [Value::String(kind)] if kind == "null")
+        }
+        _ => false,
+    };
+    null_type
+        && obj
+            .iter()
+            .all(|(name, value)| name == "type" || compiles_to_no_rule(name, value))
 }
 
+/// Whether a member leaves `tatarus-schema`'s compiled `Rules` at their
+/// default: annotations, `format`, `x-` extensions, nested `$defs` or
+/// `definitions` (compiled as separate nodes), an empty `properties` or
+/// `required`, and `"uniqueItems": false`.
+fn compiles_to_no_rule(name: &str, value: &Value) -> bool {
+    match name {
+        "$comment" | "title" | "description" | "default" | "examples" | "deprecated"
+        | "readOnly" | "writeOnly" | "format" | "$defs" | "definitions" => true,
+        "properties" => matches!(value, Value::Object(members) if members.is_empty()),
+        "required" => matches!(value, Value::Array(items) if items.is_empty()),
+        "uniqueItems" => matches!(value, Value::Bool(false)),
+        other => other.starts_with("x-"),
+    }
+}
+
+/// Whether `keyword` is present and not an empty object or array, matching
+/// the `.is_empty()` checks `tatarus-schema` applies to compiled `Rules`. A
+/// malformed value counts as present (conservative: `tatarus-schema` refuses
+/// such a schema outright).
+fn non_empty_keyword(obj: &Object, keyword: &str) -> bool {
+    match obj.get(keyword) {
+        None => false,
+        Some(Value::Object(members)) if keyword == "properties" => !members.is_empty(),
+        Some(Value::Array(items)) if keyword != "properties" => !items.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Mirror `tatarus-schema/src/policy.rs::declares_beside_reference`: whether
+/// non-empty `properties`, `allOf`, `anyOf` or `oneOf` declare members beside
+/// a `$ref`, so the subschema is not read as the `$ref` target.
+fn declares_beside_reference(obj: &Object) -> bool {
+    non_empty_keyword(obj, "properties")
+        || non_empty_keyword(obj, "allOf")
+        || non_empty_keyword(obj, "anyOf")
+        || non_empty_keyword(obj, "oneOf")
+}
+
+/// Mirror `tatarus-schema/src/policy.rs::nullable_branch`.
 fn nullable_any_of_branch(obj: &Object) -> Option<&Value> {
-    if obj.contains_key("properties")
-        || obj.contains_key("allOf")
-        || obj.contains_key("oneOf")
+    if non_empty_keyword(obj, "properties")
+        || non_empty_keyword(obj, "allOf")
+        || non_empty_keyword(obj, "oneOf")
         || obj.contains_key("$ref")
     {
         return None;
@@ -657,17 +733,18 @@ fn parse_scalar_type(root: &Object, schema: &Value, hops: usize) -> Option<Cedar
 }
 
 fn parse_scalar_object(root: &Object, obj: &Object, hops: usize) -> Option<CedarAttrType> {
-    if let Some((kind, nullable)) = extract_type_and_nullable(obj) {
-        if nullable {
-            return None;
+    match extract_type_and_nullable(obj) {
+        DeclaredType::Kind(_, true) | DeclaredType::Unreadable => return None,
+        DeclaredType::Kind(kind, false) => {
+            return match kind {
+                "string" => Some(CedarAttrType::String),
+                "integer" => Some(CedarAttrType::Long),
+                "boolean" => Some(CedarAttrType::Bool),
+                "number" => Some(CedarAttrType::Decimal),
+                _ => None,
+            };
         }
-        return match kind {
-            "string" => Some(CedarAttrType::String),
-            "integer" => Some(CedarAttrType::Long),
-            "boolean" => Some(CedarAttrType::Bool),
-            "number" => Some(CedarAttrType::Decimal),
-            _ => None,
-        };
+        DeclaredType::Absent => {}
     }
     if all_string_enum(obj) {
         return Some(CedarAttrType::String);
@@ -709,46 +786,52 @@ fn parse_property_object(
         return Ok(None);
     }
     // Mirror `tatarus-schema/src/policy.rs::classify`:
-    // 1. Explicit `type` on the referencing object wins over `$ref`.
+    // 1. A `type` on the referencing object decides alone, readable or not.
     // 2. String-only `enum` wins over `$ref`.
     // 3. `anyOf: [T, {"type": "null"}]` (counted against `hops` to block cycles).
-    // 4. Local `$ref` fallback bounded by `MAX_LOCAL_REF_HOPS`.
-    let Some((kind, nullable)) = extract_type_and_nullable(obj) else {
-        if all_string_enum(obj) {
-            return Ok(Some((CedarAttrType::String, false)));
-        }
-        if let Some(inner) = nullable_any_of_branch(obj) {
-            if hops >= MAX_LOCAL_REF_HOPS {
-                return Ok(None);
+    // 4. Local `$ref` fallback bounded by `MAX_LOCAL_REF_HOPS`, unless sibling
+    //    `properties`/`allOf`/`anyOf`/`oneOf` declare members beside it.
+    let (kind, nullable) = match extract_type_and_nullable(obj) {
+        DeclaredType::Kind(kind, nullable) => (kind, nullable),
+        DeclaredType::Unreadable => return Ok(None),
+        DeclaredType::Absent => {
+            if all_string_enum(obj) {
+                return Ok(Some((CedarAttrType::String, false)));
             }
-            return Ok(parse_property_type(
-                backend,
-                tool,
-                root,
-                inner,
-                depth,
-                hops.saturating_add(1),
-                property_budget,
-            )?
-            .map(|(ty, _)| (ty, true)));
+            if let Some(inner) = nullable_any_of_branch(obj) {
+                if hops >= MAX_LOCAL_REF_HOPS {
+                    return Ok(None);
+                }
+                return Ok(parse_property_type(
+                    backend,
+                    tool,
+                    root,
+                    inner,
+                    depth,
+                    hops.saturating_add(1),
+                    property_budget,
+                )?
+                .map(|(ty, _)| (ty, true)));
+            }
+            if let Some(Value::String(target)) = obj.get("$ref")
+                && !declares_beside_reference(obj)
+                && hops < MAX_LOCAL_REF_HOPS
+            {
+                let Some(next) = resolve_single_local_ref(root, target) else {
+                    return Ok(None);
+                };
+                return parse_property_object(
+                    backend,
+                    tool,
+                    root,
+                    next,
+                    depth,
+                    hops.saturating_add(1),
+                    property_budget,
+                );
+            }
+            return Ok(None);
         }
-        if let Some(Value::String(target)) = obj.get("$ref")
-            && hops < MAX_LOCAL_REF_HOPS
-        {
-            let Some(next) = resolve_single_local_ref(root, target) else {
-                return Ok(None);
-            };
-            return parse_property_object(
-                backend,
-                tool,
-                root,
-                next,
-                depth,
-                hops.saturating_add(1),
-                property_budget,
-            );
-        }
-        return Ok(None);
     };
 
     let parsed = match kind {
@@ -1089,5 +1172,223 @@ mod tests {
             "{err:?}"
         );
         assert!(dag_budget <= MAX_SCHEMA_PROPERTIES);
+
+        // 3. Empty `properties: {}` and empty combinators must not block root `$ref` resolution.
+        let empty_combo_json = r##"{"type":"object","$defs":{"Target":{"type":"object","properties":{"id":{"type":"string"}}}},"properties":{},"allOf":[],"anyOf":[],"oneOf":[],"$ref":"#/$defs/Target"}"##;
+        let empty_combo_raw =
+            tatarus_canon::parse(empty_combo_json.as_bytes(), &tatarus_canon::Limits::DEFAULT)
+                .unwrap();
+        let Value::Object(empty_combo_obj) = &empty_combo_raw else {
+            panic!("expected object");
+        };
+        let mut combo_budget = 0usize;
+        let resolved = parse_object_properties(
+            "b",
+            "combo",
+            empty_combo_obj,
+            empty_combo_obj,
+            0,
+            0,
+            true,
+            &mut combo_budget,
+        )
+        .unwrap()
+        .expect("resolved");
+        assert!(resolved.contains_key("id"));
+    }
+
+    /// Kept byte-for-byte identical to `PARITY_SCHEMA` in
+    /// `crates/tatarus-schema/tests/pap_parity.rs`, which pins the record
+    /// `tatarus-schema` projects for it; both sides must agree (CA-H6).
+    const PARITY_SCHEMA: &[u8] = br##"{
+        "$defs": {
+            "Args": {
+                "type": "object",
+                "required": ["memo", "note", "legacy", "target", "empty_props_ref"],
+                "properties": {
+                    "memo": {"anyOf": [{"type": "string"}, {"type": "null", "description": "absent", "title": "None", "x-ui": 1}]},
+                    "note": {"anyOf": [{"type": ["null"]}, {"type": "integer"}]},
+                    "legacy": {"anyOf": [{"type": "boolean"}, {"type": "null", "properties": {}, "required": [], "uniqueItems": false, "format": "x", "$comment": "c", "default": null, "examples": [], "deprecated": true, "readOnly": true, "writeOnly": false}]},
+                    "empty_props_ref": {"$ref": "#/$defs/Str", "properties": {}},
+                    "target": {"$ref": "#/$defs/Str"},
+                    "tags": {"type": "array", "items": {"$ref": "#/$defs/Str"}},
+                    "only_null": {"type": ["null"], "$ref": "#/$defs/Str"},
+                    "union_enum": {"type": ["string", "integer"], "enum": ["a"]},
+                    "union_items": {"type": "array", "items": {"type": ["string", "integer"], "enum": ["a"]}},
+                    "dirty_null": {"anyOf": [{"type": "string"}, {"type": "null", "const": null}]},
+                    "ref_null": {"anyOf": [{"type": "string"}, {"type": "null", "$ref": "#/$defs/Nothing"}]},
+                    "payload": {"$ref": "#/$defs/Base", "properties": {"hidden_target": {"type": "string"}}},
+                    "payload_all_of": {"$ref": "#/$defs/Base", "allOf": [{"properties": {"hidden_target": {"type": "string"}}}]}
+                }
+            },
+            "Str": {"type": "string"},
+            "Nothing": {"type": "null"},
+            "Base": {"type": "object", "properties": {"amount": {"type": "integer"}}}
+        },
+        "$ref": "#/$defs/Args",
+        "properties": {}
+    }"##;
+
+    fn parse_args(raw: &[u8]) -> BTreeMap<String, DeclaredToolArgument> {
+        let schema = tatarus_canon::parse(raw, &tatarus_canon::Limits::DEFAULT).unwrap();
+        let Value::Object(obj) = &schema else {
+            panic!("expected object");
+        };
+        let mut budget = 0usize;
+        parse_object_properties("b", "t", obj, obj, 0, 0, true, &mut budget)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn schema_gen_mirrors_tatarus_schema_null_branches_types_and_empty_keywords() {
+        let args = parse_args(PARITY_SCHEMA);
+        // Same record as `tatarus_schema::to_cedar_type(&policy_type(..))`:
+        // `{ "empty_props_ref": String, "legacy"?: Bool, "memo"?: String,
+        //    "note"?: Long, "tags"?: Set<String>, "target": String }`.
+        assert_eq!(
+            render_record_fields(&args),
+            "{ empty_props_ref: String, legacy?: Bool, memo?: String, note?: Long, tags?: Set<String>, target: String }"
+        );
+        // Annotated, `["null"]`, and no-op-keyword null branches all form the
+        // nullable shape; nullable arguments are optional even when required.
+        assert_eq!(
+            args.get("memo"),
+            Some(&DeclaredToolArgument {
+                attr_type: CedarAttrType::String,
+                required: false,
+            })
+        );
+        assert_eq!(
+            args.get("note").map(|d| &d.attr_type),
+            Some(&CedarAttrType::Long)
+        );
+        assert_eq!(
+            args.get("legacy").map(|d| &d.attr_type),
+            Some(&CedarAttrType::Bool)
+        );
+        // `"properties": {}` neither blocks the root `$ref` nor a property `$ref`.
+        assert_eq!(
+            args.get("empty_props_ref"),
+            Some(&DeclaredToolArgument {
+                attr_type: CedarAttrType::String,
+                required: true,
+            })
+        );
+        // Adversarial: shapes `tatarus-schema` keeps opaque are never declared.
+        for opaque in [
+            "only_null",
+            "union_enum",
+            "union_items",
+            "dirty_null",
+            "ref_null",
+            "payload",
+            "payload_all_of",
+        ] {
+            assert!(!args.contains_key(opaque), "{opaque} must stay opaque");
+        }
+
+        let rendered = render_record_fields(&args);
+        let schema_text = BASE_SCHEMA.replace("input: {},", &format!("input: {rendered},"));
+        assert!(PolicySchema::parse(&schema_text).is_ok());
+    }
+
+    #[test]
+    fn malformed_empty_siblings_do_not_disappear_behind_a_reference() {
+        for raw in [br#"{"properties":[]}"#.as_slice(), br#"{"allOf":{}}"#] {
+            let Value::Object(obj) =
+                tatarus_canon::parse(raw, &tatarus_canon::Limits::DEFAULT).unwrap()
+            else {
+                panic!("expected object");
+            };
+            assert!(declares_beside_reference(&obj));
+        }
+    }
+
+    #[test]
+    fn root_ref_is_not_followed_past_declaring_siblings() {
+        // A non-empty sibling `properties` (or composition) keeps the root
+        // from being read as its `$ref` target, exactly like `root_rules`.
+        let args = parse_args(
+            br##"{
+                "$defs": {"Args": {"type": "object", "properties": {"from_ref": {"type": "string"}}}},
+                "$ref": "#/$defs/Args",
+                "properties": {"own": {"type": "integer"}}
+            }"##,
+        );
+        assert_eq!(render_record_fields(&args), "{ own?: Long }");
+
+        let composed = parse_args(
+            br##"{
+                "$defs": {"Args": {"type": "object", "properties": {"from_ref": {"type": "string"}}}},
+                "$ref": "#/$defs/Args",
+                "anyOf": [{"required": ["from_ref"]}]
+            }"##,
+        );
+        assert!(composed.is_empty());
+
+        // Empty sibling `properties` is ignored: the root `$ref` is followed.
+        let followed = parse_args(
+            br##"{
+                "$defs": {"Args": {"type": "object", "properties": {"from_ref": {"type": "string"}}}},
+                "$ref": "#/$defs/Args",
+                "properties": {}
+            }"##,
+        );
+        assert_eq!(render_record_fields(&followed), "{ from_ref?: String }");
+    }
+
+    #[test]
+    fn declared_type_reads_type_sets_like_tatarus_schema() {
+        let parse =
+            |raw: &[u8]| tatarus_canon::parse(raw, &tatarus_canon::Limits::DEFAULT).unwrap();
+        let kind = |value: &Value| {
+            let Value::Object(obj) = value else {
+                panic!("expected object");
+            };
+            match extract_type_and_nullable(obj) {
+                DeclaredType::Absent => "absent".to_owned(),
+                DeclaredType::Unreadable => "unreadable".to_owned(),
+                DeclaredType::Kind(kind, nullable) => format!("{kind}/{nullable}"),
+            }
+        };
+        assert_eq!(kind(&parse(br#"{}"#)), "absent");
+        assert_eq!(kind(&parse(br#"{"type":"string"}"#)), "string/false");
+        assert_eq!(
+            kind(&parse(br#"{"type":["null","integer"]}"#)),
+            "integer/true"
+        );
+        assert_eq!(kind(&parse(br#"{"type":["array"]}"#)), "array/false");
+        for unreadable in [
+            br#"{"type":"null"}"#.as_slice(),
+            br#"{"type":["null"]}"#,
+            br#"{"type":[]}"#,
+            br#"{"type":["string","integer"]}"#,
+            br#"{"type":["string","string"]}"#,
+            br#"{"type":["string","bogus"]}"#,
+            br#"{"type":"bogus"}"#,
+            br#"{"type":7}"#,
+        ] {
+            assert_eq!(kind(&parse(unreadable)), "unreadable");
+        }
+        assert!(is_null_only_branch(&parse(
+            br#"{"type":"null","description":"d"}"#
+        )));
+        assert!(is_null_only_branch(&parse(
+            br#"{"type":["null"],"x-note":"n"}"#
+        )));
+        assert!(!is_null_only_branch(&parse(br#"{"type":["null","null"]}"#)));
+        assert!(!is_null_only_branch(&parse(
+            br#"{"type":"null","enum":[null]}"#
+        )));
+        assert!(!is_null_only_branch(&parse(
+            br#"{"type":"null","required":["a"]}"#
+        )));
+        assert!(!is_null_only_branch(&parse(
+            br#"{"type":"null","uniqueItems":true}"#
+        )));
+        assert!(!is_null_only_branch(&parse(
+            br#"{"type":"null","properties":{"a":{}}}"#
+        )));
     }
 }

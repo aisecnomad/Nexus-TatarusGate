@@ -144,6 +144,12 @@
 //! - **A header that is not UTF-8 is refused**, not converted.
 //! - **The certificate and principal Envoy forwards are Envoy's statement.** An allowlisted
 //!   Envoy that is compromised is outside this crate's model.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 pub mod claims;
 mod echo;

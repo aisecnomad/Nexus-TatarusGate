@@ -76,7 +76,8 @@ use std::time::Duration;
 use tatarus_advisor_opa::OpaAdvisor;
 use tatarus_audit_ledger::NodeInstanceId;
 use tatarus_core::{
-    Clock, OperationId, Outcome, ResourceUri, RouteId, SpiffeId, TrustDomain, UnixMillis,
+    Clock, Namespace, OperationId, Outcome, ResourceUri, RouteId, SpiffeId, TaintView, TrustDomain,
+    Txn, UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{HmacKey, Secret};
@@ -91,6 +92,7 @@ use tatarus_pep::{Budget, Orphan, Reservation, Target, TargetKind};
 use tatarus_receipt_spool::Recorder as SpoolRecorder;
 use tatarus_registry::Registry;
 use tatarus_revocation_state::revocation::{Block, Kind, Operation, Replica};
+use tatarus_state_store::TaintSource;
 use tatarus_trace::SpanSink;
 use tatarus_trust::TrustRoots;
 use tokio::runtime::Handle;
@@ -147,6 +149,15 @@ pub struct TrustState {
     pub working_certificates: Vec<Envelope>,
 }
 
+/// Which working certificates to install with a staged Registry.
+#[derive(Debug, Clone, Copy)]
+pub enum WorkingKeyPolicy {
+    /// Use the certificates supplied with the new trust state.
+    Supplied,
+    /// Keep only current certificates that verify under the new roots.
+    RetainVerified,
+}
+
 /// Why a deployment could not be built.
 #[derive(Debug, thiserror::Error)]
 pub enum DeploymentError {
@@ -175,6 +186,12 @@ pub enum DeploymentError {
     /// A vault binding names a backend absent from the signed Registry.
     #[error("vault backend {0} is absent from the signed Registry")]
     MissingVaultBackend(tatarus_core::BackendName),
+    /// A vault broker tenant is not a valid RFC 1123 namespace.
+    #[error("vault tenant must be a valid RFC 1123 namespace")]
+    InvalidVaultTenant,
+    /// The Registry version guard rejected or could not persist the staged update.
+    #[error("registry commit failed: {0}")]
+    RegistryCommit(#[source] Box<crate::files::LoadError>),
     /// An internal security-state lock was poisoned.
     #[error(transparent)]
     Poisoned(#[from] LockPoisoned),
@@ -201,6 +218,7 @@ pub(crate) struct Shared {
     span_sink: RwLock<Option<SpanSink>>,
     relationship: RwLock<Option<Arc<RelationshipGate>>>,
     receipt_spool: RwLock<Option<Arc<ReceiptSpoolGate>>>,
+    taint_source: RwLock<Option<Arc<dyn TaintSource>>>,
     releases: Option<Arc<release::GatewayReleaseAuthority>>,
 }
 
@@ -256,6 +274,24 @@ impl Shared {
     pub(crate) fn receipt_spool(&self) -> Result<Option<Arc<ReceiptSpoolGate>>, LockPoisoned> {
         let guard = self.receipt_spool.read().map_err(|_| LockPoisoned)?;
         Ok(guard.clone())
+    }
+
+    pub(crate) fn taint_view(
+        &self,
+        tenant: Option<Namespace>,
+        tree: &Txn,
+        now: UnixMillis,
+    ) -> TaintView {
+        let Some(tenant) = tenant else {
+            return TaintView::Unknown;
+        };
+        let Ok(guard) = self.taint_source.read() else {
+            return TaintView::Unknown;
+        };
+        let Some(source) = guard.as_ref() else {
+            return TaintView::Unknown;
+        };
+        source.taint_view(&tenant, tree, now)
     }
 
     pub(crate) fn span_sink(&self) -> Option<SpanSink> {
@@ -334,6 +370,7 @@ impl<X: ExchangeSource> Deployment<X> {
                 span_sink: RwLock::new(None),
                 relationship: RwLock::new(None),
                 receipt_spool: RwLock::new(None),
+                taint_source: RwLock::new(None),
                 releases,
             }),
             exchange,
@@ -396,6 +433,20 @@ impl<X: ExchangeSource> Deployment<X> {
         Ok(self)
     }
 
+    /// Attaches a fail-closed live [`TaintSource`] (`INV-10`, `RMP-092`) that
+    /// supplies verified per-tree taint views to Gate 5.
+    ///
+    /// Without one (the Release 1a default), every call evaluates with
+    /// [`TaintView::Unknown`] (fully tainted). Missing, stale, pending,
+    /// cross-tenant, or poisoned observations also fail closed to
+    /// [`TaintView::Unknown`].
+    pub fn with_taint_source(self, source: Arc<dyn TaintSource>) -> Self {
+        if let Ok(mut slot) = self.shared.taint_source.write() {
+            *slot = Some(source);
+        }
+        self
+    }
+
     /// Stores a [`NodeStateVerifier`] for the embedding application (`M-144-1`).
     ///
     /// The gateway does not consult it on requests or persist its revocation
@@ -431,29 +482,37 @@ impl<X: ExchangeSource> Deployment<X> {
     /// or vault backend is missing, or a route targets a protected backend
     /// without a relationship rule.
     pub fn check_trust(&self, trust: &TrustState) -> Result<(), DeploymentError> {
+        let gate = self.shared.relationship()?;
+        self.stage_trust_bindings(trust, gate.as_deref())
+            .map(|_| ())
+    }
+
+    fn stage_trust_bindings<'a>(
+        &self,
+        trust: &TrustState,
+        gate: Option<&'a RelationshipGate>,
+    ) -> Result<Option<relationship::StagedBindings<'a>>, DeploymentError> {
         if trust.registry.trust_domain().as_str() != self.shared.trust_domain.as_str()
             || trust.roots.trust_domain().as_str() != self.shared.trust_domain.as_str()
         {
             return Err(DeploymentError::TrustDomain);
         }
-        if let Some(gate) = self.shared.relationship()? {
-            gate.check_registry(&trust.registry)
-                .map_err(|err| match err {
-                    relationship::RelationshipRegistryError::MissingRoute(route) => {
-                        DeploymentError::MissingRelationshipRoute(route)
-                    }
-                    relationship::RelationshipRegistryError::UncoveredRoute { route, backend } => {
-                        DeploymentError::UncoveredRelationshipRoute { route, backend }
-                    }
-                    relationship::RelationshipRegistryError::Poisoned(poisoned) => {
-                        DeploymentError::Poisoned(poisoned)
-                    }
-                })?;
-        }
         self.exchange
             .check_registry(&trust.registry)
             .map_err(DeploymentError::MissingVaultBackend)?;
-        Ok(())
+        gate.map(|gate| gate.stage_registry(&trust.registry))
+            .transpose()
+            .map_err(|err| match err {
+                relationship::RelationshipRegistryError::MissingRoute(route) => {
+                    DeploymentError::MissingRelationshipRoute(route)
+                }
+                relationship::RelationshipRegistryError::UncoveredRoute { route, backend } => {
+                    DeploymentError::UncoveredRelationshipRoute { route, backend }
+                }
+                relationship::RelationshipRegistryError::Poisoned(poisoned) => {
+                    DeploymentError::Poisoned(poisoned)
+                }
+            })
     }
 
     /// Replaces the Registry, roots and working certificates for calls that
@@ -461,27 +520,8 @@ impl<X: ExchangeSource> Deployment<X> {
     /// domain, omits a route or backend bound by an armed security adapter, or
     /// introduces an unguarded route on a relationship-protected backend (`N6`).
     pub fn replace_trust(&self, trust: TrustState) -> Result<(), DeploymentError> {
-        self.check_trust(&trust)?;
-        if let Some(gate) = self.shared.relationship()? {
-            gate.bind_registry(&trust.registry)
-                .map_err(|err| match err {
-                    relationship::RelationshipRegistryError::MissingRoute(route) => {
-                        DeploymentError::MissingRelationshipRoute(route)
-                    }
-                    relationship::RelationshipRegistryError::UncoveredRoute { route, backend } => {
-                        DeploymentError::UncoveredRelationshipRoute { route, backend }
-                    }
-                    relationship::RelationshipRegistryError::Poisoned(poisoned) => {
-                        DeploymentError::Poisoned(poisoned)
-                    }
-                })?;
-        }
-        let next = Arc::new(trust);
-        match self.shared.trust.write() {
-            Ok(mut guard) => *guard = next,
-            Err(poisoned) => *poisoned.into_inner() = next,
-        }
-        Ok(())
+        self.install_trust(trust, WorkingKeyPolicy::Supplied, None)
+            .map(|_| ())
     }
 
     /// Replaces the Registry and trust roots while retaining previously loaded
@@ -498,38 +538,61 @@ impl<X: ExchangeSource> Deployment<X> {
     /// bindings fail.
     pub fn replace_trust_retaining_verified_keys(
         &self,
-        mut trust: TrustState,
+        trust: TrustState,
     ) -> Result<usize, DeploymentError> {
-        self.check_trust(&trust)?;
-        if let Some(gate) = self.shared.relationship()? {
-            gate.bind_registry(&trust.registry)
-                .map_err(|err| match err {
-                    relationship::RelationshipRegistryError::MissingRoute(route) => {
-                        DeploymentError::MissingRelationshipRoute(route)
-                    }
-                    relationship::RelationshipRegistryError::UncoveredRoute { route, backend } => {
-                        DeploymentError::UncoveredRelationshipRoute { route, backend }
-                    }
-                    relationship::RelationshipRegistryError::Poisoned(poisoned) => {
-                        DeploymentError::Poisoned(poisoned)
-                    }
-                })?;
-        }
-        let mut guard = self
+        self.install_trust(trust, WorkingKeyPolicy::RetainVerified, None)
+    }
+
+    /// Install a staged Registry after all bindings and the durable version
+    /// guard accept it. Returns the number of installed working certificates.
+    ///
+    /// # Errors
+    /// A deployment check or guard failure leaves the live trust and relationship
+    /// bindings untouched.
+    pub fn replace_trust_persisted(
+        &self,
+        trust: TrustState,
+        keys: WorkingKeyPolicy,
+        inputs: &crate::files::Inputs,
+    ) -> Result<usize, DeploymentError> {
+        self.install_trust(trust, keys, Some(inputs))
+    }
+
+    fn install_trust(
+        &self,
+        mut trust: TrustState,
+        keys: WorkingKeyPolicy,
+        inputs: Option<&crate::files::Inputs>,
+    ) -> Result<usize, DeploymentError> {
+        let gate = self.shared.relationship()?;
+        let bindings = self.stage_trust_bindings(&trust, gate.as_deref())?;
+        let mut current = self
             .shared
             .trust
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let retained = tatarus_token_api::verified_working_certificates(
-            guard.working_certificates.clone(),
-            &trust.roots,
-            &self.shared.config.token_service,
-            self.shared.clock.now(),
-        )
-        .unwrap_or_default();
-        let count = retained.len();
-        trust.working_certificates = retained;
-        *guard = Arc::new(trust);
+        if matches!(keys, WorkingKeyPolicy::RetainVerified) {
+            trust.working_certificates = tatarus_token_api::verified_working_certificates(
+                current.working_certificates.clone(),
+                &trust.roots,
+                &self.shared.config.token_service,
+                self.shared.clock.now(),
+            )
+            .unwrap_or_default();
+        }
+        let count = trust.working_certificates.len();
+        let next = Arc::new(trust);
+        // Prepare both replacements before advancing the version guard.
+        // Only infallible swaps follow a successful durable commit.
+        if let Some(inputs) = inputs {
+            inputs
+                .commit_registry(&next.registry)
+                .map_err(|err| DeploymentError::RegistryCommit(Box::new(err)))?;
+        }
+        if let Some(bindings) = bindings {
+            bindings.publish();
+        }
+        *current = next;
         Ok(count)
     }
 

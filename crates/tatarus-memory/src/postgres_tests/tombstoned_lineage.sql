@@ -49,13 +49,15 @@ BEGIN
         IF tatarus_memory.promote_with_lineage(
                'finance', 'test', home, attempt.source, 'test', sealed,
                other, attempt.destination, 'test', sealed, 9000000000000,
-               ARRAY[other, attempt.origin_partition], ARRAY[live_origin, attempt.origin_address])
+               ARRAY[home, other, attempt.origin_partition],
+               ARRAY[attempt.source, live_origin, attempt.origin_address])
            IS DISTINCT FROM -1 THEN
             RAISE EXCEPTION 'promotion accepted although % is erased', attempt.label;
         END IF;
     END LOOP;
-    -- The same calls with nothing erased succeed, so each refusal above
-    -- came from its tombstone and not from some other check.
+    -- The same calls with nothing erased succeed (with source included in
+    -- promotion origins), so each refusal above came from its tombstone and
+    -- not from some other check.
     IF tatarus_memory.put_with_lineage(sha256('derived 3'::bytea), home, 'test', sealed,
            ARRAY[other, origins], ARRAY[live_origin, live_origin]) IS DISTINCT FROM 1 THEN
         RAISE EXCEPTION 'derived write refused with nothing erased';
@@ -63,8 +65,22 @@ BEGIN
     IF tatarus_memory.promote_with_lineage(
            'finance', 'test', home, source, 'test', sealed,
            other, sha256('promoted 4'::bytea), 'test', sealed, 9000000000000,
-           ARRAY[other, origins], ARRAY[live_origin, live_origin]) IS DISTINCT FROM 1 THEN
+           ARRAY[home, other, origins], ARRAY[source, live_origin, live_origin]) IS DISTINCT FROM 1 THEN
         RAISE EXCEPTION 'promotion refused with nothing erased';
+    END IF;
+    -- Omitting the source itself from promotion origins must fail closed (CP-M10).
+    IF tatarus_memory.promote_with_lineage(
+           'finance', 'test', home, source, 'test', sealed,
+           other, sha256('promoted 5'::bytea), 'test', sealed, 9000000000000,
+           ARRAY[other, origins], ARRAY[live_origin, live_origin]) IS DISTINCT FROM -1 THEN
+        RAISE EXCEPTION 'promotion accepted without source in origin list';
+    END IF;
+    -- Omitting an existing derived origin of a derived source must fail closed (CP-M10).
+    IF tatarus_memory.promote_with_lineage(
+           'finance', 'test', home, sha256('derived 3'::bytea), 'test', sealed,
+           other, sha256('promoted 6'::bytea), 'test', sealed, 9000000000000,
+           ARRAY[home], ARRAY[sha256('derived 3'::bytea)]) IS DISTINCT FROM -1 THEN
+        RAISE EXCEPTION 'promotion accepted without existing derived origin';
     END IF;
 END $$;
 ROLLBACK;

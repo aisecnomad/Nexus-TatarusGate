@@ -49,6 +49,8 @@ For the operator-authored JSON service configs, use paths under `/run/tatarus/id
 
 The default network policy admits no gateway clients. Set **both** `client.namespaceLabels` and `client.podLabels` to select the intended client. This opens only TCP 8443. Mutual TLS must also match the exact URI SAN configured in `identities.agent`. The other rules select the gateway, connector, token, revocation and WAL workloads of this release. Name resolution permits TCP/UDP 53 to CoreDNS Pods labelled `k8s-app=kube-dns` in `kube-system`. Adapt the DNS or external-dependency policy to your deployment if it uses node-local DNS or a separately authorized store. Protect the workload namespaces against label spoofing.
 
+Unless `evaluationAdapters=true`, each non-empty `client.namespaceLabels` and `tokenEntry.namespaceLabels` must contain `kubernetes.io/metadata.name`, the namespace label that the API server sets and that cannot be relabelled. Any other namespace label can be added to an arbitrary namespace by whoever may label namespaces, so it does not name one namespace. The chart refuses a selector without it, a selector that names the release namespace, and a `client` and `tokenEntry` that name the same namespace, whatever other labels the two maps carry.
+
 An independent edge initiator opens a delegation tree with `POST /v1/token/root` at `NAME-tokend:8443` (use `NAME-tokend.NAMESPACE.svc` across namespaces). To admit its Pod to the Token Service, set both selectors below in your values file. Empty maps are the default. Both selectors must match the same peer. If the edge namespace restricts egress, permit that connection there as well. The network policy controls TCP reachability. The Token Service separately requires a mutually authenticated workload identity with edge-initiator standing in its signed entry catalog. [Token Service admission](../../../docs/how-to/run-the-token-service.md)
 
 ```yaml
@@ -60,6 +62,8 @@ tokenEntry:
 ## Install, verify and recover
 
 Prepare your independently reviewed, non-secret `engineering-values.yaml` and provision the Secret and ConfigMap references. The cluster operator chooses a suitable storage class with `storage.className` and capacity with `storage.size`. The per-workload PVCs survive Pod replacement and Helm uninstall. Use `existingClaims.<role>` for a separately provisioned claim, with `processor` naming the gateway processor's state and `connector` naming the backend store. Existing claims need a writable mount for the documented nonroot UID and must preserve ownership, private modes, file locks, rename and directory sync across replacement.
+
+The chart reserves each generated PVC name (`state-<release>-<role>-0`) for its original role. That role can adopt the claim on reinstall. Other roles cannot use it, even if the original role now uses a different claim.
 
 On fresh empty volumes, explicitly enable first-time initialization of the records and revocation journal. Each first attempt creates and syncs a marker and its parent on the claim before the service initializes the store or journal. If a Pod is replaced while bootstrap is enabled, it reopens existing state without the seed. If the target disappears after the marker exists, startup stops for recovery. An interrupted initial creation can leave the marker without complete state. Inspect or restore the claim before retrying. Omit both switches when restoring existing state.
 

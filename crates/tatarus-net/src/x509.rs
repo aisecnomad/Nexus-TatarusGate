@@ -80,6 +80,40 @@ pub(crate) struct LeafFacts<'a> {
     pub(crate) dns_names: Vec<&'a [u8]>,
 }
 
+/// Reads only the validity period (`notBefore`, `notAfter`) of a DER-encoded
+/// X.509 certificate (intermediate CA or trust anchor) without inspecting SAN
+/// extensions (`N3`).
+///
+/// Accepts both v1 certificates (no explicit `[0]` version field) and v2/v3
+/// certificates so legacy root anchors are handled uniformly.
+pub(crate) fn validity_window(der: &[u8]) -> Result<(UnixMillis, UnixMillis), X509Error> {
+    let mut outer = Reader(der);
+    let mut certificate = Reader(outer.expect(SEQUENCE)?);
+    outer.end()?;
+    let mut tbs = Reader(certificate.expect(SEQUENCE)?);
+    certificate.expect(SEQUENCE)?; // signatureAlgorithm
+    certificate.expect(BIT_STRING)?; // signatureValue
+    certificate.end()?;
+
+    // Optional explicit `[0]` version tag (absent in X.509 v1).
+    if tbs.0.first().copied() == Some(VERSION) {
+        tbs.expect(VERSION)?;
+    }
+    tbs.expect(INTEGER)?; // serialNumber
+    tbs.expect(SEQUENCE)?; // signature
+    tbs.expect(SEQUENCE)?; // issuer
+    let mut validity = Reader(tbs.expect(SEQUENCE)?);
+    tbs.expect(SEQUENCE)?; // subject
+    tbs.expect(SEQUENCE)?; // subjectPublicKeyInfo
+
+    let (tag, value) = validity.tlv()?;
+    let not_before = time(tag, value)?;
+    let (tag, value) = validity.tlv()?;
+    let not_after = time(tag, value)?;
+    validity.end()?;
+    Ok((not_before, not_after))
+}
+
 /// Reads the validity period and the subject alternative names of a
 /// certificate.
 pub(crate) fn leaf_facts(der: &[u8]) -> Result<LeafFacts<'_>, X509Error> {
@@ -491,6 +525,49 @@ mod tests {
         ]
         .concat();
         tlv(SEQUENCE, &contents)
+    }
+
+    #[test]
+    fn validity_window_reads_v1_v3_and_refuses_malformed_input() {
+        let v3 = certificate(None, &[]);
+        let (not_before, not_after) = validity_window(&v3).unwrap();
+        assert!(not_before < not_after);
+        assert_eq!(not_after, UnixMillis::from_secs(1_798_761_600));
+
+        // X.509 v1 has no explicit version field.
+        let validity = [
+            tlv(UTC_TIME, b"260101000000Z"),
+            tlv(GENERALIZED_TIME, b"20500101000000Z"),
+        ]
+        .concat();
+        let tbs = [
+            tlv(INTEGER, &[1]),
+            tlv(SEQUENCE, &[]),
+            tlv(SEQUENCE, &[]),
+            tlv(SEQUENCE, &validity),
+            tlv(SEQUENCE, &[]),
+            tlv(SEQUENCE, &[]),
+        ]
+        .concat();
+        let body = [
+            tlv(SEQUENCE, &tbs),
+            tlv(SEQUENCE, &[]),
+            tlv(BIT_STRING, &[0]),
+        ]
+        .concat();
+        let v1 = tlv(SEQUENCE, &body);
+        let (v1_before, v1_after) = validity_window(&v1).unwrap();
+        assert!(v1_before < v1_after);
+
+        assert_eq!(validity_window(&[]), Err(X509Error::Malformed));
+        assert_eq!(
+            validity_window(b"not a certificate"),
+            Err(X509Error::Malformed)
+        );
+        assert_eq!(
+            validity_window(&v3[..v3.len() / 2]),
+            Err(X509Error::Malformed)
+        );
     }
 
     #[test]

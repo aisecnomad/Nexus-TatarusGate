@@ -32,6 +32,12 @@ pub const SINK_WAIT: Duration = Duration::from_secs(2);
 const IO_BUDGET: Duration = Duration::from_millis(500);
 
 pub mod media;
+pub mod source;
+
+pub use source::{
+    DEFAULT_TAINT_CACHE_MAX_AGE, MAX_CACHED_TREES, MonotonicTaintCache, TaintCacheError,
+    TaintSource, UnknownTaintSource,
+};
 
 /// A current tree and the minimum revision from trusted durable state.
 #[derive(Clone, PartialEq, Eq)]
@@ -482,9 +488,10 @@ mod tests {
                 }
                 serde_json::Value::Object(inner_map) if inner_map.len() == 1 => {
                     if let Some(serde_json::Value::String(custom)) = inner_map.get("custom") {
-                        return serde_json::to_string(custom).is_ok_and(|encoded| {
-                            raw == format!("{{\"class\":{{\"custom\":{encoded}}}}}")
-                        });
+                        return !custom.trim().is_empty()
+                            && serde_json::to_string(custom).is_ok_and(|encoded| {
+                                raw == format!("{{\"class\":{{\"custom\":{encoded}}}}}")
+                            });
                     }
                 }
                 serde_json::Value::Null
@@ -506,6 +513,7 @@ mod tests {
             Label::Class(DataClass::Secret),
             Label::Class(DataClass::Mnpi),
             Label::Class(DataClass::Custom("hipaa-phi".to_owned())),
+            Label::Class(DataClass::Custom("\tname\u{a0}".to_owned())),
             Label::Class(DataClass::Custom("quote\"brace}".to_owned())),
             Label::Compartment(BackendName::parse("finance-ledger-01").unwrap()),
         ];
@@ -533,6 +541,10 @@ mod tests {
             r#"{"class":{"custom":"ok" }}"#,
             r#"{"class":{"custom":"a"},"class":{"custom":"b"}}"#,
             r#"{"class":{"custom":"a","custom":"b"}}"#,
+            r#"{"class":{"custom":""}}"#,
+            r#"{"class":{"custom":"   "}}"#,
+            r#"{"class":{"custom":"\t\n"}}"#,
+            "{\"class\":{\"custom\":\"\u{a0}\u{2009}\"}}",
         ] {
             assert!(
                 !matches_sql_label_grammar(invalid),

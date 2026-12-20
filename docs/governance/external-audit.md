@@ -20,7 +20,7 @@ the code ([code provenance](code-provenance.md)).
 | Independent assurance | None exists. No penetration test, cryptographic design review, SOC 2 report or ISO 27001 certificate. | [Compliance posture](../compliance.md#status-today) |
 | Merge gate | A pull request is required with the `Verified CI` check, CodeQL and code quality, but **zero** approving reviews. Review by another AI session under the same account is not independent approval. | [Branch protection](branch-protection.md) |
 | Release publication | No release is published. Creating a tag is not publishing a release, and the existing tags are unsigned. | [Security policy](../../SECURITY.md) |
-| Repository scanning | OSSF Scorecard runs in CI and publishes results. CodeQL, gitleaks and Dependabot alerts are triaged in the Security tab. | [`scorecard.yml`](../../.github/workflows/scorecard.yml) |
+| Repository scanning | OSSF Scorecard runs in CI and publishes results. CodeQL and Dependabot alerts are triaged in the Security tab; gitleaks fails the Verified CI run and uploads nothing there. | [`scorecard.yml`](../../.github/workflows/scorecard.yml) |
 
 ## Independent external security audit
 
@@ -110,11 +110,11 @@ records.
 | # | Step | State |
 |---|---|---|
 | M1 | A second trusted maintainer accepts write access, with two-factor authentication on a hardware key | Open |
-| M2 | [CODEOWNERS](../../CODEOWNERS) names both maintainers; the review requirement is activated by applying [independent-review.json](independent-review.json) to ruleset `main` | Open |
-| M3 | The staging-repository rehearsal from [branch protection](branch-protection.md#enabling-independent-review) passes: one approving review, approval of the latest push, stale review dismissal | Open |
+| M2 | [CODEOWNERS](../../CODEOWNERS) names both maintainers; the review requirement is turned on in the live `main` ruleset with [`tools/governance/apply-review-gate.sh`](../../tools/governance/apply-review-gate.sh), which raises only the two review settings of [recommended-ruleset.json](recommended-ruleset.json) (one approving review, approval of the latest push), as [branch protection](branch-protection.md#enabling-independent-review) requires. The [code owner overlay](independent-review.json) is a separate, optional ruleset for later, once every protected path has a second eligible code owner | Open |
+| M3 | The staging-repository rehearsal from [branch protection](branch-protection.md#enabling-independent-review) passes: one approving review, approval of the latest push, stale review dismissal; a fresh export of the live ruleset passes `tools/ci/check_main_ruleset.py`; no stronger protection is lowered | Open |
 | M4 | The author of a change never approves it; the maintainer who pushed a revision does not approve it | Open, enforced by the activated ruleset |
 | M5 | The [release-candidate preflight](../how-to/review-release-candidate.md) accepts the changed policy; its digest is recorded with the maintainer signatures | Open |
-| M6 | Merge authority is exercised one pull request at a time, recorded on the [coordination ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1) | Active today |
+| M6 | Merge authority is exercised one pull request at a time, recorded on the [coordination ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1); the protocol is agreed, and the repository cannot machine-check adherence to it | Active today, by agreement |
 
 State today: M6 is active. M1 through M5 are open; the maintainer decision of
 17 December 2026 keeps the zero-approval values until a second maintainer is
@@ -193,7 +193,7 @@ evidence; a claim without evidence is labelled open.
 | External security audit | Open | Published report (A1–A8) |
 | Cryptographic design review | Open | Published report |
 | Second maintainer | Open | M1, recorded on the coordination ledger |
-| Independent-review ruleset | Prepared, inactive | Applying [independent-review.json](independent-review.json) after M1–M3 |
+| Independent-review gate | Prepared, inactive | Running `tools/governance/apply-review-gate.sh` after M1–M3; the [code owner overlay](independent-review.json) stays optional |
 | Hardware-backed signing | Open | H1–H3 |
 | Keyless artifact signing | Open | H4 |
 | Second builder | Open | H5 |

@@ -22,7 +22,7 @@ use tatarus_core::{
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, b64url_encode, random::random_array, sha256};
 use tatarus_dispatch_record::{DispatchRecorder, RecorderConfig};
 use tatarus_exchange_proof::{ExchangeRequest, sign};
-use tatarus_extproc_server::approval_host::{ApprovalHost, DurableCounters};
+use tatarus_extproc_server::approval_host::{ApprovalHost, DurableCounters, HostError};
 use tatarus_registry::{ApproverEntry, Credential, CredentialId, Registry, RegistryFile};
 use tatarus_trust::VersionGuard;
 use tatarus_wal::StatementKind;
@@ -130,7 +130,8 @@ async fn authorize(
     preview_summary: String,
     body: Vec<u8>,
     proof: String,
-) -> (Sha256Digest, Sha256Digest) {
+    duplicate_ticket: bool,
+) -> Result<(Sha256Digest, Sha256Digest), HostError> {
     let loaded = deployment.trust();
     let registry = &loaded.registry;
     let entry = registry
@@ -229,8 +230,13 @@ async fn authorize(
     counters.enroll(&credential.credential_id).unwrap();
     assert!(counters.advance(&credential.credential_id, 0, counter));
     let mut adapters = network_adapters::Adapters::start(ca, source, clock.clone()).await;
-    let mut host = ApprovalHost::new(deployment, endpoint, rp.clone(), clock, counters);
     let exclusions = ExclusionContext::default();
+    if duplicate_ticket {
+        // The real Token Service rejects a second handoff of this ID.
+        let held = tatarus_approval::Ticket::register(spec.clone(), registry, &exclusions).unwrap();
+        endpoint.hold_approval_ticket(held).unwrap();
+    }
+    let mut host = ApprovalHost::new(deployment, endpoint, rp.clone(), clock, counters);
     let original_nonce = spec.subject.ticket_nonce;
     let display = DisplayInput {
         preview_summary: Some(preview_summary),
@@ -356,18 +362,14 @@ async fn authorize(
         .authenticate(webauthn::ORIGIN, "opaque-browser-session")
         .await
         .unwrap();
-    assert_eq!(
-        host.submit(
-            id,
-            submit_login.login(),
-            &exclusions,
-            page.challenge_id,
-            &response,
-            None,
-            None
-        )
-        .unwrap(),
-        TicketProgress::AllRulesApproved
+    let result = host.submit(
+        id,
+        submit_login.login(),
+        &exclusions,
+        page.challenge_id,
+        &response,
+        None,
+        None,
     );
     assert!(
         host.submit(
@@ -390,7 +392,8 @@ async fn authorize(
         counter.checked_add(1)
     );
     adapters.stop().await;
-    (h, grant_digest)
+    assert_eq!(result?, TicketProgress::AllRulesApproved);
+    Ok((h, grant_digest))
 }
 
 struct Pilot {
@@ -420,6 +423,15 @@ impl Pilot {
         live_backend: Option<(&std::path::Path, u16)>,
         recover: bool,
         configure: impl FnOnce(&mut RegistryFile),
+    ) -> Self {
+        Self::with_handoff(live_backend, recover, configure, false).await
+    }
+
+    async fn with_handoff(
+        live_backend: Option<(&std::path::Path, u16)>,
+        recover: bool,
+        configure: impl FnOnce(&mut RegistryFile),
+        retry_after_refusal: bool,
     ) -> Self {
         let mut world = World::new();
         world.annotation = true;
@@ -562,21 +574,29 @@ impl Pilot {
         let request =
             ExchangeRequest::new(&target, &http::Method::POST, &body, &root.compact_jws).unwrap();
         let proof = sign(&key, &leaf, &request, NOW).unwrap();
-        let (approval, grant) = Box::pin(authorize(
-            deployment.clone(),
-            tokens.endpoint.clone(),
-            world.clock.clone(),
-            &ca,
-            source.clone(),
-            &root,
-            &user_key,
-            from_serde_json(&args).unwrap(),
-            preview,
-            preview_summary,
-            body.clone(),
-            proof,
-        ))
-        .await;
+        let ceremony = |duplicate| {
+            Box::pin(authorize(
+                deployment.clone(),
+                tokens.endpoint.clone(),
+                world.clock.clone(),
+                &ca,
+                source.clone(),
+                &root,
+                &user_key,
+                from_serde_json(&args).unwrap(),
+                preview,
+                preview_summary.clone(),
+                body.clone(),
+                proof.clone(),
+                duplicate,
+            ))
+        };
+        if retry_after_refusal {
+            assert!(matches!(ceremony(true).await, Err(HostError::TokenService)));
+        }
+        // A new owner nonce and approval for the same exact request must
+        // succeed. A leaked grant or a staged write would each prevent this.
+        let (approval, grant) = ceremony(false).await.unwrap();
         Self {
             world,
             ca,
@@ -595,6 +615,16 @@ impl Pilot {
             _grant_state: grant_state,
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_ticket_handoff_leaves_both_local_slots_free() {
+    let pilot = Box::pin(Pilot::with_handoff(None, false, |_| {}, true)).await;
+    assert!(pilot.store.data.journal().is_empty());
+    assert!(pilot.tokens.records().is_empty());
+    pilot.tokens.stop().await;
+    drop(pilot.connector);
+    pilot.store.stop().await;
 }
 
 pub(super) async fn check_reversal_evidence(version: u64) {
@@ -640,7 +670,7 @@ pub(super) async fn check_reversal_evidence(version: u64) {
     assert!(records.approval_uses.is_empty());
     assert!(pilot.store.data.journal().is_empty());
     harness.stop().await;
-    assert!(pilot.store.stop().await.reopen().journal().is_empty());
+    assert!(pilot.store.stop().await.reopen().await.journal().is_empty());
 }
 
 pub(super) async fn run(unreadable: bool) {
@@ -744,7 +774,7 @@ pub(super) async fn run(unreadable: bool) {
     drop(pilot.connector);
     pilot.tokens.stop().await;
     let files = pilot.store.stop().await;
-    let reopened = files.reopen();
+    let reopened = files.reopen().await;
     assert_eq!(
         reopened.commit(&intent.operation_id).as_ref(),
         Some(&commit)
@@ -794,7 +824,7 @@ async fn an_unrecorded_write_is_recovered_without_a_second_effect() {
     pilot.tokens.stop().await;
     let files = pilot.store.stop().await;
     pilot.recovery.unwrap().recover(world, before).await;
-    assert_eq!(files.reopen().journal(), commits);
+    assert_eq!(files.reopen().await.journal(), commits);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -849,7 +879,7 @@ async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
     gateway.settle(cleared.abandon());
     assert!(pilot.store.data.journal().is_empty());
     assert_eq!(world.replicas.appends_attempted(), 0);
-    assert!(pilot.store.stop().await.reopen().journal().is_empty());
+    assert!(pilot.store.stop().await.reopen().await.journal().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1026,7 +1056,7 @@ async fn run_write_pilot(scenario: WriteCase) {
         stop.send(()).unwrap();
         serving.await.unwrap();
         pilot.tokens.stop().await;
-        assert!(pilot.store.stop().await.reopen().journal().is_empty());
+        assert!(pilot.store.stop().await.reopen().await.journal().is_empty());
         if scenario != WriteCase::WalUnavailable {
             world.replicas.verify_recovery(2).await;
         }
@@ -1080,7 +1110,7 @@ async fn run_write_pilot(scenario: WriteCase) {
 
     // Reconcile the recovered transaction with the gateway's evidence.
     // The operator retracts the note only after this first restart.
-    let restored = files.reopen();
+    let restored = files.reopen().await;
     assert_eq!(restored.journal(), vec![commit.clone()]);
     assert_eq!(restored.read(&commit.record).await.unwrap(), before);
     restored.retract(&commit.record, commit.note.id).unwrap();
@@ -1088,7 +1118,7 @@ async fn run_write_pilot(scenario: WriteCase) {
 
     // A second restart must preserve both the retraction and the original
     // operation. The journal is still the authority for an uncertain reply.
-    let restored = files.reopen();
+    let restored = files.reopen().await;
     assert!(
         restored
             .read(&commit.record)

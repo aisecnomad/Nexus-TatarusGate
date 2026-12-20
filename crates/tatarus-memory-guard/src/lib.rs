@@ -17,8 +17,22 @@
 //! 3. **Taint-aware partitioning.** Curated entries (human-reviewed)
 //!    and scratchpad entries (agent-written) live in separate partitions.
 //!    A scratchpad entry never promotes itself to curated.
-//! 4. **Expiry and tombstones.** Every entry has a TTL. Erasure creates
-//!    a tombstone that persists until all replicas confirm deletion.
+//! 4. **Expiry and tombstones.** Scratchpad entries require a TTL. Erasure
+//!    creates a tombstone that persists until all replicas confirm deletion.
+//!
+//! # Migrating stored tombstones
+//!
+//! Every serialized [`Tombstone`] must include `tenant_id`, including those
+//! in [`ErasureRecord`]. For legacy records, recover the tenant from the
+//! original erasure request. Use an explicit `null` only for confirmed
+//! unscoped entries. If the scope is unknown, keep affected reads blocked
+//! until the record can be reconciled. Apply the same migration on restore.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 mod entry;
 mod guard;
@@ -28,8 +42,8 @@ mod tombstone;
 
 pub use entry::{MemoryEntry, MemoryEntryError, Provenance};
 pub use guard::{
-    DEFAULT_SCRATCHPAD_TTL_MS, MIN_TTL_MS, ReadContext, ReadDeny, ReadVerdict, WriteContext,
-    WriteDeny, WriteVerdict, check_read, check_write,
+    DEFAULT_SCRATCHPAD_TTL_MS, MAX_SCRATCHPAD_TTL_MS, MIN_TTL_MS, ReadContext, ReadDeny,
+    ReadVerdict, WriteContext, WriteDeny, WriteVerdict, check_read, check_write,
 };
 pub use partition::{CURATED_POLICY, Partition, PartitionPolicy, SCRATCHPAD_POLICY};
 pub use scope::{MemoryScope, ReadGrant, check_read_access};

@@ -10,8 +10,10 @@
 /Cargo.lock        @aisecnomad
 /deny.toml         @aisecnomad
 /.gitleaks.toml    @aisecnomad
-/tools/ci/         @aisecnomad
-/tools/traceability/ @aisecnomad
+/rust-toolchain.toml @aisecnomad
+/osv-scanner.toml  @aisecnomad
+/clippy.toml       @aisecnomad
+/tools/            @aisecnomad
 /docs/traceability/ @aisecnomad
 /docs/release-contract.md @aisecnomad
 /deploy/           @aisecnomad
@@ -27,3 +29,5 @@
 /reference/        @aisecnomad
 /contracts/        @aisecnomad
 /tests/            @aisecnomad
+/packaging/        @aisecnomad
+/examples/         @aisecnomad

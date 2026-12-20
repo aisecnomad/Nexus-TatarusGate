@@ -1,0 +1,851 @@
+{
+  "schema": "tatarus.trusted-computing-base.v1",
+  "generated_by": "tools/ci/crate_status.py --write",
+  "note": "Workspace crates only. A crate is in a binary when the binary's package depends on it through [dependencies] or [build-dependencies], optional ones included. Third-party crates are in the SBOM, not here.",
+  "binaries": {
+    "tatarus-approval-verifier": [
+      "tatarus-approval",
+      "tatarus-approval-verifier",
+      "tatarus-canon",
+      "tatarus-core",
+      "tatarus-crypto",
+      "tatarus-net",
+      "tatarus-policy",
+      "tatarus-registry",
+      "tatarus-trust",
+      "tatarus-wal"
+    ],
+    "tatarus-connector": [
+      "tatarus-approval",
+      "tatarus-behaviour-detector",
+      "tatarus-canon",
+      "tatarus-connector",
+      "tatarus-core",
+      "tatarus-crypto",
+      "tatarus-edge-auth",
+      "tatarus-engine",
+      "tatarus-exchange-proof",
+      "tatarus-federation",
+      "tatarus-idp-events",
+      "tatarus-idp-session",
+      "tatarus-inspection",
+      "tatarus-mcp",
+      "tatarus-net",
+      "tatarus-pep",
+      "tatarus-policy",
+      "tatarus-registry",
+      "tatarus-revocation",
+      "tatarus-schema",
+      "tatarus-state-store",
+      "tatarus-token",
+      "tatarus-token-api",
+      "tatarus-token-service",
+      "tatarus-trust",
+      "tatarus-wal"
+    ],
+    "tatarus-devproxy": [
+      "tatarus-advisor-opa",
+      "tatarus-approval",
+      "tatarus-audit-ledger",
+      "tatarus-behaviour-detector",
+      "tatarus-canon",
+      "tatarus-core",
+      "tatarus-crypto",
+      "tatarus-dispatch-record",
+      "tatarus-edge-auth",
+      "tatarus-engine",
+      "tatarus-envoy",
+      "tatarus-exchange-proof",
+      "tatarus-extproc",
+      "tatarus-extproc-server",
+      "tatarus-federation",
+      "tatarus-idp-events",
+      "tatarus-idp-session",
+      "tatarus-inspection",
+      "tatarus-keymanager-pkcs11",
+      "tatarus-mcp",
+      "tatarus-net",
+      "tatarus-node-state",
+      "tatarus-pap",
+      "tatarus-pep",
+      "tatarus-policy",
+      "tatarus-postgres-replay",
+      "tatarus-receipt-spool",
+      "tatarus-registry",
+      "tatarus-relationship",
+      "tatarus-relationship-openfga",
+      "tatarus-revocation",
+      "tatarus-revocation-api",
+      "tatarus-revocation-state",
+      "tatarus-schema",
+      "tatarus-state-store",
+      "tatarus-token",
+      "tatarus-token-api",
+      "tatarus-token-service",
+      "tatarus-tokend",
+      "tatarus-trace",
+      "tatarus-trust",
+      "tatarus-vault",
+      "tatarus-vault-hashicorp",
+      "tatarus-wal"
+    ],
+    "tatarus-engined": [
+      "tatarus-approval",
+      "tatarus-behaviour-detector",
+      "tatarus-canon",
+      "tatarus-core",
+      "tatarus-crypto",
+      "tatarus-engine",
+      "tatarus-engined",
+      "tatarus-inspection",
+      "tatarus-mcp",
+      "tatarus-net",
+      "tatarus-pep",
+      "tatarus-policy",
+      "tatarus-registry",
+      "tatarus-revocation",
+      "tatarus-schema",
+      "tatarus-trust",
+      "tatarus-wal"
+    ],
+    "tatarus-extproc-server": [
+      "tatarus-advisor-opa",
+      "tatarus-approval",
+      "tatarus-audit-ledger",
+      "tatarus-behaviour-detector",
+      "tatarus-canon",
+      "tatarus-core",
+      "tatarus-crypto",
+      "tatarus-dispatch-record",
+      "tatarus-edge-auth",
+      "tatarus-engine",
+      "tatarus-envoy",
+      "tatarus-exchange-proof",
+      "tatarus-extproc",
+      "tatarus-extproc-server",
+      "tatarus-federation",
+      "tatarus-idp-events",
+      "tatarus-idp-session",
+      "tatarus-inspection",
+      "tatarus-keymanager-pkcs11",
+      "tatarus-mcp",
+      "tatarus-net",
+      "tatarus-node-state",
+      "tatarus-pap",
+      "tatarus-pep",
+      "tatarus-policy",
+      "tatarus-postgres-replay",
+      "tatarus-receipt-spool",
+      "tatarus-registry",
+      "tatarus-relationship",
+      "tatarus-relationship-openfga",
+      "tatarus-revocation",
+      "tatarus-revocation-api",
+      "tatarus-revocation-state",
+      "tatarus-schema",
+      "tatarus-state-store",
+      "tatarus-token",
+      "tatarus-token-api",
+      "tatarus-token-service",
+      "tatarus-tokend",
+      "tatarus-trace",
+      "tatarus-trust",
+      "tatarus-vault",
+      "tatarus-vault-hashicorp",
+      "tatarus-wal"
+    ],
+    "tatarus-hook": [
+      "tatarus-canon",
+      "tatarus-core",
+      "tatarus-crypto",
+      "tatarus-middleware"
+    ],
+    "tatarus-inspectd": [
+      "tatarus-canon",
+      "tatarus-core",
+      "tatarus-crypto",
+      "tatarus-inference",
+      "tatarus-inspectd",
+      "tatarus-inspection",
+      "tatarus-net"
+    ],
+    "tatarus-sidecar": [
+      "tatarus-core",
+      "tatarus-crypto",
+      "tatarus-net",
+      "tatarus-sidecar"
+    ],
+    "tatarus-tokend": [
+      "tatarus-approval",
+      "tatarus-canon",
+      "tatarus-core",
+      "tatarus-crypto",
+      "tatarus-edge-auth",
+      "tatarus-exchange-proof",
+      "tatarus-federation",
+      "tatarus-idp-events",
+      "tatarus-idp-session",
+      "tatarus-inspection",
+      "tatarus-keymanager-pkcs11",
+      "tatarus-mcp",
+      "tatarus-net",
+      "tatarus-policy",
+      "tatarus-postgres-replay",
+      "tatarus-registry",
+      "tatarus-revocation",
+      "tatarus-revocation-api",
+      "tatarus-revocation-state",
+      "tatarus-state-store",
+      "tatarus-token",
+      "tatarus-token-api",
+      "tatarus-token-service",
+      "tatarus-tokend",
+      "tatarus-trust",
+      "tatarus-wal"
+    ],
+    "tatarus-wald": [
+      "tatarus-canon",
+      "tatarus-core",
+      "tatarus-crypto",
+      "tatarus-net",
+      "tatarus-revocation",
+      "tatarus-revocation-state",
+      "tatarus-trust",
+      "tatarus-wal",
+      "tatarus-wald"
+    ],
+    "tatarusctl": [
+      "tatarus-audit-ledger",
+      "tatarus-canon",
+      "tatarus-core",
+      "tatarus-crypto",
+      "tatarus-idp-events",
+      "tatarus-net",
+      "tatarus-pap",
+      "tatarus-policy",
+      "tatarus-registry",
+      "tatarus-revocation",
+      "tatarus-revocation-api",
+      "tatarus-revocation-state",
+      "tatarus-trust",
+      "tatarus-wal",
+      "tatarusctl"
+    ]
+  },
+  "crates": {
+    "tatarus-advisor-opa": {
+      "path": "crates/tatarus-advisor-opa",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-agentbom": {
+      "path": "crates/tatarus-agentbom",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-approval": {
+      "path": "crates/tatarus-approval",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-approval-verifier",
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
+      ]
+    },
+    "tatarus-approval-drill": {
+      "path": "crates/tatarus-approval-drill",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-approval-verifier": {
+      "path": "crates/tatarus-approval-verifier",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-approval-verifier"
+      ]
+    },
+    "tatarus-audit-ledger": {
+      "path": "crates/tatarus-audit-ledger",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarusctl"
+      ]
+    },
+    "tatarus-behaviour-detector": {
+      "path": "crates/tatarus-behaviour-detector",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-canon": {
+      "path": "crates/tatarus-canon",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-approval-verifier",
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server",
+        "tatarus-hook",
+        "tatarus-inspectd",
+        "tatarus-tokend",
+        "tatarus-wald",
+        "tatarusctl"
+      ]
+    },
+    "tatarus-connector": {
+      "path": "crates/tatarus-connector",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector"
+      ]
+    },
+    "tatarus-core": {
+      "path": "crates/tatarus-core",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-approval-verifier",
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server",
+        "tatarus-hook",
+        "tatarus-inspectd",
+        "tatarus-sidecar",
+        "tatarus-tokend",
+        "tatarus-wald",
+        "tatarusctl"
+      ]
+    },
+    "tatarus-crypto": {
+      "path": "crates/tatarus-crypto",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-approval-verifier",
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server",
+        "tatarus-hook",
+        "tatarus-inspectd",
+        "tatarus-sidecar",
+        "tatarus-tokend",
+        "tatarus-wald",
+        "tatarusctl"
+      ]
+    },
+    "tatarus-dataplane-diff": {
+      "path": "crates/tatarus-dataplane-diff",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-devpki": {
+      "path": "crates/tatarus-devpki",
+      "tier": "test-support",
+      "linked_by": []
+    },
+    "tatarus-discovery": {
+      "path": "crates/tatarus-discovery",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-dispatch-record": {
+      "path": "crates/tatarus-dispatch-record",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-edge-auth": {
+      "path": "crates/tatarus-edge-auth",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
+      ]
+    },
+    "tatarus-egress": {
+      "path": "crates/tatarus-egress",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-engine": {
+      "path": "crates/tatarus-engine",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-engined": {
+      "path": "crates/tatarus-engined",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-engined"
+      ]
+    },
+    "tatarus-envoy": {
+      "path": "crates/tatarus-envoy",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-envoy-grpc": {
+      "path": "crates/tatarus-envoy-grpc",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-exchange-proof": {
+      "path": "crates/tatarus-exchange-proof",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
+      ]
+    },
+    "tatarus-extproc": {
+      "path": "crates/tatarus-extproc",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-extproc-server": {
+      "path": "crates/tatarus-extproc-server",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-federation": {
+      "path": "crates/tatarus-federation",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
+      ]
+    },
+    "tatarus-governance": {
+      "path": "crates/tatarus-governance",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-hook-daemon": {
+      "path": "crates/tatarus-hook-daemon",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-idp-events": {
+      "path": "crates/tatarus-idp-events",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend",
+        "tatarusctl"
+      ]
+    },
+    "tatarus-idp-session": {
+      "path": "crates/tatarus-idp-session",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
+      ]
+    },
+    "tatarus-inference": {
+      "path": "crates/tatarus-inference",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-inspectd"
+      ]
+    },
+    "tatarus-inspectd": {
+      "path": "crates/tatarus-inspectd",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-inspectd"
+      ]
+    },
+    "tatarus-inspection": {
+      "path": "crates/tatarus-inspection",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server",
+        "tatarus-inspectd",
+        "tatarus-tokend"
+      ]
+    },
+    "tatarus-keymanager-pkcs11": {
+      "path": "crates/tatarus-keymanager-pkcs11",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
+      ]
+    },
+    "tatarus-legal-hold": {
+      "path": "crates/tatarus-legal-hold",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-mcp": {
+      "path": "crates/tatarus-mcp",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
+      ]
+    },
+    "tatarus-memory": {
+      "path": "crates/tatarus-memory",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-memory-guard": {
+      "path": "crates/tatarus-memory-guard",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-middleware": {
+      "path": "crates/tatarus-middleware",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-hook"
+      ]
+    },
+    "tatarus-middleware-adapter": {
+      "path": "crates/tatarus-middleware-adapter",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-net": {
+      "path": "crates/tatarus-net",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-approval-verifier",
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server",
+        "tatarus-inspectd",
+        "tatarus-sidecar",
+        "tatarus-tokend",
+        "tatarus-wald",
+        "tatarusctl"
+      ]
+    },
+    "tatarus-node-state": {
+      "path": "crates/tatarus-node-state",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-pap": {
+      "path": "crates/tatarus-pap",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarusctl"
+      ]
+    },
+    "tatarus-pep": {
+      "path": "crates/tatarus-pep",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-policy": {
+      "path": "crates/tatarus-policy",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-approval-verifier",
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server",
+        "tatarus-tokend",
+        "tatarusctl"
+      ]
+    },
+    "tatarus-postgres-replay": {
+      "path": "crates/tatarus-postgres-replay",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
+      ]
+    },
+    "tatarus-receipt-spool": {
+      "path": "crates/tatarus-receipt-spool",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-registry": {
+      "path": "crates/tatarus-registry",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-approval-verifier",
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server",
+        "tatarus-tokend",
+        "tatarusctl"
+      ]
+    },
+    "tatarus-relationship": {
+      "path": "crates/tatarus-relationship",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-relationship-openfga": {
+      "path": "crates/tatarus-relationship-openfga",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-revocation": {
+      "path": "crates/tatarus-revocation",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server",
+        "tatarus-tokend",
+        "tatarus-wald",
+        "tatarusctl"
+      ]
+    },
+    "tatarus-revocation-api": {
+      "path": "crates/tatarus-revocation-api",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend",
+        "tatarusctl"
+      ]
+    },
+    "tatarus-revocation-global": {
+      "path": "crates/tatarus-revocation-global",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-revocation-state": {
+      "path": "crates/tatarus-revocation-state",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend",
+        "tatarus-wald",
+        "tatarusctl"
+      ]
+    },
+    "tatarus-sandbox-model": {
+      "path": "crates/tatarus-sandbox-model",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-schema": {
+      "path": "crates/tatarus-schema",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-sdk": {
+      "path": "crates/tatarus-sdk",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-shim": {
+      "path": "crates/tatarus-shim",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarus-sidecar": {
+      "path": "crates/tatarus-sidecar",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-sidecar"
+      ]
+    },
+    "tatarus-state-store": {
+      "path": "crates/tatarus-state-store",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
+      ]
+    },
+    "tatarus-token": {
+      "path": "crates/tatarus-token",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
+      ]
+    },
+    "tatarus-token-api": {
+      "path": "crates/tatarus-token-api",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
+      ]
+    },
+    "tatarus-token-service": {
+      "path": "crates/tatarus-token-service",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
+      ]
+    },
+    "tatarus-tokend": {
+      "path": "crates/tatarus-tokend",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
+      ]
+    },
+    "tatarus-trace": {
+      "path": "crates/tatarus-trace",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-trust": {
+      "path": "crates/tatarus-trust",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-approval-verifier",
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server",
+        "tatarus-tokend",
+        "tatarus-wald",
+        "tatarusctl"
+      ]
+    },
+    "tatarus-vault": {
+      "path": "crates/tatarus-vault",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-vault-hashicorp": {
+      "path": "crates/tatarus-vault-hashicorp",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server"
+      ]
+    },
+    "tatarus-wal": {
+      "path": "crates/tatarus-wal",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-approval-verifier",
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-engined",
+        "tatarus-extproc-server",
+        "tatarus-tokend",
+        "tatarus-wald",
+        "tatarusctl"
+      ]
+    },
+    "tatarus-wald": {
+      "path": "crates/tatarus-wald",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-wald"
+      ]
+    },
+    "tatarus-watch-store": {
+      "path": "crates/tatarus-watch-store",
+      "tier": "experimental",
+      "linked_by": []
+    },
+    "tatarusctl": {
+      "path": "crates/tatarusctl",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarusctl"
+      ]
+    }
+  }
+}

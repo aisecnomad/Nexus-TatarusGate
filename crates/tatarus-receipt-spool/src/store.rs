@@ -1,9 +1,9 @@
 //! The spool's directory and segment files: opening, recovery after a crash,
 //! appending and reading frames.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use tatarus_audit_ledger::merkle::hash_leaf;
@@ -69,7 +69,16 @@ impl Directory {
                 });
             }
         }
-        let lock = File::open(path).map_err(io_error("opening the spool directory"))?;
+        let lock = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|source| io_error("opening the spool directory")(source.into()))?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => return Err(SpoolError::InUse),
@@ -93,11 +102,19 @@ impl Directory {
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
+    let dir = File::from(rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?);
+    dir.sync_all()
 }
 
-/// Checks that `path` is a plain directory or file, not a link, that only its
-/// owner can use.
+/// Checks that `path` is a plain directory or file, not a link, owned by the
+/// current effective user, that only its owner can use.
 fn check_plain(path: &Path, directory: bool) -> Result<(), SpoolError> {
     let metadata =
         fs::symlink_metadata(path).map_err(io_error("inspecting an entry of the spool"))?;
@@ -108,6 +125,9 @@ fn check_plain(path: &Path, directory: bool) -> Result<(), SpoolError> {
     };
     if !kind {
         return Err(SpoolError::NotPlain);
+    }
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(SpoolError::InsecurePermissions);
     }
     if metadata.mode() & OTHERS_MASK != 0 {
         return Err(SpoolError::InsecurePermissions);
@@ -213,10 +233,19 @@ pub(crate) fn recover(
                 cut,
             } => {
                 if cut > 0 && repair {
-                    let file = OpenOptions::new()
-                        .write(true)
-                        .open(&path)
-                        .map_err(io_error("opening a segment to cut its tail"))?;
+                    let file = rustix::fs::open(
+                        &path,
+                        rustix::fs::OFlags::WRONLY
+                            | rustix::fs::OFlags::NOFOLLOW
+                            | rustix::fs::OFlags::NONBLOCK
+                            | rustix::fs::OFlags::CLOEXEC,
+                        rustix::fs::Mode::empty(),
+                    )
+                    .map(File::from)
+                    .map_err(|source| {
+                        io_error("opening a segment to cut its tail")(source.into())
+                    })?;
+                    require_private_file(&file)?;
                     file.set_len(segment.len)
                         .map_err(io_error("cutting a partly written frame"))?;
                     file.sync_all()
@@ -276,8 +305,27 @@ enum Scanned {
     NoHeader,
 }
 
+/// What every open of an existing segment must establish about the file it
+/// got, on the descriptor and not on the path: it is a plain file with no
+/// other name, owned by this process's user, and closed to group and others.
+/// `O_NOFOLLOW` only stops a link at the last component; a hard link, a
+/// device or a file another user can write passes it. Checking the open file
+/// leaves no gap between the check and the use.
+fn require_private_file(file: &File) -> Result<fs::Metadata, SpoolError> {
+    let metadata = file.metadata().map_err(io_error("inspecting a segment"))?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(SpoolError::NotPlain);
+    }
+    if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & OTHERS_MASK != 0 {
+        return Err(SpoolError::InsecurePermissions);
+    }
+    Ok(metadata)
+}
+
 /// Reads one segment and replays its entries over `before`, the chain at the
-/// end of the segment before it.
+/// end of the segment before it. The writer rotates *between batches*, so a
+/// valid segment can exceed the rotation threshold by many frames. Bound
+/// memory by one frame and verify every entry before advancing.
 ///
 /// Only the end of the last segment may be cut, and only what a crash can
 /// leave there: a frame that runs past the end of the file, or a frame that
@@ -292,43 +340,61 @@ fn scan_segment(
     before: Option<&ChainState>,
     is_last: bool,
 ) -> Result<Scanned, SpoolError> {
-    let mut file = File::open(path).map_err(io_error("opening a segment"))?;
-    let metadata = file.metadata().map_err(io_error("inspecting a segment"))?;
-    if !metadata.is_file() || metadata.nlink() != 1 {
-        return Err(SpoolError::NotPlain);
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(io_error("reading a segment"))?;
-
-    let damaged = |offset: usize| SpoolError::Damaged {
+    let file = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|source| io_error("opening a segment")(source.into()))?;
+    let total = require_private_file(&file)?.len();
+    let damaged = |offset| SpoolError::Damaged {
         first_index,
-        offset: u64::try_from(offset).unwrap_or(u64::MAX),
+        offset,
     };
-    let only_zeros_from = |from: usize| {
-        bytes
-            .get(from..)
-            .is_none_or(|rest| rest.iter().all(|b| *b == 0))
-    };
-    let mut offset = 0usize;
+    let frame_bytes = u64::try_from(LENGTH_PREFIX + MAX_SEALED_BYTES).map_err(|_| damaged(0))?;
+    // No segment can contain more frames than the key can seal. Cap reads
+    // at the size observed on the descriptor, including after a short read.
+    let max_bytes = crate::MAX_ENTRIES_PER_KEY.saturating_mul(frame_bytes);
+    if total > max_bytes {
+        return Err(damaged(max_bytes));
+    }
+    let mut reader = BufReader::new((&file).take(total));
+    let mut frame = Vec::new();
+    let mut offset = 0u64;
     let mut index = first_index;
     let mut state: Option<(KeyId, ChainState)> = None;
-    while offset < bytes.len() {
-        let rest = bytes.get(offset..).unwrap_or_default();
-        let (frame, frame_end) = match split_frame(rest) {
-            Split::Whole(frame) => {
-                let end = offset
-                    .checked_add(LENGTH_PREFIX)
-                    .and_then(|o| o.checked_add(frame.len()))
-                    .ok_or_else(|| damaged(offset))?;
-                (frame, end)
-            }
+    while offset < total {
+        if index > crate::MAX_ENTRIES_PER_KEY {
+            return Err(damaged(offset));
+        }
+        let frame_end = match read_frame(&mut reader, total.saturating_sub(offset), &mut frame)
+            .map_err(io_error("reading a segment"))?
+        {
+            Split::Whole(len) => offset.checked_add(len).ok_or_else(|| damaged(offset))?,
             Split::Incomplete if is_last => break,
             Split::Incomplete | Split::TooLong => return Err(damaged(offset)),
         };
-        let entry = match open_frame(key, stream, first_index, index, frame) {
+        let entry = match open_frame(key, stream, first_index, index, &frame) {
             Ok(entry) => entry,
-            Err(FrameError::Damaged) if is_last && only_zeros_from(frame_end) => break,
+            Err(FrameError::Damaged) if is_last => {
+                // Never scan an arbitrarily large unauthenticated zero tail.
+                let limit = offset
+                    .saturating_add(crate::MAX_SEGMENT_BYTES)
+                    .saturating_add(frame_bytes);
+                if total > limit {
+                    return Err(damaged(limit));
+                }
+                if only_zeros(&mut reader, total.saturating_sub(frame_end))
+                    .map_err(io_error("checking a segment tail"))?
+                {
+                    break;
+                }
+                return Err(damaged(offset));
+            }
             Err(FrameError::Damaged | FrameError::Encode | FrameError::Seal(_)) => {
                 return Err(damaged(offset));
             }
@@ -351,8 +417,9 @@ fn scan_segment(
         index = index.checked_add(1).ok_or_else(|| damaged(offset))?;
     }
 
-    let total = u64::try_from(bytes.len()).map_err(|_| damaged(0))?;
-    let len = u64::try_from(offset).map_err(|_| damaged(offset))?;
+    if require_private_file(&file)?.len() != total {
+        return Err(damaged(offset));
+    }
     let Some((signer, chain)) = state else {
         return if is_last {
             Ok(Scanned::NoHeader)
@@ -365,40 +432,64 @@ fn scan_segment(
             first_index,
             signer,
             path: path.to_path_buf(),
-            len,
+            len: offset,
             last_index: index.checked_sub(1).ok_or_else(|| damaged(offset))?,
             end_receipts: chain.receipts(),
             end_checkpoints: chain.checkpoints(),
         },
         chain: Box::new(chain),
-        cut: total.saturating_sub(len),
+        cut: total.saturating_sub(offset),
     })
 }
 
 /// How the bytes at the start of a frame read.
-enum Split<'a> {
-    /// The whole frame: its sealed bytes.
-    Whole(&'a [u8]),
+enum Split {
+    /// The full size including the length prefix.
+    Whole(u64),
     /// The length, or the bytes it announces, run past the end.
     Incomplete,
     /// The length is over the limit. The writer never writes one.
     TooLong,
 }
 
-/// Splits the frame at the start of `bytes`.
-fn split_frame(bytes: &[u8]) -> Split<'_> {
-    let Some((prefix, rest)) = bytes.split_at_checked(LENGTH_PREFIX) else {
-        return Split::Incomplete;
-    };
-    let mut length = [0u8; LENGTH_PREFIX];
-    length.copy_from_slice(prefix);
-    let Ok(length) = usize::try_from(u32::from_be_bytes(length)) else {
-        return Split::TooLong;
-    };
-    if length > MAX_SEALED_BYTES {
-        return Split::TooLong;
+/// Only a frame cut short in the original file can be a crash tail. An
+/// unexpected EOF during the scan is an I/O error, never a reason to repair.
+fn read_frame(reader: &mut impl Read, remaining: u64, frame: &mut Vec<u8>) -> io::Result<Split> {
+    if remaining < LENGTH_PREFIX_BYTES {
+        return Ok(Split::Incomplete);
     }
-    rest.get(..length).map_or(Split::Incomplete, Split::Whole)
+    let mut prefix = [0u8; LENGTH_PREFIX];
+    reader.read_exact(&mut prefix)?;
+    let length = u32::from_be_bytes(prefix);
+    let Ok(size) = usize::try_from(length) else {
+        return Ok(Split::TooLong);
+    };
+    if size > MAX_SEALED_BYTES {
+        return Ok(Split::TooLong);
+    }
+    let len = LENGTH_PREFIX_BYTES.saturating_add(u64::from(length));
+    if len > remaining {
+        return Ok(Split::Incomplete);
+    }
+    frame.resize(size, 0);
+    reader.read_exact(frame)?;
+    Ok(Split::Whole(len))
+}
+
+fn only_zeros(reader: &mut impl BufRead, mut remaining: u64) -> io::Result<bool> {
+    while remaining > 0 {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if bytes.iter().any(|byte| *byte != 0) {
+            return Ok(false);
+        }
+        let len = bytes.len();
+        remaining = remaining.saturating_sub(u64::try_from(len).unwrap_or(u64::MAX));
+        reader.consume(len);
+    }
+    Ok(true)
 }
 
 /// The chain a header starts, if the header belongs here.
@@ -499,6 +590,9 @@ pub(crate) fn create_segment(
     first_index: u64,
     chain: &ChainState,
 ) -> Result<(File, Segment), SpoolError> {
+    if first_index > crate::MAX_ENTRIES_PER_KEY {
+        return Err(SpoolError::Key);
+    }
     let header = Entry::Segment(SegmentHeader {
         format: SEGMENT_FORMAT.to_owned(),
         stream: stream.clone(),
@@ -509,12 +603,20 @@ pub(crate) fn create_segment(
     let frame =
         seal_frame(key, stream, first_index, first_index, &header).map_err(|_| SpoolError::Key)?;
     let path = dir.path.join(segment_name(first_index));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .append(true)
-        .mode(FILE_MODE)
-        .open(&path)
-        .map_err(io_error("creating a segment"))?;
+    let mut file = File::from(
+        rustix::fs::open(
+            &path,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::APPEND
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from_raw_mode(FILE_MODE),
+        )
+        .map_err(|source| io_error("creating a segment")(source.into()))?,
+    );
     file.write_all(&frame)
         .map_err(io_error("writing a segment header"))?;
     file.sync_data()
@@ -562,10 +664,19 @@ pub(crate) fn compact(
 
 /// Opens the last segment to append to it.
 pub(crate) fn reopen_for_append(segment: &Segment) -> Result<File, SpoolError> {
-    OpenOptions::new()
-        .append(true)
-        .open(&segment.path)
-        .map_err(io_error("opening the last segment"))
+    let file = rustix::fs::open(
+        &segment.path,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::APPEND
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|source| io_error("opening the last segment")(source.into()))?;
+    require_private_file(&file)?;
+    Ok(file)
 }
 
 /// Removes a segment the ledger holds, and makes the removal durable before
@@ -589,7 +700,17 @@ pub(crate) struct SegmentReader {
 impl SegmentReader {
     /// A reader at the start of `segment`.
     pub(crate) fn open(segment: &Segment) -> Result<Self, SpoolError> {
-        let file = File::open(&segment.path).map_err(io_error("opening a segment to read"))?;
+        let file = rustix::fs::open(
+            &segment.path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|source| io_error("opening a segment to read")(source.into()))?;
+        require_private_file(&file)?;
         Ok(Self {
             file,
             first_index: segment.first_index,
@@ -655,5 +776,184 @@ impl SegmentReader {
         self.offset = frame_end;
         self.next_index = next_index;
         Ok(Some((index, entry)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::{Segment, SegmentReader, reopen_for_append, require_private_file};
+    use crate::SpoolError;
+    use tatarus_core::KeyId;
+
+    fn segment_at(path: &std::path::Path) -> Segment {
+        Segment {
+            first_index: 1,
+            signer: KeyId::parse("audit-key-1").unwrap(),
+            path: path.to_path_buf(),
+            len: 0,
+            last_index: 1,
+            end_receipts: 0,
+            end_checkpoints: 0,
+        }
+    }
+
+    fn private_file(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    /// Every open of an existing segment holds the file to what `scan_segment`
+    /// demands, because the file can change between the scan and the open.
+    #[test]
+    fn each_open_of_a_segment_checks_the_file_it_got() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private_file(dir.path(), "segment");
+        let segment = segment_at(&path);
+        assert!(reopen_for_append(&segment).is_ok());
+        assert!(SegmentReader::open(&segment).is_ok());
+
+        // A second name for the same inode is another way in to the file.
+        let alias = dir.path().join("alias");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(matches!(
+            reopen_for_append(&segment),
+            Err(SpoolError::NotPlain)
+        ));
+        assert!(matches!(
+            SegmentReader::open(&segment),
+            Err(SpoolError::NotPlain)
+        ));
+        std::fs::remove_file(&alias).unwrap();
+        assert!(reopen_for_append(&segment).is_ok());
+
+        // Group and other access are refused whatever the owner.
+        for mode in [0o640, 0o604, 0o660, 0o666, 0o644] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(
+                    reopen_for_append(&segment),
+                    Err(SpoolError::InsecurePermissions)
+                ),
+                "{mode:o}"
+            );
+            assert!(
+                matches!(
+                    SegmentReader::open(&segment),
+                    Err(SpoolError::InsecurePermissions)
+                ),
+                "{mode:o}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_directory_is_not_a_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::open(dir.path()).unwrap();
+        assert!(matches!(
+            require_private_file(&file),
+            Err(SpoolError::NotPlain)
+        ));
+    }
+
+    #[test]
+    fn recovery_distinguishes_a_crash_tail_from_a_short_read_and_bounds_allocation() {
+        use super::{MAX_SEALED_BYTES, Split, only_zeros, read_frame};
+        use std::io::{BufReader, ErrorKind};
+
+        let mut frame = Vec::new();
+        let large = u32::try_from(MAX_SEALED_BYTES + 1).unwrap().to_be_bytes();
+        assert!(matches!(
+            read_frame(&mut &large[..], u64::MAX, &mut frame).unwrap(),
+            Split::TooLong
+        ));
+        assert_eq!(frame.capacity(), 0);
+        let prefix = 3u32.to_be_bytes();
+        assert!(matches!(
+            read_frame(&mut &prefix[..], 4, &mut frame).unwrap(),
+            Split::Incomplete
+        ));
+        // All seven bytes were present when recovery started. Losing the
+        // payload mid-scan must never grant permission to truncate.
+        assert!(matches!(
+            read_frame(&mut &prefix[..], 7, &mut frame),
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof
+        ));
+        assert!(matches!(
+            only_zeros(&mut &[0; 3][..], 4),
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof
+        ));
+        let mut tail = BufReader::with_capacity(2, &[0, 0, 0, 0, 1][..]);
+        assert!(!only_zeros(&mut tail, 5).unwrap());
+        let mut tail = BufReader::with_capacity(2, &[0; 5][..]);
+        assert!(only_zeros(&mut tail, 5).unwrap());
+    }
+
+    #[test]
+    fn scan_segment_rejects_oversized_segment_symlink_and_fifo() {
+        use std::os::unix::fs::symlink;
+        use tatarus_audit_ledger::NodeInstanceId;
+        use tatarus_core::{PodUid, SpiffeId};
+        use tatarus_crypto::Secret;
+        use tatarus_crypto::aead::SealingKey;
+
+        use super::{LENGTH_PREFIX, MAX_SEALED_BYTES, check_plain, scan_segment};
+
+        let stream = NodeInstanceId::new(
+            SpiffeId::parse("spiffe://trust.example/ns/sys/sa/spool").unwrap(),
+            Some(PodUid::parse("pod-00000000-0000-4000-8000-000000000001").unwrap()),
+        );
+        let key = SealingKey::new(&Secret::new(&[0x42; 32])).unwrap();
+        let frame_overhead = u64::try_from(LENGTH_PREFIX.saturating_add(MAX_SEALED_BYTES)).unwrap();
+        let max_bytes = crate::MAX_SEGMENT_BYTES.saturating_add(frame_overhead);
+
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = dir.path().join("oversized.spool");
+        {
+            let file = std::fs::File::create(&oversized).unwrap();
+            file.set_len(max_bytes + 1).unwrap();
+        }
+        std::fs::set_permissions(&oversized, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            scan_segment(&oversized, 1, &stream, &key, None, true),
+            Err(SpoolError::Damaged {
+                first_index: 1,
+                offset,
+            }) if offset == max_bytes
+        ));
+
+        let target = private_file(dir.path(), "real.spool");
+        let link = dir.path().join("link.spool");
+        symlink(&target, &link).unwrap();
+        assert!(matches!(
+            check_plain(&link, false),
+            Err(SpoolError::NotPlain)
+        ));
+        assert!(matches!(
+            scan_segment(&link, 1, &stream, &key, None, true),
+            Err(SpoolError::Io { .. })
+        ));
+
+        let fifo = dir.path().join("fifo.spool");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            check_plain(&fifo, false),
+            Err(SpoolError::NotPlain)
+        ));
+        assert!(matches!(
+            scan_segment(&fifo, 1, &stream, &key, None, true),
+            Err(SpoolError::NotPlain)
+        ));
     }
 }

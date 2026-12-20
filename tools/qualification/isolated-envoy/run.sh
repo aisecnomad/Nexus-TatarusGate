@@ -145,7 +145,20 @@ staged_envoy="$qual/bin/envoy"
 install -m 0500 -o 0 -g 0 "$envoy_bin" "$staged_envoy"
 echo "${pinned}  ${staged_envoy}" | sha256sum --check --strict
 
-python3 - "$qual/deployment.json" "$qual/baseline.json" \
+# This fixture trusts the build and its outputs through staging. Root executes
+# the staged harness and the manifest records the digests of the staged files.
+# Later changes in the caller's Cargo target directory cannot affect those copies.
+staged_harness="$qual/bin/isolated_qualification"
+install -m 0500 -o 0 -g 0 "$bin" "$staged_harness"
+bin="$staged_harness"
+for name in tatarus-extproc-server tatarus-connector tatarus-tokend; do
+  install -m 0500 -o 0 -g 0 "$target/debug/$name" "$qual/bin/$name"
+done
+extproc_bin="$qual/bin/tatarus-extproc-server"
+connector_bin="$qual/bin/tatarus-connector"
+tokend_bin="$qual/bin/tatarus-tokend"
+
+python3 -I -B - "$qual/deployment.json" "$qual/baseline.json" \
   "$staged_envoy" "$extproc_bin" "$connector_bin" "$tokend_bin" "$bin" <<'PY'
 import hashlib, json, pathlib, sys
 deploy, baseline, envoy_bin, extproc_bin, connector_bin, tokend_bin, harness = sys.argv[1:]
@@ -179,7 +192,7 @@ path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 pathlib.Path(baseline).write_text(json.dumps(base, indent=2, sort_keys=True) + "\n")
 print(hashlib.sha256(path.read_bytes()).hexdigest())
 PY
-deployment_sha="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$qual/deployment.json")"
+deployment_sha="$(python3 -I -B -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$qual/deployment.json")"
 
 export TATARUS_ENVOY_BIN="$staged_envoy"
 export TATARUS_QUAL_DIR="$qual"

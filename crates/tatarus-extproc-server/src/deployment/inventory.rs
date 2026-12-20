@@ -11,6 +11,7 @@ use http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use http::{Request, StatusCode};
 use http_body_util::Full;
 use tatarus_canon::Value;
+use tatarus_core::ResourceUri;
 use tatarus_core::limits::size::MCP_RESPONSE_MAX;
 use tatarus_crypto::random::random_array;
 use tatarus_mcp::{JsonRpcResponse, RequestId, ResponseLimits, parse_response};
@@ -57,7 +58,7 @@ impl MtlsInventory {
             expected: ExpectedServer::Exact(backend.spiffe_id.clone()),
         };
         let nonce = u128::from_be_bytes(random_array().ok()?).to_string();
-        let request = list_request(&nonce)?;
+        let request = list_request(&nonce, &backend.resource)?;
         let response = self
             .client
             .send_until(&destination, request, deadline)
@@ -93,7 +94,17 @@ impl ToolInventory for MtlsInventory {
 
 const REVISION: &str = "2026-07-28";
 
-fn list_request(nonce: &str) -> Option<Request<Full<Bytes>>> {
+/// The `tools/list` probe for `resource`, posted to the path its calls take.
+///
+/// The processing server admits a call only when `:path` is byte for byte
+/// [`ResourceUri::path`] of the backend, so the probe is sent there too:
+/// a fixed path would list some other endpoint, or none, for any backend
+/// whose signed resource is not served at `/mcp`. [`ResourceUri`] admits one
+/// spelling of a path, with no query or fragment; the built request is still
+/// refused unless its URI is exactly that path, so nothing reaches the
+/// backend at a location the Registry did not sign.
+fn list_request(nonce: &str, resource: &ResourceUri) -> Option<Request<Full<Bytes>>> {
+    let path = resource.path();
     let body = serde_json::json!({
         "jsonrpc": "2.0", "id": nonce, "method": "tools/list",
         "params": {"_meta": {
@@ -101,13 +112,19 @@ fn list_request(nonce: &str) -> Option<Request<Full<Bytes>>> {
             "io.modelcontextprotocol/clientCapabilities": {}
         }}
     });
-    Request::post("/mcp")
+    let request = Request::post(path)
         .header(CONTENT_TYPE, "application/json")
         .header("accept", "application/json, text/event-stream")
         .header("mcp-protocol-version", REVISION)
         .header("mcp-method", "tools/list")
         .body(Full::new(Bytes::from(serde_json::to_vec(&body).ok()?)))
-        .ok()
+        .ok()?;
+    let uri = request.uri();
+    (uri.scheme().is_none()
+        && uri.authority().is_none()
+        && uri.query().is_none()
+        && uri.path() == path)
+        .then_some(request)
 }
 
 fn definitions(body: &[u8], nonce: &str) -> Option<Vec<Value>> {
@@ -157,5 +174,64 @@ mod tests {
             assert!(definitions(invalid.replace("$id", &id).as_bytes(), &id).is_none());
         }
         Ok(())
+    }
+
+    /// `CA-M9.3`: the probe goes to the path the processing server binds
+    /// calls to, whatever the backend's signed resource path is, and carries
+    /// no query, authority or delegated credential.
+    #[test]
+    fn the_probe_is_posted_to_the_signed_resource_path()
+    -> Result<(), tatarus_crypto::random::RandomError> {
+        for (resource, path) in [
+            ("https://records.internal/mcp", "/mcp"),
+            ("https://records.internal/v2/tools", "/v2/tools"),
+            (
+                "https://records.internal:8443/tenants/finance/mcp",
+                "/tenants/finance/mcp",
+            ),
+            ("https://records.internal", "/"),
+        ] {
+            let resource = ResourceUri::parse(resource).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(resource.path(), path);
+            let id = u128::from_be_bytes(random_array()?).to_string();
+            let request = list_request(&id, &resource)
+                .unwrap_or_else(|| panic!("probe for {resource} was not built"));
+            assert_eq!(request.method(), http::Method::POST);
+            assert_eq!(request.uri().path(), path);
+            assert_eq!(request.uri().to_string(), path);
+            assert!(request.uri().query().is_none());
+            assert!(request.uri().authority().is_none());
+            assert!(!request.headers().contains_key(http::header::AUTHORIZATION));
+            assert_eq!(
+                request
+                    .headers()
+                    .get("mcp-method")
+                    .map(http::HeaderValue::as_bytes),
+                Some(b"tools/list".as_slice())
+            );
+        }
+        Ok(())
+    }
+
+    /// The probe trusts [`ResourceUri`] for one spelling of the path. A
+    /// query, fragment, trailing slash, dot segment or percent-encoding,
+    /// which would let the probe and the call disagree on the endpoint,
+    /// cannot be a signed resource at all.
+    #[test]
+    fn a_resource_path_the_call_gate_would_refuse_is_not_a_resource() {
+        for spelling in [
+            "https://records.internal/mcp?probe=1",
+            "https://records.internal/mcp#tools",
+            "https://records.internal/mcp/",
+            "https://records.internal/v2/../mcp",
+            "https://records.internal/v2//mcp",
+            "https://records.internal/%6dcp",
+            "https://records.internal/mcp tools",
+        ] {
+            assert!(
+                ResourceUri::parse(spelling).is_err(),
+                "{spelling} must not be a signed resource"
+            );
+        }
     }
 }

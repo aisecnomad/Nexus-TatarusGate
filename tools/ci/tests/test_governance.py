@@ -287,7 +287,12 @@ class TheWorkflowAuditSeesEveryWorkflow(unittest.TestCase):
         self.assertTrue(runs[0].endswith(" .github"), runs[0])
 
     def test_no_workflow_cancels_main_runs_unconditionally(self):
-        for wf in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        workflows = sorted(
+            p
+            for pattern in ("*.yml", "*.yaml")
+            for p in (ROOT / ".github" / "workflows").glob(pattern)
+        )
+        for wf in workflows:
             with self.subTest(workflow=wf.name):
                 code = code_lines(wf.read_text(encoding="utf-8"))
                 self.assertNotIn("  cancel-in-progress: true", code)
@@ -410,6 +415,19 @@ RUST_GATES = [
     ],
     ["      - run: cargo fmt --all --check"],
     ["      - run: cargo clippy --workspace --all-targets --locked -- -D warnings"],
+    [
+        "      - name: SoftHSM for the PKCS#11 KeyManager tests",
+        "        run: |",
+        "          set -euo pipefail",
+        "          sudo apt-get update",
+        "          sudo apt-get install -y --no-install-recommends softhsm2",
+        '          tokendir="$RUNNER_TEMP/softhsm-tokens"',
+        '          mkdir -m 700 "$tokendir"',
+        '          conf="$RUNNER_TEMP/softhsm2.conf"',
+        """          printf 'directories.tokendir = %s\\nobjectstore.backend = file\\nlog.level = ERROR\\nslots.removable = false\\n' "$tokendir" > "$conf\"""",
+        '          echo "SOFTHSM2_CONF=$conf" >> "$GITHUB_ENV"',
+        '          echo "TATARUS_REQUIRE_SOFTHSM=1" >> "$GITHUB_ENV"',
+    ],
     ["      - run: cargo test --workspace --locked"],
     ["      - run: cargo build --workspace --locked"],
     [

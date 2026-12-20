@@ -341,6 +341,40 @@ fn failed_reload_never_advances_the_registry_version_guard() {
     );
 }
 
+#[tokio::test]
+async fn refused_registry_commit_never_publishes_a_staged_trust_state() {
+    use tatarus_extproc_server::deployment::{DeploymentError, WorkingKeyPolicy};
+
+    let world = World::new();
+    let v1 = world.registry_file_at(1);
+    let bundle = world.policy_bundle(&world.schema_of(&v1), 1);
+    let disk = Disk::new(&world, &world.signed_registry(&v1), &bundle);
+    let (inputs, _) = disk.open().unwrap();
+    let deployment = world.deployment(Some(600));
+
+    // A slower reload was staged before another reload committed v3.
+    disk.write_registry(&world.signed_registry(&world.registry_file_at(2)));
+    let supplied = inputs.reload_trust_staged(NOW).unwrap();
+    let retained = inputs.reload_trust_policy_staged(NOW).unwrap();
+    disk.write_registry(&world.signed_registry(&world.registry_file_at(3)));
+    let latest = inputs.reload_trust_staged(NOW).unwrap();
+    deployment
+        .replace_trust_persisted(latest, WorkingKeyPolicy::Supplied, &inputs)
+        .unwrap();
+    let active = deployment.trust();
+    assert_eq!(active.registry.version(), 3);
+    for (stale, policy) in [
+        (supplied, WorkingKeyPolicy::Supplied),
+        (retained, WorkingKeyPolicy::RetainVerified),
+    ] {
+        assert!(matches!(
+            deployment.replace_trust_persisted(stale, policy, &inputs),
+            Err(DeploymentError::RegistryCommit(_))
+        ));
+        assert!(Arc::ptr_eq(&active, &deployment.trust()));
+    }
+}
+
 // ---- Key files ------------------------------------------------------------------------
 
 fn write_mode(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> PathBuf {

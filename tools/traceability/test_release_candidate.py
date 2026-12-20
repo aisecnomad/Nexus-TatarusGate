@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import os
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -71,6 +72,8 @@ class Review(unittest.TestCase):
         ).stdout.strip()
 
     def sign(self, role, record, namespace, *, key=None):
+        if not (shutil.which("ssh-keygen") or os.environ.get("CI")):
+            self.skipTest("ssh-keygen is not installed (set CI=1 to fail instead of skipping)")
         if key is None:
             key = role
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key],
@@ -185,9 +188,30 @@ class Review(unittest.TestCase):
 
     def test_review_requires_the_policy_bound_signature_namespace(self):
         record = self.prepare()
-        self.assertEqual(json.loads(record)["schema"], "candidate-review-v2@tatarusgate")
-        self.sign("maintainer-2", record, "candidate-review-v1@tatarusgate")
-        with self.assertRaisesRegex(ValueError, "maintainer-2 signature"):
+        self.assertEqual(json.loads(record)["schema"], "candidate-review-v3@tatarusgate")
+        # The second signature reuses the key: ssh-keygen asks before replacing one.
+        for earlier, key in (("candidate-review-v1@tatarusgate", None),
+                             ("candidate-review-v2@tatarusgate", "maintainer-2")):
+            self.sign("maintainer-2", record, earlier, key=key)
+            with self.subTest(earlier=earlier), self.assertRaisesRegex(ValueError, "maintainer-2 signature"):
+                candidate.check(self.args)
+
+    def test_both_reviews_cover_the_accepted_cluster_inventory(self):
+        record = self.prepare()
+        index = self.root / "cluster"
+        self.assertEqual(json.loads(record)["cluster_sha256"], hashlib.sha256(index.read_bytes()).hexdigest())
+        self.sign("maintainer-2", record, candidate.REVIEW)
+        # The same accepted inventory, saved again with other whitespace, is another record.
+        index.write_text(json.dumps(read(index), indent=1))
+        with self.assertRaisesRegex(ValueError, "maintainer-1 signature"):
+            candidate.check(self.args)
+        nodes = read(self.root / "cluster.nodes")
+        for node in nodes["items"]:
+            node["status"]["nodeInfo"]["bootID"] = "one-kernel"
+        changed = read(index)
+        changed["nodes_sha256"] = write(self.root / "cluster.nodes", nodes)
+        write(index, changed)
+        with self.assertRaisesRegex(ValueError, "cluster inventory refused: 3 nodes share a running kernel"):
             candidate.check(self.args)
 
     def test_no_repeated_key_even_under_another_comment(self):

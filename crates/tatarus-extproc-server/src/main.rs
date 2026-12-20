@@ -76,7 +76,7 @@ use tatarus_dispatch_record::{DEFAULT_MAX_CALL_WINDOW, DispatchRecorder, Recorde
 use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
 use tatarus_extproc_server::deployment::{
     Deployment, DeploymentConfig, MtlsInventory, SecurityAdapters, TokenServiceExchange,
-    attach_gates,
+    WorkingKeyPolicy, attach_gates,
 };
 use tatarus_extproc_server::feed::{FeedEvent, follow};
 use tatarus_extproc_server::files::{
@@ -768,22 +768,29 @@ where
                         deployment.check_trust(&trust)?;
                         let version = trust.registry.version();
                         let next_roots = trust.roots.clone();
-                        match fetch_working_certificates(
-                            client,
-                            &trust.roots,
-                            &token_service,
-                            clock.as_ref(),
-                        )
-                        .await
-                        {
-                            Ok(certificates) => {
-                                trust.working_certificates = certificates;
-                                inputs.commit_registry(&trust.registry)?;
-                                deployment.replace_trust(trust)?;
+                        let deadline = tokio::time::Instant::now()
+                            .checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
+                            .context("working-certificate refresh deadline")?;
+                        match client.keys(deadline).await {
+                            Ok(response) => {
+                                trust.working_certificates = verified_working_certificates(
+                                    response.certificates,
+                                    &trust.roots,
+                                    &token_service,
+                                    clock.now(),
+                                )?;
+                                deployment.replace_trust_persisted(
+                                    trust,
+                                    WorkingKeyPolicy::Supplied,
+                                    &inputs,
+                                )?;
                             }
                             Err(error) => {
-                                inputs.commit_registry(&trust.registry)?;
-                                let _ = deployment.replace_trust_retaining_verified_keys(trust)?;
+                                deployment.replace_trust_persisted(
+                                    trust,
+                                    WorkingKeyPolicy::RetainVerified,
+                                    &inputs,
+                                )?;
                                 eprintln!(
                                     "tatarus-extproc-server: live key refresh failed during \
                                      SIGHUP ({error:#}); installed Registry version {version} \
@@ -796,11 +803,13 @@ where
                         Ok::<_, anyhow::Error>(version)
                     } else {
                         let trust = inputs.reload_trust_staged(clock.now())?;
-                        deployment.check_trust(&trust)?;
-                        inputs.commit_registry(&trust.registry)?;
                         let version = trust.registry.version();
                         let next_roots = trust.roots.clone();
-                        deployment.replace_trust(trust)?;
+                        deployment.replace_trust_persisted(
+                            trust,
+                            WorkingKeyPolicy::Supplied,
+                            &inputs,
+                        )?;
                         reload_journal.replace_roots(next_roots);
                         Ok::<_, anyhow::Error>(version)
                     }
@@ -823,13 +832,16 @@ where
                     })
                     .map_err(anyhow::Error::from)
                     .and_then(|(next_node, next_audit)| {
-                        recorder.rotate_signer(next_node)?;
                         if let Some(spool_recorder) = &spool_recorder {
-                            spool_recorder.rotate_signer(next_audit)?;
+                            recorder.rotate_signer_with(next_node, || {
+                                spool_recorder.rotate_signer(next_audit)
+                            })?;
                             eprintln!(
-                                "tatarus-extproc-server: node audit key reloaded for the \
+                                "tatarus-extproc-server: node audit key rotation queued for the \
                                  receipt spool"
                             );
+                        } else {
+                            recorder.rotate_signer(next_node)?;
                         }
                         Ok(())
                     }) {

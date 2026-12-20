@@ -28,7 +28,7 @@ use tatarus_vault::{CredentialKind, ExternalVaultKind, RouteKind, VaultBroker, V
 use tatarus_vault_hashicorp::{CertLogin, HashiCorpConfig, HashiCorpVault, SecretSpec};
 
 use super::exchange::ExchangeSource;
-use super::relationship::{RelationshipGate, RelationshipRouteRule};
+use super::relationship::{RelationshipGate, RelationshipRouteRule, route_in_tenant};
 use super::vault::{VaultBrokerExchange, VaultRouteBinding};
 use super::{Deployment, DeploymentError};
 
@@ -145,7 +145,13 @@ impl File {
     /// entry may use the ordinary path, but a misspelled rule must never
     /// silently leave its intended route or backend on that path, and every
     /// route targeting a relationship-protected backend must carry a rule (`N6`).
+    /// A relationship route must lie in the relationship tenant, as a vault
+    /// backend must lie in the vault tenant: the gate asks one tenant's
+    /// store, and a route in another tenant would be judged by it.
     fn check_bindings(&self, registry: &Registry) -> Result<(), SecurityAdapterError> {
+        let relationship_tenant = Namespace::parse(&self.relationship.tenant).map_err(|error| {
+            SecurityAdapterError::Refused(format!("relationship tenant: {error}"))
+        })?;
         let mut configured_routes = std::collections::BTreeSet::new();
         let mut protected_backends = std::collections::BTreeSet::new();
         for rule in &self.relationship.routes {
@@ -155,6 +161,12 @@ impl File {
                     rule.route
                 )));
             };
+            if !route_in_tenant(registry, entry, &relationship_tenant) {
+                return Err(SecurityAdapterError::Refused(format!(
+                    "relationship route {} reaches backend {} in namespace {}, not {}",
+                    rule.route, entry.backend, entry.namespace, relationship_tenant
+                )));
+            }
             configured_routes.insert(rule.route.clone());
             protected_backends.insert(entry.backend.clone());
         }

@@ -18,6 +18,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 MAX_FRAME = 1024 * 1024
@@ -127,8 +128,15 @@ def _encode(value: Any, *, max_depth: int = MAX_DEPTH, sort_keys: bool = False) 
     return payload
 
 
-def _encode_canonical(value: Any, *, max_depth: int = MAX_DEPTH) -> bytes:
-    """Encode validated JSON deterministically with sorted keys for correlation."""
+def _encode_for_correlation(value: Any, *, max_depth: int = MAX_DEPTH) -> bytes:
+    """Encode validated JSON with sorted keys, to compare two values in this process.
+
+    This is not RFC 8785 and not the canonical wire profile: Python orders member
+    names by code point and spells numbers its own way, where the profile orders
+    by UTF-16 code unit and spells numbers as ECMAScript does. The bytes are
+    compared only with other bytes this function made. Never hash them into
+    evidence, sign them or send them where a kernel digest is expected.
+    """
     return _encode(value, max_depth=max_depth, sort_keys=True)
 
 
@@ -144,6 +152,8 @@ def _parse_int(token: str) -> int:
 
 
 def _parse_float(token: str) -> float:
+    if len(token) > 4096:
+        raise ProtocolError("json_number_precision")
     value = float(token)
     if not math.isfinite(value):
         raise ProtocolError("non_finite_json")
@@ -153,6 +163,17 @@ def _parse_float(token: str) -> float:
         mantissa = token.split("e", 1)[0].split("E", 1)[0]
         if any(ch in "123456789" for ch in mantissa):
             raise ProtocolError("json_number_precision")
+        return value
+    if abs(value) >= 2**53:
+        if abs(value) < 1e21 or len(token) > 64 or ("e" not in token and "E" not in token):
+            raise ProtocolError("json_number_precision")
+        # Require the canonical float spelling to denote the exact decimal value written.
+        canonical = json.dumps(value, allow_nan=False)
+        try:
+            if Decimal(token) != Decimal(canonical):
+                raise ProtocolError("json_number_precision")
+        except InvalidOperation:
+            raise ProtocolError("json_number_precision") from None
     return value
 
 

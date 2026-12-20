@@ -1026,26 +1026,7 @@ impl Ticket {
         let issued_at =
             self.challenge_issued_at(verified.challenge_id(), verified.rule_id(), now)?;
 
-        // Re-bind `(credential_id, person, key_id)` against THIS `registry` so an
-        // assertion verified against an older/rotated Registry snapshot is refused.
-        let Some((reg_approver, reg_cred)) =
-            registry.approver_by_credential_id(verified.credential_id())
-        else {
-            return Err(ApprovalError::NotEligible(
-                "credential is not enrolled in the active Registry",
-            ));
-        };
-        if reg_approver.revoked
-            || !reg_approver
-                .person
-                .as_str()
-                .eq_ignore_ascii_case(verified.person().as_str())
-            || &reg_cred.public_key.key_id() != verified.key_id()
-        {
-            return Err(ApprovalError::NotEligible(
-                "credential binding does not match active Registry entry",
-            ));
-        }
+        rebind_credential(&verified, registry)?;
 
         // Check eligibility BEFORE consuming code attempts so an ineligible outsider
         // cannot burn a legitimate approver's wrong-code budget!
@@ -1202,12 +1183,16 @@ impl Ticket {
     /// The decision is not an argument: it is the type of `verified`, which
     /// only a signature over the denial challenge produces. The challenge must
     /// be one this ticket issued to deny, for the rule the denial names, unused
-    /// and live; it is consumed.
+    /// and live; it is consumed. The signing credential must still be bound to
+    /// the same person and key in `registry`, as for an approval: a denial
+    /// verified against an earlier Registry, by a credential since removed or
+    /// re-keyed, ends nothing.
     ///
     /// # Errors
     /// Returns [`ApprovalError`] if the ticket is not pending, the digest or the
-    /// challenge does not match, or the person is not eligible for the rule. A
-    /// digest mismatch voids the ticket, as it does for an approval.
+    /// challenge does not match, the credential is no longer bound to the
+    /// person and key in `registry`, or the person is not eligible for the
+    /// rule. A digest mismatch voids the ticket, as it does for an approval.
     pub fn deny_signed(
         &mut self,
         verified: &VerifiedDenial,
@@ -1234,6 +1219,7 @@ impl Ticket {
             return Err(ApprovalError::ChallengeInvalid);
         }
         self.denial_challenge_issued_at(verified.challenge_id(), verified.rule_id(), now)?;
+        rebind_credential(witness, registry)?;
         self.deny(
             verified.person(),
             verified.rule_id(),
@@ -1497,6 +1483,37 @@ fn credential_still_binds(registry: &Registry, rec: &RecordedApproval) -> bool {
                     .eq_ignore_ascii_case(rec.person.as_str())
                 && credential.public_key.key_id() == rec.key_id
         })
+}
+
+/// Re-binds the `(credential_id, person, key_id)` of a verified signature against
+/// THIS `registry` before it may change a ticket, so a signature verified against
+/// an older or rotated Registry snapshot is refused (`APR-094`, CCA-032). Both
+/// decisions take this check: an approval at recording, a denial before it ends
+/// the ticket. A credential that was removed, re-enrolled under another person or
+/// re-keyed, or whose approver is revoked, decides nothing.
+fn rebind_credential(
+    verified: &VerifiedAssertion,
+    registry: &Registry,
+) -> Result<(), ApprovalError> {
+    let Some((reg_approver, reg_cred)) =
+        registry.approver_by_credential_id(verified.credential_id())
+    else {
+        return Err(ApprovalError::NotEligible(
+            "credential is not enrolled in the active Registry",
+        ));
+    };
+    if reg_approver.revoked
+        || !reg_approver
+            .person
+            .as_str()
+            .eq_ignore_ascii_case(verified.person().as_str())
+        || &reg_cred.public_key.key_id() != verified.key_id()
+    {
+        return Err(ApprovalError::NotEligible(
+            "credential binding does not match active Registry entry",
+        ));
+    }
+    Ok(())
 }
 
 /// Protocol surface on which a held call arrived (`APR-055..060`).

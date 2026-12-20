@@ -932,18 +932,22 @@ impl TokenService {
         if approved != approval_h {
             return Err(ApprovalRefusal::OtherCall.into());
         }
+        // Consult the configured fail-closed taint source using only the
+        // cryptographically verified actor namespace and tree (`DEL-068`).
+        // Missing namespace, default `UnknownTaintSource`, stale observations,
+        // or unresolved reads all yield `TaintView::Unknown` (fully tainted).
+        let taint = actor_spiffe
+            .namespace()
+            .map_or(TaintView::Unknown, |tenant| {
+                self.taint_source.taint_view(&tenant, &parent.txn, now)
+            });
         let inputs = MintInputs {
             operation: envelope.as_ref(),
             issuer: &self.issuer_uri,
             caller: &core_caller,
             audience_identity: tree.audience_spiffe.as_ref(),
             target: Some(&core_target),
-            // The service reads no taint record for the tree: there is none to read, and a
-            // missing record counts as fully tainted (`DEL-068`, `ExchangeContext::taint`).
-            // Saying `Known(clean)` here would tell the exchange something the service does not
-            // know. Only rule 11's external-sink clause reads the view, so this changes nothing
-            // for a backend the entry file does not mark a sink.
-            taint: TaintView::Unknown,
+            taint,
             revoked: false,
             // The verified ticket's H, never a digest copied from the node.
             approval: approved,

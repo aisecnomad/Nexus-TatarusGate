@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/aisecnomad/Nexus-TatarusGate/security/advisories/new
+    about: Report security findings through GitHub Private Vulnerability Reporting, not public issues.
+  - name: Documentation
+    url: https://github.com/aisecnomad/Nexus-TatarusGate/tree/main/docs
+    about: Browse the full documentation before opening an issue.

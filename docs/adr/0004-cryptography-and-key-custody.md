@@ -34,19 +34,19 @@ a component which can publish list entries cannot vouch that a list is
 current.
 
 **Custody.** Signing goes through a `KeyManager` trait. A key reports its
-custody: `Hardware`, `ManagedService` or `Evaluation`. The only
-implementation in this release, `SoftwareKeyStore`, keeps keys in process
-memory and always reports `Evaluation`. Its custody cannot be configured.
-Any high-impact action that would be decided or signed under `Evaluation`
-custody is refused with the reason `evaluation_key_custody`. A key-manager
-double that reports another custody exists only in the unpublished lab crate
-that the tests use.
+custody: `Hardware` or `Evaluation`. `SoftwareKeyStore` keeps keys in process
+memory and always reports `Evaluation`. `tatarus-keymanager-pkcs11` reports
+`Hardware` only when the slot reports `CKF_HW_SLOT`; SoftHSM reports
+`Evaluation`. Custody cannot be configured. Any high-impact action that
+would be decided or signed under `Evaluation` custody is refused with the
+reason `evaluation_key_custody`. A key-manager double that reports another
+custody exists only in the unpublished lab crate that the tests use.
 
 ## Consequences
 
-- The shipped binaries refuse high-impact calls. This is intended. A
-  deployment that wants them must add a `KeyManager` adapter for its HSM or
-  KMS, and the refusal makes the gap impossible to miss.
+- The shipped binaries refuse high-impact calls on evaluation custody. This
+  is intended. A deployment that wants them must use a PKCS#11 slot that
+  reports hardware custody. Cloud KMS adapters are not built.
 - An auditor has one crate to read for cryptography.
 - `aws-lc-rs` brings a C library into the build. It is the provider with a
   FIPS-validated variant, which the specification's FIPS build needs; the

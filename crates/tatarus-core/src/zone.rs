@@ -30,6 +30,16 @@ impl DataZone {
     }
 
     /// Whether content in this zone may instruct an agent.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tatarus_core::DataZone;
+    ///
+    /// assert!(DataZone::Zone1.may_instruct());   // pinned system prompt
+    /// assert!(DataZone::Zone2.may_instruct());   // authenticated user
+    /// assert!(!DataZone::Zone3.may_instruct());  // web page — data only
+    /// ```
     #[must_use]
     pub const fn may_instruct(self) -> bool {
         matches!(self, Self::Zone1 | Self::Zone2)

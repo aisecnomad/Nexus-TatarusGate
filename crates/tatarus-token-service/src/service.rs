@@ -544,6 +544,9 @@ pub struct TokenService {
     /// are checked against.
     approvals: ApprovalDesk,
     required_payments: BTreeMap<BackendName, RequiredPayment>,
+    /// Authoritative live-taint read source for external-sink exchanges (`DEL-068`).
+    /// Defaults to [`tatarus_state_store::UnknownTaintSource`] (fail-closed).
+    taint_source: Arc<dyn tatarus_state_store::TaintSource>,
 }
 
 impl TokenService {
@@ -614,7 +617,25 @@ impl TokenService {
             federation: None,
             approvals: ApprovalDesk::new(),
             required_payments: BTreeMap::new(),
+            taint_source: Arc::new(tatarus_state_store::UnknownTaintSource),
         })
+    }
+
+    /// Configures a fail-closed live [`tatarus_state_store::TaintSource`] for
+    /// external-sink token exchanges (`DEL-068`).
+    ///
+    /// Without one, the service uses [`tatarus_state_store::UnknownTaintSource`]
+    /// and evaluates every tree as fully tainted toward an external sink.
+    #[must_use]
+    pub fn with_taint_source(mut self, source: Arc<dyn tatarus_state_store::TaintSource>) -> Self {
+        self.taint_source = source;
+        self
+    }
+
+    /// Replaces the live [`tatarus_state_store::TaintSource`] consulted during
+    /// external-sink token exchanges (`DEL-068`).
+    pub fn set_taint_source(&mut self, source: Arc<dyn tatarus_state_store::TaintSource>) {
+        self.taint_source = source;
     }
 
     /// Returns the verified [`SignedEntryCatalog`] currently loaded.

@@ -11,6 +11,12 @@
 //!   narrows scope at every hop.
 //! - **Logical agent declaration**: multi-tenant agents in a shared
 //!   runtime declare sub-identities to the gateway.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 mod agent;
 mod error;

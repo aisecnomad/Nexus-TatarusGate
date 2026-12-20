@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import wave
 import zlib
 
@@ -39,8 +40,18 @@ JPEG_POLYGLOT_MARKERS = (
     b"MicroVideo",
     b"Container:Directory",
 )
-UTF16LE_ASCII_RUN_RE = re.compile(rb"(?:[\x20-\x7e]\x00){4,}")
-UTF16BE_ASCII_RUN_RE = re.compile(rb"(?:\x00[\x20-\x7e]){4,}")
+# Match ASCII printable code units plus Unicode stealth/bidi/tag code units so
+# interleaved zero-width, bidi, or tag characters cannot fragment UTF-16 runs.
+_UTF16LE_TEXT_UNIT = (
+    rb"(?:[\x20-\x7e\xad]\x00|\x1c\x06|[\x0b-\x0f\x2a-\x2e\x60-\x6f]\x20"
+    rb"|[\x00-\x0f\xff]\xfe|\x40\xdb[\x00-\x7f]\xdc)"
+)
+_UTF16BE_TEXT_UNIT = (
+    rb"(?:\x00[\x20-\x7e\xad]|\x06\x1c|\x20[\x0b-\x0f\x2a-\x2e\x60-\x6f]"
+    rb"|\xfe[\x00-\x0f\xff]|\xdb\x40\xdc[\x00-\x7f])"
+)
+UTF16LE_ASCII_RUN_RE = re.compile(_UTF16LE_TEXT_UNIT + rb"{4,}")
+UTF16BE_ASCII_RUN_RE = re.compile(_UTF16BE_TEXT_UNIT + rb"{4,}")
 CHILD_ENV = {"LANG": "C.UTF-8", "OMP_THREAD_LIMIT": "1", "OPENBLAS_NUM_THREADS": "1"}
 
 
@@ -221,7 +232,41 @@ def _bounded_zlib_inflate(compressed: bytes, max_bytes: int) -> bytes:
     return out
 
 
+_SHORT_INTERLEAVED_RE = re.compile(rb"(?:[\x20-\x7e\t\r\n]{1,3}[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+)+[\x20-\x7e\t\r\n]{0,3}")
 _CTRL_SPLIT_RE = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
+
+
+def _is_unicode_tag_or_bidi(ch: str) -> bool:
+    """Return True for Unicode Tag characters (U+E0000..U+E007F) or bidi controls."""
+    cp = ord(ch)
+    return (
+        0xE0000 <= cp <= 0xE007F
+        or cp in (0x061C, 0x200E, 0x200F)
+        or 0x202A <= cp <= 0x202E
+        or 0x2066 <= cp <= 0x2069
+    )
+
+
+def _is_stealth_format_char(ch: str) -> bool:
+    """Return True for invisible format, bidi, variation selector, or tag characters.
+
+    Mirrors `tatarus-inspection`'s normalization stealth predicates so interleaved
+    zero-width/bidi/tag characters cannot break text runs below the 4-char floor
+    and evade downstream screening (CA-H4).
+    """
+    cp = ord(ch)
+    return (
+        _is_unicode_tag_or_bidi(ch)
+        or 0xFE00 <= cp <= 0xFE0F
+        or 0xE0100 <= cp <= 0xE01EF
+        or cp in (0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164)
+        or 0x180B <= cp <= 0x180F
+        or unicodedata.category(ch) == "Cf"
+    )
+
+
+def _is_metadata_text_char(ch: str) -> bool:
+    return ch.isprintable() or ch in "\t\r\n" or _is_stealth_format_char(ch)
 
 
 def _extract_printable_strings(raw: bytes, max_bytes: int) -> list[str]:
@@ -229,7 +274,7 @@ def _extract_printable_strings(raw: bytes, max_bytes: int) -> list[str]:
     budget = max_bytes
     try:
         decoded = raw.decode("utf-8")
-        if decoded and all(ch.isprintable() or ch in "\t\r\n" for ch in decoded):
+        if decoded and all(_is_metadata_text_char(ch) for ch in decoded):
             stripped = decoded.strip()
             if not stripped:
                 return []
@@ -240,48 +285,44 @@ def _extract_printable_strings(raw: bytes, max_bytes: int) -> list[str]:
     except UnicodeDecodeError:
         pass
     seen: set[str] = set()
+
+    def _emit(piece: str, *, force: bool = False) -> None:
+        nonlocal budget
+        cleaned = piece.strip()
+        if not cleaned or (not force and len(cleaned) < 4) or cleaned in seen:
+            return
+        budget -= len(cleaned.encode("utf-8")) + 1
+        if budget < 0:
+            raise Unavailable
+        seen.add(cleaned)
+        found.append(cleaned)
+
     for segment in _CTRL_SPLIT_RE.split(raw):
-        if len(segment) < 4:
+        if len(segment) < 2:
             continue
         text = segment.decode("utf-8", errors="ignore")
         buf: list[str] = []
+        has_high_risk_stealth = False
         for ch in text:
-            if ch.isprintable() or ch in "\t\r\n":
+            if _is_metadata_text_char(ch):
                 buf.append(ch)
+                if _is_unicode_tag_or_bidi(ch):
+                    has_high_risk_stealth = True
             else:
-                if len(buf) >= 4:
-                    piece = "".join(buf).strip()
-                    if len(piece) >= 4 and piece not in seen:
-                        budget -= len(piece.encode("utf-8")) + 1
-                        if budget < 0:
-                            raise Unavailable
-                        seen.add(piece)
-                        found.append(piece)
+                if len(buf) >= 4 or has_high_risk_stealth:
+                    _emit("".join(buf), force=has_high_risk_stealth)
                 buf.clear()
-        if len(buf) >= 4:
-            piece = "".join(buf).strip()
-            if len(piece) >= 4 and piece not in seen:
-                budget -= len(piece.encode("utf-8")) + 1
-                if budget < 0:
-                    raise Unavailable
-                seen.add(piece)
-                found.append(piece)
+                has_high_risk_stealth = False
+        if len(buf) >= 4 or has_high_risk_stealth:
+            _emit("".join(buf), force=has_high_risk_stealth)
     for match in UTF16LE_ASCII_RUN_RE.finditer(raw):
-        piece = match.group(0)[0::2].decode("ascii").strip()
-        if piece and piece not in seen:
-            budget -= len(piece) + 1
-            if budget < 0:
-                raise Unavailable
-            seen.add(piece)
-            found.append(piece)
+        _emit(match.group(0).decode("utf-16le"), force=True)
     for match in UTF16BE_ASCII_RUN_RE.finditer(raw):
-        piece = match.group(0)[1::2].decode("ascii").strip()
-        if piece and piece not in seen:
-            budget -= len(piece) + 1
-            if budget < 0:
-                raise Unavailable
-            seen.add(piece)
-            found.append(piece)
+        _emit(match.group(0).decode("utf-16be"), force=True)
+    # Recover short ASCII runs split by control bytes, sharing the same
+    # de-duplication set and UTF-8 output budget with the Unicode paths.
+    for match in _SHORT_INTERLEAVED_RE.finditer(raw):
+        _emit(_CTRL_SPLIT_RE.sub(b"", match.group(0)).decode("ascii"))
     return found
 
 

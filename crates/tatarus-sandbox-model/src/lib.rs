@@ -26,6 +26,12 @@
 //! that replaces stdio (that is the shim binary). It provides the domain
 //! types those components share and the validation and matching logic they
 //! call.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 pub mod egress;
 pub mod lifecycle;

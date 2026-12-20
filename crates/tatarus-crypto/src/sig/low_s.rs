@@ -46,9 +46,9 @@ pub(super) fn is_high_s_p256(signature: &[u8; 64]) -> bool {
 /// If S > (n − 1) / 2, replace it with n − S in place. Does nothing when
 /// S is already low.
 ///
-/// After this call, [`is_high_s_p256`] returns `false` and the signature
-/// still verifies for the same message and key.
-pub(crate) fn normalize_s_low_p256(signature: &mut [u8; 64]) {
+/// After this call, S is low and the signature still verifies for the same
+/// message and key.
+pub fn normalize_s_low_p256(signature: &mut [u8; 64]) {
     if is_high_s_p256(signature) {
         negate_s_p256(signature);
     }

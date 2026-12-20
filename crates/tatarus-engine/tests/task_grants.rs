@@ -6,9 +6,10 @@ mod support;
 
 use std::sync::Arc;
 use support::{
-    authority::{audience, clause, grant},
+    authority::{OTHER_TOOL, Workflow, audience, clause, grant, other_actor, workflow},
     make_request, single_class,
 };
+use tatarus_approval::VerifiedTaskGrant;
 use tatarus_canon::{Limits, Value};
 use tatarus_core::{
     ActionClass, Effect, GrantBound, GrantClause, GrantSelector, OperationId, ResourceUri, RuleId,
@@ -116,6 +117,80 @@ impl Fixture {
     }
 }
 
+/// The record a refund case names, whoever asks: the caller checks of a
+/// grant are then the only thing between another caller and the refund.
+struct CaseRecord;
+
+impl RecordCheck for CaseRecord {
+    fn related(&self, _: &Subject, tool: &Tool, record: &Value, _: UnixMillis) -> bool {
+        tool.name.as_str() == "issue_refund" && record.as_u64() == Some(184)
+    }
+}
+
+const TEN_MINUTES: std::time::Duration = std::time::Duration::from_secs(600);
+
+impl Fixture {
+    /// The Registry with the refund workflow in it, and the workflow's keys.
+    fn refund_workflow(&self) -> Workflow {
+        workflow(
+            &self.txn,
+            SUB,
+            NOW,
+            &single_class(ActionClass::FinancialTransaction),
+            Effect::Additive,
+            Some("order"),
+            &["order", "recipient", "amount"],
+        )
+    }
+
+    /// The refund of [`REFUND`], asked for under `grant`.
+    fn refund_under(
+        &self,
+        grant: &VerifiedTaskGrant,
+        workflow: &Workflow,
+    ) -> EngineCallRequest<'_> {
+        let classes = single_class(ActionClass::FinancialTransaction);
+        let mut req = make_request(
+            &self.schema,
+            &self.trace,
+            &self.txn,
+            SUB,
+            "payments",
+            REFUND,
+            classes,
+            Effect::Additive,
+            false,
+        );
+        req.arg_zones = serde_json::json!({"order":1,"recipient":1,"amount":1});
+        req.task_grant = Some(grant.clone());
+        req.registry = workflow.registry.clone();
+        req
+    }
+
+    /// What `workflow` signs for `clauses` and the verifier accepts.
+    fn workflow_grant(&self, workflow: &Workflow, clauses: Vec<GrantClause>) -> VerifiedTaskGrant {
+        let subject = workflow.subject(&self.txn, SUB, NOW, NOW.plus(TEN_MINUTES), clauses);
+        let signed = workflow.sign(subject, NOW).unwrap();
+        VerifiedTaskGrant::verify_workflow(signed, &workflow.registry, NOW).unwrap()
+    }
+}
+
+/// The bounds of the refund case: one of two orders, the original payer,
+/// and 5,000 minor units a minute in total.
+fn case_bounds() -> Vec<GrantClause> {
+    vec![
+        clause("order", GrantBound::OneOf(vec!["184".into(), "185".into()])),
+        clause("recipient", GrantBound::Equals(r#""original""#.into())),
+        clause(
+            "amount",
+            GrantBound::MaxMinorUnits {
+                max: 5000,
+                window_ms: 60_000,
+            },
+        ),
+    ]
+}
+
 fn bound() -> Vec<GrantClause> {
     vec![
         clause("order", GrantBound::OneOf(vec!["184".into(), "185".into()])),
@@ -130,7 +205,12 @@ fn bound() -> Vec<GrantClause> {
 
 fn must_hold(engine: &mut DecisionEngine, req: &EngineCallRequest<'_>, now: UnixMillis) {
     let result = engine.evaluate_call(req, &mut NoOpAdvisor, now);
-    assert_eq!(result.record.outcome, RecordedOutcome::Hold);
+    assert_eq!(
+        result.record.outcome,
+        RecordedOutcome::Hold,
+        "{:?}",
+        result.record
+    );
     let EngineDecision::Hold {
         cedar_holds: Some(holds),
         ..
@@ -196,6 +276,131 @@ fn an_amount_alone_cannot_authorize_an_order_or_recipient_and_a_grant_cannot_sup
             .outcome,
         RecordedOutcome::Deny
     );
+}
+
+/// ADR 0030 end to end for the issuer a deployment automates: the workflow
+/// signs, the verifier checks both signatures against the Registry, and the
+/// Engine decides each dispatch against the verified grant. Every bound is
+/// tried from outside before the call inside all of them is released.
+#[test]
+fn a_workflow_grant_binds_each_dispatch_to_its_tool_record_amount_time_and_caller() {
+    let f = Fixture::new();
+    let journal = tempfile::tempdir().unwrap();
+    // An Engine a decision: what one call leaves in an Engine's memory
+    // cannot be why the next is held. The journal of amounts is shared.
+    let engine = || {
+        f.engine()
+            .with_record_check(Arc::new(CaseRecord))
+            .with_grant_counter(Arc::new(GrantJournal::new(journal.path())))
+    };
+    // A refund case of one of two orders, to the original payer, of at most
+    // 5,000 minor units a minute in total, for ten minutes.
+    let workflow = f.refund_workflow();
+    let grant = f.workflow_grant(&workflow, case_bounds());
+    let req = f.refund_under(&grant, &workflow);
+    let with_arguments = |arguments: &'static [u8]| {
+        let mut changed = f.refund_under(&grant, &workflow);
+        changed.raw_arguments_json = arguments;
+        changed.request_payload = arguments;
+        changed
+    };
+
+    // Tool: the same bounds, signed by the same workflow for the same tree,
+    // subject and agent, but naming the backend's other tool.
+    let for_another_tool = f.workflow_grant(
+        &workflow,
+        case_bounds()
+            .into_iter()
+            .map(|mut clause| {
+                clause.selector = GrantSelector::Tool {
+                    backend: tatarus_core::BackendName::parse("stripe-mcp").unwrap(),
+                    tool: tatarus_core::ToolName::parse(OTHER_TOOL).unwrap(),
+                };
+                clause
+            })
+            .collect(),
+    );
+    must_hold(
+        &mut engine(),
+        &f.refund_under(&for_another_tool, &workflow),
+        NOW,
+    );
+
+    // Record: an order outside the two, and one of the two that the case
+    // does not relate to.
+    for arguments in [
+        br#"{"order":186,"recipient":"original","amount":3000}"#.as_slice(),
+        br#"{"order":185,"recipient":"original","amount":3000}"#.as_slice(),
+        br#"{"order":184,"recipient":"other","amount":3000}"#.as_slice(),
+    ] {
+        must_hold(&mut engine(), &with_arguments(arguments), NOW);
+    }
+
+    // Amount: more than the total in one call.
+    must_hold(
+        &mut engine(),
+        &with_arguments(br#"{"order":184,"recipient":"original","amount":5001}"#),
+        NOW,
+    );
+
+    // Time: the deadline is exclusive, and a grant does not act before the
+    // instant it was issued.
+    must_hold(&mut engine(), &req, grant.expires_at());
+    must_hold(&mut engine(), &req, UnixMillis(NOW.0 - 1));
+
+    // Caller: another tree, another subject, and another agent. The last is
+    // what delegation would have to get past: a grant names one workload,
+    // and a second registered agent of the same team, in the same tree and
+    // for the same subject, has none.
+    let other_tree = Txn::parse("del-00000000-0000-4000-8000-000000000011").unwrap();
+    let mut moved = with_arguments(REFUND);
+    moved.txn = &other_tree;
+    must_hold(&mut engine(), &moved, NOW);
+    let mut another = with_arguments(REFUND);
+    another.sub = Subject::parse("usr_0000000000000002").unwrap();
+    must_hold(&mut engine(), &another, NOW);
+    let mut delegate = with_arguments(REFUND);
+    delegate.principal.id = other_actor();
+    delegate.principal.entry = tatarus_core::BackendName::parse("helper-agent").unwrap();
+    must_hold(&mut engine(), &delegate, NOW);
+
+    // Nothing above was charged: the whole total is still there.
+    let mut first = engine();
+    let out = first.evaluate_call(&req, &mut NoOpAdvisor, NOW);
+    assert_eq!(out.record.outcome, RecordedOutcome::Allow);
+    assert_eq!(out.record.task_grant_digest, Some(grant.digest()));
+    let EngineDecision::Allow(allow) = out.decision else {
+        panic!("expected the grant to cover the refund");
+    };
+    // The dispatch it authorizes cannot outlive the grant.
+    assert_eq!(allow.grant_deadline(), Some(grant.expires_at()));
+    let late = DispatchSeal {
+        expires_at: grant.expires_at().plus(std::time::Duration::from_millis(1)),
+        approval_digest: None,
+        expected_preview_digest: None,
+    };
+    assert!(matches!(
+        allow.into_authorized_dispatch(first.policy_store(), late, NOW),
+        Err(EnvelopeError::Invalid(_))
+    ));
+
+    // Amount, cumulatively: 3,000 is charged, so 3,000 more is over the
+    // total and 2,000 more is exactly it.
+    let mut second = with_arguments(REFUND);
+    second.operation_id = OperationId::from_random([2; 16]);
+    must_hold(&mut engine(), &second, UnixMillis(NOW.0 + 1));
+    let mut third = with_arguments(br#"{"order":184,"recipient":"original","amount":2000}"#);
+    third.operation_id = OperationId::from_random([3; 16]);
+    assert_eq!(
+        engine()
+            .evaluate_call(&third, &mut NoOpAdvisor, UnixMillis(NOW.0 + 2))
+            .record
+            .outcome,
+        RecordedOutcome::Allow
+    );
+    let mut fourth = with_arguments(br#"{"order":184,"recipient":"original","amount":1}"#);
+    fourth.operation_id = OperationId::from_random([4; 16]);
+    must_hold(&mut engine(), &fourth, UnixMillis(NOW.0 + 3));
 }
 
 fn register_single_tree_call(engine: &mut DecisionEngine, req: &EngineCallRequest<'_>) {

@@ -7,7 +7,7 @@ Branch protection for `main` requires the **Verified CI** aggregate job in [`ver
 | Job | Runs | What it proves |
 | --- | --- | --- |
 | `inventory` | always | no tracked Cargo output anywhere (`check_tracked_output.py`); which lanes have code in this tree (`lanes.py`); on a pull request, no lane that exists on the base commit is switched off by the change (`lanes_guard.py`, run against a checkout of the base) |
-| `workflows` | always | Action pins with the SLSA builder release-tag exception described under [Release gate](#release-gate), a read-only default token and `persist-credentials: false` (`check_action_pins.py`). Zizmor audits the workflows. The checker tests include verifying the binary linkage table in `docs/kernel/crate-status.md` with `crate_status.py`. |
+| `workflows` | always | Action pins with the SLSA builder release-tag exception described under [Release gate](#release-gate), a read-only default token and `persist-credentials: false` (`check_action_pins.py`). Zizmor audits the workflows. The checker tests include verifying the binary linkage table in `docs/kernel/crate-status.md` with `crate_status.py`, and that every relative link in tracked Markdown names a tracked path and an existing heading (`check_doc_links.py`; no network call). |
 | `secrets` | always | gitleaks over every commit reachable from the checked-out ref (the PR merge commit, or `main`), binary fetched at a pinned version and SHA-256 |
 | `reference` | when `reference/tests` exists | the Python reference gateway tests; OAuth discovery on the pinned agentgateway release (binary fetched by `fetch_agentgateway.sh` at a pinned version and SHA-256); the local drill, and its exported receipt chain authenticated by Nexus-Symbiote at a pinned commit, and the shared tool-pin contract replayed through it, when those scripts exist |
 | `rust` | when a root `Cargo.toml` exists | fmt, clippy `-D warnings`, tests, build, rustdoc with warnings denied, licence review, cargo-deny when `deny.toml` exists |
@@ -38,6 +38,7 @@ The separate fuzz workflow retains its 60-second PR and 300-second weekly budget
 | `tests/fixtures/contracts/tatarus-canon` digests | `rust-workspace.yml` | `contracts` lane, which checks every `SHA256SUMS` under `tests/fixtures/contracts` with `--strict` |
 | Requirements register is well formed | `rust-workspace.yml` | `traceability` lane |
 | `coverage.py --check` and the tools' unit tests | `rust-workspace.yml` | `traceability` lane |
+| Every test that `docs/kernel/known-limits.md` cites still exists, as a test (`known_limits.py`, run by the tools' unit tests) | `verified-ci.yml` | `traceability` lane |
 | `evidence.py --check` (asks cargo to list each named test) | `rust-workspace.yml` | `rust` lane, after the test build |
 | cargo-deny 0.22.3 from crates.io, `--locked --all-features`, advisories, bans, licences and sources | `supply-chain.yml` | `deny` job; the weekly schedule above keeps the advisory check running on an unchanged lockfile |
 
@@ -76,6 +77,7 @@ python3 tools/ci/check_action_pins.py
 python3 -m unittest discover -s tools/ci/tests
 python3 tools/ci/lanes.py
 python3 tools/ci/check_tracked_output.py
+python3 tools/ci/check_doc_links.py
 python3 tools/ci/lanes_guard.py --base /path/to/main/checkout --head .
 ```
 

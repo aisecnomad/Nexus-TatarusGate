@@ -148,6 +148,23 @@ pub fn read_leaf_der(
         return Err(PeerCertificateError::Malformed);
     }
 
+    if let Some(bc) = certificate
+        .basic_constraints()
+        .map_err(|_| PeerCertificateError::Malformed)?
+        && bc.value.ca
+    {
+        return Err(PeerCertificateError::Malformed);
+    }
+    // A conforming authority sets `keyCertSign` only with `cA`; a certificate
+    // that claims it without is no leaf either.
+    if let Some(usage) = certificate
+        .key_usage()
+        .map_err(|_| PeerCertificateError::Malformed)?
+        && usage.value.key_cert_sign()
+    {
+        return Err(PeerCertificateError::Malformed);
+    }
+
     let validity = certificate.validity();
     let not_before = UnixMillis(validity.not_before.timestamp().saturating_mul(1000));
     let not_after = UnixMillis(validity.not_after.timestamp().saturating_mul(1000));
@@ -283,6 +300,37 @@ mod tests {
         assert_eq!(percent_decode("a+b"), Some(b"a b".to_vec()));
         assert_eq!(percent_decode("%4"), None);
         assert_eq!(percent_decode("%zz"), None);
+    }
+
+    #[test]
+    fn a_certificate_that_can_issue_certificates_is_not_a_leaf() {
+        let trust_domain = TrustDomain::parse("example.org").unwrap();
+        let ca = tatarus_devpki::DevCa::generate(&trust_domain).unwrap();
+        let now = UnixMillis(1_800_000_000_000);
+        let spiffe_id = SpiffeId::parse("spiffe://example.org/ns/tatarus/sa/caller").unwrap();
+        let valid_for = std::time::Duration::from_secs(60 * 60);
+
+        // The authority's own certificate: `cA` is true. Without the check it
+        // would be refused for its missing URI name, not as malformed.
+        let (_, authority) = x509_parser::pem::parse_x509_pem(ca.bundle_pem().as_bytes()).unwrap();
+        assert!(matches!(
+            read_leaf_der(&authority.contents, &trust_domain, now),
+            Err(PeerCertificateError::Malformed)
+        ));
+
+        // A leaf that is not an authority but claims `keyCertSign`.
+        let signer = ca
+            .issue_with_key_cert_sign(&spiffe_id, None, valid_for, now)
+            .unwrap();
+        assert!(matches!(
+            read_leaf_der(signer.certificate_der(), &trust_domain, now),
+            Err(PeerCertificateError::Malformed)
+        ));
+
+        // An ordinary workload leaf, `cA` explicitly false, passes.
+        let leaf = ca.issue_workload(&spiffe_id, None, valid_for, now).unwrap();
+        let peer = read_leaf_der(leaf.certificate_der(), &trust_domain, now).unwrap();
+        assert_eq!(peer.spiffe_id, spiffe_id);
     }
 
     #[test]

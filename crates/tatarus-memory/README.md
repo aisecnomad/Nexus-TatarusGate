@@ -117,9 +117,17 @@ absent one on every path. Apply `sql/memory.sql`, `sql/erasure.sql`, `sql/promot
 `sql/holds.sql` and `sql/derived.sql` in that order through the migration
 owner. On an existing database apply only outstanding migrations. Apply each
 file atomically and budget for exclusive table locks. If `derived` already
-exists, upgrade the lineage functions by applying the marked section of
-`sql/derived.sql` from `valid_lineage_addresses` through the final `REVOKE`
-in one migration-owner transaction. Grant the writer
+exists, upgrade by applying the marked section of `sql/derived.sql` from
+`valid_lineage_addresses` through the final `REVOKE` in one migration-owner
+transaction. That section re-creates `lock_subject`, `lock_partition`, `put`,
+`promote` and, where `sql/holds.sql` has not yet dropped it, the
+three-argument `set_legal_hold` with exactly the bodies of `sql/erasure.sql`
+and `sql/promotion.sql`. A database migrated before those files gained their
+NULL, 32-byte and key-length guards and the length-framed subject lock
+otherwise keeps the old definer bodies. Replacement keeps each function's
+owner and grants, and the section is idempotent on a fresh database. Subject
+lock keys change, so drain memory writers, erasers and the hold service
+before applying it. Grant the writer
 `USAGE` on the schema, `SELECT` on `entry`, `tombstone` and `derived`, and
 `EXECUTE` on `tatarus_memory.put` and `tatarus_memory.put_with_lineage`.
 Grant `EXECUTE` on `tatarus_memory.promote_with_lineage` only to the identity

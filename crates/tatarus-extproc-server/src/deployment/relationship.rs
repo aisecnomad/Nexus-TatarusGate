@@ -5,15 +5,23 @@
 //! enforcing tenant/store scope binding (`RS5`) and fail-closed refusal on
 //! denial, malformed record references, missing task scope, lock poison, or
 //! store outage.
+//!
+//! The gate answers for one tenant's store. A rule route is bound only while
+//! the signed Registry places it in that tenant: the Registry's namespace of a
+//! route is the namespace of the backend it reaches, so a route in another
+//! tenant would have its calls judged by this tenant's relationships. Such a
+//! route is refused at startup, on every Registry reload, and at request
+//! time, as the vault broker refuses a backend outside its tenant.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use tatarus_canon::{Object, Value};
 use tatarus_core::{
     BackendName, Effect, Namespace, Reason, Refusal, RouteId, Stage, Subject, TraceId, UnixMillis,
 };
+use tatarus_registry::{Registry, RouteEntry};
 use tatarus_relationship::{
     RecordRef, Relation, RelationshipAdapter, RelationshipOutcome, RelationshipQuery,
     RelationshipStorePort, StoreId, TaskId, TypeError,
@@ -24,7 +32,10 @@ use super::LockPoisoned;
 /// Why a Registry failed Gate 5 relationship binding checks (`N6`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RelationshipRegistryError {
-    /// A configured relationship rule names a route absent from the Registry.
+    /// A configured relationship rule names a route absent from the Registry,
+    /// or one the Registry places outside the gate's tenant. Seen from the
+    /// tenant's store, a route in another tenant is not there to bind; the
+    /// vault broker reports a backend outside its tenant the same way.
     MissingRoute(RouteId),
     /// A Registry route targets a relationship-protected backend without a rule.
     UncoveredRoute {
@@ -33,8 +44,25 @@ pub(crate) enum RelationshipRegistryError {
         /// The protected backend it targets.
         backend: BackendName,
     },
-    /// The internal protected-backend set lock was poisoned.
+    /// The internal Registry-binding lock was poisoned.
     Poisoned(LockPoisoned),
+}
+
+/// Whether `registry` places `entry` in `tenant`: the route's own namespace
+/// and the namespace of the backend or `remote_saas_mcp` server it reaches
+/// both equal `tenant`. The Registry already refuses a route whose namespace
+/// differs from its target's; both are read here so the gate does not rest on
+/// that alone. A target the Registry does not name is in no tenant.
+pub(super) fn route_in_tenant(registry: &Registry, entry: &RouteEntry, tenant: &Namespace) -> bool {
+    let target = registry
+        .backend_by_name(&entry.backend)
+        .map(|backend| &backend.namespace)
+        .or_else(|| {
+            registry
+                .remote_saas_mcp_by_name(&entry.backend)
+                .map(|remote| &remote.namespace)
+        });
+    &entry.namespace == tenant && target == Some(tenant)
 }
 
 /// Per-route rule mapping a verified tool argument to an OpenFGA record check.
@@ -108,10 +136,35 @@ pub struct RelationshipGate {
     tenant: Namespace,
     store_id: StoreId,
     routes: BTreeMap<RouteId, RelationshipRouteRule>,
+    /// What the Registries this gate was bound to said about its rules.
+    bindings: Mutex<Bindings>,
+}
+
+/// Registry facts recorded by [`RelationshipGate::bind_registry`]. Both sets
+/// only grow, so a fact seen once keeps failing closed until the process
+/// restarts with a configuration that agrees with the Registry.
+#[derive(Debug, Default)]
+struct Bindings {
     /// Backends reached by at least one configured relationship rule. Any
     /// additional route targeting a protected backend without a rule is refused
     /// at startup, on Registry reload, and at request time (`N6`).
-    protected_backends: Mutex<BTreeSet<BackendName>>,
+    protected_backends: BTreeSet<BackendName>,
+    /// Rule routes a Registry placed outside the gate's tenant. Their calls
+    /// are refused at request time rather than judged by this tenant's store.
+    foreign_routes: BTreeSet<RouteId>,
+}
+
+/// A validated replacement held across the Registry guard commit. Dropping
+/// this value before publication leaves the live bindings unchanged.
+pub(super) struct StagedBindings<'a> {
+    current: MutexGuard<'a, Bindings>,
+    next: BTreeSet<BackendName>,
+}
+
+impl StagedBindings<'_> {
+    pub(super) fn publish(mut self) {
+        self.current.protected_backends = self.next;
+    }
 }
 
 impl fmt::Debug for RelationshipGate {
@@ -157,25 +210,50 @@ impl RelationshipGate {
             tenant,
             store_id,
             routes,
-            protected_backends: Mutex::new(BTreeSet::new()),
+            bindings: Mutex::new(Bindings::default()),
         }
     }
 
-    /// Records the protected backends resolved from `registry` and verifies
-    /// that every rule route exists and no sibling route targets a protected
-    /// backend without a rule (`N6`).
+    /// Whether `registry` places `entry` in this gate's tenant.
+    fn in_tenant(&self, registry: &Registry, entry: &RouteEntry) -> bool {
+        route_in_tenant(registry, entry, &self.tenant)
+    }
+
+    /// Refuses `entry` as a route outside the tenant, logging the namespaces
+    /// the operator needs, which the shared error variant cannot carry.
+    fn foreign(&self, entry: &RouteEntry) -> RelationshipRegistryError {
+        tracing::error!(
+            route = %entry.id,
+            backend = %entry.backend,
+            namespace = %entry.namespace,
+            tenant = %self.tenant,
+            "relationship route is outside the relationship tenant; \
+             its calls would be judged by another tenant's store"
+        );
+        RelationshipRegistryError::MissingRoute(entry.id.clone())
+    }
+
+    /// Records the protected backends and any out-of-tenant rule routes
+    /// resolved from `registry`, and verifies that every rule route exists in
+    /// the gate's tenant and no sibling route targets a protected backend
+    /// without a rule (`N6`).
     pub(crate) fn bind_registry(
         &self,
-        registry: &tatarus_registry::Registry,
+        registry: &Registry,
     ) -> Result<(), RelationshipRegistryError> {
-        let mut protected = self
-            .protected_backends
+        let mut bindings = self
+            .bindings
             .lock()
             .map_err(|_| RelationshipRegistryError::Poisoned(LockPoisoned))?;
         let mut missing = None;
+        let mut foreign = None;
         for route_id in self.routes.keys() {
             if let Some(entry) = registry.route(route_id) {
-                protected.insert(entry.backend.clone());
+                bindings.protected_backends.insert(entry.backend.clone());
+                if !self.in_tenant(registry, entry) {
+                    bindings.foreign_routes.insert(route_id.clone());
+                    foreign.get_or_insert(entry);
+                }
             } else if missing.is_none() {
                 missing = Some(route_id.clone());
             }
@@ -183,8 +261,13 @@ impl RelationshipGate {
         if let Some(route) = missing {
             return Err(RelationshipRegistryError::MissingRoute(route));
         }
+        if let Some(entry) = foreign {
+            return Err(self.foreign(entry));
+        }
         for entry in registry.routes() {
-            if protected.contains(&entry.backend) && !self.routes.contains_key(&entry.id) {
+            if bindings.protected_backends.contains(&entry.backend)
+                && !self.routes.contains_key(&entry.id)
+            {
                 return Err(RelationshipRegistryError::UncoveredRoute {
                     route: entry.id.clone(),
                     backend: entry.backend.clone(),
@@ -194,22 +277,26 @@ impl RelationshipGate {
         Ok(())
     }
 
-    /// Verifies that every route bound by this gate exists in `registry` and
-    /// that no route in `registry` targets a protected backend without a rule,
-    /// without mutating `protected_backends` on refusal (`N6`).
-    pub(crate) fn check_registry(
+    /// Stage the set of protected backends without changing live bindings.
+    /// Every configured route must belong to this tenant and every route to
+    /// a protected backend must have a rule. Previously recorded foreign
+    /// routes remain blocked even after a successful reload.
+    pub(super) fn stage_registry(
         &self,
-        registry: &tatarus_registry::Registry,
-    ) -> Result<(), RelationshipRegistryError> {
-        let mut backends = self
-            .protected_backends
+        registry: &Registry,
+    ) -> Result<StagedBindings<'_>, RelationshipRegistryError> {
+        let current = self
+            .bindings
             .lock()
-            .map_err(|_| RelationshipRegistryError::Poisoned(LockPoisoned))?
-            .clone();
+            .map_err(|_| RelationshipRegistryError::Poisoned(LockPoisoned))?;
+        let mut backends = current.protected_backends.clone();
         for route_id in self.routes.keys() {
             let Some(entry) = registry.route(route_id) else {
                 return Err(RelationshipRegistryError::MissingRoute(route_id.clone()));
             };
+            if !self.in_tenant(registry, entry) {
+                return Err(self.foreign(entry));
+            }
             backends.insert(entry.backend.clone());
         }
         for entry in registry.routes() {
@@ -220,7 +307,10 @@ impl RelationshipGate {
                 });
             }
         }
-        Ok(())
+        Ok(StagedBindings {
+            current,
+            next: backends,
+        })
     }
 
     /// Evaluates the configured Gate 5 relationship check for `input.route`, if any.
@@ -230,19 +320,27 @@ impl RelationshipGate {
     /// (`LIFE-051`), or when OpenFGA confirms both user relationship and
     /// task-scope membership (`POL-129`). Returns `Err(Refusal)` on denial
     /// (`403 PolicyDenied`)—including any unguarded route targeting a protected
-    /// backend (`N6`)—or outage/poisoned lock (`503 DependencyUnavailable`).
+    /// backend (`N6`) and any rule route a bound Registry placed outside the
+    /// gate's tenant—or outage/poisoned lock (`503 DependencyUnavailable`).
     pub(crate) fn check(&self, input: &RelationshipCheckInput<'_>) -> Result<(), Refusal> {
-        let Some(rule) = self.routes.get(input.route) else {
-            let protected = self.protected_backends.lock().map_err(|_| {
+        let rule = {
+            let bindings = self.bindings.lock().map_err(|_| {
                 Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
                     .with_trace(input.trace_id.clone())
                     .with_retry_after_secs(1)
             })?;
-            if protected.contains(input.backend) {
-                return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize)
-                    .with_trace(input.trace_id.clone()));
+            match self.routes.get(input.route) {
+                Some(_) if bindings.foreign_routes.contains(input.route) => {
+                    return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize)
+                        .with_trace(input.trace_id.clone()));
+                }
+                Some(rule) => rule,
+                None if bindings.protected_backends.contains(input.backend) => {
+                    return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize)
+                        .with_trace(input.trace_id.clone()));
+                }
+                None => return Ok(()),
             }
-            return Ok(());
         };
         let record = match input.arguments.get(&rule.record_arg) {
             Some(Value::String(raw)) => {

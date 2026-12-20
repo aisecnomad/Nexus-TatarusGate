@@ -1,0 +1,4 @@
+# Pinned anchore/syft release verified against release asset digest and syft_1.57.2_checksums.txt.
+SYFT_VERSION=1.57.2
+SYFT_ASSET=syft_1.57.2_linux_amd64.tar.gz
+SYFT_SHA256=ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b

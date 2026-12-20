@@ -77,7 +77,7 @@ impl Histogram {
     pub fn new(buckets: &[f64]) -> Self {
         let mut bounds: Vec<f64> = Vec::with_capacity(buckets.len());
         for &b in buckets {
-            if bounds.last().is_none_or(|&prev| b > prev) {
+            if b.is_finite() && bounds.last().is_none_or(|&prev| b > prev) {
                 bounds.push(b);
             }
         }
@@ -314,7 +314,10 @@ fn write_histogram(out: &mut String, name: &str, help: &str, h: &Histogram) {
     writeln!(out, "# HELP {name} {help}").ok();
     writeln!(out, "# TYPE {name} histogram").ok();
     for (bound, cumulative) in h.buckets() {
-        if bound == bound.floor() && bound >= 0.0 {
+        // 2^64 is exact in IEEE-754 f64; every strictly smaller non-negative
+        // integer float is losslessly representable as u64.
+        const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+        if bound.is_finite() && bound >= 0.0 && bound == bound.floor() && bound < TWO_POW_64 {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let int_bound = bound as u64;
             writeln!(out, "{name}_bucket{{le=\"{int_bound}\"}} {cumulative}").ok();
@@ -563,5 +566,30 @@ mod tests {
         assert!(json.is_ok());
         let text = json.expect("serialization works in test");
         assert!(text.contains("\"total_evaluations\":1"));
+    }
+
+    #[test]
+    fn histogram_rejects_non_finite_and_formats_large_bounds_without_saturation() {
+        const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+        let mut h = Histogram::new(&[
+            f64::NAN,
+            f64::NEG_INFINITY,
+            0.0,
+            1.5,
+            TWO_POW_64,
+            f64::INFINITY,
+        ]);
+        h.observe(0.0);
+        assert_eq!(h.buckets().len(), 3);
+        let mut out = String::new();
+        write_histogram(&mut out, "test_hist", "test", &h);
+        assert!(out.contains("test_hist_bucket{le=\"0\"} 1"));
+        assert!(out.contains("test_hist_bucket{le=\"1.5\"} 1"));
+        let expected_large = format!("test_hist_bucket{{le=\"{TWO_POW_64}\"}} 1");
+        assert!(out.contains(&expected_large), "unexpected output:\n{out}");
+        assert!(
+            !out.contains("18446744073709551615"),
+            "saturated to u64::MAX:\n{out}"
+        );
     }
 }

@@ -127,6 +127,12 @@ enum Event {
     Recover(NodeInstanceId, Vec<SignedReceipt>, UnixMillis),
     Flush(NodeInstanceId),
     Scan(ScanEvidence, Vec<Sha256Digest>),
+    /// Upgrade frame retiring matched legacy `v1` attribution digests once `v2` digests are persisted.
+    ScanUpgrade {
+        scan: ScanEvidence,
+        added: Vec<Sha256Digest>,
+        retired: Vec<Sha256Digest>,
+    },
 }
 
 fn missing_signature() -> LedgerError {
@@ -527,6 +533,11 @@ impl Event {
         match self {
             Self::Start => {}
             Self::Scan(scan, added) => history.record(scan, added),
+            Self::ScanUpgrade {
+                scan,
+                added,
+                retired,
+            } => history.record_upgrade(scan, added, retired)?,
             Self::Register(chain, at) => {
                 verify_member(&chain, roots, members, at)?;
                 ledger.register_node_chain(chain, roots, at)?;

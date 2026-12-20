@@ -2,6 +2,12 @@
 //! 60-second cross-cluster kill drill (`RMP-059`, `RMP-065`, `DEP-072`,
 //! `DEP-074`, `DEP-206`, `DEP-207`, `DEP-233`, `DEP-234`, `DEP-268`,
 //! `OBS-161`, `OPS-026`, `OPS-086`, `OPS-121`).
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 mod coverage;
 pub mod drill;

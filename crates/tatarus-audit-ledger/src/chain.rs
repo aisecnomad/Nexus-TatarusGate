@@ -1515,8 +1515,9 @@ impl AuditLedger {
     }
 
     /// Verifies and appends one [`SignedReceipt`] from a historical receipt stream at `now`,
-    /// accepting active or previously rotated keys enrolled for that `(node_id, pod_uid)` replica
-    /// verified at the receipt's signed timestamp (`<= now + MAX_RECEIPT_CLOCK_SKEW`).
+    /// accepting active or previously rotated keys enrolled for that `(node_id, pod_uid)` replica.
+    /// A receipt may lead `now` by up to [`MAX_RECEIPT_CLOCK_SKEW`]. Verify the chain at
+    /// the earlier of its signed timestamp and `now`, and check the key window at signing.
     ///
     /// # Errors
     /// Returns [`LedgerError`] on unenrolled replica, future timestamp beyond skew, key window
@@ -1759,7 +1760,7 @@ impl AuditLedger {
                         CertificateError::IssuedInFuture,
                     ));
                 }
-                untrusted_payload.body.timestamp
+                untrusted_payload.body.timestamp.min(now)
             }
         };
 

@@ -8,6 +8,12 @@
 //! On Unix, `egress::ApprovedEgress` belongs on the separate enforcement
 //! point. It checks approved HTTPS operations and durably reserves each use
 //! before handing the exact request to the trusted credential adapter.
+//!
+//! # Status: library-only
+//!
+//! No binary in this repository links this crate, so nothing it implements is in
+//! force in a deployment built from this repository. See
+//! `docs/kernel/crate-status.md`.
 
 mod config;
 mod handle;

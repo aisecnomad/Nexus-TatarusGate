@@ -25,12 +25,14 @@ pub enum OriginError {
     /// Resolved IP address set is empty or contains a non-globally-routable IP (SSRF defense).
     #[error("resolved destination IP is empty or non-globally-routable")]
     NonGlobalResolvedIp,
-    /// Resolved IP address set of an internal destination contains a loopback,
-    /// unspecified, link-local, multicast or cloud-metadata address, or one
-    /// that names an IPv4 address in a form this check cannot see through
-    /// (SSRF defense; see [`validate_internal_resolved_ips`]).
+    /// Resolved IP address set of an internal destination contains an
+    /// address outside the internal allowlist: one that is neither globally
+    /// routable nor private, shared or unique-local, such as a loopback,
+    /// unspecified, link-local, multicast or tunnelled address, or a
+    /// cloud-metadata address (SSRF defense; see
+    /// [`validate_internal_resolved_ips`]).
     #[error(
-        "resolved destination IP is a loopback, unspecified, link-local, multicast or cloud-metadata address"
+        "resolved destination IP is outside the internal backend allowlist: a loopback, unspecified, link-local, multicast, tunnelled, special-purpose or cloud-metadata address"
     )]
     LocalOrMetadataResolvedIp,
 }
@@ -331,36 +333,44 @@ pub fn validate_resolved_ips(resolved: &[IpAddr]) -> Result<(), OriginError> {
 /// Verifies the resolved address set of an internal destination
 /// (`DestinationClass::InternalBackend`, `DEP-035`).
 ///
-/// Private addresses (RFC 1918, unique local) are allowed, since that is
-/// where internal backends live, but the set must not be empty and no address
-/// may reach the gateway's own host, the link it sits on or a cloud
-/// instance-metadata service: IPv4 loopback (`127.0.0.0/8`), unspecified
-/// (`0.0.0.0/8`, which a connect treats as this host), link-local and cloud
-/// metadata (`169.254.0.0/16`, including `169.254.169.254`); IPv6 loopback
-/// (`::1`), unspecified (`::`), link-local (`fe80::/10`) and the AWS IPv6
-/// metadata address (`fd00:ec2::254`); and any of those IPv4 addresses mapped
-/// into IPv6 (`::ffff:0:0/96`) or carried in the NAT64 well-known prefix
-/// (`64:ff9b::/96`). Nor may it be an address that is no unicast backend, or
-/// that names an IPv4 address this check cannot see: IPv4 multicast,
-/// reserved and broadcast (`224.0.0.0/3`), IPv6 multicast (`ff00::/8`), the
-/// whole of `::/96`, including the deprecated IPv4-compatible form
-/// (`::127.0.0.1`), the NAT64 local-use prefix (`64:ff9b:1::/48`), and the
-/// Alibaba Cloud metadata address (`100.100.100.200`). No exception is made
-/// for tests.
+/// The check is an allowlist. An address passes only if it is one an
+/// external route would pass ([`is_globally_routable_ip`]), or one of the
+/// private spaces internal backends live in: RFC 1918 (`10.0.0.0/8`,
+/// `172.16.0.0/12`, `192.168.0.0/16`), the shared address space
+/// (`100.64.0.0/10`, which clusters use for pod networks) and IPv6 unique
+/// local addresses (`fc00::/7`). Two addresses inside those spaces are cloud
+/// instance-metadata services and are refused by name: Alibaba Cloud's
+/// `100.100.100.200` and AWS's `fd00:ec2::254`. An IPv4 address mapped into
+/// IPv6 (`::ffff:0:0/96`) is judged as the IPv4 address it names.
+///
+/// Everything else is refused, so a range nobody listed cannot slip
+/// through: loopback, unspecified (`0.0.0.0/8`, which a connect treats as
+/// this host), link-local and cloud metadata (`169.254.0.0/16`), multicast,
+/// reserved and broadcast; documentation and benchmarking ranges; and every
+/// IPv6 form that embeds an IPv4 address this check would have to see
+/// through, or carries traffic to a translator or tunnel the gateway does not
+/// control: the whole of `::/96` including the deprecated IPv4-compatible
+/// form (`::127.0.0.1`), SIIT's IPv4-translated form (`::ffff:0:0:0/96`),
+/// 6to4 (`2002::/16`), Teredo (`2001::/32`), NAT64 (`64:ff9b::/96` carrying
+/// a non-global IPv4 address, and all of `64:ff9b:1::/48`), the discard
+/// prefix (`100::/64`), SRv6 SIDs (`5f00::/16`), deprecated site-local
+/// (`fec0::/10`), link-local (`fe80::/10`) and multicast (`ff00::/8`). No
+/// exception is made for tests.
 ///
 /// # Errors
 /// Returns [`OriginError::NonGlobalResolvedIp`] if `resolved` is empty, as
 /// [`validate_resolved_ips`] does, and
-/// [`OriginError::LocalOrMetadataResolvedIp`] if any entry is one of the
-/// addresses above.
+/// [`OriginError::LocalOrMetadataResolvedIp`] if any entry is not an
+/// address the allowlist above admits.
 pub fn validate_internal_resolved_ips(resolved: &[IpAddr]) -> Result<(), OriginError> {
     if resolved.is_empty() {
         return Err(OriginError::NonGlobalResolvedIp);
     }
-    if resolved.iter().any(|ip| is_local_or_metadata_ip(*ip)) {
-        return Err(OriginError::LocalOrMetadataResolvedIp);
+    if resolved.iter().all(|ip| is_internal_backend_ip(*ip)) {
+        Ok(())
+    } else {
+        Err(OriginError::LocalOrMetadataResolvedIp)
     }
-    Ok(())
 }
 
 /// AWS instance-metadata service over IPv6 (`fd00:ec2::254`).
@@ -371,91 +381,221 @@ const AWS_METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0
 /// use, so it is named on its own.
 const ALIBABA_METADATA_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
 
-/// Whether `ip` reaches this host, its link or a cloud metadata service, or
-/// is no unicast backend at all (see [`validate_internal_resolved_ips`]).
-fn is_local_or_metadata_ip(ip: IpAddr) -> bool {
+/// Whether `ip` may be dialled on an internal route (see
+/// [`validate_internal_resolved_ips`]). Anything not admitted here is refused.
+fn is_internal_backend_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => is_local_or_metadata_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_local_or_metadata_v4(mapped);
-            }
-            match v6.segments() {
-                // `::/96`: the unspecified and loopback addresses, and the
-                // deprecated IPv4-compatible form `::a.b.c.d` (RFC 4291
-                // 2.5.5.1), which a host or tunnel may carry to `a.b.c.d`,
-                // so `::127.0.0.1` is the loopback by another name. No
-                // internal backend has such an address.
-                [0, 0, 0, 0, 0, 0, _, _] => true,
-                // NAT64 well-known prefix `64:ff9b::/96` (RFC 6052): checked
-                // as the IPv4 address it carries.
-                [0x0064, 0xff9b, 0, 0, 0, 0, high, low] => {
-                    let [a, b] = high.to_be_bytes();
-                    let [c, d] = low.to_be_bytes();
-                    is_local_or_metadata_v4(Ipv4Addr::new(a, b, c, d))
-                }
-                // NAT64 local-use prefix `64:ff9b:1::/48` (RFC 8215): the
-                // translator's own mapping decides which IPv4 address it
-                // reaches, and that cannot be checked here.
-                [0x0064, 0xff9b, 0x0001, ..] => true,
-                [first, ..] => {
-                    (first & 0xffc0) == 0xfe80 || v6.is_multicast() || v6 == AWS_METADATA_V6
-                }
-            }
-        }
+        IpAddr::V4(v4) => is_internal_backend_v4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_internal_backend_v4(v4),
+            None => is_internal_backend_v6(v6),
+        },
     }
 }
 
-fn is_local_or_metadata_v4(v4: Ipv4Addr) -> bool {
+fn is_internal_backend_v4(v4: Ipv4Addr) -> bool {
+    if v4 == ALIBABA_METADATA_V4 {
+        return false;
+    }
     let [a, b, _, _] = v4.octets();
-    a == 127 // 127.0.0.0/8 loopback
-        || a == 0 // 0.0.0.0/8, which a connect treats as this host
-        || (a == 169 && b == 254) // 169.254.0.0/16 link-local and cloud metadata
-        || a >= 224 // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved and broadcast
-        || v4 == ALIBABA_METADATA_V4
+    is_globally_routable_v4(v4)
+        || v4.is_private() // 10/8, 172.16/12, 192.168/16 (RFC 1918)
+        || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10 shared address space
+}
+
+fn is_internal_backend_v6(v6: Ipv6Addr) -> bool {
+    if v6 == AWS_METADATA_V6 {
+        return false;
+    }
+    let [first, ..] = v6.segments();
+    // `is_globally_routable_v6` admits only `2000::/3` outside the tunnel,
+    // documentation and benchmarking prefixes, and a NAT64 well-known address
+    // only when the IPv4 address it carries is itself global.
+    is_globally_routable_v6(v6) || (first & 0xfe00) == 0xfc00 // fc00::/7 unique local
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// An internal route takes private and shared addresses, but not one that
-    /// reaches this host, its link or a metadata service in any spelling.
+    /// Addresses an internal backend may legitimately resolve to.
+    const INTERNAL_BACKENDS: &[&str] = &[
+        // RFC 1918, edges included.
+        "10.0.0.1",
+        "10.255.255.255",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.0.1",
+        "192.168.1.1",
+        // Shared address space, used for pod networks, edges included.
+        "100.64.0.1",
+        "100.100.100.199",
+        "100.100.100.201",
+        "100.127.255.254",
+        // Unique local, edges included, next to the AWS metadata address.
+        "fc00::1",
+        "fd12:3456::1",
+        "fd12:3456:789a::10",
+        "fd00:ec2::253",
+        "fd00:ec2::255",
+        "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        // IPv4-mapped forms are judged as the IPv4 address.
+        "::ffff:10.0.0.1",
+        "::ffff:192.168.1.1",
+        "::ffff:100.64.0.1",
+        "::ffff:93.184.216.34",
+        // Public addresses an external route would take too.
+        "93.184.216.34",
+        "8.8.8.8",
+        "2606:2800:220:1:248:1893:25c8:1946",
+        "2a00:1450:4001:80b::200e",
+        // A NAT64 well-known address carrying a global IPv4 address reaches
+        // that global address, as an external route would.
+        "64:ff9b::93.184.216.34",
+    ];
+
+    /// Addresses no internal route may dial, grouped by why.
+    const NOT_INTERNAL_BACKENDS: &[&str] = &[
+        // Loopback, unspecified and "this network", in IPv4.
+        "127.0.0.1",
+        "127.255.255.254",
+        "0.0.0.0",
+        "0.1.2.3",
+        // Link-local and cloud metadata.
+        "169.254.169.254",
+        "169.254.0.1",
+        "100.100.100.200",
+        "fd00:ec2::254",
+        // Multicast, reserved and broadcast.
+        "224.0.0.1",
+        "239.255.255.250",
+        "240.0.0.1",
+        "255.255.255.255",
+        "ff02::1",
+        "ff05::1:3",
+        // IPv4 special-purpose space that is neither public nor private.
+        "192.0.0.8",
+        "192.0.2.1",
+        "198.18.0.1",
+        "198.19.255.254",
+        "198.51.100.1",
+        "203.0.113.1",
+        "192.88.99.1",
+        // IPv4-mapped forms of refused IPv4 addresses.
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:0.0.0.0",
+        "::ffff:100.100.100.200",
+        "::ffff:224.0.0.1",
+        // `::/96`: unspecified, loopback and IPv4-compatible, whatever the
+        // IPv4 address it names.
+        "::",
+        "::1",
+        "::127.0.0.1",
+        "::169.254.169.254",
+        "::0.0.0.2",
+        "::10.0.0.1",
+        "::93.184.216.34",
+        // SIIT IPv4-translated (`::ffff:0:0:0/96`, RFC 2765).
+        "::ffff:0:7f00:1",
+        "::ffff:0:a9fe:a9fe",
+        "::ffff:0:a00:1",
+        // 6to4 (`2002::/16`) embedding any IPv4 address.
+        "2002:7f00:1::1",
+        "2002:a9fe:a9fe::1",
+        "2002:a00:1::1",
+        "2002:5db8:d822::1",
+        // Teredo (`2001::/32`) and the rest of the IETF protocol space it
+        // shares a prefix with that the external check refuses.
+        "2001::1",
+        "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        "2001:2::1",
+        "2001:10::1",
+        "2001:2f::1",
+        // Documentation.
+        "2001:db8::1",
+        "3fff::1",
+        "3fff:fff::1",
+        // NAT64 well-known prefix carrying a non-global IPv4 address, and the
+        // whole local-use prefix, whatever it carries.
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b::10.0.0.1",
+        "64:ff9b::192.168.1.1",
+        "64:ff9b::100.100.100.200",
+        "64:ff9b:1::1",
+        "64:ff9b:1::a00:1",
+        "64:ff9b:1::5db8:d822",
+        // The rest of `64:ff9b::/32` outside both NAT64 prefixes.
+        "64:ff9b:2::1",
+        // Discard-only (`100::/64`).
+        "100::1",
+        "100::ffff:ffff:ffff:ffff",
+        // SRv6 SIDs (`5f00::/16`).
+        "5f00::1",
+        // Deprecated site-local (`fec0::/10`) and link-local (`fe80::/10`).
+        "fec0::1",
+        "feff:ffff::1",
+        "fe80::1",
+        "febf:ffff::1",
+        // Outside `2000::/3` and `fc00::/7` altogether.
+        "1::1",
+        "4000::1",
+        "e000::1",
+    ];
+
+    /// `CA-M2`: an internal route takes private, shared, unique-local and
+    /// public addresses, and refuses every other address, in every
+    /// spelling. The check is an allowlist, so the refused table names each
+    /// IPv6 prefix that embeds or tunnels to an IPv4 address the former
+    /// denylist let through.
     #[test]
     fn internal_addresses_admit_private_space_and_refuse_local_ones_in_any_form() {
-        for backend in [
-            "10.0.0.1",
-            "172.16.0.1",
-            "192.168.1.1",
-            "100.64.0.1",
-            "100.100.100.199",
-            "fd12:3456::1",
-            "::ffff:10.0.0.1",
-            "64:ff9b::10.0.0.1",
-            "93.184.216.34",
-        ] {
+        for backend in INTERNAL_BACKENDS {
             let ip: IpAddr = backend.parse().unwrap();
-            assert!(!is_local_or_metadata_ip(ip), "{backend} is a backend");
-            assert_eq!(validate_internal_resolved_ips(&[ip]), Ok(()));
+            assert!(is_internal_backend_ip(ip), "{backend} is a backend");
+            assert_eq!(validate_internal_resolved_ips(&[ip]), Ok(()), "{backend}");
         }
-        for local in [
-            "::127.0.0.1",
-            "::169.254.169.254",
-            "::0.0.0.2",
-            "::10.0.0.1",
-            "64:ff9b:1::1",
-            "224.0.0.1",
-            "255.255.255.255",
-            "ff02::1",
-            "100.100.100.200",
-            "64:ff9b::100.100.100.200",
-        ] {
-            let ip: IpAddr = local.parse().unwrap();
-            assert!(is_local_or_metadata_ip(ip), "{local} is refused");
-            assert_eq!(
-                validate_internal_resolved_ips(&["10.0.0.1".parse().unwrap(), ip]),
-                Err(OriginError::LocalOrMetadataResolvedIp)
-            );
+        for refused in NOT_INTERNAL_BACKENDS {
+            let ip: IpAddr = refused.parse().unwrap();
+            assert!(!is_internal_backend_ip(ip), "{refused} is refused");
+            for set in [
+                vec![ip],
+                vec!["10.0.0.1".parse().unwrap(), ip],
+                vec![ip, "fd12::1".parse().unwrap()],
+            ] {
+                assert_eq!(
+                    validate_internal_resolved_ips(&set),
+                    Err(OriginError::LocalOrMetadataResolvedIp),
+                    "{set:?}"
+                );
+            }
+        }
+        assert_eq!(
+            validate_internal_resolved_ips(&[]),
+            Err(OriginError::NonGlobalResolvedIp)
+        );
+    }
+
+    /// Every address an external route admits, an internal route admits too:
+    /// the internal allowlist only adds private space to the external one.
+    #[test]
+    fn the_internal_allowlist_extends_the_external_one() {
+        for raw in INTERNAL_BACKENDS.iter().chain(NOT_INTERNAL_BACKENDS) {
+            let ip: IpAddr = raw.parse().unwrap();
+            if is_globally_routable_ip(ip) {
+                assert!(
+                    is_internal_backend_ip(ip),
+                    "{raw} is global but refused internally"
+                );
+            }
+        }
+        for v4 in (0..=u8::MAX).map(|a| Ipv4Addr::new(a, 1, 2, 3)) {
+            for ip in [IpAddr::V4(v4), IpAddr::V6(v4.to_ipv6_mapped())] {
+                if is_globally_routable_ip(ip) {
+                    assert!(is_internal_backend_ip(ip), "{ip}");
+                }
+            }
         }
     }
 

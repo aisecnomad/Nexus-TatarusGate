@@ -255,6 +255,103 @@ impl ExternalVaultPort for ScriptedVault {
     }
 }
 
+#[test]
+fn vault_broker_refuses_a_trust_domain_as_a_tenant() {
+    let world = World::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let result = VaultBrokerExchange::new(
+        world.exchange.clone(),
+        VaultBroker::default(),
+        Box::new(ScriptedVault {
+            mode: Arc::new(Mutex::new(Err(VaultError::Unavailable))),
+            calls: calls.clone(),
+            clock: world.clock.clone(),
+        }),
+        BTreeMap::new(),
+        common::DOMAIN,
+        world.clock.clone(),
+    );
+    assert!(matches!(
+        result,
+        Err(tatarus_extproc_server::deployment::DeploymentError::InvalidVaultTenant)
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_relationship_route_is_refused_on_reload_and_before_store_access() {
+    use tatarus_extproc_server::deployment::{DeploymentError, TrustState};
+
+    let mut world = World::new();
+    let token = world.credential();
+    let queries = Arc::new(AtomicUsize::new(0));
+    let route = RouteId::parse(ROUTE).unwrap();
+    let rule = RelationshipRouteRule::new(
+        Relation::parse("viewer").unwrap(),
+        "record_id",
+        "record",
+        true,
+    )
+    .unwrap();
+    // An embedding host can attach a gate directly. Even a store that
+    // would allow this call must never be asked about another tenant.
+    let gate = RelationshipGate::new(
+        RelationshipAdapter::new(MAX_CACHE_TTL, MAX_CACHE_ENTRIES),
+        Box::new(ScriptedRelationshipStore {
+            mode: Arc::new(Mutex::new(Ok((true, true)))),
+            queries: queries.clone(),
+        }),
+        Namespace::parse("other-tenant").unwrap(),
+        StoreId::parse("store-other").unwrap(),
+        BTreeMap::from([(route.clone(), rule)]),
+    );
+    let deployment = world
+        .build_deployment_with(
+            Some(600),
+            world.exchange.clone(),
+            world
+                .token_service
+                .published_working_certificates()
+                .to_vec(),
+        )
+        .with_relationship_gate(Arc::new(gate));
+    let active = deployment.trust();
+    assert_eq!(
+        active.registry.route(&route).unwrap().namespace.as_str(),
+        "finance"
+    );
+    assert!(matches!(
+        deployment.replace_trust(TrustState {
+            registry: active.registry.clone(),
+            roots: active.roots.clone(),
+            working_certificates: active.working_certificates.clone(),
+        }),
+        Err(DeploymentError::MissingRelationshipRoute(id)) if id == route
+    ));
+    assert!(Arc::ptr_eq(&active, &deployment.trust()));
+    let harness = Harness::start_gateway(
+        Arc::new(deployment),
+        world.take_ca(),
+        world.clock.clone(),
+        |settings| settings,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+    let tag = admit(&mut envoy, &world, &token).await;
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.unwrap());
+    stream
+        .send(&request_body(&tools_call(READ_TOOL, "inv-2026-001", 1)))
+        .await;
+    let (status, _) = immediate_status(&stream.next().await.unwrap());
+    assert_eq!(status, 403);
+    assert_eq!(queries.load(Ordering::SeqCst), 0);
+    assert_eq!(stream.finish().await, 0);
+    drop(envoy);
+    harness.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relationship_gate_enforces_record_access_rejects_injection_and_fails_closed_on_outage() {
     let mut world = World::new();
@@ -943,7 +1040,7 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
             mode: Arc::new(Mutex::new(Ok((true, true)))),
             queries: Arc::new(AtomicUsize::new(0)),
         }),
-        Namespace::parse("acme").unwrap(),
+        Namespace::parse("finance").unwrap(),
         StoreId::parse("store-acme").unwrap(),
         rel_routes,
     ));
@@ -1365,7 +1462,7 @@ async fn unguarded_sibling_route_on_protected_backend_fails_closed_at_runtime() 
             mode: Arc::new(Mutex::new(Ok((true, true)))),
             queries: Arc::new(AtomicUsize::new(0)),
         }),
-        Namespace::parse("acme").unwrap(),
+        Namespace::parse("finance").unwrap(),
         StoreId::parse("store-acme").unwrap(),
         routes,
     ));
@@ -1864,7 +1961,7 @@ fn security_adapters_startup_refuses_missing_or_uncovered_registry_bindings() {
     );
     let node = NodeInstanceId::new(engine(), None);
 
-    let write_cfg = |name: &str, rel_route: &str, vault_backend: &str| {
+    let write_cfg = |name: &str, tenant: &str, rel_route: &str, vault_backend: &str| {
         let cfg_path = dir.path().join(name);
         let cfg = serde_json::json!({
             "opa": {
@@ -1879,7 +1976,7 @@ fn security_adapters_startup_refuses_missing_or_uncovered_registry_bindings() {
                 "server_spiffe_id": "spiffe://acme.internal/ns/fga/sa/openfga",
                 "store_id": "01J00000000000000000000000",
                 "model_id": "01J00000000000000000000001",
-                "tenant": "acme",
+                "tenant": tenant,
                 "routes": [{
                     "route": rel_route,
                     "relation": "viewer",
@@ -1924,8 +2021,31 @@ fn security_adapters_startup_refuses_missing_or_uncovered_registry_bindings() {
     )
     .unwrap();
 
+    // The signed finance route exists, but cannot be served by a different tenant.
+    let foreign_cfg = write_cfg("foreign-route.json", "other-tenant", ROUTE, CONNECTOR_NAME);
+    let err = SecurityAdapters::load(
+        &foreign_cfg,
+        &registry,
+        Arc::clone(&identity),
+        node.clone(),
+        Arc::clone(&signer),
+        world.clock.clone(),
+    )
+    .err()
+    .expect("a foreign relationship route must fail at startup");
+    assert!(
+        matches!(err, SecurityAdapterError::Refused(ref msg)
+            if msg.contains("relationship route") && msg.contains("finance") && msg.contains("other-tenant")),
+        "unexpected error: {err}"
+    );
+
     // 1. Missing relationship route is refused by `check_bindings`.
-    let missing_route_cfg = write_cfg("missing-route.json", "no-such-route", CONNECTOR_NAME);
+    let missing_route_cfg = write_cfg(
+        "missing-route.json",
+        "finance",
+        "no-such-route",
+        CONNECTOR_NAME,
+    );
     let err = SecurityAdapters::load(
         &missing_route_cfg,
         &registry,
@@ -1942,7 +2062,7 @@ fn security_adapters_startup_refuses_missing_or_uncovered_registry_bindings() {
     );
 
     // 2. Missing vault backend is refused by `check_bindings`.
-    let missing_vault_cfg = write_cfg("missing-vault.json", ROUTE, "no-such-backend");
+    let missing_vault_cfg = write_cfg("missing-vault.json", "finance", ROUTE, "no-such-backend");
     let err = SecurityAdapters::load(
         &missing_vault_cfg,
         &registry,
@@ -1971,7 +2091,7 @@ fn security_adapters_startup_refuses_missing_or_uncovered_registry_bindings() {
         NOW,
     )
     .unwrap();
-    let sibling_cfg = write_cfg("sibling.json", ROUTE, CONNECTOR_NAME);
+    let sibling_cfg = write_cfg("sibling.json", "finance", ROUTE, CONNECTOR_NAME);
     let err = SecurityAdapters::load(
         &sibling_cfg,
         &multi_route_registry,
