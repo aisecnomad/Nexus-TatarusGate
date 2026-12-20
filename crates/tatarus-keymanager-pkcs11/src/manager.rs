@@ -360,7 +360,7 @@ fn check_module(path: &Path) -> Result<PathBuf, Pkcs11Error> {
 }
 
 #[cfg(unix)]
-fn owned_by_root_or_self(uid: u32) -> bool {
+pub(crate) fn owned_by_root_or_self(uid: u32) -> bool {
     uid == 0 || uid == rustix::process::geteuid().as_raw()
 }
 

@@ -8,14 +8,18 @@ use std::path::Path;
 use rustix::fs::{Mode, OFlags, open};
 use zeroize::Zeroizing;
 
+const MAX_PIN_BYTES: usize = 255;
+// A trailing CRLF is optional. Read one extra byte to detect truncation.
+const READ_LIMIT: usize = MAX_PIN_BYTES + 2 + 1;
+
 /// Why a PIN file was refused.
 #[derive(Debug, thiserror::Error)]
 pub enum PinError {
-    /// The path is missing, a symlink, or not a regular file.
-    #[error("the PIN file is missing, a symbolic link, or not a regular file")]
+    /// The path is missing or does not name a regular file with a single link.
+    #[error("the PIN file must be a regular file with one link, opened without following symlinks")]
     NotPlain,
-    /// Group or others can read or write the file.
-    #[error("the PIN file is accessible to group or others")]
+    /// The file belongs to another account or grants group or other access.
+    #[error("the PIN file must be private and owned by the service or root")]
     InsecurePermissions,
     /// The file is empty or longer than a PKCS#11 PIN can be.
     #[error("the PIN file is empty or longer than 255 bytes")]
@@ -28,9 +32,8 @@ pub enum PinError {
 /// Reads a PIN from `path`.
 ///
 /// The open uses `O_NOFOLLOW`, so a symlink is refused rather than followed.
-/// The file must be a regular file that group and others cannot read or
-/// write. A trailing newline is stripped. The returned buffer is zeroized on
-/// drop.
+/// The file must be regular, singly linked and private to the service account
+/// or root. A trailing newline is stripped. The buffer is zeroized on drop.
 ///
 /// # Errors
 /// Returns [`PinError`] when the file is missing, a symlink, too open, empty
@@ -38,23 +41,23 @@ pub enum PinError {
 pub fn read_pin_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, PinError> {
     let fd = open(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     )
     .map_err(|_| PinError::NotPlain)?;
     let mut file = File::from(fd);
     let meta = file.metadata().map_err(|_| PinError::Io)?;
-    if !meta.is_file() {
+    if !meta.is_file() || meta.nlink() != 1 {
         return Err(PinError::NotPlain);
     }
-    if meta.mode() & 0o077 != 0 {
+    if meta.mode() & 0o077 != 0 || !crate::manager::owned_by_root_or_self(meta.uid()) {
         return Err(PinError::InsecurePermissions);
     }
     // Capacity covers the bounded read, so the PIN is not copied into a
     // larger buffer that drop would leave unwiped.
-    let mut buf = Zeroizing::new(Vec::with_capacity(257));
+    let mut buf = Zeroizing::new(Vec::with_capacity(READ_LIMIT));
     file.by_ref()
-        .take(257)
+        .take(READ_LIMIT as u64)
         .read_to_end(&mut buf)
         .map_err(|_| PinError::Io)?;
     if buf.last() == Some(&b'\n') {
@@ -63,7 +66,7 @@ pub fn read_pin_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, PinError> {
             buf.pop();
         }
     }
-    if buf.is_empty() || buf.len() > 255 {
+    if buf.is_empty() || buf.len() > MAX_PIN_BYTES {
         return Err(PinError::InvalidLength);
     }
     Ok(buf)
@@ -113,6 +116,30 @@ mod tests {
                 "{len}"
             );
         }
+        let (_dir, path) = pin_file(&[&[b'7'; 255][..], b"\r\nmore"].concat(), 0o600);
+        assert!(matches!(read_pin_file(&path), Err(PinError::InvalidLength)));
+    }
+
+    #[test]
+    fn a_named_pipe_is_refused_without_waiting_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipe");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        let (sender, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let refused = matches!(read_pin_file(&path), Err(PinError::NotPlain));
+            let _sent = sender.send(refused);
+        });
+        assert!(
+            outcome
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -128,6 +155,8 @@ mod tests {
         let link = dir.path().join("link");
         symlink(&path, &link).unwrap();
         assert!(matches!(read_pin_file(&link), Err(PinError::NotPlain)));
+        std::fs::hard_link(&path, dir.path().join("alias")).unwrap();
+        assert!(matches!(read_pin_file(&path), Err(PinError::NotPlain)));
         assert!(matches!(read_pin_file(dir.path()), Err(PinError::NotPlain)));
         assert!(matches!(
             read_pin_file(&dir.path().join("missing")),
