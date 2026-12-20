@@ -268,9 +268,11 @@ def tally_findings(
             if severity in ("HIGH", "CRITICAL"):
                 key = (cve, pkg if isinstance(pkg, str) else "", severity)
                 fixed_version = item.get("FixedVersion")
-                is_unfixed = fixed_version is None or (
-                    isinstance(fixed_version, str) and fixed_version.strip() == ""
-                )
+                status = item.get("Status")
+                is_unfixed = (
+                    fixed_version is None
+                    or (isinstance(fixed_version, str) and fixed_version.strip() == "")
+                ) and not (isinstance(status, str) and status.strip().lower() == "fixed")
                 entry = exceptions.get(key) if exceptions else None
                 requires_unfixed = os_pkgs_unfixed_only or (
                     entry is not None and entry.get("unfixed_only") is True

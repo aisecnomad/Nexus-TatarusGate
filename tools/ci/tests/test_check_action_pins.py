@@ -634,6 +634,105 @@ class CheckActionPins(unittest.TestCase):
         errors, _ = cap.check_file(wf, root=self.root)
         self.assertTrue(any("line continuation" in e for e in errors), errors)
 
+    def test_case_insensitive_workflow_keywords_are_checked_in_block_and_flow_forms(self):
+        # CA-H1: GitHub Actions compares workflow keys case-insensitively; mixed-case
+        # spellings must never bypass permissions, uses, or forbidden trigger checks.
+        for case, body in (
+            (
+                "block-permissions-write-all",
+                "Permissions: write-all\njobs:\n  a:\n    steps:\n      - run: echo ok\n",
+            ),
+            (
+                "block-uses-unpinned",
+                "permissions: {}\njobs:\n  a:\n    steps:\n      - Uses: evil/unpinned@main\n",
+            ),
+            (
+                "block-on-forbidden-trigger",
+                "On:\n  Pull_Request_Target: {}\npermissions: {}\njobs:\n  a:\n    steps:\n      - run: echo ok\n",
+            ),
+            (
+                "flow-uses-unpinned",
+                'permissions: {}\nJobs: {a: {Steps: [{Uses: "evil/unpinned@main"}]}}\n',
+            ),
+            (
+                "flow-permissions-write-all",
+                'Permissions: "Write-All"\njobs:\n  a:\n    steps:\n      - run: echo ok\n',
+            ),
+            (
+                "flow-on-forbidden-trigger",
+                'On: [Pull_Request_Target]\npermissions: {}\njobs:\n  a:\n    steps:\n      - run: echo ok\n',
+            ),
+            (
+                "uppercase-docker-scheme",
+                "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: Docker://alpine:latest\n",
+            ),
+        ):
+            with self.subTest(case=case):
+                wf = write_workflow(self.root, body)
+                errors, _ = cap.check_file(wf, root=self.root)
+                self.assertTrue(errors, f"expected errors for {case}")
+
+    def test_nested_env_with_block_cannot_spoof_persist_credentials_false(self):
+        # CA-H1: `with:` nested inside `env:` on an actions/checkout step is NOT the
+        # step's `with:` input and must not satisfy the persist-credentials: false check.
+        wf = write_workflow(
+            self.root,
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n"
+            f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
+            f"        env:\n"
+            f"          with:\n"
+            f"            persist-credentials: false\n",
+        )
+        errors, _ = cap.check_file(wf, root=self.root)
+        self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
+    def test_local_docker_action_dockerfile_from_must_be_digest_pinned(self):
+        # CA-H1: local Docker actions referencing a Dockerfile must have every FROM
+        # instruction pinned by @sha256 digest (allowing `scratch` and prior stage names).
+        digest = "a" * 64
+        good_act = self.root / ".github" / "actions" / "good-dockerfile"
+        good_act.mkdir(parents=True, exist_ok=True)
+        (good_act / "action.yml").write_text(
+            "name: good\nruns:\n  using: docker\n  image: Dockerfile\n",
+            encoding="utf-8",
+        )
+        (good_act / "Dockerfile").write_text(
+            f"FROM --platform=linux/amd64 \\\n"
+            f"  gcr.io/distroless/static@sha256:{digest} AS builder\n"
+            f"FROM builder AS middle\n"
+            f"FROM scratch\n",
+            encoding="utf-8",
+        )
+        wf_good = write_workflow(
+            self.root,
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/good-dockerfile\n",
+        )
+        errors, _ = cap.check_file(wf_good, root=self.root)
+        self.assertEqual(errors, [])
+
+        bad_cases = (
+            ("unpinned-tag", "runs:\n  using: docker\n  image: Dockerfile\n", "FROM alpine:3.20\n"),
+            ("arg-interpolated", "runs:\n  using: docker\n  image: Dockerfile\n", "ARG BASE=alpine\nFROM ${BASE}\n"),
+            ("second-stage-unpinned", "runs:\n  using: docker\n  image: Dockerfile\n", f"FROM alpine@sha256:{digest} AS b\nFROM debian:bookworm\n"),
+            ("flow-manifest-unpinned", 'runs: {using: docker, image: Dockerfile}\n', "FROM ubuntu:latest\n"),
+            ("empty-dockerfile", "runs:\n  using: docker\n  image: Dockerfile\n", "# comment only\n"),
+            ("traversal-dockerfile", "runs:\n  using: docker\n  image: ../escape/Dockerfile\n", None),
+            ("missing-dockerfile", "runs:\n  using: docker\n  image: MissingDockerfile\n", None),
+        )
+        for case_name, manifest, dockerfile in bad_cases:
+            with self.subTest(case_name=case_name):
+                act = self.root / ".github" / "actions" / case_name
+                act.mkdir(parents=True, exist_ok=True)
+                (act / "action.yml").write_text(f"name: {case_name}\n{manifest}", encoding="utf-8")
+                if dockerfile is not None:
+                    (act / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+                wf = write_workflow(
+                    self.root,
+                    f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/{case_name}\n",
+                )
+                errors, _ = cap.check_file(wf, root=self.root)
+                self.assertTrue(errors, f"expected errors for {case_name}")
+
 
 if __name__ == "__main__":
     unittest.main()
