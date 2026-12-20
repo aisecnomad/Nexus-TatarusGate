@@ -1,0 +1,11 @@
+{
+  "schema": "tatarus.coverage-baseline/v1",
+  "lines_percent": 0.0,
+  "tolerance_pp": 0.5,
+  "source": {
+    "commit": null,
+    "run": null,
+    "date": null
+  },
+  "note": "Armed at 0.0 until the first Coverage lane run is recorded. Raise by committing the JSON the ratchet step prints over this file; see docs/how-to/track-coverage.md. A lower baseline belongs in the PR that removes the covered code, with the reason in the body."
+}

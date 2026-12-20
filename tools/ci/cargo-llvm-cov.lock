@@ -1,0 +1,6 @@
+# cargo-llvm-cov release used by the Coverage lane (.github/workflows/coverage.yml).
+# The archive must hash to this value or the job fails before anything runs.
+# Update version and hash together from the release's checksums file.
+CARGO_LLVM_COV_VERSION=0.9.4
+CARGO_LLVM_COV_SHA256=bbb821cd0a04d712d80a667724b86139373fdf534e51cdbf158ece6d90613267
+CARGO_LLVM_COV_ARCHIVE=cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz
