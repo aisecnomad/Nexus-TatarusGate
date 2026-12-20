@@ -446,6 +446,13 @@ pub struct ArgZoneResolution {
     /// forcing Zone 3 and flagging look-alike spoofing for the signing page
     /// (`TG-AUD-001`).
     pub confusable_of_trusted_value: bool,
+    /// Whether the argument's strict canonical key or confusable-folded
+    /// skeleton matched a registered pinned system-prompt or tool
+    /// description/schema literal, forcing Zone 3 even when the value was
+    /// never observed in content (`INS-094`). Consumers folding several
+    /// [`ValueKind`] resolutions MUST treat this like [`Self::forced_zone3`]
+    /// so the literal is never silently downgraded to the unmatched zone.
+    pub matched_schema_literal: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -644,6 +651,13 @@ impl ArgZoneIndex {
             from_pasted |= pasted;
         }
 
+        let is_schema_literal = strict_digest
+            .as_ref()
+            .is_some_and(|d| self.schema_or_prompt_literals.contains(d))
+            || skel_digest
+                .as_ref()
+                .is_some_and(|d| self.schema_or_prompt_literals.contains(d));
+
         // Rule INS-081: tenant forced Zone-3 list overrides everything (checked on
         // both strict and confusable-skeleton digests).
         let is_forced_zone3 = strict_digest
@@ -660,15 +674,10 @@ impl ArgZoneIndex {
                 forced_zone3: true,
                 ineligible_for_trust_inheritance: false,
                 confusable_of_trusted_value: false,
+                matched_schema_literal: is_schema_literal,
             };
         }
 
-        let is_schema_literal = strict_digest
-            .as_ref()
-            .is_some_and(|d| self.schema_or_prompt_literals.contains(d))
-            || skel_digest
-                .as_ref()
-                .is_some_and(|d| self.schema_or_prompt_literals.contains(d));
         let has_trusted_exact_match = all_seen_zones
             .first()
             .is_some_and(|&z| matches!(z, DataZone::Zone1 | DataZone::Zone2));
@@ -688,6 +697,7 @@ impl ArgZoneIndex {
                 forced_zone3: false,
                 ineligible_for_trust_inheritance: has_stealth_chars(raw) || strict_norm.is_none(),
                 confusable_of_trusted_value: true,
+                matched_schema_literal: false,
             };
         }
 
@@ -710,6 +720,7 @@ impl ArgZoneIndex {
                 forced_zone3: false,
                 ineligible_for_trust_inheritance: true,
                 confusable_of_trusted_value: false,
+                matched_schema_literal: is_schema_literal,
             };
         }
 
@@ -726,6 +737,7 @@ impl ArgZoneIndex {
             forced_zone3: false,
             ineligible_for_trust_inheritance: false,
             confusable_of_trusted_value: false,
+            matched_schema_literal: false,
         }
     }
 
@@ -1027,6 +1039,42 @@ mod tests {
         let forced = idx.resolve(&key, "DE89 3704 0044 0532 0130 00", ValueKind::Identifier);
         assert!(forced.forced_zone3);
         assert_eq!(forced.effective_zone, DataZone::Zone3);
+    }
+
+    #[test]
+    fn unobserved_schema_literal_is_flagged_so_consumers_cannot_drop_zone3() {
+        let key = test_key();
+        let mut idx = ArgZoneIndex::new(WorkloadIsolation::Ephemeral, 64);
+        idx.observe_tree_zone(DataZone::Zone2);
+        idx.register_schema_or_prompt_literal(&key, "PINNED-ACCT-73915562", ValueKind::Identifier);
+
+        // Never observed in content: no seen zones, not tenant-forced, not a
+        // confusable — the literal flag is the only signal a consumer can fold.
+        let literal = idx.resolve(&key, "pinned-acct-73915562", ValueKind::Identifier);
+        assert!(literal.matched_schema_literal);
+        assert!(literal.all_seen_zones.is_empty());
+        assert!(!literal.forced_zone3);
+        assert!(!literal.confusable_of_trusted_value);
+        assert!(literal.ineligible_for_trust_inheritance);
+        assert_eq!(literal.effective_zone, DataZone::Zone3);
+
+        // Homoglyph/case variant of the literal still matches via the skeleton.
+        let variant = idx.resolve(&key, "PINNED-ACCT-73915562\u{200b}", ValueKind::Identifier);
+        assert!(variant.matched_schema_literal);
+        assert_eq!(variant.effective_zone, DataZone::Zone3);
+
+        // An unrelated eligible unobserved value is NOT flagged and keeps the
+        // unmatched zone (no over-escalation of benign arguments).
+        let benign = idx.resolve(&key, "ORDER-REF-48151623", ValueKind::Identifier);
+        assert!(!benign.matched_schema_literal);
+        assert_eq!(benign.effective_zone, DataZone::Zone2);
+
+        // The flag is reported even when the INS-081 tenant list short-circuits.
+        idx.register_tenant_forced_zone3(&key, "PINNED-ACCT-73915562", ValueKind::Identifier);
+        let both = idx.resolve(&key, "PINNED-ACCT-73915562", ValueKind::Identifier);
+        assert!(both.forced_zone3);
+        assert!(both.matched_schema_literal);
+        assert_eq!(both.effective_zone, DataZone::Zone3);
     }
 
     #[test]

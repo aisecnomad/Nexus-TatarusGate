@@ -12,6 +12,13 @@
 //! API, `APR-069`, `APR-077`), so the payee and the amount are shown by the
 //! browser and signed into the client data. If the browser cannot confirm
 //! the payment, the page stops before requesting a plain signature.
+//!
+//! A denial on a payment ticket goes through the same confirmation: the desk
+//! refuses a plain assertion on such a ticket for either decision, and the
+//! library binds the ticket's payment data into a denial as into an approval.
+//! The dialog's wording is the browser's; the signed challenge carries the
+//! decision, so the page tells the approver that confirming after Deny signs
+//! the denial.
 
 use std::sync::OnceLock;
 
@@ -87,20 +94,25 @@ var options={publicKey:{challenge:b64uToBytes(c.body.challenge),rpId:rpId,userVe
 say('Touch your authenticator…');
 return navigator.credentials.get(options).then(function(cred){return {cred:cred,spc:false};});
 }
-function unsupportedPayment(){throw new Error('Open this link in a browser that supports Secure Payment Confirmation.');}
+function unsupportedPayment(c){
+if(c.body.decision==='deny'){throw new Error('This browser cannot sign for a payment ticket, so it cannot record a denial either. If no one approves the ticket, it expires and the payment does not run. To deny now, open this link in a browser that supports Secure Payment Confirmation.');}
+throw new Error('Open this link in a browser that supports Secure Payment Confirmation.');
+}
 function assertion(c){
 if(!payee){return plainAssertion(c);}
 var request=paymentRequest(c);
-if(!request){return unsupportedPayment();}
+if(!request){return unsupportedPayment(c);}
 return request.canMakePayment().then(function(offered){
-if(!offered){return unsupportedPayment();}
-say('Confirm the payee and the amount in your browser…');
+if(!offered){return unsupportedPayment(c);}
+// A payment ticket takes the browser's confirmation for either decision. The
+// signed challenge, not the dialog's wording, carries the decision.
+say(c.body.decision==='deny'?'Your browser shows its payment dialog. Confirming there signs your denial; the payment will not run.':'Confirm the payee and the amount in your browser…');
 return request.show().then(function(response){
 var cred=response.details;
 // The dialog collected an assertion. Only a later dispatch can settle the payment.
 return response.complete('unknown').then(function(){return {cred:cred,spc:true};});
 });
-},unsupportedPayment);
+},function(){return unsupportedPayment(c);});
 }
 function decide(rule,decision){
 var input=document.getElementById('entry-code');
@@ -358,7 +370,7 @@ pub fn render_page(model: &PageModel) -> String {
         html.push_str("</dd><dt>Instrument</dt><dd>");
         html.push_str(&escape(&payment.instrument));
         html.push_str(
-            "</dd></dl>\n<p>Your browser's own confirmation shows the payee and the amount again and signs them. Approve there only if they match the notice you received separately.</p>\n",
+            "</dd></dl>\n<p>Your browser's own confirmation shows the payee and the amount again and signs them. Approve there only if they match the notice you received separately. Deny uses the same dialog: confirming it after pressing Deny signs your denial, and the payment does not run.</p>\n",
         );
     }
     html.push_str("<h2>Preview</h2>\n");
@@ -513,7 +525,8 @@ pub fn render_enrol_not_found() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CodeWire, PageModel, PreviewWire, StateWire, render_page};
+    use super::{CodeWire, PageModel, PreviewWire, SCRIPT, StateWire, render_page};
+    use crate::wire::{HoldWire, PaymentWire};
     use tatarus_core::TaintFlags;
 
     fn page(scopes: Vec<String>) -> PageModel {
@@ -556,5 +569,55 @@ mod tests {
         );
         let empty = render_page(&page(Vec::new()));
         assert!(empty.contains("<dt>Scopes</dt><dd></dd>"));
+    }
+
+    /// A payment ticket takes the browser's confirmation for a denial as for an
+    /// approval, because the desk refuses a plain assertion on it for either
+    /// decision. The page must not fall back to a plain signature to deny; it
+    /// tells the approver that the payment dialog signs the denial instead.
+    #[test]
+    fn a_denial_on_a_payment_ticket_keeps_the_browser_confirmation_and_says_what_it_signs() {
+        // The only plain-assertion branch is the one for a ticket without a payee:
+        // the decision does not select the ceremony.
+        assert_eq!(SCRIPT.matches("return plainAssertion(c)").count(), 1);
+        assert!(SCRIPT.contains("if(!payee){return plainAssertion(c);}"));
+        assert!(!SCRIPT.contains("decision==='deny'){return plainAssertion"));
+        assert!(!SCRIPT.contains("decision==='deny'?plainAssertion"));
+        // The status and the refusal for a denial say what the dialog signs, and
+        // that an unsigned ticket never runs.
+        assert!(SCRIPT.contains(
+            "say(c.body.decision==='deny'?'Your browser shows its payment dialog. Confirming there signs your denial; the payment will not run.':'Confirm the payee and the amount in your browser…');"
+        ));
+        assert!(SCRIPT.contains("function unsupportedPayment(c){\nif(c.body.decision==='deny')"));
+        assert!(
+            SCRIPT.contains(
+                "If no one approves the ticket, it expires and the payment does not run."
+            )
+        );
+        assert!(!SCRIPT.contains("unsupportedPayment()"));
+
+        let mut model = page(vec!["ledger:transfer".to_owned()]);
+        model.holds = vec![HoldWire {
+            rule: "finance::grp".to_owned(),
+            approvers: "finance-approvers".to_owned(),
+            required: 1,
+            recorded: 0,
+        }];
+        model.payment = Some(PaymentWire {
+            payee: "acct_991".to_owned(),
+            amount: "2500.00".to_owned(),
+            currency: "USD".to_owned(),
+            instrument: "Treasury 0001".to_owned(),
+            instrument_icon: "https://approve.example/spc-instrument.png".to_owned(),
+            credential_ids: vec!["Y3JlZA".to_owned()],
+        });
+        let html = render_page(&model);
+        assert!(html.contains(r#" data-decision="deny" disabled>Deny</button>"#));
+        assert!(html.contains(
+            "Deny uses the same dialog: confirming it after pressing Deny signs your denial, and the payment does not run."
+        ));
+        // A plain ticket shows no payment explanation at all.
+        let plain = render_page(&page(Vec::new()));
+        assert!(!plain.contains("Deny uses the same dialog"));
     }
 }

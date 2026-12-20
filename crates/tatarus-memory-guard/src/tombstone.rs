@@ -29,6 +29,11 @@ pub enum ErasureState {
 pub struct Tombstone {
     /// The data subject whose entries were erased.
     subject: Subject,
+    /// Optional tenant boundary. When set, the tombstone applies only to
+    /// entries within this tenant; when absent, it applies only to unscoped
+    /// user entries.
+    #[serde(default)]
+    tenant_id: Option<String>,
     /// Partitions the erasure covers.
     partitions: Vec<Partition>,
     /// Content digests of the individual writes the erasure removes.
@@ -40,7 +45,7 @@ pub struct Tombstone {
 }
 
 impl Tombstone {
-    /// Creates a new tombstone in the `Pending` state.
+    /// Creates a new unscoped tombstone in the `Pending` state.
     #[must_use]
     pub fn new(
         subject: Subject,
@@ -50,6 +55,26 @@ impl Tombstone {
     ) -> Self {
         Self {
             subject,
+            tenant_id: None,
+            partitions,
+            write_digests,
+            requested_at,
+            state: ErasureState::Pending,
+        }
+    }
+
+    /// Creates a new tenant-scoped tombstone in the `Pending` state.
+    #[must_use]
+    pub fn for_tenant(
+        subject: Subject,
+        tenant_id: String,
+        partitions: Vec<Partition>,
+        write_digests: Vec<Sha256Digest>,
+        requested_at: UnixMillis,
+    ) -> Self {
+        Self {
+            subject,
+            tenant_id: Some(tenant_id),
             partitions,
             write_digests,
             requested_at,
@@ -61,6 +86,12 @@ impl Tombstone {
     #[must_use]
     pub fn subject(&self) -> &Subject {
         &self.subject
+    }
+
+    /// The tenant boundary this tombstone applies to, if any.
+    #[must_use]
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.tenant_id.as_deref()
     }
 
     /// Partitions this tombstone covers.

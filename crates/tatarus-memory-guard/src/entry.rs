@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use tatarus_core::{DataZone, Sha256Digest, SpiffeId, Subject, UnixMillis};
 
+use crate::guard::{MAX_SCRATCHPAD_TTL_MS, MIN_TTL_MS};
 use crate::partition::Partition;
 use crate::scope::MemoryScope;
 
@@ -99,7 +100,8 @@ pub struct MemoryEntry {
     /// How this entry was created.
     provenance: Provenance,
     /// Time-to-live in milliseconds from `written_at`. `None` means no
-    /// automatic expiry (but erasure requests still apply).
+    /// automatic expiry (but erasure requests still apply); only curated
+    /// entries may omit it.
     ttl_ms: Option<u64>,
 }
 
@@ -115,10 +117,21 @@ pub enum MemoryEntryError {
     /// TTL is too short to be useful (minimum 60 seconds).
     #[error("ttl must be >= 60000 ms, got {0}")]
     TtlTooShort(u64),
+    /// Scratchpad entries must expire; an entry without a TTL would keep
+    /// unreviewed agent output forever.
+    #[error("scratchpad entries require a ttl")]
+    ScratchpadWithoutTtl,
+    /// Scratchpad TTL exceeds [`MAX_SCRATCHPAD_TTL_MS`].
+    #[error("scratchpad ttl must be <= {MAX_SCRATCHPAD_TTL_MS} ms, got {0}")]
+    ScratchpadTtlTooLong(u64),
 }
 
 impl MemoryEntry {
     /// Creates a validated memory entry.
+    ///
+    /// A scratchpad entry needs a TTL between [`MIN_TTL_MS`] and
+    /// [`MAX_SCRATCHPAD_TTL_MS`]; a curated entry's retention is
+    /// policy-chosen and may be unbounded.
     pub fn new(
         digest: Sha256Digest,
         partition: Partition,
@@ -138,8 +151,18 @@ impl MemoryEntry {
             }
         }
         // TTL floor of 60 seconds.
-        if ttl_ms.is_some_and(|ttl| ttl < 60_000) {
-            return Err(MemoryEntryError::TtlTooShort(ttl_ms.unwrap_or(0)));
+        if let Some(ttl) = ttl_ms.filter(|ttl| *ttl < MIN_TTL_MS) {
+            return Err(MemoryEntryError::TtlTooShort(ttl));
+        }
+        // Scratchpad entries always expire, within the scratchpad lifetime.
+        if partition == Partition::Scratchpad {
+            match ttl_ms {
+                None => return Err(MemoryEntryError::ScratchpadWithoutTtl),
+                Some(ttl) if ttl > MAX_SCRATCHPAD_TTL_MS => {
+                    return Err(MemoryEntryError::ScratchpadTtlTooLong(ttl));
+                }
+                Some(_) => {}
+            }
         }
         Ok(Self {
             digest,
@@ -507,10 +530,61 @@ mod tests {
             expected
         );
 
-        // Negative: Curated + Zone3, Scratchpad + Zone1, TTL < 60,000 ms, and unknown fields all fail.
+        // Negative: Curated + Zone3, Scratchpad + Zone1, TTL < 60,000 ms,
+        // Scratchpad without TTL or above MAX_SCRATCHPAD_TTL_MS, and unknown fields all fail.
         assert!(decode("Curated", 3, Some(60_000), false).is_err());
         assert!(decode("Scratchpad", 1, Some(60_000), false).is_err());
         assert!(decode("Scratchpad", 2, Some(1), false).is_err());
+        assert!(decode("Scratchpad", 2, None, false).is_err());
+        assert!(decode("Scratchpad", 2, Some(u64::MAX), false).is_err());
+        assert!(decode("Scratchpad", 2, Some(MAX_SCRATCHPAD_TTL_MS + 1), false).is_err());
+        assert!(decode("Scratchpad", 2, Some(MAX_SCRATCHPAD_TTL_MS), false).is_ok());
         assert!(decode("Curated", 2, Some(60_000), true).is_err());
+    }
+
+    #[test]
+    fn scratchpad_rejects_missing_or_unbounded_ttl() {
+        assert_eq!(
+            MemoryEntry::new(
+                digest(),
+                Partition::Scratchpad,
+                MemoryScope::user(subject()),
+                provenance(DataZone::Zone2),
+                None,
+            ),
+            Err(MemoryEntryError::ScratchpadWithoutTtl)
+        );
+        assert_eq!(
+            MemoryEntry::new(
+                digest(),
+                Partition::Scratchpad,
+                MemoryScope::user(subject()),
+                provenance(DataZone::Zone2),
+                Some(u64::MAX),
+            ),
+            Err(MemoryEntryError::ScratchpadTtlTooLong(u64::MAX))
+        );
+        assert_eq!(
+            MemoryEntry::new(
+                digest(),
+                Partition::Scratchpad,
+                MemoryScope::user(subject()),
+                provenance(DataZone::Zone2),
+                Some(MAX_SCRATCHPAD_TTL_MS + 1),
+            ),
+            Err(MemoryEntryError::ScratchpadTtlTooLong(
+                MAX_SCRATCHPAD_TTL_MS + 1
+            ))
+        );
+        assert!(
+            MemoryEntry::new(
+                digest(),
+                Partition::Scratchpad,
+                MemoryScope::user(subject()),
+                provenance(DataZone::Zone2),
+                Some(MAX_SCRATCHPAD_TTL_MS),
+            )
+            .is_ok()
+        );
     }
 }

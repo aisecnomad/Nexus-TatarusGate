@@ -943,7 +943,7 @@ async fn vault_broker_exchange_refuses_write_effects_without_calling_vault() {
             mode: Arc::new(Mutex::new(Ok((true, true)))),
             queries: Arc::new(AtomicUsize::new(0)),
         }),
-        Namespace::parse("acme").unwrap(),
+        Namespace::parse("finance").unwrap(),
         StoreId::parse("store-acme").unwrap(),
         rel_routes,
     ));
@@ -1365,7 +1365,7 @@ async fn unguarded_sibling_route_on_protected_backend_fails_closed_at_runtime() 
             mode: Arc::new(Mutex::new(Ok((true, true)))),
             queries: Arc::new(AtomicUsize::new(0)),
         }),
-        Namespace::parse("acme").unwrap(),
+        Namespace::parse("finance").unwrap(),
         StoreId::parse("store-acme").unwrap(),
         routes,
     ));
@@ -1879,7 +1879,7 @@ fn security_adapters_startup_refuses_missing_or_uncovered_registry_bindings() {
                 "server_spiffe_id": "spiffe://acme.internal/ns/fga/sa/openfga",
                 "store_id": "01J00000000000000000000000",
                 "model_id": "01J00000000000000000000001",
-                "tenant": "acme",
+                "tenant": "finance",
                 "routes": [{
                     "route": rel_route,
                     "relation": "viewer",

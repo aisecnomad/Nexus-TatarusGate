@@ -103,9 +103,11 @@ fn split_pair<'a>(spec: &'a str, flag: &str) -> Result<(&'a str, &'a str)> {
     Ok((left, right))
 }
 
-/// Rejects `..` path components and verifies every existing ancestor component
-/// of `path` is a real directory (not a symlink), creating missing directory
-/// components along the way (`R2-M7`).
+/// Rejects `.` and `..` path components and verifies every existing ancestor
+/// component of `path` is a real directory (not a symlink), creating missing
+/// directory components along the way (`R2-M7`). Callers first pass `path`
+/// through [`ensure_canonical_destination`], because `Path::components` drops
+/// non-leading `.` segments that this walk would otherwise never see.
 fn create_parents_no_symlink_ancestors(path: &Path) -> Result<()> {
     use std::path::Component;
 
@@ -115,7 +117,9 @@ fn create_parents_no_symlink_ancestors(path: &Path) -> Result<()> {
             Component::ParentDir => {
                 bail!("destination path {} must not contain '..'", path.display());
             }
-            Component::CurDir => continue,
+            Component::CurDir => {
+                bail!("destination path {} must not contain '.'", path.display());
+            }
             Component::RootDir | Component::Prefix(_) => {
                 prefix.push(component.as_os_str());
                 continue;
@@ -150,25 +154,46 @@ fn create_parents_no_symlink_ancestors(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_no_parent_dir_component(path: &Path) -> Result<()> {
+/// Rejects every destination spelling whose kernel resolution can differ from
+/// the path the ancestor checks inspect (`CA-H10`). `Path::components` and
+/// `Path::parent` silently drop non-leading `.` segments, repeated `/` and a
+/// trailing `/`, whereas POSIX resolution follows a symlink named before any
+/// of them: `/work/link/.` would pass a component walk of `/work` and then let
+/// `lstat`, `chmod` or `remove_dir_all` act on the symlink's target. The raw
+/// bytes must therefore form an absolute path below `/` made only of
+/// non-empty segments other than `.` and `..`.
+fn ensure_canonical_destination(path: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    use std::path::Component;
     let raw = path.as_os_str().as_bytes();
+    let Some(relative) = raw.strip_prefix(b"/") else {
+        bail!("destination path {} must be absolute", path.display());
+    };
     ensure!(
-        !(raw.len() > 1 && raw.ends_with(b"/")),
-        "destination path {} must not end with a trailing '/'",
-        path.display()
+        !relative.is_empty(),
+        "destination path must not be the filesystem root"
     );
-    ensure!(
-        !path.components().any(|c| matches!(c, Component::ParentDir)),
-        "destination path {} must not contain '..'",
-        path.display()
-    );
+    for segment in relative.split(|byte| *byte == b'/') {
+        ensure!(
+            !segment.is_empty(),
+            "destination path {} must not contain empty segments ('//' or a trailing '/')",
+            path.display()
+        );
+        ensure!(
+            segment != b".",
+            "destination path {} must not contain '.'",
+            path.display()
+        );
+        ensure!(
+            segment != b"..",
+            "destination path {} must not contain '..'",
+            path.display()
+        );
+    }
     Ok(())
 }
 
 fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
-    ensure_no_parent_dir_component(path)?;
+    ensure_canonical_destination(path)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         create_parents_no_symlink_ancestors(parent)?;
     }
@@ -203,37 +228,43 @@ fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// Checks every ancestor of `destination` BEFORE removing any existing
-/// directory so a symlinked parent or grandparent can never cause
-/// `remove_dir_all` to delete files outside the staging mount (Low #10, `R2-M7`).
-fn reset_private_dir(destination: &Path) -> Result<()> {
-    ensure_no_parent_dir_component(destination)?;
-    if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
+/// Checks every ancestor of `path` BEFORE removing any existing directory so a
+/// symlinked parent or grandparent can never cause `remove_dir_all` to delete
+/// files outside the staging mount (Low #10, `R2-M7`, `CA-H10`). Only the
+/// private sibling a generation is copied into is reset; the live destination
+/// is replaced by [`install_staged_dir`] once that copy is complete.
+fn reset_private_dir(path: &Path) -> Result<()> {
+    ensure_canonical_destination(path)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         create_parents_no_symlink_ancestors(parent)?;
     }
-    match fs::symlink_metadata(destination) {
+    if existing_real_dir(path)? {
+        fs::remove_dir_all(path)
+            .with_context(|| format!("clean previous staging directory {}", path.display()))?;
+    }
+    DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .with_context(|| format!("create staging directory {}", path.display()))?;
+    fs::set_permissions(path, Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// Returns whether `path` exists, failing unless an existing entry is a real
+/// directory rather than a symlink or another file type.
+fn existing_real_dir(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure!(
                 !meta.file_type().is_symlink() && meta.is_dir(),
                 "destination {} is not a real directory",
-                destination.display()
+                path.display()
             );
-            fs::remove_dir_all(destination).with_context(|| {
-                format!("clean previous staging directory {}", destination.display())
-            })?;
+            Ok(true)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("inspect destination {}", destination.display()));
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("inspect destination {}", path.display())),
     }
-    DirBuilder::new()
-        .mode(0o700)
-        .create(destination)
-        .with_context(|| format!("create staging directory {}", destination.display()))?;
-    fs::set_permissions(destination, Permissions::from_mode(0o700))?;
-    Ok(())
 }
 
 fn resolve_generation(source: &Path, source_root: &Path) -> Result<(PathBuf, bool)> {
@@ -252,66 +283,144 @@ fn resolve_generation(source: &Path, source_root: &Path) -> Result<(PathBuf, boo
 }
 
 fn stage_directory(source: &Path, destination: &Path) -> Result<()> {
+    ensure_canonical_destination(destination)?;
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("destination directory path must have a parent directory")?;
+    create_parents_no_symlink_ancestors(parent)?;
+    existing_real_dir(destination)?;
+    let dir_name = destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("destination directory path must name a UTF-8 directory")?;
+    let staging = parent.join(format!(".{dir_name}.stage.{}", std::process::id()));
     let source_root = fs::canonicalize(source)
         .with_context(|| format!("resolve source directory {}", source.display()))?;
 
+    // Every generation is copied into a private sibling first, so a missing,
+    // escaping or non-regular source entry, a failed write or a concurrent
+    // rotation never touches the existing destination (`CA-L4`, `R2-L5`).
     for _ in 0..MAX_GENERATION_RETRIES {
-        let (generation, has_projection) = resolve_generation(source, &source_root)?;
-        reset_private_dir(destination)?;
-        let mut count = 0usize;
-        for entry in fs::read_dir(&generation)
-            .with_context(|| format!("read source directory {}", generation.display()))?
-        {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name_text = name
-                .to_str()
-                .with_context(|| format!("non-UTF-8 file name in {}", generation.display()))?;
-            if name_text.starts_with('.') {
-                continue;
-            }
-            let entry_path = entry.path();
-            let resolved = fs::canonicalize(&entry_path)
-                .with_context(|| format!("resolve staged file {}", entry_path.display()))?;
-            ensure!(
-                resolved.starts_with(&source_root),
-                "staged entry {} escapes source directory {}",
-                entry_path.display(),
-                source.display()
-            );
-            let meta = fs::symlink_metadata(&resolved)?;
-            ensure!(
-                meta.is_file(),
-                "expected regular file at {}, found non-regular entry",
-                resolved.display()
-            );
-            copy_readonly_0400(&resolved, &destination.join(&name))?;
-            count = count.saturating_add(1);
-        }
-        ensure!(
-            count > 0,
-            "source directory {} contained no regular files to stage",
-            source.display()
-        );
-        // Re-check `..data` after copying so a concurrent Kubernetes Secret
-        // rotation cannot leave mixed cert/key generations (Low #11).
-        if !has_projection {
-            return Ok(());
-        }
-        let (after, _) = resolve_generation(source, &source_root)?;
-        if after == generation {
+        let staged = stage_generation(source, &source_root, &staging)
+            .and_then(|consistent| {
+                if consistent {
+                    install_staged_dir(&staging, destination, parent)?;
+                }
+                Ok(consistent)
+            })
+            .inspect_err(|_| discard_staging_dir(&staging))?;
+        if staged {
             return Ok(());
         }
     }
-    drop(fs::remove_dir_all(destination));
+    discard_staging_dir(&staging);
     bail!(
         "source directory {} rotated concurrently during staging; refusing mixed generation",
         source.display()
     );
 }
 
+/// Copies the current `..data` generation of `source` into a fresh `staging`
+/// directory and returns whether that generation stayed current for the whole
+/// copy.
+fn stage_generation(source: &Path, source_root: &Path, staging: &Path) -> Result<bool> {
+    let (generation, has_projection) = resolve_generation(source, source_root)?;
+    reset_private_dir(staging)?;
+    let mut count = 0usize;
+    for entry in fs::read_dir(&generation)
+        .with_context(|| format!("read source directory {}", generation.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_text = name
+            .to_str()
+            .with_context(|| format!("non-UTF-8 file name in {}", generation.display()))?;
+        if name_text.starts_with('.') {
+            continue;
+        }
+        let entry_path = entry.path();
+        let resolved = fs::canonicalize(&entry_path)
+            .with_context(|| format!("resolve staged file {}", entry_path.display()))?;
+        ensure!(
+            resolved.starts_with(source_root),
+            "staged entry {} escapes source directory {}",
+            entry_path.display(),
+            source.display()
+        );
+        let meta = fs::symlink_metadata(&resolved)?;
+        ensure!(
+            meta.is_file(),
+            "expected regular file at {}, found non-regular entry",
+            resolved.display()
+        );
+        copy_readonly_0400(&resolved, &staging.join(&name))?;
+        count = count.saturating_add(1);
+    }
+    ensure!(
+        count > 0,
+        "source directory {} contained no regular files to stage",
+        source.display()
+    );
+    // Re-check `..data` after copying so a concurrent Kubernetes Secret
+    // rotation cannot leave mixed cert/key generations (Low #11).
+    if !has_projection {
+        return Ok(true);
+    }
+    let (after, _) = resolve_generation(source, source_root)?;
+    Ok(after == generation)
+}
+
+/// Publishes the completely staged `staging` directory at `destination`. An
+/// existing destination is swapped in one `renameat2(RENAME_EXCHANGE)` and the
+/// previous generation, now at `staging`, is removed afterwards, so readers
+/// see either the old or the new generation and never a partial one. Where the
+/// filesystem lacks exchange support the old destination is removed and the
+/// staged directory renamed into place; that path also runs only after every
+/// source file was validated and copied.
+fn install_staged_dir(staging: &Path, destination: &Path, parent: &Path) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags};
+    use rustix::io::Errno;
+
+    if existing_real_dir(destination)? {
+        match rustix::fs::renameat_with(CWD, staging, CWD, destination, RenameFlags::EXCHANGE) {
+            Ok(()) => {
+                fs::remove_dir_all(staging).with_context(|| {
+                    format!("remove previous generation from {}", staging.display())
+                })?;
+            }
+            Err(errno) if errno == Errno::INVAL || errno == Errno::NOSYS => {
+                fs::remove_dir_all(destination).with_context(|| {
+                    format!("clean previous staging directory {}", destination.display())
+                })?;
+                fs::rename(staging, destination).with_context(|| {
+                    format!("install staged directory {}", destination.display())
+                })?;
+            }
+            Err(errno) => {
+                return Err(errno)
+                    .with_context(|| format!("swap staged directory {}", destination.display()));
+            }
+        }
+    } else {
+        fs::rename(staging, destination)
+            .with_context(|| format!("install staged directory {}", destination.display()))?;
+    }
+    sync_dir(parent)
+}
+
+/// Best-effort removal of an abandoned staging sibling. A path that is no
+/// longer a real directory is left alone rather than followed.
+fn discard_staging_dir(staging: &Path) {
+    if fs::symlink_metadata(staging)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+    {
+        drop(fs::remove_dir_all(staging));
+    }
+}
+
 fn stage_single_file(source: &Path, destination: &Path) -> Result<()> {
-    ensure_no_parent_dir_component(destination)?;
+    ensure_canonical_destination(destination)?;
     let source_parent = source
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -416,6 +525,9 @@ fn copy_readonly_0400(source: &Path, destination: &Path) -> Result<()> {
 }
 
 fn bootstrap_journal_once(target: &Path, not_after: UnixMillis, now: UnixMillis) -> Result<()> {
+    // `Path::file_name`/`parent` drop a trailing `.`, so `/state/link/.` would
+    // otherwise chmod `/state` and probe the symlink's target (`CA-H10`).
+    ensure_canonical_destination(target)?;
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -629,5 +741,194 @@ mod tests {
         assert_eq!(fs::read(&dst_file).unwrap(), b"ok");
         assert!(stage_single_file(&src.join("missing"), &dst_file).is_err());
         assert_eq!(fs::read(&dst_file).unwrap(), b"ok");
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn entry_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Builds a real `0755` staging root holding `link-gp`, a symlink to a
+    /// populated `0755` victim directory outside the root.
+    fn symlinked_victim(tmp: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
+        let root = tmp.path().join("state");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, Permissions::from_mode(0o755)).unwrap();
+        let victim = tmp.path().join("victim-root");
+        fs::create_dir_all(victim.join("mid")).unwrap();
+        fs::write(victim.join("keep"), b"precious").unwrap();
+        fs::write(victim.join("mid/keep"), b"precious").unwrap();
+        fs::set_permissions(&victim, Permissions::from_mode(0o755)).unwrap();
+        let link = root.join("link-gp");
+        symlink(&victim, &link).unwrap();
+        (root, link, victim)
+    }
+
+    fn assert_victim_untouched(root: &Path, victim: &Path) {
+        assert_eq!(entry_names(victim), ["keep", "mid"]);
+        assert_eq!(fs::read(victim.join("keep")).unwrap(), b"precious");
+        assert_eq!(fs::read(victim.join("mid/keep")).unwrap(), b"precious");
+        assert_eq!(mode_of(victim), 0o755, "victim must not be chmodded");
+        assert_eq!(mode_of(root), 0o755, "staging root must not be chmodded");
+        assert_eq!(entry_names(root), ["link-gp"]);
+    }
+
+    #[test]
+    fn canonical_destination_accepts_plain_absolute_paths_only() {
+        for good in [
+            "/work",
+            "/work/identity",
+            "/var/lib/tatarus/private/.hidden",
+        ] {
+            ensure_canonical_destination(Path::new(good)).unwrap();
+        }
+        for bad in [
+            "",
+            "/",
+            "//",
+            "work/identity",
+            "./work",
+            "/work/",
+            "/work//identity",
+            "//work",
+            "/work/.",
+            "/work/./identity",
+            "/./work",
+            "/work/..",
+            "/work/../identity",
+        ] {
+            assert!(
+                ensure_canonical_destination(Path::new(bad)).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn dot_segment_after_symlink_cannot_reach_victim_through_any_entry_point() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a"), b"ok").unwrap();
+        let (root, link, victim) = symlinked_victim(&tmp);
+        let spell = |suffix: &str| PathBuf::from(format!("{}{suffix}", link.display()));
+
+        // `Path::parent` of `link-gp/.` is the real `state` directory, so the
+        // component-based ancestor walk alone never inspected the symlink.
+        for destination in [spell("/."), spell("/./mid"), spell("//mid"), spell("/")] {
+            assert!(stage_directory(&src, &destination).is_err());
+            assert_victim_untouched(&root, &victim);
+            assert!(reset_private_dir(&destination).is_err());
+            assert_victim_untouched(&root, &victim);
+            assert!(ensure_dir_mode(&destination, 0o700).is_err());
+            assert_victim_untouched(&root, &victim);
+            assert!(stage_single_file(&src.join("a"), &destination.join("token")).is_err());
+            assert_victim_untouched(&root, &victim);
+        }
+        let dotted_root = PathBuf::from(format!("{}/./link-gp", root.display()));
+        assert!(stage_directory(&src, &dotted_root).is_err());
+        assert!(stage_directory(&src, &link).is_err());
+        assert_victim_untouched(&root, &victim);
+
+        // The bootstrap path would otherwise chmod `state` to 0700 and record a
+        // marker beside the symlink.
+        let now = UnixMillis(1_800_000_000_000);
+        let deadline = UnixMillis(1_800_000_060_000);
+        assert!(bootstrap_journal_once(&spell("/."), deadline, now).is_err());
+        assert!(bootstrap_journal_once(&spell("/./journal"), deadline, now).is_err());
+        assert_victim_untouched(&root, &victim);
+
+        // The CLI entry point applies the same validation.
+        let args = StageArgs {
+            copy_dirs: vec![],
+            copy_files: vec![],
+            mkdirs: vec![format!("0700:{}/.", link.display())],
+            bootstrap_journal: None,
+            bootstrap_not_after: None,
+        };
+        assert!(run_stage_at(args, &SystemClock).is_err());
+        assert_victim_untouched(&root, &victim);
+
+        // A canonical spelling under the same root still works.
+        ensure_dir_mode(&root.join("private"), 0o700).unwrap();
+        assert_eq!(mode_of(&root.join("private")), 0o700);
+        bootstrap_journal_once(&root.join("private/journal"), deadline, now).unwrap();
+        assert!(root.join("private/journal").is_file());
+    }
+
+    #[test]
+    fn copy_dir_keeps_existing_destination_until_new_generation_is_complete() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        let dst = work.join("identity");
+        let old = tmp.path().join("old");
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("tls.crt"), b"old-cert").unwrap();
+        fs::write(old.join("tls.key"), b"old-key").unwrap();
+        stage_directory(&old, &dst).unwrap();
+
+        let assert_old_generation = || {
+            assert_eq!(
+                entry_names(&work),
+                ["identity"],
+                "no staging sibling may remain"
+            );
+            assert_eq!(entry_names(&dst), ["tls.crt", "tls.key"]);
+            assert_eq!(fs::read(dst.join("tls.crt")).unwrap(), b"old-cert");
+            assert_eq!(fs::read(dst.join("tls.key")).unwrap(), b"old-key");
+        };
+
+        // A non-regular entry is rejected even when valid files sit beside it.
+        let nested = tmp.path().join("nested");
+        fs::create_dir_all(nested.join("zz-subdir")).unwrap();
+        fs::write(nested.join("tls.crt"), b"new-cert").unwrap();
+        assert!(stage_directory(&nested, &dst).is_err());
+        assert_old_generation();
+
+        // An entry escaping the source root is rejected.
+        let escaping = tmp.path().join("escaping");
+        fs::create_dir(&escaping).unwrap();
+        fs::write(escaping.join("tls.crt"), b"new-cert").unwrap();
+        fs::write(tmp.path().join("outside"), b"secret").unwrap();
+        symlink(tmp.path().join("outside"), escaping.join("tls.key")).unwrap();
+        assert!(stage_directory(&escaping, &dst).is_err());
+        assert_old_generation();
+
+        // Missing and empty sources are rejected.
+        assert!(stage_directory(&tmp.path().join("missing"), &dst).is_err());
+        assert_old_generation();
+        let empty = tmp.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert!(stage_directory(&empty, &dst).is_err());
+        assert_old_generation();
+
+        // A valid new generation replaces the old one completely.
+        let new = tmp.path().join("new");
+        fs::create_dir(&new).unwrap();
+        fs::write(new.join("tls.crt"), b"new-cert").unwrap();
+        stage_directory(&new, &dst).unwrap();
+        assert_eq!(entry_names(&work), ["identity"]);
+        assert_eq!(entry_names(&dst), ["tls.crt"]);
+        assert_eq!(fs::read(dst.join("tls.crt")).unwrap(), b"new-cert");
+        assert_eq!(mode_of(&dst), 0o700);
+        assert_eq!(mode_of(&dst.join("tls.crt")), 0o400);
+
+        // A destination replaced by a symlink is refused and its target kept.
+        let victim = tmp.path().join("victim");
+        fs::create_dir(&victim).unwrap();
+        fs::write(victim.join("keep"), b"precious").unwrap();
+        let linked = work.join("linked");
+        symlink(&victim, &linked).unwrap();
+        assert!(stage_directory(&new, &linked).is_err());
+        assert_eq!(entry_names(&victim), ["keep"]);
+        assert_eq!(entry_names(&work), ["identity", "linked"]);
     }
 }

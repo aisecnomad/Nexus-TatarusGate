@@ -28,8 +28,8 @@ mod tombstone;
 
 pub use entry::{MemoryEntry, MemoryEntryError, Provenance};
 pub use guard::{
-    DEFAULT_SCRATCHPAD_TTL_MS, MIN_TTL_MS, ReadContext, ReadDeny, ReadVerdict, WriteContext,
-    WriteDeny, WriteVerdict, check_read, check_write,
+    DEFAULT_SCRATCHPAD_TTL_MS, MAX_SCRATCHPAD_TTL_MS, MIN_TTL_MS, ReadContext, ReadDeny,
+    ReadVerdict, WriteContext, WriteDeny, WriteVerdict, check_read, check_write,
 };
 pub use partition::{CURATED_POLICY, Partition, PartitionPolicy, SCRATCHPAD_POLICY};
 pub use scope::{MemoryScope, ReadGrant, check_read_access};

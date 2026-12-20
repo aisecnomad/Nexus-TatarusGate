@@ -18,6 +18,12 @@ use crate::tombstone::Tombstone;
 /// Default scratchpad TTL: 7 days in milliseconds.
 pub const DEFAULT_SCRATCHPAD_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
+/// Maximum scratchpad TTL: 30 days in milliseconds.
+///
+/// Scratchpad entries hold unreviewed agent output and must never be
+/// immortal (`None` or `u64::MAX`).
+pub const MAX_SCRATCHPAD_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
 /// Minimum TTL enforced on all entries.
 pub const MIN_TTL_MS: u64 = 60_000;
 
@@ -201,10 +207,15 @@ pub fn check_read(
     tombstones: &[Tombstone],
     stored_digest: Option<&Sha256Digest>,
 ) -> ReadVerdict {
-    // Tombstone check: a partition tombstone blocks entries owned by that
-    // erased data subject, while an explicit write-digest tombstone blocks
-    // that exact content digest wherever it appears.
+    // Tombstone check: a tombstone applies only within its matching tenant
+    // boundary (or unscoped user space when both are None). Within that
+    // boundary, a partition tombstone blocks entries owned by that erased
+    // data subject, while an explicit write-digest tombstone blocks that
+    // exact content digest.
     for ts in tombstones {
+        if ts.tenant_id() != entry.scope().tenant_id() {
+            continue;
+        }
         if (ts.subject() == entry.scope().owner() && ts.blocks_partition(entry.partition()))
             || ts.blocks_digest(entry.digest())
         {
@@ -672,6 +683,119 @@ mod tests {
                 zone: DataZone::Zone2,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn scratchpad_write_rejects_immortal_ttl() {
+        let v = check_write(
+            &clean_write_ctx(),
+            Partition::Scratchpad,
+            MemoryScope::user(alice()),
+            digest_a(),
+            Some(u64::MAX),
+            &[],
+        );
+        assert!(matches!(
+            v,
+            WriteVerdict::Deny(WriteDeny::EntryInvalid(
+                MemoryEntryError::ScratchpadTtlTooLong(u64::MAX)
+            ))
+        ));
+    }
+
+    #[test]
+    fn tombstone_is_isolated_to_its_tenant_for_partition_and_digest() {
+        let prov = Provenance::new(alice(), tree(), DataZone::Zone2, UnixMillis(100_000));
+        let entry = MemoryEntry::new(
+            digest_a(),
+            Partition::Curated,
+            MemoryScope::tenant_user(alice(), "tenant-a".to_owned()),
+            prov,
+            None,
+        )
+        .expect("valid");
+        let ctx_a = ReadContext {
+            reader: alice(),
+            reader_tenant: Some("tenant-a".to_owned()),
+            grants: vec![],
+            now: UnixMillis(200_000),
+        };
+
+        // A tombstone for tenant-b (matching both subject+partition AND digest)
+        // must not affect tenant-a.
+        let ts_other_tenant = Tombstone::for_tenant(
+            alice(),
+            "tenant-b".to_owned(),
+            vec![Partition::Curated],
+            vec![digest_a()],
+            UnixMillis(150_000),
+        );
+        assert!(matches!(
+            check_read(&ctx_a, &entry, &[ts_other_tenant], None),
+            ReadVerdict::Accept { .. }
+        ));
+
+        // An unscoped tombstone must not match a tenant-scoped entry.
+        let ts_unscoped = Tombstone::new(
+            alice(),
+            vec![Partition::Curated],
+            vec![digest_a()],
+            UnixMillis(150_000),
+        );
+        assert!(matches!(
+            check_read(&ctx_a, &entry, &[ts_unscoped], None),
+            ReadVerdict::Accept { .. }
+        ));
+
+        // A tombstone scoped to tenant-a blocks the read.
+        let ts_same_tenant = Tombstone::for_tenant(
+            alice(),
+            "tenant-a".to_owned(),
+            vec![Partition::Curated],
+            vec![],
+            UnixMillis(150_000),
+        );
+        assert!(matches!(
+            check_read(&ctx_a, &entry, &[ts_same_tenant], None),
+            ReadVerdict::Deny(ReadDeny::TombstoneBlocked)
+        ));
+    }
+
+    #[test]
+    fn cross_tenant_grant_denied_in_check_read() {
+        let prov = Provenance::new(alice(), tree(), DataZone::Zone2, UnixMillis(100_000));
+        let entry = MemoryEntry::new(
+            digest_a(),
+            Partition::Curated,
+            MemoryScope::tenant_user(alice(), "tenant-a".to_owned()),
+            prov,
+            None,
+        )
+        .expect("valid");
+        let ctx_wrong_grant = ReadContext {
+            reader: bob(),
+            reader_tenant: Some("tenant-a".to_owned()),
+            grants: vec![
+                ReadGrant::new(bob(), alice()),
+                ReadGrant::for_tenant(bob(), alice(), "tenant-b".to_owned()),
+            ],
+            now: UnixMillis(200_000),
+        };
+        assert!(matches!(
+            check_read(&ctx_wrong_grant, &entry, &[], None),
+            ReadVerdict::Deny(ReadDeny::AccessDenied)
+        ));
+
+        let ctx_matching_grant = ReadContext {
+            reader: bob(),
+            reader_tenant: Some("tenant-a".to_owned()),
+            grants: vec![ReadGrant::for_tenant(bob(), alice(), "tenant-a".to_owned())],
+            now: UnixMillis(200_000),
+        };
+        assert!(matches!(
+            check_read(&ctx_matching_grant, &entry, &[], None),
+            ReadVerdict::Accept { .. }
         ));
     }
 }

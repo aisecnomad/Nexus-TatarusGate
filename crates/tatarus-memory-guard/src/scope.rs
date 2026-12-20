@@ -59,13 +59,32 @@ pub struct ReadGrant {
     reader: Subject,
     /// Whose entries they may read.
     owner: Subject,
+    /// Optional tenant boundary. Must match the entry's [`MemoryScope::tenant_id`];
+    /// an unscoped grant never unlocks a tenant-scoped entry and a grant issued
+    /// for one tenant never applies to another.
+    #[serde(default)]
+    tenant_id: Option<String>,
 }
 
 impl ReadGrant {
-    /// Creates a new read grant.
+    /// Creates a new unscoped read grant (applies only to unscoped user entries).
     #[must_use]
     pub fn new(reader: Subject, owner: Subject) -> Self {
-        Self { reader, owner }
+        Self {
+            reader,
+            owner,
+            tenant_id: None,
+        }
+    }
+
+    /// Creates a new read grant scoped to a specific tenant.
+    #[must_use]
+    pub fn for_tenant(reader: Subject, owner: Subject, tenant_id: String) -> Self {
+        Self {
+            reader,
+            owner,
+            tenant_id: Some(tenant_id),
+        }
     }
 
     /// The reader.
@@ -79,12 +98,19 @@ impl ReadGrant {
     pub fn owner(&self) -> &Subject {
         &self.owner
     }
+
+    /// The tenant boundary this grant applies to, if any.
+    #[must_use]
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.tenant_id.as_deref()
+    }
 }
 
 /// Checks whether a subject may read an entry in the given scope.
 ///
 /// Returns `true` if the reader is within the entry's tenant boundary (when
-/// set) and either owns the entry or holds a matching [`ReadGrant`].
+/// set) and either owns the entry or holds a matching [`ReadGrant`] scoped to
+/// the exact same tenant boundary.
 /// Cross-tenant reads are always denied, even for the same subject identifier.
 #[must_use]
 pub fn check_read_access(
@@ -105,10 +131,10 @@ pub fn check_read_access(
     if reader == scope.owner() {
         return true;
     }
-    // Check for a matching grant.
-    grants
-        .iter()
-        .any(|g| g.reader() == reader && g.owner() == scope.owner())
+    // Check for a matching grant scoped to the exact same tenant boundary.
+    grants.iter().any(|g| {
+        g.reader() == reader && g.owner() == scope.owner() && g.tenant_id() == scope.tenant_id()
+    })
 }
 
 #[cfg(test)]
@@ -158,7 +184,7 @@ mod tests {
     #[test]
     fn cross_tenant_read_is_always_denied() {
         let scope = MemoryScope::tenant_user(alice(), "tenant-a".to_string());
-        let grant = ReadGrant::new(bob(), alice());
+        let grant = ReadGrant::for_tenant(bob(), alice(), "tenant-a".to_string());
         assert!(!check_read_access(
             &bob(),
             &scope,
@@ -170,8 +196,44 @@ mod tests {
     #[test]
     fn same_tenant_grant_works() {
         let scope = MemoryScope::tenant_user(alice(), "tenant-a".to_string());
-        let grant = ReadGrant::new(bob(), alice());
+        let grant = ReadGrant::for_tenant(bob(), alice(), "tenant-a".to_string());
         assert!(check_read_access(
+            &bob(),
+            &scope,
+            Some("tenant-a"),
+            &[grant]
+        ));
+    }
+
+    #[test]
+    fn unscoped_grant_cannot_read_tenant_scoped_entry() {
+        let scope = MemoryScope::tenant_user(alice(), "tenant-a".to_string());
+        let grant = ReadGrant::new(bob(), alice());
+        assert!(!check_read_access(
+            &bob(),
+            &scope,
+            Some("tenant-a"),
+            &[grant]
+        ));
+    }
+
+    #[test]
+    fn foreign_tenant_grant_cannot_read_entry_even_when_reader_in_entry_tenant() {
+        let scope = MemoryScope::tenant_user(alice(), "tenant-a".to_string());
+        let grant = ReadGrant::for_tenant(bob(), alice(), "tenant-b".to_string());
+        assert!(!check_read_access(
+            &bob(),
+            &scope,
+            Some("tenant-a"),
+            &[grant]
+        ));
+    }
+
+    #[test]
+    fn tenant_scoped_grant_cannot_read_unscoped_entry() {
+        let scope = MemoryScope::user(alice());
+        let grant = ReadGrant::for_tenant(bob(), alice(), "tenant-a".to_string());
+        assert!(!check_read_access(
             &bob(),
             &scope,
             Some("tenant-a"),
@@ -182,7 +244,7 @@ mod tests {
     #[test]
     fn no_tenant_reader_cannot_read_tenant_scoped_entry() {
         let scope = MemoryScope::tenant_user(alice(), "tenant-a".to_string());
-        let grant = ReadGrant::new(bob(), alice());
+        let grant = ReadGrant::for_tenant(bob(), alice(), "tenant-a".to_string());
         assert!(!check_read_access(&bob(), &scope, None, &[grant]));
     }
 }
