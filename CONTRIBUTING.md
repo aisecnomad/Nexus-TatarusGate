@@ -70,6 +70,7 @@ py=tools/traceability/.venv/bin/python
 "$py" -m pip install --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
 "$py" tools/traceability/validate.py
 "$py" tools/traceability/coverage.py --check
+"$py" tools/traceability/known_limits.py --check
 "$py" tools/traceability/evidence.py --check
 "$py" tools/traceability/acceptance.py
 "$py" -m unittest discover -s tools/traceability

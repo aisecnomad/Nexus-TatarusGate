@@ -8,6 +8,7 @@ The register gives each of the specification’s 3,889 normative statements a st
 | [`component-code.yaml`](component-code.yaml) | For each component in the register's vocabulary, what code exists on this branch (`none`, `primitives`, `library`) and on other branches. A judgement about code, kept by hand. | `python3 tools/traceability/coverage.py --check` |
 | [`coverage.md`](coverage.md) | Generated from the two above. Counts the requirements that cannot be met yet because they name a component nobody has built. | `python3 tools/traceability/coverage.py --check` |
 | [`evidence.yaml`](evidence.yaml) | Hand-kept. For a requirement, the named tests that exercise it, what they show and what they do not. | `python3 tools/traceability/evidence.py --check` (every requirement and test exists), `--run` (every named test passes) |
+| [`../kernel/known-limits.md`](../kernel/known-limits.md) | Hand-kept list of review findings that were not fixed. Each row that says it is pinned by a test names it. | `python3 tools/traceability/known_limits.py --check` (every cited test must exist and be a test; a fixed finding leaves the page) |
 | [`evidence.md`](evidence.md) | Generated from `evidence.yaml` and the register. | `python3 tools/traceability/evidence.py --write`; a stale page fails `--check` |
 
 ## What this does not give you
