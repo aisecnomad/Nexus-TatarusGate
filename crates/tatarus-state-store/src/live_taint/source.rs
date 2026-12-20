@@ -113,8 +113,8 @@ impl CachedObservation {
 /// produced by [`Authority`].
 ///
 /// Security invariants:
-/// - **No downgrade:** once `untrusted_content` or `sensitive_data` is set for
-///   a `(tenant, tree)`, any observation that clears either flag is rejected
+/// - **No downgrade:** while a `(tenant, tree)` entry is cached, any observation
+///   that clears a recorded `untrusted_content` or `sensitive_data` flag is rejected
 ///   with [`TaintCacheError::TaintDowngrade`].
 /// - **Monotonic revisions:** any observation with a lower revision than the
 ///   recorded minimum is rejected with [`TaintCacheError::RevisionRollback`].
@@ -125,10 +125,11 @@ impl CachedObservation {
 ///   resolves to [`TaintView::Unknown`].
 /// - **Bounded memory:** at most `capacity` (`<= MAX_CACHED_TREES`) entries
 ///   are kept. Among untainted entries, evict expired ones first, then the oldest.
-///   A tainted entry is never evicted to make room: if every remaining entry
-///   is tainted, the new observation is not cached and that tree reads
-///   [`TaintView::Unknown`]. An evicted tree also resolves to
-///   [`TaintView::Unknown`].
+///   If every entry is tainted, the oldest can be evicted only when the
+///   incoming observation is more than `TREE_MAX_TTL` plus five minutes
+///   newer than that entry's latest observation. Otherwise the new tree
+///   stays uncached. Both uncached and evicted trees resolve to
+///   [`TaintView::Unknown`] until a new observation is cached.
 pub struct MonotonicTaintCache {
     max_age: Duration,
     capacity: usize,

@@ -114,5 +114,23 @@ BEGIN
            ARRAY[sha256('promoted 4'::bytea), source, live_origin, live_origin]) IS DISTINCT FROM 1 THEN
         RAISE EXCEPTION 'derived write refused when full transitive promoted lineage was included';
     END IF;
+    -- Only the legacy promotion path records a source without derived rows.
+    -- Exercise its promoted_from_* check independently of the derived table.
+    IF tatarus_memory.promote(
+           'finance', 'test', home, source, 'test', sealed,
+           other, sha256('legacy copy'::bytea), 'test', sealed, 9000000000000) IS DISTINCT FROM 1 THEN
+        RAISE EXCEPTION 'legacy promotion refused a plain source';
+    END IF;
+    IF EXISTS (SELECT FROM tatarus_memory.derived WHERE address = sha256('legacy copy'::bytea)) THEN
+        RAISE EXCEPTION 'legacy fixture unexpectedly has derived rows';
+    END IF;
+    IF tatarus_memory.put_with_lineage(sha256('derived from legacy'::bytea), home, 'test', sealed,
+           ARRAY[other], ARRAY[sha256('legacy copy'::bytea)]) IS DISTINCT FROM -1 THEN
+        RAISE EXCEPTION 'derived write omitted a legacy promotion source';
+    END IF;
+    IF tatarus_memory.put_with_lineage(sha256('derived from legacy'::bytea), home, 'test', sealed,
+           ARRAY[other, home], ARRAY[sha256('legacy copy'::bytea), source]) IS DISTINCT FROM 1 THEN
+        RAISE EXCEPTION 'derived write refused complete legacy promotion lineage';
+    END IF;
 END $$;
 ROLLBACK;

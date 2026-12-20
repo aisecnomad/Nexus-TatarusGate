@@ -119,10 +119,13 @@ owner. On an existing database apply only outstanding migrations. Apply each
 file atomically and budget for exclusive table locks. If `derived` already
 exists, upgrade by applying the marked section of `sql/derived.sql` from
 `valid_lineage_addresses` through the final `REVOKE` in one migration-owner
-transaction. That section re-creates `lock_subject`, `lock_partition`, `put`,
-`promote` and, where `sql/holds.sql` has not yet dropped it, the
-three-argument `set_legal_hold` with exactly the bodies of `sql/erasure.sql`
-and `sql/promotion.sql`. A database migrated before those files gained their
+transaction. That section restores the guards from `sql/erasure.sql` in
+`lock_subject`, `lock_partition`, `put` and the three-argument `set_legal_hold`
+where it still exists. The legacy `promote` function retains the checks in
+`sql/promotion.sql` and now refuses derived sources. Use `promote_with_lineage`
+for those sources. A derived write must include every recorded origin,
+including the original source of a legacy promotion.
+A database migrated before those files gained their
 NULL, 32-byte and key-length guards and the length-framed subject lock
 otherwise keeps the old definer bodies. Replacement keeps each function's
 owner and grants, and the section is idempotent on a fresh database. Subject

@@ -20,13 +20,14 @@
 //! 4. **Expiry and tombstones.** Scratchpad entries require a TTL. Erasure
 //!    creates a tombstone that persists until all replicas confirm deletion.
 //!
-//! # Migrating stored tombstones
+//! # Migrating stored tenant scopes and tombstones
 //!
-//! Every serialized [`Tombstone`] must include `tenant_id`, including those
-//! in [`ErasureRecord`]. For legacy records, recover the tenant from the
-//! original erasure request. Use an explicit `null` only for confirmed
-//! unscoped entries. If the scope is unknown, keep affected reads blocked
-//! until the record can be reconciled. Apply the same migration on restore.
+//! Every serialized [`MemoryScope`], [`ReadGrant`] and [`Tombstone`] must include
+//! `tenant_id`, including tombstones in [`ErasureRecord`]. Recover missing
+//! tenant IDs from the original ownership, grant or erasure records. Use
+//! explicit `null` only for confirmed unscoped entries or grants. If the
+//! scope is unknown, keep affected reads blocked until the record can be
+//! reconciled. Apply the same migration on restore.
 //!
 //! # Status: library-only
 //!
