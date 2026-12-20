@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tatarusgate.example/schemas/gateway-request.json",
+  "title": "TatarusGate gateway request",
+  "description": "Wire JSON for a gateway request from an SDK client, aligned with crates/tatarus-sdk/src/request.rs::GatewayRequest. The request identifies the tool and the calling agent.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["tool_name", "caller_id", "created_at"],
+  "properties": {
+    "tool_name": {
+      "type": "string",
+      "description": "The tool being called.",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "caller_id": {
+      "type": "string",
+      "description": "SPIFFE ID of the calling agent.",
+      "pattern": "^spiffe://[^/]+/.+"
+    },
+    "created_at": {
+      "type": "integer",
+      "description": "When the request was created, in milliseconds since the Unix epoch.",
+      "minimum": 0
+    }
+  }
+}

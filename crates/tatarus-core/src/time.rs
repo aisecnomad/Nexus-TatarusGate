@@ -12,6 +12,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 /// A point in time: milliseconds since the Unix epoch, UTC.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+/// use tatarus_core::UnixMillis;
+///
+/// let t = UnixMillis::from_secs(1_700_000_000);
+/// assert_eq!(t.as_secs(), 1_700_000_000);
+///
+/// let later = t.plus(Duration::from_secs(60));
+/// assert_eq!(later.since(t), Duration::from_secs(60));
+/// ```
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default,
 )]
@@ -146,6 +159,18 @@ impl Clock for SystemClock {
 }
 
 /// A clock that moves only when told to. For tests and simulations.
+///
+/// # Examples
+///
+/// ```
+/// use tatarus_core::{Clock, ManualClock, UnixMillis};
+///
+/// let clock = ManualClock::new(UnixMillis::from_secs(1_700_000_000));
+/// assert_eq!(clock.now(), UnixMillis::from_secs(1_700_000_000));
+///
+/// clock.set(UnixMillis::from_secs(1_700_000_060));
+/// assert_eq!(clock.now(), UnixMillis::from_secs(1_700_000_060));
+/// ```
 #[derive(Debug, Default)]
 pub struct ManualClock(AtomicI64);
 
