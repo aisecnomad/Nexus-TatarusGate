@@ -799,17 +799,17 @@ mod tests {
         ));
         let (_parent, dir, _store) = new_store();
         assert!(SoftwareKeyStore::open(&dir).is_ok());
-        // Exercise the real `open -> check_private -> check_ownership` path
-        // against a root-owned directory whenever the test runs non-root.
-        // `/` is owned by uid 0 and mode 0755, so getting `NotOwned` (not
-        // `InsecurePermissions`) proves owner is checked before mode on `open`.
-        if me != 0 {
+        // User namespaces can map the owner of / to an overflow UID.
+        // The error must identify the actual owner before checking mode.
+        let root = Path::new("/");
+        let root_uid = fs::symlink_metadata(root).unwrap().uid();
+        if root_uid != me {
             assert!(matches!(
-                SoftwareKeyStore::open(Path::new("/")),
+                SoftwareKeyStore::open(root),
                 Err(KeyStoreError::NotOwned {
                     what: "store directory",
-                    owner: 0
-                })
+                    owner
+                }) if owner == root_uid
             ));
         }
     }
