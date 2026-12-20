@@ -20,7 +20,8 @@ const MAX_GENERATION_RETRIES: usize = 3;
 pub(crate) struct StageArgs {
     /// Copy every non-hidden regular file from `SOURCE_DIR` into a fresh `0700`
     /// `DEST_DIR` with mode `0400` (`SOURCE_DIR:DEST_DIR`). Verifies atomic
-    /// Kubernetes `..data` generation consistency across the copy.
+    /// Kubernetes `..data` generation consistency across the copy. A relative
+    /// directory destination is resolved from the current working directory.
     #[arg(long = "copy-dir", value_name = "SOURCE_DIR:DEST_DIR")]
     pub copy_dirs: Vec<String>,
     /// Copy one projected or regular file `SOURCE_FILE` to `DEST_FILE` with
@@ -62,7 +63,19 @@ fn run_stage_at(args: StageArgs, clock: &dyn Clock) -> Result<()> {
     }
     for spec in &args.copy_dirs {
         let (src, dst) = split_pair(spec, "--copy-dir")?;
-        stage_directory(Path::new(src), Path::new(dst))?;
+        // Keep the original spelling for the raw segment checks below. Do
+        // not canonicalize a destination or follow any of its symlinks.
+        let destination = if Path::new(dst).is_absolute() {
+            PathBuf::from(dst)
+        } else {
+            let relative = dst.strip_prefix("./").unwrap_or(dst);
+            ensure!(
+                !relative.is_empty() && !relative.starts_with('/'),
+                "invalid relative directory destination"
+            );
+            std::env::current_dir()?.join(relative)
+        };
+        stage_directory(Path::new(src), &destination)?;
     }
     for spec in &args.copy_files {
         let (src, dst) = split_pair(spec, "--copy-file")?;
