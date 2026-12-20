@@ -270,3 +270,105 @@ fn a_live_token_toward_a_backend_the_file_now_marks_a_sink_is_not_renewed() {
     assert_eq!(renewed.claims.scope.to_claim(), "a2a:invoke");
     assert_eq!(charged(&svc, &root), before.0 + 1);
 }
+
+struct ScopedTaintSource {
+    expected_tenant: tatarus_core::Namespace,
+    expected_tree: tatarus_core::Txn,
+    view: tatarus_core::TaintView,
+}
+
+impl tatarus_token_service::TaintSource for ScopedTaintSource {
+    fn taint_view(
+        &self,
+        tenant: &tatarus_core::Namespace,
+        tree: &tatarus_core::Txn,
+        _now: tatarus_core::UnixMillis,
+    ) -> tatarus_core::TaintView {
+        if tenant == &self.expected_tenant && tree == &self.expected_tree {
+            self.view
+        } else {
+            tatarus_core::TaintView::Unknown
+        }
+    }
+}
+
+#[test]
+fn a_live_taint_source_permits_a_verified_clean_tree_and_blocks_tainted_or_cross_tenant_trees() {
+    use std::sync::Arc;
+    use tatarus_core::{Namespace, TaintFlags, TaintView};
+
+    let world = Phase1World::new();
+    let mut svc = service_on(&world, &catalog_with_a_sink(&world));
+    let root = root_to_specialist(&world, &mut svc);
+    let specialist = specialist(&world);
+
+    // 1. Cross-tenant clean record (`other` instead of `finance`) fails closed.
+    svc.set_taint_source(Arc::new(ScopedTaintSource {
+        expected_tenant: Namespace::parse("other").unwrap(),
+        expected_tree: root.claims.txn.clone(),
+        view: TaintView::Known(TaintFlags::CLEAN),
+    }));
+    assert_eq!(
+        exchange(
+            &world,
+            &specialist,
+            &mut svc,
+            &root,
+            "ledger-mcp",
+            &["ledger:read"]
+        )
+        .err(),
+        Some(approval_required())
+    );
+
+    // 2. Tainted record (`untrusted_content` + `sensitive_data`) blocks sink.
+    svc.set_taint_source(Arc::new(ScopedTaintSource {
+        expected_tenant: Namespace::parse("finance").unwrap(),
+        expected_tree: root.claims.txn.clone(),
+        view: TaintView::Known(TaintFlags::ALL),
+    }));
+    assert_eq!(
+        exchange(
+            &world,
+            &specialist,
+            &mut svc,
+            &root,
+            "ledger-mcp",
+            &["ledger:read"]
+        )
+        .err(),
+        Some(approval_required())
+    );
+
+    // 3. Verified clean record for the exact `(finance, txn)` permits exchange.
+    svc.set_taint_source(Arc::new(ScopedTaintSource {
+        expected_tenant: Namespace::parse("finance").unwrap(),
+        expected_tree: root.claims.txn.clone(),
+        view: TaintView::Known(TaintFlags::CLEAN),
+    }));
+    let read = exchange(
+        &world,
+        &specialist,
+        &mut svc,
+        &root,
+        "ledger-mcp",
+        &["ledger:read"],
+    )
+    .unwrap();
+    assert_eq!(read.claims.scope.to_claim(), "ledger:read");
+
+    // 4. Reverting to `UnknownTaintSource` immediately restores fail-closed refusal.
+    svc.set_taint_source(Arc::new(tatarus_token_service::UnknownTaintSource));
+    assert_eq!(
+        exchange(
+            &world,
+            &specialist,
+            &mut svc,
+            &root,
+            "ledger-mcp",
+            &["ledger:read"]
+        )
+        .err(),
+        Some(approval_required())
+    );
+}

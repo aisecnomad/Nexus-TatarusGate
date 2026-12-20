@@ -46,6 +46,7 @@ default-members = [
     "crates/tatarus-revocation-state",
     "crates/tatarus-schema",
     "crates/tatarus-sidecar",
+    "crates/tatarus-state-store",
     "crates/tatarus-token",
     "crates/tatarus-token-api",
     "crates/tatarus-token-service",

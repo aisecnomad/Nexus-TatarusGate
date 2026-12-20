@@ -21,12 +21,6 @@
 //!   and keeps a reserve for light workloads (`CCA-056`), and holds
 //!   `sub -> PersonId` in one erasable record
 //!   (`DEP-092`, `DEP-093`, `DEP-153`, `CMP-067`).
-//!
-//! # Status: library-only
-//!
-//! No binary in this repository links this crate, so nothing it implements is in
-//! force in a deployment built from this repository. See
-//! `docs/kernel/crate-status.md`.
 
 pub mod fenced_db;
 pub mod live_taint;
@@ -36,6 +30,10 @@ pub mod volatile;
 pub use fenced_db::{
     ClusterDbState, FencedTokenDatabase, FencingEpoch, MintCommitReceipt, MintTransaction,
     PRIMARY_DB_DEADLINE, PRIMARY_LOSS_TREE_SURVIVAL, PrimaryLease, StateStoreError, TxnRecord,
+};
+pub use live_taint::{
+    DEFAULT_TAINT_CACHE_MAX_AGE, MAX_CACHED_TREES, MonotonicTaintCache, TaintCacheError,
+    TaintSource, UnknownTaintSource,
 };
 pub use topology::{
     MAX_ZONE_NAME_LEN, MIN_POSTGRES_ZONES, StoreDeploymentConfig, StoreEncryptionConfig,

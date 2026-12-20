@@ -36,6 +36,7 @@
       "tatarus-registry",
       "tatarus-revocation",
       "tatarus-schema",
+      "tatarus-state-store",
       "tatarus-token",
       "tatarus-token-api",
       "tatarus-token-service",
@@ -77,6 +78,7 @@
       "tatarus-revocation-api",
       "tatarus-revocation-state",
       "tatarus-schema",
+      "tatarus-state-store",
       "tatarus-token",
       "tatarus-token-api",
       "tatarus-token-service",
@@ -141,6 +143,7 @@
       "tatarus-revocation-api",
       "tatarus-revocation-state",
       "tatarus-schema",
+      "tatarus-state-store",
       "tatarus-token",
       "tatarus-token-api",
       "tatarus-token-service",
@@ -182,6 +185,7 @@
       "tatarus-federation",
       "tatarus-idp-events",
       "tatarus-idp-session",
+      "tatarus-inspection",
       "tatarus-keymanager-pkcs11",
       "tatarus-mcp",
       "tatarus-net",
@@ -191,6 +195,7 @@
       "tatarus-revocation",
       "tatarus-revocation-api",
       "tatarus-revocation-state",
+      "tatarus-state-store",
       "tatarus-token",
       "tatarus-token-api",
       "tatarus-token-service",
@@ -498,7 +503,8 @@
         "tatarus-devproxy",
         "tatarus-engined",
         "tatarus-extproc-server",
-        "tatarus-inspectd"
+        "tatarus-inspectd",
+        "tatarus-tokend"
       ]
     },
     "tatarus-keymanager-pkcs11": {
@@ -723,8 +729,13 @@
     },
     "tatarus-state-store": {
       "path": "crates/tatarus-state-store",
-      "tier": "experimental",
-      "linked_by": []
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-connector",
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
+      ]
     },
     "tatarus-token": {
       "path": "crates/tatarus-token",
