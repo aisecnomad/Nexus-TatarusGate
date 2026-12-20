@@ -15,7 +15,9 @@ pub struct MemoryScope {
     /// The owning subject.
     owner: Subject,
     /// Optional tenant boundary. When set, only subjects in the same
-    /// tenant may receive a read grant.
+    /// tenant may receive a read grant. Must be present (explicit `null` for
+    /// unscoped entries) on deserialize so legacy records fail closed.
+    #[serde(deserialize_with = "Option::deserialize")]
     tenant_id: Option<String>,
 }
 
@@ -61,8 +63,9 @@ pub struct ReadGrant {
     owner: Subject,
     /// Optional tenant boundary. Must match the entry's [`MemoryScope::tenant_id`];
     /// an unscoped grant never unlocks a tenant-scoped entry and a grant issued
-    /// for one tenant never applies to another.
-    #[serde(default)]
+    /// for one tenant never applies to another. Must be present (explicit `null`
+    /// for unscoped grants) on deserialize so legacy records fail closed.
+    #[serde(deserialize_with = "Option::deserialize")]
     tenant_id: Option<String>,
 }
 
@@ -246,5 +249,89 @@ mod tests {
         let scope = MemoryScope::tenant_user(alice(), "tenant-a".to_string());
         let grant = ReadGrant::for_tenant(bob(), alice(), "tenant-a".to_string());
         assert!(!check_read_access(&bob(), &scope, None, &[grant]));
+    }
+
+    #[test]
+    fn legacy_omitted_tenant_id_fails_closed_for_scope_and_grant() {
+        use serde::de::value::{Error, MapDeserializer};
+        use serde::de::{IntoDeserializer, Visitor};
+
+        enum Field {
+            Subject(&'static str),
+            Tenant(Option<&'static str>),
+        }
+
+        impl<'de> IntoDeserializer<'de, Error> for Field {
+            type Deserializer = Self;
+
+            fn into_deserializer(self) -> Self {
+                self
+            }
+        }
+
+        impl<'de> serde::Deserializer<'de> for Field {
+            type Error = Error;
+
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+                match self {
+                    Self::Subject(id) => visitor.visit_str(id),
+                    Self::Tenant(None) => visitor.visit_none(),
+                    Self::Tenant(Some(id)) => visitor.visit_some(id.into_deserializer()),
+                }
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        let decode_scope = |tenant: Option<Option<&'static str>>| {
+            let mut fields = vec![("owner", Field::Subject("usr_000000000000aa01"))];
+            if let Some(t) = tenant {
+                fields.push(("tenant_id", Field::Tenant(t)));
+            }
+            MemoryScope::deserialize(MapDeserializer::new(fields.into_iter()))
+        };
+        assert!(
+            decode_scope(None)
+                .unwrap_err()
+                .to_string()
+                .contains("tenant_id")
+        );
+        assert_eq!(
+            decode_scope(Some(None)).unwrap(),
+            MemoryScope::user(alice())
+        );
+        assert_eq!(
+            decode_scope(Some(Some("tenant-a"))).unwrap(),
+            MemoryScope::tenant_user(alice(), "tenant-a".to_owned())
+        );
+
+        let decode_grant = |tenant: Option<Option<&'static str>>| {
+            let mut fields = vec![
+                ("reader", Field::Subject("usr_000000000000bb02")),
+                ("owner", Field::Subject("usr_000000000000aa01")),
+            ];
+            if let Some(t) = tenant {
+                fields.push(("tenant_id", Field::Tenant(t)));
+            }
+            ReadGrant::deserialize(MapDeserializer::new(fields.into_iter()))
+        };
+        assert!(
+            decode_grant(None)
+                .unwrap_err()
+                .to_string()
+                .contains("tenant_id")
+        );
+        assert_eq!(
+            decode_grant(Some(None)).unwrap(),
+            ReadGrant::new(bob(), alice())
+        );
+        assert_eq!(
+            decode_grant(Some(Some("tenant-a"))).unwrap(),
+            ReadGrant::for_tenant(bob(), alice(), "tenant-a".to_owned())
+        );
     }
 }

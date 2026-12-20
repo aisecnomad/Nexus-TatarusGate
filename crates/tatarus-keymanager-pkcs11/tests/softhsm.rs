@@ -185,9 +185,9 @@ fn raw_session(token: &Token) -> (Pkcs11, Session) {
 
 const SUBJECT_MAP: &str = "tatarus.master.subject_map";
 
-/// Replaces the provisioned subject-map master with one made from
-/// `template` (by `make`), and checks that `open` then refuses the token.
-fn replaced_master_is_refused(make: impl FnOnce(&Session, Vec<Attribute>)) {
+/// Replaces the provisioned subject-map master, then closes the setup
+/// session before checking the manager's response.
+fn with_replaced_master(make: impl FnOnce(&Session, Vec<Attribute>), check: impl FnOnce(&Token)) {
     with_token(|token| {
         Pkcs11KeyManager::provision(&token.config).unwrap();
         {
@@ -207,6 +207,12 @@ fn replaced_master_is_refused(make: impl FnOnce(&Session, Vec<Attribute>)) {
                 ],
             );
         }
+        check(token);
+    });
+}
+
+fn replaced_master_is_refused(make: impl FnOnce(&Session, Vec<Attribute>)) {
+    with_replaced_master(make, |token| {
         let err = Pkcs11KeyManager::open(&token.config).unwrap_err();
         assert!(
             matches!(err, tatarus_keymanager_pkcs11::Pkcs11Error::ExtractableKey),
@@ -226,6 +232,63 @@ fn with_token(test: impl FnOnce(&Token)) {
     if let Some(token) = setup() {
         test(&token);
     }
+}
+
+#[test]
+fn repeated_provisioning_preserves_all_roots_and_masters() {
+    with_token(|token| {
+        let config = &token.config;
+        let snapshot = || {
+            let manager = Pkcs11KeyManager::open(config).unwrap();
+            let roots = RootKeyClass::ALL.map(|class| manager.root_public_key(class).unwrap());
+            let derived = DerivationMaster::ALL.map(|master| {
+                manager
+                    .derive(
+                        master,
+                        config.access.master_user(master),
+                        &[b"provision-test"],
+                    )
+                    .unwrap()
+            });
+            (roots, derived)
+        };
+        Pkcs11KeyManager::provision(config).unwrap();
+        let (roots, derived) = snapshot();
+        Pkcs11KeyManager::provision(config).unwrap();
+        let (reopened_roots, reopened_derived) = snapshot();
+        assert_eq!(roots, reopened_roots);
+        for (before, after) in derived.iter().zip(&reopened_derived) {
+            assert!(before.expose_secret() == after.expose_secret());
+        }
+    });
+}
+
+#[test]
+fn a_master_one_byte_below_the_minimum_is_refused_on_open_and_provision() {
+    with_replaced_master(
+        |session, mut template| {
+            template.extend([
+                Attribute::Private(true),
+                Attribute::Sensitive(true),
+                Attribute::Extractable(false),
+                Attribute::ValueLen(Ulong::new(31)),
+            ]);
+            session
+                .generate_key(&Mechanism::GenericSecretKeyGen, &template)
+                .unwrap();
+        },
+        |token| {
+            use tatarus_keymanager_pkcs11::Pkcs11Error;
+            assert!(matches!(
+                Pkcs11KeyManager::open(&token.config),
+                Err(Pkcs11Error::Token)
+            ));
+            assert!(matches!(
+                Pkcs11KeyManager::provision(&token.config),
+                Err(Pkcs11Error::Token)
+            ));
+        },
+    );
 }
 
 #[test]
@@ -389,5 +452,95 @@ fn a_master_usable_without_login_is_refused() {
         session
             .generate_key(&Mechanism::GenericSecretKeyGen, &template)
             .unwrap();
+    });
+}
+
+#[test]
+fn tampered_public_key_not_matching_private_key_is_refused_on_open() {
+    with_token(|token| {
+        Pkcs11KeyManager::provision(&token.config).unwrap();
+        {
+            let (_pkcs11, session) = raw_session(token);
+            let label = Attribute::Label(b"tatarus.root.issuer".to_vec());
+            let old_pub = session
+                .find_objects(&[Attribute::Class(ObjectClass::PUBLIC_KEY), label.clone()])
+                .unwrap();
+            assert_eq!(old_pub.len(), 1);
+            session.destroy_object(old_pub[0]).unwrap();
+            // Plant a fresh unrelated P-256 public key under the same label.
+            let p256 = vec![0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+            let (_pub_h, priv_h) = session
+                .generate_key_pair(
+                    &Mechanism::EccKeyPairGen,
+                    &[
+                        Attribute::Class(ObjectClass::PUBLIC_KEY),
+                        Attribute::KeyType(KeyType::EC),
+                        Attribute::Token(true),
+                        Attribute::Verify(true),
+                        label,
+                        Attribute::EcParams(p256),
+                    ],
+                    &[
+                        Attribute::Class(ObjectClass::PRIVATE_KEY),
+                        Attribute::KeyType(KeyType::EC),
+                        Attribute::Token(true),
+                        Attribute::Private(true),
+                        Attribute::Sensitive(true),
+                        Attribute::Extractable(false),
+                        Attribute::Sign(true),
+                        Attribute::Label(b"tatarus.attacker.key".to_vec()),
+                    ],
+                )
+                .unwrap();
+            session.destroy_object(priv_h).unwrap();
+        }
+        let err = Pkcs11KeyManager::open(&token.config).unwrap_err();
+        assert!(
+            matches!(err, tatarus_keymanager_pkcs11::Pkcs11Error::Token),
+            "mismatched PUBLIC_KEY must fail self-test binding: {err:?}"
+        );
+    });
+}
+
+#[test]
+fn half_provisioned_root_keypair_is_refused_by_provision() {
+    with_token(|token| {
+        Pkcs11KeyManager::provision(&token.config).unwrap();
+        {
+            let (_pkcs11, session) = raw_session(token);
+            let label = Attribute::Label(b"tatarus.root.issuer".to_vec());
+            let pub_handles = session
+                .find_objects(&[Attribute::Class(ObjectClass::PUBLIC_KEY), label])
+                .unwrap();
+            assert_eq!(pub_handles.len(), 1);
+            session.destroy_object(pub_handles[0]).unwrap();
+        }
+        let err = Pkcs11KeyManager::provision(&token.config).unwrap_err();
+        assert!(
+            matches!(err, tatarus_keymanager_pkcs11::Pkcs11Error::KeyMissing),
+            "half-provisioned keypair must fail closed: {err:?}"
+        );
+    });
+}
+
+#[test]
+fn module_under_writable_ancestor_directory_is_refused() {
+    with_token(|token| {
+        let base = token.config.pin_file.parent().unwrap();
+        let writable_ancestor = base.join("writable-ancestor");
+        let safe_parent = writable_ancestor.join("lib");
+        fs::create_dir_all(&safe_parent).unwrap();
+        let copy = safe_parent.join("libsofthsm2.so");
+        fs::copy(module_path().unwrap(), &copy).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&safe_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&writable_ancestor, fs::Permissions::from_mode(0o777)).unwrap();
+        let mut config = token.config.clone();
+        config.module = copy;
+        let err = Pkcs11KeyManager::open(&config).unwrap_err();
+        assert!(
+            matches!(err, tatarus_keymanager_pkcs11::Pkcs11Error::Module),
+            "writable non-sticky ancestor must be refused: {err:?}"
+        );
     });
 }

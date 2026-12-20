@@ -932,15 +932,41 @@ impl TokenService {
         if approved != approval_h {
             return Err(ApprovalRefusal::OtherCall.into());
         }
-        // Consult the configured fail-closed taint source using only the
-        // cryptographically verified actor namespace and tree (`DEL-068`).
-        // Missing namespace, default `UnknownTaintSource`, stale observations,
-        // or unresolved reads all yield `TaintView::Unknown` (fully tainted).
-        let taint = actor_spiffe
-            .namespace()
-            .map_or(TaintView::Unknown, |tenant| {
-                self.taint_source.taint_view(&tenant, &parent.txn, now)
-            });
+        // Consult the configured fail-closed taint source across EVERY
+        // cryptographically verified namespace in the delegation chain
+        // (`{actor_spiffe} U parent.act`, `DEL-068`). Checking only the leaf
+        // actor's namespace would allow cross-namespace delegation to launder
+        // taint acquired in an upstream namespace. Missing namespace on any
+        // actor, default `UnknownTaintSource`, stale observations, or
+        // unresolved reads all yield `TaintView::Unknown` (fully tainted).
+        let taint = {
+            let mut seen_namespaces = std::collections::BTreeSet::new();
+            let mut combined = TaintView::Known(tatarus_core::TaintFlags::CLEAN);
+            for identity in
+                std::iter::once(actor_spiffe).chain(parent.act.iter().flat_map(ActorChain::actors))
+            {
+                let Some(tenant) = identity.namespace() else {
+                    combined = TaintView::Unknown;
+                    break;
+                };
+                if !seen_namespaces.insert(tenant.clone()) {
+                    continue;
+                }
+                match (
+                    combined,
+                    self.taint_source.taint_view(&tenant, &parent.txn, now),
+                ) {
+                    (TaintView::Known(acc), TaintView::Known(next)) => {
+                        combined = TaintView::Known(acc.join(next));
+                    }
+                    _ => {
+                        combined = TaintView::Unknown;
+                        break;
+                    }
+                }
+            }
+            combined
+        };
         let inputs = MintInputs {
             operation: envelope.as_ref(),
             issuer: &self.issuer_uri,

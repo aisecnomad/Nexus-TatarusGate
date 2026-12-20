@@ -53,13 +53,24 @@ pub fn read_pin_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, PinError> {
     if meta.mode() & 0o077 != 0 || !crate::manager::owned_by_root_or_self(meta.uid()) {
         return Err(PinError::InsecurePermissions);
     }
-    // Capacity covers the bounded read, so the PIN is not copied into a
-    // larger buffer that drop would leave unwiped.
-    let mut buf = Zeroizing::new(Vec::with_capacity(READ_LIMIT));
-    file.by_ref()
-        .take(READ_LIMIT as u64)
-        .read_to_end(&mut buf)
-        .map_err(|_| PinError::Io)?;
+    // Read into a fixed-size zeroized array so an oversized file never
+    // triggers a Vec reallocation that would leave an unwiped heap copy.
+    let mut fixed = Zeroizing::new([0u8; READ_LIMIT]);
+    let mut len = 0usize;
+    while let Some(slot) = fixed.get_mut(len..) {
+        if slot.is_empty() {
+            break;
+        }
+        match file.read(slot) {
+            Ok(0) => break,
+            Ok(n) => len = len.saturating_add(n),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(PinError::Io),
+        }
+    }
+    let slice = fixed.get(..len).ok_or(PinError::Io)?;
+    let mut buf = Zeroizing::new(Vec::with_capacity(len));
+    buf.extend_from_slice(slice);
     if buf.last() == Some(&b'\n') {
         buf.pop();
         if buf.last() == Some(&b'\r') {

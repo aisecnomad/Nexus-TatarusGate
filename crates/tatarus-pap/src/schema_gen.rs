@@ -484,8 +484,8 @@ fn parse_object_properties(
         return Ok(None);
     }
     // Mirror `tatarus-schema/src/policy.rs::root_rules`: a root `$ref` is
-    // followed only when no non-empty sibling `properties`, `allOf`, `anyOf`
-    // or `oneOf` declares members beside it (an empty `"properties": {}` does
+    // followed only when no non-empty sibling `properties`, `required`, `allOf`,
+    // `anyOf` or `oneOf` declares members beside it (an empty `"properties": {}` does
     // not block it); nested `{"type": "object", "$ref": ...}` is read from its
     // own `properties` only (`follow_ref == false`), like `tatarus-schema`.
     let resolved = if follow_ref
@@ -682,11 +682,16 @@ fn non_empty_keyword(obj: &Object, keyword: &str) -> bool {
     }
 }
 
+/// Maximum same-value schema chain depth (e.g., nested `anyOf: [T, null]`
+/// wrappers), aligned with `tatarus-schema::Limits::DEFAULT.max_schema_depth`.
+const MAX_SCHEMA_CHAIN_DEPTH: usize = 32;
+
 /// Mirror `tatarus-schema/src/policy.rs::declares_beside_reference`: whether
-/// non-empty `properties`, `allOf`, `anyOf` or `oneOf` declare members beside
-/// a `$ref`, so the subschema is not read as the `$ref` target.
+/// non-empty `properties`, `required`, `allOf`, `anyOf` or `oneOf` declare
+/// members beside a `$ref`, so the subschema is not read as the `$ref` target.
 fn declares_beside_reference(obj: &Object) -> bool {
     non_empty_keyword(obj, "properties")
+        || non_empty_keyword(obj, "required")
         || non_empty_keyword(obj, "allOf")
         || non_empty_keyword(obj, "anyOf")
         || non_empty_keyword(obj, "oneOf")
@@ -695,6 +700,7 @@ fn declares_beside_reference(obj: &Object) -> bool {
 /// Mirror `tatarus-schema/src/policy.rs::nullable_branch`.
 fn nullable_any_of_branch(obj: &Object) -> Option<&Value> {
     if non_empty_keyword(obj, "properties")
+        || non_empty_keyword(obj, "required")
         || non_empty_keyword(obj, "allOf")
         || non_empty_keyword(obj, "oneOf")
         || obj.contains_key("$ref")
@@ -767,12 +773,47 @@ fn parse_property_type(
     hops: usize,
     property_budget: &mut usize,
 ) -> Result<Option<(CedarAttrType, bool)>, SchemaGenError> {
+    // The runtime compiler counts the property's own schema as the first
+    // node in the same-value chain, even before following any references.
+    parse_property_type_inner(
+        backend,
+        tool,
+        root,
+        prop_schema,
+        depth,
+        hops,
+        1,
+        property_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_property_type_inner(
+    backend: &str,
+    tool: &str,
+    root: &Object,
+    prop_schema: &Value,
+    depth: usize,
+    hops: usize,
+    chain_depth: usize,
+    property_budget: &mut usize,
+) -> Result<Option<(CedarAttrType, bool)>, SchemaGenError> {
     let Value::Object(obj) = prop_schema else {
         return Ok(None);
     };
-    parse_property_object(backend, tool, root, obj, depth, hops, property_budget)
+    parse_property_object(
+        backend,
+        tool,
+        root,
+        obj,
+        depth,
+        hops,
+        chain_depth,
+        property_budget,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_property_object(
     backend: &str,
     tool: &str,
@@ -780,17 +821,19 @@ fn parse_property_object(
     obj: &Object,
     depth: usize,
     hops: usize,
+    chain_depth: usize,
     property_budget: &mut usize,
 ) -> Result<Option<(CedarAttrType, bool)>, SchemaGenError> {
-    if depth > MAX_SCHEMA_OBJECT_DEPTH {
+    if depth > MAX_SCHEMA_OBJECT_DEPTH || chain_depth > MAX_SCHEMA_CHAIN_DEPTH {
         return Ok(None);
     }
     // Mirror `tatarus-schema/src/policy.rs::classify`:
     // 1. A `type` on the referencing object decides alone, readable or not.
     // 2. String-only `enum` wins over `$ref`.
-    // 3. `anyOf: [T, {"type": "null"}]` (counted against `hops` to block cycles).
+    // 3. `anyOf: [T, {"type": "null"}]` (bounded by `MAX_SCHEMA_CHAIN_DEPTH`,
+    //    preserving the `$ref` hop budget to match `tatarus-schema`).
     // 4. Local `$ref` fallback bounded by `MAX_LOCAL_REF_HOPS`, unless sibling
-    //    `properties`/`allOf`/`anyOf`/`oneOf` declare members beside it.
+    //    `properties`/`required`/`allOf`/`anyOf`/`oneOf` declare members beside it.
     let (kind, nullable) = match extract_type_and_nullable(obj) {
         DeclaredType::Kind(kind, nullable) => (kind, nullable),
         DeclaredType::Unreadable => return Ok(None),
@@ -799,16 +842,17 @@ fn parse_property_object(
                 return Ok(Some((CedarAttrType::String, false)));
             }
             if let Some(inner) = nullable_any_of_branch(obj) {
-                if hops >= MAX_LOCAL_REF_HOPS {
+                if chain_depth >= MAX_SCHEMA_CHAIN_DEPTH {
                     return Ok(None);
                 }
-                return Ok(parse_property_type(
+                return Ok(parse_property_type_inner(
                     backend,
                     tool,
                     root,
                     inner,
                     depth,
-                    hops.saturating_add(1),
+                    hops,
+                    chain_depth.saturating_add(1),
                     property_budget,
                 )?
                 .map(|(ty, _)| (ty, true)));
@@ -827,6 +871,7 @@ fn parse_property_object(
                     next,
                     depth,
                     hops.saturating_add(1),
+                    chain_depth.saturating_add(1),
                     property_budget,
                 );
             }
@@ -840,10 +885,7 @@ fn parse_property_object(
         "boolean" => CedarAttrType::Bool,
         "number" => CedarAttrType::Decimal,
         "array" => {
-            if obj
-                .get("prefixItems")
-                .is_some_and(|v| matches!(v, Value::Array(items) if !items.is_empty()))
-            {
+            if non_empty_keyword(obj, "prefixItems") {
                 return Ok(None);
             }
             let Some(items_val) = obj.get("items") else {
@@ -1294,6 +1336,32 @@ mod tests {
     }
 
     #[test]
+    fn nullable_ref_chains_count_schema_nodes_separately_from_ref_hops() {
+        use serde_json::json;
+
+        // 16 references + 15 nullable wrappers + 1 scalar = 32 nodes,
+        // exactly at both limits. One more wrapper changes only the node count.
+        let mut defs = serde_json::Map::new();
+        for n in 1..16 {
+            defs.insert(
+                format!("d{n}"),
+                json!({"anyOf": [{"$ref": format!("#/$defs/d{}", n + 1)}, {"type": "null"}]}),
+            );
+        }
+        defs.insert("d16".into(), json!({"type": "string"}));
+        let schema = json!({
+            "$defs": defs,
+            "required": ["memo"],
+            "properties": {
+                "memo": {"$ref": "#/$defs/d1"},
+                "too_long": {"anyOf": [{"$ref": "#/$defs/d1"}, {"type": "null"}]}
+            }
+        });
+        let args = parse_args(&serde_json::to_vec(&schema).unwrap());
+        assert_eq!(render_record_fields(&args), "{ memo?: String }");
+    }
+
+    #[test]
     fn malformed_empty_siblings_do_not_disappear_behind_a_reference() {
         for raw in [br#"{"properties":[]}"#.as_slice(), br#"{"allOf":{}}"#] {
             let Value::Object(obj) =
@@ -1327,12 +1395,22 @@ mod tests {
         );
         assert!(composed.is_empty());
 
-        // Empty sibling `properties` is ignored: the root `$ref` is followed.
+        let required = parse_args(
+            br##"{
+                "$defs": {"Args": {"type": "object", "properties": {"from_ref": {"type": "string"}}}},
+                "$ref": "#/$defs/Args",
+                "required": ["memo"]
+            }"##,
+        );
+        assert!(required.is_empty());
+
+        // Empty `properties` and `required` let the root `$ref` be followed.
         let followed = parse_args(
             br##"{
                 "$defs": {"Args": {"type": "object", "properties": {"from_ref": {"type": "string"}}}},
                 "$ref": "#/$defs/Args",
-                "properties": {}
+                "properties": {},
+                "required": []
             }"##,
         );
         assert_eq!(render_record_fields(&followed), "{ from_ref?: String }");

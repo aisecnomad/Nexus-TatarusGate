@@ -113,8 +113,8 @@ impl CachedObservation {
 /// produced by [`Authority`].
 ///
 /// Security invariants:
-/// - **No downgrade:** once `untrusted_content` or `sensitive_data` is set for
-///   a `(tenant, tree)`, any observation that clears either flag is rejected
+/// - **No downgrade:** while a `(tenant, tree)` entry is cached, any observation
+///   that clears a recorded `untrusted_content` or `sensitive_data` flag is rejected
 ///   with [`TaintCacheError::TaintDowngrade`].
 /// - **Monotonic revisions:** any observation with a lower revision than the
 ///   recorded minimum is rejected with [`TaintCacheError::RevisionRollback`].
@@ -125,10 +125,11 @@ impl CachedObservation {
 ///   resolves to [`TaintView::Unknown`].
 /// - **Bounded memory:** at most `capacity` (`<= MAX_CACHED_TREES`) entries
 ///   are kept. Among untainted entries, evict expired ones first, then the oldest.
-///   A tainted entry is never evicted to make room: if every remaining entry
-///   is tainted, the new observation is not cached and that tree reads
-///   [`TaintView::Unknown`]. An evicted tree also resolves to
-///   [`TaintView::Unknown`].
+///   If every entry is tainted, the oldest can be evicted only when the
+///   incoming observation is more than `TREE_MAX_TTL` plus five minutes
+///   newer than that entry's latest observation. Otherwise the new tree
+///   stays uncached. Both uncached and evicted trees resolve to
+///   [`TaintView::Unknown`] until a new observation is cached.
 pub struct MonotonicTaintCache {
     max_age: Duration,
     capacity: usize,
@@ -241,10 +242,17 @@ impl MonotonicTaintCache {
         }
 
         if map.len() >= self.capacity {
-            // Never evict a tainted entry: dropping that floor would let a
-            // later clean snapshot for the same tree be accepted. If every
-            // remaining entry is tainted, leave the new tree uncached so it
-            // fails closed to `TaintView::Unknown`.
+            // Prefer evicting clean entries (expired first, then oldest) so
+            // active taint floors are never dropped. Only if every cached
+            // slot is tainted may an entry older than `TREE_MAX_TTL + 5m`
+            // (well past the maximum legal lifetime of any delegation tree)
+            // be reclaimed, preventing permanent cross-tenant cache wedging
+            // without risking taint-floor loss on any live tree.
+            const TAINT_RETENTION: Duration = Duration::from_secs(
+                tatarus_core::limits::delegation::TREE_MAX_TTL
+                    .as_secs()
+                    .saturating_add(5 * 60),
+            );
             let victim = map
                 .iter()
                 .filter(|(_, obs)| !obs.is_tainted())
@@ -253,6 +261,14 @@ impl MonotonicTaintCache {
                         !obs.is_expired_at(observed_at, self.max_age),
                         obs.observed_at,
                     )
+                })
+                .or_else(|| {
+                    map.iter()
+                        .filter(|(_, obs)| {
+                            observed_at >= obs.observed_at
+                                && observed_at.since(obs.observed_at) > TAINT_RETENTION
+                        })
+                        .min_by_key(|(_, obs)| obs.observed_at)
                 })
                 .map(|(k, _)| k.clone());
             match victim {
@@ -734,6 +750,49 @@ mod tests {
             .unwrap();
         assert_eq!(
             cache.taint_view(&ns("alpha"), &txn(1), UnixMillis(1_500)),
+            TaintView::Known(TaintFlags::CLEAN)
+        );
+    }
+
+    #[test]
+    fn expired_tainted_slot_reclaimed_only_past_tree_max_ttl_plus_margin() {
+        let cache = MonotonicTaintCache::new(Duration::from_secs(1), 1).unwrap();
+        let tainted = TaintFlags {
+            untrusted_content: true,
+            sensitive_data: false,
+        };
+        cache
+            .record(&snapshot("alpha", 1, 1, tainted, false), UnixMillis(10_000))
+            .unwrap();
+
+        // Still within TREE_MAX_TTL + 5m: tainted slot is protected.
+        let within_retention = UnixMillis(
+            10_000
+                + i64::try_from(tatarus_core::limits::delegation::TREE_MAX_TTL.as_secs()).unwrap()
+                    * 1_000,
+        );
+        cache
+            .record(
+                &snapshot("beta", 2, 1, TaintFlags::CLEAN, false),
+                within_retention,
+            )
+            .unwrap();
+        assert_eq!(
+            cache.taint_view(&ns("beta"), &txn(2), within_retention),
+            TaintView::Unknown
+        );
+
+        // Past TREE_MAX_TTL + 5m: dead tree's slot can be reclaimed so fresh
+        // tenants are not permanently wedged.
+        let past_retention = UnixMillis(within_retention.0 + 5 * 60 * 1_000 + 1);
+        cache
+            .record(
+                &snapshot("beta", 2, 1, TaintFlags::CLEAN, false),
+                past_retention,
+            )
+            .unwrap();
+        assert_eq!(
+            cache.taint_view(&ns("beta"), &txn(2), past_retention),
             TaintView::Known(TaintFlags::CLEAN)
         );
     }

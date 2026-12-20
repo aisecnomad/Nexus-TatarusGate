@@ -742,6 +742,9 @@ impl UdsClient {
                 return Err(ClientError::PeerCredentials);
             }
             let (sender, connection) = client_http1::Builder::new()
+                .max_headers(crate::client::MAX_RESPONSE_HEADERS)
+                .max_header_size(crate::client::MAX_RESPONSE_HEADER_BYTES)
+                .max_buf_size(crate::client::MAX_RESPONSE_HEADER_BYTES)
                 .handshake::<_, RequestBody>(TokioIo::new(stream))
                 .await
                 .map_err(ClientError::ClosedBeforeSend)?;

@@ -14,7 +14,7 @@ drop.
 
 Read the number inside its scope, or it misleads:
 
-- The 74 environment-gated tests (`#[ignore]`d on purpose: pinned Envoy,
+- The environment-gated tests (`#[ignore]`d on purpose: pinned Envoy,
   Vault, PostgreSQL 17+, OpenFGA, OPA, collectors; each says what it needs
   in its attribute) do not run in the lane and are not in the total. Their
   coverage lives in the Verified CI lanes that run them.

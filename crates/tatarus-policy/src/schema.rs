@@ -358,22 +358,20 @@ impl PolicySchema {
         // that check has passed, so that a schema of the wrong shape is still
         // refused for the reason that says so.
         let declared = Declared::of(&document);
-        let list_declared = match &list_shape {
-            Some(shape) => {
-                let common = document
-                    .get(CEDAR_NAMESPACE)
-                    .and_then(|namespace| namespace.get("commonTypes"))
-                    .and_then(Value::as_object)
-                    .ok_or(SchemaError::Internal("common types"))?;
-                Some(
-                    Declared::of_type(shape, common, 0)
-                        .ok_or(SchemaError::Internal("list context"))?,
-                )
-            }
-            None => None,
-        };
+        let list_declared = list_shape.as_ref().map(|shape| {
+            let common = document
+                .get(CEDAR_NAMESPACE)
+                .and_then(|namespace| namespace.get("commonTypes"))
+                .and_then(Value::as_object)?;
+            Declared::of_type(shape, common, 0)
+        });
         check_shape(document, base)?;
         let declared = declared.ok_or(SchemaError::Internal("declared names"))?;
+        let list_declared = match list_declared {
+            Some(Some(found)) => Some(found),
+            Some(None) => return Err(SchemaError::Internal("list context")),
+            None => None,
+        };
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -451,6 +449,21 @@ impl PolicySchema {
         self.holds_an_optional_attribute(path)
     }
 
+    /// Whether a path from a variable is required to be present on every
+    /// valid request (`tools/call` and `tools/list`) under this schema.
+    pub(crate) fn is_always_present(&self, path: &[String]) -> bool {
+        if !self.inner.declared.always_present(path) {
+            return false;
+        }
+        if let (Some(list), Some((head, rest))) =
+            (self.inner.list_context.as_ref(), path.split_first())
+            && head == "context"
+        {
+            return list.always_present(rest);
+        }
+        true
+    }
+
     pub(crate) fn agent_type(&self) -> &EntityTypeName {
         &self.inner.agent_type
     }
@@ -483,6 +496,9 @@ struct Declared {
     /// Whether the value is a record with an optional attribute, or holds one
     /// at any depth, as an attribute or as an element of a set.
     optional_inside: bool,
+    /// Whether this attribute is required by its parent record (always true for
+    /// top-level variables).
+    required: bool,
 }
 
 impl Declared {
@@ -494,7 +510,13 @@ impl Declared {
         Some(Self {
             names: BTreeMap::from([
                 ("principal".to_owned(), entity("Agent")?),
-                ("action".to_owned(), Self::default()),
+                (
+                    "action".to_owned(),
+                    Self {
+                        required: true,
+                        ..Self::default()
+                    },
+                ),
                 ("resource".to_owned(), entity("Tool")?),
                 (
                     "context".to_owned(),
@@ -503,6 +525,7 @@ impl Declared {
             ]),
             // The root holds the variables and is not itself a value.
             optional_inside: false,
+            required: true,
         })
     }
 
@@ -526,16 +549,18 @@ impl Declared {
                 let mut names = BTreeMap::new();
                 let mut optional_inside = false;
                 for (name, attribute) in members.get("attributes")?.as_object()? {
-                    let inner = Self::of_type(attribute, common, below)?;
+                    let mut inner = Self::of_type(attribute, common, below)?;
                     // The JSON form marks an optional attribute with
                     // `"required": false` and leaves the member out otherwise.
-                    optional_inside |= inner.optional_inside
-                        || attribute.get("required") == Some(&Value::Bool(false));
+                    let is_optional = attribute.get("required") == Some(&Value::Bool(false));
+                    inner.required = !is_optional;
+                    optional_inside |= inner.optional_inside || is_optional;
                     names.insert(name.clone(), inner);
                 }
                 Some(Self {
                     names,
                     optional_inside,
+                    required: true,
                 })
             }
             "Set" => Some(Self {
@@ -544,6 +569,7 @@ impl Declared {
                     Some(element) => Self::of_type(element, common, below)?.optional_inside,
                     None => false,
                 },
+                required: true,
             }),
             "EntityOrCommon" => {
                 match members
@@ -552,10 +578,16 @@ impl Declared {
                     .and_then(|name| common.get(name))
                 {
                     Some(definition) => Self::of_type(definition, common, below),
-                    None => Some(Self::default()),
+                    None => Some(Self {
+                        required: true,
+                        ..Self::default()
+                    }),
                 }
             }
-            _ => Some(Self::default()),
+            _ => Some(Self {
+                required: true,
+                ..Self::default()
+            }),
         }
     }
 
@@ -571,6 +603,20 @@ impl Declared {
 
     fn declares(&self, path: &[String]) -> bool {
         self.at(path).is_some()
+    }
+
+    fn always_present(&self, path: &[String]) -> bool {
+        let mut node = self;
+        for name in path {
+            let Some(next) = node.names.get(name) else {
+                return false;
+            };
+            if !next.required {
+                return false;
+            }
+            node = next;
+        }
+        true
     }
 
     fn holds_an_optional_attribute(&self, path: &[String]) -> bool {

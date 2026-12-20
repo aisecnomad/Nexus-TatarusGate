@@ -6,8 +6,11 @@
 //! (`CKA_LOCAL`), was never extractable or readable (`CKA_NEVER_EXTRACTABLE`,
 //! `CKA_ALWAYS_SENSITIVE`) and needs a logged-in session (`CKA_PRIVATE`), so
 //! an imported key or one that was once exportable is never reported as held
-//! by the token. The adapter never asks the token for private material. Access control is the same [`AccessPolicy`] the software
-//! store uses: one SPIFFE ID per key, checked before the token is touched.
+//! by the token. The adapter never asks the token for private material.
+//! Opening a manager signs a test message with each root and caches the
+//! corresponding verified public key. For application requests, the same
+//! [`AccessPolicy`] as the software store checks the caller's SPIFFE ID
+//! before any signing or derivation operation.
 //!
 //! Custody is [`KeyCustody::Hardware`] only when the slot reports
 //! `CKF_HW_SLOT`. SoftHSM and other software tokens report

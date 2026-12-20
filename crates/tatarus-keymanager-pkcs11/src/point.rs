@@ -51,27 +51,44 @@ fn der_length(bytes: &[u8]) -> Result<(usize, &[u8]), PointError> {
     let Some((&first, rest)) = bytes.split_first() else {
         return Err(PointError::Unreadable);
     };
+    // A 65-byte uncompressed P-256 point always uses canonical short-form DER
+    // length (0x41); reject non-minimal long-form BER encodings (0x81 0x41, ...).
     if first < 0x80 {
         return Ok((usize::from(first), rest));
     }
-    let count = usize::from(first & 0x7f);
-    if count == 0 || count > 2 || rest.len() < count {
-        return Err(PointError::Unreadable);
-    }
-    let mut len = 0usize;
-    for byte in rest.iter().take(count) {
-        len = len
-            .checked_mul(256)
-            .and_then(|n| n.checked_add(usize::from(*byte)))
-            .ok_or(PointError::Unreadable)?;
-    }
-    let payload = rest.get(count..).ok_or(PointError::Unreadable)?;
-    Ok((len, payload))
+    Err(PointError::Unreadable)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p256_point_accepts_raw_or_minimal_der_and_requires_the_exact_length() {
+        let key = tatarus_crypto::SigningKey::generate(SignatureAlgorithm::Es256)
+            .unwrap()
+            .public_key();
+        let point = key.as_bytes();
+        assert_eq!(point.len(), 65);
+        assert_eq!(public_key_from_ec_point(point).unwrap(), key);
+        let der = [&[0x04, 0x41][..], point].concat();
+        assert_eq!(public_key_from_ec_point(&der).unwrap(), key);
+
+        // Keep the point valid so each refusal is attributable to the wrapper.
+        for header in [
+            &[0x04, 0x40][..],
+            &[0x04, 0x42],
+            &[0x04, 0x80],
+            &[0x04, 0x81, 0x41],
+            &[0x04, 0x82, 0x00, 0x41],
+        ] {
+            assert_eq!(
+                public_key_from_ec_point(&[header, point].concat()).unwrap_err(),
+                PointError::Unreadable,
+                "header {header:x?}"
+            );
+        }
+    }
 
     #[test]
     fn raw_and_der_wrapped_points_are_accepted_and_garbage_is_refused() {

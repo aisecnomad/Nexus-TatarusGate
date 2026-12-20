@@ -17,6 +17,7 @@
     "tool_pins": {
       "type": "array",
       "description": "Per-tool definition digests.",
+      "maxItems": 1024,
       "items": { "$ref": "#/$defs/ToolPin" }
     },
     "requested_trust_tier": {
@@ -32,9 +33,13 @@
     "requested_egress_domains": {
       "type": "array",
       "description": "Requested egress domain allowlist.",
+      "maxItems": 1024,
       "items": {
         "type": "string",
-        "description": "A DNS domain name."
+        "description": "A lowercase DNS domain name.",
+        "minLength": 1,
+        "maxLength": 253,
+        "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
       }
     },
     "requested_max_hops": {
@@ -47,11 +52,12 @@
       "type": ["integer", "null"],
       "description": "Requested maximum spend per trace, in hundredths of a cent.",
       "minimum": 0,
-      "maximum": 18446744073709551615
+      "maximum": 9007199254740991
     },
     "components": {
       "type": "array",
       "description": "All components described in the BOM.",
+      "maxItems": 1024,
       "items": { "$ref": "#/$defs/AgentComponent" }
     }
   },
@@ -64,7 +70,8 @@
         "name": {
           "type": "string",
           "description": "The tool's name.",
-          "minLength": 1
+          "minLength": 1,
+          "maxLength": 128
         },
         "digest": {
           "type": "string",
@@ -73,7 +80,9 @@
         },
         "scheme": {
           "type": "string",
-          "description": "The hash scheme (e.g. rfc8785-jcs-v2)."
+          "description": "The hash scheme (e.g. rfc8785-jcs-v2).",
+          "minLength": 1,
+          "maxLength": 64
         }
       }
     },
@@ -85,7 +94,9 @@
       "properties": {
         "bom_ref": {
           "type": "string",
-          "description": "CycloneDX bom-ref."
+          "description": "CycloneDX bom-ref.",
+          "minLength": 1,
+          "maxLength": 256
         },
         "kind": {
           "description": "What kind of component, written as the variant name of ComponentKind.",
@@ -93,7 +104,9 @@
         },
         "name": {
           "type": "string",
-          "description": "Component name."
+          "description": "Component name.",
+          "minLength": 1,
+          "maxLength": 256
         },
         "version": {
           "type": ["string", "null"],

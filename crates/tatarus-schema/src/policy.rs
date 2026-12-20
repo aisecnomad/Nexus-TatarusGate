@@ -76,7 +76,7 @@ pub enum PolicyType {
 pub enum OpaqueReason {
     /// The subschema does not prove one of the types policy can read: it is a
     /// union (`"type": ["string", "integer"]`), an array of anything other
-    /// than one scalar type, a `oneOf`, a `$ref` beside `properties`,
+    /// than one scalar type, a `oneOf`, a `$ref` beside `properties`, `required`,
     /// `allOf`, `anyOf` or `oneOf` that could declare members the target does
     /// not list, or has no type at all.
     UnreadableType,
@@ -202,6 +202,12 @@ impl<'n> Derive<'n> {
         let mut visited = std::collections::HashSet::new();
         let mut stack: Vec<NodeId> = Vec::new();
         if let Some(target) = rules.reference {
+            // A sibling `required` can name fields missing from both sets of
+            // `properties`. The map deduplicates them against the target, and
+            // `record` skips names already handled as local properties.
+            for name in &rules.required {
+                props.entry(name.as_str()).or_default();
+            }
             stack.push(target);
         }
         for &branch in rules
@@ -417,7 +423,7 @@ impl<'n> Derive<'n> {
         }
         match rules.reference {
             // In Draft 2020-12 a `$ref` applies beside its siblings, and a
-            // sibling `properties`, `allOf`, `anyOf` or `oneOf` can declare
+            // sibling `properties`, `required`, `allOf`, `anyOf` or `oneOf` can declare
             // members that pass validation but that the target's record does
             // not list. Following the target would drop them from the
             // projection without listing them as opaque (`CCA-031`), so the
@@ -492,6 +498,7 @@ impl<'n> Derive<'n> {
     /// additional fields outside `T`.
     fn nullable_branch(&self, rules: &Rules) -> Option<NodeId> {
         if !rules.properties.is_empty()
+            || !rules.required.is_empty()
             || !rules.all_of.is_empty()
             || !rules.one_of.is_empty()
             || rules.reference.is_some()
@@ -522,10 +529,11 @@ impl<'n> Derive<'n> {
 }
 
 /// Whether a subschema declares property names next to its `$ref`, through
-/// `properties` or a composition branch. Such a subschema accepts members
-/// that the target alone does not list, so it is not read as the target.
+/// `properties`, `required`, or a composition branch. Such a subschema accepts
+/// members that the target alone does not list, so it is not read as the target.
 fn declares_beside_reference(rules: &Rules) -> bool {
     !rules.properties.is_empty()
+        || !rules.required.is_empty()
         || !rules.all_of.is_empty()
         || !rules.any_of.is_empty()
         || !rules.one_of.is_empty()

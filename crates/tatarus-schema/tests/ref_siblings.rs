@@ -190,3 +190,76 @@ fn a_typed_object_beside_ref_still_lists_the_targets_properties() {
         r#"{ "note"?: String, "payload"?: { "visible"?: String } }"#
     );
 }
+
+#[test]
+fn root_ref_reports_required_names_even_when_the_target_has_no_properties() {
+    let schema = compiled(json!({
+        "$defs": {"Base": {"type": "object"}},
+        "$ref": "#/$defs/Base",
+        "required": ["memo"]
+    }));
+    assert!(!accepts(&schema, json!({})));
+    assert!(accepts(&schema, json!({"memo": "ok"})));
+    assert_eq!(policy_type(&schema), PolicyType::Record(Vec::new()));
+    assert_eq!(
+        opaque(&schema),
+        vec![("/memo", OpaqueReason::UnreadableType)]
+    );
+}
+
+#[test]
+fn root_ref_reports_each_hidden_name_once_and_keeps_local_fields_readable() {
+    let schema = compiled(json!({
+        "$defs": {"Base": {"type": "object", "properties": {"memo": {"type": "string"}}}},
+        "$ref": "#/$defs/Base",
+        "properties": {"amount": {"type": "integer"}},
+        "required": ["memo", "amount"]
+    }));
+    assert_eq!(
+        to_cedar_type(&policy_type(&schema)),
+        r#"{ "amount": Long }"#
+    );
+    assert_eq!(
+        opaque(&schema),
+        vec![("/memo", OpaqueReason::UnreadableType)]
+    );
+}
+
+#[test]
+fn sibling_required_beside_ref_or_nullable_any_of_marks_property_opaque() {
+    let ref_required = with_payload(json!({
+        "$ref": "#/$defs/Base",
+        "required": ["hidden_target"]
+    }));
+    assert_eq!(
+        opaque(&ref_required),
+        vec![("/payload", OpaqueReason::UnreadableType)]
+    );
+    assert_eq!(
+        to_cedar_type(&policy_type(&ref_required)),
+        r#"{ "note"?: String }"#
+    );
+
+    let nullable_required = with_payload(json!({
+        "anyOf": [
+            {"type": "object", "properties": {"amount": {"type": "integer"}}},
+            {"type": "null"}
+        ],
+        "required": ["hidden_target"]
+    }));
+    assert_eq!(
+        opaque(&nullable_required),
+        vec![("/payload", OpaqueReason::UnreadableType)]
+    );
+    assert_eq!(
+        to_cedar_type(&policy_type(&nullable_required)),
+        r#"{ "note"?: String }"#
+    );
+
+    // An empty `required: []` declares no additional member, so `$ref` stays readable.
+    let empty_required = with_payload(json!({
+        "$ref": "#/$defs/Base",
+        "required": []
+    }));
+    assert!(empty_required.opaque_properties().is_empty());
+}

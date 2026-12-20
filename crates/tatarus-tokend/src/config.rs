@@ -608,7 +608,8 @@ impl Config {
     }
 
     /// Runs the `check-config` preflight. Opening a PKCS#11 key manager logs in to the
-    /// configured token and may involve network access through the vendor module.
+    /// configured token and signs one test message with each of its six root keys.
+    /// The vendor module may contact a remote device and record these operations.
     ///
     /// It reads the version state ([`VersionGuard::observe`]) and refuses a catalog that
     /// [`Config::verify`] would refuse for being older than the node has accepted, but it does

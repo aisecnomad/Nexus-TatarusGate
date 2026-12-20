@@ -1321,8 +1321,8 @@ async fn connection<H, Fut, B>(
         tracing::debug!(%error, "could not disable Nagle's algorithm");
     }
 
-    // The bundle in force before the handshake: see `Vouching`.
-    let trust = tls.trust_bundle_digest();
+    // The trust bundle and anchor expiry in force before the handshake: see `Vouching`.
+    let trust = tls.trust_snapshot();
     let handshake = tokio::time::timeout(limits.tls_handshake_timeout, tls.accept(tcp)).await;
     // Release the pre-authentication handshake slot immediately so authenticated
     // sessions never consume handshake capacity (`TG-AUD-006`).
@@ -1739,11 +1739,8 @@ mod tests {
             .unwrap();
         let leaf = CertificateDer::from(caller.certificate_der().to_vec());
         let peer = PeerIdentity::from_validated_leaf(&leaf).unwrap();
-        let vouching = Vouching::new(
-            vec![leaf],
-            tls.trust_bundle_digest(),
-            tls.next_anchor_not_after(),
-        );
+        let snapshot = tls.trust_snapshot();
+        let vouching = Vouching::new(vec![leaf], snapshot.digest, snapshot.next_anchor_expiry);
         (tls, peer, vouching, clock)
     }
 

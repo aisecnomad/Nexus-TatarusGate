@@ -1112,12 +1112,11 @@ impl BudgetLedger {
         }
 
         if event.key.pod.is_none() {
-            for (k, pod_ledger) in &mut self.identities {
-                if k.tenant_id == event.key.tenant_id
-                    && k.subject == event.key.subject
-                    && k.pod.is_some()
-                    && pod_ledger.accepts_reset(event.new_window_start)
-                {
+            for (k, pod_ledger) in self.identities.range_mut(event.key.identity_scope()..) {
+                if k.tenant_id != event.key.tenant_id || k.subject != event.key.subject {
+                    break;
+                }
+                if k.pod.is_some() && pod_ledger.accepts_reset(event.new_window_start) {
                     // The pod ledger takes the window and the `last_reset_at`
                     // watermark, not the `signed_reset` flag: the replay check
                     // above reads the `event.key` entry alone, and a pod entry

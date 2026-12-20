@@ -75,6 +75,7 @@
                 },
                 "sources": {
                   "type": "array",
+                  "maxItems": 64,
                   "items": { "$ref": "#/$defs/GrantSource" }
                 }
               }
@@ -87,13 +88,13 @@
       "type": "integer",
       "description": "Inclusive start of the validity interval, in milliseconds since the Unix epoch.",
       "minimum": 0,
-      "maximum": 9223372036854775807
+      "maximum": 9007199254740991
     },
     "expires_at": {
       "type": "integer",
       "description": "Exclusive end of the validity interval, in milliseconds since the Unix epoch.",
       "minimum": 0,
-      "maximum": 9223372036854775807
+      "maximum": 9007199254740991
     },
     "nonce": {
       "type": "string",
@@ -103,6 +104,7 @@
     "clauses": {
       "type": "array",
       "description": "An empty list authorizes no writes.",
+      "maxItems": 64,
       "items": { "$ref": "#/$defs/GrantClause" }
     }
   },
@@ -121,7 +123,9 @@
         "selector": { "$ref": "#/$defs/GrantSelector" },
         "argument": {
           "type": "string",
-          "description": "Exact argument name."
+          "description": "Exact argument name.",
+          "minLength": 1,
+          "maxLength": 256
         },
         "bound": { "$ref": "#/$defs/GrantBound" }
       }
@@ -182,7 +186,12 @@
           "additionalProperties": false,
           "required": ["equals"],
           "properties": {
-            "equals": { "type": "string", "description": "Equality to one RFC 8785 canonical JSON value." }
+            "equals": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Equality to one RFC 8785 canonical JSON value."
+            }
           }
         },
         {
@@ -193,7 +202,8 @@
             "one_of": {
               "type": "array",
               "minItems": 1,
-              "items": { "type": "string" },
+              "maxItems": 1024,
+              "items": { "type": "string", "minLength": 1, "maxLength": 4096 },
               "description": "Membership in a non-empty list of RFC 8785 values."
             }
           }
@@ -208,8 +218,8 @@
               "additionalProperties": false,
               "required": ["max", "window_ms"],
               "properties": {
-                "max": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615, "description": "Greatest permitted cumulative total." },
-                "window_ms": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615, "description": "Accounting window in milliseconds." }
+                "max": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "Greatest permitted cumulative total." },
+                "window_ms": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Accounting window in milliseconds." }
               }
             }
           }
@@ -225,7 +235,12 @@
       "additionalProperties": false,
       "required": ["field", "origin"],
       "properties": {
-        "field": { "type": "string", "description": "Reviewed structured field name." },
+        "field": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Reviewed structured field name."
+        },
         "origin": {
           "type": "string",
           "enum": ["person", "system_of_record"],

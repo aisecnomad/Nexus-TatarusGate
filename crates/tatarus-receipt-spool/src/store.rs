@@ -79,6 +79,17 @@ impl Directory {
         )
         .map(File::from)
         .map_err(|source| io_error("opening the spool directory")(source.into()))?;
+        let lock_meta = lock
+            .metadata()
+            .map_err(io_error("inspecting the opened spool directory"))?;
+        if !lock_meta.is_dir() {
+            return Err(SpoolError::NotPlain);
+        }
+        if lock_meta.uid() != rustix::process::geteuid().as_raw()
+            || lock_meta.mode() & OTHERS_MASK != 0
+        {
+            return Err(SpoolError::InsecurePermissions);
+        }
         match lock.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => return Err(SpoolError::InUse),

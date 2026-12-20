@@ -10,7 +10,6 @@ import json
 from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
-import re
 import resource
 import subprocess
 import sys
@@ -40,18 +39,6 @@ JPEG_POLYGLOT_MARKERS = (
     b"MicroVideo",
     b"Container:Directory",
 )
-# Match ASCII printable code units plus Unicode stealth/bidi/tag code units so
-# interleaved zero-width, bidi, or tag characters cannot fragment UTF-16 runs.
-_UTF16LE_TEXT_UNIT = (
-    rb"(?:[\x20-\x7e\xad]\x00|\x1c\x06|[\x0b-\x0f\x2a-\x2e\x60-\x6f]\x20"
-    rb"|[\x00-\x0f\xff]\xfe|\x40\xdb[\x00-\x7f]\xdc)"
-)
-_UTF16BE_TEXT_UNIT = (
-    rb"(?:\x00[\x20-\x7e\xad]|\x06\x1c|\x20[\x0b-\x0f\x2a-\x2e\x60-\x6f]"
-    rb"|\xfe[\x00-\x0f\xff]|\xdb\x40\xdc[\x00-\x7f])"
-)
-UTF16LE_ASCII_RUN_RE = re.compile(_UTF16LE_TEXT_UNIT + rb"{4,}")
-UTF16BE_ASCII_RUN_RE = re.compile(_UTF16BE_TEXT_UNIT + rb"{4,}")
 CHILD_ENV = {"LANG": "C.UTF-8", "OMP_THREAD_LIMIT": "1", "OPENBLAS_NUM_THREADS": "1"}
 
 
@@ -232,10 +219,6 @@ def _bounded_zlib_inflate(compressed: bytes, max_bytes: int) -> bytes:
     return out
 
 
-_SHORT_INTERLEAVED_RE = re.compile(rb"(?:[\x20-\x7e\t\r\n]{1,3}[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+)+[\x20-\x7e\t\r\n]{0,3}")
-_CTRL_SPLIT_RE = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
-
-
 def _is_unicode_tag_or_bidi(ch: str) -> bool:
     """Return True for Unicode Tag characters (U+E0000..U+E007F) or bidi controls."""
     cp = ord(ch)
@@ -266,7 +249,51 @@ def _is_stealth_format_char(ch: str) -> bool:
 
 
 def _is_metadata_text_char(ch: str) -> bool:
+    cp = ord(ch)
+    if 0xD800 <= cp <= 0xDFFF:
+        return False
     return ch.isprintable() or ch in "\t\r\n" or _is_stealth_format_char(ch)
+
+
+def _is_utf16_text_char(ch: str) -> bool:
+    """Restrict UTF-16 scanning to ASCII printable + whitespace + stealth characters.
+
+    Avoids false-positive CJK/Hangul runs from arbitrary binary image headers while
+    keeping full parity with `_is_stealth_format_char` across both endiannesses.
+    """
+    cp = ord(ch)
+    if 0xD800 <= cp <= 0xDFFF:
+        return False
+    return (0x20 <= cp <= 0x7E) or ch in "\t\r\n" or _is_stealth_format_char(ch)
+
+
+def _iter_utf16_runs(raw: bytes, encoding: str) -> list[tuple[str, bool]]:
+    runs: list[tuple[str, bool]] = []
+    for offset in (0, 1):
+        usable = len(raw) - offset
+        usable -= usable % 2
+        if usable < 2:
+            continue
+        decoded = raw[offset : offset + usable].decode(encoding, errors="surrogatepass")
+        buf: list[str] = []
+        has_high_risk_stealth = False
+        has_ascii_printable = False
+        for ch in decoded:
+            if _is_utf16_text_char(ch):
+                buf.append(ch)
+                if 0x20 <= ord(ch) <= 0x7E:
+                    has_ascii_printable = True
+                if _is_unicode_tag_or_bidi(ch):
+                    has_high_risk_stealth = True
+            else:
+                if (len(buf) >= 4 and has_ascii_printable) or has_high_risk_stealth:
+                    runs.append(("".join(buf), has_high_risk_stealth))
+                buf.clear()
+                has_high_risk_stealth = False
+                has_ascii_printable = False
+        if (len(buf) >= 4 and has_ascii_printable) or has_high_risk_stealth:
+            runs.append(("".join(buf), has_high_risk_stealth))
+    return runs
 
 
 def _extract_printable_strings(raw: bytes, max_bytes: int) -> list[str]:
@@ -297,32 +324,46 @@ def _extract_printable_strings(raw: bytes, max_bytes: int) -> list[str]:
         seen.add(cleaned)
         found.append(cleaned)
 
-    for segment in _CTRL_SPLIT_RE.split(raw):
-        if len(segment) < 2:
-            continue
-        text = segment.decode("utf-8", errors="ignore")
-        buf: list[str] = []
-        has_high_risk_stealth = False
-        for ch in text:
-            if _is_metadata_text_char(ch):
-                buf.append(ch)
-                if _is_unicode_tag_or_bidi(ch):
-                    has_high_risk_stealth = True
-            else:
-                if len(buf) >= 4 or has_high_risk_stealth:
-                    _emit("".join(buf), force=has_high_risk_stealth)
-                buf.clear()
-                has_high_risk_stealth = False
-        if len(buf) >= 4 or has_high_risk_stealth:
-            _emit("".join(buf), force=has_high_risk_stealth)
-    for match in UTF16LE_ASCII_RUN_RE.finditer(raw):
-        _emit(match.group(0).decode("utf-16le"), force=True)
-    for match in UTF16BE_ASCII_RUN_RE.finditer(raw):
-        _emit(match.group(0).decode("utf-16be"), force=True)
-    # Recover short ASCII runs split by control bytes, sharing the same
-    # de-duplication set and UTF-8 output budget with the Unicode paths.
-    for match in _SHORT_INTERLEAVED_RE.finditer(raw):
-        _emit(_CTRL_SPLIT_RE.sub(b"", match.group(0)).decode("ascii"))
+    # Decode with surrogateescape so invalid UTF-8 bytes map to lone surrogates
+    # (0xDC80..0xDCFF) while valid UTF-8 C0/C1 controls, Unicode separators, and
+    # unassigned code points remain distinct non-metadata delimiters.
+    text = raw.decode("utf-8", errors="surrogateescape")
+    buf: list[str] = []
+    coalesced: list[str] = []
+    has_high_risk_stealth = False
+    coalesced_stealth = False
+    saw_delimiter = False
+    saw_short_run = False
+    for ch in text:
+        if _is_metadata_text_char(ch):
+            buf.append(ch)
+            coalesced.append(ch)
+            if _is_unicode_tag_or_bidi(ch):
+                has_high_risk_stealth = True
+                coalesced_stealth = True
+        else:
+            saw_delimiter = True
+            if 0 < len(buf) < 4:
+                saw_short_run = True
+            if len(buf) >= 4 or has_high_risk_stealth:
+                _emit("".join(buf), force=has_high_risk_stealth)
+            buf.clear()
+            has_high_risk_stealth = False
+    if 0 < len(buf) < 4:
+        saw_short_run = True
+    if len(buf) >= 4 or has_high_risk_stealth:
+        _emit("".join(buf), force=has_high_risk_stealth)
+
+    # Recover interleaved payloads split by C0/C1 controls, Unicode separators,
+    # unassigned code points, or isolated non-UTF-8 bytes without truncating
+    # 4+-character prefixes/suffixes.
+    if saw_delimiter and saw_short_run and (len(coalesced) >= 4 or coalesced_stealth):
+        _emit("".join(coalesced), force=coalesced_stealth)
+
+    for run, has_stealth in _iter_utf16_runs(raw, "utf-16le"):
+        _emit(run, force=True if has_stealth else False)
+    for run, has_stealth in _iter_utf16_runs(raw, "utf-16be"):
+        _emit(run, force=True if has_stealth else False)
     return found
 
 

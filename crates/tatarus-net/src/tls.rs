@@ -623,29 +623,36 @@ impl Vouching {
     }
 }
 
+/// The trust-bundle digest and earliest unexpired anchor deadline observed
+/// together from a single [`WorkloadIdentity`] snapshot before a TLS handshake.
+#[derive(Clone, Copy)]
+pub(crate) struct TrustSnapshot {
+    pub(crate) digest: Sha256Digest,
+    pub(crate) next_anchor_expiry: Option<UnixMillis>,
+}
+
 impl ServerTls {
-    /// The trust bundle in force now, to be read before a handshake begins
-    /// and handed to [`Vouching::new`] for the connection it makes.
+    /// The trust bundle and earliest unexpired anchor deadline in force now,
+    /// to be read together before a handshake begins and handed to
+    /// [`Self::vouching`] for the connection it makes.
     ///
-    /// Read before and not after: if the bundle is replaced while the
-    /// handshake runs, the connection then looks older than it may be, and
-    /// is judged again at its first check, never late.
-    pub(crate) fn trust_bundle_digest(&self) -> Sha256Digest {
-        *self.source.current().trust_bundle_digest()
-    }
-
-    /// The earliest trust-anchor `notAfter` at or after the current clock time,
-    /// used to trigger chain re-verification when a CA expires before a leaf (`N3`).
-    pub(crate) fn next_anchor_not_after(&self) -> Option<UnixMillis> {
+    /// Reading both before `accept()` ensures that neither a bundle rotation
+    /// nor a CA anchor expiring mid-handshake (e.g., during dual-CA rotation)
+    /// can be masked by a newer snapshot taken after the handshake finishes.
+    pub(crate) fn trust_snapshot(&self) -> TrustSnapshot {
         let now = self.source.clock().now();
-        self.source.current().next_anchor_not_after(now)
+        let identity = self.source.current();
+        TrustSnapshot {
+            digest: *identity.trust_bundle_digest(),
+            next_anchor_expiry: identity.next_anchor_not_after(now),
+        }
     }
 
-    /// The chain the peer of `stream` proved, with the bundle digest read
+    /// The chain the peer of `stream` proved, with the trust snapshot read
     /// before its handshake.
     pub(crate) fn vouching<IO>(
         &self,
-        judged_against: Sha256Digest,
+        snapshot: TrustSnapshot,
         stream: &tokio_rustls::server::TlsStream<IO>,
     ) -> Vouching {
         let chain = stream
@@ -654,7 +661,7 @@ impl ServerTls {
             .peer_certificates()
             .map(<[CertificateDer<'static>]>::to_vec)
             .unwrap_or_default();
-        Vouching::new(chain, judged_against, self.next_anchor_not_after())
+        Vouching::new(chain, snapshot.digest, snapshot.next_anchor_expiry)
     }
 
     /// Whether the authentication a connection completed at its handshake

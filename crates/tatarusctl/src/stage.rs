@@ -3,7 +3,7 @@
 
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -31,6 +31,8 @@ pub(crate) struct StageArgs {
     pub copy_files: Vec<String>,
     /// Ensure `DIR_PATH` exists as a non-symlink directory with octal permissions
     /// `MODE` (`MODE:DIR_PATH`, e.g. `0700:/var/lib/tatarus/private`).
+    /// No world or special bits are allowed. The owner needs read permission
+    /// or, on Linux and Android, at least directory search permission.
     #[arg(long = "mkdir", value_name = "OCTAL_MODE:DIR_PATH")]
     pub mkdirs: Vec<String>,
     /// Provision an empty revocation journal on first start only while the
@@ -58,6 +60,17 @@ fn run_stage_at(args: StageArgs, clock: &dyn Clock) -> Result<()> {
         ensure!(
             mode <= 0o777 && mode & 0o007 == 0,
             "--mkdir mode {mode_text} must be <= 0770 with zero world permissions"
+        );
+        // The owner must be able to reopen the directory on a later run.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        ensure!(
+            mode & 0o500 != 0,
+            "--mkdir mode {mode_text} must allow owner read or search"
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        ensure!(
+            mode & 0o400 != 0,
+            "--mkdir mode {mode_text} must allow owner read"
         );
         ensure_dir_mode(Path::new(raw_path), mode)?;
     }
@@ -205,6 +218,59 @@ fn ensure_canonical_destination(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn open_real_dir(path: &Path, access: OFlags) -> rustix::io::Result<File> {
+    rustix::fs::open(
+        path,
+        access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+}
+
+fn fchmod_owned_dir(path: &Path, mode: u32) -> Result<()> {
+    let (dir, path_only) = match open_real_dir(path, OFlags::RDONLY) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Err(rustix::io::Errno::ACCESS) => open_real_dir(path, OFlags::PATH).map(|dir| (dir, true)),
+        result => result.map(|dir| (dir, false)),
+    }
+    .with_context(|| format!("open directory {}", path.display()))?;
+    let meta = dir
+        .metadata()
+        .with_context(|| format!("inspect directory {}", path.display()))?;
+    ensure!(
+        meta.is_dir(),
+        "{} exists and is not a real directory",
+        path.display()
+    );
+    let euid = rustix::process::geteuid().as_raw();
+    ensure!(
+        meta.uid() == euid,
+        "directory {} is owned by uid {}, expected {}",
+        path.display(),
+        meta.uid(),
+        euid
+    );
+    let permissions = Mode::from_raw_mode(mode);
+    if path_only {
+        // A searchable, unreadable directory (e.g. 0300) can only be opened
+        // with O_PATH. Resolve "." on the checked descriptor, never by name.
+        rustix::fs::chmodat(&dir, ".", permissions, rustix::fs::AtFlags::empty())
+    } else {
+        rustix::fs::fchmod(&dir, permissions)
+    }
+    .with_context(|| format!("fchmod {:04o} {}", mode, path.display()))?;
+    let verified = dir
+        .metadata()
+        .with_context(|| format!("verify directory {}", path.display()))?;
+    ensure!(
+        verified.is_dir() && (verified.mode() & 0o777) == mode,
+        "directory {} did not retain mode {:04o}",
+        path.display(),
+        mode
+    );
+    Ok(())
+}
+
 fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
     ensure_canonical_destination(path)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -219,26 +285,15 @@ fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
             );
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Open and verify a private directory before applying the final mode.
             DirBuilder::new()
-                .mode(mode)
+                .mode(0o700)
                 .create(path)
                 .with_context(|| format!("create directory {}", path.display()))?;
         }
         Err(err) => return Err(err).with_context(|| format!("inspect {}", path.display())),
     }
-    fs::set_permissions(path, Permissions::from_mode(mode))
-        .with_context(|| format!("chmod {:04o} {}", mode, path.display()))?;
-    let verified = fs::symlink_metadata(path)
-        .with_context(|| format!("verify directory {}", path.display()))?;
-    ensure!(
-        !verified.file_type().is_symlink()
-            && verified.is_dir()
-            && (verified.permissions().mode() & 0o777) == mode,
-        "directory {} did not retain mode {:04o}",
-        path.display(),
-        mode
-    );
-    Ok(())
+    fchmod_owned_dir(path, mode)
 }
 
 fn random_stage_suffix() -> Result<String> {
@@ -263,8 +318,7 @@ fn create_private_dir(path: &Path) -> Result<()> {
         .mode(0o700)
         .create(path)
         .with_context(|| format!("create staging directory {}", path.display()))?;
-    fs::set_permissions(path, Permissions::from_mode(0o700))
-        .inspect_err(|_| discard_staging_dir(path))?;
+    fchmod_owned_dir(path, 0o700).inspect_err(|_| discard_staging_dir(path))?;
     Ok(())
 }
 
@@ -629,7 +683,7 @@ fn remember_marker(marker: &Path, parent: &Path) -> Result<()> {
 }
 
 fn sync_dir(path: &Path) -> Result<()> {
-    File::open(path)
+    open_real_dir(path, OFlags::RDONLY)
         .with_context(|| format!("open directory {}", path.display()))?
         .sync_all()
         .with_context(|| format!("sync directory {}", path.display()))
@@ -786,6 +840,47 @@ mod tests {
 
     fn mode_of(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn mkdir(path: &Path, mode: u32) -> Result<()> {
+        run_stage_at(
+            StageArgs {
+                copy_dirs: vec![],
+                copy_files: vec![],
+                mkdirs: vec![format!("{mode:04o}:{}", path.display())],
+                bootstrap_journal: None,
+                bootstrap_not_after: None,
+            },
+            &SystemClock,
+        )
+    }
+
+    #[test]
+    fn mkdir_rejects_unusable_modes_before_creating_any_directories() {
+        let tmp = TempDir::new().unwrap();
+        let parent = tmp.path().join("new");
+        for mode in [0o000, 0o200, 0o270, 0o701, 0o1700] {
+            assert!(mkdir(&parent.join("target"), mode).is_err());
+            assert!(!parent.exists());
+        }
+    }
+
+    #[test]
+    fn mkdir_can_reapply_and_change_supported_modes() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("target");
+        for mode in [
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            0o300,
+            0o400,
+            0o710,
+            0o700,
+        ] {
+            for _ in 0..2 {
+                mkdir(&target, mode).unwrap();
+                assert_eq!(mode_of(&target), mode);
+            }
+        }
     }
 
     fn entry_names(dir: &Path) -> Vec<String> {
