@@ -880,7 +880,12 @@ fn is_self_loop(address: SocketAddr, listen_port: Option<u16>) -> bool {
 /// Whether `host` names the RFC 6761 `localhost` domain (`localhost` or
 /// `*.localhost`, with or without a trailing dot), the only domain for which
 /// an `internal: true` rule may connect to a loopback address.
-fn is_localhost_domain(host: &str) -> bool {
+///
+/// Shared with [`crate::spec`], whose `R2-L3` self-loop guard asks the same
+/// question at spec-parse time, so the spec-time refusal and this
+/// connect-time loopback decision cannot drift apart.
+#[must_use]
+pub(crate) fn is_localhost_domain(host: &str) -> bool {
     let trimmed = host.trim_end_matches('.');
     trimmed.eq_ignore_ascii_case("localhost")
         || trimmed

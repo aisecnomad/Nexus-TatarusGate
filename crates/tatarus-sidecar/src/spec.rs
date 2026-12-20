@@ -41,7 +41,7 @@ use serde::Deserialize;
 use crate::config::{SIDECAR_DEFAULT_LISTEN_PORT, SidecarConfig, SidecarConfigError};
 use crate::head::{HeadLimits, validate_host};
 use crate::netfilter::EgressRule;
-use crate::proxy::ProxyLimits;
+use crate::proxy::{ProxyLimits, is_localhost_domain};
 use crate::ruleset::RulesetSpec;
 
 /// The largest configuration file read.
@@ -242,8 +242,13 @@ impl SidecarSpec {
             if entry.port == Some(0) {
                 return Err(SpecError::ZeroPort { index });
             }
+            // `validate_host` above has already refused every non-canonical
+            // spelling (uppercase, trailing dot), so `entry.domain` is
+            // lowercase here. Asking the shared predicate keeps the spec-time
+            // refusal answering exactly the question the connect-time
+            // loopback decision asks, whatever a later grammar change admits.
             if entry.internal
-                && (entry.domain == "localhost" || entry.domain.ends_with(".localhost"))
+                && is_localhost_domain(&entry.domain)
                 && entry.port == Some(config.listen_port())
             {
                 return Err(SpecError::SelfLoopPort {
@@ -603,5 +608,63 @@ mod tests {
                 port: 15001
             })
         ));
+    }
+
+    #[test]
+    fn internal_localhost_subdomain_rule_targeting_listen_port_is_refused() {
+        // The shared predicate must cover `*.localhost`, not only the bare
+        // name, so an internal rule cannot reach the listener through a
+        // subdomain of the RFC 6761 domain.
+        let self_loop = MINIMAL.replace(
+            "\"rules\": [{\"domain\": \"api.example.com\", \"port\": 443}]",
+            "\"rules\": [{\"domain\": \"sidecar.localhost\", \"port\": 15001, \"internal\": true}]",
+        );
+        assert!(matches!(
+            SidecarSpec::parse(self_loop.as_bytes()),
+            Err(SpecError::SelfLoopPort {
+                index: 0,
+                port: 15001
+            })
+        ));
+    }
+
+    #[test]
+    fn non_canonical_localhost_spellings_never_reach_the_self_loop_guard() {
+        // A case-sensitive `localhost` comparison in the guard would be
+        // bypassable by `LocalHost` or a trailing dot; `validate_host`
+        // refuses those spellings as `BadDomain` first. This pins that
+        // invariant: if the domain grammar ever admits mixed case or
+        // trailing dots, this test fails before the guard can be reached
+        // with a spelling it does not recognise.
+        for domain in ["LocalHost", "LOCALHOST", "localhost.", "svc.localhost.."] {
+            let text = MINIMAL.replace(
+                "\"rules\": [{\"domain\": \"api.example.com\", \"port\": 443}]",
+                format!(
+                    "\"rules\": [{{\"domain\": \"{domain}\", \"port\": 15001, \"internal\": true}}]"
+                )
+                .as_str(),
+            );
+            assert!(
+                matches!(
+                    SidecarSpec::parse(text.as_bytes()),
+                    Err(SpecError::BadDomain { index: 0, .. })
+                ),
+                "{domain} must be refused as a non-canonical DNS name"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_localhost_rule_on_listen_port_parses() {
+        // The spec-time `R2-L3` guard refuses the internal path, the only one
+        // a loopback address could be connected through; a plain rule for the
+        // same port parses, and the connect-time `is_self_loop` filter
+        // refuses the address instead, so neither path loops.
+        let plain = MINIMAL.replace(
+            "\"rules\": [{\"domain\": \"api.example.com\", \"port\": 443}]",
+            "\"rules\": [{\"domain\": \"localhost\", \"port\": 15001}]",
+        );
+        let spec = SidecarSpec::parse(plain.as_bytes()).unwrap();
+        assert_eq!(spec.rules().len(), 1);
     }
 }
