@@ -339,8 +339,8 @@ struct IdentityLedger {
     last_reset_at: Option<UnixMillis>,
     /// Whether a signed window reset was applied. Its watermark keeps
     /// rejecting a replay of that reset, a permissive event, so the entry is
-    /// never dropped. A local roll's watermark only rejects restrictive consume
-    /// events: dropping it can only count more spend, never less.
+    /// never dropped. A recreated ledger also checks its window start so a
+    /// delayed reset cannot rewind a window after local eviction.
     signed_reset: bool,
     /// Settled units by the time they were consumed (milliseconds), so a window reset
     /// clears only what predates `new_window_start`. Bounded by
@@ -390,6 +390,12 @@ impl IdentityLedger {
             .fold(0_u64, |sum, units| sum.saturating_add(*units));
         self.window_start = new_window_start;
         self.last_reset_at = Some(new_window_start);
+    }
+
+    /// A first signed reset may confirm the current window start, but it
+    /// cannot move it backwards, even when eviction erased a local roll.
+    fn accepts_reset(&self, start: UnixMillis) -> bool {
+        start >= self.window_start && self.last_reset_at.is_none_or(|prev| start > prev)
     }
 
     /// Starts a new window on an authority-signed reset.
@@ -1083,7 +1089,7 @@ impl BudgetLedger {
     /// # Errors
     /// Returns [`BudgetStateError`] if the authority key is unset, the signer is
     /// not the authority, the signature fails verification, or `new_window_start`
-    /// is stale/replayed (`<=` previous applied reset).
+    /// predates the current window or fails to advance the last applied reset.
     pub fn apply_signed_window_reset(
         &mut self,
         event: &SignedWindowResetEvent,
@@ -1100,9 +1106,7 @@ impl BudgetLedger {
             .map_err(|_| BudgetStateError::InvalidSignature)?;
 
         if let Some(existing) = self.identities.get(&event.key)
-            && existing
-                .last_reset_at
-                .is_some_and(|prev| event.new_window_start.0 <= prev.0)
+            && !existing.accepts_reset(event.new_window_start)
         {
             return Err(BudgetStateError::StaleOrReplayedEvent);
         }
@@ -1112,9 +1116,7 @@ impl BudgetLedger {
                 if k.tenant_id == event.key.tenant_id
                     && k.subject == event.key.subject
                     && k.pod.is_some()
-                    && pod_ledger
-                        .last_reset_at
-                        .is_none_or(|prev| prev.0 < event.new_window_start.0)
+                    && pod_ledger.accepts_reset(event.new_window_start)
                 {
                     // The pod ledger takes the window and the `last_reset_at`
                     // watermark, not the `signed_reset` flag: the replay check
@@ -1503,6 +1505,52 @@ mod tests {
         assert!(ledger.settle(r, 10));
         ledger.sweep(after(T0, Duration::from_secs(365 * 24 * 3600)));
         assert_eq!(ledger.total_used(&k), 10);
+    }
+
+    #[test]
+    fn a_delayed_reset_cannot_rewind_a_recreated_identity_or_pod_window() {
+        let signer =
+            tatarus_crypto::SigningKey::generate(tatarus_crypto::SignatureAlgorithm::Ed25519)
+                .unwrap();
+        let identity = pod_key(1).identity_scope();
+        let delayed = sign_window_reset_event(&signer, identity.clone(), T0).unwrap();
+        let current = after(T0, Duration::from_secs(60));
+        for key in [identity.clone(), pod_key(1)] {
+            let mut ledger = small_ledger();
+            ledger.set_authority_key(signer.public_key().clone());
+            let old = ledger
+                .reserve(&key, &txn(), 10, OutageShare::CONNECTED, T0)
+                .unwrap();
+            assert!(ledger.settle(old, 10));
+            ledger.sweep(current);
+            assert_eq!(ledger.tracked_entries().0, 0);
+
+            let new = ledger
+                .reserve(&key, &txn(), 90, OutageShare::CONNECTED, current)
+                .unwrap();
+            assert!(ledger.settle(new, 90));
+            let result = ledger.apply_signed_window_reset(&delayed);
+            if key.pod.is_some() {
+                // A valid identity reset must skip a pod whose window is newer.
+                result.unwrap();
+            } else {
+                assert_eq!(result, Err(BudgetStateError::StaleOrReplayedEvent));
+            }
+            let next = after(current, Duration::from_secs(1));
+            assert!(matches!(
+                ledger.reserve(&key, &txn(), 11, OutageShare::CONNECTED, next),
+                Err(BudgetDenyReason::IdentityBudgetExhausted { .. })
+            ));
+            // A first signed reset exactly at the current start remains valid.
+            // It keeps the settlement and cannot be replayed.
+            let matching = sign_window_reset_event(&signer, key, current).unwrap();
+            ledger.apply_signed_window_reset(&matching).unwrap();
+            assert_eq!(
+                ledger.apply_signed_window_reset(&matching),
+                Err(BudgetStateError::StaleOrReplayedEvent)
+            );
+            assert_eq!(ledger.total_used(&identity), 90);
+        }
     }
 
     #[test]
