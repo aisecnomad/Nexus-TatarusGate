@@ -137,8 +137,21 @@ def read_anchor(anchor_path, public_key):
 REVOCATION_REASONS = frozenset({"local_revocation", "idp_revocation"})
 
 
-def _sync_anchor_locked(db_path, key, target, *, allow_active_change=False):
-    prev = read_anchor(target, key.public_key()) if target.exists() else None
+def _sync_anchor_locked(
+    db_path,
+    key,
+    target,
+    *,
+    allow_active_change=False,
+    allow_revoked_change=False,
+    require_existing=False,
+):
+    if target.exists():
+        prev = read_anchor(target, key.public_key())
+    elif require_existing:
+        raise ValueError("missing external evidence anchor")
+    else:
+        prev = None
     with transaction(Path(db_path)) as conn:
         tail = conn.execute("SELECT seq,body FROM receipt ORDER BY seq DESC LIMIT 1").fetchone()
         count, head = (0, GENESIS) if tail is None else (tail[0], digest(parse(tail[1])))
@@ -159,17 +172,23 @@ def _sync_anchor_locked(db_path, key, target, *, allow_active_change=False):
                     payload["active"] is None or payload["active"][0] <= prev["active"][0]
                 ):
                     raise ValueError("active route generation must strictly advance above signed anchor")
-            # Ensure every signed revocation receipt remains enforced in `revoked`.
-            signed_revs = {
-                r["txn"]
-                for (raw_body,) in conn.execute("SELECT body FROM receipt")
-                if (r := parse(raw_body)).get("reason") in REVOCATION_REASONS
-                and isinstance(r.get("txn"), str)
-            }
-            if signed_revs:
-                present = {r[0] for r in conn.execute("SELECT txn FROM revoked")}
-                if not signed_revs.issubset(present):
-                    raise ValueError("revoked table missing signed revocation entries")
+            # Verify signature on every revocation receipt so a SQLite-only attacker
+            # cannot forge receipts or inject/remove rows in `revoked` (CA-H3).
+            pub = key.public_key()
+            signed_revs = set()
+            for raw_body, raw_sig in conn.execute("SELECT body, signature FROM receipt"):
+                r = parse(raw_body)
+                if r.get("reason") in REVOCATION_REASONS and isinstance(r.get("txn"), str):
+                    pub.verify(raw_sig, raw_body)
+                    signed_revs.add(r["txn"])
+            present = {r[0] for r in conn.execute("SELECT txn FROM revoked")}
+            if signed_revs and not signed_revs.issubset(present):
+                raise ValueError("revoked table missing signed revocation entries")
+            if payload["revoked_digest"] != prev["revoked_digest"]:
+                if not allow_revoked_change:
+                    raise ValueError("revoked set differs from signed external anchor")
+                if present != signed_revs:
+                    raise ValueError("revoked table contains unsigned revocation entries")
     write_anchor(target, key, payload)
     return payload
 
@@ -194,17 +213,36 @@ def _exclusive_anchor_lock(target):
 
 
 @contextmanager
-def anchored_transaction(db_path, key, *, anchor_path=None, allow_active_change=False):
+def anchored_transaction(
+    db_path,
+    key,
+    *,
+    anchor_path=None,
+    allow_active_change=False,
+    allow_revoked_change=False,
+    require_existing=True,
+):
     """Run a SQLite write transaction and update head.anchor.json under one exclusive lock (D5-02).
 
     Readers holding the shared anchor lock (``verify`` / ``export_verified``) never observe a
-    committed SQLite mutation ahead of its signed anchor.
+    committed SQLite mutation ahead of its signed anchor. Live transactions require an existing
+    signed anchor by default so deleting ``head.anchor.json`` cannot reset chain monotonicity
+    (CA-H3).
     """
     target = Path(anchor_path) if anchor_path is not None else Path(db_path).parent / ANCHOR_FILENAME
     with _exclusive_anchor_lock(target):
+        if require_existing and not target.exists():
+            raise ValueError("missing external evidence anchor")
         with transaction(Path(db_path), write=True) as conn:
             yield conn
-        _sync_anchor_locked(db_path, key, target, allow_active_change=allow_active_change)
+        _sync_anchor_locked(
+            db_path,
+            key,
+            target,
+            allow_active_change=allow_active_change,
+            allow_revoked_change=allow_revoked_change,
+            require_existing=require_existing,
+        )
 
 
 def recover_anchor_if_forward(db_path, key, *, anchor_path=None):
@@ -248,18 +286,34 @@ def recover_anchor_if_forward(db_path, key, *, anchor_path=None):
             return count, head
 
 
-def sync_anchor(db_path, key, anchor_path=None, *, allow_active_change=False):
+def sync_anchor(
+    db_path,
+    key,
+    anchor_path=None,
+    *,
+    allow_active_change=False,
+    allow_revoked_change=False,
+    require_existing=False,
+):
     """Snapshot the committed receipt head, active route, and revocation set into the signed anchor.
 
     Enforces monotonicity against any existing signed anchor so a live SQLite
-    truncation, history rewrite, or active-route rollback cannot be re-signed.
+    truncation, history rewrite, active-route rollback, or unauthorized
+    revocation-table mutation cannot be re-signed.
     Note: in the single-node reference rig, ``head.anchor.json`` sits alongside
     ``audit.key`` on disk, so it detects SQLite-only tampering rather than a
     full-filesystem attacker holding ``audit.key``.
     """
     target = Path(anchor_path) if anchor_path is not None else Path(db_path).parent / ANCHOR_FILENAME
     with _exclusive_anchor_lock(target):
-        return _sync_anchor_locked(db_path, key, target, allow_active_change=allow_active_change)
+        return _sync_anchor_locked(
+            db_path,
+            key,
+            target,
+            allow_active_change=allow_active_change,
+            allow_revoked_change=allow_revoked_change,
+            require_existing=require_existing,
+        )
 
 
 def append(conn, key, event):

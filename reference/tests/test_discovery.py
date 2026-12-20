@@ -189,8 +189,14 @@ class Discovery(unittest.TestCase):
             self.assertNotIn("WWW-Authenticate", headers)
 
         revoked_txn = lab.new_txn()
-        with evidence.transaction(self.server.node.db, write=True) as conn:
+        with evidence.anchored_transaction(
+            self.server.node.db,
+            self.server.node.signer,
+            anchor_path=self.server.node.anchor,
+            allow_revoked_change=True,
+        ) as conn:
             conn.execute("INSERT INTO revoked VALUES (?)", (revoked_txn,))
+            evidence.append(conn, self.server.node.signer, {"reason": "local_revocation", "txn": revoked_txn})
         status, headers, _ = post(lab.issue(self.client, revoked_txn))
         self.assertEqual(status, 401)
         params = bearer_params(headers)

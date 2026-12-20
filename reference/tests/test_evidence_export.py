@@ -1,6 +1,7 @@
 """Exercise the public receipt export and its SQLite snapshot boundary."""
 
 import io
+import json
 import subprocess
 import sys
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -196,7 +198,9 @@ class ReceiptExport(unittest.TestCase):
 
     def test_anchor_refuses_active_tampering_enforces_idp_revocation_and_reads_ro_dir(self):
         anchor_path = self.db.parent / evidence.ANCHOR_FILENAME
-        with evidence.anchored_transaction(self.db, self.key, allow_active_change=True) as conn:
+        with evidence.anchored_transaction(
+            self.db, self.key, allow_active_change=True, allow_revoked_change=True
+        ) as conn:
             conn.execute("INSERT OR REPLACE INTO active(singleton, generation, id) VALUES (1, 1, 'a0')")
             evidence.append(conn, self.key, {"reason": "idp_revocation", "txn": "del-00000000-0000-4000-8000-000000000001"})
             conn.execute("INSERT INTO revoked(txn) VALUES (?)", ("del-00000000-0000-4000-8000-000000000001",))
@@ -228,3 +232,41 @@ class ReceiptExport(unittest.TestCase):
             self.assertEqual(count, 1)
         finally:
             self.db.parent.chmod(0o755)
+
+    def test_anchor_refuses_injected_revoked_rows_forged_receipts_and_missing_anchor_on_live_tx(self):
+        # CA-H3: SQLite-only tampering injecting an extra row into `revoked` must
+        # NOT be silently re-signed by normal anchored_transaction or sync_anchor.
+        anchor_path = self.db.parent / evidence.ANCHOR_FILENAME
+        bogus_txn = "del-00000000-0000-4000-8000-000000009999"
+        with evidence.transaction(self.db, write=True) as conn:
+            conn.execute("INSERT INTO revoked(txn) VALUES (?)", (bogus_txn,))
+        with self.assertRaisesRegex(ValueError, "revoked set differs"):
+            with evidence.anchored_transaction(self.db, self.key) as conn:
+                evidence.append(conn, self.key, {"reason": "allow", "txn": "t1"})
+        with self.assertRaisesRegex(ValueError, "unsigned revocation entries"):
+            evidence.sync_anchor(self.db, self.key, allow_revoked_change=True)
+
+        # Even if the SQLite-only attacker inserts a forged revocation receipt row
+        # with an invalid signature, _sync_anchor_locked verifies the signature and fails.
+        with evidence.transaction(self.db, write=True) as conn:
+            tail_seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM receipt").fetchone()[0]
+            forged_body = json.dumps({"reason": "local_revocation", "txn": bogus_txn}).encode("utf-8")
+            conn.execute(
+                "INSERT INTO receipt VALUES (?, ?, ?, ?)",
+                (tail_seq + 1, forged_body, b"\x00" * 64, b"{}"),
+            )
+        with self.assertRaises(InvalidSignature):
+            evidence.sync_anchor(self.db, self.key, allow_revoked_change=True)
+
+        # Clean up tampered rows and verify deleting head.anchor.json causes live
+        # anchored_transaction to fail closed without mutating SQLite.
+        with evidence.transaction(self.db, write=True) as conn:
+            conn.execute("DELETE FROM receipt WHERE seq > 0")
+            conn.execute("DELETE FROM revoked")
+        anchor_path.unlink()
+        with self.assertRaisesRegex(ValueError, "missing external evidence anchor"):
+            with evidence.anchored_transaction(self.db, self.key) as conn:
+                evidence.append(conn, self.key, {"reason": "allow", "txn": "t2"})
+        self.assertFalse(anchor_path.exists())
+        with evidence.transaction(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM receipt").fetchone()[0], 0)
