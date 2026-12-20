@@ -76,7 +76,7 @@ use tatarus_dispatch_record::{DEFAULT_MAX_CALL_WINDOW, DispatchRecorder, Recorde
 use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
 use tatarus_extproc_server::deployment::{
     Deployment, DeploymentConfig, MtlsInventory, SecurityAdapters, TokenServiceExchange,
-    attach_gates,
+    WorkingKeyPolicy, attach_gates,
 };
 use tatarus_extproc_server::feed::{FeedEvent, follow};
 use tatarus_extproc_server::files::{
@@ -766,8 +766,7 @@ where
                     if let Some(client) = &key_client {
                         let mut trust = inputs.reload_trust_policy_staged(clock.now())?;
                         deployment.check_trust(&trust)?;
-                        let next_registry = trust.registry.clone();
-                        let version = next_registry.version();
+                        let version = trust.registry.version();
                         let next_roots = trust.roots.clone();
                         let deadline = tokio::time::Instant::now()
                             .checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
@@ -780,12 +779,18 @@ where
                                     &token_service,
                                     clock.now(),
                                 )?;
-                                deployment.replace_trust(trust)?;
-                                inputs.commit_registry(&next_registry)?;
+                                deployment.replace_trust_persisted(
+                                    trust,
+                                    WorkingKeyPolicy::Supplied,
+                                    &inputs,
+                                )?;
                             }
                             Err(error) => {
-                                let _ = deployment.replace_trust_retaining_verified_keys(trust)?;
-                                inputs.commit_registry(&next_registry)?;
+                                deployment.replace_trust_persisted(
+                                    trust,
+                                    WorkingKeyPolicy::RetainVerified,
+                                    &inputs,
+                                )?;
                                 eprintln!(
                                     "tatarus-extproc-server: live key refresh failed during \
                                      SIGHUP ({error:#}); installed Registry version {version} \
@@ -798,12 +803,13 @@ where
                         Ok::<_, anyhow::Error>(version)
                     } else {
                         let trust = inputs.reload_trust_staged(clock.now())?;
-                        deployment.check_trust(&trust)?;
-                        let next_registry = trust.registry.clone();
-                        let version = next_registry.version();
+                        let version = trust.registry.version();
                         let next_roots = trust.roots.clone();
-                        deployment.replace_trust(trust)?;
-                        inputs.commit_registry(&next_registry)?;
+                        deployment.replace_trust_persisted(
+                            trust,
+                            WorkingKeyPolicy::Supplied,
+                            &inputs,
+                        )?;
                         reload_journal.replace_roots(next_roots);
                         Ok::<_, anyhow::Error>(version)
                     }

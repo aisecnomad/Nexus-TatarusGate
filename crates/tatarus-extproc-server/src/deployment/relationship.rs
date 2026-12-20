@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use tatarus_canon::{Object, Value};
 use tatarus_core::{
@@ -114,6 +114,19 @@ pub struct RelationshipGate {
     protected_backends: Mutex<BTreeSet<BackendName>>,
 }
 
+/// A validated replacement held across the Registry guard commit. Dropping
+/// this value before publication leaves the live bindings unchanged.
+pub(super) struct StagedBindings<'a> {
+    current: MutexGuard<'a, BTreeSet<BackendName>>,
+    next: BTreeSet<BackendName>,
+}
+
+impl StagedBindings<'_> {
+    pub(super) fn publish(mut self) {
+        *self.current = self.next;
+    }
+}
+
 impl fmt::Debug for RelationshipGate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RelationshipGate")
@@ -197,15 +210,15 @@ impl RelationshipGate {
     /// Verifies that every route bound by this gate exists in `registry` and
     /// that no route in `registry` targets a protected backend without a rule,
     /// without mutating `protected_backends` on refusal (`N6`).
-    pub(crate) fn check_registry(
+    pub(super) fn stage_registry(
         &self,
         registry: &tatarus_registry::Registry,
-    ) -> Result<(), RelationshipRegistryError> {
-        let mut backends = self
+    ) -> Result<StagedBindings<'_>, RelationshipRegistryError> {
+        let current = self
             .protected_backends
             .lock()
-            .map_err(|_| RelationshipRegistryError::Poisoned(LockPoisoned))?
-            .clone();
+            .map_err(|_| RelationshipRegistryError::Poisoned(LockPoisoned))?;
+        let mut backends = current.clone();
         for route_id in self.routes.keys() {
             let Some(entry) = registry.route(route_id) else {
                 return Err(RelationshipRegistryError::MissingRoute(route_id.clone()));
@@ -220,7 +233,10 @@ impl RelationshipGate {
                 });
             }
         }
-        Ok(())
+        Ok(StagedBindings {
+            current,
+            next: backends,
+        })
     }
 
     /// Evaluates the configured Gate 5 relationship check for `input.route`, if any.

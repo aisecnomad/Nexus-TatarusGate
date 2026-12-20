@@ -17,10 +17,11 @@ use tatarus_registry::Registry;
 use tatarus_token::DelegationClaims;
 
 use super::{Deployment, ExchangeSource};
+use crate::approval_host::HostError;
 
 const CAPACITY: usize = 4096;
 
-pub(crate) type WriteKey = (Txn, SpiffeId, Sha256Digest);
+type WriteKey = (Txn, SpiffeId, Sha256Digest);
 
 #[derive(Default)]
 pub(super) struct Authority {
@@ -100,17 +101,16 @@ impl<X: ExchangeSource> Deployment<X> {
     /// was inserted, `Some(false)` if an identical grant was already present,
     /// and `None` if refused.
     pub(crate) fn install_task_grant_checked(&self, grant: VerifiedTaskGrant) -> Option<bool> {
+        let trust = self.shared.trust.read().ok()?;
+        let registry = &trust.registry;
+        let mut grants = self.shared.authority.grants.lock().ok()?;
         let now = self.shared.now();
-        let registry = &self.trust().registry;
         if grant.registry_digest() != *registry.digest()
             || grant.issued_at() > now
             || grant.expires_at() <= now
         {
             return None;
         }
-        let Ok(mut grants) = self.shared.authority.grants.lock() else {
-            return None;
-        };
         grants
             .retain(|_, old| old.expires_at() > now && old.registry_digest() == *registry.digest());
         let key = (grant.txn().clone(), grant.subject().actor.clone());
@@ -124,52 +124,50 @@ impl<X: ExchangeSource> Deployment<X> {
         Some(true)
     }
 
-    /// Validates a grant against the active Registry, lifetime, and table
-    /// capacity without publishing it.
-    pub(crate) fn check_task_grant_installable(&self, grant: &VerifiedTaskGrant) -> Option<()> {
-        let now = self.shared.now();
-        let registry = &self.trust().registry;
-        if grant.registry_digest() != *registry.digest()
-            || grant.issued_at() > now
-            || grant.expires_at() <= now
-        {
-            return None;
-        }
-        let mut grants = self.shared.authority.grants.lock().ok()?;
-        grants
-            .retain(|_, old| old.expires_at() > now && old.registry_digest() == *registry.digest());
-        let key = (grant.txn().clone(), grant.subject().actor.clone());
-        if let Some(existing) = grants.get(&key) {
-            return (existing.digest() == grant.digest()).then_some(());
-        }
-        (grants.len() < CAPACITY).then_some(())
-    }
-
-    /// Atomically publishes both a task grant and a prepared one-shot write
-    /// approval under a fixed `grants -> writes` lock order.
-    ///
-    /// Returns whether this call inserted the grant. The caller publishes
-    /// before handing the ticket to the Token Service, and rolls the
-    /// publication back if that handoff fails, so a refused handoff cannot
-    /// leave a held ticket with no local approval.
+    /// Reserve the two local slots under the same locks used by readers.
+    /// Neither slot may be visible until the in-process Token Service accepts
+    /// the ticket. Its synchronous hold takes only the service lock and does
+    /// not call back into the deployment. No fallible local step follows it.
     pub(crate) fn commit_prepared_approval(
         &self,
         grant: VerifiedTaskGrant,
         prepared: PreparedWrite,
-    ) -> Result<bool, ApprovalError> {
-        let invalid = || ApprovalError::Invalid("unbound write approval");
+        ticket: Ticket,
+        endpoint: &tatarus_tokend::TokenEndpoint,
+    ) -> Result<(), HostError> {
+        // Lock order: trust, grants, writes, Token Service.
+        let trust = self
+            .shared
+            .trust
+            .read()
+            .map_err(|_| HostError::Unavailable)?;
+        let registry = &trust.registry;
+        let mut grants = self
+            .shared
+            .authority
+            .grants
+            .lock()
+            .map_err(|_| HostError::Unavailable)?;
+        let mut writes = self
+            .shared
+            .authority
+            .writes
+            .lock()
+            .map_err(|_| HostError::Unavailable)?;
         let now = self.shared.now();
-        let registry = &self.trust().registry;
         if grant.registry_digest() != *registry.digest()
-            || grant.issued_at() > now
-            || grant.expires_at() <= now
+            || !grant.applies_to(
+                &prepared.key.0,
+                &prepared.write.subject.sub,
+                &prepared.key.1,
+                now,
+            )
             || prepared.write.registry != *registry.digest()
             || prepared.write.subject.expires_at <= now
+            || prepared.write.h != *ticket.h()
         {
-            return Err(invalid());
+            return Err(HostError::Unavailable);
         }
-        let mut grants = self.shared.authority.grants.lock().map_err(|_| invalid())?;
-        let mut writes = self.shared.authority.writes.lock().map_err(|_| invalid())?;
         grants
             .retain(|_, old| old.expires_at() > now && old.registry_digest() == *registry.digest());
         writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
@@ -177,66 +175,27 @@ impl<X: ExchangeSource> Deployment<X> {
         let grant_key = (grant.txn().clone(), grant.subject().actor.clone());
         if let Some(existing) = grants.get(&grant_key) {
             if existing.digest() != grant.digest() {
-                return Err(invalid());
+                return Err(HostError::Unavailable);
             }
         } else if grants.len() >= CAPACITY {
-            return Err(invalid());
+            return Err(HostError::Unavailable);
         }
         if writes.len() >= CAPACITY || writes.contains_key(&prepared.key) {
-            return Err(invalid());
+            return Err(HostError::Unavailable);
         }
-        let inserted = !grants.contains_key(&grant_key);
+        endpoint
+            .hold_approval_ticket(ticket)
+            .map_err(|_| HostError::TokenService)?;
         grants.entry(grant_key).or_insert(grant);
         writes.insert(prepared.key, prepared.write);
-        Ok(inserted)
-    }
-
-    /// Removes a grant and write this ceremony published when the Token
-    /// Service then refuses the ticket. A grant that was already present is
-    /// left in place.
-    pub(crate) fn rollback_prepared_approval(
-        &self,
-        txn: &Txn,
-        actor: &SpiffeId,
-        grant_digest: Sha256Digest,
-        inserted_grant: bool,
-        write_key: &WriteKey,
-        expected_h: Sha256Digest,
-    ) {
-        if inserted_grant && let Ok(mut grants) = self.shared.authority.grants.lock() {
-            let key = (txn.clone(), actor.clone());
-            if grants
-                .get(&key)
-                .is_some_and(|existing| existing.digest() == grant_digest)
-            {
-                grants.remove(&key);
-            }
-        }
-        if let Ok(mut writes) = self.shared.authority.writes.lock()
-            && writes
-                .get(write_key)
-                .is_some_and(|existing| existing.h == expected_h)
-        {
-            writes.remove(write_key);
-        }
+        Ok(())
     }
 }
 
-/// Validated one-shot approved write waiting for Token Service confirmation
-/// before publication into [`Authority`].
+/// The verified write remains private until its matching ticket is held.
 pub(crate) struct PreparedWrite {
     key: WriteKey,
     write: ApprovedWrite,
-}
-
-impl PreparedWrite {
-    pub(crate) fn key(&self) -> &WriteKey {
-        &self.key
-    }
-
-    pub(crate) const fn h(&self) -> Sha256Digest {
-        self.write.h
-    }
 }
 
 impl<X: ExchangeSource> Deployment<X> {
@@ -308,19 +267,6 @@ impl<X: ExchangeSource> Deployment<X> {
         };
         let rules = ticket.verify_for_engine(&subject, caller, registry, exclusions, now)?;
         let key = (subject.txn.clone(), actor.clone(), sha256(body));
-        let writes = self.shared.authority.writes.lock().map_err(|_| invalid())?;
-        let live_count = writes
-            .values()
-            .filter(|w| w.subject.expires_at > now && w.registry == *registry.digest())
-            .count();
-        if live_count >= CAPACITY
-            || writes
-                .get(&key)
-                .is_some_and(|w| w.subject.expires_at > now && w.registry == *registry.digest())
-        {
-            return Err(invalid());
-        }
-        drop(writes);
         Ok(PreparedWrite {
             key,
             write: ApprovedWrite {
@@ -350,9 +296,14 @@ impl<X: ExchangeSource> Deployment<X> {
     ) -> Result<(), ApprovalError> {
         let invalid = || ApprovalError::Invalid("unbound write approval");
         let prepared = self.prepare_approved_write(ticket, exclusions, body, proof)?;
-        let now = self.shared.now();
-        let registry = &self.trust().registry;
+        let trust = self.shared.trust.read().map_err(|_| invalid())?;
+        let registry = &trust.registry;
         let mut writes = self.shared.authority.writes.lock().map_err(|_| invalid())?;
+        let now = self.shared.now();
+        if prepared.write.registry != *registry.digest() || prepared.write.subject.expires_at <= now
+        {
+            return Err(invalid());
+        }
         writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
         if writes.len() >= CAPACITY || writes.contains_key(&prepared.key) {
             return Err(invalid());
