@@ -37,8 +37,10 @@ use crate::server::{
 
 /// How many names are tried for the private directory a socket is created in.
 const STAGING_ATTEMPTS: u32 = 16;
-/// How many random bytes name that directory. Short, because the socket's
-/// path inside it is limited to about a hundred bytes.
+/// Six random bytes encode as eight base64url characters. With the prefix,
+/// the name fits the twelve bytes of the shortest former `.tatarus-1-0`
+/// directory, preserving the path budget for both the bind and stale probe.
+const STAGING_PREFIX: &str = ".tg-";
 const STAGING_RANDOM_BYTES: usize = 6;
 /// The name of the socket inside its staging directory. Short, because a
 /// socket path is limited to about a hundred bytes.
@@ -408,11 +410,13 @@ fn lock_directory(parent: &Path) -> io::Result<fs::File> {
 /// creating a name that exists fails, so a directory someone else prepared
 /// is never used either way.
 fn create_staging(parent: &Path) -> io::Result<PathBuf> {
-    let process = std::process::id();
     for _ in 0..STAGING_ATTEMPTS {
         let nonce: [u8; STAGING_RANDOM_BYTES] =
             tatarus_crypto::random::random_array().map_err(io::Error::other)?;
-        let directory = parent.join(format!(".tatarus-{process}-{}", hex(&nonce)));
+        let directory = parent.join(format!(
+            "{STAGING_PREFIX}{}",
+            tatarus_crypto::b64url_encode(&nonce)
+        ));
         // Creation fails if the name exists, so a directory someone else
         // prepared is never used.
         match fs::DirBuilder::new().mode(0o700).create(&directory) {
@@ -422,11 +426,6 @@ fn create_staging(parent: &Path) -> io::Result<PathBuf> {
         }
     }
     Err(io::Error::from(io::ErrorKind::AlreadyExists))
-}
-
-/// Lower-case hexadecimal.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Binds a socket at `staged`, restricts it, and links it to `path` without
@@ -857,6 +856,29 @@ mod tests {
     }
 
     #[test]
+    fn a_long_parent_that_fit_the_shortest_old_staging_name_still_works() {
+        use std::os::unix::net::SocketAddr;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Find the platform's pathname limit without assuming a sun_path
+        // size. The probe of an abandoned socket needs two more bytes than
+        // the initial bind, so exercise both paths at that boundary.
+        let parent = (1..=128)
+            .rev()
+            .map(|len| dir.path().join("a".repeat(len)))
+            .find(|p| SocketAddr::from_pathname(p.join(".tatarus-1-0/old")).is_ok())
+            .unwrap();
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("s.sock");
+        abandoned_socket(&path);
+        let listener = UdsListener::bind(&path, SocketMode::OwnerOnly).unwrap();
+        assert!(StdUnixStream::connect(&path).is_ok());
+        assert_eq!(names(&parent), ["s.sock"]);
+        drop(listener);
+        assert!(names(&parent).is_empty());
+    }
+
+    #[test]
     fn a_file_swapped_in_after_the_probe_is_put_back_and_not_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.sock");
@@ -952,7 +974,7 @@ mod tests {
     fn kept_aside(dir: &Path) -> PathBuf {
         let mut kept: Vec<_> = names(dir)
             .into_iter()
-            .filter(|name| name.starts_with(".tatarus-"))
+            .filter(|name| name.starts_with(STAGING_PREFIX))
             .collect();
         assert_eq!(kept.len(), 1, "{kept:?}");
         dir.join(kept.remove(0)).join(STALE_NAME)

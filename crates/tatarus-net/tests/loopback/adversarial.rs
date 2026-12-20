@@ -427,8 +427,8 @@ mod uds {
             // Nothing of the staging directories is left behind.
             let leftovers: Vec<_> = fs::read_dir(dir.path())
                 .unwrap()
-                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|name| name.starts_with(".tatarus-"))
+                .map(|entry| entry.unwrap().path())
+                .filter(|entry| entry != &path)
                 .collect();
             assert!(leftovers.is_empty(), "round {round}: {leftovers:?}");
             fs::remove_file(&path).ok();
