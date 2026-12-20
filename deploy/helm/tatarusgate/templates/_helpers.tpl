@@ -30,24 +30,40 @@ tatarusgate.io/replica: {{ .ordinal | quote }}
 {{- $allConfigMaps = append $allConfigMaps (.Values.backendSeedConfigMap | default (printf "%s-backend-seed" .Release.Name)) -}}
 {{- end -}}
 {{- $allClaims := list -}}
+{{- /* A role without an existing claim gets the PVC its single-replica
+StatefulSet generates from the "state" volumeClaimTemplate:
+state-<release>-<suffix>-0. Another role's existing claim must not name it,
+or two roles would mount the same state. */ -}}
+{{- $generatedClaims := list -}}
 {{- range $suffix := $suffixes -}}
 {{- $allSecrets = append $allSecrets (get $.Values.identitySecrets $suffix | default (printf "%s-%s-identity" $.Release.Name $suffix)) -}}
 {{- $allConfigMaps = append $allConfigMaps (get $.Values.configMaps $suffix | default (printf "%s-%s-config" $.Release.Name $suffix)) -}}
 {{- with (get $.Values.existingClaims $suffix) -}}
 {{- $allClaims = append $allClaims . -}}
+{{- else -}}
+{{- $generatedClaims = append $generatedClaims (printf "state-%s-%s-0" $.Release.Name $suffix) -}}
 {{- end -}}
 {{- end -}}
 {{- if ne (len (uniq $allSecrets)) (len $allSecrets) }}{{ fail "set distinct Secrets across all roles, backend credential, and token key store" }}{{ end -}}
 {{- if ne (len (uniq $allConfigMaps)) (len $allConfigMaps) }}{{ fail "set distinct ConfigMaps across all roles" }}{{ end -}}
 {{- if ne (len (uniq $allClaims)) (len $allClaims) }}{{ fail "set distinct existingClaims PVCs across all roles" }}{{ end -}}
+{{- range $claim := $allClaims -}}
+{{- if has $claim $generatedClaims }}{{ fail (printf "existingClaims PVC %s is the claim generated for another role's StatefulSet" $claim) }}{{ end -}}
+{{- end -}}
 {{- $ids := concat (list .Values.identities.agent .Values.identities.gateway .Values.identities.processor .Values.identities.envoyClient .Values.identities.connector .Values.identities.tokenService .Values.identities.revocation) .Values.identities.wal -}}
 {{- if or (ne (len .Values.identities.wal) 3) (ne (len (uniq $ids)) 10) }}{{ fail "set distinct SPIFFE IDs for all roles, including the envoy client and three WAL replicas" }}{{ end -}}
 {{- range $ids }}{{ if not (hasPrefix (printf "spiffe://%s/" $.Values.trustDomain) .) }}{{ fail "identity is outside trustDomain" }}{{ end }}{{ end -}}
 {{- range $name, $selector := dict "client" .Values.client "tokenEntry" .Values.tokenEntry -}}
 {{- if ne (empty $selector.podLabels) (empty $selector.namespaceLabels) }}{{ fail (printf "set both %s namespaceLabels and podLabels to admit callers" $name) }}{{ end -}}
-{{- if and (not $.Values.evaluationAdapters) (not (empty $selector.namespaceLabels)) (eq (get $selector.namespaceLabels "kubernetes.io/metadata.name") $.Release.Namespace) }}{{ fail (printf "%s namespaceLabels must not select the release namespace" $name) }}{{ end -}}
+{{- if and (not $.Values.evaluationAdapters) (not (empty $selector.namespaceLabels)) -}}
+{{- /* Only kubernetes.io/metadata.name is set by the API server and cannot be
+relabelled, so it is the only namespace label that names one namespace. */ -}}
+{{- $namespace := get $selector.namespaceLabels "kubernetes.io/metadata.name" -}}
+{{- if or (not (kindIs "string" $namespace)) (empty $namespace) }}{{ fail (printf "%s namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" $name) }}{{ end -}}
+{{- if eq $namespace $.Release.Namespace }}{{ fail (printf "%s namespaceLabels must not select the release namespace" $name) }}{{ end -}}
 {{- end -}}
-{{- if and (not .Values.evaluationAdapters) (not (empty .Values.client.namespaceLabels)) (not (empty .Values.tokenEntry.namespaceLabels)) (eq (toJson .Values.client.namespaceLabels) (toJson .Values.tokenEntry.namespaceLabels)) }}{{ fail "client and tokenEntry must select distinct namespaces" }}{{ end -}}
+{{- end -}}
+{{- if and (not .Values.evaluationAdapters) (not (empty .Values.client.namespaceLabels)) (not (empty .Values.tokenEntry.namespaceLabels)) (eq (get .Values.client.namespaceLabels "kubernetes.io/metadata.name") (get .Values.tokenEntry.namespaceLabels "kubernetes.io/metadata.name")) }}{{ fail "client and tokenEntry must select distinct namespaces" }}{{ end -}}
 {{- if or .Values.bootstrap.backend .Values.bootstrap.revocation -}}
 {{- if or (kindIs "invalid" .Values.bootstrap.notAfter) (le (int64 .Values.bootstrap.notAfter) 0) }}{{ fail "bootstrap.notAfter (positive Unix-millisecond timestamp) is required whenever bootstrap.backend or bootstrap.revocation is true" }}{{ end -}}
 {{- end -}}

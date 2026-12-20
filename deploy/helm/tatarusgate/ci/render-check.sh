@@ -78,12 +78,15 @@ if "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
 fi
 
 # Duplicate role Secrets, ConfigMaps, and PVCs must fail closed in all modes.
+# An existing claim must not name the PVC generated for another role.
 for override in \
   "identitySecrets.connector=review-tokend-identity" \
   "backendCredentialSecret=review-connector-identity" \
   "tokenKeyStoreSecret=review-tokend-identity" \
   "configMaps.connector=review-tokend-config" \
-  "existingClaims.processor=shared-pvc,existingClaims.revocation=shared-pvc"; do
+  "existingClaims.processor=shared-pvc,existingClaims.revocation=shared-pvc" \
+  "existingClaims.processor=state-review-wal-0-0" \
+  "existingClaims.connector=state-review-processor-0"; do
   if "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
     --set-string "$override" >/dev/null 2>"$rendered"; then
     echo "unsafe override was accepted: $override" >&2
@@ -91,10 +94,20 @@ for override in \
   fi
 done
 
-# Production mode (securityAdaptersConfig) must reject caller/tokenEntry
-# namespace collisions and release-namespace selection.
+# A role may adopt the claim its own StatefulSet would have generated.
+"$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
+  --set-string "existingClaims.processor=state-review-processor-0" > "$rendered"
+
+# Production mode (securityAdaptersConfig) must name caller namespaces with the
+# immutable kubernetes.io/metadata.name label, and must reject caller/tokenEntry
+# namespace collisions (even when extra labels differ) and release-namespace
+# selection.
 for override in \
+  "client.namespaceLabels.role=agents,client.podLabels.app=agent" \
+  "tokenEntry.namespaceLabels.role=edge,tokenEntry.podLabels.app=edge" \
   "client.namespaceLabels.role=shared,client.podLabels.app=agent,tokenEntry.namespaceLabels.role=shared,tokenEntry.podLabels.app=edge" \
+  "client.namespaceLabels.kubernetes\\.io/metadata\\.name=agents,client.podLabels.app=agent,tokenEntry.namespaceLabels.kubernetes\\.io/metadata\\.name=agents,tokenEntry.namespaceLabels.tier=edge,tokenEntry.podLabels.app=edge" \
+  "client.namespaceLabels.kubernetes\\.io/metadata\\.name=,client.podLabels.app=agent" \
   "client.namespaceLabels.kubernetes\\.io/metadata\\.name=default,client.podLabels.app=agent" \
   "tokenEntry.namespaceLabels.kubernetes\\.io/metadata\\.name=default,tokenEntry.podLabels.app=edge"; do
   if "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
@@ -106,11 +119,12 @@ for override in \
   fi
 done
 
-# Production mode accepts distinct non-release caller namespaces.
+# Production mode accepts distinct non-release caller namespaces named by
+# kubernetes.io/metadata.name, with or without further namespace labels.
 "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
   --set evaluationAdapters=false \
   --set securityAdaptersConfig=security-adapters.json \
-  --set-string "client.namespaceLabels.role=agents,client.podLabels.app=agent,tokenEntry.namespaceLabels.role=edge,tokenEntry.podLabels.app=edge" > "$rendered"
+  --set-string "client.namespaceLabels.kubernetes\\.io/metadata\\.name=agents,client.namespaceLabels.tier=agents,client.podLabels.app=agent,tokenEntry.namespaceLabels.kubernetes\\.io/metadata\\.name=edge,tokenEntry.podLabels.app=edge" > "$rendered"
 
 # Isolated evaluation mode permits single-namespace rehearsal callers (kind_read.py).
 "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
