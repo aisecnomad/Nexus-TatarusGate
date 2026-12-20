@@ -866,6 +866,12 @@ mod tests {
         use std::io::{BufReader, ErrorKind};
 
         let mut frame = Vec::new();
+        let large = u32::try_from(MAX_SEALED_BYTES + 1).unwrap().to_be_bytes();
+        assert!(matches!(
+            read_frame(&mut &large[..], u64::MAX, &mut frame).unwrap(),
+            Split::TooLong
+        ));
+        assert_eq!(frame.capacity(), 0);
         let prefix = 3u32.to_be_bytes();
         assert!(matches!(
             read_frame(&mut &prefix[..], 4, &mut frame).unwrap(),
@@ -877,12 +883,6 @@ mod tests {
             read_frame(&mut &prefix[..], 7, &mut frame),
             Err(error) if error.kind() == ErrorKind::UnexpectedEof
         ));
-        let large = u32::try_from(MAX_SEALED_BYTES + 1).unwrap().to_be_bytes();
-        assert!(matches!(
-            read_frame(&mut &large[..], u64::MAX, &mut frame).unwrap(),
-            Split::TooLong
-        ));
-        assert_eq!(frame.capacity(), 0);
         assert!(matches!(
             only_zeros(&mut &[0; 3][..], 4),
             Err(error) if error.kind() == ErrorKind::UnexpectedEof
