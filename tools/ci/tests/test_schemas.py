@@ -120,6 +120,25 @@ class SchemaContractTests(unittest.TestCase):
             self.assertRegex("spiffe://prod.example/ns/../agent", prop["not"]["pattern"])
             self.assertNotRegex("spiffe://prod.example/ns/sa.dev", prop["not"]["pattern"])
 
+    def test_task_grant_bounds_match_approval(self):
+        grant = json.loads((SCHEMAS_DIR / "task-grant.schema.json").read_text(encoding="utf-8"))
+        display = (ROOT / "crates/tatarus-approval/src/display.rs").read_text(encoding="utf-8")
+        limit = re.search(r"pub const MAX_DISPLAY_ARGUMENTS: usize = (\d+);", display)
+        self.assertIsNotNone(limit)
+        props = grant["properties"]
+        workflow = next(
+            case["properties"]["workflow"] for case in props["issuer"]["oneOf"]
+            if "workflow" in case["properties"]
+        )
+        # Workflow grants must have exactly one source per clause.
+        for array in (props["clauses"], workflow["properties"]["sources"]):
+            self.assertEqual(array["maxItems"], int(limit.group(1)))
+        spend = next(
+            case["properties"]["max_minor_units"] for case in grant["$defs"]["GrantBound"]["oneOf"]
+            if "max_minor_units" in case.get("properties", {})
+        )
+        self.assertEqual(spend["properties"]["window_ms"]["minimum"], 1)
+
     def test_refusal_identifier_constraints(self):
         doc = json.loads((SCHEMAS_DIR / "refusal.schema.json").read_text(encoding="utf-8"))
         props = doc["properties"]

@@ -273,6 +273,15 @@ class CommandLine(unittest.TestCase):
             status = cluster.main(args)
         return status, out.getvalue(), err.getvalue()
 
+    def test_nonfinite_numbers_are_refused_but_quoted_names_are_valid(self):
+        nodes, _ = inventory()
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(token=token):
+                status, out, err = self.run_cli(dict(nodes, extra=float(token)))
+                self.assertEqual((status, out), (1, ""))
+                self.assertIn(f"unsupported JSON constant: {token}", err)
+                self.assertEqual(self.run_cli(dict(nodes, extra=token))[0], 0)
+
     def test_explicit_null_is_not_a_node_only_check(self):
         nodes, _ = inventory()
         status, out, err = self.run_cli(nodes, None)

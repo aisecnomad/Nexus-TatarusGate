@@ -10,7 +10,6 @@ import json
 from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
-import re
 import resource
 import subprocess
 import sys
