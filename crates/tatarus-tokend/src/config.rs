@@ -392,7 +392,7 @@ impl Checked {
     }
 }
 
-/// The inputs that need no network, loaded and checked first by `serve`. It holds the lock on
+/// The inputs checked before `serve` starts its endpoints. This holds the lock on
 /// the version state, so a process that has one has recorded the catalog it will run on.
 pub struct Verified {
     roots: Arc<TrustRoots>,
@@ -607,8 +607,8 @@ impl Config {
         Ok(())
     }
 
-    /// Everything `serve` checks before it opens a socket, with nothing recorded and nothing
-    /// locked: what `check-config` runs.
+    /// Runs the `check-config` preflight. Opening a PKCS#11 key manager logs in to the
+    /// configured token and may involve network access through the vendor module.
     ///
     /// It reads the version state ([`VersionGuard::observe`]) and refuses a catalog that
     /// [`Config::verify`] would refuse for being older than the node has accepted, but it does
@@ -635,7 +635,7 @@ impl Config {
         })
     }
 
-    /// Loads and verifies every input that needs no network, and records the catalog's version
+    /// Loads the signed inputs, key manager and node chain, and records the catalog's version
     /// so that no older one is accepted after it.
     ///
     /// # Errors

@@ -5,8 +5,8 @@
 //! tatarus-tokend check-config --config /etc/tatarus/tokend.json
 //! ```
 //!
-//! `check-config` loads and verifies every input that needs no network (trust roots, signed
-//! catalog, key store, node chain) and exits. `serve` does the same, then joins the
+//! `check-config` checks the trust roots, signed catalog, key manager and node chain,
+//! then exits. `serve` performs those checks, then joins the
 //! Revocation service, the Receipt WAL and the workload identity source, and serves until it
 //! receives `SIGTERM` or `SIGINT`.
 
@@ -40,8 +40,8 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Verify the configuration and the files it names. It opens no socket, records nothing and
-    /// takes no lock, so it can run beside a node that is serving.
+    /// Verify the files and open the key manager without updating version state.
+    /// PKCS#11 login may contact a remote token.
     CheckConfig {
         /// The configuration file.
         #[arg(long)]

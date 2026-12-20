@@ -48,7 +48,8 @@ share this writer through a separate migration.
 }
 ```
 
-4. Run `check-config` for offline validation. The `serve` command also
+4. Run `check-config` to validate the files and open the selected key manager.
+   The `serve` command also
    authenticates the primary and checks its privileges and replication
    settings before binding. Send a signed canary exchange and repeat that
    proof. Expect one mint and a subsequent `proof_required` refusal.
