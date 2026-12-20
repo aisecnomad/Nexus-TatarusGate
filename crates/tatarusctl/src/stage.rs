@@ -203,36 +203,98 @@ fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// Checks every ancestor of `destination` BEFORE removing any existing
-/// directory so a symlinked parent or grandparent can never cause
-/// `remove_dir_all` to delete files outside the staging mount (Low #10, `R2-M7`).
-fn reset_private_dir(destination: &Path) -> Result<()> {
-    ensure_no_parent_dir_component(destination)?;
-    if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
-        create_parents_no_symlink_ancestors(parent)?;
+fn random_stage_suffix() -> Result<String> {
+    let bytes = tatarus_crypto::random::random_array::<16>()
+        .map_err(|err| anyhow::anyhow!("CSPRNG unavailable for staging temp name: {err}"))?;
+    let mut suffix = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        write!(&mut suffix, "{byte:02x}").context("format random staging suffix")?;
     }
-    match fs::symlink_metadata(destination) {
+    Ok(suffix)
+}
+
+/// Validates every ancestor of `destination` and confirms any existing
+/// destination is a real directory without deleting it (`R2-M7`, `CP-M8`).
+fn validate_destination_dir(destination: &Path) -> Result<(PathBuf, String, bool)> {
+    ensure_no_parent_dir_component(destination)?;
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("destination directory path must have a parent directory")?;
+    create_parents_no_symlink_ancestors(parent)?;
+    let dir_name = destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("destination directory path must end in a UTF-8 name")?
+        .to_owned();
+    let exists = match fs::symlink_metadata(destination) {
         Ok(meta) => {
             ensure!(
                 !meta.file_type().is_symlink() && meta.is_dir(),
                 "destination {} is not a real directory",
                 destination.display()
             );
-            fs::remove_dir_all(destination).with_context(|| {
-                format!("clean previous staging directory {}", destination.display())
-            })?;
+            true
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(err) => {
             return Err(err)
                 .with_context(|| format!("inspect destination {}", destination.display()));
         }
-    }
+    };
+    Ok((parent.to_path_buf(), dir_name, exists))
+}
+
+fn create_private_stage_dir(parent: &Path, dir_name: &str) -> Result<PathBuf> {
+    let suffix = random_stage_suffix()?;
+    let temp = parent.join(format!(".{dir_name}.stage.{suffix}"));
     DirBuilder::new()
         .mode(0o700)
-        .create(destination)
-        .with_context(|| format!("create staging directory {}", destination.display()))?;
-    fs::set_permissions(destination, Permissions::from_mode(0o700))?;
+        .create(&temp)
+        .with_context(|| format!("create staging directory {}", temp.display()))?;
+    fs::set_permissions(&temp, Permissions::from_mode(0o700))?;
+    Ok(temp)
+}
+
+fn swap_staged_dir(
+    temp: &Path,
+    destination: &Path,
+    parent: &Path,
+    dir_name: &str,
+    existed: bool,
+) -> Result<()> {
+    sync_dir(temp)?;
+    if !existed {
+        if let Err(err) = fs::rename(temp, destination) {
+            drop(fs::remove_dir_all(temp));
+            return Err(err).with_context(|| format!("install {}", destination.display()));
+        }
+        sync_dir(parent)?;
+        return Ok(());
+    }
+    let backup = parent.join(format!(".{dir_name}.prev.{}", random_stage_suffix()?));
+    if let Err(err) = fs::rename(destination, &backup) {
+        drop(fs::remove_dir_all(temp));
+        return Err(err)
+            .with_context(|| format!("rotate previous staging dir {}", destination.display()));
+    }
+    if let Err(err) = fs::rename(temp, destination) {
+        let restore_err = fs::rename(&backup, destination).err();
+        drop(fs::remove_dir_all(temp));
+        return match restore_err {
+            Some(rerr) => Err(err).with_context(|| {
+                format!(
+                    "install {} (also failed to restore backup {}: {rerr})",
+                    destination.display(),
+                    backup.display()
+                )
+            }),
+            None => Err(err).with_context(|| format!("install {}", destination.display())),
+        };
+    }
+    sync_dir(parent)?;
+    drop(fs::remove_dir_all(&backup));
     Ok(())
 }
 
@@ -254,56 +316,70 @@ fn resolve_generation(source: &Path, source_root: &Path) -> Result<(PathBuf, boo
 fn stage_directory(source: &Path, destination: &Path) -> Result<()> {
     let source_root = fs::canonicalize(source)
         .with_context(|| format!("resolve source directory {}", source.display()))?;
+    let (parent, dir_name, existed) = validate_destination_dir(destination)?;
 
     for _ in 0..MAX_GENERATION_RETRIES {
         let (generation, has_projection) = resolve_generation(source, &source_root)?;
-        reset_private_dir(destination)?;
-        let mut count = 0usize;
-        for entry in fs::read_dir(&generation)
-            .with_context(|| format!("read source directory {}", generation.display()))?
-        {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name_text = name
-                .to_str()
-                .with_context(|| format!("non-UTF-8 file name in {}", generation.display()))?;
-            if name_text.starts_with('.') {
-                continue;
+        let temp = create_private_stage_dir(&parent, &dir_name)?;
+        let populate = (|| -> Result<()> {
+            let mut count = 0usize;
+            for entry in fs::read_dir(&generation)
+                .with_context(|| format!("read source directory {}", generation.display()))?
+            {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name_text = name
+                    .to_str()
+                    .with_context(|| format!("non-UTF-8 file name in {}", generation.display()))?;
+                if name_text.starts_with('.') {
+                    continue;
+                }
+                let entry_path = entry.path();
+                let resolved = fs::canonicalize(&entry_path)
+                    .with_context(|| format!("resolve staged file {}", entry_path.display()))?;
+                ensure!(
+                    resolved.starts_with(&source_root),
+                    "staged entry {} escapes source directory {}",
+                    entry_path.display(),
+                    source.display()
+                );
+                let meta = fs::symlink_metadata(&resolved)?;
+                ensure!(
+                    meta.is_file(),
+                    "expected regular file at {}, found non-regular entry",
+                    resolved.display()
+                );
+                copy_readonly_0400(&resolved, &temp.join(&name))?;
+                count = count.saturating_add(1);
             }
-            let entry_path = entry.path();
-            let resolved = fs::canonicalize(&entry_path)
-                .with_context(|| format!("resolve staged file {}", entry_path.display()))?;
             ensure!(
-                resolved.starts_with(&source_root),
-                "staged entry {} escapes source directory {}",
-                entry_path.display(),
+                count > 0,
+                "source directory {} contained no regular files to stage",
                 source.display()
             );
-            let meta = fs::symlink_metadata(&resolved)?;
-            ensure!(
-                meta.is_file(),
-                "expected regular file at {}, found non-regular entry",
-                resolved.display()
-            );
-            copy_readonly_0400(&resolved, &destination.join(&name))?;
-            count = count.saturating_add(1);
+            Ok(())
+        })();
+        if let Err(err) = populate {
+            drop(fs::remove_dir_all(&temp));
+            return Err(err);
         }
-        ensure!(
-            count > 0,
-            "source directory {} contained no regular files to stage",
-            source.display()
-        );
         // Re-check `..data` after copying so a concurrent Kubernetes Secret
         // rotation cannot leave mixed cert/key generations (Low #11).
         if !has_projection {
-            return Ok(());
+            return swap_staged_dir(&temp, destination, &parent, &dir_name, existed);
         }
-        let (after, _) = resolve_generation(source, &source_root)?;
+        let (after, _) = match resolve_generation(source, &source_root) {
+            Ok(res) => res,
+            Err(err) => {
+                drop(fs::remove_dir_all(&temp));
+                return Err(err);
+            }
+        };
         if after == generation {
-            return Ok(());
+            return swap_staged_dir(&temp, destination, &parent, &dir_name, existed);
         }
+        drop(fs::remove_dir_all(&temp));
     }
-    drop(fs::remove_dir_all(destination));
     bail!(
         "source directory {} rotated concurrently during staging; refusing mixed generation",
         source.display()
@@ -353,8 +429,7 @@ fn stage_single_file(source: &Path, destination: &Path) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .context("destination file path must name a UTF-8 file")?;
-    let temp = parent.join(format!(".{file_name}.stage.{}", std::process::id()));
-    drop(fs::remove_file(&temp));
+    let temp = parent.join(format!(".{file_name}.stage.{}", random_stage_suffix()?));
     write_readonly_0400(&temp, &bytes)?;
     if let Err(err) = fs::rename(&temp, destination) {
         drop(fs::remove_file(&temp));
@@ -525,11 +600,18 @@ mod tests {
             0o400
         );
 
-        // Symlink escape outside source root must be refused.
+        // Symlink escape outside source root must be refused without destroying existing destination.
         let outside = tmp.path().join("outside");
         fs::write(&outside, b"secret").unwrap();
         symlink(&outside, generation_dir.join("escape")).unwrap();
         assert!(stage_directory(&src, &dst).is_err());
+        assert_eq!(fs::read(dst.join("tls.crt")).unwrap(), b"cert-bytes");
+
+        // Empty source directory must fail closed without destroying existing destination.
+        let empty = tmp.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert!(stage_directory(&empty, &dst).is_err());
+        assert_eq!(fs::read(dst.join("tls.crt")).unwrap(), b"cert-bytes");
     }
 
     #[test]

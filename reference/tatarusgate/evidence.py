@@ -10,10 +10,12 @@ half never sits on the node is an owner decision. The production Rust chain
 """
 
 import base64
+import errno
 import fcntl
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -136,39 +138,63 @@ def read_anchor(anchor_path, public_key):
 REVOCATION_REASONS = frozenset({"local_revocation", "idp_revocation"})
 
 
+def _lock_open_flags():
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    return flags
+
+
+def _verify_lock_fd(fd, lock_path):
+    meta = os.fstat(fd)
+    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+        raise ValueError(f"unsafe evidence anchor lock file: {lock_path}")
+
+
+def _check_anchor_invariants(conn, prev, *, allow_active_change=False):
+    tail = conn.execute("SELECT seq,body FROM receipt ORDER BY seq DESC LIMIT 1").fetchone()
+    row_count, min_seq = conn.execute("SELECT COUNT(*), MIN(seq) FROM receipt").fetchone()
+    if tail is None:
+        if row_count != 0:
+            raise ValueError("evidence receipt count mismatch")
+        count, head = 0, GENESIS
+    else:
+        count, head = tail[0], digest(parse(tail[1]))
+        if row_count != count or min_seq != 1:
+            raise ValueError("evidence receipt chain has gaps or inconsistent row count")
+    payload = _state_seal_payload(conn, count, head)
+    if prev is not None:
+        if count < prev["seq"]:
+            raise ValueError("evidence receipt chain regressed below signed anchor")
+        if prev["seq"] > 0:
+            prev_row = conn.execute(
+                "SELECT body FROM receipt WHERE seq=?", (prev["seq"],)
+            ).fetchone()
+            if prev_row is None or digest(parse(prev_row[0])) != prev["head"]:
+                raise ValueError("evidence receipt chain diverged from signed anchor")
+        if payload["active"] != prev["active"]:
+            if not allow_active_change:
+                raise ValueError("active route differs from signed external anchor")
+            if prev["active"] is not None and (
+                payload["active"] is None or payload["active"][0] <= prev["active"][0]
+            ):
+                raise ValueError("active route generation must strictly advance above signed anchor")
+    # Ensure every signed revocation receipt remains enforced in `revoked`.
+    signed_revs = {
+        r["txn"]
+        for (raw_body,) in conn.execute("SELECT body FROM receipt")
+        if (r := parse(raw_body)).get("reason") in REVOCATION_REASONS
+        and isinstance(r.get("txn"), str)
+    }
+    if signed_revs:
+        present = {r[0] for r in conn.execute("SELECT txn FROM revoked")}
+        if not signed_revs.issubset(present):
+            raise ValueError("revoked table missing signed revocation entries")
+    return payload
+
+
 def _sync_anchor_locked(db_path, key, target, *, allow_active_change=False):
     prev = read_anchor(target, key.public_key()) if target.exists() else None
     with transaction(Path(db_path)) as conn:
-        tail = conn.execute("SELECT seq,body FROM receipt ORDER BY seq DESC LIMIT 1").fetchone()
-        count, head = (0, GENESIS) if tail is None else (tail[0], digest(parse(tail[1])))
-        payload = _state_seal_payload(conn, count, head)
-        if prev is not None:
-            if count < prev["seq"]:
-                raise ValueError("evidence receipt chain regressed below signed anchor")
-            if prev["seq"] > 0:
-                prev_row = conn.execute(
-                    "SELECT body FROM receipt WHERE seq=?", (prev["seq"],)
-                ).fetchone()
-                if prev_row is None or digest(parse(prev_row[0])) != prev["head"]:
-                    raise ValueError("evidence receipt chain diverged from signed anchor")
-            if payload["active"] != prev["active"]:
-                if not allow_active_change:
-                    raise ValueError("active route differs from signed external anchor")
-                if prev["active"] is not None and (
-                    payload["active"] is None or payload["active"][0] <= prev["active"][0]
-                ):
-                    raise ValueError("active route generation must strictly advance above signed anchor")
-            # Ensure every signed revocation receipt remains enforced in `revoked`.
-            signed_revs = {
-                r["txn"]
-                for (raw_body,) in conn.execute("SELECT body FROM receipt")
-                if (r := parse(raw_body)).get("reason") in REVOCATION_REASONS
-                and isinstance(r.get("txn"), str)
-            }
-            if signed_revs:
-                present = {r[0] for r in conn.execute("SELECT txn FROM revoked")}
-                if not signed_revs.issubset(present):
-                    raise ValueError("revoked table missing signed revocation entries")
+        payload = _check_anchor_invariants(conn, prev, allow_active_change=allow_active_change)
     write_anchor(target, key, payload)
     return payload
 
@@ -177,13 +203,16 @@ def _sync_anchor_locked(db_path, key, target, *, allow_active_change=False):
 def _exclusive_anchor_lock(target):
     lock_path = Path(target).with_suffix(".lock")
     with _ANCHOR_LOCK:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | _lock_open_flags(), 0o600)
         try:
+            _verify_lock_fd(fd, lock_path)
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 @contextmanager
@@ -191,12 +220,15 @@ def anchored_transaction(db_path, key, *, anchor_path=None, allow_active_change=
     """Run a SQLite write transaction and update head.anchor.json under one exclusive lock (D5-02).
 
     Readers holding the shared anchor lock (``verify`` / ``export_verified``) never observe a
-    committed SQLite mutation ahead of its signed anchor.
+    committed SQLite mutation ahead of its signed anchor. Invariants are verified on the
+    uncommitted connection so invalid mutations roll back instead of committing stale state.
     """
     target = Path(anchor_path) if anchor_path is not None else Path(db_path).parent / ANCHOR_FILENAME
     with _exclusive_anchor_lock(target):
+        prev = read_anchor(target, key.public_key()) if target.exists() else None
         with transaction(Path(db_path), write=True) as conn:
             yield conn
+            _check_anchor_invariants(conn, prev, allow_active_change=allow_active_change)
         _sync_anchor_locked(db_path, key, target, allow_active_change=allow_active_change)
 
 
@@ -309,25 +341,33 @@ def _shared_anchor_lock(anchor_path):
         yield
         return
     lock_path = Path(anchor_path).with_suffix(".lock")
+    flags = _lock_open_flags()
     with _ANCHOR_LOCK:
         fd = None
         try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        except OSError:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | flags, 0o600)
+        except OSError as exc:
+            if exc.errno not in (errno.EROFS, errno.EACCES, errno.EPERM):
+                raise
             # Read-only evidence/backup directories cannot create a writable lock file (`R2-L7`).
             try:
-                fd = os.open(lock_path, os.O_RDONLY)
-            except OSError:
+                fd = os.open(lock_path, os.O_RDONLY | flags)
+            except OSError as ro_exc:
+                if ro_exc.errno != errno.ENOENT:
+                    raise
                 fd = None
         if fd is None:
             yield
             return
         try:
+            _verify_lock_fd(fd, lock_path)
             fcntl.flock(fd, fcntl.LOCK_SH)
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 def verify(path, public_key, *, anchor_path=None):

@@ -112,7 +112,7 @@ BEGIN
         END IF;
         BEGIN
             parsed_label := raw_label::jsonb;
-        EXCEPTION WHEN others THEN
+        EXCEPTION WHEN data_exception THEN
             RAISE EXCEPTION 'taint request refused';
         END;
         IF jsonb_typeof(parsed_label) <> 'object'
@@ -136,7 +136,8 @@ BEGIN
                   AND (SELECT count(*) FROM jsonb_object_keys(inner_class)) = 1
                   AND inner_class ? 'custom'
                   AND jsonb_typeof(inner_class -> 'custom') = 'string' THEN
-                IF raw_label <> ('{"class":{"custom":' || to_json(inner_class ->> 'custom')::text || '}}') THEN
+                IF btrim(inner_class ->> 'custom') = ''
+                   OR raw_label <> ('{"class":{"custom":' || to_json(inner_class ->> 'custom')::text || '}}') THEN
                     RAISE EXCEPTION 'taint request refused';
                 END IF;
             ELSE

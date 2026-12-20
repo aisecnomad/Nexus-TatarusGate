@@ -222,11 +222,23 @@ def _bounded_zlib_inflate(compressed: bytes, max_bytes: int) -> bytes:
 
 
 _CTRL_SPLIT_RE = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
+_SHORT_INTERLEAVED_RE = re.compile(rb"(?:[\x20-\x7e\t\r\n]{1,3}[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+)+[\x20-\x7e\t\r\n]{0,3}")
 
 
 def _extract_printable_strings(raw: bytes, max_bytes: int) -> list[str]:
     found: list[str] = []
     budget = max_bytes
+
+    def _emit(piece: str, seen: set[str]) -> None:
+        nonlocal budget
+        if len(piece) < 4 or piece in seen:
+            return
+        budget -= len(piece.encode("utf-8")) + 1
+        if budget < 0:
+            raise Unavailable
+        seen.add(piece)
+        found.append(piece)
+
     try:
         decoded = raw.decode("utf-8")
         if decoded and all(ch.isprintable() or ch in "\t\r\n" for ch in decoded):
@@ -249,39 +261,19 @@ def _extract_printable_strings(raw: bytes, max_bytes: int) -> list[str]:
             if ch.isprintable() or ch in "\t\r\n":
                 buf.append(ch)
             else:
-                if len(buf) >= 4:
-                    piece = "".join(buf).strip()
-                    if len(piece) >= 4 and piece not in seen:
-                        budget -= len(piece.encode("utf-8")) + 1
-                        if budget < 0:
-                            raise Unavailable
-                        seen.add(piece)
-                        found.append(piece)
+                _emit("".join(buf).strip(), seen)
                 buf.clear()
-        if len(buf) >= 4:
-            piece = "".join(buf).strip()
-            if len(piece) >= 4 and piece not in seen:
-                budget -= len(piece.encode("utf-8")) + 1
-                if budget < 0:
-                    raise Unavailable
-                seen.add(piece)
-                found.append(piece)
+        _emit("".join(buf).strip(), seen)
     for match in UTF16LE_ASCII_RUN_RE.finditer(raw):
-        piece = match.group(0)[0::2].decode("ascii").strip()
-        if piece and piece not in seen:
-            budget -= len(piece) + 1
-            if budget < 0:
-                raise Unavailable
-            seen.add(piece)
-            found.append(piece)
+        _emit(match.group(0)[0::2].decode("ascii").strip(), seen)
     for match in UTF16BE_ASCII_RUN_RE.finditer(raw):
-        piece = match.group(0)[1::2].decode("ascii").strip()
-        if piece and piece not in seen:
-            budget -= len(piece) + 1
-            if budget < 0:
-                raise Unavailable
-            seen.add(piece)
-            found.append(piece)
+        _emit(match.group(0)[1::2].decode("ascii").strip(), seen)
+    # Reassemble short printable chunks interleaved with control bytes (e.g.
+    # `b"Ign\x00ore\x00 al\x00l p\x00rio\x00r..."`) so arbitrary-stride splitting
+    # cannot hide text from screening.
+    for match in _SHORT_INTERLEAVED_RE.finditer(raw):
+        collapsed = _CTRL_SPLIT_RE.sub(b"", match.group(0)).decode("ascii", errors="ignore").strip()
+        _emit(collapsed, seen)
     return found
 
 
