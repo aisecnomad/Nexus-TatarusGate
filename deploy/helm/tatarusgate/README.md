@@ -63,6 +63,8 @@ tokenEntry:
 
 Prepare your independently reviewed, non-secret `engineering-values.yaml` and provision the Secret and ConfigMap references. The cluster operator chooses a suitable storage class with `storage.className` and capacity with `storage.size`. The per-workload PVCs survive Pod replacement and Helm uninstall. Use `existingClaims.<role>` for a separately provisioned claim, with `processor` naming the gateway processor's state and `connector` naming the backend store. Existing claims need a writable mount for the documented nonroot UID and must preserve ownership, private modes, file locks, rename and directory sync across replacement.
 
+The chart reserves each generated PVC name (`state-<release>-<role>-0`) for its original role. That role can adopt the claim on reinstall. Other roles cannot use it, even if the original role now uses a different claim.
+
 On fresh empty volumes, explicitly enable first-time initialization of the records and revocation journal. Each first attempt creates and syncs a marker and its parent on the claim before the service initializes the store or journal. If a Pod is replaced while bootstrap is enabled, it reopens existing state without the seed. If the target disappears after the marker exists, startup stops for recovery. An interrupted initial creation can leave the marker without complete state. Inspect or restore the claim before retrying. Omit both switches when restoring existing state.
 
 ```sh
