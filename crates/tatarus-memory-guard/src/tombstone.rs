@@ -29,10 +29,9 @@ pub enum ErasureState {
 pub struct Tombstone {
     /// The data subject whose entries were erased.
     subject: Subject,
-    /// Optional tenant boundary. When set, the tombstone applies only to
-    /// entries within this tenant; when absent, it applies only to unscoped
-    /// user entries.
-    #[serde(default)]
+    /// The tenant or an explicit null for unscoped user entries. Using
+    /// deserialize_with makes Serde require the field even for an Option.
+    #[serde(deserialize_with = "Option::deserialize")]
     tenant_id: Option<String>,
     /// Partitions the erasure covers.
     partitions: Vec<Partition>,
@@ -192,6 +191,70 @@ mod tests {
 
     fn digest_b() -> Sha256Digest {
         Sha256Digest::from_bytes([2; 32])
+    }
+
+    #[test]
+    fn decoding_requires_tenant_id_even_for_unscoped_tombstones() {
+        use serde::de::value::{Error, MapDeserializer, SeqDeserializer};
+        use serde::de::{IntoDeserializer, Visitor};
+
+        enum Field {
+            Subject,
+            Tenant(Option<&'static str>),
+            EmptyList,
+            Time,
+            Pending,
+        }
+
+        impl<'de> IntoDeserializer<'de, Error> for Field {
+            type Deserializer = Self;
+
+            fn into_deserializer(self) -> Self {
+                self
+            }
+        }
+
+        impl<'de> serde::Deserializer<'de> for Field {
+            type Error = Error;
+
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+                match self {
+                    Self::Subject => visitor.visit_str("usr_000000000000aa01"),
+                    Self::Tenant(None) => visitor.visit_none(),
+                    Self::Tenant(Some(id)) => visitor.visit_some(id.into_deserializer()),
+                    Self::EmptyList => {
+                        visitor.visit_seq(SeqDeserializer::new(std::iter::empty::<&str>()))
+                    }
+                    Self::Time => visitor.visit_i64(100_000),
+                    Self::Pending => visitor.visit_enum("Pending".into_deserializer()),
+                }
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        let decode = |tenant: Option<Field>| {
+            let mut fields = vec![
+                ("subject", Field::Subject),
+                ("partitions", Field::EmptyList),
+                ("write_digests", Field::EmptyList),
+                ("requested_at", Field::Time),
+                ("state", Field::Pending),
+            ];
+            if let Some(value) = tenant {
+                fields.push(("tenant_id", value));
+            }
+            Tombstone::deserialize(MapDeserializer::new(fields.into_iter()))
+        };
+        assert!(decode(None).unwrap_err().to_string().contains("tenant_id"));
+        for tenant in [None, Some("tenant-a")] {
+            let decoded = decode(Some(Field::Tenant(tenant))).unwrap();
+            assert_eq!(decoded.tenant_id(), tenant);
+        }
     }
 
     #[test]
