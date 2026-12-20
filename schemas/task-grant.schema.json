@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tatarusgate.example/schemas/task-grant.json",
   "title": "TatarusGate task grant",
-  "description": "Wire JSON for a task grant (ADR 0030), aligned with crates/tatarus-core/src/grant.rs::TaskGrant. A task grant is the signed authority that allows a workload to call tools with bounded arguments on behalf of an authenticated subject.",
+  "description": "Wire JSON for a task grant subject (ADR 0030), aligned with crates/tatarus-core/src/grant.rs::TaskGrant. A separate proof in SignedTaskGrant must be verified before this subject can authorize a workload.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -20,19 +20,19 @@
     "txn": {
       "type": "string",
       "description": "Delegation tree transaction identifier.",
-      "minLength": 1,
-      "maxLength": 256
+      "pattern": "^del-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     },
     "sub": {
       "type": "string",
       "description": "Authenticated subject of the delegation tree.",
-      "minLength": 1,
-      "maxLength": 256
+      "oneOf": [
+        { "pattern": "^usr_[0-9a-f]{16}$" },
+        { "$ref": "#/$defs/SpiffeId" }
+      ]
     },
     "actor": {
-      "type": "string",
       "description": "SPIFFE ID of the workload authorized to use this grant.",
-      "pattern": "^spiffe://[^/]+/.+"
+      "$ref": "#/$defs/SpiffeId"
     },
     "registry_digest": {
       "type": "string",
@@ -49,7 +49,8 @@
           "properties": {
             "owner": {
               "type": "string",
-              "description": "Registry person identifier of the task owner."
+              "description": "Registry person identifier of the task owner.",
+              "pattern": "^[A-Za-z0-9:._-]{1,128}$"
             }
           }
         },
@@ -64,9 +65,8 @@
               "required": ["workflow", "record", "sources"],
               "properties": {
                 "workflow": {
-                  "type": "string",
                   "description": "SPIFFE ID of the registered workflow.",
-                  "pattern": "^spiffe://[^/]+/.+"
+                  "$ref": "#/$defs/SpiffeId"
                 },
                 "record": {
                   "type": "string",
@@ -86,17 +86,19 @@
     "issued_at": {
       "type": "integer",
       "description": "Inclusive start of the validity interval, in milliseconds since the Unix epoch.",
-      "minimum": 0
+      "minimum": 0,
+      "maximum": 9223372036854775807
     },
     "expires_at": {
       "type": "integer",
       "description": "Exclusive end of the validity interval, in milliseconds since the Unix epoch.",
-      "minimum": 0
+      "minimum": 0,
+      "maximum": 9223372036854775807
     },
     "nonce": {
       "type": "string",
       "description": "Unique grant ticket identifier.",
-      "minLength": 1
+      "pattern": "^apr-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     },
     "clauses": {
       "type": "array",
@@ -105,6 +107,12 @@
     }
   },
   "$defs": {
+    "SpiffeId": {
+      "type": "string",
+      "maxLength": 2048,
+      "pattern": "^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$",
+      "not": { "pattern": "^spiffe://[^/]+(/[^/]+)*/[.]{1,2}(/|$)" }
+    },
     "GrantClause": {
       "type": "object",
       "additionalProperties": false,
@@ -130,8 +138,18 @@
               "additionalProperties": false,
               "required": ["backend", "tool"],
               "properties": {
-                "backend": { "type": "string", "description": "Registry backend name." },
-                "tool": { "type": "string", "description": "Local tool name." }
+                "backend": {
+                  "type": "string",
+                  "description": "Registry backend name.",
+                  "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+                },
+                "tool": {
+                  "type": "string",
+                  "description": "Local tool name.",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "pattern": "^[A-Za-z0-9_.-]+$"
+                }
               }
             }
           }
@@ -141,7 +159,18 @@
           "additionalProperties": false,
           "required": ["class"],
           "properties": {
-            "class": { "type": "string", "description": "Registry action classification." }
+            "class": {
+              "type": "string",
+              "description": "Registry action classification.",
+              "enum": [
+                "code_execution",
+                "financial_transaction",
+                "production_filesystem",
+                "production_database",
+                "external_sink",
+                "internal_record"
+              ]
+            }
           }
         }
       ]
@@ -179,8 +208,8 @@
               "additionalProperties": false,
               "required": ["max", "window_ms"],
               "properties": {
-                "max": { "type": "integer", "minimum": 0, "description": "Greatest permitted cumulative total." },
-                "window_ms": { "type": "integer", "minimum": 0, "description": "Accounting window in milliseconds." }
+                "max": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615, "description": "Greatest permitted cumulative total." },
+                "window_ms": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615, "description": "Accounting window in milliseconds." }
               }
             }
           }

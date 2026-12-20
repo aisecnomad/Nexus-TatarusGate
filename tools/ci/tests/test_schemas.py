@@ -86,6 +86,40 @@ class SchemaContractTests(unittest.TestCase):
         self.assertEqual(len(schema_reasons), len(set(schema_reasons)))
         self.assertEqual(schema_reasons, rust_reasons)
 
+    def test_grant_and_gateway_use_canonical_identifiers(self):
+        grant = json.loads((SCHEMAS_DIR / "task-grant.schema.json").read_text(encoding="utf-8"))
+        request = json.loads((SCHEMAS_DIR / "gateway-request.schema.json").read_text(encoding="utf-8"))
+        manifest = json.loads((SCHEMAS_DIR / "agent-manifest.schema.json").read_text(encoding="utf-8"))
+        for field, prefix in (("txn", "del-"), ("nonce", "apr-")):
+            pattern = grant["properties"][field]["pattern"]
+            uuid = "01234567-89ab-cdef-0123-456789abcdef"
+            self.assertRegex(prefix + uuid, pattern)
+            self.assertNotRegex(uuid, pattern)
+            self.assertNotRegex(prefix + uuid.upper(), pattern)
+
+        selector, class_selector = grant["$defs"]["GrantSelector"]["oneOf"]
+        tool = selector["properties"]["tool"]["properties"]["tool"]
+        gateway_tool = request["properties"]["tool_name"]
+        for prop in (tool, gateway_tool):
+            self.assertEqual((prop["minLength"], prop["maxLength"]), (1, 128))
+            self.assertRegex("billing.issue-refund_v2", prop["pattern"])
+            self.assertNotRegex("invalid name", prop["pattern"])
+        classes = class_selector["properties"]["class"]["enum"]
+        action_rs = (REASON_RS.parent / "action.rs").read_text(encoding="utf-8")
+        names = re.findall(r'Self::\w+ => "([a-z_]+)"', action_rs.split("impl fmt::Display for ActionClass")[0])
+        self.assertEqual(classes, names)
+
+        for prop in (
+            grant["$defs"]["SpiffeId"],
+            request["properties"]["caller_id"],
+            manifest["properties"]["workload_id"],
+        ):
+            self.assertEqual(prop["maxLength"], 2048)
+            self.assertRegex("spiffe://prod.example/ns/agents/sa/recon", prop["pattern"])
+            self.assertNotRegex("spiffe://PROD.EXAMPLE/agent", prop["pattern"])
+            self.assertRegex("spiffe://prod.example/ns/../agent", prop["not"]["pattern"])
+            self.assertNotRegex("spiffe://prod.example/ns/sa.dev", prop["not"]["pattern"])
+
     def test_refusal_identifier_constraints(self):
         doc = json.loads((SCHEMAS_DIR / "refusal.schema.json").read_text(encoding="utf-8"))
         props = doc["properties"]
