@@ -265,7 +265,7 @@ func TestBufferedMessageTimeoutExceedsSelectedInspectionDeadlines(t *testing.T) 
 }
 
 func TestControlPlaneReconciler_RegistryQuorumRollbackAndQuarantine(t *testing.T) {
-	rec := NewControlPlaneReconciler(60 * time.Second)
+	rec := newUnsignedTestReconciler(60 * time.Second)
 
 	// 1. Single reviewer refused (RMP-051).
 	err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
@@ -352,7 +352,10 @@ func TestControlPlaneReconciler_RegistryQuorumRollbackAndQuarantine(t *testing.T
 
 func TestControlPlaneReconciler_PolicyCanaryRollbackAndConvergence(t *testing.T) {
 	t0 := time.Date(2026, 12, 6, 2, 0, 0, 0, time.UTC)
-	rec := NewControlPlaneReconciler(60 * time.Second)
+	// Pin the reconciler clock before t0 so the automatic v5 rollback is recorded
+	// before the v6 publish at t0; a publish may never precede RolledBackAt
+	// (CA-M9.2), so a wall clock here would make the test date-dependent.
+	rec := newUnsignedTestReconcilerWithClock(60*time.Second, func() time.Time { return t0.Add(-time.Minute) })
 	thresholds := CanaryThresholds{
 		MinSamples:               100,
 		MaxDenialRateIncreaseBPS: 200,
@@ -488,7 +491,7 @@ func TestControlPlaneReconciler_PolicyCanaryRollbackAndConvergence(t *testing.T)
 }
 
 func TestControlPlaneReconciler_ConcurrentRaceSafety(t *testing.T) {
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "deadbeef",
@@ -566,7 +569,7 @@ func TestEdgeHeaderStrippingSliceIsolationAndRollbackConvergence(t *testing.T) {
 	}
 
 	// 2. Returned route and snapshot slice mutations must not alias internal state.
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "deadbeef",
@@ -621,7 +624,7 @@ func TestRegistryDSSEQuorumParentContinuityAndPersistentQuarantine(t *testing.T)
 	pubB, privB := deterministicEd25519Key(t, 0x22)
 	_, privRogue := deterministicEd25519Key(t, 0x33)
 
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
 		{KeyID: "rev-a", PersonID: "alice", PublicKey: pubA},
 		{KeyID: "rev-b", PersonID: "bob", PublicKey: pubB},
@@ -696,7 +699,7 @@ func TestRegistryDSSEQuorumParentContinuityAndPersistentQuarantine(t *testing.T)
 }
 
 func TestCrossNamespaceShadowingHostBackendGrantsAndStageConvergence(t *testing.T) {
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "1111",
@@ -805,7 +808,7 @@ func TestCrossNamespaceShadowingHostBackendGrantsAndStageConvergence(t *testing.
 }
 
 func TestBindHostAndBackendNamespacesEvictAlreadyAdmittedRoutes(t *testing.T) {
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "1111",
@@ -900,7 +903,7 @@ func TestObserveCanaryAndAbortUseClockAndCheckpointRestoresRestartContinuity(t *
 	}
 
 	// Unsigned snapshot followed by ConfigureRegistryTrust must fail closed rather than wedging silently.
-	unsignedRec := NewControlPlaneReconciler(30 * time.Second)
+	unsignedRec := newUnsignedTestReconciler(30 * time.Second)
 	if err := unsignedRec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "deadbeef",
@@ -920,7 +923,7 @@ func TestObserveCanaryAndAbortUseClockAndCheckpointRestoresRestartContinuity(t *
 
 	// Signed reconciler exports checkpoint, restarts cleanly, blocks v1 rollback, preserves quarantine, and chains v3.
 	signers := map[string][]byte{"rev-1": priv1, "rev-2": priv2}
-	rec1 := NewControlPlaneReconciler(30 * time.Second)
+	rec1 := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec1.ConfigureRegistryTrust([]RegistryReviewerKey{
 		{KeyID: "rev-1", PersonID: "alice", PublicKey: pub1},
 		{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
@@ -938,7 +941,7 @@ func TestObserveCanaryAndAbortUseClockAndCheckpointRestoresRestartContinuity(t *
 	}
 	cp := rec1.ExportRegistryCheckpoint()
 
-	rec2 := NewControlPlaneReconciler(30 * time.Second)
+	rec2 := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec2.ConfigureRegistryTrust([]RegistryReviewerKey{
 		{KeyID: "rev-1", PersonID: "alice", PublicKey: pub1},
 		{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
@@ -1079,7 +1082,7 @@ func TestControlPlaneReconciler_StrictDSSEEnvelopeAndCanonicalHex(t *testing.T) 
 	pub1, priv1 := deterministicEd25519Key(t, 0x31)
 	pub2, priv2 := deterministicEd25519Key(t, 0x32)
 	pub3, priv3 := deterministicEd25519Key(t, 0x33)
-	rec := NewControlPlaneReconciler(60 * time.Second)
+	rec := newUnsignedTestReconciler(60 * time.Second)
 
 	// Two keys belonging to the same PersonID must fail quorum configuration.
 	if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
@@ -1325,7 +1328,7 @@ func TestCrossLanguageRustRegistryDSSEFixture(t *testing.T) {
 		})
 	}
 
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ConfigureRegistryTrust(reviewers); err != nil {
 		t.Fatalf("ConfigureRegistryTrust from Rust trust-roots: %v", err)
 	}
@@ -1511,7 +1514,7 @@ func TestSignedReconcilerTrustImmutabilityAndDSSEAttackCases(t *testing.T) {
 }
 
 func TestRollbackConvergenceGraceWindowAndMonotonicClock(t *testing.T) {
-	rec := NewControlPlaneReconciler(60 * time.Second)
+	rec := newUnsignedTestReconciler(60 * time.Second)
 	t0 := time.Unix(1700000000, 0).UTC()
 	rec.RegisterEngines(map[string]uint64{"e1": 0, "e2": 0})
 	thresholds := CanaryThresholds{MinSamples: 10, MaxDenialRateIncreaseBPS: 50, MaxErrorRateIncreaseBPS: 50}
@@ -1589,6 +1592,234 @@ func TestRollbackConvergenceGraceWindowAndMonotonicClock(t *testing.T) {
 	}
 }
 
+// rolloutTimelineFixture drives a reconciler through explicit, timestamped
+// transitions so monotonicity tests can position PublishedAt and RolledBackAt
+// precisely. A zero pubAt skips the initial publish; a zero rbAt skips the
+// rollback. The returned reconciler holds the returned candidate in CanaryRunning.
+type rolloutTimelineFixture struct {
+	pubAt time.Time
+	rbAt  time.Time
+}
+
+var monotonicThresholds = CanaryThresholds{MinSamples: 10, MaxDenialRateIncreaseBPS: 50, MaxErrorRateIncreaseBPS: 50}
+
+func (f rolloutTimelineFixture) canaryRunning(t *testing.T) (*ControlPlaneReconciler, uint64) {
+	t.Helper()
+	rec := newUnsignedTestReconciler(60 * time.Second)
+	good := TrafficMetrics{TotalRequests: 100}
+	bad := TrafficMetrics{TotalRequests: 100, Errors: 20}
+	var version uint64
+	begin := func() {
+		t.Helper()
+		version++
+		if err := rec.BeginPolicyRollout(version, monotonicThresholds); err != nil {
+			t.Fatalf("BeginPolicyRollout v%d: %v", version, err)
+		}
+		if err := rec.MarkShadowEvaluated(); err != nil {
+			t.Fatalf("MarkShadowEvaluated v%d: %v", version, err)
+		}
+		if err := rec.StartCanary(); err != nil {
+			t.Fatalf("StartCanary v%d: %v", version, err)
+		}
+	}
+	if !f.pubAt.IsZero() {
+		begin()
+		if _, err := rec.ObserveCanaryAt(good, good, f.pubAt); err != nil {
+			t.Fatalf("ObserveCanaryAt v%d: %v", version, err)
+		}
+		if _, err := rec.PublishPolicy(f.pubAt); err != nil {
+			t.Fatalf("PublishPolicy v%d: %v", version, err)
+		}
+	}
+	if !f.rbAt.IsZero() {
+		begin()
+		st, err := rec.ObserveCanaryAt(good, bad, f.rbAt)
+		if err != nil || st.Stage != RolloutStageRolledBack || !st.RolledBackAt.Equal(f.rbAt) {
+			t.Fatalf("expected v%d rolled back at %v, got %+v err=%v", version, f.rbAt, st, err)
+		}
+	}
+	begin()
+	if !rec.rollout.PublishedAt.Equal(f.pubAt) || !rec.rollout.RolledBackAt.Equal(f.rbAt) {
+		t.Fatalf("fixture timeline mismatch: got published=%v rolledBack=%v, want %v/%v",
+			rec.rollout.PublishedAt, rec.rollout.RolledBackAt, f.pubAt, f.rbAt)
+	}
+	return rec, version
+}
+
+// canaryPassed advances the fixture to CanaryPassed, observing at the latest
+// recorded transition (the earliest admissible instant).
+func (f rolloutTimelineFixture) canaryPassed(t *testing.T) (*ControlPlaneReconciler, uint64) {
+	t.Helper()
+	rec, version := f.canaryRunning(t)
+	observeAt := rec.rollout.latestTransition()
+	if observeAt.IsZero() {
+		observeAt = time.Unix(1700000000, 0).UTC()
+	}
+	good := TrafficMetrics{TotalRequests: 100}
+	if st, err := rec.ObserveCanaryAt(good, good, observeAt); err != nil || st.Stage != RolloutStageCanaryPassed {
+		t.Fatalf("expected v%d CanaryPassed, got %+v err=%v", version, st, err)
+	}
+	return rec, version
+}
+
+// TestPublishPolicyRejectsTimestampBeforeLatestTransition is the CA-M9.2
+// regression: a publish MUST NOT precede either PublishedAt or RolledBackAt,
+// with equal timestamps accepted (matching the existing PublishedAt semantics).
+func TestPublishPolicyRejectsTimestampBeforeLatestTransition(t *testing.T) {
+	t0 := time.Unix(1700000000, 0).UTC()
+	t1 := t0.Add(time.Hour)
+
+	cases := []struct {
+		name      string
+		fixture   rolloutTimelineFixture
+		publishAt time.Time
+		wantErr   error
+	}{
+		{name: "first publish with no prior transitions", publishAt: t0},
+		{name: "zero timestamp rejected", fixture: rolloutTimelineFixture{pubAt: t0}, publishAt: time.Time{}, wantErr: ErrInvalidTransition},
+
+		{name: "published only: before PublishedAt", fixture: rolloutTimelineFixture{pubAt: t0}, publishAt: t0.Add(-time.Nanosecond), wantErr: ErrInvalidTransition},
+		{name: "published only: equal to PublishedAt", fixture: rolloutTimelineFixture{pubAt: t0}, publishAt: t0},
+		{name: "published only: after PublishedAt", fixture: rolloutTimelineFixture{pubAt: t0}, publishAt: t0.Add(time.Second)},
+
+		{name: "rolled back after publish: before PublishedAt", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, publishAt: t0.Add(-time.Second), wantErr: ErrInvalidTransition},
+		{name: "rolled back after publish: equal to PublishedAt but before RolledBackAt", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, publishAt: t0, wantErr: ErrInvalidTransition},
+		{name: "rolled back after publish: between PublishedAt and RolledBackAt", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, publishAt: t0.Add(30 * time.Minute), wantErr: ErrInvalidTransition},
+		{name: "rolled back after publish: one nanosecond before RolledBackAt", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, publishAt: t1.Add(-time.Nanosecond), wantErr: ErrInvalidTransition},
+		{name: "rolled back after publish: equal to RolledBackAt", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, publishAt: t1},
+		{name: "rolled back after publish: after RolledBackAt", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, publishAt: t1.Add(time.Second)},
+
+		{name: "rolled back with no prior publish: before RolledBackAt", fixture: rolloutTimelineFixture{rbAt: t1}, publishAt: t1.Add(-time.Second), wantErr: ErrInvalidTransition},
+		{name: "rolled back with no prior publish: equal to RolledBackAt", fixture: rolloutTimelineFixture{rbAt: t1}, publishAt: t1},
+		{name: "non-UTC timestamp compared by instant", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, publishAt: t1.Add(-time.Second).In(time.FixedZone("UTC+5", 5*3600)), wantErr: ErrInvalidTransition},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, candidate := tc.fixture.canaryPassed(t)
+			before := rec.rollout
+			beforeRevision := rec.revision
+
+			st, err := rec.PublishPolicy(tc.publishAt)
+			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
+				t.Fatalf("PublishPolicy(%v) error = %v, want %v", tc.publishAt, err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				if st != before || rec.rollout != before || rec.revision != beforeRevision {
+					t.Fatalf("rejected publish mutated state: before=%+v after=%+v returned=%+v revision %d->%d",
+						before, rec.rollout, st, beforeRevision, rec.revision)
+				}
+				return
+			}
+			if st.Stage != RolloutStagePublished || st.ActiveVersion != candidate ||
+				!st.PublishedAt.Equal(tc.publishAt) || st.PublishedAt.Location() != time.UTC ||
+				!st.RolledBackAt.IsZero() || rec.revision != beforeRevision+1 {
+				t.Fatalf("unexpected published state %+v (revision %d->%d)", st, beforeRevision, rec.revision)
+			}
+		})
+	}
+}
+
+// TestRolloutTransitionsShareMonotonicFloor pins the same before/equal
+// semantics for every timestamped rollout transition so they cannot drift
+// apart again.
+func TestRolloutTransitionsShareMonotonicFloor(t *testing.T) {
+	t0 := time.Unix(1700000000, 0).UTC()
+	t1 := t0.Add(time.Hour)
+	good := TrafficMetrics{TotalRequests: 100}
+	bad := TrafficMetrics{TotalRequests: 100, Errors: 20}
+
+	transitions := []struct {
+		name string
+		run  func(rec *ControlPlaneReconciler, now time.Time) error
+	}{
+		{name: "AbortPolicyRolloutAt", run: func(rec *ControlPlaneReconciler, now time.Time) error {
+			return rec.AbortPolicyRolloutAt("test", now)
+		}},
+		{name: "ObserveCanaryAt", run: func(rec *ControlPlaneReconciler, now time.Time) error {
+			_, err := rec.ObserveCanaryAt(good, bad, now)
+			return err
+		}},
+	}
+	timelines := []struct {
+		name    string
+		fixture rolloutTimelineFixture
+		floor   time.Time
+	}{
+		{name: "published only", fixture: rolloutTimelineFixture{pubAt: t0}, floor: t0},
+		{name: "rolled back after publish", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, floor: t1},
+		{name: "rolled back without publish", fixture: rolloutTimelineFixture{rbAt: t1}, floor: t1},
+	}
+	offsets := []struct {
+		name    string
+		delta   time.Duration
+		wantErr error
+	}{
+		{name: "before floor", delta: -time.Nanosecond, wantErr: ErrInvalidTransition},
+		{name: "equal to floor", delta: 0},
+		{name: "after floor", delta: time.Second},
+	}
+	for _, tr := range transitions {
+		for _, tl := range timelines {
+			for _, off := range offsets {
+				t.Run(tr.name+"/"+tl.name+"/"+off.name, func(t *testing.T) {
+					rec, _ := tl.fixture.canaryRunning(t)
+					before := rec.rollout
+					now := tl.floor.Add(off.delta)
+					err := tr.run(rec, now)
+					if !errors.Is(err, off.wantErr) || (off.wantErr == nil && err != nil) {
+						t.Fatalf("%s(%v) error = %v, want %v", tr.name, now, err, off.wantErr)
+					}
+					if off.wantErr != nil {
+						if rec.rollout != before {
+							t.Fatalf("rejected transition mutated state: before=%+v after=%+v", before, rec.rollout)
+						}
+						return
+					}
+					if rec.rollout.Stage != RolloutStageRolledBack || !rec.rollout.RolledBackAt.Equal(now) {
+						t.Fatalf("expected rollback at %v, got %+v", now, rec.rollout)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestRolloutStatusLatestTransition(t *testing.T) {
+	t0 := time.Unix(1700000000, 0).UTC()
+	t1 := t0.Add(time.Hour)
+	cases := []struct {
+		name string
+		st   RolloutStatus
+		want time.Time
+	}{
+		{name: "neither set", st: RolloutStatus{}, want: time.Time{}},
+		{name: "published only", st: RolloutStatus{PublishedAt: t0}, want: t0},
+		{name: "rolled back only", st: RolloutStatus{RolledBackAt: t1}, want: t1},
+		{name: "rolled back later", st: RolloutStatus{PublishedAt: t0, RolledBackAt: t1}, want: t1},
+		{name: "published later", st: RolloutStatus{PublishedAt: t1, RolledBackAt: t0}, want: t1},
+		{name: "equal", st: RolloutStatus{PublishedAt: t0, RolledBackAt: t0}, want: t0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.st.latestTransition(); !got.Equal(tc.want) {
+				t.Fatalf("latestTransition() = %v, want %v", got, tc.want)
+			}
+			if tc.want.IsZero() {
+				if tc.st.precedesLatestTransition(t0) {
+					t.Fatal("no recorded transition must not impose a floor")
+				}
+				return
+			}
+			if !tc.st.precedesLatestTransition(tc.want.Add(-time.Nanosecond)) {
+				t.Fatal("instant before floor must be rejected")
+			}
+			if tc.st.precedesLatestTransition(tc.want) {
+				t.Fatal("instant equal to floor must be accepted")
+			}
+		})
+	}
+}
+
 func TestConfigureRegistryTrustRejectsNonCanonicalEd25519Key(t *testing.T) {
 	seed := make([]byte, ed25519.SeedSize)
 	seed[0] = 0x42
@@ -1603,7 +1834,7 @@ func TestConfigureRegistryTrustRejectsNonCanonicalEd25519Key(t *testing.T) {
 	nonCanon[0] = 0xef
 	nonCanon[31] = 0x7f
 
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
 		{KeyID: "k-valid", PersonID: "alice", PublicKey: validPub},
 		{KeyID: "k-noncanon", PersonID: "bob", PublicKey: nonCanon},
@@ -1614,7 +1845,7 @@ func TestConfigureRegistryTrustRejectsNonCanonicalEd25519Key(t *testing.T) {
 }
 
 func TestBindBackendNamespacesExplicitGrantAndCrossNamespaceHostPolicy(t *testing.T) {
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
 		Version:               1,
 		PayloadDigestHex:      "aaaa",
@@ -1700,7 +1931,7 @@ func TestConfigureRegistryTrustRejectsEmptyCaseVariantAndInvalidPersonID(t *test
 	pub3, _ := deterministicEd25519Key(t, 0xa3)
 
 	// Empty PersonID must be refused (no fallback to KeyID).
-	rec := NewControlPlaneReconciler(30 * time.Second)
+	rec := newUnsignedTestReconciler(30 * time.Second)
 	if err := rec.ConfigureRegistryTrust([]RegistryReviewerKey{
 		{KeyID: "rev-1", PersonID: "", PublicKey: pub1},
 		{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
@@ -1765,5 +1996,94 @@ func TestStrictJSONAlignsWithV9CanonicalProfile(t *testing.T) {
 	// 4. Object keys count toward maxNodes (object + 2 keys + 2 values = 5 nodes; cap 4 must fail).
 	if _, err := parseStrictJSON([]byte(`{"a":1,"b":2}`), 1<<20, 64, 4); err == nil {
 		t.Fatal("expected parseStrictJSON to count object keys toward maxNodes")
+	}
+}
+
+// Package-test-only constructors for unit tests that exercise reconciliation
+// state transitions without constructing full DSSE envelopes. No unsigned mode
+// exists outside package tests.
+func newUnsignedTestReconciler(rolloutWindow time.Duration) *ControlPlaneReconciler {
+	return newUnsignedTestReconcilerWithClock(rolloutWindow, time.Now)
+}
+
+func newUnsignedTestReconcilerWithClock(rolloutWindow time.Duration, clock func() time.Time) *ControlPlaneReconciler {
+	r := NewControlPlaneReconcilerWithClock(rolloutWindow, clock)
+	r.allowUnsignedSnapshots = true
+	return r
+}
+
+func TestNewControlPlaneReconcilerFailsClosedByDefault(t *testing.T) {
+	rec := NewControlPlaneReconciler(30 * time.Second)
+	digest := strings.Repeat("a", 64)
+	err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:               1,
+		PayloadDigestHex:      digest,
+		VerifiedReviewerCount: 2,
+		Backends:              []string{"payments"},
+		BackendNamespaces:     map[string]string{"payments": "billing"},
+	})
+	if !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected unconfigured NewControlPlaneReconciler snapshot to fail with ErrInvalidTransition, got %v", err)
+	}
+	// Restoring a checkpoint before trust roots are pinned must also fail
+	// without advancing registryVersion and locking out ConfigureRegistryTrust.
+	cp := RegistryCheckpoint{
+		Version:           5,
+		DigestHex:         digest,
+		Backends:          []string{"payments"},
+		BackendNamespaces: map[string]string{"payments": "billing"},
+	}
+	if err := rec.RestoreRegistryCheckpoint(cp); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected unconfigured RestoreRegistryCheckpoint to fail with ErrInvalidTransition, got %v", err)
+	}
+	pub1, _ := deterministicEd25519Key(t, 0x71)
+	pub2, _ := deterministicEd25519Key(t, 0x72)
+	reviewers := []RegistryReviewerKey{
+		{KeyID: "rev-1", PersonID: "alice", PublicKey: pub1},
+		{KeyID: "rev-2", PersonID: "bob", PublicKey: pub2},
+	}
+	if err := rec.ConfigureRegistryTrust(reviewers); err != nil {
+		t.Fatalf("expected once-only trust root pinning to succeed on fresh fail-closed reconciler: %v", err)
+	}
+	if err := rec.ConfigureRegistryTrust(reviewers); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected second ConfigureRegistryTrust to fail with ErrInvalidTransition, got %v", err)
+	}
+	if err := rec.RestoreRegistryCheckpoint(cp); err != nil {
+		t.Fatalf("expected RestoreRegistryCheckpoint to succeed after trust roots are pinned: %v", err)
+	}
+	err = rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:               6,
+		ParentDigestHex:       digest,
+		PayloadDigestHex:      strings.Repeat("b", 64),
+		VerifiedReviewerCount: 2,
+		Backends:              []string{"payments"},
+		BackendNamespaces:     map[string]string{"payments": "billing"},
+	})
+	if !errors.Is(err, ErrInsufficientReviewers) && !errors.Is(err, ErrInvalidSnapshotSignature) {
+		t.Fatalf("expected unsigned snapshot after checkpoint restore to be refused, got %v", err)
+	}
+}
+
+func TestZeroValueControlPlaneReconcilerFailsClosed(t *testing.T) {
+	var rec ControlPlaneReconciler
+	digest := strings.Repeat("a", 64)
+	err := rec.ApplyRegistrySnapshot(RegistrySnapshot{
+		Version:               1,
+		PayloadDigestHex:      digest,
+		VerifiedReviewerCount: 2,
+		Backends:              []string{"payments"},
+		BackendNamespaces:     map[string]string{"payments": "billing"},
+	})
+	if !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected zero-value reconciler to fail closed with ErrInvalidTransition, got %v", err)
+	}
+	cp := RegistryCheckpoint{
+		Version:           1,
+		DigestHex:         digest,
+		Backends:          []string{"payments"},
+		BackendNamespaces: map[string]string{"payments": "billing"},
+	}
+	if err := rec.RestoreRegistryCheckpoint(cp); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected zero-value reconciler checkpoint restore to fail with ErrInvalidTransition, got %v", err)
 	}
 }
