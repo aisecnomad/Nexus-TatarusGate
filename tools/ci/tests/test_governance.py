@@ -287,7 +287,12 @@ class TheWorkflowAuditSeesEveryWorkflow(unittest.TestCase):
         self.assertTrue(runs[0].endswith(" .github"), runs[0])
 
     def test_no_workflow_cancels_main_runs_unconditionally(self):
-        for wf in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        workflows = sorted(
+            p
+            for pattern in ("*.yml", "*.yaml")
+            for p in (ROOT / ".github" / "workflows").glob(pattern)
+        )
+        for wf in workflows:
             with self.subTest(workflow=wf.name):
                 code = code_lines(wf.read_text(encoding="utf-8"))
                 self.assertNotIn("  cancel-in-progress: true", code)
