@@ -30,26 +30,24 @@ tatarusgate.io/replica: {{ .ordinal | quote }}
 {{- $allConfigMaps = append $allConfigMaps (.Values.backendSeedConfigMap | default (printf "%s-backend-seed" .Release.Name)) -}}
 {{- end -}}
 {{- $allClaims := list -}}
-{{- /* A role without an existing claim gets the PVC its single-replica
-StatefulSet generates from the "state" volumeClaimTemplate:
-state-<release>-<suffix>-0. Another role's existing claim must not name it,
-or two roles would mount the same state. */ -}}
-{{- $generatedClaims := list -}}
+{{- /* Reserve each StatefulSet's generated PVC name even when the current
+install uses an explicit claim. A prior install's PVC can outlive the release. */ -}}
+{{- $claimOwners := dict -}}
+{{- range $suffix := $suffixes -}}
+{{- $_ := set $claimOwners (printf "state-%s-%s-0" $.Release.Name $suffix) $suffix -}}
+{{- end -}}
 {{- range $suffix := $suffixes -}}
 {{- $allSecrets = append $allSecrets (get $.Values.identitySecrets $suffix | default (printf "%s-%s-identity" $.Release.Name $suffix)) -}}
 {{- $allConfigMaps = append $allConfigMaps (get $.Values.configMaps $suffix | default (printf "%s-%s-config" $.Release.Name $suffix)) -}}
 {{- with (get $.Values.existingClaims $suffix) -}}
+{{- $owner := get $claimOwners . -}}
+{{- if and $owner (ne $owner $suffix) }}{{ fail (printf "existingClaims.%s cannot adopt PVC %s generated for %s" $suffix . $owner) }}{{ end -}}
 {{- $allClaims = append $allClaims . -}}
-{{- else -}}
-{{- $generatedClaims = append $generatedClaims (printf "state-%s-%s-0" $.Release.Name $suffix) -}}
 {{- end -}}
 {{- end -}}
 {{- if ne (len (uniq $allSecrets)) (len $allSecrets) }}{{ fail "set distinct Secrets across all roles, backend credential, and token key store" }}{{ end -}}
 {{- if ne (len (uniq $allConfigMaps)) (len $allConfigMaps) }}{{ fail "set distinct ConfigMaps across all roles" }}{{ end -}}
 {{- if ne (len (uniq $allClaims)) (len $allClaims) }}{{ fail "set distinct existingClaims PVCs across all roles" }}{{ end -}}
-{{- range $claim := $allClaims -}}
-{{- if has $claim $generatedClaims }}{{ fail (printf "existingClaims PVC %s is the claim generated for another role's StatefulSet" $claim) }}{{ end -}}
-{{- end -}}
 {{- $ids := concat (list .Values.identities.agent .Values.identities.gateway .Values.identities.processor .Values.identities.envoyClient .Values.identities.connector .Values.identities.tokenService .Values.identities.revocation) .Values.identities.wal -}}
 {{- if or (ne (len .Values.identities.wal) 3) (ne (len (uniq $ids)) 10) }}{{ fail "set distinct SPIFFE IDs for all roles, including the envoy client and three WAL replicas" }}{{ end -}}
 {{- range $ids }}{{ if not (hasPrefix (printf "spiffe://%s/" $.Values.trustDomain) .) }}{{ fail "identity is outside trustDomain" }}{{ end }}{{ end -}}

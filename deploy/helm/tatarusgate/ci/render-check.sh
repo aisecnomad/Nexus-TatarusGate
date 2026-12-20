@@ -78,20 +78,31 @@ if "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
 fi
 
 # Duplicate role Secrets, ConfigMaps, and PVCs must fail closed in all modes.
-# An existing claim must not name the PVC generated for another role.
 for override in \
   "identitySecrets.connector=review-tokend-identity" \
   "backendCredentialSecret=review-connector-identity" \
   "tokenKeyStoreSecret=review-tokend-identity" \
   "configMaps.connector=review-tokend-config" \
-  "existingClaims.processor=shared-pvc,existingClaims.revocation=shared-pvc" \
-  "existingClaims.processor=state-review-wal-0-0" \
-  "existingClaims.connector=state-review-processor-0"; do
+  "existingClaims.processor=shared-pvc,existingClaims.revocation=shared-pvc"; do
   if "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
     --set-string "$override" >/dev/null 2>"$rendered"; then
     echo "unsafe override was accepted: $override" >&2
     exit 1
   fi
+done
+
+# The original role may have moved to a new claim since the PVC was created.
+for override in \
+  "existingClaims.processor=state-review-wal-0-0" \
+  "existingClaims.connector=state-review-processor-0" \
+  "existingClaims.processor=state-review-wal-0-0,existingClaims.wal-0=restored-wal" \
+  "existingClaims.connector=state-review-processor-0,existingClaims.processor=restored-processor"; do
+  if "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
+    --set-string "$override" >/dev/null 2>"$rendered"; then
+    echo "cross-role PVC adoption was accepted: $override" >&2
+    exit 1
+  fi
+  grep -q "cannot adopt PVC" "$rendered"
 done
 
 # A role may adopt the claim its own StatefulSet would have generated.

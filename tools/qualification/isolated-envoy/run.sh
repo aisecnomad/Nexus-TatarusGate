@@ -145,10 +145,9 @@ staged_envoy="$qual/bin/envoy"
 install -m 0500 -o 0 -g 0 "$envoy_bin" "$staged_envoy"
 echo "${pinned}  ${staged_envoy}" | sha256sum --check --strict
 
-# The Cargo target directory is writable by the caller. Root executes only
-# root-owned copies in the 0700 qualification directory, and the manifest
-# records the digests of exactly those copies, so a binary replaced in
-# target/debug after the build is neither executed nor attested.
+# This fixture trusts the build and its outputs through staging. Root executes
+# the staged harness and the manifest records the digests of the staged files.
+# Later changes in the caller's Cargo target directory cannot affect those copies.
 staged_harness="$qual/bin/isolated_qualification"
 install -m 0500 -o 0 -g 0 "$bin" "$staged_harness"
 bin="$staged_harness"
