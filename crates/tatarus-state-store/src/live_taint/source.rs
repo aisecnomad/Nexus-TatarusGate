@@ -124,7 +124,7 @@ impl CachedObservation {
 /// - **Pending reads fail closed:** a snapshot with unresolved in-flight reads
 ///   resolves to [`TaintView::Unknown`].
 /// - **Bounded memory:** at most `capacity` (`<= MAX_CACHED_TREES`) entries
-///   are kept. Eviction prefers expired entries first, then untainted entries.
+///   are kept. Among untainted entries, evict expired ones first, then the oldest.
 ///   A tainted entry is never evicted to make room: if every remaining entry
 ///   is tainted, the new observation is not cached and that tree reads
 ///   [`TaintView::Unknown`]. An evicted tree also resolves to
@@ -241,10 +241,6 @@ impl MonotonicTaintCache {
         }
 
         if map.len() >= self.capacity {
-            let max_age = self.max_age;
-            map.retain(|_, obs| !obs.is_expired_at(observed_at, max_age));
-        }
-        if map.len() >= self.capacity {
             // Never evict a tainted entry: dropping that floor would let a
             // later clean snapshot for the same tree be accepted. If every
             // remaining entry is tainted, leave the new tree uncached so it
@@ -252,7 +248,12 @@ impl MonotonicTaintCache {
             let victim = map
                 .iter()
                 .filter(|(_, obs)| !obs.is_tainted())
-                .min_by_key(|(_, obs)| obs.observed_at)
+                .min_by_key(|(_, obs)| {
+                    (
+                        !obs.is_expired_at(observed_at, self.max_age),
+                        obs.observed_at,
+                    )
+                })
                 .map(|(k, _)| k.clone());
             match victim {
                 Some(victim) => {
@@ -279,8 +280,8 @@ impl MonotonicTaintCache {
     ///
     /// # Errors
     /// Returns [`TaintCacheError::ScopeMismatch`] if `snapshot.scope.tenant` or
-    /// `snapshot.scope.tree` differs from `expected`, or any error returned by
-    /// [`Self::record`].
+    /// `snapshot.scope.tree` differs from `expected`, [`TaintCacheError::RevisionRollback`]
+    /// for a revision below the trusted minimum, or any error from [`Self::record`].
     pub fn record_for_scope(
         &self,
         expected: &Scope,
@@ -289,6 +290,12 @@ impl MonotonicTaintCache {
     ) -> Result<(), TaintCacheError> {
         if snapshot.scope.tenant != expected.tenant || snapshot.scope.tree != expected.tree {
             return Err(TaintCacheError::ScopeMismatch);
+        }
+        if expected.minimum < 1 {
+            return Err(TaintCacheError::InvalidRevision);
+        }
+        if snapshot.scope.minimum < expected.minimum {
+            return Err(TaintCacheError::RevisionRollback);
         }
         self.record(snapshot, observed_at)
     }
@@ -315,8 +322,8 @@ impl MonotonicTaintCache {
         Ok(self.taint_view(&scope.tenant, &scope.tree, observed_at))
     }
 
-    /// Removes the cached observation for `(tenant, tree)` so subsequent
-    /// lookups fail closed to [`TaintView::Unknown`] until refreshed.
+    /// Marks the observation unavailable until refreshed. Preserve the
+    /// revision and flag floors even when the view is unknown.
     ///
     /// # Errors
     /// Returns [`TaintCacheError::LockPoisoned`] if the cache lock is poisoned.
@@ -325,7 +332,9 @@ impl MonotonicTaintCache {
             .entries
             .write()
             .map_err(|_| TaintCacheError::LockPoisoned)?;
-        map.remove(&(tenant.clone(), tree.clone()));
+        if let Some(entry) = map.get_mut(&(tenant.clone(), tree.clone())) {
+            entry.pending = true;
+        }
         Ok(())
     }
 
@@ -626,6 +635,57 @@ mod tests {
                 .unwrap_err(),
             TaintCacheError::TaintDowngrade
         );
+    }
+
+    #[test]
+    fn expiry_skew_and_invalidation_preserve_the_taint_floor() {
+        let cache = MonotonicTaintCache::new(Duration::from_secs(1), 1).unwrap();
+        let flags = TaintFlags {
+            sensitive_data: true,
+            untrusted_content: false,
+        };
+        let first = snapshot("alpha", 1, 5, flags, false);
+        cache.record(&first, UnixMillis(2_000)).unwrap();
+        let other = snapshot("alpha", 2, 1, TaintFlags::CLEAN, false);
+        let downgrade = snapshot("alpha", 1, 6, TaintFlags::CLEAN, false);
+        for at in [UnixMillis(1_999), UnixMillis(3_001)] {
+            cache.record(&other, at).unwrap();
+            assert_eq!(
+                cache.taint_view(&ns("alpha"), &txn(2), at),
+                TaintView::Unknown
+            );
+            assert_eq!(
+                cache.record(&downgrade, UnixMillis(4_000)),
+                Err(TaintCacheError::TaintDowngrade)
+            );
+        }
+        cache.invalidate(&ns("alpha"), &txn(1)).unwrap();
+        assert_eq!(
+            cache.taint_view(&ns("alpha"), &txn(1), UnixMillis(2_500)),
+            TaintView::Unknown
+        );
+        assert_eq!(
+            cache.record(&downgrade, UnixMillis(4_000)),
+            Err(TaintCacheError::TaintDowngrade)
+        );
+        cache.record(&first, UnixMillis(4_000)).unwrap();
+        assert_eq!(
+            cache.taint_view(&ns("alpha"), &txn(1), UnixMillis(4_000)),
+            TaintView::Known(flags)
+        );
+    }
+
+    #[test]
+    fn trusted_minimum_applies_even_before_the_first_observation() {
+        let cache = MonotonicTaintCache::with_defaults();
+        let earlier = snapshot("alpha", 1, 4, TaintFlags::CLEAN, false);
+        let mut expected = earlier.scope.clone();
+        expected.minimum = 5;
+        assert_eq!(
+            cache.record_for_scope(&expected, &earlier, UnixMillis(1_000)),
+            Err(TaintCacheError::RevisionRollback)
+        );
+        assert!(cache.is_empty().unwrap());
     }
 
     #[test]
