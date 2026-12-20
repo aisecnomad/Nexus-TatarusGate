@@ -927,8 +927,22 @@ where
     })
 }
 
-fn require_private_file(file: &File, during: &'static str) -> Result<fs::Metadata, LogError> {
+enum SegmentAccess {
+    Read,
+    Recovery,
+}
+
+fn require_private_file(
+    file: &File,
+    during: &'static str,
+    access: SegmentAccess,
+) -> Result<fs::Metadata, LogError> {
     let meta = file.metadata().map_err(io_error(during))?;
+    // Compaction may unlink a reader's segment between open and fstat.
+    // Treat this just like ENOENT at open. Recovery holds exclusive access.
+    if matches!(access, SegmentAccess::Read) && meta.is_file() && meta.nlink() == 0 {
+        return Err(LogError::Replaced);
+    }
     if !meta.is_file() || meta.nlink() != 1 {
         return Err(LogError::NotPlain);
     }
@@ -950,7 +964,11 @@ fn truncate(path: &Path, len: u64) -> Result<(), LogError> {
         )
         .map_err(|source| io_error("opening the last segment to repair it")(source.into()))?,
     );
-    require_private_file(&file, "reading the last segment's metadata")?;
+    require_private_file(
+        &file,
+        "reading the last segment's metadata",
+        SegmentAccess::Recovery,
+    )?;
     file.set_len(len)
         .map_err(io_error("truncating the last segment"))?;
     file.sync_all()
@@ -1082,15 +1100,11 @@ where
     )
     .map(File::from)
     .map_err(|source| io_error("opening a segment")(source.into()))?;
-    let meta = file
-        .metadata()
-        .map_err(io_error("reading a segment's metadata"))?;
-    if !meta.is_file() || meta.nlink() != 1 {
-        return Err(LogError::NotPlain.into());
-    }
-    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & OTHERS_MASK != 0 {
-        return Err(LogError::InsecurePermissions.into());
-    }
+    let meta = require_private_file(
+        &file,
+        "reading a segment's metadata",
+        SegmentAccess::Recovery,
+    )?;
     let file_len = meta.len();
     let mut reader = BufReader::with_capacity(SCAN_BUFFER, file);
     let mut buffer = Vec::new();
@@ -1180,7 +1194,7 @@ fn read_entries(
                 });
             }
         };
-        require_private_file(&file, "reading a segment's metadata")?;
+        require_private_file(&file, "reading a segment's metadata", SegmentAccess::Read)?;
         file.seek(SeekFrom::Start(start_offset))
             .map_err(io_error("seeking in a segment"))?;
         let mut reader = BufReader::with_capacity(
@@ -1502,8 +1516,38 @@ fn write_replacement(
 mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    use super::{check_plain, scan_segment};
+    use super::{SegmentAccess, check_plain, require_private_file, scan_segment};
     use crate::LogError;
+
+    #[test]
+    fn a_segment_unlinked_after_open_is_replaced_only_for_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("segment.wal");
+        let alias = dir.path().join("alias.wal");
+        let file = std::fs::File::create_new(&path).unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let check = |access| require_private_file(&file, "checking an open segment", access);
+
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(matches!(
+            check(SegmentAccess::Read),
+            Err(LogError::NotPlain)
+        ));
+        std::fs::remove_file(&alias).unwrap();
+        check(SegmentAccess::Read).unwrap();
+
+        // Reproduce compaction removing the old name before the reader's fstat.
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            check(SegmentAccess::Read),
+            Err(LogError::Replaced)
+        ));
+        assert!(matches!(
+            check(SegmentAccess::Recovery),
+            Err(LogError::NotPlain)
+        ));
+    }
 
     #[test]
     fn check_plain_and_scan_segment_refuse_symlink_hardlink_and_fifo() {
