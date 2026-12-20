@@ -184,7 +184,15 @@ def load(path: Path):
         require(stat.S_ISREG(os.fstat(source.fileno()).st_mode), "expected a regular file")
         data = source.read(MAX_REPORT_BYTES + 1)
     require(len(data) <= MAX_REPORT_BYTES, "inventory exceeds 32 MiB")
-    return json.loads(data.decode("utf-8"), object_pairs_hook=members)
+    return json.loads(
+        data.decode("utf-8"),
+        object_pairs_hook=members,
+        parse_constant=_reject_constant,
+    )
+
+
+def _reject_constant(token: str):
+    raise ValueError(f"unsupported JSON constant: {token}")
 
 
 def main(argv=None) -> int:

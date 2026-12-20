@@ -309,6 +309,19 @@ impl SegmentOpener for OsSegments {
                 | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         )?);
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WAL segment is not a plain singly-linked file",
+            ));
+        }
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & OTHERS_MASK != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "WAL segment has insecure ownership or permissions",
+            ));
+        }
         Ok(Box::new(OsSegment(file)))
     }
 }
@@ -777,6 +790,15 @@ fn lock_directory(dir: &Path) -> Result<File, LogError> {
         )
         .map_err(|source| io_error("opening the log directory to lock it")(source.into()))?,
     );
+    let meta = file
+        .metadata()
+        .map_err(io_error("inspecting the opened log directory"))?;
+    if !meta.is_dir() {
+        return Err(LogError::NotPlain);
+    }
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & OTHERS_MASK != 0 {
+        return Err(LogError::InsecurePermissions);
+    }
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(fs::TryLockError::WouldBlock) => Err(LogError::InUse),
@@ -905,6 +927,17 @@ where
     })
 }
 
+fn require_private_file(file: &File, during: &'static str) -> Result<fs::Metadata, LogError> {
+    let meta = file.metadata().map_err(io_error(during))?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(LogError::NotPlain);
+    }
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & OTHERS_MASK != 0 {
+        return Err(LogError::InsecurePermissions);
+    }
+    Ok(meta)
+}
+
 fn truncate(path: &Path, len: u64) -> Result<(), LogError> {
     let file = File::from(
         rustix::fs::open(
@@ -917,6 +950,7 @@ fn truncate(path: &Path, len: u64) -> Result<(), LogError> {
         )
         .map_err(|source| io_error("opening the last segment to repair it")(source.into()))?,
     );
+    require_private_file(&file, "reading the last segment's metadata")?;
     file.set_len(len)
         .map_err(io_error("truncating the last segment"))?;
     file.sync_all()
@@ -1146,6 +1180,7 @@ fn read_entries(
                 });
             }
         };
+        require_private_file(&file, "reading a segment's metadata")?;
         file.seek(SeekFrom::Start(start_offset))
             .map_err(io_error("seeking in a segment"))?;
         let mut reader = BufReader::with_capacity(

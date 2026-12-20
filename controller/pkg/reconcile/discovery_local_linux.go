@@ -93,8 +93,11 @@ func (s *localCursors) Load(stream string) (DiscoveryCursor, error) {
 	defer f.Close()
 	info, err := f.Stat()
 	var b [20 + 2*sha256.Size]byte
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() != int64(len(b)) ||
-		info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() != int64(len(b)) {
+		return c, ErrPromotionFrozen
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != uint32(os.Geteuid()) || stat.Nlink != 1 {
 		return c, ErrPromotionFrozen
 	}
 	if _, err := io.ReadFull(f, b[:]); err != nil {

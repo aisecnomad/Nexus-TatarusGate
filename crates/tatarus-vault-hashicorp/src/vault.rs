@@ -746,12 +746,16 @@ impl Session {
     /// `read_login` has already made sure of.
     fn new(login: Login, asked: Instant, now: Instant) -> Option<Self> {
         let Login { token, duration } = login;
-        // Validate header syntax. The throwaway `HeaderValue` copies the
-        // token into memory this crate cannot wipe; it is dropped at once,
-        // and the same limit applies to the per-request copy in `Link::get`.
-        let mut check = HeaderValue::from_str(token.as_str()).ok()?;
-        check.set_sensitive(true);
-        drop(check);
+        // Validate HTTP header value syntax directly on the borrowed bytes
+        // without copying the secret into an unzeroized `HeaderValue` buffer.
+        // Matches `http::HeaderValue::from_str` (HTAB and visible ASCII 0x20..=0x7E).
+        if token
+            .as_bytes()
+            .iter()
+            .any(|&b| b != b'\t' && !(0x20..=0x7E).contains(&b))
+        {
+            return None;
+        }
         let secret = Arc::new(token);
         let refresh = if duration.is_zero() {
             // A token with no expiry is still replaced every hour.

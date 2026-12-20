@@ -595,11 +595,22 @@ fn clause_restricts(
     depth: usize,
     clause: Clause,
 ) -> Result<bool, Fault> {
+    let mut assumptions = Vec::new();
+    clause_restricts_with_assumptions(expression, schema, depth, clause, &mut assumptions)
+}
+
+fn clause_restricts_with_assumptions<'a>(
+    expression: &'a Value,
+    schema: Option<&PolicySchema>,
+    depth: usize,
+    clause: Clause,
+    assumptions: &mut Vec<(&'a Value, bool)>,
+) -> Result<bool, Fault> {
     if depth > MAX_EXPRESSION_DEPTH {
         return Err(Fault::TooDeep);
     }
     let space = Space::nothing();
-    let tri = truth(expression, &space, schema, depth)?;
+    let tri = truth_with_assumptions(expression, &space, schema, depth, assumptions)?;
     match clause {
         // A `when` that holds for every request adds nothing. One that never
         // holds permits nothing.
@@ -618,19 +629,26 @@ fn clause_restricts(
         return Ok(false);
     };
     let below = depth.saturating_add(1);
-    let child = |value: Option<&Value>| -> Result<bool, Fault> {
-        match value {
-            Some(inner) => clause_restricts(inner, schema, below, clause),
-            None => Ok(false),
-        }
-    };
     Ok(match operator.as_str() {
         "!" => match body.get("arg") {
-            Some(inner) => clause_restricts(inner, schema, below, clause.flip())?,
+            Some(inner) => {
+                clause_restricts_with_assumptions(inner, schema, below, clause.flip(), assumptions)?
+            }
             None => false,
         },
         "&&" | "||" => {
-            let (left, right) = (child(body.get("left"))?, child(body.get("right"))?);
+            let left = match body.get("left") {
+                Some(inner) => {
+                    clause_restricts_with_assumptions(inner, schema, below, clause, assumptions)?
+                }
+                None => false,
+            };
+            let right = match body.get("right") {
+                Some(inner) => {
+                    clause_restricts_with_assumptions(inner, schema, below, clause, assumptions)?
+                }
+                None => false,
+            };
             // A disjunction scopes a `when` only when both sides can refuse:
             // one unclassified side can be always true. A conjunction scopes
             // an `unless` only when both sides can hold, for the same reason.
@@ -642,15 +660,27 @@ fn clause_restricts(
         }
         "if-then-else" => {
             let cond_expr = body.get("if").unwrap_or(&Value::Null);
-            let condition = truth(cond_expr, &space, schema, below)?;
-            let then_expr = body
-                .get("then")
-                .map(|t| substitute_assumption(t, cond_expr, true, 0));
-            let else_expr = body
-                .get("else")
-                .map(|e| substitute_assumption(e, cond_expr, false, 0));
-            let then_branch = child(then_expr.as_ref())?;
-            let else_branch = child(else_expr.as_ref())?;
+            let condition = truth_with_assumptions(cond_expr, &space, schema, below, assumptions)?;
+            let then_branch = match body.get("then") {
+                Some(t) => {
+                    assumptions.push((cond_expr, true));
+                    let res =
+                        clause_restricts_with_assumptions(t, schema, below, clause, assumptions);
+                    assumptions.pop();
+                    res?
+                }
+                None => false,
+            };
+            let else_branch = match body.get("else") {
+                Some(e) => {
+                    assumptions.push((cond_expr, false));
+                    let res =
+                        clause_restricts_with_assumptions(e, schema, below, clause, assumptions);
+                    assumptions.pop();
+                    res?
+                }
+                None => false,
+            };
             if condition.t == space.all {
                 then_branch
             } else if condition.f == space.all {
@@ -663,7 +693,7 @@ fn clause_restricts(
         "in" => in_restricts(body, schema),
         "has" => true,
         "like" => like_restricts(body),
-        "contains" | "containsAny" | "containsAll" => method_call_can_fail(body),
+        "contains" | "containsAny" | "containsAll" => method_call_can_fail(operator.as_str(), body),
         // A boolean attribute of the request (`context.boundary`,
         // `resource.agentic`) can be false. A non-boolean use is a type error
         // at validation, which also refuses the bundle.
@@ -672,8 +702,11 @@ fn clause_restricts(
     })
 }
 
-/// A comparison against a request value can fail. Literal-only and reflexive
-/// comparisons are constant and are classified by [`truth`] before this runs.
+/// A comparison can fail only when both sides are classified (request values
+/// or literal constants), at least one side is a request value, and the two
+/// sides are not identical. Rejecting unclassified compound expressions (e.g.,
+/// `context.hops_left + 0 == context.hops_left` or conditional branches)
+/// prevents arithmetic/conditional tautologies from passing as scoping guards.
 fn comparison_can_fail(body: &Value) -> bool {
     let (Some(left), Some(right)) = (body.get("left"), body.get("right")) else {
         return false;
@@ -681,7 +714,52 @@ fn comparison_can_fail(body: &Value) -> bool {
     if left == right {
         return false;
     }
-    request_value(left) || request_value(right)
+    let left_req = request_value(left);
+    let right_req = request_value(right);
+    if !left_req && !right_req {
+        return false;
+    }
+    (left_req || is_classified_constant(left, 0)) && (right_req || is_classified_constant(right, 0))
+}
+
+fn is_classified_constant(expr: &Value, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if scalar(Some(expr)).is_some() || entity_uid_literal(expr).is_some() {
+        return true;
+    }
+    let Some(obj) = expr.as_object().filter(|o| o.len() == 1) else {
+        return false;
+    };
+    let Some((op, body)) = obj.iter().next() else {
+        return false;
+    };
+    match op.as_str() {
+        "decimal" => extract_valid_decimal_arg(body).is_some(),
+        "ip" => match body {
+            Value::Array(items) if items.len() == 1 => {
+                scalar(items.first()).and_then(Value::as_str).is_some()
+            }
+            Value::Object(map) => map
+                .get("args")
+                .and_then(Value::as_array)
+                .is_some_and(|args| {
+                    args.len() == 1 && scalar(args.first()).and_then(Value::as_str).is_some()
+                }),
+            Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Array(_) => false,
+        },
+        "Set" => body.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .all(|item| is_classified_constant(item, depth.saturating_add(1)))
+        }),
+        _ => false,
+    }
 }
 
 fn request_value(expression: &Value) -> bool {
@@ -714,15 +792,20 @@ fn like_restricts(body: &Value) -> bool {
     }
 }
 
-fn method_call_can_fail(body: &Value) -> bool {
+fn method_call_can_fail(operator: &str, body: &Value) -> bool {
     let Some(left) = body.get("left") else {
         return false;
     };
     if !request_value(left) {
         return false;
     }
-    // `containsAll([])` holds for every set. Any other argument can miss.
+    // `containsAll([])` and reflexive `s.containsAll(s)` hold for every set.
     match body.get("right") {
+        Some(right)
+            if operator == "containsAll" && (is_empty_set_literal(right) || right == left) =>
+        {
+            false
+        }
         Some(right) if is_empty_set_literal(right) => false,
         Some(_) => true,
         None => false,
@@ -756,8 +839,27 @@ fn truth(
     schema: Option<&PolicySchema>,
     depth: usize,
 ) -> Result<Tri, Fault> {
+    let mut assumptions = Vec::new();
+    truth_with_assumptions(expression, space, schema, depth, &mut assumptions)
+}
+
+fn truth_with_assumptions<'a>(
+    expression: &'a Value,
+    space: &Space,
+    schema: Option<&PolicySchema>,
+    depth: usize,
+    assumptions: &mut Vec<(&'a Value, bool)>,
+) -> Result<Tri, Fault> {
     if depth > MAX_EXPRESSION_DEPTH {
         return Err(Fault::TooDeep);
+    }
+    for &(cond, assumed) in assumptions.iter().rev() {
+        if expression == cond {
+            return Ok(Tri::constant(assumed, &space.all));
+        }
+        if are_complementary_exprs(expression, cond) {
+            return Ok(Tri::constant(!assumed, &space.all));
+        }
     }
     let Some(node) = expression.as_object() else {
         return Ok(Tri::unknown());
@@ -766,23 +868,27 @@ fn truth(
         return Ok(Tri::unknown());
     };
     let below = depth.saturating_add(1);
-    let operand = |name: &str| -> Result<Tri, Fault> {
-        match body.get(name) {
-            Some(inner) => truth(inner, space, schema, below),
-            None => Ok(Tri::unknown()),
-        }
-    };
     Ok(match operator.as_str() {
         "Value" => match body.as_bool() {
             Some(value) => Tri::constant(value, &space.all),
             None => Tri::unknown(),
         },
-        "!" => operand("arg")?.not(),
+        "!" => match body.get("arg") {
+            Some(inner) => truth_with_assumptions(inner, space, schema, below, assumptions)?.not(),
+            None => Tri::unknown(),
+        },
         "&&" => {
             if schema.is_some() && is_and_contradiction(expression, schema) {
                 return Ok(Tri::constant(false, &space.all));
             }
-            let (left, right) = (operand("left")?, operand("right")?);
+            let left = match body.get("left") {
+                Some(inner) => truth_with_assumptions(inner, space, schema, below, assumptions)?,
+                None => Tri::unknown(),
+            };
+            let right = match body.get("right") {
+                Some(inner) => truth_with_assumptions(inner, space, schema, below, assumptions)?,
+                None => Tri::unknown(),
+            };
             Tri {
                 t: left.t.and(&right.t),
                 f: left.f.or(&right.f),
@@ -792,32 +898,58 @@ fn truth(
             if schema.is_some() && is_or_tautology(expression, schema) {
                 return Ok(Tri::constant(true, &space.all));
             }
-            let (left, right) = (operand("left")?, operand("right")?);
+            let left = match body.get("left") {
+                Some(inner) => truth_with_assumptions(inner, space, schema, below, assumptions)?,
+                None => Tri::unknown(),
+            };
+            let right = match body.get("right") {
+                Some(inner) => truth_with_assumptions(inner, space, schema, below, assumptions)?,
+                None => Tri::unknown(),
+            };
             Tri {
                 t: left.t.or(&right.t),
                 f: left.f.and(&right.f),
             }
         }
         "if-then-else" => {
-            let condition = operand("if")?;
+            let condition = match body.get("if") {
+                Some(inner) => truth_with_assumptions(inner, space, schema, below, assumptions)?,
+                None => Tri::unknown(),
+            };
             let (then, otherwise) = if let Some(cond_expr) = body.get("if") {
                 let then_val = match body.get("then") {
                     Some(t) => {
-                        let sub = substitute_assumption(t, cond_expr, true, 0);
-                        truth(&sub, space, schema, below)?
+                        assumptions.push((cond_expr, true));
+                        let res = truth_with_assumptions(t, space, schema, below, assumptions);
+                        assumptions.pop();
+                        res?
                     }
                     None => Tri::unknown(),
                 };
                 let else_val = match body.get("else") {
                     Some(e) => {
-                        let sub = substitute_assumption(e, cond_expr, false, 0);
-                        truth(&sub, space, schema, below)?
+                        assumptions.push((cond_expr, false));
+                        let res = truth_with_assumptions(e, space, schema, below, assumptions);
+                        assumptions.pop();
+                        res?
                     }
                     None => Tri::unknown(),
                 };
                 (then_val, else_val)
             } else {
-                (operand("then")?, operand("else")?)
+                let then_val = match body.get("then") {
+                    Some(inner) => {
+                        truth_with_assumptions(inner, space, schema, below, assumptions)?
+                    }
+                    None => Tri::unknown(),
+                };
+                let else_val = match body.get("else") {
+                    Some(inner) => {
+                        truth_with_assumptions(inner, space, schema, below, assumptions)?
+                    }
+                    None => Tri::unknown(),
+                };
+                (then_val, else_val)
             };
             // Where the condition is unknown, the result is known only if
             // both branches agree.
@@ -859,7 +991,10 @@ fn truth(
                         t: space.all.without(missing),
                         f: missing.clone(),
                     },
-                    None if schema.is_some() && is_always_present_path(&tested) => {
+                    None if schema.is_some_and(|s| {
+                        s.is_always_present(&tested) || is_always_present_path(&tested)
+                    }) =>
+                    {
                         Tri::constant(true, &space.all)
                     }
                     None => Tri::unknown(),
@@ -918,14 +1053,22 @@ fn truth(
         },
         "containsAll" => match (schema, body.get("left"), body.get("right")) {
             (Some(_), Some(left), Some(right))
-                if is_total_pure_expr(left, 0) && is_empty_set_literal(right) =>
+                if is_total_pure_expr(left, 0)
+                    && (is_empty_set_literal(right) || left == right) =>
             {
                 Tri::constant(true, &space.all)
             }
             _ => Tri::unknown(),
         },
         "==" | "!=" => {
-            let (left, right) = (operand("left")?, operand("right")?);
+            let left = match body.get("left") {
+                Some(inner) => truth_with_assumptions(inner, space, schema, below, assumptions)?,
+                None => Tri::unknown(),
+            };
+            let right = match body.get("right") {
+                Some(inner) => truth_with_assumptions(inner, space, schema, below, assumptions)?,
+                None => Tri::unknown(),
+            };
             let mut equal = Tri {
                 t: left.t.and(&right.t).or(&left.f.and(&right.f)),
                 f: left.t.and(&right.f).or(&left.f.and(&right.t)),
@@ -1402,7 +1545,11 @@ fn is_or_tautology(expr: &Value, schema: Option<&PolicySchema>) -> bool {
         }
     }
 
-    false
+    // 4. Distinct-literal inequality (`X != c1 || X != c2`), boolean
+    //    exhaustion (`X == true || X == false`), overlapping integer rays
+    //    (`X < 10 || X > 5`), and finite bounded-integer domain exhaustion
+    //    (`principal.trust_tier == 0 || ... || principal.trust_tier == 3`).
+    disjuncts_cover_domain(&disjuncts)
 }
 
 fn flatten_and<'a>(expr: &'a Value, out: &mut Vec<&'a Value>, depth: usize) {
@@ -1425,6 +1572,8 @@ fn flatten_and<'a>(expr: &'a Value, out: &mut Vec<&'a Value>, depth: usize) {
 /// - `A == B && A != B` for total error-free `A, B`
 /// - `A < B && A >= B`, `A <= B && A > B`, and `A < B && B < A` for total error-free `A, B`
 /// - Exhaustive exclusion `action != tools/call && action != tools/list`
+/// - Distinct-literal equality (`X == c1 && X == c2`), boolean contradictions,
+///   disjoint integer intervals (`X < 5 && X > 10`), and finite-domain exclusions
 fn is_and_contradiction(expr: &Value, schema: Option<&PolicySchema>) -> bool {
     let mut conjuncts = Vec::new();
     flatten_and(expr, &mut conjuncts, 0);
@@ -1529,13 +1678,249 @@ fn is_and_contradiction(expr: &Value, schema: Option<&PolicySchema>) -> bool {
         }
     }
 
+    // 4. Distinct-literal equality (`X == c1 && X == c2`), boolean
+    //    contradictions, disjoint integer intervals (`X < 5 && X > 10`), and
+    //    finite bounded-integer exclusions.
+    conjuncts_contradict_domain(&conjuncts)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntCmp {
+    Eq(i128),
+    Neq(i128),
+    Le(i128),
+    Ge(i128),
+}
+
+impl IntCmp {
+    const fn holds(self, value: i128) -> bool {
+        match self {
+            Self::Eq(c) => value == c,
+            Self::Neq(c) => value != c,
+            Self::Le(c) => value <= c,
+            Self::Ge(c) => value >= c,
+        }
+    }
+}
+
+/// Extracts `(subject_expr, normalized_op, literal_value)` for a comparison
+/// between a total pure non-literal expression and a scalar/entity literal.
+fn extract_subject_literal_cmp(expr: &Value) -> Option<(&Value, &'static str, &Value)> {
+    let obj = expr.as_object().filter(|o| o.len() == 1)?;
+    let (op, body) = obj.iter().next()?;
+    let bmap = body.as_object()?;
+    let (left, right) = (bmap.get("left")?, bmap.get("right")?);
+    let left_lit = scalar(Some(left)).is_some() || entity_uid_literal(left).is_some();
+    let right_lit = scalar(Some(right)).is_some() || entity_uid_literal(right).is_some();
+    if left_lit == right_lit {
+        return None;
+    }
+    let (subject, lit, flipped) = if right_lit {
+        (left, right, false)
+    } else {
+        (right, left, true)
+    };
+    if !is_total_pure_expr(subject, 0) {
+        return None;
+    }
+    let norm_op = match (op.as_str(), flipped) {
+        ("==", _) => "==",
+        ("!=", _) => "!=",
+        ("<", false) | (">", true) => "<",
+        ("<=", false) | (">=", true) => "<=",
+        (">", false) | ("<", true) => ">",
+        (">=", false) | ("<=", true) => ">=",
+        _ => return None,
+    };
+    Some((subject, norm_op, lit))
+}
+
+fn to_int_cmp(op: &str, lit: &Value) -> Option<IntCmp> {
+    let c = i128::from(scalar(Some(lit))?.as_i64()?);
+    match op {
+        "==" => Some(IntCmp::Eq(c)),
+        "!=" => Some(IntCmp::Neq(c)),
+        "<" => Some(IntCmp::Le(c.saturating_sub(1))),
+        "<=" => Some(IntCmp::Le(c)),
+        ">" => Some(IntCmp::Ge(c.saturating_add(1))),
+        ">=" => Some(IntCmp::Ge(c)),
+        _ => None,
+    }
+}
+
+/// Checks whether a set of `||` disjuncts covers every possible value of some
+/// total pure subject expression (distinct `!=` literals, boolean exhaustion,
+/// overlapping integer rays, or full coverage of a finite bounded domain).
+fn disjuncts_cover_domain(disjuncts: &[&Value]) -> bool {
+    let mut subjects: Vec<&Value> = Vec::new();
+    for d in disjuncts {
+        if let Some((subj, _, _)) = extract_subject_literal_cmp(d)
+            && !subjects.contains(&subj)
+        {
+            subjects.push(subj);
+        } else if is_total_pure_expr(d, 0) && !subjects.contains(d) {
+            subjects.push(d);
+        }
+    }
+    for subj in subjects {
+        let mut neq_lits: Vec<&Value> = Vec::new();
+        let mut covers_true = false;
+        let mut covers_false = false;
+        let mut max_le: Option<i128> = None;
+        let mut min_ge: Option<i128> = None;
+        let mut int_cmps: Vec<IntCmp> = Vec::new();
+
+        for d in disjuncts {
+            if *d == subj {
+                covers_true = true;
+            } else if let Some(neg) = d
+                .as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.get("!"))
+                .and_then(Value::as_object)
+                .and_then(|b| b.get("arg"))
+                && neg == subj
+            {
+                covers_false = true;
+            }
+            if let Some((s, op, lit)) = extract_subject_literal_cmp(d)
+                && s == subj
+            {
+                if op == "!=" {
+                    if neq_lits.iter().any(|prev| *prev != lit) {
+                        return true;
+                    }
+                    neq_lits.push(lit);
+                }
+                if let Some(b) = scalar(Some(lit)).and_then(Value::as_bool) {
+                    match (op, b) {
+                        ("==", true) | ("!=", false) => covers_true = true,
+                        ("==", false) | ("!=", true) => covers_false = true,
+                        _ => {}
+                    }
+                }
+                if let Some(cmp) = to_int_cmp(op, lit) {
+                    int_cmps.push(cmp);
+                    match cmp {
+                        IntCmp::Le(hi) => {
+                            max_le = Some(max_le.map_or(hi, |prev| prev.max(hi)));
+                        }
+                        IntCmp::Ge(lo) => {
+                            min_ge = Some(min_ge.map_or(lo, |prev| prev.min(lo)));
+                        }
+                        IntCmp::Eq(_) | IntCmp::Neq(_) => {}
+                    }
+                }
+            }
+        }
+        if covers_true && covers_false {
+            return true;
+        }
+        // `(-inf, hi] U [lo, +inf) = Z` iff `lo <= hi + 1`.
+        if let (Some(hi), Some(lo)) = (max_le, min_ge)
+            && lo <= hi.saturating_add(1)
+        {
+            return true;
+        }
+        if !int_cmps.is_empty()
+            && let Some(path) = path_of(subj)
+            && let Some((dom_lo, dom_hi)) = known_int_bounds(&path)
+            && (i128::from(dom_lo)..=i128::from(dom_hi))
+                .all(|v| int_cmps.iter().any(|cmp| cmp.holds(v)))
+        {
+            return true;
+        }
+    }
     false
 }
 
-fn bool_value_node(value: bool) -> Value {
-    let mut map = serde_json::Map::with_capacity(1);
-    map.insert("Value".to_owned(), Value::Bool(value));
-    Value::Object(map)
+/// Checks whether a set of `&&` conjuncts is unsatisfiable for some total pure
+/// subject expression (distinct `==` literals, boolean contradiction, disjoint
+/// integer intervals, or empty intersection over a finite bounded domain).
+fn conjuncts_contradict_domain(conjuncts: &[&Value]) -> bool {
+    let mut subjects: Vec<&Value> = Vec::new();
+    for c in conjuncts {
+        if let Some((subj, _, _)) = extract_subject_literal_cmp(c)
+            && !subjects.contains(&subj)
+        {
+            subjects.push(subj);
+        } else if is_total_pure_expr(c, 0) && !subjects.contains(c) {
+            subjects.push(c);
+        }
+    }
+    for subj in subjects {
+        let mut eq_lits: Vec<&Value> = Vec::new();
+        let mut requires_true = false;
+        let mut requires_false = false;
+        let mut min_lo: Option<i128> = None;
+        let mut max_hi: Option<i128> = None;
+        let mut int_cmps: Vec<IntCmp> = Vec::new();
+
+        for c in conjuncts {
+            if *c == subj {
+                requires_true = true;
+            } else if let Some(neg) = c
+                .as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.get("!"))
+                .and_then(Value::as_object)
+                .and_then(|b| b.get("arg"))
+                && neg == subj
+            {
+                requires_false = true;
+            }
+            if let Some((s, op, lit)) = extract_subject_literal_cmp(c)
+                && s == subj
+            {
+                if op == "==" {
+                    if eq_lits.iter().any(|prev| *prev != lit) {
+                        return true;
+                    }
+                    eq_lits.push(lit);
+                }
+                if let Some(b) = scalar(Some(lit)).and_then(Value::as_bool) {
+                    match (op, b) {
+                        ("==", true) | ("!=", false) => requires_true = true,
+                        ("==", false) | ("!=", true) => requires_false = true,
+                        _ => {}
+                    }
+                }
+                if let Some(cmp) = to_int_cmp(op, lit) {
+                    int_cmps.push(cmp);
+                    match cmp {
+                        IntCmp::Le(hi) => {
+                            max_hi = Some(max_hi.map_or(hi, |prev| prev.min(hi)));
+                        }
+                        IntCmp::Ge(lo) => {
+                            min_lo = Some(min_lo.map_or(lo, |prev| prev.max(lo)));
+                        }
+                        IntCmp::Eq(v) => {
+                            min_lo = Some(min_lo.map_or(v, |prev| prev.max(v)));
+                            max_hi = Some(max_hi.map_or(v, |prev| prev.min(v)));
+                        }
+                        IntCmp::Neq(_) => {}
+                    }
+                }
+            }
+        }
+        if requires_true && requires_false {
+            return true;
+        }
+        if let (Some(lo), Some(hi)) = (min_lo, max_hi)
+            && lo > hi
+        {
+            return true;
+        }
+        if !int_cmps.is_empty()
+            && let Some(path) = path_of(subj)
+            && let Some((dom_lo, dom_hi)) = known_int_bounds(&path)
+            && (i128::from(dom_lo)..=i128::from(dom_hi))
+                .all(|v| !int_cmps.iter().all(|cmp| cmp.holds(v)))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `a` and `b` are exact boolean complements of each other (assuming
@@ -1565,79 +1950,6 @@ fn are_complementary_exprs(a: &Value, b: &Value) -> bool {
         ("<", ">=") | (">=", "<") | ("<=", ">") | (">", "<=") => al == bl && ar == br,
         ("<", "<=") | ("<=", "<") | (">", ">=") | (">=", ">") => al == br && ar == bl,
         _ => false,
-    }
-}
-
-/// Substitutes an already-established boolean condition `cond == assumed` into
-/// a branch expression of `if cond then ... else ...`. Because Cedar
-/// expressions are pure and deterministic within a request, evaluating `cond`
-/// (or its complement) again inside the branch yields the known boolean value.
-fn substitute_assumption(expr: &Value, cond: &Value, assumed: bool, depth: usize) -> Value {
-    if depth > MAX_EXPRESSION_DEPTH {
-        return expr.clone();
-    }
-    if expr == cond {
-        return bool_value_node(assumed);
-    }
-    if are_complementary_exprs(expr, cond) {
-        return bool_value_node(!assumed);
-    }
-    let Some(obj) = expr.as_object().filter(|o| o.len() == 1) else {
-        return expr.clone();
-    };
-    let Some((op, body)) = obj.iter().next() else {
-        return expr.clone();
-    };
-    let next = depth.saturating_add(1);
-    let Some(body_map) = body.as_object() else {
-        return expr.clone();
-    };
-    match op.as_str() {
-        "!" => {
-            let mut new_body = body_map.clone();
-            if let Some(arg) = body_map.get("arg") {
-                new_body.insert(
-                    "arg".to_owned(),
-                    substitute_assumption(arg, cond, assumed, next),
-                );
-            }
-            let mut outer = serde_json::Map::with_capacity(1);
-            outer.insert(op.clone(), Value::Object(new_body));
-            Value::Object(outer)
-        }
-        "&&" | "||" | "==" | "!=" => {
-            let mut new_body = body_map.clone();
-            if let Some(left) = body_map.get("left") {
-                new_body.insert(
-                    "left".to_owned(),
-                    substitute_assumption(left, cond, assumed, next),
-                );
-            }
-            if let Some(right) = body_map.get("right") {
-                new_body.insert(
-                    "right".to_owned(),
-                    substitute_assumption(right, cond, assumed, next),
-                );
-            }
-            let mut outer = serde_json::Map::with_capacity(1);
-            outer.insert(op.clone(), Value::Object(new_body));
-            Value::Object(outer)
-        }
-        "if-then-else" => {
-            let mut new_body = body_map.clone();
-            for field in ["if", "then", "else"] {
-                if let Some(sub) = body_map.get(field) {
-                    new_body.insert(
-                        field.to_owned(),
-                        substitute_assumption(sub, cond, assumed, next),
-                    );
-                }
-            }
-            let mut outer = serde_json::Map::with_capacity(1);
-            outer.insert(op.clone(), Value::Object(new_body));
-            Value::Object(outer)
-        }
-        _ => expr.clone(),
     }
 }
 

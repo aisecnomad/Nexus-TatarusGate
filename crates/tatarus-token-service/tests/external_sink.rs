@@ -372,3 +372,135 @@ fn a_live_taint_source_permits_a_verified_clean_tree_and_blocks_tainted_or_cross
         Some(approval_required())
     );
 }
+
+struct MultiTenantTaintSource {
+    views: std::collections::BTreeMap<
+        (tatarus_core::Namespace, tatarus_core::Txn),
+        tatarus_core::TaintView,
+    >,
+}
+
+impl tatarus_token_service::TaintSource for MultiTenantTaintSource {
+    fn taint_view(
+        &self,
+        tenant: &tatarus_core::Namespace,
+        tree: &tatarus_core::Txn,
+        _now: tatarus_core::UnixMillis,
+    ) -> tatarus_core::TaintView {
+        self.views
+            .get(&(tenant.clone(), tree.clone()))
+            .copied()
+            .unwrap_or(tatarus_core::TaintView::Unknown)
+    }
+}
+
+#[test]
+fn cross_namespace_delegation_cannot_launder_upstream_taint_toward_external_sink() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use tatarus_core::{Namespace, TaintFlags, TaintView};
+
+    let world = Phase1World::new();
+    let mut doc = catalog_with_a_sink(&world);
+    doc.version = doc.version.checked_add(1).unwrap();
+    let shared_ns = Namespace::parse("shared").unwrap();
+    let finance_ns = Namespace::parse("finance").unwrap();
+    let sub_agent = doc
+        .agents
+        .iter_mut()
+        .find(|entry| entry.name == name("sub-specialist"))
+        .unwrap();
+    sub_agent.namespace = shared_ns.clone();
+    sub_agent.spiffe_id = spiffe("shared", "sub-specialist");
+
+    let mut svc = service_on(&world, &doc);
+    let root = root_to_specialist(&world, &mut svc);
+    let specialist_peer = specialist(&world);
+    let delegated = exchange(
+        &world,
+        &specialist_peer,
+        &mut svc,
+        &root,
+        "sub-specialist",
+        &["a2a:invoke"],
+    )
+    .unwrap();
+    let sub_peer = tls_peer(
+        &world.transport_ca,
+        &spiffe("shared", "sub-specialist"),
+        &pod(3),
+    );
+
+    // Leaf actor's namespace (`shared`) is clean, but upstream actor's
+    // namespace (`finance`) is tainted. Exchange toward an external sink must
+    // refuse rather than laundering the upstream taint.
+    svc.set_taint_source(Arc::new(MultiTenantTaintSource {
+        views: BTreeMap::from([
+            (
+                (shared_ns.clone(), delegated.claims.txn.clone()),
+                TaintView::Known(TaintFlags::CLEAN),
+            ),
+            (
+                (finance_ns.clone(), delegated.claims.txn.clone()),
+                TaintView::Known(TaintFlags::ALL),
+            ),
+        ]),
+    }));
+    assert_eq!(
+        exchange(
+            &world,
+            &sub_peer,
+            &mut svc,
+            &delegated,
+            "ledger-mcp",
+            &["ledger:read"]
+        )
+        .err(),
+        Some(approval_required())
+    );
+
+    // If upstream namespace has no observation (`Unknown`), still fail closed.
+    svc.set_taint_source(Arc::new(MultiTenantTaintSource {
+        views: BTreeMap::from([(
+            (shared_ns.clone(), delegated.claims.txn.clone()),
+            TaintView::Known(TaintFlags::CLEAN),
+        )]),
+    }));
+    assert_eq!(
+        exchange(
+            &world,
+            &sub_peer,
+            &mut svc,
+            &delegated,
+            "ledger-mcp",
+            &["ledger:read"]
+        )
+        .err(),
+        Some(approval_required())
+    );
+
+    // Only when every namespace in the delegation chain reports CLEAN may the
+    // external-sink exchange proceed without an approval.
+    svc.set_taint_source(Arc::new(MultiTenantTaintSource {
+        views: BTreeMap::from([
+            (
+                (shared_ns, delegated.claims.txn.clone()),
+                TaintView::Known(TaintFlags::CLEAN),
+            ),
+            (
+                (finance_ns, delegated.claims.txn.clone()),
+                TaintView::Known(TaintFlags::CLEAN),
+            ),
+        ]),
+    }));
+    let minted = exchange(
+        &world,
+        &sub_peer,
+        &mut svc,
+        &delegated,
+        "ledger-mcp",
+        &["ledger:read"],
+    )
+    .unwrap();
+    assert_eq!(minted.claims.scope.to_claim(), "ledger:read");
+}

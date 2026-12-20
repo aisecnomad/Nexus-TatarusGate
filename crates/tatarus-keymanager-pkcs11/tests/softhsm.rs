@@ -391,3 +391,93 @@ fn a_master_usable_without_login_is_refused() {
             .unwrap();
     });
 }
+
+#[test]
+fn tampered_public_key_not_matching_private_key_is_refused_on_open() {
+    with_token(|token| {
+        Pkcs11KeyManager::provision(&token.config).unwrap();
+        {
+            let (_pkcs11, session) = raw_session(token);
+            let label = Attribute::Label(b"tatarus.root.issuer".to_vec());
+            let old_pub = session
+                .find_objects(&[Attribute::Class(ObjectClass::PUBLIC_KEY), label.clone()])
+                .unwrap();
+            assert_eq!(old_pub.len(), 1);
+            session.destroy_object(old_pub[0]).unwrap();
+            // Plant a fresh unrelated P-256 public key under the same label.
+            let p256 = vec![0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+            let (_pub_h, priv_h) = session
+                .generate_key_pair(
+                    &Mechanism::EccKeyPairGen,
+                    &[
+                        Attribute::Class(ObjectClass::PUBLIC_KEY),
+                        Attribute::KeyType(KeyType::EC),
+                        Attribute::Token(true),
+                        Attribute::Verify(true),
+                        label,
+                        Attribute::EcParams(p256),
+                    ],
+                    &[
+                        Attribute::Class(ObjectClass::PRIVATE_KEY),
+                        Attribute::KeyType(KeyType::EC),
+                        Attribute::Token(true),
+                        Attribute::Private(true),
+                        Attribute::Sensitive(true),
+                        Attribute::Extractable(false),
+                        Attribute::Sign(true),
+                        Attribute::Label(b"tatarus.attacker.key".to_vec()),
+                    ],
+                )
+                .unwrap();
+            session.destroy_object(priv_h).unwrap();
+        }
+        let err = Pkcs11KeyManager::open(&token.config).unwrap_err();
+        assert!(
+            matches!(err, tatarus_keymanager_pkcs11::Pkcs11Error::Token),
+            "mismatched PUBLIC_KEY must fail self-test binding: {err:?}"
+        );
+    });
+}
+
+#[test]
+fn half_provisioned_root_keypair_is_refused_by_provision() {
+    with_token(|token| {
+        Pkcs11KeyManager::provision(&token.config).unwrap();
+        {
+            let (_pkcs11, session) = raw_session(token);
+            let label = Attribute::Label(b"tatarus.root.issuer".to_vec());
+            let pub_handles = session
+                .find_objects(&[Attribute::Class(ObjectClass::PUBLIC_KEY), label])
+                .unwrap();
+            assert_eq!(pub_handles.len(), 1);
+            session.destroy_object(pub_handles[0]).unwrap();
+        }
+        let err = Pkcs11KeyManager::provision(&token.config).unwrap_err();
+        assert!(
+            matches!(err, tatarus_keymanager_pkcs11::Pkcs11Error::KeyMissing),
+            "half-provisioned keypair must fail closed: {err:?}"
+        );
+    });
+}
+
+#[test]
+fn module_under_writable_ancestor_directory_is_refused() {
+    with_token(|token| {
+        let base = token.config.pin_file.parent().unwrap();
+        let writable_ancestor = base.join("writable-ancestor");
+        let safe_parent = writable_ancestor.join("lib");
+        fs::create_dir_all(&safe_parent).unwrap();
+        let copy = safe_parent.join("libsofthsm2.so");
+        fs::copy(module_path().unwrap(), &copy).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&safe_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&writable_ancestor, fs::Permissions::from_mode(0o777)).unwrap();
+        let mut config = token.config.clone();
+        config.module = copy;
+        let err = Pkcs11KeyManager::open(&config).unwrap_err();
+        assert!(
+            matches!(err, tatarus_keymanager_pkcs11::Pkcs11Error::Module),
+            "writable non-sticky ancestor must be refused: {err:?}"
+        );
+    });
+}

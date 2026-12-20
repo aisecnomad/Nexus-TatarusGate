@@ -146,7 +146,9 @@ pub fn interpret_http_response(status: u16, body: &str) -> Result<GatewayRespons
             (200, ResponseStatus::Allowed | ResponseStatus::Denied) => {
                 resp.receipt_id.is_some() && resp.approval_ticket_id.is_none()
             }
-            (200 | 202, ResponseStatus::Held) => resp.approval_ticket_id.is_some(),
+            (200 | 202, ResponseStatus::Held) => {
+                resp.receipt_id.is_some() && resp.approval_ticket_id.is_some()
+            }
             _ => false,
         };
         if !coherent {
@@ -556,5 +558,25 @@ mod tests {
     fn interpret_preserves_body_in_error() {
         let err = interpret_http_response(403, "policy: floor denies").unwrap_err();
         assert_eq!(err.message(), "policy: floor denies");
+    }
+
+    #[test]
+    fn held_response_without_receipt_id_is_refused() {
+        for status in [200, 202] {
+            for payload in [
+                r#"{"status":"Held","approval_ticket_id":"apr-1"}"#,
+                r#"{"status":"Held","receipt_id":null,"approval_ticket_id":"apr-1"}"#,
+            ] {
+                assert!(
+                    interpret_http_response(status, payload).is_err(),
+                    "status {status} with {payload} must be refused"
+                );
+            }
+            let valid = r#"{"status":"Held","receipt_id":"rcpt-1","approval_ticket_id":"apr-1"}"#;
+            let parsed = interpret_http_response(status, valid).unwrap();
+            assert_eq!(parsed.status(), ResponseStatus::Held);
+            assert_eq!(parsed.receipt_id(), Some("rcpt-1"));
+            assert_eq!(parsed.approval_ticket_id(), Some("apr-1"));
+        }
     }
 }

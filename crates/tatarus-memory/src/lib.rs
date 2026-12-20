@@ -513,7 +513,6 @@ mod tests {
             (ERASURE, "lock_partition"),
             (ERASURE, "set_legal_hold"),
             (ERASURE, "put"),
-            (PROMOTION, "promote"),
         ] {
             let replacement = function_definition(migration, name).replacen(
                 "CREATE FUNCTION",
@@ -525,6 +524,28 @@ mod tests {
                 "the derived.sql upgrade section must re-create {name} exactly as the base migration"
             );
         }
+        // Once derived.sql creates tatarus_memory.derived, legacy promote must
+        // keep every guard from promotion.sql verbatim and additionally refuse
+        // derived sources so callers cannot strip derived lineage.
+        let promote_base = function_definition(PROMOTION, "promote").replacen(
+            "CREATE FUNCTION",
+            "CREATE OR REPLACE FUNCTION",
+            1,
+        );
+        let derived_guard = "             AND promoted_from_entry IS NULL) OR\n       EXISTS (SELECT FROM tatarus_memory.derived AS d\n           WHERE d.partition_address = p_source_partition\n             AND d.address = p_source) OR\n";
+        assert!(
+            promote_base.contains("             AND promoted_from_entry IS NULL) OR\n"),
+            "promotion.sql promote guard anchor changed"
+        );
+        let promote_hardened = promote_base.replacen(
+            "             AND promoted_from_entry IS NULL) OR\n",
+            derived_guard,
+            1,
+        );
+        assert!(
+            section.contains(&promote_hardened),
+            "the derived.sql upgrade section must re-create promote from promotion.sql plus the derived-source refusal"
+        );
         for revoke in [
             "REVOKE ALL ON FUNCTION tatarus_memory.lock_subject(text, text) FROM PUBLIC;",
             "REVOKE ALL ON FUNCTION tatarus_memory.lock_partition(bytea) FROM PUBLIC;",

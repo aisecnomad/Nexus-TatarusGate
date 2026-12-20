@@ -27,17 +27,19 @@
             "reason": {
               "type": "string",
               "description": "Why the switch was tripped.",
+              "minLength": 1,
               "maxLength": 1024
             },
             "tripped_at": {
               "type": "integer",
               "description": "When the switch was tripped, in milliseconds since the Unix epoch.",
               "minimum": 0,
-              "maximum": 9223372036854775807
+              "maximum": 9007199254740991
             },
             "tripped_by": {
               "type": "string",
               "description": "Operator identifier.",
+              "minLength": 1,
               "maxLength": 256
             }
           }
@@ -61,7 +63,7 @@
       "type": "integer",
       "description": "Strictly increasing sequence number for replay protection.",
       "minimum": 0,
-      "maximum": 18446744073709551615
+      "maximum": 9007199254740991
     },
     "nonce": {
       "type": "array",
@@ -74,12 +76,14 @@
       "type": "integer",
       "description": "When the signal was created, in milliseconds since the Unix epoch.",
       "minimum": 0,
-      "maximum": 9223372036854775807
+      "maximum": 9007199254740991
     },
     "signature": {
       "type": "array",
       "description": "Signature over the canonical payload. serde writes a byte vector as an array of integers, not as base64.",
-      "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+      "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+      "minItems": 1,
+      "maxItems": 512
     }
   }
 }

@@ -56,7 +56,7 @@ pub const MAX_RESPONSE_HEADER_BYTES: usize = 32 * 1024;
 pub const MAX_HTTP2_HEADER_LIST_BYTES: u32 = 16 * 1024;
 /// The most headers a response may carry in HTTP/1.1. `hyper`'s default
 /// today, set here for the same reason.
-const MAX_RESPONSE_HEADERS: usize = 100;
+pub(crate) const MAX_RESPONSE_HEADERS: usize = 100;
 
 /// The most idle HTTP/1.1 connections kept for one destination.
 const MAX_IDLE_PER_DESTINATION: usize = 8;
@@ -397,16 +397,21 @@ struct Link {
     presented: Sha256Digest,
     /// The trust bundle the server's certificate was verified against.
     trust: Sha256Digest,
+    /// Earliest unexpired trust-anchor `notAfter` observed before the handshake.
+    /// When this passes, the pooled connection is retired so the next request
+    /// re-verifies the server's chain against anchors still valid at `now` (`N3`).
+    anchor_not_after: Option<UnixMillis>,
     signals: Arc<Signals>,
 }
 
 impl Link {
     /// Whether the connection may carry another request.
     ///
-    /// A connection is retired when the server's certificate has expired,
-    /// when this client's own certificate has been replaced (a token bound to
-    /// the new certificate must travel on a connection that presented it),
-    /// and when the trust bundle has changed since the server was verified.
+    /// A connection is retired when the server's certificate or any unexpired
+    /// trust anchor in its verification bundle has expired, when this client's
+    /// own certificate has been replaced (a token bound to the new certificate
+    /// must travel on a connection that presented it), and when the trust
+    /// bundle has changed since the server was verified.
     ///
     /// The last rule is what makes removing an authority from the bundle
     /// take effect. The server was judged against the bundle of the moment;
@@ -417,25 +422,29 @@ impl Link {
     /// enough that one reconnect per pooled connection is the cheaper rule.
     fn usable(&self, now: UnixMillis, presenting: &Generation) -> bool {
         !self.server.is_expired_at(now)
+            && self.anchor_not_after.is_some_and(|ends| now <= ends)
             && self.presented == presenting.certificate
             && self.trust == presenting.trust
     }
 }
 
-/// What this client is presenting and trusting at one moment: the two things
-/// that, when they change, retire the connections made under the old values.
+/// What this client is presenting and trusting at one moment: the values
+/// that, when they change or expire, retire the connections made under them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Generation {
     certificate: Sha256Digest,
     trust: Sha256Digest,
+    anchor_not_after: Option<UnixMillis>,
 }
 
 impl Generation {
     fn of(source: &IdentitySource) -> Self {
+        let now = source.clock().now();
         let identity = source.current();
         Self {
             certificate: *identity.certificate_thumbprint(),
             trust: *identity.trust_bundle_digest(),
+            anchor_not_after: identity.next_anchor_not_after(now),
         }
     }
 }
@@ -859,6 +868,7 @@ impl Client {
         let Generation {
             certificate: presented,
             trust,
+            anchor_not_after,
         } = Generation::of(source);
         let address = &destination.address;
         let setup = async {
@@ -882,6 +892,7 @@ impl Client {
                 server: Arc::new(server),
                 presented,
                 trust,
+                anchor_not_after,
                 signals,
             };
             let sender = match protocol {
@@ -1270,14 +1281,27 @@ mod tests {
             server: server_peer.clone(),
             presented: Sha256Digest::from_bytes([0xAA; 32]),
             trust: gen1.trust,
+            anchor_not_after: gen1.anchor_not_after,
             signals: Arc::new(Signals::default()),
         };
         let fresh_link = Link {
+            server: server_peer.clone(),
+            presented: gen1.certificate,
+            trust: gen1.trust,
+            anchor_not_after: gen1.anchor_not_after,
+            signals: Arc::new(Signals::default()),
+        };
+        let anchor_expired_link = Link {
             server: server_peer,
             presented: gen1.certificate,
             trust: gen1.trust,
+            anchor_not_after: Some(UnixMillis(now.0 - 1)),
             signals: Arc::new(Signals::default()),
         };
+        assert!(
+            !anchor_expired_link.usable(now, &gen1),
+            "link whose trust anchor has expired must not be reused even when server leaf is still valid"
+        );
 
         // 1. Stale generation link is refused by both put_http1 and put_http2.
         let (c1, _s1) = tokio::io::duplex(1024);

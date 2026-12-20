@@ -3,7 +3,7 @@
 
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -205,6 +205,48 @@ fn ensure_canonical_destination(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn open_real_dir(path: &Path) -> Result<File> {
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("open directory {}", path.display()))?;
+    Ok(File::from(fd))
+}
+
+fn fchmod_owned_dir(path: &Path, mode: u32) -> Result<()> {
+    let dir = open_real_dir(path)?;
+    let meta = dir
+        .metadata()
+        .with_context(|| format!("inspect directory {}", path.display()))?;
+    ensure!(
+        meta.is_dir(),
+        "{} exists and is not a real directory",
+        path.display()
+    );
+    let euid = rustix::process::geteuid().as_raw();
+    ensure!(
+        meta.uid() == euid,
+        "directory {} is owned by uid {}, expected {}",
+        path.display(),
+        meta.uid(),
+        euid
+    );
+    rustix::fs::fchmod(&dir, Mode::from_raw_mode(mode))
+        .with_context(|| format!("fchmod {:04o} {}", mode, path.display()))?;
+    let verified = dir
+        .metadata()
+        .with_context(|| format!("verify directory {}", path.display()))?;
+    ensure!(
+        verified.is_dir() && (verified.mode() & 0o777) == mode,
+        "directory {} did not retain mode {:04o}",
+        path.display(),
+        mode
+    );
+    Ok(())
+}
+
 fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
     ensure_canonical_destination(path)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -226,19 +268,7 @@ fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
         }
         Err(err) => return Err(err).with_context(|| format!("inspect {}", path.display())),
     }
-    fs::set_permissions(path, Permissions::from_mode(mode))
-        .with_context(|| format!("chmod {:04o} {}", mode, path.display()))?;
-    let verified = fs::symlink_metadata(path)
-        .with_context(|| format!("verify directory {}", path.display()))?;
-    ensure!(
-        !verified.file_type().is_symlink()
-            && verified.is_dir()
-            && (verified.permissions().mode() & 0o777) == mode,
-        "directory {} did not retain mode {:04o}",
-        path.display(),
-        mode
-    );
-    Ok(())
+    fchmod_owned_dir(path, mode)
 }
 
 fn random_stage_suffix() -> Result<String> {
@@ -263,8 +293,7 @@ fn create_private_dir(path: &Path) -> Result<()> {
         .mode(0o700)
         .create(path)
         .with_context(|| format!("create staging directory {}", path.display()))?;
-    fs::set_permissions(path, Permissions::from_mode(0o700))
-        .inspect_err(|_| discard_staging_dir(path))?;
+    fchmod_owned_dir(path, 0o700).inspect_err(|_| discard_staging_dir(path))?;
     Ok(())
 }
 
@@ -629,8 +658,7 @@ fn remember_marker(marker: &Path, parent: &Path) -> Result<()> {
 }
 
 fn sync_dir(path: &Path) -> Result<()> {
-    File::open(path)
-        .with_context(|| format!("open directory {}", path.display()))?
+    open_real_dir(path)?
         .sync_all()
         .with_context(|| format!("sync directory {}", path.display()))
 }

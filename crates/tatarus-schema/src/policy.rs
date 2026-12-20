@@ -492,6 +492,7 @@ impl<'n> Derive<'n> {
     /// additional fields outside `T`.
     fn nullable_branch(&self, rules: &Rules) -> Option<NodeId> {
         if !rules.properties.is_empty()
+            || !rules.required.is_empty()
             || !rules.all_of.is_empty()
             || !rules.one_of.is_empty()
             || rules.reference.is_some()
@@ -522,10 +523,11 @@ impl<'n> Derive<'n> {
 }
 
 /// Whether a subschema declares property names next to its `$ref`, through
-/// `properties` or a composition branch. Such a subschema accepts members
-/// that the target alone does not list, so it is not read as the target.
+/// `properties`, `required`, or a composition branch. Such a subschema accepts
+/// members that the target alone does not list, so it is not read as the target.
 fn declares_beside_reference(rules: &Rules) -> bool {
     !rules.properties.is_empty()
+        || !rules.required.is_empty()
         || !rules.all_of.is_empty()
         || !rules.any_of.is_empty()
         || !rules.one_of.is_empty()

@@ -39,14 +39,16 @@ REVOKE ALL ON FUNCTION tatarus_memory.valid_lineage_addresses(bytea[], bytea[]) 
 -- runs its own code inside a definer function, as the function's owner.
 -- List pg_temp last on the functions of the earlier migrations too.
 --
--- The functions of the earlier migrations are re-created here with exactly
--- the bodies of erasure.sql and promotion.sql, not only re-pathed. A database
--- that applied those files before their input guards landed keeps the old
--- bodies otherwise: an unframed subject lock on which ('a:b', 'c') and
--- ('a', 'b:c') collide, a partition lock and a writer without the 32-byte
--- guards, and a promotion that accepts an empty destination key. Replacing a
--- function keeps its owner and grants. Subject lock keys change, so apply
--- this section with memory writers, erasers and the hold service drained.
+-- The functions of the earlier migrations are re-created here with the
+-- hardened bodies of erasure.sql and promotion.sql (with promote additionally
+-- refusing derived sources now that tatarus_memory.derived exists), not only
+-- re-pathed. A database that applied those files before their input guards
+-- landed keeps the old bodies otherwise: an unframed subject lock on which
+-- ('a:b', 'c') and ('a', 'b:c') collide, a partition lock and a writer without
+-- the 32-byte guards, and a promotion that accepts an empty destination key or
+-- strips a derived source's lineage. Replacing a function keeps its owner and
+-- grants. Subject lock keys change, so apply this section with memory writers,
+-- erasers and the hold service drained.
 CREATE OR REPLACE FUNCTION tatarus_memory.lock_subject(p_tenant text, p_subject text) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
@@ -130,6 +132,9 @@ BEGIN
            WHERE address = p_source AND partition_address = p_source_partition
              AND key_id = p_source_key AND ciphertext = p_source_ciphertext
              AND promoted_from_entry IS NULL) OR
+       EXISTS (SELECT FROM tatarus_memory.derived AS d
+           WHERE d.partition_address = p_source_partition
+             AND d.address = p_source) OR
        EXISTS (SELECT FROM tatarus_memory.tombstone AS t
            WHERE ((t.partition_address = p_source_partition
                    AND t.entry_address IN (p_source, '\x'::bytea))
@@ -182,9 +187,9 @@ END $upgrade$;
 
 -- Like put, plus lineage: locks every involved partition in sorted order
 -- (the same locks erasure preparation takes per target partition), refuses
--- when the entry or any origin is tombstoned, and commits the entry and
--- its lineage rows in one transaction. Returns 1 written, 0 already
--- present, -1 refused.
+-- when the entry or any origin is tombstoned or when an origin's transitive
+-- derived/promoted lineage is omitted, and commits the entry and its lineage
+-- rows in one transaction. Returns 1 written, 0 already present, -1 refused.
 CREATE OR REPLACE FUNCTION tatarus_memory.put_with_lineage(
     p_address bytea, p_partition bytea, p_key_id text, p_ciphertext bytea,
     p_origin_partitions bytea[], p_origin_entries bytea[]
@@ -211,12 +216,30 @@ BEGIN
     -- One EXISTS for the entry and one for its origins. A single EXISTS over
     -- tombstone with the origin test OR-ed in has no index condition and
     -- reads every tombstone of the store on each write.
+    -- Also refuse transitive lineage stripping: every existing derived or
+    -- promoted origin of any referenced origin must be included explicitly so
+    -- single-hop erasure and read-time checks remain complete.
     IF EXISTS (SELECT FROM tatarus_memory.tombstone AS t
         WHERE t.partition_address = p_partition AND t.entry_address IN (p_address, '\x'::bytea))
        OR EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
            JOIN tatarus_memory.tombstone AS t
              ON t.partition_address = origin.partition_address
-            AND t.entry_address IN (origin.entry_address, '\x'::bytea)) THEN
+            AND t.entry_address IN (origin.entry_address, '\x'::bytea))
+       OR EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
+           JOIN tatarus_memory.derived AS d
+             ON d.partition_address = origin.partition_address
+            AND d.address = origin.entry_address
+           WHERE NOT EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS present(partition_address, entry_address)
+               WHERE present.partition_address = d.origin_partition
+                 AND present.entry_address = d.origin_address))
+       OR EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS origin(partition_address, entry_address)
+           JOIN tatarus_memory.entry AS e
+             ON e.partition_address = origin.partition_address
+            AND e.address = origin.entry_address
+           WHERE e.promoted_from_partition IS NOT NULL
+             AND NOT EXISTS (SELECT FROM unnest(p_origin_partitions, p_origin_entries) AS present(partition_address, entry_address)
+                 WHERE present.partition_address = e.promoted_from_partition
+                   AND present.entry_address = e.promoted_from_entry)) THEN
         RETURN -1;
     END IF;
     INSERT INTO tatarus_memory.entry (address, partition_address, key_id, ciphertext)

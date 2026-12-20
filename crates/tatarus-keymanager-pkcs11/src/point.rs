@@ -51,22 +51,12 @@ fn der_length(bytes: &[u8]) -> Result<(usize, &[u8]), PointError> {
     let Some((&first, rest)) = bytes.split_first() else {
         return Err(PointError::Unreadable);
     };
+    // A 65-byte uncompressed P-256 point always uses canonical short-form DER
+    // length (0x41); reject non-minimal long-form BER encodings (0x81 0x41, ...).
     if first < 0x80 {
         return Ok((usize::from(first), rest));
     }
-    let count = usize::from(first & 0x7f);
-    if count == 0 || count > 2 || rest.len() < count {
-        return Err(PointError::Unreadable);
-    }
-    let mut len = 0usize;
-    for byte in rest.iter().take(count) {
-        len = len
-            .checked_mul(256)
-            .and_then(|n| n.checked_add(usize::from(*byte)))
-            .ok_or(PointError::Unreadable)?;
-    }
-    let payload = rest.get(count..).ok_or(PointError::Unreadable)?;
-    Ok((len, payload))
+    Err(PointError::Unreadable)
 }
 
 #[cfg(test)]

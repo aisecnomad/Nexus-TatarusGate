@@ -877,14 +877,14 @@ func (r *ControlPlaneReconciler) StartCanary() error {
 // and recording RolledBackAt from the reconciler clock (clamped to never move before
 // prior PublishedAt/RolledBackAt on wall-clock step-back).
 func (r *ControlPlaneReconciler) AbortPolicyRollout(reason string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	now := r.currentTime()
-	r.mu.RLock()
 	floor := r.rollout.latestTransition()
-	r.mu.RUnlock()
 	if !floor.IsZero() && now.Before(floor) {
 		now = floor
 	}
-	return r.AbortPolicyRolloutAt(reason, now)
+	return r.abortPolicyRolloutLocked(reason, now)
 }
 
 // latestTransition returns the most recent recorded rollout transition time
@@ -921,7 +921,11 @@ func (r *ControlPlaneReconciler) AbortPolicyRolloutAt(reason string, now time.Ti
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.rollout.precedesLatestTransition(now) {
+	return r.abortPolicyRolloutLocked(reason, now)
+}
+
+func (r *ControlPlaneReconciler) abortPolicyRolloutLocked(reason string, now time.Time) error {
+	if now.IsZero() || r.rollout.precedesLatestTransition(now) {
 		return ErrInvalidTransition
 	}
 	switch r.rollout.Stage {
@@ -947,14 +951,14 @@ func (r *ControlPlaneReconciler) AbortPolicyRolloutAt(reason string, now time.Ti
 // from the reconciler clock (clamped to never move before prior transition times),
 // and banning reuse of the rejected candidate version.
 func (r *ControlPlaneReconciler) ObserveCanary(baseline, canary TrafficMetrics) (RolloutStatus, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	now := r.currentTime()
-	r.mu.RLock()
 	floor := r.rollout.latestTransition()
-	r.mu.RUnlock()
 	if !floor.IsZero() && now.Before(floor) {
 		now = floor
 	}
-	return r.ObserveCanaryAt(baseline, canary, now)
+	return r.observeCanaryLocked(baseline, canary, now)
 }
 
 // ObserveCanaryAt evaluates canary telemetry at explicit monotonic timestamp `now`,
@@ -963,7 +967,10 @@ func (r *ControlPlaneReconciler) ObserveCanary(baseline, canary TrafficMetrics) 
 func (r *ControlPlaneReconciler) ObserveCanaryAt(baseline, canary TrafficMetrics, now time.Time) (RolloutStatus, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.observeCanaryLocked(baseline, canary, now)
+}
 
+func (r *ControlPlaneReconciler) observeCanaryLocked(baseline, canary TrafficMetrics, now time.Time) (RolloutStatus, error) {
 	if now.IsZero() || r.rollout.precedesLatestTransition(now) {
 		return r.rollout, ErrInvalidTransition
 	}

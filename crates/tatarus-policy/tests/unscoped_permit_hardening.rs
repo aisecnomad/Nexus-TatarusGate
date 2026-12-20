@@ -108,3 +108,56 @@ fn legitimately_scoped_negations_bounded_ints_and_conditionals_still_load() {
         );
     }
 }
+
+#[test]
+fn reflexive_contains_all_domain_exhaustion_overlapping_rays_and_compound_comparisons_are_refused()
+{
+    for clause in [
+        r#"when { context.scope.containsAll(context.scope) }"#,
+        r#"when { resource.classes.containsAll(resource.classes) }"#,
+        r#"when { principal.namespace != "a" || principal.namespace != "b" }"#,
+        r#"when { !(principal.namespace == "a" && principal.namespace == "b") }"#,
+        r#"when { context.boundary == true || context.boundary == false }"#,
+        r#"when { context.hops_left < 10 || context.hops_left > 5 }"#,
+        r#"when { !(context.hops_left < 5 && context.hops_left > 10) }"#,
+        r#"when { principal.trust_tier == 0 || principal.trust_tier == 1 || principal.trust_tier == 2 || principal.trust_tier == 3 }"#,
+        r#"when { !(principal.trust_tier != 0 && principal.trust_tier != 1 && principal.trust_tier != 2 && principal.trust_tier != 3) }"#,
+        r#"when { context.hops_left + 0 == context.hops_left }"#,
+        r#"when { context.hops_left < context.hops_left + 1 }"#,
+        r#"when { (if context.boundary then context.hops_left else context.hops_left) == context.hops_left }"#,
+    ] {
+        let policy = format!(r#"@id("t") permit (principal, action, resource) {clause};"#);
+        assert!(
+            refused_as_unscoped(&policy),
+            "expected UnscopedPermit for {clause}"
+        );
+    }
+}
+
+#[test]
+fn schema_required_arg_zones_has_check_is_refused_as_unscoped() {
+    let custom_schema = tatarus_policy::PolicySchema::parse(&tatarus_policy::BASE_SCHEMA.replace(
+        "arg_zones: {},",
+        "arg_zones: { required_zone: Long, optional_zone?: Long },",
+    ))
+    .expect("schema parses");
+    let required_policy = r#"@id("t") permit (principal, action, resource) when { context.arg_zones has required_zone };"#;
+    let err = TeamPolicy::load(
+        namespace("finance"),
+        &source(&custom_schema, required_policy, 2),
+    )
+    .expect_err("required arg_zones `has` check must fail as UnscopedPermit");
+    assert!(
+        err.findings()
+            .iter()
+            .any(|f| f.kind == FindingKind::UnscopedPermit),
+        "unexpected findings: {:?}",
+        err.findings()
+    );
+    let optional_policy = r#"@id("t") permit (principal, action, resource) when { context.arg_zones has optional_zone };"#;
+    TeamPolicy::load(
+        namespace("finance"),
+        &source(&custom_schema, optional_policy, 2),
+    )
+    .expect("optional arg_zones `has` check restricts the permit and must load");
+}
