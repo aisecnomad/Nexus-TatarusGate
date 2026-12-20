@@ -101,6 +101,11 @@ class TestWeakeningsAreFindings(unittest.TestCase):
         )
         self.assertTrue(any("bypass_actors" in p for p in problems), problems)
 
+    def test_an_unavailable_bypass_list_is_not_an_empty_list(self):
+        live = live_export()
+        del live["bypass_actors"]
+        self.assertTrue(any("bypass_actors" in p for p in check(live, EXPECTED)))
+
     def test_missing_pull_request_rule_is_a_finding(self):
         live = live_export()
         live["rules"] = [r for r in live["rules"] if r["type"] != "pull_request"]
@@ -300,6 +305,8 @@ class TestCli(unittest.TestCase):
                 sys.executable,
                 str(ROOT / "tools" / "governance" / "verify_review_gate.py"),
                 "--prepare-restore",
+                "--expected", "docs/governance/recommended-ruleset.json",
+                "--repository", live["source"], "--ruleset-id", str(live["id"]),
                 "-",
             ],
             input=json.dumps(live),
@@ -311,6 +318,60 @@ class TestCli(unittest.TestCase):
         restored = json.loads(proc_restore.stdout)
         self.assertNotIn("id", restored)
         self.assertNotIn("current_user_can_bypass", restored)
+
+    def test_restore_verifies_pre_activation_settings_without_relaxing_the_gate(self):
+        import os
+
+        snapshot = live_export()
+        review = snapshot["rules"][PULL_REQUEST]["parameters"]
+        review["required_approving_review_count"] = 0
+        review["require_last_push_approval"] = False
+        self.assertTrue(check(snapshot, EXPECTED))
+        self.assertTrue(check(snapshot, snapshot))
+
+        # Run the whole restore procedure with an offline CLI stand-in.
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp)
+            backup = directory / "snapshot.json"
+            backup.write_text(json.dumps(snapshot), encoding="utf-8")
+            gh = directory / "gh"
+            gh.write_text(
+                '#!/bin/sh\nset -eu\n'
+                'if [ "$#" = 6 ] && [ "$4" = PUT ]; then\n'
+                '  cp "$6" "$TMPDIR/payload"\n'
+                'else\n'
+                '  cat "$TMPDIR/response"\n'
+                'fi\n',
+                encoding="utf-8",
+            )
+            gh.chmod(0o700)
+
+            def restore(response, ruleset_id=snapshot["id"]):
+                (directory / "response").write_text(json.dumps(response), encoding="utf-8")
+                return subprocess.run(
+                    ["bash", "tools/governance/apply-review-gate.sh", "--restore", str(backup)],
+                    cwd=ROOT, capture_output=True, text=True,
+                    env={"PATH": tmp + os.pathsep + os.environ["PATH"], "TMPDIR": tmp,
+                         "RULESET_ID": str(ruleset_id), "REPO": snapshot["source"]},
+                )
+
+            wrong_target = restore(snapshot, ruleset_id=1)
+            self.assertNotEqual(wrong_target.returncode, 0)
+            self.assertIn("mismatch", wrong_target.stderr)
+            self.assertFalse((directory / "payload").exists())
+
+            response = json.loads(json.dumps(snapshot))
+            response["updated_at"] = "2026-12-20T11:30:00Z"
+            response["rules"].reverse()
+            ok = restore(response)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            payload = json.loads((directory / "payload").read_text(encoding="utf-8"))
+            self.assertEqual(payload["rules"], snapshot["rules"])
+            self.assertNotIn("id", payload)
+
+            unchanged = restore(live_export())
+            self.assertNotEqual(unchanged.returncode, 0)
+            self.assertIn("restore verification failed", unchanged.stderr)
 
     def test_parity_checks_name_target_duplicates_create_gate_and_types(self):
         from verify_review_gate import patch_live_ruleset

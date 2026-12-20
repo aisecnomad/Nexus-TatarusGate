@@ -9,8 +9,8 @@
 # until at least two direct collaborators can push.
 #
 # Everything is fail-closed and recoverable: the current ruleset is exported
-# to a snapshot file before any change, every write is verified against the
-# committed baseline afterwards, and --restore puts the snapshot back.
+# to a snapshot file before applying the gate. Apply verifies the committed
+# baseline. Restore verifies the settings in the submitted snapshot.
 #
 # Usage:
 #   tools/governance/apply-review-gate.sh            # apply and verify
@@ -44,10 +44,10 @@ if [[ "$mode" == "restore" ]]; then
   [[ -f "$snapshot" ]] || { echo "snapshot not found: $snapshot" >&2; exit 2; }
   restore_payload="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-restore.XXXXXXXX")"
   trap 'rm -f "$restore_payload"' EXIT
-  python3 -I "$here/verify_review_gate.py" --prepare-restore "$snapshot" > "$restore_payload"
+  python3 -I "$here/verify_review_gate.py" --prepare-restore --expected "$EXPECTED" \
+    --repository "$REPO" --ruleset-id "$RULESET_ID" "$snapshot" > "$restore_payload"
   api -X PUT --input "$restore_payload" >/dev/null
-  echo "restored the ruleset from $snapshot; verifying against the snapshot itself"
-  api | python3 -I "$here/verify_review_gate.py" --expected "$snapshot" -
+  api | python3 -I "$here/verify_review_gate.py" --verify-restore "$restore_payload" -
   exit 0
 fi
 

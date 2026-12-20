@@ -19,6 +19,8 @@ GitHub applies it, and no workflow can change it.
   baseline ([recommended-ruleset.json](../../docs/governance/recommended-ruleset.json))
   and report every control that is weaker; a stricter live setting is
   compliant. `--prepare-apply` writes the live export with only the two
-  review settings raised, and `--prepare-restore` strips an export to the
-  fields a write accepts. Exercised by
+  review settings raised. `--prepare-restore` checks the snapshot against
+  `--repository`, `--ruleset-id` and the other baseline protections before
+  stripping read-only fields. `--verify-restore` compares a fresh export
+  with the submitted settings. Exercised by
   [tools/ci/tests/test_review_gate.py](../ci/tests/test_review_gate.py) on every Verified CI run.

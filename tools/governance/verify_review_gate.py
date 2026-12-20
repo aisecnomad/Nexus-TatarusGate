@@ -126,11 +126,8 @@ def check(live: dict, expected: dict) -> list[str]:
             problems.append(
                 "%s: expected %r, live is %r" % (field, expected.get(field), live.get(field))
             )
-    live_bypass = live.get("bypass_actors") or []
-    if live_bypass:
-        problems.append(
-            "bypass_actors: expected none, live has %d" % len(live_bypass)
-        )
+    if live.get("bypass_actors") != []:
+        problems.append("bypass_actors: expected an explicit empty list")
     live_conditions = (live.get("conditions") or {}).get("ref_name") or {}
     expected_conditions = (expected.get("conditions") or {}).get("ref_name") or {}
     for key in ("include", "exclude"):
@@ -255,6 +252,22 @@ def sanitize_for_put(ruleset: dict) -> dict:
     return cleaned
 
 
+def restore_settings(ruleset: dict) -> str:
+    """Compare writable settings exactly, ignoring export metadata and rule order.
+
+    A pre-activation snapshot can legitimately require zero approvals. It is
+    never a substitute for the independent-review baseline in check().
+    """
+    settings = sanitize_for_put(ruleset)
+    if set(settings) != set(PUT_FIELDS):
+        raise ValueError("incomplete ruleset export")
+    indexed, duplicates, malformed = _index_rules(settings["rules"])
+    if duplicates or malformed or "pull_request" not in indexed:
+        raise ValueError("invalid rules in restore snapshot")
+    settings["rules"].sort(key=lambda rule: rule["type"])
+    return json.dumps(settings, sort_keys=True, allow_nan=False)
+
+
 def patch_live_ruleset(live: dict, expected: dict) -> dict:
     """Apply only the two deferred review settings onto a sanitized live ruleset.
 
@@ -324,6 +337,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="strip read-only API fields from a ruleset snapshot and print PUT-ready JSON",
     )
+    mode.add_argument(
+        "--verify-restore",
+        type=Path,
+        metavar="PAYLOAD",
+        help="compare the restored settings with the exact submitted payload",
+    )
+    parser.add_argument("--repository", help="repository that owns the snapshot")
+    parser.add_argument("--ruleset-id", type=int, help="ruleset that owns the snapshot")
     parser.add_argument(
         "live",
         type=Path,
@@ -335,8 +356,33 @@ def main(argv: list[str] | None = None) -> int:
     else:
         live = json.loads(args.live.read_text(encoding="utf-8"))
 
+    if args.verify_restore is not None:
+        try:
+            payload = json.loads(args.verify_restore.read_text(encoding="utf-8"))
+            if restore_settings(live) != restore_settings(payload):
+                raise ValueError("live settings differ from submitted snapshot")
+        except ValueError as exc:
+            print(f"restore verification failed: {exc}", file=sys.stderr)
+            return 1
+        print("the restored settings match the submitted snapshot")
+        return 0
+
     if args.prepare_restore:
         try:
+            restore_settings(live)
+            if (
+                live.get("source_type") != "Repository"
+                or live.get("source") != args.repository
+                or live.get("id") != args.ruleset_id
+                or not args.repository
+                or not args.ruleset_id
+            ):
+                raise ValueError("snapshot repository or ruleset ID mismatch")
+            if args.expected is None:
+                parser.error("--prepare-restore requires --expected")
+            # Reapplying the gate to a valid snapshot must meet the baseline.
+            # Keep the snapshot's two original review settings in the PUT.
+            patch_live_ruleset(live, json.loads(args.expected.read_text(encoding="utf-8")))
             sanitized = sanitize_for_put(live)
         except ValueError as exc:
             print(f"invalid restore snapshot: {exc}", file=sys.stderr)

@@ -37,7 +37,7 @@ From a clean checkout of `main`:
 
    ```bash
    gh api repos/aisecnomad/Nexus-TatarusGate/rulesets/28669761 \
-     --jq '{enforcement, bypass_actors, rules: [.rules[].type]}'
+     --jq '{enforcement, bypass_actors, review: [.rules[] | select(.type == "pull_request") | .parameters]}'
    ```
 
 2. **Turn on the gate.** The script exports the current ruleset to a
@@ -89,11 +89,14 @@ Only as an incident action (the second maintainer's account is lost or
 compromised), restore the pre-change ruleset and then re-do the access review:
 
 ```bash
-tools/governance/apply-review-gate.sh --restore /tmp/tatarusgate-ruleset-backup.XXXXXXXX.json
+tools/governance/apply-review-gate.sh --restore /path/to/saved-snapshot
 ```
 
-The restore sends the snapshot's settings back without the read-only fields
-the API adds to an export, which a write does not accept. Record the rollback
+Check for intervening ruleset changes before restoring. A full restore replaces
+all writable settings. The script checks the repository and ruleset ID, verifies
+the other baseline protections, and strips read-only fields before writing.
+It compares a fresh export with the submitted settings, including the original
+approval count, which may be zero. Record the rollback
 in the coordination ledger with the reason; a silent
 return to zero-approval merging is exactly the state this procedure exists to
 end.
