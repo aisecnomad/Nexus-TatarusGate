@@ -22,6 +22,7 @@ mod signing;
 use serde::{Deserialize, Serialize};
 use tatarus_core::KeyId;
 
+pub use self::low_s::normalize_s_low_p256;
 pub use self::public::PublicKey;
 pub use self::signing::SigningKey;
 

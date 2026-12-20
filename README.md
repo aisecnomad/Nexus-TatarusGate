@@ -140,7 +140,7 @@ PASS  Verified seven signed records and removed the demo environment.
 Requires Unix with Rust `1.100.0` (pinned in [`rust-toolchain.toml`](rust-toolchain.toml); MSRV `1.97.0`), Python 3.12+, and Go `1.26.12+` with `cgo` and a C compiler for the race detector.
 
 ```bash
-# Build and test the locked Rust workspace (70 crates, 11 binaries)
+# Build and test the locked Rust workspace (71 crates, 11 binaries)
 cargo test --workspace --locked
 cargo build --locked -p tatarusctl
 python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl"
@@ -166,7 +166,7 @@ go -C contracts/jcs/go test -count=1 ./...
 
 Every request traverses an **eight-gate lifecycle**: `Authenticate → Verify Token → Admit → Validate → Authorize → Inspect Request → Preview / Approve / Dispatch → Inspect & Record Response`. Failure or evaluation error at any gate denies the call. Post-dispatch checks can withhold a response, never undo a committed backend action.
 
-The workspace currently holds **70 Rust crates** building **11 binaries** (`51` linked into at least one binary: the trusted computing base, which is also the workspace's `default-members`; `19` library-only, each declaring its tier in its own manifest: `18` experimental and `1` test support, and a binary that links one fails CI until the crate is promoted by hand). See [Crate Status](docs/kernel/crate-status.md) and its machine-readable form, [`trusted-computing-base.json`](docs/kernel/trusted-computing-base.json), [Kernel Status](docs/kernel/status.md), [Component Map](docs/traceability/coverage.md), and [Known Limits](docs/kernel/known-limits.md) to distinguish shipped binary paths from library-only code.
+The workspace has **71 Rust crates** and builds **11 binaries**. The 52 crates linked into binaries form the trusted computing base and are the workspace's `default-members`. Each of the 19 library-only crates declares its tier in its own manifest. There are 18 experimental crates and one test support crate. CI rejects any binary that links one until a maintainer explicitly promotes the crate. See [Crate Status](docs/kernel/crate-status.md) and its machine-readable form, [`trusted-computing-base.json`](docs/kernel/trusted-computing-base.json), [Kernel Status](docs/kernel/status.md), [Component Map](docs/traceability/coverage.md), and [Known Limits](docs/kernel/known-limits.md) to distinguish shipped binary paths from library-only code.
 
 ### Control plane layers
 

@@ -125,7 +125,7 @@ The proposed chart repository, CRDs and commands below remain design targets. Se
 |-----------|---------|---------|
 | Kubernetes | `1.28+` | Runtime platform (with verified default-deny CNI) |
 | SPIRE | `1.16+` | Workload identity (SPIFFE SVIDs bound to image digests) |
-| Key manager | FIPS 140-3 Level 3 (AWS KMS, Azure Key Vault Managed HSM, Cloud KMS HSM, or PKCS#11 HSM) | Root key custody |
+| Key manager | PKCS#11 HSM. Cloud KMS adapters are not implemented. | Root key custody |
 | PostgreSQL | `17+` | Registry, delegation records, cumulative limits, audit index |
 | Valkey | `8+` | Separate instances for security state and volatile caches |
 | Cedar CLI | Latest | Local Cedar syntax and type checks |
@@ -151,7 +151,10 @@ helm install tatarusgate tatarusgate/tatarusgate \
   --values values.yaml
 ```
 
-This example shows the proposed `values.yaml` schema for three replicas and HSM-backed keys.
+This example shows the proposed `values.yaml` schema for three replicas. The
+Token Service process accepts a software `key_store` or a `pkcs11` token.
+Cloud KMS providers are not implemented. A software PKCS#11 slot reports
+evaluation custody.
 
 ```yaml
 enforcement:
@@ -163,8 +166,10 @@ engine:
     bundlePath: /etc/tatarusgate/policy/bundle.tar.gz
 
 keyManager:
-  provider: aws-kms        # aws-kms | azure-keyvault | gcp-kms | pkcs11
-  keyArn: arn:aws:kms:us-east-1:123456789012:key/example
+  provider: pkcs11         # software key_store | pkcs11; cloud KMS is not built
+  module: /usr/lib/x86_64-linux-gnu/softhsm/libsofthsm2.so
+  tokenLabel: tatarus
+  pinFile: /etc/tatarusgate/hsm.pin
 
 revocation:
   replicas: 3              # across zones, on reserved capacity
@@ -390,7 +395,7 @@ Use a separate workload identity for each agent. Replace long-lived static API k
 |-------|----------|---------|------------------------------|
 | `enforcement.mode` | `values.yaml` | `gateway` | `gateway`, `sidecar`, or `standalone`; determines whether PEP sits at network boundary |
 | `engine.policy.bundlePath` | `values.yaml` | Required | Path to DSSE-signed Cedar policy bundle (verified on load; older versions rejected) |
-| `keyManager.provider` | `values.yaml` | Required | `aws-kms`, `azure-keyvault`, `gcp-kms`, or `pkcs11`; software evaluation store refuses high-impact routes |
+| `keyManager.provider` | `values.yaml` | Required | `pkcs11` or the software evaluation store; cloud KMS is not built. Evaluation custody refuses high-impact routes |
 | `auth.issuer` | `values.yaml` | Required | OIDC issuer URL for edge user authentication |
 | `spec.inspection.routerMode` (proposed) | `RoutePolicy` CRD | `deep_on_risk` | `deep_on_risk`, `deep_always`, or `fast_only`. Routes with `code_execution` or `financial_transaction` cannot be set to `fast_only` |
 | `spec.inspection.deepPath` (proposed) | `RoutePolicy` CRD | `hold` | `inline` or `hold`. High-impact calls always use `hold`, even on an `inline` route |

@@ -61,6 +61,7 @@
       "tatarus-idp-events",
       "tatarus-idp-session",
       "tatarus-inspection",
+      "tatarus-keymanager-pkcs11",
       "tatarus-mcp",
       "tatarus-net",
       "tatarus-node-state",
@@ -124,6 +125,7 @@
       "tatarus-idp-events",
       "tatarus-idp-session",
       "tatarus-inspection",
+      "tatarus-keymanager-pkcs11",
       "tatarus-mcp",
       "tatarus-net",
       "tatarus-node-state",
@@ -180,6 +182,7 @@
       "tatarus-federation",
       "tatarus-idp-events",
       "tatarus-idp-session",
+      "tatarus-keymanager-pkcs11",
       "tatarus-mcp",
       "tatarus-net",
       "tatarus-policy",
@@ -496,6 +499,15 @@
         "tatarus-engined",
         "tatarus-extproc-server",
         "tatarus-inspectd"
+      ]
+    },
+    "tatarus-keymanager-pkcs11": {
+      "path": "crates/tatarus-keymanager-pkcs11",
+      "tier": "shipped",
+      "linked_by": [
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
       ]
     },
     "tatarus-legal-hold": {
