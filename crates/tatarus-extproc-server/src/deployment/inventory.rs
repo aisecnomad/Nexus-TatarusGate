@@ -180,7 +180,8 @@ mod tests {
     /// calls to, whatever the backend's signed resource path is, and carries
     /// no query, authority or delegated credential.
     #[test]
-    fn the_probe_is_posted_to_the_signed_resource_path() {
+    fn the_probe_is_posted_to_the_signed_resource_path()
+    -> Result<(), tatarus_crypto::random::RandomError> {
         for (resource, path) in [
             ("https://records.internal/mcp", "/mcp"),
             ("https://records.internal/v2/tools", "/v2/tools"),
@@ -192,7 +193,8 @@ mod tests {
         ] {
             let resource = ResourceUri::parse(resource).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(resource.path(), path);
-            let request = list_request("nonce-1", &resource)
+            let id = u128::from_be_bytes(random_array()?).to_string();
+            let request = list_request(&id, &resource)
                 .unwrap_or_else(|| panic!("probe for {resource} was not built"));
             assert_eq!(request.method(), http::Method::POST);
             assert_eq!(request.uri().path(), path);
@@ -208,6 +210,7 @@ mod tests {
                 Some(b"tools/list".as_slice())
             );
         }
+        Ok(())
     }
 
     /// The probe trusts [`ResourceUri`] for one spelling of the path. A
