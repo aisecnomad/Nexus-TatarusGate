@@ -38,6 +38,7 @@ The separate fuzz workflow retains its 60-second PR and 300-second weekly budget
 | `tests/fixtures/contracts/tatarus-canon` digests | `rust-workspace.yml` | `contracts` lane, which checks every `SHA256SUMS` under `tests/fixtures/contracts` with `--strict` |
 | Requirements register is well formed | `rust-workspace.yml` | `traceability` lane |
 | `coverage.py --check` and the tools' unit tests | `rust-workspace.yml` | `traceability` lane |
+| Every test that `docs/kernel/known-limits.md` cites still exists, as a test (`known_limits.py`, run by the tools' unit tests) | `verified-ci.yml` | `traceability` lane |
 | `evidence.py --check` (asks cargo to list each named test) | `rust-workspace.yml` | `rust` lane, after the test build |
 | cargo-deny 0.22.3 from crates.io, `--locked --all-features`, advisories, bans, licences and sources | `supply-chain.yml` | `deny` job; the weekly schedule above keeps the advisory check running on an unchanged lockfile |
 
