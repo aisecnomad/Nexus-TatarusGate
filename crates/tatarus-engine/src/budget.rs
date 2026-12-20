@@ -398,6 +398,11 @@ impl IdentityLedger {
         self.signed_reset = true;
     }
 
+    fn window_elapsed(&self, now: UnixMillis, window_secs: u32) -> bool {
+        let duration = Duration::from_secs(u64::from(window_secs));
+        window_secs != 0 && now >= self.window_start.plus(duration)
+    }
+
     /// Whether the entry holds nothing a later call or event depends on, so
     /// that dropping it changes no decision: no live reservation (even a
     /// zero-unit one, whose settlement must still be recorded), no signed
@@ -415,13 +420,7 @@ impl IdentityLedger {
         if self.settled_units == 0 {
             return true;
         }
-        if window_secs == 0 {
-            return false;
-        }
-        let end = self
-            .window_start
-            .plus(Duration::from_secs(u64::from(window_secs)));
-        now.0 >= end.0
+        self.window_elapsed(now, window_secs)
             && self
                 .consumed
                 .last_key_value()
@@ -709,19 +708,29 @@ impl BudgetLedger {
             .map_or(0, |tree| tree.calls)
     }
 
-    fn roll_elapsed_window(&mut self, key: &BudgetKey, now: UnixMillis, window_secs: u32) {
-        if window_secs == 0 {
-            return;
+    /// Roll each ledger contributing to this identity's cap as we sum it.
+    /// A replaced pod may never reserve again. Its expired spend must stop
+    /// counting even if the bounded sweep has not visited it or a signed
+    /// reset requires retaining the ledger for replay protection.
+    fn roll_and_aggregate_identity(
+        &mut self,
+        key: &BudgetKey,
+        identity_policy: BudgetPolicy,
+        now: UnixMillis,
+    ) -> Option<u64> {
+        let mut sum = 0_u64;
+        for (scope, ledger) in self.identities.range_mut(key.identity_scope()..) {
+            if scope.tenant_id != key.tenant_id || scope.subject != key.subject {
+                break;
+            }
+            let policy = self.overrides.get(scope).unwrap_or(&identity_policy);
+            if ledger.window_elapsed(now, policy.window_secs) {
+                ledger.start_window(now);
+            }
+            let used = ledger.settled_units.checked_add(ledger.reserved_units)?;
+            sum = sum.checked_add(used)?;
         }
-        let Some(start) = self.identities.get(key).map(|ledger| ledger.window_start) else {
-            return;
-        };
-        let end = start.plus(Duration::from_secs(u64::from(window_secs)));
-        if now.0 >= end.0
-            && let Some(ledger) = self.identities.get_mut(key)
-        {
-            ledger.start_window(now);
-        }
+        Some(sum)
     }
 
     /// A reservation handle that is not the next integer. The nonce only
@@ -769,13 +778,6 @@ impl BudgetLedger {
         // time, so neither map grows with identities or trees no longer in use.
         self.sweep_some(now);
 
-        // A window that has ended drops settled spend locally. An authority
-        // reset remains the backstop for a clock that runs backwards.
-        self.roll_elapsed_window(key, now, policy.window_secs);
-        if key.pod.is_some() {
-            self.roll_elapsed_window(&key.identity_scope(), now, identity_policy.window_secs);
-        }
-
         let txn_key = (key.tenant_id.clone(), txn.as_str().to_owned());
         let current_calls = self.txn_calls.get(&txn_key).map_or(0, |tree| tree.calls);
         if current_calls.saturating_add(1) > eff_call_cap {
@@ -784,7 +786,7 @@ impl BudgetLedger {
             });
         }
 
-        let agg_before = self.aggregate_identity_used(&key.tenant_id, &key.subject);
+        let agg_before = self.roll_and_aggregate_identity(key, identity_policy, now);
 
         // A refused reservation must not leave an identity entry behind, so the ledger is
         // only inserted once every check has passed.
@@ -1376,8 +1378,8 @@ mod tests {
     #[test]
     fn a_replaced_pods_spend_stops_counting_toward_its_identity_once_its_window_ends() {
         // NTG-SWARM-028: the identity's cap is shared by its pods. A pod that
-        // settles spend and is then replaced never reserves again, so no roll
-        // of its own window ever expires that spend; only the sweep can.
+        // settles spend and is then replaced never reserves again, so the
+        // replacement must account for the old pod's elapsed window.
         let mut ledger = small_ledger();
         let identity = key("tenant-a", "usr_0000000000000001", None);
         let old_pod = pod_key(1);
@@ -1406,6 +1408,74 @@ mod tests {
         assert!(!ledger.identities.contains_key(&old_pod));
         assert_eq!(ledger.total_used(&identity), 100);
         assert!(ledger.settle(r, 100));
+    }
+
+    #[test]
+    fn identity_cap_expires_all_sibling_windows_even_beyond_the_sweep_limit() {
+        let mut ledger = small_ledger();
+        let permanent = pod_key(99);
+        ledger.set_policy(
+            permanent.clone(),
+            BudgetPolicy {
+                window_secs: 0,
+                ..ledger.default_policy
+            },
+        );
+        let r = ledger
+            .reserve(&permanent, &txn(), 10, OutageShare::CONNECTED, T0)
+            .unwrap();
+        assert!(ledger.settle(r, 10));
+        for n in 0..=SWEEP_PER_RESERVE {
+            let pod = pod_key(u64::try_from(n).unwrap());
+            let r = ledger
+                .reserve(&pod, &txn(), 1, OutageShare::CONNECTED, T0)
+                .unwrap();
+            assert!(ledger.settle(r, 1));
+        }
+
+        // One sweep cannot visit all the expired pods. The pod with no
+        // expiry still consumes ten units of the shared cap.
+        let ended = after(T0, Duration::from_secs(60));
+        let identity = permanent.identity_scope();
+        let r = ledger
+            .reserve(&identity, &tree(2), 90, OutageShare::CONNECTED, ended)
+            .unwrap();
+        assert_eq!(ledger.total_used(&identity), 100);
+        assert_eq!(ledger.total_used(&permanent), 10);
+        assert!(ledger.settle(r, 90));
+    }
+
+    #[test]
+    fn signed_pod_spend_expires_while_replay_protection_and_live_reservations_remain() {
+        let signer =
+            tatarus_crypto::SigningKey::generate(tatarus_crypto::SignatureAlgorithm::Ed25519)
+                .unwrap();
+        let mut ledger = small_ledger();
+        ledger.set_authority_key(signer.public_key().clone());
+        let old = pod_key(1);
+        let reset = sign_window_reset_event(&signer, old.clone(), T0).unwrap();
+        ledger.apply_signed_window_reset(&reset).unwrap();
+        let r = ledger
+            .reserve(&old, &txn(), 90, OutageShare::CONNECTED, T0)
+            .unwrap();
+        assert!(ledger.settle(r, 90));
+        let live = ledger
+            .reserve(&pod_key(3), &txn(), 10, OutageShare::CONNECTED, T0)
+            .unwrap();
+
+        let ended = after(T0, Duration::from_secs(60));
+        let r = ledger
+            .reserve(&pod_key(2), &tree(2), 90, OutageShare::CONNECTED, ended)
+            .unwrap();
+        assert_eq!(ledger.total_used(&old), 0);
+        assert_eq!(ledger.total_used(&old.identity_scope()), 100);
+        assert!(ledger.settle(live, 10));
+        assert!(ledger.settle(r, 90));
+        ledger.sweep(after(ended, Duration::from_secs(60)));
+        assert!(matches!(
+            ledger.apply_signed_window_reset(&reset),
+            Err(BudgetStateError::StaleOrReplayedEvent)
+        ));
     }
 
     #[test]
