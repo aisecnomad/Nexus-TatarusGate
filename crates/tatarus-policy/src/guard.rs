@@ -45,6 +45,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
+use tatarus_core::AutonomyLevel;
 
 use crate::schema::PolicySchema;
 
@@ -1194,13 +1195,16 @@ fn is_always_present_path(path: &[String]) -> bool {
 }
 
 /// Known inclusive `[min, max]` integer bounds enforced by Rust domain types
-/// (`u8` for `hops_left`, `TrustTier` `0..=3`, `AutonomyLevel` `1..=4`).
+/// (`u8` for `hops_left`, `TrustTier` `0..=3`, `AutonomyLevel` `1..=5`).
 fn known_int_bounds(path: &[String]) -> Option<(i64, i64)> {
     match path {
         [root, attr] if root == "context" && attr == "hops_left" => Some((0, 255)),
         [root, attr] if root == "principal" && attr == "trust_tier" => Some((0, 3)),
         [root, attr] if root == "resource" && attr == "server_trust_tier" => Some((0, 3)),
-        [root, attr] if root == "principal" && attr == "autonomy_level" => Some((1, 4)),
+        [root, attr] if root == "principal" && attr == "autonomy_level" => Some((
+            i64::from(AutonomyLevel::LOWEST.as_number()),
+            i64::from(AutonomyLevel::L5.as_number()),
+        )),
         _ => None,
     }
 }

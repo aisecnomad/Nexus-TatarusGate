@@ -484,8 +484,8 @@ fn parse_object_properties(
         return Ok(None);
     }
     // Mirror `tatarus-schema/src/policy.rs::root_rules`: a root `$ref` is
-    // followed only when no non-empty sibling `properties`, `allOf`, `anyOf`
-    // or `oneOf` declares members beside it (an empty `"properties": {}` does
+    // followed only when no non-empty sibling `properties`, `required`, `allOf`,
+    // `anyOf` or `oneOf` declares members beside it (an empty `"properties": {}` does
     // not block it); nested `{"type": "object", "$ref": ...}` is read from its
     // own `properties` only (`follow_ref == false`), like `tatarus-schema`.
     let resolved = if follow_ref
@@ -773,6 +773,8 @@ fn parse_property_type(
     hops: usize,
     property_budget: &mut usize,
 ) -> Result<Option<(CedarAttrType, bool)>, SchemaGenError> {
+    // The runtime compiler counts the property's own schema as the first
+    // node in the same-value chain, even before following any references.
     parse_property_type_inner(
         backend,
         tool,
@@ -780,7 +782,7 @@ fn parse_property_type(
         prop_schema,
         depth,
         hops,
-        0,
+        1,
         property_budget,
     )
 }
@@ -1334,6 +1336,32 @@ mod tests {
     }
 
     #[test]
+    fn nullable_ref_chains_count_schema_nodes_separately_from_ref_hops() {
+        use serde_json::json;
+
+        // 16 references + 15 nullable wrappers + 1 scalar = 32 nodes,
+        // exactly at both limits. One more wrapper changes only the node count.
+        let mut defs = serde_json::Map::new();
+        for n in 1..16 {
+            defs.insert(
+                format!("d{n}"),
+                json!({"anyOf": [{"$ref": format!("#/$defs/d{}", n + 1)}, {"type": "null"}]}),
+            );
+        }
+        defs.insert("d16".into(), json!({"type": "string"}));
+        let schema = json!({
+            "$defs": defs,
+            "required": ["memo"],
+            "properties": {
+                "memo": {"$ref": "#/$defs/d1"},
+                "too_long": {"anyOf": [{"$ref": "#/$defs/d1"}, {"type": "null"}]}
+            }
+        });
+        let args = parse_args(&serde_json::to_vec(&schema).unwrap());
+        assert_eq!(render_record_fields(&args), "{ memo?: String }");
+    }
+
+    #[test]
     fn malformed_empty_siblings_do_not_disappear_behind_a_reference() {
         for raw in [br#"{"properties":[]}"#.as_slice(), br#"{"allOf":{}}"#] {
             let Value::Object(obj) =
@@ -1367,12 +1395,22 @@ mod tests {
         );
         assert!(composed.is_empty());
 
-        // Empty sibling `properties` is ignored: the root `$ref` is followed.
+        let required = parse_args(
+            br##"{
+                "$defs": {"Args": {"type": "object", "properties": {"from_ref": {"type": "string"}}}},
+                "$ref": "#/$defs/Args",
+                "required": ["memo"]
+            }"##,
+        );
+        assert!(required.is_empty());
+
+        // Empty `properties` and `required` let the root `$ref` be followed.
         let followed = parse_args(
             br##"{
                 "$defs": {"Args": {"type": "object", "properties": {"from_ref": {"type": "string"}}}},
                 "$ref": "#/$defs/Args",
-                "properties": {}
+                "properties": {},
+                "required": []
             }"##,
         );
         assert_eq!(render_record_fields(&followed), "{ from_ref?: String }");

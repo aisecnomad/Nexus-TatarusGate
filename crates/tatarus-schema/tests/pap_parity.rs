@@ -19,8 +19,9 @@
     clippy::arithmetic_side_effects
 )]
 
-use tatarus_canon::Limits as CanonLimits;
-use tatarus_schema::{Limits, compile, policy_type, to_cedar_type};
+use serde_json::json;
+use tatarus_canon::{Limits as CanonLimits, from_serde_json};
+use tatarus_schema::{Limits, SchemaError, compile, policy_type, to_cedar_type};
 
 const PARITY_SCHEMA: &[u8] = br##"{
         "$defs": {
@@ -77,4 +78,33 @@ fn the_pap_parity_fixture_projects_the_record_pap_declares() {
             "/union_items",
         ]
     );
+}
+
+#[test]
+fn nullable_ref_chains_count_schema_nodes_separately_from_ref_hops() {
+    // Match the PAP boundary test: 16 references + 15 nullable wrappers + 1 scalar.
+    let mut defs = serde_json::Map::new();
+    for n in 1..16 {
+        defs.insert(
+            format!("d{n}"),
+            json!({"anyOf": [{"$ref": format!("#/$defs/d{}", n + 1)}, {"type": "null"}]}),
+        );
+    }
+    defs.insert("d16".into(), json!({"type": "string"}));
+    let mut schema = json!({
+        "$defs": defs,
+        "required": ["memo"],
+        "properties": {"memo": {"$ref": "#/$defs/d1"}}
+    });
+    let compiled = compile(&from_serde_json(&schema).unwrap(), &Limits::DEFAULT).unwrap();
+    assert_eq!(
+        to_cedar_type(&policy_type(&compiled)),
+        r#"{ "memo"?: String }"#
+    );
+
+    schema["properties"]["too_long"] = json!({"anyOf": [{"$ref": "#/$defs/d1"}, {"type": "null"}]});
+    assert!(matches!(
+        compile(&from_serde_json(&schema).unwrap(), &Limits::DEFAULT),
+        Err(SchemaError::ChainTooDeep { max: 32, .. })
+    ));
 }

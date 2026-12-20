@@ -57,6 +57,7 @@ fn bounded_integer_equality_and_inequality_outside_domain_are_refused() {
         r#"when { principal.trust_tier != 99 }"#,
         r#"when { 99 != principal.trust_tier }"#,
         r#"when { principal.autonomy_level != 0 }"#,
+        r#"when { principal.autonomy_level != 6 }"#,
         r#"when { resource.server_trust_tier != -5 }"#,
         r#"unless { context.hops_left == -1 }"#,
         r#"unless { principal.trust_tier == 99 }"#,
@@ -97,6 +98,7 @@ fn legitimately_scoped_negations_bounded_ints_and_conditionals_still_load() {
         r#"when { context.hops_left != 0 }"#,
         r#"when { principal.trust_tier == 3 }"#,
         r#"when { principal.autonomy_level != 4 }"#,
+        r#"when { principal.autonomy_level != 5 }"#,
         r#"when { if context.boundary then principal.namespace == "ops" else principal.namespace == "eng" }"#,
         r#"when { !context.high_assurance }"#,
         r#"when { principal.namespace == "ops" } unless { context.boundary }"#,
@@ -107,6 +109,18 @@ fn legitimately_scoped_negations_bounded_ints_and_conditionals_still_load() {
             "expected legitimate policy to load: {clause}"
         );
     }
+}
+
+#[test]
+fn autonomy_level_exhaustion_includes_l5() {
+    let first_four = "principal.autonomy_level == 1 || principal.autonomy_level == 2 || \
+                      principal.autonomy_level == 3 || principal.autonomy_level == 4";
+    let all_five = format!("{first_four} || principal.autonomy_level == 5");
+    let permit = |condition: &str| {
+        format!(r#"@id("t") permit (principal, action, resource) when {{ {condition} }};"#)
+    };
+    assert!(loads(&permit(first_four)));
+    assert!(refused_as_unscoped(&permit(&all_five)));
 }
 
 #[test]
