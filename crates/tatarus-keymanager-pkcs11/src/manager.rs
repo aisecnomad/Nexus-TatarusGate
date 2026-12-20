@@ -154,6 +154,8 @@ impl MasterHandles {
 
 impl Pkcs11KeyManager {
     /// Opens the token named by `config` and loads the ten TatarusGate keys.
+    /// The read-only session signs a test message with each root to verify
+    /// the public key before caching it. The token may audit these signatures.
     ///
     /// # Errors
     /// Returns [`Pkcs11Error`] when the module, PIN, token or keys cannot be
@@ -206,8 +208,9 @@ impl Pkcs11KeyManager {
 
     /// Creates any missing TatarusGate keys on the token.
     ///
-    /// Existing keys are left untouched. A key that is already present and
-    /// extractable or half-provisioned is refused rather than replaced.
+    /// Existing keys are preserved. Each existing root pair signs a test
+    /// message to verify the pairing. An extractable key or incomplete pair
+    /// stops provisioning.
     ///
     /// # Errors
     /// Returns [`Pkcs11Error`] when the token cannot be opened or a key

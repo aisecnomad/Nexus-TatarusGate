@@ -16,7 +16,7 @@ reports hardware custody. Read [the known limits](../kernel/known-limits.md#tata
 
 A PKCS#11 configuration names the module, token label, PIN file and access
 policy. Use a regular PIN file with a single link, owned by the service or
-root, with no group or other permissions. The PIN may contain up to 255 bytes
+root, with no group or other permissions. The UTF-8 PIN may contain up to 255 bytes
 plus an optional LF or CRLF line ending. The keys must already
 exist on the token, under the labels `tatarus.root.<class>` and
 `tatarus.master.<name>`, and must have been generated there as private,
@@ -25,6 +25,17 @@ not report as `CKA_LOCAL`, `CKA_NEVER_EXTRACTABLE`, `CKA_ALWAYS_SENSITIVE` and
 `CKA_PRIVATE`. So a key imported from software, or one that was ever
 extractable, cannot be used even if it is locked down now. `tatarus-tokend`
 does not create them.
+
+Provision all six P-256 root key pairs and four derivation masters as
+persistent token objects. Each pair must share a label. Each master must
+be a generic secret of at least 32 bytes. The private roots and masters
+must support signing. On every open, the adapter checks the key attributes,
+signs one fixed test message per root and verifies it with the corresponding
+public key. It caches the verified public keys for that session. Reopen the
+manager after rotating keys. Repeating `Pkcs11KeyManager::provision`
+preserves valid existing keys and repeats the signing test for each existing
+root pair. If only one half of a pair exists, provisioning stops for
+operator review.
 
 ### Changing the key manager
 
@@ -100,7 +111,7 @@ not start when a check fails. It names the file or the directory that failed.
 | The configuration, trust roots, entry catalog and the two revocation public keys | A regular file owned by the account that runs the process and not writable by group or others |
 | The node key | The same, and not readable by group or others either: mode `0600` or `0400` |
 | The software store directory | Private to that account |
-| The PKCS#11 module | Absolute path. The resolved file and its immediate parent must be owned by root or the service account and deny group and other writes. |
+| The PKCS#11 module | Absolute path. Root or the service account must own the resolved file and each directory up to `/`. All must deny group and other writes. A root-owned sticky directory such as `/tmp` may allow these writes only above the immediate parent. |
 | `state_dir`, the version state file and its lock file | Each owned by that account and not writable by group or others. This protects the unsigned records of the accepted catalog version and revocation head. Whoever can replace it can have an old catalog accepted again. |
 | PEM identity files, when you use them | Owned by that account or by root and not writable by group or others, the private key readable by its owner alone. A link is followed and the file it leads to is checked, so a mounted secret volume works. |
 
@@ -108,8 +119,9 @@ A volume that a platform makes group-writable is refused for `state_dir`, even
 when the group is the process's own: every member of the group could replace
 the state. On Kubernetes, do not set `fsGroup` on that volume. Run an init
 container that sets its owner to the account and its mode to `0700` instead.
-The directories above these files, access control lists and root are not
-checked ([TD13](../kernel/known-limits.md#tatarus-tokend)).
+Only the PKCS#11 module check walks every ancestor directory. Access control
+lists and changes by root remain outside these checks
+([TD13](../kernel/known-limits.md#tatarus-tokend)).
 
 ## Build
 
@@ -218,8 +230,10 @@ The command loads the configuration, the trust roots (against the pinned
 digest), the catalog (signatures, reviewer floor, and the rollback check
 against `state_dir`), the key manager and the node key and chain. It leaves
 the version state unchanged and takes no version lock. With `pkcs11` it loads
-the vendor module and logs in to the token. The module may contact a remote
-device, and a failed login may count toward the token's PIN retry limit. Run it as
+the vendor module, logs in to the token and performs the six root signing
+self-tests described above. These operations can generate audit events even
+in a read-only session. The module may contact a remote device, and a failed
+login may count toward the token's PIN retry limit. Run it as
 the account the process runs as, because the checks on who can change the
 files apply to it too. A failure prints one line that names the file or step
 and exits with a non-zero status. Run it in the deployment's change process
