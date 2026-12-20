@@ -144,7 +144,7 @@ pub fn interpret_http_response(status: u16, body: &str) -> Result<GatewayRespons
         })?;
         let coherent = match (status, resp.status) {
             (200, ResponseStatus::Allowed | ResponseStatus::Denied) => {
-                resp.approval_ticket_id.is_none()
+                resp.receipt_id.is_some() && resp.approval_ticket_id.is_none()
             }
             (200 | 202, ResponseStatus::Held) => resp.approval_ticket_id.is_some(),
             _ => false,
@@ -446,6 +446,10 @@ mod tests {
                 r#"{"status":"Held","receipt_id":"rcpt-1","approval_ticket_id":null}"#,
             ),
             (200, r#"{"status":"Allowed","receipt_id":""}"#),
+            (200, r#"{"status":"Allowed"}"#),
+            (200, r#"{"status":"Allowed","receipt_id":null}"#),
+            (200, r#"{"status":"Denied"}"#),
+            (200, r#"{"status":"Denied","receipt_id":null}"#),
             (200, r#"{"status":"Allowed"} trailing"#),
             (202, r#"{"status":"Allowed","receipt_id":"rcpt-1"}"#),
             (202, r#"{"status":"Denied","receipt_id":"rcpt-2"}"#),

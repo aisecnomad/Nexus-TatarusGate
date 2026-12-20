@@ -256,7 +256,7 @@ func Canonicalize(v any) ([]byte, error) {
 	switch v.(type) {
 	case nil, bool, string, json.Number, float64, float32, int, int64, int32, uint, uint64, uint32, []any, map[string]any:
 		var buf bytes.Buffer
-		if err := writeCanonical(&buf, v, 0, DefaultMaxDepth, make(map[uintptr]bool)); err != nil {
+		if err := writeCanonical(&buf, v, 0, DefaultMaxDepth, make(map[containerKey]bool)); err != nil {
 			return nil, err
 		}
 		return buf.Bytes(), nil
@@ -273,7 +273,7 @@ func Canonicalize(v any) ([]byte, error) {
 			return nil, err
 		}
 		var buf bytes.Buffer
-		if err := writeCanonical(&buf, parsed, 0, DefaultMaxDepth, make(map[uintptr]bool)); err != nil {
+		if err := writeCanonical(&buf, parsed, 0, DefaultMaxDepth, make(map[containerKey]bool)); err != nil {
 			return nil, err
 		}
 		return buf.Bytes(), nil
@@ -292,7 +292,7 @@ func CanonicalizeJSON(raw []byte, opts ParseOptions) ([]byte, error) {
 		maxDepth = DefaultMaxDepth
 	}
 	var buf bytes.Buffer
-	if err := writeCanonical(&buf, v, 0, maxDepth, make(map[uintptr]bool)); err != nil {
+	if err := writeCanonical(&buf, v, 0, maxDepth, make(map[containerKey]bool)); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -304,7 +304,13 @@ func SHA256Digest(data []byte) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-func writeCanonical(buf *bytes.Buffer, v any, depth, maxDepth int, seen map[uintptr]bool) error {
+type containerKey struct {
+	ptr    uintptr
+	length int
+	isMap  bool
+}
+
+func writeCanonical(buf *bytes.Buffer, v any, depth, maxDepth int, seen map[containerKey]bool) error {
 	if depth > maxDepth {
 		return fmt.Errorf("%w: depth > %d", ErrDepthExceeded, maxDepth)
 	}
@@ -355,15 +361,14 @@ func writeCanonical(buf *bytes.Buffer, v any, depth, maxDepth int, seen map[uint
 		if depth+1 > maxDepth {
 			return fmt.Errorf("%w: depth > %d", ErrDepthExceeded, maxDepth)
 		}
-		var ptr uintptr
 		if len(val) > 0 {
-			ptr = reflect.ValueOf(val).Pointer()
-			if ptr != 0 {
-				if seen[ptr] {
+			if ptr := reflect.ValueOf(val).Pointer(); ptr != 0 {
+				key := containerKey{ptr: ptr, length: len(val), isMap: false}
+				if seen[key] {
 					return fmt.Errorf("%w: cyclic slice", ErrDepthExceeded)
 				}
-				seen[ptr] = true
-				defer delete(seen, ptr)
+				seen[key] = true
+				defer delete(seen, key)
 			}
 		}
 		buf.WriteByte('[')
@@ -380,15 +385,14 @@ func writeCanonical(buf *bytes.Buffer, v any, depth, maxDepth int, seen map[uint
 		if depth+1 > maxDepth {
 			return fmt.Errorf("%w: depth > %d", ErrDepthExceeded, maxDepth)
 		}
-		var ptr uintptr
 		if val != nil {
-			ptr = reflect.ValueOf(val).Pointer()
-			if ptr != 0 {
-				if seen[ptr] {
+			if ptr := reflect.ValueOf(val).Pointer(); ptr != 0 {
+				key := containerKey{ptr: ptr, length: len(val), isMap: true}
+				if seen[key] {
 					return fmt.Errorf("%w: cyclic map", ErrDepthExceeded)
 				}
-				seen[ptr] = true
-				defer delete(seen, ptr)
+				seen[key] = true
+				defer delete(seen, key)
 			}
 		}
 		keys := make([]string, 0, len(val))

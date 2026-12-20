@@ -486,10 +486,20 @@ fn parse_object_properties(
     // Mirror `tatarus-schema/src/policy.rs`: explicit sibling `properties` take
     // precedence over `$ref`; only root schemas without combinators follow `$ref`
     // here (nested `{"type": "object", "$ref": ...}` stays opaque like `tatarus-schema`).
-    let has_combinator = schema_obj.contains_key("allOf")
-        || schema_obj.contains_key("anyOf")
-        || schema_obj.contains_key("oneOf");
-    let resolved = if schema_obj.contains_key("properties") {
+    let has_non_empty_array =
+        |key: &str| matches!(schema_obj.get(key), Some(Value::Array(items)) if !items.is_empty());
+    let has_combinator = has_non_empty_array("allOf")
+        || has_non_empty_array("anyOf")
+        || has_non_empty_array("oneOf");
+    let has_non_empty_properties = matches!(
+        schema_obj.get("properties"),
+        Some(Value::Object(props)) if !props.is_empty()
+    );
+    let has_invalid_properties = matches!(
+        schema_obj.get("properties"),
+        Some(val) if !matches!(val, Value::Object(_))
+    );
+    let resolved = if has_non_empty_properties || has_invalid_properties {
         schema_obj
     } else if follow_ref
         && !has_combinator
@@ -1089,5 +1099,28 @@ mod tests {
             "{err:?}"
         );
         assert!(dag_budget <= MAX_SCHEMA_PROPERTIES);
+
+        // 3. Empty `properties: {}` and empty combinators must not block root `$ref` resolution.
+        let empty_combo_json = r##"{"type":"object","$defs":{"Target":{"type":"object","properties":{"id":{"type":"string"}}}},"properties":{},"allOf":[],"anyOf":[],"oneOf":[],"$ref":"#/$defs/Target"}"##;
+        let empty_combo_raw =
+            tatarus_canon::parse(empty_combo_json.as_bytes(), &tatarus_canon::Limits::DEFAULT)
+                .unwrap();
+        let Value::Object(empty_combo_obj) = &empty_combo_raw else {
+            panic!("expected object");
+        };
+        let mut combo_budget = 0usize;
+        let resolved = parse_object_properties(
+            "b",
+            "combo",
+            empty_combo_obj,
+            empty_combo_obj,
+            0,
+            0,
+            true,
+            &mut combo_budget,
+        )
+        .unwrap()
+        .expect("resolved");
+        assert!(resolved.contains_key("id"));
     }
 }
