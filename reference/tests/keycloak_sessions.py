@@ -72,9 +72,15 @@ def session_drill(rig, port, body, sessions, grant, first_txn, issue, introspect
     if status != 200 or not head:
         raise ValueError("user logout stopped the independent service-account tree")
     with evidence.transaction(sessions.path) as db:
-        count, terminal = evidence.verify_snapshot(db, public)
-        if count != 19 or terminal != head:
+        count, terminal = evidence.verify_snapshot(db, public, require_exact_revocations=True)
+        # The two revoked trees each contribute a signed IdP revocation.
+        if count != 21 or terminal != head:
             raise ValueError("post-logout receipt chain or independently observed terminal digest differs")
+        revoked = db.execute(
+            "SELECT json_extract(body,'$.txn') FROM receipt WHERE json_extract(body,'$.reason')='idp_revocation'"
+        ).fetchall()
+        if sorted(row[0] for row in revoked) != sorted(txns):
+            raise ValueError("expected exactly one signed revocation per logged-out tree")
         for txn in txns:
             row = db.execute("SELECT body FROM receipt WHERE json_extract(body,'$.txn')=? ORDER BY seq DESC LIMIT 1",
                              (txn,)).fetchone()

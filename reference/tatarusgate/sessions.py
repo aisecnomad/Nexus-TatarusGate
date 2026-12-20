@@ -141,7 +141,9 @@ class SessionTrees:
         # The network call runs outside the transaction. Recheck the credential generation
         # so an answer for an earlier edge token cannot close or revive a newer session.
         if self._anchor_key is not None and not answer["active"]:
-            with evidence.anchored_transaction(self.path, self._anchor_key) as db:
+            with evidence.anchored_transaction(
+                self.path, self._anchor_key, allow_revoked_change=True
+            ) as db:
                 if not self._live(db, grant):
                     return "idle"
                 now = self.now()

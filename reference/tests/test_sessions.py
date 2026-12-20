@@ -4,6 +4,8 @@ from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
 from tatarusgate import evidence, lab
 from tatarusgate.sessions import EdgeGrant, SessionTrees
 from tests.keycloak_flows import Provider
@@ -88,6 +90,20 @@ class SessionChecks(unittest.TestCase):
         self.assertTrue(registry.mint(other, separate, lambda *_: True))
         with evidence.transaction(self.db) as conn:
             self.assertEqual({row[0] for row in conn.execute("SELECT txn FROM revoked")}, {self.txn, second})
+
+    def test_signed_session_closure_seals_both_revocations_before_the_next_request(self):
+        signer = Ed25519PrivateKey.generate()
+        evidence.sync_anchor(self.db, signer)
+        registry = SessionTrees(self.db, lambda: self.now, anchor_key=signer)
+        second = lab.new_txn()
+        registry.attach(self.grant, second)
+        self.assertEqual(registry.poll(self.grant, lambda _: {"active": False}), "inactive")
+        anchor = self.db.parent / evidence.ANCHOR_FILENAME
+        self.assertEqual(evidence.verify(self.db, signer.public_key(), anchor_path=anchor)[0], 2)
+        with evidence.anchored_transaction(self.db, signer) as db:
+            self.assertEqual({row[0] for row in db.execute("SELECT txn FROM revoked")}, {self.txn, second})
+            head = evidence.append(db, signer, {"reason": "revoked_or_expired", "txn": second})
+        self.assertEqual(evidence.recover_anchor_if_forward(self.db, signer), (3, head))
 
     def test_poll_only_while_an_unrevoked_live_tree_exists(self):
         self.registry.attach(self.grant, self.txn)
