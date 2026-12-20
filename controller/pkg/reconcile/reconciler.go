@@ -879,15 +879,37 @@ func (r *ControlPlaneReconciler) StartCanary() error {
 func (r *ControlPlaneReconciler) AbortPolicyRollout(reason string) error {
 	now := r.currentTime()
 	r.mu.RLock()
-	floor := r.rollout.PublishedAt
-	if r.rollout.RolledBackAt.After(floor) {
-		floor = r.rollout.RolledBackAt
-	}
+	floor := r.rollout.latestTransition()
 	r.mu.RUnlock()
 	if !floor.IsZero() && now.Before(floor) {
 		now = floor
 	}
 	return r.AbortPolicyRolloutAt(reason, now)
+}
+
+// latestTransition returns the most recent recorded rollout transition time
+// (the later of PublishedAt and RolledBackAt), or the zero time when neither is
+// set. Every timestamped rollout transition (abort, automatic canary rollback,
+// publish) uses this as its monotonic floor so the audit timeline can never be
+// written out of order.
+func (s RolloutStatus) latestTransition() time.Time {
+	switch {
+	case s.PublishedAt.IsZero():
+		return s.RolledBackAt
+	case s.RolledBackAt.IsZero():
+		return s.PublishedAt
+	case s.RolledBackAt.After(s.PublishedAt):
+		return s.RolledBackAt
+	default:
+		return s.PublishedAt
+	}
+}
+
+// precedesLatestTransition reports whether now is strictly before the latest
+// recorded transition. Equal timestamps are permitted.
+func (s RolloutStatus) precedesLatestTransition(now time.Time) bool {
+	floor := s.latestTransition()
+	return !floor.IsZero() && now.Before(floor)
 }
 
 // AbortPolicyRolloutAt transitions an in-flight rollout back to RolloutStageRolledBack
@@ -899,8 +921,7 @@ func (r *ControlPlaneReconciler) AbortPolicyRolloutAt(reason string, now time.Ti
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if (!r.rollout.PublishedAt.IsZero() && now.Before(r.rollout.PublishedAt)) ||
-		(!r.rollout.RolledBackAt.IsZero() && now.Before(r.rollout.RolledBackAt)) {
+	if r.rollout.precedesLatestTransition(now) {
 		return ErrInvalidTransition
 	}
 	switch r.rollout.Stage {
@@ -928,10 +949,7 @@ func (r *ControlPlaneReconciler) AbortPolicyRolloutAt(reason string, now time.Ti
 func (r *ControlPlaneReconciler) ObserveCanary(baseline, canary TrafficMetrics) (RolloutStatus, error) {
 	now := r.currentTime()
 	r.mu.RLock()
-	floor := r.rollout.PublishedAt
-	if r.rollout.RolledBackAt.After(floor) {
-		floor = r.rollout.RolledBackAt
-	}
+	floor := r.rollout.latestTransition()
 	r.mu.RUnlock()
 	if !floor.IsZero() && now.Before(floor) {
 		now = floor
@@ -946,9 +964,7 @@ func (r *ControlPlaneReconciler) ObserveCanaryAt(baseline, canary TrafficMetrics
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if now.IsZero() ||
-		(!r.rollout.PublishedAt.IsZero() && now.Before(r.rollout.PublishedAt)) ||
-		(!r.rollout.RolledBackAt.IsZero() && now.Before(r.rollout.RolledBackAt)) {
+	if now.IsZero() || r.rollout.precedesLatestTransition(now) {
 		return r.rollout, ErrInvalidTransition
 	}
 	if r.rollout.Stage != RolloutStageCanaryRunning {
@@ -991,6 +1007,12 @@ func (r *ControlPlaneReconciler) ObserveCanaryAt(baseline, canary TrafficMetrics
 }
 
 // PublishPolicy publishes the candidate bundle ONLY if the canary passed (POL-141).
+//
+// `now` MUST NOT precede the latest recorded transition (PublishedAt or
+// RolledBackAt); an equal timestamp is accepted. Without the RolledBackAt bound a
+// post-rollback publish could carry a time earlier than the rollback it
+// supersedes, and because publishing clears RolledBackAt that inverted ordering
+// would be silently erased from the audit timeline (CA-M9.2).
 func (r *ControlPlaneReconciler) PublishPolicy(now time.Time) (RolloutStatus, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -998,7 +1020,7 @@ func (r *ControlPlaneReconciler) PublishPolicy(now time.Time) (RolloutStatus, er
 	if r.rollout.Stage != RolloutStageCanaryPassed {
 		return r.rollout, ErrCanaryNotPassed
 	}
-	if now.IsZero() || (!r.rollout.PublishedAt.IsZero() && now.Before(r.rollout.PublishedAt)) {
+	if now.IsZero() || r.rollout.precedesLatestTransition(now) {
 		return r.rollout, ErrInvalidTransition
 	}
 	r.rollout.Stage = RolloutStagePublished

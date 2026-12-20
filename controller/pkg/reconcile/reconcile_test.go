@@ -352,7 +352,10 @@ func TestControlPlaneReconciler_RegistryQuorumRollbackAndQuarantine(t *testing.T
 
 func TestControlPlaneReconciler_PolicyCanaryRollbackAndConvergence(t *testing.T) {
 	t0 := time.Date(2026, 12, 6, 2, 0, 0, 0, time.UTC)
-	rec := newUnsignedTestReconciler(60 * time.Second)
+	// Pin the reconciler clock before t0 so the automatic v5 rollback is recorded
+	// before the v6 publish at t0; a publish may never precede RolledBackAt
+	// (CA-M9.2), so a wall clock here would make the test date-dependent.
+	rec := newUnsignedTestReconcilerWithClock(60*time.Second, func() time.Time { return t0.Add(-time.Minute) })
 	thresholds := CanaryThresholds{
 		MinSamples:               100,
 		MaxDenialRateIncreaseBPS: 200,
@@ -1586,6 +1589,234 @@ func TestRollbackConvergenceGraceWindowAndMonotonicClock(t *testing.T) {
 	}
 	if err := rec.AbortPolicyRolloutAt("stale-clock", t1.Add(-time.Second)); !errors.Is(err, ErrInvalidTransition) {
 		t.Fatalf("expected AbortPolicyRolloutAt to reject timestamp before RolledBackAt, got %v", err)
+	}
+}
+
+// rolloutTimelineFixture drives a reconciler through explicit, timestamped
+// transitions so monotonicity tests can position PublishedAt and RolledBackAt
+// precisely. A zero pubAt skips the initial publish; a zero rbAt skips the
+// rollback. The returned reconciler holds the returned candidate in CanaryRunning.
+type rolloutTimelineFixture struct {
+	pubAt time.Time
+	rbAt  time.Time
+}
+
+var monotonicThresholds = CanaryThresholds{MinSamples: 10, MaxDenialRateIncreaseBPS: 50, MaxErrorRateIncreaseBPS: 50}
+
+func (f rolloutTimelineFixture) canaryRunning(t *testing.T) (*ControlPlaneReconciler, uint64) {
+	t.Helper()
+	rec := newUnsignedTestReconciler(60 * time.Second)
+	good := TrafficMetrics{TotalRequests: 100}
+	bad := TrafficMetrics{TotalRequests: 100, Errors: 20}
+	var version uint64
+	begin := func() {
+		t.Helper()
+		version++
+		if err := rec.BeginPolicyRollout(version, monotonicThresholds); err != nil {
+			t.Fatalf("BeginPolicyRollout v%d: %v", version, err)
+		}
+		if err := rec.MarkShadowEvaluated(); err != nil {
+			t.Fatalf("MarkShadowEvaluated v%d: %v", version, err)
+		}
+		if err := rec.StartCanary(); err != nil {
+			t.Fatalf("StartCanary v%d: %v", version, err)
+		}
+	}
+	if !f.pubAt.IsZero() {
+		begin()
+		if _, err := rec.ObserveCanaryAt(good, good, f.pubAt); err != nil {
+			t.Fatalf("ObserveCanaryAt v%d: %v", version, err)
+		}
+		if _, err := rec.PublishPolicy(f.pubAt); err != nil {
+			t.Fatalf("PublishPolicy v%d: %v", version, err)
+		}
+	}
+	if !f.rbAt.IsZero() {
+		begin()
+		st, err := rec.ObserveCanaryAt(good, bad, f.rbAt)
+		if err != nil || st.Stage != RolloutStageRolledBack || !st.RolledBackAt.Equal(f.rbAt) {
+			t.Fatalf("expected v%d rolled back at %v, got %+v err=%v", version, f.rbAt, st, err)
+		}
+	}
+	begin()
+	if !rec.rollout.PublishedAt.Equal(f.pubAt) || !rec.rollout.RolledBackAt.Equal(f.rbAt) {
+		t.Fatalf("fixture timeline mismatch: got published=%v rolledBack=%v, want %v/%v",
+			rec.rollout.PublishedAt, rec.rollout.RolledBackAt, f.pubAt, f.rbAt)
+	}
+	return rec, version
+}
+
+// canaryPassed advances the fixture to CanaryPassed, observing at the latest
+// recorded transition (the earliest admissible instant).
+func (f rolloutTimelineFixture) canaryPassed(t *testing.T) (*ControlPlaneReconciler, uint64) {
+	t.Helper()
+	rec, version := f.canaryRunning(t)
+	observeAt := rec.rollout.latestTransition()
+	if observeAt.IsZero() {
+		observeAt = time.Unix(1700000000, 0).UTC()
+	}
+	good := TrafficMetrics{TotalRequests: 100}
+	if st, err := rec.ObserveCanaryAt(good, good, observeAt); err != nil || st.Stage != RolloutStageCanaryPassed {
+		t.Fatalf("expected v%d CanaryPassed, got %+v err=%v", version, st, err)
+	}
+	return rec, version
+}
+
+// TestPublishPolicyRejectsTimestampBeforeLatestTransition is the CA-M9.2
+// regression: a publish MUST NOT precede either PublishedAt or RolledBackAt,
+// with equal timestamps accepted (matching the existing PublishedAt semantics).
+func TestPublishPolicyRejectsTimestampBeforeLatestTransition(t *testing.T) {
+	t0 := time.Unix(1700000000, 0).UTC()
+	t1 := t0.Add(time.Hour)
+
+	cases := []struct {
+		name      string
+		fixture   rolloutTimelineFixture
+		publishAt time.Time
+		wantErr   error
+	}{
+		{name: "first publish with no prior transitions", publishAt: t0},
+		{name: "zero timestamp rejected", fixture: rolloutTimelineFixture{pubAt: t0}, publishAt: time.Time{}, wantErr: ErrInvalidTransition},
+
+		{name: "published only: before PublishedAt", fixture: rolloutTimelineFixture{pubAt: t0}, publishAt: t0.Add(-time.Nanosecond), wantErr: ErrInvalidTransition},
+		{name: "published only: equal to PublishedAt", fixture: rolloutTimelineFixture{pubAt: t0}, publishAt: t0},
+		{name: "published only: after PublishedAt", fixture: rolloutTimelineFixture{pubAt: t0}, publishAt: t0.Add(time.Second)},
+
+		{name: "rolled back after publish: before PublishedAt", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, publishAt: t0.Add(-time.Second), wantErr: ErrInvalidTransition},
+		{name: "rolled back after publish: equal to PublishedAt but before RolledBackAt", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, publishAt: t0, wantErr: ErrInvalidTransition},
+		{name: "rolled back after publish: between PublishedAt and RolledBackAt", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, publishAt: t0.Add(30 * time.Minute), wantErr: ErrInvalidTransition},
+		{name: "rolled back after publish: one nanosecond before RolledBackAt", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, publishAt: t1.Add(-time.Nanosecond), wantErr: ErrInvalidTransition},
+		{name: "rolled back after publish: equal to RolledBackAt", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, publishAt: t1},
+		{name: "rolled back after publish: after RolledBackAt", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, publishAt: t1.Add(time.Second)},
+
+		{name: "rolled back with no prior publish: before RolledBackAt", fixture: rolloutTimelineFixture{rbAt: t1}, publishAt: t1.Add(-time.Second), wantErr: ErrInvalidTransition},
+		{name: "rolled back with no prior publish: equal to RolledBackAt", fixture: rolloutTimelineFixture{rbAt: t1}, publishAt: t1},
+		{name: "non-UTC timestamp compared by instant", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, publishAt: t1.Add(-time.Second).In(time.FixedZone("UTC+5", 5*3600)), wantErr: ErrInvalidTransition},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, candidate := tc.fixture.canaryPassed(t)
+			before := rec.rollout
+			beforeRevision := rec.revision
+
+			st, err := rec.PublishPolicy(tc.publishAt)
+			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
+				t.Fatalf("PublishPolicy(%v) error = %v, want %v", tc.publishAt, err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				if st != before || rec.rollout != before || rec.revision != beforeRevision {
+					t.Fatalf("rejected publish mutated state: before=%+v after=%+v returned=%+v revision %d->%d",
+						before, rec.rollout, st, beforeRevision, rec.revision)
+				}
+				return
+			}
+			if st.Stage != RolloutStagePublished || st.ActiveVersion != candidate ||
+				!st.PublishedAt.Equal(tc.publishAt) || st.PublishedAt.Location() != time.UTC ||
+				!st.RolledBackAt.IsZero() || rec.revision != beforeRevision+1 {
+				t.Fatalf("unexpected published state %+v (revision %d->%d)", st, beforeRevision, rec.revision)
+			}
+		})
+	}
+}
+
+// TestRolloutTransitionsShareMonotonicFloor pins the same before/equal
+// semantics for every timestamped rollout transition so they cannot drift
+// apart again.
+func TestRolloutTransitionsShareMonotonicFloor(t *testing.T) {
+	t0 := time.Unix(1700000000, 0).UTC()
+	t1 := t0.Add(time.Hour)
+	good := TrafficMetrics{TotalRequests: 100}
+	bad := TrafficMetrics{TotalRequests: 100, Errors: 20}
+
+	transitions := []struct {
+		name string
+		run  func(rec *ControlPlaneReconciler, now time.Time) error
+	}{
+		{name: "AbortPolicyRolloutAt", run: func(rec *ControlPlaneReconciler, now time.Time) error {
+			return rec.AbortPolicyRolloutAt("test", now)
+		}},
+		{name: "ObserveCanaryAt", run: func(rec *ControlPlaneReconciler, now time.Time) error {
+			_, err := rec.ObserveCanaryAt(good, bad, now)
+			return err
+		}},
+	}
+	timelines := []struct {
+		name    string
+		fixture rolloutTimelineFixture
+		floor   time.Time
+	}{
+		{name: "published only", fixture: rolloutTimelineFixture{pubAt: t0}, floor: t0},
+		{name: "rolled back after publish", fixture: rolloutTimelineFixture{pubAt: t0, rbAt: t1}, floor: t1},
+		{name: "rolled back without publish", fixture: rolloutTimelineFixture{rbAt: t1}, floor: t1},
+	}
+	offsets := []struct {
+		name    string
+		delta   time.Duration
+		wantErr error
+	}{
+		{name: "before floor", delta: -time.Nanosecond, wantErr: ErrInvalidTransition},
+		{name: "equal to floor", delta: 0},
+		{name: "after floor", delta: time.Second},
+	}
+	for _, tr := range transitions {
+		for _, tl := range timelines {
+			for _, off := range offsets {
+				t.Run(tr.name+"/"+tl.name+"/"+off.name, func(t *testing.T) {
+					rec, _ := tl.fixture.canaryRunning(t)
+					before := rec.rollout
+					now := tl.floor.Add(off.delta)
+					err := tr.run(rec, now)
+					if !errors.Is(err, off.wantErr) || (off.wantErr == nil && err != nil) {
+						t.Fatalf("%s(%v) error = %v, want %v", tr.name, now, err, off.wantErr)
+					}
+					if off.wantErr != nil {
+						if rec.rollout != before {
+							t.Fatalf("rejected transition mutated state: before=%+v after=%+v", before, rec.rollout)
+						}
+						return
+					}
+					if rec.rollout.Stage != RolloutStageRolledBack || !rec.rollout.RolledBackAt.Equal(now) {
+						t.Fatalf("expected rollback at %v, got %+v", now, rec.rollout)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestRolloutStatusLatestTransition(t *testing.T) {
+	t0 := time.Unix(1700000000, 0).UTC()
+	t1 := t0.Add(time.Hour)
+	cases := []struct {
+		name string
+		st   RolloutStatus
+		want time.Time
+	}{
+		{name: "neither set", st: RolloutStatus{}, want: time.Time{}},
+		{name: "published only", st: RolloutStatus{PublishedAt: t0}, want: t0},
+		{name: "rolled back only", st: RolloutStatus{RolledBackAt: t1}, want: t1},
+		{name: "rolled back later", st: RolloutStatus{PublishedAt: t0, RolledBackAt: t1}, want: t1},
+		{name: "published later", st: RolloutStatus{PublishedAt: t1, RolledBackAt: t0}, want: t1},
+		{name: "equal", st: RolloutStatus{PublishedAt: t0, RolledBackAt: t0}, want: t0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.st.latestTransition(); !got.Equal(tc.want) {
+				t.Fatalf("latestTransition() = %v, want %v", got, tc.want)
+			}
+			if tc.want.IsZero() {
+				if tc.st.precedesLatestTransition(t0) {
+					t.Fatal("no recorded transition must not impose a floor")
+				}
+				return
+			}
+			if !tc.st.precedesLatestTransition(tc.want.Add(-time.Nanosecond)) {
+				t.Fatal("instant before floor must be rejected")
+			}
+			if tc.st.precedesLatestTransition(tc.want) {
+				t.Fatal("instant equal to floor must be accepted")
+			}
+		})
 	}
 }
 
