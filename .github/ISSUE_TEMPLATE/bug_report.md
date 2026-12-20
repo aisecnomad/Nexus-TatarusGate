@@ -12,9 +12,9 @@ assignees: ''
 
 ## Steps to reproduce
 
-1. 
-2. 
-3. 
+1. <!-- Initial state -->
+2. <!-- Action -->
+3. <!-- Result -->
 
 ## Expected behaviour
 
@@ -26,9 +26,9 @@ assignees: ''
 
 ## Environment
 
-- **OS:** 
-- **Rust version:** 
-- **Commit or tag:** 
+- **OS:**
+- **Rust version:**
+- **Commit or tag:**
 - **Component:** <!-- e.g. tatarus-engine, reference gateway, tatarusctl -->
 
 ## Security note

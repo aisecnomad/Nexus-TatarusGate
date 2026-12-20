@@ -10,7 +10,9 @@
     "workload_id": {
       "type": "string",
       "description": "The workload's SPIFFE ID.",
-      "pattern": "^spiffe://[^/]+/.+"
+      "maxLength": 2048,
+      "pattern": "^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$",
+      "not": { "pattern": "^spiffe://[^/]+(/[^/]+)*/[.]{1,2}(/|$)" }
     },
     "tool_pins": {
       "type": "array",

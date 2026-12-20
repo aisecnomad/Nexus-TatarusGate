@@ -11,17 +11,21 @@
       "type": "string",
       "description": "The tool being called.",
       "minLength": 1,
-      "maxLength": 256
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_.-]+$"
     },
     "caller_id": {
       "type": "string",
       "description": "SPIFFE ID of the calling agent.",
-      "pattern": "^spiffe://[^/]+/.+"
+      "maxLength": 2048,
+      "pattern": "^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$",
+      "not": { "pattern": "^spiffe://[^/]+(/[^/]+)*/[.]{1,2}(/|$)" }
     },
     "created_at": {
       "type": "integer",
       "description": "When the request was created, in milliseconds since the Unix epoch.",
-      "minimum": 0
+      "minimum": 0,
+      "maximum": 9223372036854775807
     }
   }
 }

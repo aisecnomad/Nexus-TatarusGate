@@ -33,10 +33,11 @@ bash run.sh /path/to/kind /path/to/agentgateway /path/to/otelcol.tar.gz /path/to
 
 ## What it exercises
 
-- Baseline A2A gateway routing without TatarusGate enforcement.
-- Workload identity via SPIRE in the kind cluster.
-- Trace evidence collection for conformance comparison.
-- Two-version migration (when previous binary is supplied).
+- The gateway forwards an HTTP request to `/fixture` with the required
+  route header and responds with 403 when the header is missing.
+- Network policy blocks a direct client connection to the backend.
+- With the collector, the rehearsal checks the exported trace.
+- With the previous binary, it exercises a rollout and rollback.
 
 ## Key files
 

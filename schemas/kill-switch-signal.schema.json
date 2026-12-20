@@ -32,7 +32,8 @@
             "tripped_at": {
               "type": "integer",
               "description": "When the switch was tripped, in milliseconds since the Unix epoch.",
-              "minimum": 0
+              "minimum": 0,
+              "maximum": 9223372036854775807
             },
             "tripped_by": {
               "type": "string",
@@ -72,7 +73,8 @@
     "issued_at": {
       "type": "integer",
       "description": "When the signal was created, in milliseconds since the Unix epoch.",
-      "minimum": 0
+      "minimum": 0,
+      "maximum": 9223372036854775807
     },
     "signature": {
       "type": "array",
