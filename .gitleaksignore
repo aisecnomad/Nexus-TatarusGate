@@ -1,0 +1,9 @@
+# INS-094 test data from PR #514. The strings passed beside &key are
+# synthetic account and order identifiers. Scope each finding to the
+# original commit, path, rule and line so future changes remain scanned.
+755d94004d55637c5068cbce5054c62efab7066e:crates/tatarus-engine/tests/schema_literal_zones.rs:generic-api-key:72
+755d94004d55637c5068cbce5054c62efab7066e:crates/tatarus-inspection/src/zones.rs:generic-api-key:1049
+755d94004d55637c5068cbce5054c62efab7066e:crates/tatarus-inspection/src/zones.rs:generic-api-key:1053
+755d94004d55637c5068cbce5054c62efab7066e:crates/tatarus-inspection/src/zones.rs:generic-api-key:1068
+755d94004d55637c5068cbce5054c62efab7066e:crates/tatarus-inspection/src/zones.rs:generic-api-key:1073
+755d94004d55637c5068cbce5054c62efab7066e:crates/tatarus-inspection/src/zones.rs:generic-api-key:1074
