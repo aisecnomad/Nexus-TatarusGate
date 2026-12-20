@@ -867,6 +867,41 @@ func TestBindHostAndBackendNamespacesEvictAlreadyAdmittedRoutes(t *testing.T) {
 	}
 }
 
+func TestRolloutClockCanReadSnapshot(t *testing.T) {
+	var rec *ControlPlaneReconciler
+	reads := 0
+	rec = NewControlPlaneReconcilerWithClock(time.Minute, func() time.Time {
+		// This fixture runs on one goroutine. Fail before Snapshot would
+		// deadlock if either caller held the reconciler's write lock.
+		if !rec.mu.TryRLock() {
+			t.Fatal("clock invoked under the reconciler write lock")
+		}
+		rec.mu.RUnlock()
+		_ = rec.Snapshot()
+		reads++
+		return time.Unix(1800000000, 0)
+	})
+	if err := rec.BeginPolicyRollout(1, CanaryThresholds{MinSamples: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.MarkShadowEvaluated(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.StartCanary(); err != nil {
+		t.Fatal(err)
+	}
+	good := TrafficMetrics{TotalRequests: 1}
+	if _, err := rec.ObserveCanary(good, good); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.AbortPolicyRollout("manual_stop"); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 2 {
+		t.Fatalf("clock called %d times, want one per transition", reads)
+	}
+}
+
 func TestObserveCanaryAndAbortUseClockAndCheckpointRestoresRestartContinuity(t *testing.T) {
 	now := time.Unix(1800000000, 0).UTC()
 	rec := NewControlPlaneReconcilerWithClock(30*time.Second, func() time.Time { return now })

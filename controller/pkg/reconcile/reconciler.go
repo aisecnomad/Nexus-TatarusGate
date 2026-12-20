@@ -316,6 +316,8 @@ func NewSignedControlPlaneReconciler(
 	return r, nil
 }
 
+// Read the injected clock before locking because it may call Snapshot.
+// Clamp the sample and apply the transition together under the write lock.
 func (r *ControlPlaneReconciler) currentTime() time.Time {
 	if r.clock != nil {
 		return r.clock()
@@ -877,9 +879,9 @@ func (r *ControlPlaneReconciler) StartCanary() error {
 // and recording RolledBackAt from the reconciler clock (clamped to never move before
 // prior PublishedAt/RolledBackAt on wall-clock step-back).
 func (r *ControlPlaneReconciler) AbortPolicyRollout(reason string) error {
+	now := r.currentTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := r.currentTime()
 	floor := r.rollout.latestTransition()
 	if !floor.IsZero() && now.Before(floor) {
 		now = floor
@@ -951,9 +953,9 @@ func (r *ControlPlaneReconciler) abortPolicyRolloutLocked(reason string, now tim
 // from the reconciler clock (clamped to never move before prior transition times),
 // and banning reuse of the rejected candidate version.
 func (r *ControlPlaneReconciler) ObserveCanary(baseline, canary TrafficMetrics) (RolloutStatus, error) {
+	now := r.currentTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := r.currentTime()
 	floor := r.rollout.latestTransition()
 	if !floor.IsZero() && now.Before(floor) {
 		now = floor
