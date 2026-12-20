@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 import jwt
-from cryptography.hazmat.primitives.serialization import load_pem_public_key
+from cryptography.hazmat.primitives.serialization import load_pem_private_key, load_pem_public_key
 
 from tatarusgate import evidence, lab
 from tatarusgate.identity import ACTOR, SERVICE_SUBJECT
@@ -195,7 +195,8 @@ def run(archive, *, ten_minute_session=False):
         grant = EdgeGrant.verify(user, lambda token: enrolled(provider, token, realm.HUMAN_CLIENT, realm.HUMAN_ID))
         public = load_pem_public_key((rig / "audit.pub").read_bytes())
         db = rig / "node/evidence.db"
-        sessions = SessionTrees(db, time.time)
+        signer = load_pem_private_key((rig / "node/audit.key").read_bytes(), None)
+        sessions = SessionTrees(db, time.time, anchor_key=signer)
         client = rig / "client"
 
         def mint_job(txn):
