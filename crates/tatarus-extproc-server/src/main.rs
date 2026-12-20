@@ -837,7 +837,7 @@ where
                                 spool_recorder.rotate_signer(next_audit)
                             })?;
                             eprintln!(
-                                "tatarus-extproc-server: node audit key reloaded for the \
+                                "tatarus-extproc-server: node audit key rotation queued for the \
                                  receipt spool"
                             );
                         } else {

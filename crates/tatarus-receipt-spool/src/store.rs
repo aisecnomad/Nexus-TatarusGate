@@ -2,7 +2,7 @@
 //! appending and reading frames.
 
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -305,9 +305,6 @@ enum Scanned {
     NoHeader,
 }
 
-/// Reads one segment and replays its entries over `before`, the chain at the
-/// end of the segment before it.
-///
 /// What every open of an existing segment must establish about the file it
 /// got, on the descriptor and not on the path: it is a plain file with no
 /// other name, owned by this process's user, and closed to group and others.
@@ -325,6 +322,11 @@ fn require_private_file(file: &File) -> Result<fs::Metadata, SpoolError> {
     Ok(metadata)
 }
 
+/// Reads one segment and replays its entries over `before`, the chain at the
+/// end of the segment before it. The writer rotates *between batches*, so a
+/// valid segment can exceed the rotation threshold by many frames. Bound
+/// memory by one frame and verify every entry before advancing.
+///
 /// Only the end of the last segment may be cut, and only what a crash can
 /// leave there: a frame that runs past the end of the file, or a frame that
 /// does not open with nothing but zero bytes after it (a file system may show
@@ -348,55 +350,51 @@ fn scan_segment(
     )
     .map(File::from)
     .map_err(|source| io_error("opening a segment")(source.into()))?;
-    let metadata = require_private_file(&file)?;
-    // The writer rotates once active.len >= segment_bytes (<= MAX_SEGMENT_BYTES),
-    // so a legitimate segment never exceeds MAX_SEGMENT_BYTES plus one sealed frame.
-    let frame_overhead =
-        u64::try_from(LENGTH_PREFIX.saturating_add(MAX_SEALED_BYTES)).unwrap_or(u64::MAX);
-    let max_bytes = crate::MAX_SEGMENT_BYTES.saturating_add(frame_overhead);
-    let damaged_at = |offset: u64| SpoolError::Damaged {
+    let total = require_private_file(&file)?.len();
+    let damaged = |offset| SpoolError::Damaged {
         first_index,
         offset,
     };
-    if metadata.len() > max_bytes {
-        return Err(damaged_at(max_bytes));
+    let frame_bytes = u64::try_from(LENGTH_PREFIX + MAX_SEALED_BYTES).map_err(|_| damaged(0))?;
+    // No segment can contain more frames than the key can seal. Cap reads
+    // at the size observed on the descriptor, including after a short read.
+    let max_bytes = crate::MAX_ENTRIES_PER_KEY.saturating_mul(frame_bytes);
+    if total > max_bytes {
+        return Err(damaged(max_bytes));
     }
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(io_error("reading a segment"))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(damaged_at(max_bytes));
-    }
-
-    let damaged = |offset: usize| SpoolError::Damaged {
-        first_index,
-        offset: u64::try_from(offset).unwrap_or(u64::MAX),
-    };
-    let only_zeros_from = |from: usize| {
-        bytes
-            .get(from..)
-            .is_none_or(|rest| rest.iter().all(|b| *b == 0))
-    };
-    let mut offset = 0usize;
+    let mut reader = BufReader::new((&file).take(total));
+    let mut frame = Vec::new();
+    let mut offset = 0u64;
     let mut index = first_index;
     let mut state: Option<(KeyId, ChainState)> = None;
-    while offset < bytes.len() {
-        let rest = bytes.get(offset..).unwrap_or_default();
-        let (frame, frame_end) = match split_frame(rest) {
-            Split::Whole(frame) => {
-                let end = offset
-                    .checked_add(LENGTH_PREFIX)
-                    .and_then(|o| o.checked_add(frame.len()))
-                    .ok_or_else(|| damaged(offset))?;
-                (frame, end)
-            }
+    while offset < total {
+        if index > crate::MAX_ENTRIES_PER_KEY {
+            return Err(damaged(offset));
+        }
+        let frame_end = match read_frame(&mut reader, total.saturating_sub(offset), &mut frame)
+            .map_err(io_error("reading a segment"))?
+        {
+            Split::Whole(len) => offset.checked_add(len).ok_or_else(|| damaged(offset))?,
             Split::Incomplete if is_last => break,
             Split::Incomplete | Split::TooLong => return Err(damaged(offset)),
         };
-        let entry = match open_frame(key, stream, first_index, index, frame) {
+        let entry = match open_frame(key, stream, first_index, index, &frame) {
             Ok(entry) => entry,
-            Err(FrameError::Damaged) if is_last && only_zeros_from(frame_end) => break,
+            Err(FrameError::Damaged) if is_last => {
+                // Never scan an arbitrarily large unauthenticated zero tail.
+                let limit = offset
+                    .saturating_add(crate::MAX_SEGMENT_BYTES)
+                    .saturating_add(frame_bytes);
+                if total > limit {
+                    return Err(damaged(limit));
+                }
+                if only_zeros(&mut reader, total.saturating_sub(frame_end))
+                    .map_err(io_error("checking a segment tail"))?
+                {
+                    break;
+                }
+                return Err(damaged(offset));
+            }
             Err(FrameError::Damaged | FrameError::Encode | FrameError::Seal(_)) => {
                 return Err(damaged(offset));
             }
@@ -419,8 +417,9 @@ fn scan_segment(
         index = index.checked_add(1).ok_or_else(|| damaged(offset))?;
     }
 
-    let total = u64::try_from(bytes.len()).map_err(|_| damaged(0))?;
-    let len = u64::try_from(offset).map_err(|_| damaged(offset))?;
+    if require_private_file(&file)?.len() != total {
+        return Err(damaged(offset));
+    }
     let Some((signer, chain)) = state else {
         return if is_last {
             Ok(Scanned::NoHeader)
@@ -433,40 +432,64 @@ fn scan_segment(
             first_index,
             signer,
             path: path.to_path_buf(),
-            len,
+            len: offset,
             last_index: index.checked_sub(1).ok_or_else(|| damaged(offset))?,
             end_receipts: chain.receipts(),
             end_checkpoints: chain.checkpoints(),
         },
         chain: Box::new(chain),
-        cut: total.saturating_sub(len),
+        cut: total.saturating_sub(offset),
     })
 }
 
 /// How the bytes at the start of a frame read.
-enum Split<'a> {
-    /// The whole frame: its sealed bytes.
-    Whole(&'a [u8]),
+enum Split {
+    /// The full size including the length prefix.
+    Whole(u64),
     /// The length, or the bytes it announces, run past the end.
     Incomplete,
     /// The length is over the limit. The writer never writes one.
     TooLong,
 }
 
-/// Splits the frame at the start of `bytes`.
-fn split_frame(bytes: &[u8]) -> Split<'_> {
-    let Some((prefix, rest)) = bytes.split_at_checked(LENGTH_PREFIX) else {
-        return Split::Incomplete;
-    };
-    let mut length = [0u8; LENGTH_PREFIX];
-    length.copy_from_slice(prefix);
-    let Ok(length) = usize::try_from(u32::from_be_bytes(length)) else {
-        return Split::TooLong;
-    };
-    if length > MAX_SEALED_BYTES {
-        return Split::TooLong;
+/// Only a frame cut short in the original file can be a crash tail. An
+/// unexpected EOF during the scan is an I/O error, never a reason to repair.
+fn read_frame(reader: &mut impl Read, remaining: u64, frame: &mut Vec<u8>) -> io::Result<Split> {
+    if remaining < LENGTH_PREFIX_BYTES {
+        return Ok(Split::Incomplete);
     }
-    rest.get(..length).map_or(Split::Incomplete, Split::Whole)
+    let mut prefix = [0u8; LENGTH_PREFIX];
+    reader.read_exact(&mut prefix)?;
+    let length = u32::from_be_bytes(prefix);
+    let Ok(size) = usize::try_from(length) else {
+        return Ok(Split::TooLong);
+    };
+    if size > MAX_SEALED_BYTES {
+        return Ok(Split::TooLong);
+    }
+    let len = LENGTH_PREFIX_BYTES.saturating_add(u64::from(length));
+    if len > remaining {
+        return Ok(Split::Incomplete);
+    }
+    frame.resize(size, 0);
+    reader.read_exact(frame)?;
+    Ok(Split::Whole(len))
+}
+
+fn only_zeros(reader: &mut impl BufRead, mut remaining: u64) -> io::Result<bool> {
+    while remaining > 0 {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if bytes.iter().any(|byte| *byte != 0) {
+            return Ok(false);
+        }
+        let len = bytes.len();
+        remaining = remaining.saturating_sub(u64::try_from(len).unwrap_or(u64::MAX));
+        reader.consume(len);
+    }
+    Ok(true)
 }
 
 /// The chain a header starts, if the header belongs here.
@@ -567,6 +590,9 @@ pub(crate) fn create_segment(
     first_index: u64,
     chain: &ChainState,
 ) -> Result<(File, Segment), SpoolError> {
+    if first_index > crate::MAX_ENTRIES_PER_KEY {
+        return Err(SpoolError::Key);
+    }
     let header = Entry::Segment(SegmentHeader {
         format: SEGMENT_FORMAT.to_owned(),
         stream: stream.clone(),
@@ -832,6 +858,39 @@ mod tests {
             require_private_file(&file),
             Err(SpoolError::NotPlain)
         ));
+    }
+
+    #[test]
+    fn recovery_distinguishes_a_crash_tail_from_a_short_read_and_bounds_allocation() {
+        use super::{MAX_SEALED_BYTES, Split, only_zeros, read_frame};
+        use std::io::{BufReader, ErrorKind};
+
+        let mut frame = Vec::new();
+        let prefix = 3u32.to_be_bytes();
+        assert!(matches!(
+            read_frame(&mut &prefix[..], 4, &mut frame).unwrap(),
+            Split::Incomplete
+        ));
+        // All seven bytes were present when recovery started. Losing the
+        // payload mid-scan must never grant permission to truncate.
+        assert!(matches!(
+            read_frame(&mut &prefix[..], 7, &mut frame),
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof
+        ));
+        let large = u32::try_from(MAX_SEALED_BYTES + 1).unwrap().to_be_bytes();
+        assert!(matches!(
+            read_frame(&mut &large[..], u64::MAX, &mut frame).unwrap(),
+            Split::TooLong
+        ));
+        assert_eq!(frame.capacity(), 0);
+        assert!(matches!(
+            only_zeros(&mut &[0; 3][..], 4),
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof
+        ));
+        let mut tail = BufReader::with_capacity(2, &[0, 0, 0, 0, 1][..]);
+        assert!(!only_zeros(&mut tail, 5).unwrap());
+        let mut tail = BufReader::with_capacity(2, &[0; 5][..]);
+        assert!(only_zeros(&mut tail, 5).unwrap());
     }
 
     #[test]

@@ -834,6 +834,47 @@ fn a_torn_tail_is_cut_on_the_next_open_and_the_chain_continues() {
     ));
 }
 
+/// A batch can carry the file more than a full frame past its rotation
+/// threshold. Recovery must still read the batch in full and in order.
+#[test]
+fn recovery_accepts_a_batch_that_overshoots_the_threshold_by_many_frames() {
+    let ledger = Ledger::new();
+    let mut node = Node::new(&ledger);
+    ledger.clock.advance(Duration::from_millis(1));
+    let key = ledger.enrol(&node.sa_name, node.stream.pod_uid.clone(), ledger.now());
+    let signer = HeldSigner::new(key);
+    node.audit_key = signer.clone();
+    ledger.set_down(true);
+    let mut config = node.config(1024);
+    config.segment_bytes = tatarus_receipt_spool::MIN_SEGMENT_BYTES;
+    config.batch_receipts = 512;
+    let spool = node.open_with(config.clone(), spool_key(1), Arc::new(NoObserver));
+    // At most one group can enter the signer before release, so one of
+    // the first two groups must contain at least 256 receipts.
+    signer.hold(true);
+    let accepted = record_many(&node, &spool.recorder(), 512);
+    signer.hold(false);
+    assert_eq!(accepted, 512);
+    wait_until("the complete batch to reach disk", || {
+        spool.status().receipts == 512
+    });
+    drop(spool);
+    assert!(node.segments().iter().any(|path| {
+        std::fs::metadata(path).unwrap().len() > config.segment_bytes.saturating_add(128 * 1024 + 4)
+    }));
+    let entries = read_spool(&node.directory, &node.stream, &spool_key(1)).unwrap();
+    let sequences: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Spooled::Receipt(receipt) => Some(seq_of(receipt)),
+            Spooled::Checkpoint(_) => None,
+        })
+        .collect();
+    assert_eq!(sequences, (1..=512).collect::<Vec<_>>());
+    let reopened = node.open_with(config, spool_key(1), Arc::new(NoObserver));
+    assert_eq!(reopened.status().receipts, 512);
+}
+
 /// Small segments: the writer starts new segment files as it goes, the
 /// shipper deletes the ones the ledger holds, and only the live end is kept.
 #[test]
