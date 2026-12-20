@@ -31,6 +31,9 @@ SCHEMA = "tatarus.cluster-record.v1"
 # deploy/helm/tatarusgate/templates/workloads.yaml labels each log replica Pod.
 REPLICA_LABEL = ("app.kubernetes.io/component", "wal")
 REPLICAS = 3
+# The standalone node check can omit Pods. Every supplied document, including
+# JSON null, must go through the Pod inventory validator.
+_PODS_OMITTED = object()
 # The kubelet reports these from the machine it runs on. Containers on one
 # host read the same kernel boot ID, whatever their own names and addresses.
 MACHINE_FACTS = (
@@ -137,13 +140,15 @@ def check_replicas(document, nodes: set[str]) -> list[str]:
     return refusals
 
 
-def check(nodes, pods=None) -> dict:
+def check(nodes, pods=_PODS_OMITTED) -> dict:
     """Refuse with every reason at once, so one fix does not hide the next."""
     refusals, names = check_nodes(nodes)
-    if pods is not None:
+    summary = {"nodes": len(names)}
+    if pods is not _PODS_OMITTED:
         refusals += check_replicas(pods, names)
+        summary["log_replica_nodes"] = REPLICAS
     require(not refusals, "; ".join(refusals))
-    return {"nodes": len(names), **({"log_replica_nodes": REPLICAS} if pods is not None else {})}
+    return summary
 
 
 def inspect(proofs: Path, candidate: dict, document) -> dict:
@@ -189,8 +194,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         nodes = load(args.nodes)
-        pods = None if args.pods is None else load(args.pods)
-        summary = check(nodes, pods)
+        summary = check(nodes) if args.pods is None else check(nodes, load(args.pods))
     except (ValueError, OSError, RecursionError) as error:
         message = str(error) if isinstance(error, ValueError) else "missing or unreadable input"
         print("Cluster inventory refused:", message, file=sys.stderr)

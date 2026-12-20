@@ -30,9 +30,9 @@ def kind_cluster(name="tatarus-review"):
 
 
 class Nodes(unittest.TestCase):
-    def refused(self, nodes, pods=None):
+    def refused(self, nodes, *pods):
         with self.assertRaises(ValueError) as caught:
-            cluster.check(nodes, pods)
+            cluster.check(nodes, *pods)
         return str(caught.exception)
 
     def test_three_machines_with_a_log_replica_each_are_accepted(self):
@@ -225,6 +225,14 @@ class Qualifier(unittest.TestCase):
         (self.root / "cluster.nodes").write_bytes(b'{"kind":"List","items":[],"items":[]}')
         self.assertEqual(self.run_cli()[0], 1)
 
+    def test_qualification_requires_a_pod_list_even_when_the_file_is_pinned(self):
+        index = read(self.root / "cluster")
+        index["pods_sha256"] = write(self.root / "cluster.pods", None)
+        write(self.root / "cluster", index)
+        status, out, err = self.run_cli("--claim", "RC-7")
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("expected the list printed by kubectl get pods", err)
+
     def test_the_record_must_be_for_this_candidate_and_nothing_else(self):
         index = read(self.root / "cluster")
         other = dict(self.identity, environment="rehearsal")
@@ -251,17 +259,25 @@ class Qualifier(unittest.TestCase):
 
 
 class CommandLine(unittest.TestCase):
-    def run_cli(self, nodes, pods=None):
+    OMITTED = object()
+
+    def run_cli(self, nodes, pods=OMITTED):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         args = ["--nodes", str(root / "nodes")]
         (root / "nodes").write_bytes(nodes if isinstance(nodes, bytes) else json.dumps(nodes).encode())
-        if pods is not None:
+        if pods is not self.OMITTED:
             (root / "pods").write_text(json.dumps(pods))
             args += ["--pods", str(root / "pods")]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             status = cluster.main(args)
         return status, out.getvalue(), err.getvalue()
+
+    def test_explicit_null_is_not_a_node_only_check(self):
+        nodes, _ = inventory()
+        status, out, err = self.run_cli(nodes, None)
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("expected the list printed by kubectl get pods", err)
 
     def test_an_operator_can_check_an_inventory_before_collecting(self):
         nodes, pods = inventory()
