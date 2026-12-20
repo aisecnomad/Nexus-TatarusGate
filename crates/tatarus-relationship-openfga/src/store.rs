@@ -209,7 +209,7 @@ impl BearerToken {
         if !meta.is_file() || meta.nlink() != 1 {
             return Err(OpenFgaError::TokenFile(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "token path is not an unlinked regular file",
+                "token path must be a regular file with exactly one link",
             )));
         }
         let own_uid = {

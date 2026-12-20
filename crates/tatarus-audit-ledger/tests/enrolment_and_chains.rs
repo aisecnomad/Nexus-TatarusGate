@@ -979,6 +979,39 @@ fn retired_key_cannot_sign_post_rotation_spooled_receipt_during_recovery() {
 }
 
 #[test]
+fn historical_clock_skew_does_not_advance_certificate_validity() {
+    let world = AuditTestWorld::new();
+    let issued = T0.plus(Duration::from_secs(10));
+    let signed = issued.plus(Duration::from_secs(1));
+    let (node, key, enrolled) = world.enrol_node("gw-skew", issued);
+    let mut ledger = AuditLedger::new(world.ledger_id);
+    ledger
+        .register_historical_node_chain(enrolled.chain, &world.roots, T0)
+        .unwrap();
+    let (receipt, _) = SignedReceipt::sign(
+        sample_receipt_body(&node, 1, signed, None, None),
+        None,
+        &key,
+    )
+    .unwrap();
+
+    // Both timestamps are within the skew allowance, but the certificate
+    // must already be valid at the verifier's current time.
+    assert!(matches!(
+        ledger.append_historical_receipt(&receipt, &world.roots, T0),
+        Err(LedgerError::InvalidNodeChain(
+            tatarus_trust::CertificateError::IssuedInFuture
+        ))
+    ));
+    assert_eq!(ledger.chain_len(&node), 0);
+    // Once issued, the same receipt can be accepted with one second of skew.
+    ledger
+        .append_historical_receipt(&receipt, &world.roots, issued)
+        .unwrap();
+    assert_eq!(ledger.chain_len(&node), 1);
+}
+
+#[test]
 fn pod_bound_historical_stream_refuses_backdated_reversion_to_retired_key() {
     let world = AuditTestWorld::new();
     let pod = Some(default_pod_uid());
