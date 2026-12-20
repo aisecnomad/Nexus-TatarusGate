@@ -507,6 +507,7 @@ mod tests {
             Label::Class(DataClass::Secret),
             Label::Class(DataClass::Mnpi),
             Label::Class(DataClass::Custom("hipaa-phi".to_owned())),
+            Label::Class(DataClass::Custom("\tname\u{a0}".to_owned())),
             Label::Class(DataClass::Custom("quote\"brace}".to_owned())),
             Label::Compartment(BackendName::parse("finance-ledger-01").unwrap()),
         ];
@@ -536,6 +537,8 @@ mod tests {
             r#"{"class":{"custom":"a","custom":"b"}}"#,
             r#"{"class":{"custom":""}}"#,
             r#"{"class":{"custom":"   "}}"#,
+            r#"{"class":{"custom":"\t\n"}}"#,
+            "{\"class\":{\"custom\":\"\u{a0}\u{2009}\"}}",
         ] {
             assert!(
                 !matches_sql_label_grammar(invalid),
