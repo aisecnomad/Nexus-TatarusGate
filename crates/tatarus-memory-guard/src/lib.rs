@@ -17,8 +17,16 @@
 //! 3. **Taint-aware partitioning.** Curated entries (human-reviewed)
 //!    and scratchpad entries (agent-written) live in separate partitions.
 //!    A scratchpad entry never promotes itself to curated.
-//! 4. **Expiry and tombstones.** Every entry has a TTL. Erasure creates
-//!    a tombstone that persists until all replicas confirm deletion.
+//! 4. **Expiry and tombstones.** Scratchpad entries require a TTL. Erasure
+//!    creates a tombstone that persists until all replicas confirm deletion.
+//!
+//! # Migrating stored tombstones
+//!
+//! Every serialized [`Tombstone`] must include `tenant_id`, including those
+//! in [`ErasureRecord`]. For legacy records, recover the tenant from the
+//! original erasure request. Use an explicit `null` only for confirmed
+//! unscoped entries. If the scope is unknown, keep affected reads blocked
+//! until the record can be reconciled. Apply the same migration on restore.
 //!
 //! # Status: library-only
 //!
