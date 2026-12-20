@@ -49,7 +49,8 @@ BEGIN
         IF tatarus_memory.promote_with_lineage(
                'finance', 'test', home, attempt.source, 'test', sealed,
                other, attempt.destination, 'test', sealed, 9000000000000,
-               ARRAY[other, attempt.origin_partition], ARRAY[live_origin, attempt.origin_address])
+               ARRAY[home, other, attempt.origin_partition],
+               ARRAY[attempt.source, live_origin, attempt.origin_address])
            IS DISTINCT FROM -1 THEN
             RAISE EXCEPTION 'promotion accepted although % is erased', attempt.label;
         END IF;

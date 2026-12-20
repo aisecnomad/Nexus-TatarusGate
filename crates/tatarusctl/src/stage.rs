@@ -220,8 +220,14 @@ fn validate_destination_dir(destination: &Path) -> Result<(PathBuf, String, bool
     ensure_no_parent_dir_component(destination)?;
     let parent = destination
         .parent()
-        .filter(|p| !p.as_os_str().is_empty())
         .context("destination directory path must have a parent directory")?;
+    // The parent of a bare relative name is the empty path. Use "." so the
+    // final directory sync opens the same parent as the sibling renames.
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     create_parents_no_symlink_ancestors(parent)?;
     let dir_name = destination
         .file_name()
