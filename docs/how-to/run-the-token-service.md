@@ -14,8 +14,10 @@ custody, so high-impact mints stay refused. A slot that reports `CKF_HW_SLOT`
 reports hardware custody. Read [the known limits](../kernel/known-limits.md#tatarus-tokend)
 (`TD1` to `TD16`) before you give it a task that matters.
 
-A PKCS#11 configuration names the module, the token label, a PIN file that
-group and others cannot read, and the access policy. The keys must already
+A PKCS#11 configuration names the module, token label, PIN file and access
+policy. Use a regular PIN file with a single link, owned by the service or
+root, with no group or other permissions. The PIN may contain up to 255 bytes
+plus an optional LF or CRLF line ending. The keys must already
 exist on the token, under the labels `tatarus.root.<class>` and
 `tatarus.master.<name>`, and must have been generated there as private,
 sensitive and non-extractable keys. Start-up refuses a key that the token does
