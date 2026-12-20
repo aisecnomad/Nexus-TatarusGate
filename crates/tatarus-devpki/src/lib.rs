@@ -448,6 +448,38 @@ impl DevCa {
     /// kind allows or not ASCII, or a list has more than 16 names, and
     /// [`DevPkiError::Generation`] when signing fails.
     pub fn issue_unchecked(&self, template: &LeafTemplate) -> Result<IssuedIdentity, DevPkiError> {
+        self.issue_with_key_usages(template, vec![KeyUsagePurpose::DigitalSignature])
+    }
+
+    /// Issues a workload certificate that is not an authority (`cA` is false)
+    /// but carries the `keyCertSign` key usage. **Defective on purpose**: a
+    /// conforming authority never issues it, and a verifier of leaves must
+    /// refuse it.
+    ///
+    /// # Errors
+    /// As [`DevCa::issue_workload`].
+    pub fn issue_with_key_cert_sign(
+        &self,
+        spiffe_id: &SpiffeId,
+        pod_uid: Option<&PodUid>,
+        valid_for: Duration,
+        now: UnixMillis,
+    ) -> Result<IssuedIdentity, DevPkiError> {
+        self.check_trust_domain(spiffe_id)?;
+        self.issue_with_key_usages(
+            &LeafTemplate::workload(spiffe_id, pod_uid, valid_for, now),
+            vec![
+                KeyUsagePurpose::DigitalSignature,
+                KeyUsagePurpose::KeyCertSign,
+            ],
+        )
+    }
+
+    fn issue_with_key_usages(
+        &self,
+        template: &LeafTemplate,
+        key_usages: Vec<KeyUsagePurpose>,
+    ) -> Result<IssuedIdentity, DevPkiError> {
         let not_before_secs = x509_secs(template.not_before)?;
         let not_after_secs = x509_secs(template.not_after)?;
         if not_after_secs <= not_before_secs {
@@ -457,7 +489,7 @@ impl DevCa {
         let mut params = CertificateParams::default();
         params.distinguished_name = subject("development workload certificate");
         params.is_ca = IsCa::ExplicitNoCa;
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.key_usages = key_usages;
         params.extended_key_usages = template
             .extended_key_usages
             .iter()

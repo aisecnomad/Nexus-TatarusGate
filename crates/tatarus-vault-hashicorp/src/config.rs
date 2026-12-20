@@ -159,11 +159,9 @@ pub enum ConfigError {
         /// The position of the second one.
         index: usize,
     },
-    /// A secret's Vault path is another tenant's: what Vault issues there
-    /// would be released to both. Two references of one tenant may name
-    /// the same path. Paths are compared as written: two paths that Vault
-    /// serves from one role, such as `aws/creds/<role>` and `aws/sts/<role>`,
-    /// are not found to be the same.
+    /// A secret's Vault path (or its normalized `creds`/`sts` role alias) is
+    /// another tenant's: what Vault issues there would be released to both.
+    /// Two references of one tenant may name the same path.
     #[error("secret {index}: its Vault path is configured for another tenant")]
     SharedPath {
         /// The position of the second one.
@@ -239,7 +237,7 @@ pub(crate) fn validate(config: &HashiCorpConfig) -> Result<(LoginRequest, Table)
         body: format!("{{\"name\":\"{}\"}}", login.role),
     };
     let mut table = Table::default();
-    let mut tenant_of_path: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut tenant_of_path: BTreeMap<PathKey<'_>, &str> = BTreeMap::new();
     for (index, spec) in config.secrets.iter().enumerate() {
         VaultSecretRef::new(
             ExternalVaultKind::HashiCorpVault,
@@ -269,13 +267,14 @@ pub(crate) fn validate(config: &HashiCorpConfig) -> Result<(LoginRequest, Table)
             Duration::from_secs(1),
         )
         .map_err(|source| ConfigError::Credential { index, source })?;
-        match tenant_of_path.entry(spec.vault_path.as_str()) {
-            Entry::Occupied(tenant) if *tenant.get() != spec.tenant_id.as_str() => {
+        // Always reserve the literal path. A mismatched engine declaration
+        // must not put the same path into a different tenant's namespace.
+        let exact = PathKey::Exact(&spec.vault_path);
+        let alias = canonical_role_key(&spec.engine, &spec.vault_path);
+        for key in std::iter::once(exact).chain((alias != exact).then_some(alias)) {
+            let tenant = tenant_of_path.entry(key).or_insert(spec.tenant_id.as_str());
+            if *tenant != spec.tenant_id.as_str() {
                 return Err(ConfigError::SharedPath { index });
-            }
-            Entry::Occupied(_) => {}
-            Entry::Vacant(slot) => {
-                slot.insert(spec.tenant_id.as_str());
             }
         }
         let references = table.0.entry(spec.tenant_id.clone()).or_default();
@@ -333,9 +332,36 @@ fn is_readable(path: &str) -> bool {
         })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PathKey<'a> {
+    Exact(&'a str),
+    RoleAlias { mount: &'a str, role: &'a str },
+}
+
+/// Normalizes `<mount>/creds/<role>` and `<mount>/sts/<role>` to a single key
+/// for cross-tenant collision detection so Vault role aliases cannot be split
+/// across two tenants, without colliding with any literal Vault path segment.
+///
+/// Only the `aws` and `database` engines serve those aliases. A key-value path
+/// whose second-to-last segment happens to be `creds` or `sts` stays exact.
+fn canonical_role_key<'a>(engine: &str, vault_path: &'a str) -> PathKey<'a> {
+    if !engine.eq_ignore_ascii_case("aws") && !engine.eq_ignore_ascii_case("database") {
+        return PathKey::Exact(vault_path);
+    }
+    let mut parts = vault_path.rsplitn(3, '/');
+    let (Some(role), Some(verb), Some(mount)) = (parts.next(), parts.next(), parts.next()) else {
+        return PathKey::Exact(vault_path);
+    };
+    if verb == "creds" || verb == "sts" {
+        PathKey::RoleAlias { mount, role }
+    } else {
+        PathKey::Exact(vault_path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_engine, is_name, is_readable};
+    use super::{PathKey, is_engine, is_name, is_readable};
 
     #[test]
     fn an_engine_whose_values_are_stored_is_refused() {
@@ -418,5 +444,38 @@ mod tests {
         assert!(!is_name(".", 8));
         assert!(!is_name("..", 8));
         assert!(!is_name("123456789", 8));
+    }
+
+    #[test]
+    fn canonical_role_key_maps_creds_and_sts_aliases_together() {
+        use super::canonical_role_key;
+        assert_eq!(
+            canonical_role_key("aws", "aws/creds/deploy"),
+            canonical_role_key("aws", "aws/sts/deploy")
+        );
+        assert_eq!(
+            canonical_role_key("database", "team/aws/creds/deploy"),
+            canonical_role_key("database", "team/aws/sts/deploy")
+        );
+        assert_ne!(
+            canonical_role_key("aws", "aws/creds/deploy"),
+            canonical_role_key("aws", "aws/creds/other")
+        );
+        assert_ne!(
+            canonical_role_key("aws", "aws/creds/deploy"),
+            canonical_role_key("aws", "aws/creds-or-sts/deploy")
+        );
+        assert_eq!(
+            canonical_role_key("kv", "kv/data/app"),
+            PathKey::Exact("kv/data/app")
+        );
+        assert_eq!(
+            canonical_role_key("kv", "kv/creds/foo"),
+            PathKey::Exact("kv/creds/foo")
+        );
+        assert_ne!(
+            canonical_role_key("kv", "kv/creds/foo"),
+            canonical_role_key("kv", "kv/sts/foo")
+        );
     }
 }
