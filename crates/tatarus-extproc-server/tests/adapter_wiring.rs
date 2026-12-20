@@ -255,6 +255,29 @@ impl ExternalVaultPort for ScriptedVault {
     }
 }
 
+#[test]
+fn vault_broker_refuses_a_trust_domain_as_a_tenant() {
+    let world = World::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let result = VaultBrokerExchange::new(
+        world.exchange.clone(),
+        VaultBroker::default(),
+        Box::new(ScriptedVault {
+            mode: Arc::new(Mutex::new(Err(VaultError::Unavailable))),
+            calls: calls.clone(),
+            clock: world.clock.clone(),
+        }),
+        BTreeMap::new(),
+        common::DOMAIN,
+        world.clock.clone(),
+    );
+    assert!(matches!(
+        result,
+        Err(tatarus_extproc_server::deployment::DeploymentError::InvalidVaultTenant)
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relationship_gate_enforces_record_access_rejects_injection_and_fails_closed_on_outage() {
     let mut world = World::new();
