@@ -163,6 +163,12 @@ class ServiceSigning(unittest.TestCase):
             signing.authorize(self.args)
         self.assertFalse(self.args.reviewed.exists())
 
+    def test_lightweight_tag_is_refused_even_for_the_same_commit(self):
+        self.case.git("tag", "-f", self.args.tag, self.args.commit)
+        with self.assertRaisesRegex(ValueError, "annotated release tag"):
+            signing.authorize(self.args)
+        self.assertFalse(self.args.reviewed.exists())
+
     def test_distinct_key_roles(self):
         self.approve("maintainer-2", "builder")
         shutil.copyfile("builder.pub", self.args.trust / "maintainer-2.pub")

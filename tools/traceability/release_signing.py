@@ -41,6 +41,8 @@ def request(build: dict, review: str, inventories: Path, root: Path, builder: Pa
     """Bind the completed inventories as well as the independently reviewed binaries."""
     if not isinstance(review, str) or not gate.SHA256_RE.fullmatch(review):
         raise ValueError("expected a candidate review SHA-256")
+    if rebuild.run("tag object", "git", "cat-file", "-t", build["tag_oid"]) != b"tag\n":
+        raise ValueError("expected an annotated release tag")
     exact(inventories, INVENTORIES)
     hashes = {}
     with TemporaryDirectory() as tmp:
