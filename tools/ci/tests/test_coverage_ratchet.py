@@ -9,6 +9,7 @@ wiring to the pinned fetch script and both JSON inputs.
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -249,7 +250,13 @@ class TestWorkflowWiring(unittest.TestCase):
     def test_measures_the_pinned_reference_and_keeps_both_exports(self):
         self.assertIn("workflow_dispatch:", self.code)
         self.assertIn("pull_request:\n    paths:", self.code)
-        self.assertIn("ref: ${{ steps.plan.outputs.reference_commit }}", self.code)
+        refs = re.findall(r"^          ref: ([a-f0-9]{40})$", self.code, flags=re.M)
+        self.assertEqual(len(refs), 1)
+        self.assertIn("reference_commit=|reference_commit=" + refs[0] + ")", self.code)
+        self.assertNotIn("ref: ${{", self.code)
+        baseline = read_baseline(BASELINE)
+        if baseline["lines_percent"] is None:
+            self.assertEqual(refs[0], baseline["source"]["commit"])
         self.assertIn('test "$(git rev-parse HEAD)" = "$EXPECTED"', self.code)
         self.assertIn("--reference-commit", self.code)
         self.assertEqual(self.code.count("llvm-cov --workspace --locked --json"), 2)

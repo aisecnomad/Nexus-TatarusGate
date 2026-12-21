@@ -29,8 +29,10 @@ Read the number inside its scope, or it misleads:
 ## The ratchet
 
 While `tools/ci/coverage-baseline.json` has a null `lines_percent`, the
-workflow checks out the full Git commit in `source.commit` beside the
-candidate. It measures both workspaces on the same runner with the same
+workflow checks out a literal Git commit beside the candidate. The plan
+must match that reviewed pin in `coverage.yml` and `source.commit`. The
+workflow checks the actual Git revision again before running the build.
+It measures both workspaces on the same runner with the same
 toolchain and instrumentation. The first run can therefore detect a drop.
 A missing or mismatched reference fails the comparison. The step recomputes
 each percentage from LLVM's line counts, rounds to two decimal places and
