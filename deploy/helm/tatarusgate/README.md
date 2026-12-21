@@ -86,9 +86,19 @@ kubectl -n "$NAMESPACE" get deployments,statefulsets,pods,pvc,svc \
   -l "app.kubernetes.io/instance=$NAME"
 ```
 
-Set the bootstrap switches back to false after provisioning so that even a newly attached empty claim cannot be initialized accidentally. Missing material or invalid signatures keep services unavailable. Check Pod events for source volume or scheduling errors and service logs for configuration refusals. After authenticated input changes, increment `inputRevision` and use a controlled rollout. The init containers stage snapshots of the mounted inputs. A projected Secret update alone does not refresh them. Coordinate the processor server certificate, the envoy client certificate, trust pins, signed versions, expiry and WAL quorum throughout the rollout. The two private keys stay distinct. The chart stages `working-certificates.json` for both processor and connector. After a Token Service key change, update both signed-input sets from its authenticated certificate list and coordinate the rollout before opening traffic. The chart does not enable periodic working-key retrieval.
+Set the bootstrap switches back to false after provisioning so that even a newly attached empty claim cannot be initialized accidentally. Missing material or invalid signatures keep services unavailable. Check Pod events for source volume or scheduling errors and service logs for configuration refusals. The init containers stage snapshots of the mounted inputs. A projected Secret update alone does not refresh them. Coordinate the processor server certificate, the envoy client certificate, trust pins, signed versions, expiry and WAL quorum throughout the rollout. The two private keys stay distinct.
 
 A listening socket establishes process readiness. Verify an authorized buffered MCP read at the gateway and independently inspect the connector record, token mint and receipts before assigning traffic. Quorum and recovery behavior, isolation and performance require separate observations from this exact deployment. [Release qualification](../../../docs/how-to/qualify-release-1a.md)
+
+### Refresh working certificates
+
+The chart stages `working-certificates.json` for both processor and connector. Neither periodically retrieves these certificates. A Token Service restart generates a new working key. The global `inputRevision` changes all eight Pod templates, including the Token Service. Reserve it for coordinated full rollouts.
+
+1. Drain traffic and resolve outstanding operations. Obtain the current `certificates` array from the running Token Service over authenticated mutual TLS as in the [commissioning sequence](../../rehearsal/commission/README.md).
+2. Create two new, versioned ConfigMaps containing the complete processor and connector inputs with the refreshed certificate file. Change only `configMaps.processor` and `configMaps.connector` in the reviewed steady-state values. Render and verify that the Token Service and all other Pod templates stay unchanged.
+3. Preserve the backend volume, complete the [writer handover](../../../docs/how-to/recover-dispatch-outcomes.md) and provision identities bound to replacement Pod UIDs. Recheck the issuer's publication and repeat the governed read before resuming traffic.
+
+### Offline inspection
 
 For offline inspection, the following source checkout commands use intentionally unusable references. The packaged chart excludes the CI fixture. Supply real verified inputs for an install.
 

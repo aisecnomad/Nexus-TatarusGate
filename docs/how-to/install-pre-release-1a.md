@@ -185,8 +185,11 @@ Seven singleton StatefulSets use retained ReadWriteOnce storage by default.
 Keep one writer per volume. Confirm that file ownership, exclusive locks,
 atomic rename and directory synchronization work with the selected CSI
 driver. The chart's init containers use the unified image for staging.
-The chart supplies a governed read path. The separate embedded processor
-pilot supplies the approval ceremony for reversible writes.
+The chart supplies a governed read path. Its standalone processor cannot
+stage a task grant, approval ticket and agent proof. Keep any opt-in,
+single-process annotation pilot on an isolated engineering host with
+disposable identities. Combining those identities in this deployment
+would break its key separation and would not test independent custody.
 
 Set `CHART` to the packaged chart, `VALUES` to a reviewed values file and
 `NAMESPACE` to the prepared release namespace. On **new, empty volumes**
@@ -215,9 +218,10 @@ Check the installed resources and image digests against the retained
 manifest. The chart stages working certificates in the processor and
 connector at startup. Obtain the current public signing certificates over
 authenticated mTLS from the running Token Service before staging those
-two inputs. After rotation, coordinate both ConfigMap changes and a
-reviewed restart using `inputRevision`. Preserve volumes and identity
-continuity. For a Pod-bound writer, drain and complete a reviewed
+two inputs. After rotation, [replace the two consumer ConfigMaps](../../deploy/helm/tatarusgate/README.md#refresh-working-certificates)
+without restarting the Token Service. The global `inputRevision` changes
+all eight workload templates. Preserve volumes and identity continuity.
+For a Pod-bound writer, drain and complete a reviewed
 handover before replacing the Pod. A retained volume alone cannot assign
 a journal to a new writer.
 

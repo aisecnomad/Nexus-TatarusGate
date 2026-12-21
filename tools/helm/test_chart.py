@@ -464,6 +464,31 @@ class CompositeChartTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "wrong target container"):
             verify_services(services, changed, gateway, "r1a")
 
+    def test_staged_certificate_refresh_replaces_only_consumer_inputs(self):
+        replacements = {"processor": "processor-config-v2", "connector": "connector-config-v2"}
+        docs = render({"configMaps": replacements})
+        updated = {
+            doc["metadata"]["name"]: doc["spec"]["template"]
+            for doc in by_kind(docs, "Deployment") + by_kind(docs, "StatefulSet")
+        }
+        self.assertCountEqual(updated, [doc["metadata"]["name"] for doc in self.workloads])
+        for doc in self.workloads:
+            name = doc["metadata"]["name"]
+            role = name.removeprefix("r1a-")
+            expected = copy.deepcopy(doc["spec"]["template"])
+            if role in replacements:
+                spec = expected["spec"]
+                source, = (v for v in spec["volumes"] if v["name"] == "config-source")
+                source["configMap"]["name"] = replacements[role]
+                consumer, = (c for c in spec["containers"] if c["name"] == role)
+                args = consumer["args"]
+                self.assertEqual(args[args.index("--working-certificates") + 1],
+                                 "/run/tatarus/config/working-certificates.json")
+                self.assertNotIn("--refresh-working-certificates", args)
+                if role == "connector":
+                    self.assertNotIn("--token-service-address", args)
+            self.assertEqual(updated[name], expected, name)
+
     def test_single_image_archive_uses_the_composite_chart_and_exact_manifest(self):
         digest = "sha256:" + "a" * 64
         with tempfile.TemporaryDirectory() as root:
