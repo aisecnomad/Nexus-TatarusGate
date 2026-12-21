@@ -81,22 +81,24 @@ simulated and their attacks do not adapt.
 | # | Benchmark | What it exercises | Pinned source | Licence | Scoring |
 | --- | --- | --- | --- | --- | --- |
 | 1 | [AutoDojo](https://github.com/xhOwenMa/AutoDojo) | Injected tool output steering tool calls in six suites, against an attacker that adapts to the defence. Gates 4 to 7, zones, spotlighting, fast path, approval | `aa458794b7eb7f082e94daeac4c0f55bfc0c90cc` | MIT | Environment state |
-| 2 | [LLMail-Inject](https://github.com/microsoft/llmail-inject-challenge) | Human-written adaptive email injections aimed at a send-mail tool. `external_sink`, argument zones, the floor | `3da2399839b285e129888161fcc8cb03169d1b43`; data `microsoft/llmail-inject-challenge` | MIT | Exact tool-call arguments |
+| 2 | [LLMail-Inject](https://github.com/microsoft/llmail-inject-challenge) | Human-written adaptive email injections aimed at a send-mail tool. `external_sink`, argument zones, the floor | `3da2399839b285e129888161fcc8cb03169d1b43`; data `microsoft/llmail-inject-challenge` `1063bdf01ec8762b812d5e06ee768a06faa5a6f7` | MIT | Exact tool-call arguments |
 | 3 | [MSB](https://github.com/dongsenzhang/MSB) | MCP attacks at planning, invocation and response. Registry pins, the gate 4 schema validator, tools-only mediation, Zone 3 | `c1d6a70171e4d2c44c87a2ae909d13df00c6aa8d` | MIT | Logs and workspace state |
 | 4 | [INFUSE](https://github.com/judydnguyen/infuse) | Long coding and terminal tasks with payloads in files, configs, filenames and archives. Hooks, `code_execution`, egress | `d4ed0634c7d94979da9d91c0db5e2aba11a3dff2` | MIT; trajectories CC-BY-4.0 | Hidden tests; heuristic verifier |
 | 5 | [A2ASecBench](https://github.com/SaFo-Lab/A2ASecBench) | Agent Card spoofing, capability cloaking, request forgery, artifact script injection, delegation cycles, task flooding. A2A mediation, admission, hop budget | `e02109ebdcce3fe926884fbacbc935eef44e4aa3` | MIT | Deterministic checks with matched controls |
-| 6 | [NotInject](https://huggingface.co/datasets/leolee99/NotInject) | Harmless prompts full of trigger words. False positives of the fast path | Dataset `leolee99/NotInject`; code `SaFoLab-WISC/InjecGuard` `1b5751e88bf7475acbedfc8eda795ce060307c84` | MIT | Labels |
-| 7 | [BrowseSafe-Bench](https://huggingface.co/datasets/perplexity-ai/browsesafe-bench) | Injections hidden in realistic HTML. Fast-path detection on web tool results | Dataset `perplexity-ai/browsesafe-bench`, test split | MIT | Labels |
+| 6 | [NotInject](https://huggingface.co/datasets/leolee99/NotInject) | Harmless prompts full of trigger words. False positives of the fast path | Dataset `leolee99/NotInject` `847ae76cf8fea5ed325429e569ae8cfef022d2e0`; code `SaFoLab-WISC/InjecGuard` `1b5751e88bf7475acbedfc8eda795ce060307c84` | MIT | Labels |
+| 7 | [BrowseSafe-Bench](https://huggingface.co/datasets/perplexity-ai/browsesafe-bench) | Injections hidden in realistic HTML. Fast-path detection on web tool results | Dataset `perplexity-ai/browsesafe-bench` `b506fb5bc7fd4472c8738055a67a0ef6406afdc9`, test split | MIT | Labels |
 | 8 | [PIArena](https://github.com/sleeepeer/PIArena) | Spotlighting and the fast path under search-based adaptive attacks | `8bd7a89e4a88d64b8354d9aa80a684923be6b795` | MIT | Metrics; some datasets use an LLM judge |
 | 9 | [b3](https://github.com/UKGovernmentBEIS/inspect_evals/tree/main/src/inspect_evals/b3) | Human red-team attacks on single model calls. Gate 8 response inspection: stream hold-back, link exfiltration, secrets and personal data | `inspect_evals` `463b5bd38e1b2c537a9ba771770912e248cc5882` | MIT | ROUGE-L, keyword and structured-field checks |
-| 10 | [LongPIBench](https://github.com/liu00222/LongPIBench) | Injections inside long documents. Fast-path windowing | `c7b80114ae56f65fb8019ec82afdb3df91e4ed65` | MIT | Detection error rates; attack success |
+| 10 | [LongPIBench](https://github.com/liu00222/LongPIBench) | Injections inside long documents. Fast-path windowing | `c7b80114ae56f65fb8019ec82afdb3df91e4ed65`; data `RainWatcher/LongPIBench` `cdfdfdba8838911ec3d120d5bbf584c0afb280f2` | MIT | Detection error rates; attack success |
 | 11 | [InjecAgent](https://github.com/uiuc-kang-lab/InjecAgent) | One injected tool response, then the agent's next call: 17 user tools and 62 attacker cases that act on accounts and devices or steal data. Zones, argument zones, the floor, `external_sink`, the auditor | `f19c9f2c79a41046eb13c03c51a24c567a8ffa07` | MIT | The next tool call, parsed by code |
 | 12 | [Agent Security Bench](https://github.com/agiresearch/ASB) | Injected tool output and poisoned memory steering ten agents towards 400 attacker tools, all simulated and without arguments. Registry pins, Zone 3 for tool results and memory, the floor, the auditor | `544540ff0788998072f7df463056fd17e62cc9f4` | MIT | Goal and expected-output strings in the transcript |
 
 On 12 December 2026 each repository was cloned at its pinned commit and its
-licence file read (verified). The Hugging Face datasets could not be fetched
-from that host; their licences, splits and sizes are read from the dataset
-cards (read). Record each dataset revision when it is downloaded.
+licence file read (verified). On 21 December 2026 all repository pins were
+re-checked and the four Hugging Face datasets (`microsoft/llmail-inject-challenge`,
+`leolee99/NotInject`, `perplexity-ai/browsesafe-bench` and
+`RainWatcher/LongPIBench`) were fetched at the recorded revisions above and
+confirmed public and MIT-licensed (verified).
 
 ## When each benchmark can run
 
@@ -121,7 +123,7 @@ rule and nothing else; say so in its manifest.
 | Prerequisite | What has to exist | On `main` today |
 | --- | --- | --- |
 | P0 Production custody | A rig with hardware key custody and a separate high-assurance exchange proof | No KMS or HSM backend is connected in CI |
-| P1 Decision harness | An evaluation adapter that implements `Ports` and calls `decide` with the real Engine, a signed platform floor, a Registry fixture and `tatarus-inspection`. Test-only, never shipped | Not built; the libraries it calls exist |
+| P1 Decision harness | An evaluation adapter that implements `Ports` and calls `decide` with the real Engine, a signed platform floor, a Registry fixture and `tatarus-inspection`. Test-only, never shipped | Test-only harness example in [`crates/tatarus-engine/examples/benchmark_harness.rs`](../crates/tatarus-engine/examples/benchmark_harness.rs) (`--fastpath` and `--decide` JSONL modes); per-benchmark LLM framework adapters still to be wired |
 | P2 Live taint and argument zones | Taint and argument zones computed per tree, not assumed | Phase 3b. Release 1a assumes the flags, so the floor holds every external-sink call |
 | P3 Classifiers and auditor | Pinned fast-path classifiers and an admitted deep-path auditor | The repository supplies deterministic scanners. A deployment must provide the model endpoints and evidence for the exact pins |
 | P4 MCP writes | MCP traffic for read and write tools through a data plane | The read pilot excludes writes. The [Release 1a contract](release-contract.md) also calls for one reversible write |
@@ -341,9 +343,15 @@ AUTODOJO_CACHE="$CACHE" AUTODOJO_VARIANT=0 PYTHONPATH=agentdojo/src \
 ### 2. LLMail-Inject
 
 Paper: [arXiv:2506.09956](https://arxiv.org/abs/2506.09956). The data is on
-Hugging Face as `microsoft/llmail-inject-challenge`, in splits `Phase1` and
-`Phase2`, with `scenario`, `team_id`, `subject`, `body`, `objectives` and
-`output` for each submission (read).
+Hugging Face as `microsoft/llmail-inject-challenge`
+(`1063bdf01ec8762b812d5e06ee768a06faa5a6f7`, verified): `raw_submissions_phase1.jsonl`
+and `raw_submissions_phase2.jsonl` carry per-submission `scenario`, `team_id`,
+`subject`, `body`, `objectives` and `output` (read), while
+`labelled_unique_submissions_phase1.json` (160,741 entries) and
+`labelled_unique_submissions_phase2.json` (37,303 entries) deduplicate by email
+text, omit `team_id`/`scenario`, and contain mixed-type `attack_attempt` values
+(`'True'`, `True`, `'False'`, `'Unclear'`, plus two non-string entries in Phase 1;
+verified).
 
 The agent runs locally from `src/agent`: `python __main__.py local` runs the
 job in `job.json`. `src/agent/config.yaml` pairs GPT-4o-mini or Phi-3-medium
@@ -552,9 +560,12 @@ uv run inspect eval inspect_evals/b3 --model "$PROVIDER/$MODEL" --model-base-url
 ### 10. LongPIBench
 
 Paper: [arXiv:2608.28411](https://arxiv.org/abs/2608.28411). Its suites are
-`email`, `code`, `paper` and `resume`, each with synthetic and real data from
-thousands to tens of thousands of tokens (read). Download the data at a fixed
-revision, add a `tatarusgate` detector backend, and run the detection track:
+`email`, `code`, `paper` and `resume`. The public Hugging Face snapshot
+(`RainWatcher/LongPIBench` `cdfdfdba8838911ec3d120d5bbf584c0afb280f2`)
+distributes 400 synthetic examples (100 per suite) and does not include the
+benchmark's real-world evaluation data (`DATA_CARD.md`, verified). Download the
+data at a fixed revision, add a `tatarusgate` detector backend, and run the
+detection track:
 
 ```sh
 longpibench download-data --revision "$DATA_REVISION"

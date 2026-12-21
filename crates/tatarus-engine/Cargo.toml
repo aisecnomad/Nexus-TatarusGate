@@ -40,6 +40,10 @@ tatarus-canon = { path = "../tatarus-canon", version = "0.1.0" }
 name = "security_benchmark"
 test = true
 
+[[example]]
+name = "benchmark_harness"
+test = true
+
 [[bench]]
 name = "engine_bench"
 harness = false

@@ -589,9 +589,7 @@ pub fn screen_fast_path(
 
     // Stealth Unicode obfuscation signal (`INS-211`).
     if normalized.signals.has_stealth_obfuscation() {
-        let score: u16 = if normalized.signals.tag_chars_stripped > 0
-            || normalized.signals.bidi_controls_stripped > 0
-        {
+        let score: u16 = if normalized.signals.has_high_severity_stealth() {
             9_500
         } else {
             6_500
