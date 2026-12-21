@@ -248,9 +248,10 @@ cut-off connections or undelivered receipts and reconcile them before
 another run. The listener stays up after the call until shutdown.
 
 After a refusal, disconnect or timeout, do not reconnect to the old
-socket. Use a fresh pilot directory for another attempt. Preserve and
-reopen the original verified counter store under `counters/`. Obtain
-fresh task authorization and a new human decision.
+socket. Use a fresh `0700` pilot directory for another attempt, and move
+(do not symlink or duplicate) the original verified counter store into
+`counters/` inside it. Obtain fresh task authorization and a new human
+decision.
 
 ## Check the implementation
 

@@ -41,8 +41,15 @@ def read_object(path: Path) -> dict:
             result[key] = value
         return result
 
+    def reject_constant(token: str):
+        raise InputError(f"non-standard JSON constant in {path}: {token!r}")
+
     try:
-        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+        value = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=unique,
+            parse_constant=reject_constant,
+        )
     except (OSError, ValueError, RecursionError) as exc:
         raise InputError(f"cannot read {path}: {exc}") from exc
     if not isinstance(value, dict):
@@ -82,13 +89,28 @@ def read_baseline(path: Path) -> dict:
     if not percentage(tolerance) or tolerance > 0.5:
         raise InputError("tolerance must be between 0 and 0.5 percentage points")
     value = baseline["lines_percent"]
+    source = baseline.get("source")
+    if not isinstance(source, dict):
+        raise InputError("baseline requires a source provenance object")
+    commit = source.get("commit")
+    run = source.get("run")
+    date = source.get("date")
     if value is None:
-        source = baseline.get("source")
-        commit = source.get("commit") if isinstance(source, dict) else None
         if not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{40}", commit):
             raise InputError("bootstrap requires a pinned source revision")
     elif not percentage(value) or value <= tolerance:
         raise InputError("the measured baseline must establish a positive floor")
+    if commit is not None and (not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{40}", commit)):
+        raise InputError("baseline source.commit must be a 40-hex commit SHA")
+    if run is not None and (not isinstance(run, str) or not run.startswith("https://")):
+        raise InputError("baseline source.run must be an https:// URL")
+    if date is not None:
+        if not isinstance(date, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+            raise InputError("baseline source.date must be YYYY-MM-DD")
+        try:
+            datetime.date.fromisoformat(date)
+        except ValueError as exc:
+            raise InputError("baseline source.date must be a valid calendar date") from exc
     return baseline
 
 
@@ -109,8 +131,10 @@ def run_url() -> str | None:
     server = os.environ.get("GITHUB_SERVER_URL")
     repository = os.environ.get("GITHUB_REPOSITORY")
     run_id = os.environ.get("GITHUB_RUN_ID")
-    if server and repository and run_id:
-        return f"{server}/{repository}/actions/runs/{run_id}"
+    if (server and server.startswith("https://")
+            and repository and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+            and run_id and re.fullmatch(r"[0-9]+", run_id)):
+        return f"{server.rstrip('/')}/{repository}/actions/runs/{run_id}"
     return None
 
 
@@ -136,8 +160,9 @@ def main(argv: list[str] | None = None) -> int:
             revision = baseline["source"]["commit"] if bootstrap else ""
             print(f"reference_commit={revision}")
             return 0
-        if args.reference and args.reference.resolve() == args.current.resolve():
-            raise InputError("current and reference must use separate exports")
+        if args.reference is not None and args.reference.exists() and args.current.exists():
+            if os.path.samefile(args.reference, args.current):
+                raise InputError("current and reference must use separate exports")
         target = effective_baseline(baseline, args.reference, args.reference_commit)
         percent, covered, count = current_percent(read_object(args.current))
     except InputError as e:
@@ -148,8 +173,9 @@ def main(argv: list[str] | None = None) -> int:
     passed = floor > 0 and percent >= floor
     delta = round(percent - target, 2)
     date = datetime.date.today().isoformat()
+    raw_sha = os.environ.get("GITHUB_SHA")
     source = {
-        "commit": os.environ.get("GITHUB_SHA"),
+        "commit": raw_sha if raw_sha and re.fullmatch("[0-9a-f]{40}", raw_sha) else None,
         "run": run_url(),
         "date": date,
     }

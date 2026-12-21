@@ -266,6 +266,8 @@ impl<X: ExchangeSource> ApprovalHost<X> {
             holding_rules: BTreeSet::from([rule.clone()]),
             scopes: BTreeSet::from([tool.scope.clone()]),
             ticket_nonce: random_array().map_err(|_| HostError::Binding)?,
+            // tatarus-approval requires subject.expires_at == created_at + effective_ttl;
+            // admission.expires_at() is checked at registration (line 217), mint, and dispatch.
             expires_at: now.plus(SINGLE_APPROVER_TTL),
             preview: PreviewBinding::Digest {
                 digest: sha256(preview),

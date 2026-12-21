@@ -196,6 +196,16 @@ class RouteLatencyTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
         self.assertIn("Refused", err.getvalue())
 
+    def test_reject_contradictory_error_and_success_budgets(self):
+        plan, _ = fixture()
+        limits = {"max_gateway_p99_ns": 20, "max_p99_difference_ns": 5,
+                  "max_paired_delta_p99_ns": 6, "min_paired_successes": 100,
+                  "max_baseline_errors": 0, "max_gateway_errors": 1}
+        plan.update(schema="tatarus.route-plan.v2", attempts=100,
+                    budgets={key: limits.copy() for key in ("normal", "wal", "mint")})
+        with self.assertRaisesRegex(ValueError, "contradictory error budget"):
+            route_latency.validate_plan(plan)
+
 
 if __name__ == "__main__":
     unittest.main()

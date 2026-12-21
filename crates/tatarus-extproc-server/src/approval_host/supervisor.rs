@@ -123,21 +123,29 @@ impl Supervisor {
             admission.current(clock.now()),
             "annotation authority expired"
         );
-        let assertion = AssertionResponse {
-            credential_id: &response.credential_id,
-            authenticator_data: &b64url_decode_strict(&response.authenticator_data)?,
-            client_data_json: &b64url_decode_strict(&response.client_data_json)?,
-            signature: &b64url_decode_strict(&response.signature)?,
-        };
-        let progress = host.submit(
-            &id,
-            login.login(),
-            &ExclusionContext::default(),
-            page.challenge_id,
-            &assertion,
-            None,
-            None,
-        )?;
+        let credential_id = response.credential_id;
+        let authenticator_data = b64url_decode_strict(&response.authenticator_data)?;
+        let client_data_json = b64url_decode_strict(&response.client_data_json)?;
+        let signature = b64url_decode_strict(&response.signature)?;
+        let challenge_id = page.challenge_id;
+        let progress = tokio::task::spawn_blocking(move || {
+            let assertion = AssertionResponse {
+                credential_id: &credential_id,
+                authenticator_data: &authenticator_data,
+                client_data_json: &client_data_json,
+                signature: &signature,
+            };
+            host.submit(
+                &id,
+                login.login(),
+                &ExclusionContext::default(),
+                challenge_id,
+                &assertion,
+                None,
+                None,
+            )
+        })
+        .await??;
         ensure!(
             progress == TicketProgress::AllRulesApproved && admission.current(clock.now()),
             "annotation confirmation incomplete or expired"

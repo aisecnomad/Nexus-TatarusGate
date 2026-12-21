@@ -611,8 +611,17 @@ async fn run(args: ServeArgs) -> Result<()> {
     };
     let mut admission = None;
     if let Some(path) = args.annotation_task.as_ref() {
-        let task = Arc::new(tatarus_token_service::annotation::AnnotationGrant::load(
-            path,
+        let read_key = |name: &str| -> Result<tatarus_crypto::PublicKey> {
+            let bytes = tatarus_extproc_server::files::read_private(&path.join(name), 16_384)?;
+            Ok(tatarus_crypto::PublicKey::from_spki_der(&bytes)?)
+        };
+        let task = Arc::new(tatarus_token_service::annotation::AnnotationGrant::verify(
+            &tatarus_extproc_server::files::read_private(&path.join("task.dsse"), 16_384)?,
+            [
+                read_key("workflow.der")?,
+                read_key("entitlement.der")?,
+                read_key("sender.der")?,
+            ],
             clock.now(),
         )?);
         if let Some(directory) = args.annotation_authority.as_ref() {

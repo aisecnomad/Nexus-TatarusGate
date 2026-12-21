@@ -99,8 +99,11 @@ def read_inputs(oid: str, tag: str, target: Path) -> None:
         if (mode != "100644" or kind != "blob" or name not in PUBLIC_INPUTS
                 or not 0 < int(size) <= PUBLIC_INPUTS[name]):
             raise ValueError("unexpected public signing input")
+        data = rebuild.run("request file", "git", "cat-file", "blob", blob)
+        if len(data) != int(size):
+            raise ValueError("signing input size changed")
         with (target / name).open("xb") as file:
-            file.write(rebuild.run("request file", "git", "cat-file", "blob", blob))
+            file.write(data)
     exact(target, set(PUBLIC_INPUTS))
 
 

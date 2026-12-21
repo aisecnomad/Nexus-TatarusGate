@@ -78,16 +78,53 @@ def public_image(reference):
     return reference.split("@")[0] + "@" + children[0]
 
 
+def _snapshot_regular(source, target=None, limit=None):
+    """Read or copy a regular file without following symlinks or blocking on FIFOs."""
+    import stat
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+    try:
+        fd = os.open(source, flags)
+    except OSError as error:
+        raise ValueError(f"expected a regular file: {source.name}") from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (limit is not None and info.st_size > limit):
+            raise ValueError(f"expected a bounded regular file: {source.name}")
+        hasher = hashlib.sha256()
+        total = 0
+        chunks = [] if target is None else None
+        writer = target.open("xb") if target is not None else None
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as reader:
+                while chunk := reader.read(1 << 20):
+                    total += len(chunk)
+                    if limit is not None and total > limit:
+                        raise ValueError(f"file exceeded size limit: {source.name}")
+                    hasher.update(chunk)
+                    if writer is not None:
+                        writer.write(chunk)
+                    else:
+                        chunks.append(chunk)
+        finally:
+            if writer is not None:
+                writer.close()
+        if total != info.st_size:
+            raise ValueError(f"file changed while reading: {source.name}")
+        return hasher.hexdigest(), None if target is not None else b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def digest(path):
-    with path.open("rb") as data:
-        return hashlib.file_digest(data, "sha256").hexdigest()
+    return _snapshot_regular(path)[0]
 
 
-def packaged(dist, revision):
+def packaged(dist, revision, stage=None):
     manifest = dist / "distribution.json"
     if manifest.is_symlink() or not manifest.is_file():
         raise ValueError("expected a regular distribution manifest")
-    raw = manifest.read_bytes()
+    manifest_sha, raw = _snapshot_regular(manifest, limit=1 << 20)
     receipt = json.loads(raw)
     if (not re.fullmatch("[0-9a-f]{40}", revision)
             or receipt.get("binary_source_commit") != revision
@@ -104,11 +141,16 @@ def packaged(dist, revision):
         raise ValueError("unexpected packaged image reference")
     chart = dist / f"tatarusgate-{version}.tgz"
     oci = dist / f"tatarusgate-{version}-linux-amd64.oci.tar"
+    resolved = []
     for path in (chart, oci):
-        if (path.is_symlink() or not path.is_file()
-                or digest(path) != receipt["files"][path.name]["sha256"]):
+        if path.is_symlink() or not path.is_file():
             raise ValueError("distributed file digest mismatch: " + path.name)
-    return chart, oci, image, hashlib.sha256(raw).hexdigest()
+        target = (stage / path.name) if stage is not None else None
+        sha, _ = _snapshot_regular(path, target=target)
+        if sha != receipt["files"][path.name]["sha256"]:
+            raise ValueError("distributed file digest mismatch: " + path.name)
+        resolved.append(target if target is not None else path)
+    return resolved[0], resolved[1], image, manifest_sha
 
 
 def install_calico(kubeconfig, context, private):
@@ -564,15 +606,15 @@ def verify_services(services, pods, gateway_name, release):
         if len(bindings) != 1 or any(
             bindings[0].get(key) != value
             for key, value in {"name": "tls", "protocol": "TCP", "port": port, "targetPort": "tls"}.items()
-        ):
+        ) or bindings[0].get("nodePort"):
             raise RuntimeError(f"unexpected TLS Service port for {name}")
         listeners = [
-            (container["name"], listener.get("protocol"), listener.get("containerPort"))
+            (container["name"], listener.get("protocol"), listener.get("containerPort"), listener.get("hostPort"))
             for container in pods[wanted]["spec"]["containers"]
             for listener in container.get("ports", [])
             if listener.get("name") == "tls"
         ]
-        if listeners != [(component, "TCP", port)]:
+        if listeners != [(component, "TCP", port, None)]:
             raise RuntimeError(f"wrong target container or TLS port for {name}")
         ports[role] = port
     return ports
@@ -916,12 +958,14 @@ def main():
     os.umask(0o077)
     os.environ["KIND_EXPERIMENTAL_PROVIDER"] = "docker"
     revision = output("git", "-C", str(REPO), "rev-parse", "--verify", "HEAD").decode("ascii").strip()
-    if output("git", "-C", str(REPO), "status", "--porcelain", "--untracked-files=no"):
+    if output("git", "-C", str(REPO), "status", "--porcelain"):
         raise ValueError("commission from a clean source revision")
-    chart, archive, service, manifest_sha = packaged(args.distribution.resolve(), revision)
-    images = {"services": service, "envoy": public_image(ENVOY), "client": public_image(CLIENT)}
     with tempfile.TemporaryDirectory(prefix="tatarus-kind-read-") as temporary:
         private = Path(temporary)
+        chart, archive, service, manifest_sha = packaged(
+            args.distribution.resolve(), revision, stage=private
+        )
+        images = {"services": service, "envoy": public_image(ENVOY), "client": public_image(CLIENT)}
         fixture = private / "fixture"
         fixture.mkdir(mode=0o700)
         fixtures("generate", fixture, service, images["client"])

@@ -958,9 +958,17 @@ impl RoutePorts {
                 answer: EngineAnswer::Allow(allowed),
             }),
             Err(reason) => {
-                let _released = self.shared.with_engine(|engine| {
+                match self.shared.with_engine(|engine| {
                     engine.close_operation(&operation, tatarus_core::Outcome::NotSent, None)
-                });
+                }) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::error!(%operation, "post-allow NotSent close found no open operation");
+                    }
+                    Err(_) => {
+                        tracing::error!(%operation, "post-allow NotSent close failed");
+                    }
+                }
                 Err(Refusal::new(reason, Stage::Authorize).with_trace(call.trace_id.clone()))
             }
         }

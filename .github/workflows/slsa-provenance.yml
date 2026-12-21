@@ -448,6 +448,8 @@ jobs:
           INPUT_COMMIT: ${{ vars.TATARUS_INPUT_COMMIT }}
         run: |
           set -euo pipefail
+          git fetch --no-tags --quiet origin main
+          [[ "$REQUEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
           mkdir -m 700 "$RUNNER_TEMP/trust"
           printf '%s' "$BUILDER" > "$RUNNER_TEMP/trust/builder.pub"
           printf '%s' "$FIRST" > "$RUNNER_TEMP/trust/maintainer-1.pub"
@@ -466,7 +468,11 @@ jobs:
 
   service-provenance:
     needs: service-authorization
-    if: needs.service-authorization.result == 'success' && github.event_name == 'push' && github.ref_protected
+    if: >-
+      needs.service-authorization.result == 'success' &&
+      github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected &&
+      github.repository_id == '1481738990' && github.repository_owner_id == '193167434' &&
+      github.ref_name == vars.TATARUS_BINARY_TAG
     strategy:
       matrix: ${{ fromJSON(needs.service-authorization.outputs.matrix) }}
     # Same tag requirement and parse-time grant as the source generator.
@@ -483,7 +489,10 @@ jobs:
 
   service-signatures:
     needs: [service-authorization, service-provenance]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected &&
+      github.repository_id == '1481738990' && github.repository_owner_id == '193167434' &&
+      github.ref_name == vars.TATARUS_BINARY_TAG
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     environment: release-1a-signing
@@ -504,38 +513,83 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --retry 2 --max-time 120 --max-filesize 536870912 --output cosign \
+            --tlsv1.2 --retry 2 --max-time 120 --max-filesize 536870912 --output cosign \
             https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
           echo '318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  cosign' | sha256sum --check --strict
           chmod 0500 cosign
           python3 -I -S - <<'PY'
-          import hashlib, json, os, pathlib, subprocess
+          import hashlib, json, os, pathlib, stat, subprocess, tempfile
+          def unique(pairs):
+              obj = {}
+              for key, value in pairs:
+                  if key in obj:
+                      raise SystemExit("duplicate JSON key in signing request")
+                  obj[key] = value
+              return obj
+          def no_constant(_value):
+              raise SystemExit("non-standard JSON constant in signing request")
+          def snapshot_file(source, target, limit):
+              if source.parent.is_symlink():
+                  raise SystemExit("symlinked signing input directory")
+              flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+              fd = os.open(source, flags)
+              try:
+                  info = os.fstat(fd)
+                  if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > limit:
+                      raise SystemExit("expected a bounded regular file")
+                  digest = hashlib.sha256()
+                  total = 0
+                  with os.fdopen(fd, "rb", closefd=False) as reader, target.open("xb") as writer:
+                      while chunk := reader.read(1 << 20):
+                          total += len(chunk)
+                          if total > limit:
+                              raise SystemExit("signing input exceeded size limit")
+                          digest.update(chunk)
+                          writer.write(chunk)
+                  if total != info.st_size:
+                      raise SystemExit("signing input changed while copying")
+                  return digest.hexdigest()
+              finally:
+                  os.close(fd)
           root = pathlib.Path("reviewed")
+          if root.is_symlink() or not root.is_dir():
+              raise SystemExit("expected a regular reviewed directory")
           approved = os.environ["APPROVED_SHA256"]
-          raw = (root / "request.json").read_bytes()
-          if hashlib.sha256(raw).hexdigest() != approved or approved != os.environ["REQUEST_SHA256"]:
-              raise SystemExit("signing request differs from the approved digest")
-          request = json.loads(raw)
-          build = request["build"]
-          if (build["commit"] != os.environ["GITHUB_SHA"] or build["tag"] != os.environ["GITHUB_REF_NAME"]
-                  or build["repository_id"] != os.environ["GITHUB_REPOSITORY_ID"]):
-              raise SystemExit("signing request differs from the tag push")
-          blobs = {}
-          for name in ("tatarus-connector", "tatarus-extproc-server", "tatarus-tokend", "tatarus-wald", "tatarusctl"):
-              blobs[root / "binaries" / name] = build["sha256"][name]
-              inventory = name + ".cdx.json"
-              blobs[root / "inventories" / inventory] = request["inventories_sha256"][inventory]
-          for path, digest in blobs.items():
-              if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
-                  raise SystemExit("expected a regular file")
-              with path.open("rb") as stream:
-                  if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+          with tempfile.TemporaryDirectory(prefix="sign-subjects-") as stage_dir:
+              os.chmod(stage_dir, 0o700)
+              stage = pathlib.Path(stage_dir)
+              req_copy = stage / "request.json"
+              if snapshot_file(root / "request.json", req_copy, 32 << 10) != approved or approved != os.environ["REQUEST_SHA256"]:
+                  raise SystemExit("signing request differs from the approved digest")
+              request = json.loads(req_copy.read_bytes(), object_pairs_hook=unique, parse_constant=no_constant)
+              if request.get("schema") != "service-signing-request-v1@tatarusgate":
+                  raise SystemExit("unexpected signing request schema")
+              build = request["build"]
+              if (os.environ.get("GITHUB_EVENT_NAME") != "push"
+                      or os.environ.get("GITHUB_REF_TYPE") != "tag"
+                      or os.environ.get("GITHUB_REF_PROTECTED") != "true"
+                      or os.environ.get("GITHUB_REPOSITORY_OWNER_ID") != "193167434"
+                      or build["commit"] != os.environ["GITHUB_SHA"]
+                      or build["tag"] != os.environ["GITHUB_REF_NAME"]
+                      or build["repository_id"] != os.environ["GITHUB_REPOSITORY_ID"]
+                      or os.environ.get("GITHUB_WORKFLOW_SHA") != build["commit"]):
+                  raise SystemExit("signing request differs from the protected tag push")
+              staged_blobs = []
+              for name in ("tatarus-connector", "tatarus-extproc-server", "tatarus-tokend", "tatarus-wald", "tatarusctl"):
+                  bin_copy = stage / name
+                  if snapshot_file(root / "binaries" / name, bin_copy, 536_870_912) != build["sha256"][name]:
                       raise SystemExit("signing subject changed")
-          pathlib.Path("bundles").mkdir()
-          for path in blobs:
-              subprocess.run(["./cosign", "sign-blob", "--yes", "--oidc-provider=github-actions",
-                              "--bundle", "bundles/" + path.name + ".sigstore.json", str(path)],
-                             check=True, timeout=120)
+                  staged_blobs.append(bin_copy)
+                  inventory = name + ".cdx.json"
+                  inv_copy = stage / inventory
+                  if snapshot_file(root / "inventories" / inventory, inv_copy, 32 << 20) != request["inventories_sha256"][inventory]:
+                      raise SystemExit("signing subject changed")
+                  staged_blobs.append(inv_copy)
+              pathlib.Path("bundles").mkdir()
+              for path in staged_blobs:
+                  subprocess.run(["./cosign", "sign-blob", "--yes", "--oidc-provider=github-actions",
+                                  "--bundle", "bundles/" + path.name + ".sigstore.json", str(path)],
+                                 check=True, timeout=120)
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -575,8 +629,9 @@ jobs:
         run: |
           set -euo pipefail
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --retry 2 --max-time 120 --max-filesize 536870912 --output "$RUNNER_TEMP/cosign" \
+            --tlsv1.2 --retry 2 --max-time 120 --max-filesize 536870912 --output "$RUNNER_TEMP/cosign" \
             https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          echo "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  $RUNNER_TEMP/cosign" | sha256sum --check --strict
           python3 -I -B tools/traceability/release_signing.py check-output \
             --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --request-sha256 "$APPROVED_SHA256" \
             --reviewed "$RUNNER_TEMP/reviewed" --provenance "$RUNNER_TEMP/provenance" \

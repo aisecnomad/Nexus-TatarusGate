@@ -47,6 +47,8 @@ def validate_budgets(plan):
         for arm in ("baseline", "gateway"):
             errors = limits[f"max_{arm}_errors"]
             require(count(errors, 0) and errors <= attempts, "invalid error budget")
+            require(limits["min_paired_successes"] + errors <= attempts,
+                    "contradictory error budget")
         require(count(limits["max_gateway_p99_ns"])
                 and count(limits["max_p99_difference_ns"], 0)
                 and count(limits["max_paired_delta_p99_ns"], 0),

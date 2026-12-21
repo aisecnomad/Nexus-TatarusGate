@@ -72,7 +72,18 @@ def package_chart(stage, digest, *, helm="helm"):
         rendered = subprocess.check_output([
             helm, "template", "engineering", stage / HELM_PACKAGE, *options, *flags,
         ], text=True)
-        require(reference in rendered, "rendered chart did not select this image manifest")
+        # Every container image in the rendered chart must be either this
+        # packaged single-image reference or the pinned Envoy image from values.
+        image_refs = [
+            match.group(1).strip().strip('"').strip("'")
+            for match in re.finditer(r"^\s*(?:-\s*)?image:\s*(.+?)\s*$", rendered, re.MULTILINE)
+        ]
+        require(image_refs, "rendered chart emitted no container images")
+        non_gateway = [ref for ref in image_refs if "envoyproxy/envoy@" not in ref]
+        require(
+            non_gateway and all(ref == reference for ref in non_gateway),
+            "rendered chart did not select this image manifest for every non-gateway container",
+        )
         for flag in ("--bootstrap-seed", "--bootstrap-journal"):
             require((flag in rendered) == bootstrap, f"unexpected {flag} in packaged chart")
         require(rendered.count("--bootstrap-not-after") == (2 if bootstrap else 0),

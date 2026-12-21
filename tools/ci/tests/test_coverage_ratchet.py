@@ -115,6 +115,29 @@ class TestBaselineFile(unittest.TestCase):
         with self.assertRaises(InputError):
             read_baseline(path)
 
+    def test_rejects_malformed_source_provenance_and_nonstandard_constants(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "baseline.json"
+            missing = baseline(80.0)
+            del missing["source"]
+            bad_commit = baseline(80.0)
+            bad_commit["source"]["commit"] = "not-a-sha"
+            bad_run = baseline(80.0)
+            bad_run["source"]["run"] = "http://insecure.example/run/1"
+            bad_date = baseline(80.0)
+            bad_date["source"]["date"] = "2026-02-30"
+            for bad in (missing, bad_commit, bad_run, bad_date):
+                path.write_text(json.dumps(bad), encoding="utf-8")
+                with self.subTest(bad=bad), self.assertRaises(InputError):
+                    read_baseline(path)
+            path.write_text(
+                '{"schema":"tatarus.coverage-baseline/v1","lines_percent":80.0,'
+                '"tolerance_pp":0.5,"source":{"commit":null,"run":null,"date":null,"x":NaN}}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(InputError):
+                read_baseline(path)
+
 
 class TestVerdicts(unittest.TestCase):
     def run_ratchet(self, pct, covered, count, base_pct=80.0, tol=0.5, env=None):

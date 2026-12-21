@@ -35,8 +35,8 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 SOURCES
 
 if [[ "$1" == phase5 ]]; then
-  curl --proto '=https' --proto-redir '=https' --retry 3 --fail --silent --show-error \
-    --location --max-time 180 https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --fail --silent --show-error \
+    --location --max-time 180 --max-filesize 1048576 https://www.postgresql.org/media/keys/ACCC4CF8.asc \
     --output "$root/pgdg.asc"
   printf '%s  %s\n' 0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76 \
     "$root/pgdg.asc" | sha256sum --check --strict -

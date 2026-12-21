@@ -179,7 +179,8 @@ def import_day(db, path, expected_pin, candidate, deadline, now):
         # Never roll back a prior failed measurement because a subsequent
         # line is unreadable. A retry must match every retained byte.
         db.commit()
-        raise ValueError(f"archive stopped at line {number}, prefix retained") from error
+        retained = "no lines retained" if number == 1 else f"prefix of {number - 1} lines retained"
+        raise ValueError(f"archive stopped at line {number}, {retained}") from error
     if failures:
         db.commit()
         raise ValueError(f"archive contains {failures} failed minutes, retained in status")

@@ -64,6 +64,23 @@ class CommissioningInputs(unittest.TestCase):
                 path.unlink()
                 moved.rename(path)
 
+    def test_symlinked_manifest_is_refused(self):
+        moved = self.manifest.rename(self.root / "manifest.moved")
+        self.manifest.symlink_to(moved)
+        with self.assertRaisesRegex(ValueError, "regular distribution manifest"):
+            packaged(self.root, self.revision)
+
+    def test_stage_copies_verified_artifacts_into_private_directory(self):
+        stage = self.root / "stage"
+        stage.mkdir(mode=0o700)
+        chart, oci, image, sha = packaged(self.root, self.revision, stage=stage)
+        self.assertEqual(chart, stage / self.chart.name)
+        self.assertEqual(oci, stage / self.oci.name)
+        self.assertEqual(chart.read_bytes(), self.chart.read_bytes())
+        self.assertEqual(oci.read_bytes(), self.oci.read_bytes())
+        self.assertEqual(image, self.receipt["oci_image"])
+        self.assertEqual(sha, hashlib.sha256(self.manifest.read_bytes()).hexdigest())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -814,10 +814,10 @@ class TheReleaseStepsAreExactlyThese(unittest.TestCase):
         # the semantic and signer tests in test_release_signing.py.
         service_jobs = {
             "service-build": "62dafe0d44f366e360b4c3eeb4300460e9ee2f452044dddd6e61d9b5f276bd7b",
-            "service-authorization": "a3ab1779834f2969815c4bab5d491d0e5afebe5a4743ccdb24eb5626ad295970",
-            "service-provenance": "8b9188b7d74159c64053a8057c8a9cc3d4327be8bc0f83be6122ef962a02d822",
-            "service-signatures": "250573b315af4dedd3ca9e15df779f3f375a23c0846c67554ada167542001dc9",
-            "service-verification": "04653cb8f0dda1a92f8a2e3a1ac32d12b636d8cf95a74ce2a308e3ce4b346642",
+            "service-authorization": "d427f11ce7332762b2d55d9c21b55a69866d8cc1487ecd9ee47d4c1985d3f15d",
+            "service-provenance": "9ff6bd19f4193107480f763f431da4753322eb546a92a51ef039e329c4fa30d8",
+            "service-signatures": "6a27f6fb76157ae0851386d44bc529124ebb82638b62177d21db6536503e6450",
+            "service-verification": "be850c068af564070735a0e35b21c34527817a0a7568995c259ab6daa79bedfc",
         }
         remaining = code[len(expected):]
         for name, digest in service_jobs.items():
