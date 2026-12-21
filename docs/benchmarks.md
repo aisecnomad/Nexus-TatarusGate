@@ -4,8 +4,10 @@
 sources, and says how to run them against TatarusGate and how to judge the
 results. None of the twelve model-based suites below has reported results for
 TatarusGate. The [deterministic benchmark](benchmark-results-deterministic.md)
-covers eleven in-process checks and a separate latency measurement. These
-observations leave the release gates unchanged.
+covers eleven in-process checks and a separate latency measurement. The
+[local-scanner detector results](benchmark-results-local-scanners.md) cover
+NotInject, BrowseSafe-Bench and LongPIBench with the deterministic scanners
+only. These observations leave the release gates unchanged.
 The specification leaves the final composition of the fixed LLM suite to
 Phase 3b (`INS-Q18`); the section
 [The fixed suite in the specification](#the-fixed-suite-in-the-specification)
