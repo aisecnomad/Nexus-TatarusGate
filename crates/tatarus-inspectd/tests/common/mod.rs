@@ -202,6 +202,7 @@ pub fn shared_by_two_tenants(service_time: Duration, limit: u16) -> AdmissionSha
 /// How one test's service is set up.
 pub struct Options {
     pub upstream: Option<(Destination, ModelPin)>,
+    pub upstream_classifier: Option<(Destination, DetectorPin)>,
     pub shares: AdmissionShares,
     pub served_pin: ModelPin,
     pub upstream_margin: Duration,
@@ -213,6 +214,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             upstream: None,
+            upstream_classifier: None,
             shares: shares(Duration::from_millis(10), 8),
             served_pin: served_pin(),
             upstream_margin: Duration::from_millis(100),
@@ -235,9 +237,17 @@ pub struct Served {
 impl Served {
     pub async fn spawn(pki: &Pki, options: Options) -> Self {
         let clock: Arc<ManualClock> = pki.clock.clone();
-        let fast_path = Arc::new(FastPath::new(
+        let upstream_classifier = options.upstream_classifier.map(|(destination, pin)| {
+            tatarus_inspectd::UpstreamClassifier {
+                client: pki.client(&pki.service),
+                destination,
+                pin,
+            }
+        });
+        let fast_path = Arc::new(FastPath::with_upstream(
             detector_pin(),
             FastPathLimits::default(),
+            upstream_classifier,
             clock.clone(),
         ));
         let upstream = options.upstream.map(|(destination, pin)| UpstreamAuditor {

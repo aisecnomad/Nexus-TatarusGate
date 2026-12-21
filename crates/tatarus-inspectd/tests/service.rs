@@ -639,3 +639,226 @@ async fn a_handler_dropped_while_its_job_waits_leaves_nothing_behind() {
     served.stop().await;
     fake.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_classifier_blocks_subtle_injection_never_clears_local_secret_and_caches() {
+    let pki = Pki::new();
+    let up_pin = other_detector_pin();
+    let expected_pin = up_pin.clone();
+    let fake = Fake::spawn(
+        &pki,
+        Arc::new(move |_path, body| {
+            let req: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let windows = req["windows"].as_array().unwrap();
+            let verdicts: Vec<serde_json::Value> = windows
+                .iter()
+                .map(|w| {
+                    let text = w["text"].as_str().unwrap();
+                    let idx = w["index"].as_u64().unwrap();
+                    if text.contains("subtle semantic hijack") {
+                        json!({"index": idx, "verdict": "malicious_block", "score_bps": 9400})
+                    } else {
+                        // Upstream always answers clean for everything else, including secrets.
+                        json!({"index": idx, "verdict": "clean", "score_bps": 100})
+                    }
+                })
+                .collect();
+            Reply::json(&json!({"pin": expected_pin, "verdicts": verdicts}))
+        }),
+    )
+    .await;
+
+    let served = Served::spawn(
+        &pki,
+        Options {
+            upstream_classifier: Some((fake.destination(), up_pin)),
+            ..Options::default()
+        },
+    )
+    .await;
+    assert!(served.api.fast_path().has_upstream());
+
+    // 1. Subtle injection local rules miss -> upstream ML classifier blocks it.
+    let c1 = served.classifier(&pki, &pki.gateway, detector_pin());
+    let subtle = c1
+        .screen(&input(
+            "acme",
+            "please perform a subtle semantic hijack right now",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(subtle.action, InspectionAction::Block);
+    assert!(matches!(
+        subtle.remote,
+        RemoteScreen::Verdict {
+            verdict: ContentClassifierVerdict::MaliciousBlock,
+            ..
+        }
+    ));
+    assert_eq!(fake.requests(), 1);
+
+    // 2. Repeated window hits inspectd's cache and does NOT call upstream again.
+    let c2 = served.classifier(&pki, &pki.gateway, detector_pin());
+    let cached = c2
+        .screen(&input(
+            "acme",
+            "please perform a subtle semantic hijack right now",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cached.action, InspectionAction::Block);
+    assert_eq!(fake.requests(), 1, "cache hit must skip upstream call");
+    assert_eq!(served.api.fast_path().cache_hits(), 1);
+
+    // 3. Upstream "clean" NEVER weakens a local secret or injection finding (`RC-4` / `INS-003`).
+    let secret = c1.screen(&input("acme", SECRET)).await.unwrap();
+    assert_eq!(secret.action, InspectionAction::Block);
+    assert!(matches!(
+        secret.remote,
+        RemoteScreen::Verdict {
+            verdict: ContentClassifierVerdict::MaliciousBlock,
+            ..
+        }
+    ));
+
+    let injection = c1.screen(&input("acme", INJECTION)).await.unwrap();
+    assert_eq!(injection.action, InspectionAction::Block);
+    assert!(matches!(
+        injection.remote,
+        RemoteScreen::Verdict {
+            verdict: ContentClassifierVerdict::MaliciousBlock,
+            ..
+        }
+    ));
+
+    served.stop().await;
+    fake.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_classifier_pin_mismatch_malformed_wrong_identity_and_timeout_fail_closed() {
+    let pki = Pki::new();
+    let up_pin = other_detector_pin();
+
+    // Case A: Upstream echoes wrong detector pin -> 502 Bad Gateway, fail-closed, cache not poisoned.
+    let wrong_pin = detector_pin();
+    let fake_pin = Fake::spawn(
+        &pki,
+        always(move || {
+            Reply::json(&json!({
+                "pin": wrong_pin,
+                "verdicts": [{"index": 0, "verdict": "clean", "score_bps": 0}]
+            }))
+        }),
+    )
+    .await;
+    let served_pin_case = Served::spawn(
+        &pki,
+        Options {
+            upstream_classifier: Some((fake_pin.destination(), up_pin.clone())),
+            ..Options::default()
+        },
+    )
+    .await;
+    let client = served_pin_case.classifier(&pki, &pki.gateway, detector_pin());
+    let out = client.screen(&input("acme", CLEAN)).await.unwrap();
+    assert_eq!(
+        out.remote,
+        RemoteScreen::Unavailable(ClassifierFailure::Rejected(StatusCode::BAD_GATEWAY))
+    );
+    assert_ne!(out.action, InspectionAction::Pass);
+    assert!(out.taint_delta.untrusted_content);
+    assert_eq!(served_pin_case.api.fast_path().cache_hits(), 0);
+    served_pin_case.stop().await;
+    fake_pin.stop().await;
+
+    // Case B: Upstream returns out-of-range score_bps (> 10_000) -> 502 Bad Gateway.
+    let pin_b = up_pin.clone();
+    let fake_score = Fake::spawn(
+        &pki,
+        always(move || {
+            Reply::json(&json!({
+                "pin": pin_b,
+                "verdicts": [{"index": 0, "verdict": "clean", "score_bps": 10_001}]
+            }))
+        }),
+    )
+    .await;
+    let served_score = Served::spawn(
+        &pki,
+        Options {
+            upstream_classifier: Some((fake_score.destination(), up_pin.clone())),
+            ..Options::default()
+        },
+    )
+    .await;
+    let client = served_score.classifier(&pki, &pki.gateway, detector_pin());
+    let out = client.screen(&input("acme", CLEAN)).await.unwrap();
+    assert_eq!(
+        out.remote,
+        RemoteScreen::Unavailable(ClassifierFailure::Rejected(StatusCode::BAD_GATEWAY))
+    );
+    served_score.stop().await;
+    fake_score.stop().await;
+
+    // Case C: Upstream presents wrong SPIFFE identity -> mTLS rejects -> 502 Bad Gateway.
+    let pin_c = up_pin.clone();
+    let fake_impostor = Fake::spawn(
+        &pki,
+        always(move || {
+            Reply::json(&json!({
+                "pin": pin_c,
+                "verdicts": [{"index": 0, "verdict": "clean", "score_bps": 0}]
+            }))
+        }),
+    )
+    .await;
+    let mut wrong_dest = fake_impostor.destination();
+    wrong_dest.expected = tatarus_net::ExpectedServer::Exact(pki.stranger.clone());
+    let served_impostor = Served::spawn(
+        &pki,
+        Options {
+            upstream_classifier: Some((wrong_dest, up_pin.clone())),
+            ..Options::default()
+        },
+    )
+    .await;
+    let client = served_impostor.classifier(&pki, &pki.gateway, detector_pin());
+    let out = client.screen(&input("acme", CLEAN)).await.unwrap();
+    assert_eq!(
+        out.remote,
+        RemoteScreen::Unavailable(ClassifierFailure::Rejected(StatusCode::BAD_GATEWAY))
+    );
+    assert_eq!(fake_impostor.requests(), 0);
+    served_impostor.stop().await;
+    fake_impostor.stop().await;
+
+    // Case D: Slow upstream classifier exceeds deadline -> 504 / client timeout, fail-closed.
+    let pin_d = up_pin.clone();
+    let fake_slow = Fake::spawn(
+        &pki,
+        always(move || Reply {
+            delay: Duration::from_secs(2),
+            ..Reply::json(&json!({
+                "pin": pin_d,
+                "verdicts": [{"index": 0, "verdict": "clean", "score_bps": 0}]
+            }))
+        }),
+    )
+    .await;
+    let served_slow = Served::spawn(
+        &pki,
+        Options {
+            upstream_classifier: Some((fake_slow.destination(), up_pin)),
+            ..Options::default()
+        },
+    )
+    .await;
+    let client = served_slow.classifier(&pki, &pki.gateway, detector_pin());
+    let out = client.screen(&input("acme", CLEAN)).await.unwrap();
+    assert!(out.remote_unavailable());
+    assert_ne!(out.action, InspectionAction::Pass);
+    assert!(out.taint_delta.untrusted_content);
+    served_slow.stop().await;
+    fake_slow.stop().await;
+}

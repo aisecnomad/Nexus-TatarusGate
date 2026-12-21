@@ -35,6 +35,9 @@ tempfile.workspace = true
 proptest.workspace = true
 criterion.workspace = true
 tatarus-canon = { path = "../tatarus-canon", version = "0.1.0" }
+tatarus-inference = { path = "../tatarus-inference", version = "0.1.0" }
+tatarus-net.workspace = true
+tokio.workspace = true
 
 [[example]]
 name = "security_benchmark"

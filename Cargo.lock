@@ -2659,8 +2659,10 @@ dependencies = [
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
+ "tatarus-inference",
  "tatarus-inspection",
  "tatarus-mcp",
+ "tatarus-net",
  "tatarus-pep",
  "tatarus-policy",
  "tatarus-registry",
@@ -2669,6 +2671,7 @@ dependencies = [
  "tatarus-trust",
  "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

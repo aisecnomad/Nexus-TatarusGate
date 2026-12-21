@@ -28,7 +28,7 @@ use clap::{Parser, Subcommand};
 use tatarus_core::{Clock, SystemClock};
 use tatarus_inspectd::config::{Checked, Config};
 use tatarus_inspectd::deep_path::{DeepPath, UpstreamAuditor};
-use tatarus_inspectd::fast_path::FastPath;
+use tatarus_inspectd::fast_path::{FastPath, UpstreamClassifier};
 use tatarus_inspectd::log::StderrLog;
 use tatarus_inspectd::server::{InspectionApi, serve_inspection};
 use tatarus_net::{Client, IdentitySource, server_config};
@@ -101,13 +101,17 @@ async fn reload_on_hangup(identity: Arc<IdentitySource>) {
 
 fn describe(checked: &Checked) -> String {
     format!(
-        "identity {}, {} classify caller(s), {} audit caller(s), {} tenant(s), detector {} {}, auditor model {} ({}), upstream auditor {}",
+        "identity {}, {} classify caller(s), {} audit caller(s), {} tenant(s), detector {} {}, upstream classifier {}, auditor model {} ({}), upstream auditor {}",
         checked.spiffe_id,
         checked.classify_callers.len(),
         checked.audit_callers.len(),
         checked.deep_path.admission.tenants.len(),
         checked.detector_pin.model_id,
         checked.detector_pin.version,
+        checked.upstream_classifier.as_ref().map_or_else(
+            || "none (deterministic scanners only)".to_owned(),
+            |upstream| format!("{} {}", upstream.pin.model_id, upstream.pin.version)
+        ),
         checked.deep_path.pin.model_id(),
         checked.deep_path.pin.model_family(),
         checked.upstream.as_ref().map_or_else(
@@ -125,9 +129,19 @@ async fn run_serve(checked: Checked) -> Result<()> {
     let tls =
         server_config(identity.clone(), checked.tls_policy.clone()).context("listener TLS")?;
 
-    let fast_path = Arc::new(FastPath::new(
+    let upstream_classifier =
+        checked
+            .upstream_classifier
+            .as_ref()
+            .map(|target| UpstreamClassifier {
+                client: Client::new(identity.clone()),
+                destination: target.destination.clone(),
+                pin: target.pin.clone(),
+            });
+    let fast_path = Arc::new(FastPath::with_upstream(
         checked.detector_pin.clone(),
         checked.fast_path_limits,
+        upstream_classifier,
         clock.clone(),
     ));
     let upstream = checked.upstream.as_ref().map(|target| UpstreamAuditor {

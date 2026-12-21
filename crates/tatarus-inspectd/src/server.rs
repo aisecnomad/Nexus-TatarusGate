@@ -262,7 +262,7 @@ impl InspectionApi {
                 return self.refuse(caller, None, CLASSIFY_PATH, status, code);
             }
         };
-        match self.fast_path.classify(caller, &request) {
+        match self.fast_path.classify(caller, &request).await {
             Ok(verdicts) => json(
                 StatusCode::OK,
                 &ClassifyEnvelope {

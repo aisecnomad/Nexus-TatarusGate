@@ -359,3 +359,55 @@ fn the_limits_reach_the_deep_path_and_the_listener() {
         Duration::from_millis(1_500)
     );
 }
+
+#[test]
+fn check_config_accepts_and_validates_upstream_classifier() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config();
+    config["upstream_classifier"] = serde_json::json!({
+        "host": "classifier.tatarus.internal",
+        "port": 8443,
+        "spiffe_id": format!("spiffe://{DOMAIN}/ns/tatarus-system/sa/classifier-model"),
+        "pin": {
+            "model_id": "deberta-v3-injection",
+            "version": "2026.12",
+            "tokenizer_id": "spm-v3",
+            "uncertain_low_bps": 4000,
+            "block_threshold_bps": 8000,
+        },
+    });
+    config["limits"] = serde_json::json!({
+        "max_classifier_upstream_call_ms": 2_000,
+        "classifier_upstream_margin_ms": 20,
+    });
+    let output = check_config(&fixture.write(&config));
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("upstream classifier deberta-v3-injection"),
+        "{stdout}"
+    );
+
+    // Invalid threshold order in upstream_classifier.pin must fail closed.
+    config["upstream_classifier"]["pin"]["uncertain_low_bps"] = serde_json::json!(9000);
+    let output = check_config(&fixture.write(&config));
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("detector_pin"),
+        "{}",
+        stderr(&output)
+    );
+
+    // Out-of-bounds max_classifier_upstream_call_ms must fail closed and name the limit.
+    let mut bad_limit = fixture.config();
+    bad_limit["limits"] = serde_json::json!({
+        "max_classifier_upstream_call_ms": 60_001,
+    });
+    let output = check_config(&fixture.write(&bad_limit));
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("limits.max_classifier_upstream_call_ms"),
+        "{}",
+        stderr(&output)
+    );
+}

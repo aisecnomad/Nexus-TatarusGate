@@ -47,11 +47,13 @@
 //! # What is not built
 //!
 //! No model runs in this process: there is no in-process inference, no
-//! tokenizer and no GPU. A deployment that wants a model-backed deep path runs
-//! the auditor model as a service of its own, which answers the same
-//! `/v1/audit` contract, and names it in the configuration with its SPIFFE ID
-//! and its [`ModelPin`]. The classifier route is served by the deterministic
-//! scanners alone.
+//! tokenizer and no GPU. A deployment that wants a model-backed fast path or
+//! deep path runs the classifier or auditor model as a service of its own
+//! answering `/v1/classify` or `/v1/audit` over mutual TLS, and names it in
+//! the configuration with its SPIFFE ID and pin (`DetectorPin` / [`ModelPin`]).
+//! Without an upstream classifier, `/v1/classify` is served by the
+//! deterministic scanners alone; with one configured, local and upstream
+//! verdicts combine strictly restrict-only (`local ⊔ upstream`).
 //!
 //! # What is logged
 //!
@@ -75,10 +77,13 @@ mod refusals;
 pub mod server;
 pub mod wire;
 
-pub use config::{Checked, Config, ConfigError, UpstreamTarget};
+pub use config::{Checked, Config, ConfigError, UpstreamClassifierTarget, UpstreamTarget};
 pub use deep_path::{
     AdmissionShares, AuditRefusal, DeepPath, DeepPathConfig, DeepPathError, TenantShare,
     UpstreamAuditor, WorkerPool,
 };
-pub use fast_path::{ClassifyRefusal, FastPath, FastPathLimits, NO_POLICY_BUNDLE, verdict_for};
+pub use fast_path::{
+    ClassifyRefusal, DEFAULT_CLASSIFIER_UPSTREAM_MARGIN, DEFAULT_MAX_CLASSIFIER_UPSTREAM_CALL,
+    FastPath, FastPathLimits, NO_POLICY_BUNDLE, UpstreamClassifier, verdict_for,
+};
 pub use server::{BodyLimits, InspectionApi, serve_inspection};

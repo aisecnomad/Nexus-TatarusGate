@@ -55,7 +55,8 @@ pub struct ClassifyEnvelope<'a> {
 }
 
 /// One window's verdict.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerdictWire {
     /// The window's index, as the caller sent it.
     pub index: usize,
@@ -63,6 +64,40 @@ pub struct VerdictWire {
     pub verdict: ContentClassifierVerdict,
     /// The highest detector score on the window, in basis points.
     pub score_bps: u16,
+}
+
+/// One normalised window forwarded to an upstream classifier. Never logged.
+#[derive(Serialize)]
+pub struct UpstreamWindowWire<'a> {
+    /// The window's index, echoed by the upstream classifier.
+    pub index: usize,
+    /// The normalised text. Never logged.
+    pub text: &'a str,
+}
+
+/// The request this service sends to its pinned upstream fast-path classifier.
+#[derive(Serialize)]
+pub struct UpstreamClassifyRequest<'a> {
+    /// [`tatarus_inference::CLASSIFY_REQUEST_SCHEMA`].
+    pub schema: &'static str,
+    /// The upstream detector pin, which it must echo verbatim.
+    pub pin: &'a DetectorPin,
+    /// The data zone of the content.
+    pub zone: DataZone,
+    /// The remaining budget for the upstream, in milliseconds.
+    pub deadline_ms: u64,
+    /// The cache-miss windows to classify.
+    pub windows: Vec<UpstreamWindowWire<'a>>,
+}
+
+/// The envelope an upstream fast-path classifier answers with.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamClassifyEnvelope {
+    /// The detector pin the upstream claims to have answered under.
+    pub pin: DetectorPin,
+    /// One verdict per requested window.
+    pub verdicts: Vec<VerdictWire>,
 }
 
 /// An audit request, `tatarus/audit-request/v1`, as `AuditorClient` sends it.
