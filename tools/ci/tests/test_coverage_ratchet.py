@@ -53,7 +53,7 @@ def baseline(percent=80.0, tolerance=0.5):
 
 class TestCurrentPercent(unittest.TestCase):
     def test_reads_line_totals(self):
-        self.assertEqual(current_percent(export(87.51, 12051, 13770))[0], 87.51)
+        self.assertEqual(current_percent(export(87.51, 8751, 10000))[0], 87.51)
 
     def test_rejects_missing_totals(self):
         with self.assertRaises(InputError):
@@ -65,15 +65,34 @@ class TestCurrentPercent(unittest.TestCase):
         with self.assertRaises(InputError):
             current_percent(export(50.0, 20, 10))
 
+    def test_disagreed_empty_ambiguous_and_mistyped_totals_fail(self):
+        two = export(99, 99, 100)
+        two["data"] *= 2
+        for bad in (two, export(99, 2, 10), export(0, 0, 0), export(50, True, 2),
+                    export("50", 1, 2), export(50, 1, 2.0), export(50, 1, "2")):
+            with self.subTest(bad=bad), self.assertRaises(InputError):
+                current_percent(bad)
+
+    def test_llvm_fractional_percentage_is_derived_from_counts(self):
+        self.assertEqual(current_percent(export(66.666666666667, 2, 3)), (66.67, 2, 3))
+
 
 class TestBaselineFile(unittest.TestCase):
     def test_shipped_baseline_is_valid(self):
-        # The floor starts at 0.0, which arms nothing, and the one-file PR that
-        # records the first run raises it; this test must pass on both.
         shipped = read_baseline(BASELINE)
-        self.assertGreaterEqual(shipped["lines_percent"], 0.0)
-        self.assertLessEqual(shipped["lines_percent"], 100.0)
-        self.assertGreater(shipped["tolerance_pp"], 0.0)
+        if shipped["lines_percent"] is None:
+            self.assertRegex(shipped["source"]["commit"], r"^[0-9a-f]{40}$")
+        else:
+            self.assertGreater(shipped["lines_percent"], shipped["tolerance_pp"])
+        self.assertLessEqual(shipped["tolerance_pp"], 0.5)
+
+    def test_disabled_baselines_and_unpinned_references_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "baseline.json"
+            for bad in (baseline(0), baseline(0.5), baseline(None), baseline(80, 0.51)):
+                path.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(InputError):
+                    read_baseline(path)
 
     def test_rejects_a_boolean_percentage(self):
         with tempfile.NamedTemporaryFile(
@@ -114,19 +133,19 @@ class TestVerdicts(unittest.TestCase):
             )
 
     def test_passes_at_the_floor(self):
-        proc = self.run_ratchet(79.6, 1, 2)
+        proc = self.run_ratchet(79.5, 795, 1000)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("pass", proc.stdout)
 
     def test_fails_below_the_floor(self):
-        proc = self.run_ratchet(79.4, 1, 2)
+        proc = self.run_ratchet(79.4, 794, 1000)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("REGRESSION", proc.stdout)
         self.assertIn("below the floor", proc.stderr)
 
     def test_improvement_offers_the_armed_baseline(self):
         proc = self.run_ratchet(
-            83.25, 2, 3,
+            83.25, 333, 400,
             env={
                 "GITHUB_SHA": "a" * 40,
                 "GITHUB_SERVER_URL": "https://github.com",
@@ -152,9 +171,66 @@ class TestVerdicts(unittest.TestCase):
         self.assertIn("input error", proc.stderr)
 
 
+class TestBootstrap(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        self.src = root / "baseline.json"
+        self.now = root / "current.json"
+        self.ref = root / "reference.json"
+        self.pin = "4" * 40
+        pending = baseline(None)
+        pending["source"]["commit"] = self.pin
+        self.src.write_text(json.dumps(pending))
+        self.now.write_text(json.dumps(export(79.5, 795, 1000)))
+        self.ref.write_text(json.dumps(export(80, 800, 1000)))
+
+    def invoke(self, *args):
+        return subprocess.run(
+            [sys.executable, str(RATCHET), "--baseline", self.src, *args],
+            capture_output=True, text=True,
+        )
+
+    def compare(self):
+        return self.invoke("--current", self.now, "--reference", self.ref,
+                           "--reference-commit", self.pin)
+
+    def test_plan_prints_the_pinned_commit_until_a_measurement_is_committed(self):
+        self.assertEqual(self.invoke("--plan").stdout, f"reference_commit={self.pin}\n")
+        self.src.write_text(json.dumps(baseline()))
+        self.assertEqual(self.invoke("--plan").stdout, "reference_commit=\n")
+        self.assertEqual(self.compare().returncode, 2)
+
+    def test_no_reference_wrong_checkout_or_duplicate_path_is_not_a_pass(self):
+        self.assertEqual(self.invoke("--current", self.now).returncode, 2)
+        self.assertEqual(self.invoke("--current", self.now, "--reference", self.ref,
+                                    "--reference-commit", "f" * 40).returncode, 2)
+        self.ref = self.now
+        self.assertEqual(self.compare().returncode, 2)
+
+    def test_regression_is_detected_even_before_a_reviewed_floor_exists(self):
+        within = self.compare()
+        self.assertEqual(within.returncode, 0, within.stderr)
+        self.assertIn('"lines_percent": 80.0', within.stdout)
+        self.assertIn(f'"commit": "{self.pin}"', within.stdout)
+        self.now.write_text(json.dumps(export(79.49, 7949, 10000)))
+        below = self.compare()
+        self.assertEqual(below.returncode, 1, below.stderr)
+        self.assertIn("REGRESSION", below.stdout)
+
+    def test_bad_reference_fails_closed(self):
+        for broken in ('{', '[]', '{"type":1,"type":2}', json.dumps(export(0, 0, 10))):
+            self.ref.write_text(broken)
+            result = self.compare()
+            self.assertEqual(result.returncode, 2, result)
+            self.assertNotIn("Traceback", result.stderr)
+        self.ref.unlink()
+        self.assertEqual(self.compare().returncode, 2)
+
+
 class TestWorkflowWiring(unittest.TestCase):
-    """The lane must reference the pinned fetch, the baseline and the ratchet,
-    and must stay out of merge-blocking paths."""
+    """The coverage workflow compares both exports on the reviewed toolchain."""
 
     @classmethod
     def setUpClass(cls):
@@ -170,9 +246,14 @@ class TestWorkflowWiring(unittest.TestCase):
             with self.subTest(needle=needle):
                 self.assertIn(needle, self.code)
 
-    def test_reports_without_blocking_merges(self):
+    def test_measures_the_pinned_reference_and_keeps_both_exports(self):
         self.assertIn("workflow_dispatch:", self.code)
-        self.assertNotIn("pull_request:", self.code)
+        self.assertIn("pull_request:\n    paths:", self.code)
+        self.assertIn("ref: ${{ steps.plan.outputs.reference_commit }}", self.code)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$EXPECTED"', self.code)
+        self.assertIn("--reference-commit", self.code)
+        self.assertEqual(self.code.count("llvm-cov --workspace --locked --json"), 2)
+        self.assertIn("coverage-full.json\n            coverage-reference.json", self.code)
 
     def test_workflow_file_stays_named_coverage(self):
         self.assertIn("name: Coverage", self.code)
