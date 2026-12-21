@@ -4,6 +4,7 @@ import argparse
 import gzip
 import hashlib
 import os
+import re
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -47,20 +48,35 @@ def normalize_chart(package, output):
                  "tatarusgate/values.schema.json"} <= names, "incomplete Helm chart")
 
 
-def package_chart(stage, digest):
-    example = CHART / "examples/engineering.yaml"
-    (stage / VALUES).write_text(f'image:\n  digest: "{digest}"\n', encoding="ascii")
-    options = ["-f", example, "-f", stage / VALUES]
+def package_chart(stage, digest, *, helm="helm"):
+    """Render the exact normalized archive shipped with the single-image build."""
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and digest != "sha256:" + "0" * 64,
+            "expected a nonzero OCI manifest digest")
+    # This private build does not publish an image. Consumers substitute their
+    # verified registry reference after importing the archive by digest.
+    reference = f"registry.invalid/tatarusgate/services@{digest}"
+    (stage / VALUES).write_text(f'images:\n  services: "{reference}"\n', encoding="ascii")
+    options = ["-f", CHART / "ci/render-values.yaml", "-f", stage / VALUES]
     with TemporaryDirectory(dir=stage.parent) as work:
-        subprocess.run(["helm", "lint", "--strict", CHART, *options], check=True, stdout=sys.stderr)
-        subprocess.run(["helm", "package", CHART, "--destination", work], check=True, stdout=sys.stderr)
+        subprocess.run([helm, "lint", "--strict", CHART, *options], check=True, stdout=sys.stderr)
+        # The composite source chart and this distribution have distinct versions.
+        subprocess.run([helm, "package", CHART, "--version", image.VERSION,
+                        "--app-version", image.VERSION, "--destination", work],
+                       check=True, stdout=sys.stderr)
         normalize_chart(Path(work) / HELM_PACKAGE, stage / HELM_PACKAGE)
-    for mode in ("true", "false"):
+    # Unix millisecond 1 is intentionally expired. Never mint an active
+    # initialization window during the offline packaging check.
+    for bootstrap in (True, False):
+        flags = (["--set", "bootstrap.backend=true,bootstrap.revocation=true,bootstrap.notAfter=1"]
+                 if bootstrap else [])
         rendered = subprocess.check_output([
-            "helm", "template", "engineering", stage / HELM_PACKAGE, *options,
-            "--set", f"bootstrap={mode}",
+            helm, "template", "engineering", stage / HELM_PACKAGE, *options, *flags,
         ], text=True)
-        require("@" + digest in rendered, "rendered chart did not select this image manifest")
+        require(reference in rendered, "rendered chart did not select this image manifest")
+        for flag in ("--bootstrap-seed", "--bootstrap-journal"):
+            require((flag in rendered) == bootstrap, f"unexpected {flag} in packaged chart")
+        require(rendered.count("--bootstrap-not-after") == (2 if bootstrap else 0),
+                "unexpected bootstrap deadlines in packaged chart")
 
 
 def sums(stage):

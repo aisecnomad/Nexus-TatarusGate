@@ -10,11 +10,17 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools" / "ci"))
+sys.path.insert(0, str(ROOT / "deploy" / "rehearsal" / "commission"))
+import engineering_distribution as distribution
+from kind_read import verify_services
+
 CHART = ROOT / "deploy" / "helm" / "tatarusgate"
 FIXTURE = CHART / "ci" / "render-values.yaml"
 HELM = os.environ.get("HELM") or shutil.which("helm") or "/tmp/helm-4.3.3/linux-amd64/helm"
@@ -412,6 +418,74 @@ class CompositeChartTests(unittest.TestCase):
             records_tls["tls_certificates"][0]["private_key"]["filename"],
             "/run/tatarus/envoy-client/tls.key",
         )
+
+    def test_services_resolve_to_single_named_listeners_and_envoy_upstreams(self):
+        services = by_kind(self.documents, "Service")
+        pods = {}
+        gateway = "r1a-gateway-generated-name"
+        for workload in self.workloads:
+            name = workload["metadata"]["name"]
+            pod = workload["spec"]["template"]
+            pods[gateway if workload["kind"] == "Deployment" else name + "-0"] = pod
+
+        ports = verify_services(services, pods, gateway, "r1a")
+        bootstrap, = by_kind(self.documents, "ConfigMap")
+        resources = yaml.safe_load(bootstrap["data"]["envoy.yaml"])["static_resources"]
+        listener, = resources["listeners"]
+        self.assertEqual(listener["address"]["socket_address"]["port_value"], ports["gateway"])
+        destinations = {"gate": "processor", "records": "connector"}
+        self.assertCountEqual([c["name"] for c in resources["clusters"]], destinations)
+        for cluster in resources["clusters"]:
+            role = destinations[cluster["name"]]
+            endpoints, = cluster["load_assignment"]["endpoints"]
+            target, = endpoints["lb_endpoints"]
+            self.assertEqual(target["endpoint"]["address"]["socket_address"],
+                             {"address": f"r1a-{role}", "port_value": ports[role]})
+
+        def altered(name, change):
+            changed = copy.deepcopy(services)
+            spec = next(s["spec"] for s in changed if s["metadata"]["name"] == name)
+            change(spec)
+            return changed
+
+        for broken in (
+            services[:-1],
+            altered("r1a-wal-0", lambda s: s["selector"].pop("tatarusgate.io/replica")),
+            altered("r1a-processor", lambda s: s["ports"][0].update(port=8443)),
+            altered("r1a-connector", lambda s: s["ports"][0].update(targetPort="backend")),
+            altered("r1a-gateway", lambda s: s.update(type="LoadBalancer")),
+        ):
+            with self.assertRaises(RuntimeError):
+                verify_services(broken, pods, gateway, "r1a")
+        with self.assertRaisesRegex(RuntimeError, "must select only"):
+            verify_services(services, dict(pods, duplicate=pods[gateway]), gateway, "r1a")
+        changed = copy.deepcopy(pods)
+        changed[gateway]["spec"]["containers"][0]["ports"][0]["containerPort"] = 9443
+        with self.assertRaisesRegex(RuntimeError, "wrong target container"):
+            verify_services(services, changed, gateway, "r1a")
+
+    def test_single_image_archive_uses_the_composite_chart_and_exact_manifest(self):
+        digest = "sha256:" + "a" * 64
+        with tempfile.TemporaryDirectory() as root:
+            stage = Path(root)
+            distribution.package_chart(stage, digest, helm=HELM)
+            archive = stage / distribution.HELM_PACKAGE
+            values = stage / distribution.VALUES
+            self.assertEqual(yaml.safe_load(values.read_text()), {
+                "images": {"services": f"registry.invalid/tatarusgate/services@{digest}"}
+            })
+            rendered = subprocess.check_output(
+                [HELM, "template", "r1a", archive, "-f", FIXTURE, "-f", values],
+                text=True, timeout=30,
+            )
+        docs = [doc for doc in yaml.safe_load_all(rendered) if doc]
+        workloads = by_kind(docs, "Deployment") + by_kind(docs, "StatefulSet")
+        self.assertEqual(len(workloads), 8)
+        for workload in workloads:
+            spec = workload["spec"]["template"]["spec"]
+            for container in spec["initContainers"] + spec["containers"]:
+                if container["name"] != "gateway":
+                    self.assertEqual(container["image"], f"registry.invalid/tatarusgate/services@{digest}")
 
     def test_bootstrap_not_after_renders_exact_unix_ms_when_enabled(self) -> None:
         docs = render(

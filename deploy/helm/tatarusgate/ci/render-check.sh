@@ -46,7 +46,7 @@ if ! "$yaml_python" -I -c 'import yaml' >/dev/null 2>&1 && [[ -x /usr/bin/python
   yaml_python=/usr/bin/python3
 fi
 "$yaml_python" -I "$chart/ci/check_mounts.py" "$rendered"
-"$yaml_python" -I "$root/tools/helm/test_chart.py" --helm "$helm"
+"$yaml_python" -I -B "$root/tools/helm/test_chart.py" --helm "$helm"
 
 # Verify securityAdaptersConfig mode renders --security-adapters cleanly.
 "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \

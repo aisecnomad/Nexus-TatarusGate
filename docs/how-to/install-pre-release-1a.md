@@ -92,41 +92,21 @@ findings as well: a passing threshold is not a claim of no vulnerabilities.
 The scan describes those exact images and that database snapshot, not a
 future rebuild, a deployment or every external dependency.
 
-The required [disposable cluster rehearsal](../../.github/workflows/engineering-distribution.yml)
-consumes the same verified images and packaged chart. It uses pinned kind,
-Kubernetes and Calico inputs to exercise an authenticated read, missing
-authorization and unapproved-write refusals, selected network-denial cases
-with positive controls, and connector replacement on the retained volume.
-Inspect `pre-release-1a-cluster-<full-commit>` for that run's result. The
-[fixture guide](../../examples/release-1a/README.md) explains its development
-CA, synthetic pod identities and other test-trust boundaries. This short
-rehearsal is not an approved-write deployment, a latency qualification,
-independent review or the 30-day revocation series.
-
 ## Run the downloaded candidate in a disposable cluster
 
-> **Not runnable at this revision.** The runner in this section installs the
-> per-service chart that was folded into
-> [`deploy/helm/tatarusgate`](../../deploy/helm/tatarusgate/README.md). It was not
-> ported to the consolidated chart and stops at start-up without creating
-> anything ([known limit DOC-6](../kernel/known-limits.md#library-claims-that-are-not-a-live-control-tg-aud-077)).
-> The rehearsal that Verified CI runs against the consolidated chart is the
-> [commissioned `kind` exercise](../../deploy/rehearsal/commission/README.md).
-> The procedure below is kept as the record of how the per-service rehearsal ran.
+The [current Helm chart](../../deploy/helm/tatarusgate/README.md) uses a single
+service image containing all five binaries. The per-service images above
+remain useful for individual service evaluation. Do not put one of them
+in `images.services`. The [retired rehearsal](../../examples/release-1a/README.md)
+explains the migration.
 
-Use a dedicated Linux amd64 runner with a **local rootful Docker daemon**,
-Python 3.12 with `venv`, Bash, curl, Git, the GitHub CLI and the native build
-prerequisites for the repository's Rust 1.100.0 toolchain. The fixture and
-probe are compiled locally; the deployed service binaries come from the
-downloaded candidate. Allow network access to the pinned tool and image
-sources. Do not use a production Docker daemon or a remote Docker context.
-
-Select a successful reviewed workflow run and its full **built commit**.
-For a pull-request run this can be a synthetic merge commit, not the pull
-request's head. Check out that exact revision in a clean, separately
-reviewed source copy. Set `RUN_ID` and `COMMIT` from the trusted run record,
-then run the following from that checkout's root. Keep the complete
-download: the runner rejects added, missing or changed inventory files.
+Use the **commissioned** artifact of the same reviewed run. It includes a
+separately built unified distribution, a Calico read receipt and a distinct
+backend recovery observation. These have their own digests and evidence
+scope. Verify the actual built revision, including any synthetic merge
+commit, before selecting a download. Use a clean matching checkout and a
+disposable Linux amd64 runner with a local Docker daemon and the
+[commissioning prerequisites](../../deploy/rehearsal/commission/README.md).
 
 ```sh
 set -eu
@@ -135,62 +115,25 @@ umask 077
 : "${COMMIT:?Set the full built source commit}"
 test "$(git rev-parse HEAD)" = "$COMMIT"
 test -z "$(git status --porcelain)"
-REHEARSAL_DIR="$(mktemp -d "$HOME/tatarus-1a.XXXXXXXX")"
+work="$(mktemp -d "$HOME/tatarus-1a.XXXXXXXX")"
 gh run download "$RUN_ID" --repo aisecnomad/Nexus-TatarusGate \
-  --name "pre-release-1a-$COMMIT" --dir "$REHEARSAL_DIR/artifacts"
-python3.12 -m venv "$REHEARSAL_DIR/python"
-"$REHEARSAL_DIR/python/bin/python" -m pip install \
-  --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
-"$REHEARSAL_DIR/python/bin/python" -I -B tools/traceability/package_candidate.py \
-  --verify "$REHEARSAL_DIR/artifacts/distribution"
-bash tools/helm/fetch_helm.sh "$REHEARSAL_DIR/helm"
-rustup toolchain install 1.100.0 --profile minimal --no-self-update
-export CARGO_TARGET_DIR="$REHEARSAL_DIR/target"
-cargo +1.100.0 build --release --locked -p tatarus-extproc-server \
-  --example chart_fixture --message-format=json \
-  > "$REHEARSAL_DIR/chart-fixture-build.jsonl"
-python3 - "$REHEARSAL_DIR" <<'PY'
-import json
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[1])
-records = [json.loads(line) for line in
-           (root / "chart-fixture-build.jsonl").read_text().splitlines()]
-paths = [record["executable"] for record in records
-         if record.get("reason") == "compiler-artifact"
-         and record.get("target", {}).get("name") == "chart_fixture"
-         and record.get("target", {}).get("kind") == ["example"]
-         and record.get("executable")]
-if len(paths) != 1:
-    raise SystemExit("expected exactly one compiled chart_fixture executable")
-(root / "chart-fixture-path").write_text(paths[0])
-PY
-FIXTURE_HELPER="$(cat "$REHEARSAL_DIR/chart-fixture-path")"
-bash examples/release-1a/run-cluster.sh \
-  "$REHEARSAL_DIR/artifacts" "$FIXTURE_HELPER" \
-  "$REHEARSAL_DIR/helm/helm" "$REHEARSAL_DIR/python/bin/python" \
-  "$REHEARSAL_DIR/cluster-run"
+  --name "commissioned-engineering-$COMMIT" --dir "$work"
+tar -xf "$work/engineering-distribution.tar" -C "$work"
+dist="$work/engineering-distribution"
+(cd "$dist" && sha256sum --check --strict SHA256SUMS)
+export CARGO_TARGET_DIR="$work/target"
+python3 -I -B deploy/rehearsal/commission/kind_read.py "$dist" \
+  --report "$work/local-read.json"
 ```
 
-The runner downloads checksum-pinned kind, kubectl, Envoy and Calico inputs,
-creates a private Kubernetes context and installs the packaged chart with
-fresh disposable trust. It does not use the caller's kubeconfig, cloud
-credentials or registry credentials. It starts the actual candidate services,
-checks the read/refusal cases and selected CNI denials, and replaces the
-connector pod while retaining its PVC. Inspect
-`$REHEARSAL_DIR/cluster-run/evidence/summary.json` and the accompanying
-diagnostics. A successful summary says `test-trust-unqualified` and
-`qualified: false`.
-
-The runner removes its cluster, generated signing material and kubeconfig
-on exit; it retains the evidence directory. Treat a cleanup error as a
-failed run and inspect the named disposable resources. To operate a longer
-rehearsal with independently supplied identities, use the manual deployment
-steps below instead. On a rootless-only host, use the documented
-[Docker service rehearsal](../../examples/release-1a/README.md) or run this
-same command on a disposable rootful runner. A Docker-only result does not
-substitute for the CNI checks.
+The runner requires the binary and packaging revisions in the engineering
+manifest to match the checkout. It creates a temporary cluster and observes
+a seeded read, Service bindings and selected NetworkPolicy outcomes.
+Compare `local-read.json` with the original `commissioned-read.json`.
+Expect different workload UIDs and trust material. Inspect
+`backend-recovery.json` separately for the store replacement test.
+A successful exercise leaves independent review, approved writes, the
+rolling 30-day revocation series and deployment latency checks open.
 
 ## Prepare the deployment inputs
 
@@ -228,100 +171,55 @@ rendered manifests, image layers, logs or artifact archives.
 
 ## Install the Helm chart
 
-Use the versioned chart from the artifact's `chart/` directory or the
-[`deploy/helm/tatarusgate`](../../deploy/helm/tatarusgate/README.md) source at the
-same commit. Follow its Secret key inventory and fixed configuration
-paths exactly. Set `CHART` to that chart, `VALUES` to reviewed values
-containing only public configuration and existing Secret references, and
-`NAMESPACE` to the pre-created enforcement namespace.
+Use the chart and unified image from one reviewed commissioned distribution.
+The [operator guide](../../deploy/helm/tatarusgate/README.md) specifies the required
+Secret names, signed inputs, selectors, WAL access pins and adapter modes.
+Keep private data out of Helm values. Verify the actual OCI digest after
+import and pin both the service and stock Envoy images. Protect the agent,
+edge initiator and release namespaces independently.
 
-The chart deploys one gateway pod with stock Envoy and the processor,
-one connector pod with its separate backend process, tokend, the
-revocation authority and three individually identified WAL replicas.
-Each StatefulSet is a singleton with retained state; this chart does not
-make in-memory service state highly available. The chart currently
-enables the standalone **read path**. The embedded approved-write
-rehearsal is separate and the chart does not turn its trusted host APIs
-into a deployed approval service.
+Envoy runs in a Deployment. Its external processor runs in a separate
+StatefulSet and listens on TCP 9443. The other Services listen on TCP 8443.
+The connector Pod includes a backend accessible over a private Unix socket.
+Seven singleton StatefulSets use retained ReadWriteOnce storage by default.
+Keep one writer per volume. Confirm that file ownership, exclusive locks,
+atomic rename and directory synchronization work with the selected CSI
+driver. The chart's init containers use the unified image for staging.
+The chart supplies a governed read path. The separate embedded processor
+pilot supplies the approval ceremony for reversible writes.
 
-Provision the separate agent namespace before installation. The installer
-needs permission to create the chart's NetworkPolicies in both namespaces.
-Review selectors, DNS access and any explicitly configured PostgreSQL
-replay-store access against the actual environment. Every service image,
-including stock Envoy, must be pinned by SHA-256 digest. Import the
-reviewed image archives into your authenticated registry before selecting
-those references. Docker import or registry conversion can change a
-manifest's format and digest; verify the resulting image content and
-record the actual registry digest instead of assuming the local tag or
-an archive checksum is that digest. `distribution.json` records the
-shared image configuration digest as well as the OCI manifest digest for
-this comparison.
-
-The storage driver must support exclusive writer attachment, file locks,
-atomic rename and directory synchronization. The chart defaults to
-`ReadWriteOncePod` and retains PVCs on uninstall. Its group-accessible
-volume roots are only a bootstrap mechanism: non-root init containers
-create owner-only child directories and copy configuration there. Runtime
-state uses those private children. Verify ownership and mode on the actual
-CSI driver; never relax a service's checks to accommodate a mount.
-The chart pins a separate preparation image for these filesystem steps;
-service runtime images contain no shell.
-
-First render and review the explicit bootstrap. All service replicas stay
-suspended while the two one-time jobs create new backend and revocation
-state. Never bootstrap a replacement volume as a recovery shortcut.
+Set `CHART` to the packaged chart, `VALUES` to a reviewed values file and
+`NAMESPACE` to the prepared release namespace. On **new, empty volumes**
+only, choose a short initialization window and render both states for
+review. Use new private output files outside the source tree.
 
 ```sh
 set -eu
-helm lint "$CHART" -f "$VALUES"
+: "${BOOTSTRAP_UNTIL_MS:?Set a near-term deadline in Unix milliseconds}"
+helm lint "$CHART" --strict -f "$VALUES"
 helm template r1a "$CHART" --namespace "$NAMESPACE" -f "$VALUES" \
-  --set suspend=true --set bootstrap.enabled=true > "$BOOTSTRAP_MANIFEST"
-helm upgrade --install r1a "$CHART" --namespace "$NAMESPACE" -f "$VALUES" \
-  --set suspend=true --set bootstrap.enabled=true
-kubectl --namespace "$NAMESPACE" wait --for=condition=complete --timeout=120s \
-  job/r1a-bootstrap-connector job/r1a-bootstrap-revocation
+  --set bootstrap.backend=true --set bootstrap.revocation=true \
+  --set "bootstrap.notAfter=$BOOTSTRAP_UNTIL_MS" > "$BOOTSTRAP_MANIFEST"
+helm template r1a "$CHART" --namespace "$NAMESPACE" -f "$VALUES" \
+  --set bootstrap.backend=false --set bootstrap.revocation=false > "$DEPLOYMENT"
 ```
 
-Require both jobs to complete and investigate any failure before
-continuing. Existing state makes initialization fail; it is not a reason
-to remove a PVC. Render and retain the running manifest, then activate
-the same release with bootstrap disabled:
+Follow [install, verify and recover](../../deploy/helm/tatarusgate/README.md#install-verify-and-recover)
+with that chart and values file. The backend initializes on its first
+start and the revocation init container prepares the journal. Disable
+both switches after provisioning. Never bootstrap a replacement volume
+to work around a missing journal. Plan for replacement Pod UIDs and
+coordinate new SVIDs before rolling out the steady-state manifest.
 
-```sh
-set -eu
-helm template r1a "$CHART" --namespace "$NAMESPACE" -f "$VALUES" \
-  --set suspend=false --set bootstrap.enabled=false > "$DEPLOYMENT"
-helm upgrade r1a "$CHART" --namespace "$NAMESPACE" -f "$VALUES" \
-  --set suspend=false --set bootstrap.enabled=false
-```
-
-Compare the installed resources and actual image digests to the retained
-manifest. Startup copies of Secrets do not refresh automatically; plan
-SVID rotation and signed-input changes with coordinated restarts and the
-same persistent state. Preserve the writer identity needed to replay
-outcomes. A container restart preserves its pod UID; replacing a pod
-does not. When the writer is pod-bound, drain and complete a reviewed
-writer handover before replacing it. A StatefulSet name and a retained
-PVC alone cannot make the old journal belong to a new writer. The chart's
-TCP readiness probes do not authorize traffic.
-Perform the authenticated checks below before opening the route.
-
-Set the [sender and WAL access values](../../deploy/helm/tatarusgate/README.md)
-before activation. The processor requires configured security adapters unless
-the isolated evaluation mode is selected explicitly.
-
-The chart separately enables native Token Service working-certificate
-refresh. The processor uses `--refresh-working-certificates`; the
-connector uses `--token-service-address`. Startup fetches the published
-certificates over SPIFFE-pinned mutual TLS with a 250 ms deadline and
-verifies their root, class, subject and current validity. Running
-services refresh every five seconds and atomically replace the validated
-set without resetting replay, budget, catalog or decision-version state.
-A failed refresh retains the previous certificates only until their
-original expiry. It does not provide immediate compromised-key retirement
-during a publication outage; the existing certificate window can be up
-to 12 hours. This mechanism does not rotate staged SVID Secrets or supply
-a full SPIRE enrollment workflow.
+Check the installed resources and image digests against the retained
+manifest. The chart stages working certificates in the processor and
+connector at startup. Obtain the current public signing certificates over
+authenticated mTLS from the running Token Service before staging those
+two inputs. After rotation, coordinate both ConfigMap changes and a
+reviewed restart using `inputRevision`. Preserve volumes and identity
+continuity. For a Pod-bound writer, drain and complete a reviewed
+handover before replacing the Pod. A retained volume alone cannot assign
+a journal to a new writer.
 
 ## Start, verify and admit traffic
 
@@ -338,7 +236,8 @@ a full SPIRE enrollment workflow.
    digest and audience at decision, intent, mint, dispatch and backend.
    Join its signed outcome and receipt. Check the actual backend journal,
    not just the gateway's HTTP status.
-4. Run the negative cases in the table below before admitting a write.
+4. Keep writes disabled on this chart. On a separately equipped deployment,
+   run the negative cases in the table below before admitting a write.
    Exercise a reversible annotation only with all required task authority,
    independent approval, sender proof and backend preconditions in place.
    Preserve its retraction evidence and exact operation identity.
@@ -367,9 +266,9 @@ the Registry or policy changes. Restore a compatible executable with
 current signed inputs when rolling back; restoring old state can re-enable
 a spent approval or accept a withdrawn configuration.
 
-The backend uses `--seed` only on its first start. On recovery use the same
-state directory without `--seed`; never delete an existing snapshot to
-make startup succeed. The [backend recovery contract](../../crates/tatarus-connector/README.md#approval-and-recovery-contract)
+The chart passes `--bootstrap-seed` only with `bootstrap.backend=true`.
+On recovery, reopen the same state directory with bootstrap disabled.
+Never delete an existing snapshot to make startup succeed. The [backend recovery contract](../../crates/tatarus-connector/README.md#approval-and-recovery-contract)
 defines how its journal confirms a committed effect. Recover the gateway's
 [signed outcomes](recover-dispatch-outcomes.md) with the same writer and
 volume, then [reconcile every WAL replica](reconcile-replicas.md).

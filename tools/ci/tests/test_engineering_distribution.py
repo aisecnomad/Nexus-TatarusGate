@@ -107,6 +107,12 @@ class EngineeringArtifacts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 chart(index, [*contents, extra])
 
+    def test_chart_rejects_an_invalid_oci_manifest_before_packaging(self):
+        for digest in ("sha256:" + "0" * 64, "f" * 64, "sha256:" + "f" * 64 + "\n"):
+            with self.subTest(digest=digest), self.assertRaisesRegex(ValueError, "OCI manifest"):
+                dist.package_chart(self.src, digest)
+            self.assertFalse((self.src / dist.VALUES).exists())
+
     def distribution(self):
         for name in dist.FILES:
             path = self.src / name

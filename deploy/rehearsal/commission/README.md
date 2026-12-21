@@ -2,16 +2,16 @@
 
 ## Run the three-node kind check
 
-On a native Linux amd64 machine with Docker and buildx, install the repository's pinned Rust toolchain, kind v0.33.0, kubectl v1.37.0, Helm v4.3.3 and Python 3.11 or later. Use matching source and engineering distribution files. Run from the checkout root with a new path for the report.
+On a native Linux amd64 machine with Docker and buildx, install the repository's pinned Rust toolchain, kind v0.33.0, kubectl v1.37.0, Helm v4.3.3 and Python 3.11 or later. Use a clean checkout at the revision named by both source fields in the commissioned engineering distribution. The report includes this commit and the SHA-256 of the exact distribution manifest. Compare them to the separately reviewed run before accepting the observations. Run from the checkout root with a new path for the report.
 
 ```bash
 python3 -I -B deploy/rehearsal/commission/kind_read.py /path/to/engineering-distribution \
   --report "$PWD/commissioned-read.json"
 ```
 
-The runner creates a disposable cluster with a control plane and two workers. It verifies the package hashes, imports the service image into each node and selects the Linux amd64 manifests from the pinned Envoy and Python image indexes. It obtains eight real Pod UIDs from Kubernetes before issuing SVIDs, stages the signed inputs, and queries the running Token Service over mTLS. The gateway and connector start with its published working certificates. The smoke client checks authenticated revocation health before minting one root for its agent and reading one randomly seeded record.
+The runner creates a disposable cluster with a control plane and two workers. It verifies the package hashes, imports the service image into each node and selects the Linux amd64 manifests from the pinned Envoy and Python image indexes. It obtains nine distinct Pod UIDs from Kubernetes (eight service Pods and the smoke client) before issuing SVIDs, stages the signed inputs, and queries the running Token Service over mTLS. The gateway and connector start with its published working certificates. The smoke client checks authenticated revocation health before minting one root for its agent and reading one randomly seeded record.
 
-A successful check requires HTTP 200 from both root mint and gateway, the exact record ID and body hash, an empty notes list, the expected ready containers and image IDs, and three distinct WAL nodes. The receipt records the actual read attempt. A refusal fails the check. The private working directory and cluster are removed when the runner exits. Only the sanitized JSON receipt is intended for upload. A single kind host supplies all three nodes. The test measures application behavior under the installed CNI. Independent fault domains and NetworkPolicy enforcement require separate evidence.
+Before network checks and again after the read, the runner verifies each of the eight ClusterIP Services selects only its intended Pod and routes to the correct named TLS container port. Service selectors and port checks complement the live Calico checks. A successful check requires HTTP 200 from both root mint and gateway, the exact record ID and body hash, an empty notes list, the expected ready containers and image IDs, and three distinct WAL nodes. The receipt records the actual read attempt. A refusal fails the check. The private working directory and cluster are removed when the runner exits. Only the sanitized JSON receipt is intended for upload. A single kind host supplies all three nodes. The test measures application behavior under the installed CNI. Independent fault domains and NetworkPolicy enforcement require separate evidence.
 
 ## Generate inputs manually
 
@@ -30,7 +30,7 @@ cargo run --locked -p tatarus-extproc-server --example commission_fixture -- gen
 cat "$FIXTURE_OUTPUT/trust-root-sha256.txt"
 ```
 
-The fixture writes files under `inputs/configs/<role>` and `inputs/secrets/<role>`. The chart consumes these as release-named ConfigMaps and Secrets according to its installation guide. Stage ordinary public resources only after checking the root pin. Stage sensitive files as Secrets. The read route is `records-v1`, issuer is `https://tokens.dev.example`, resource is `https://records.internal/mcp` and revocation cluster is `local-drill`. Use the chart's role-specific workload names and port 8443, and the Kubernetes DNS suffix `svc.cluster.local`. The application audience and SVID names are fixed in the signed fixture.
+The fixture writes files under `inputs/configs/<role>` and `inputs/secrets/<role>`. The chart consumes these as release-named ConfigMaps and Secrets according to its installation guide. Stage ordinary public resources only after checking the root pin. Stage sensitive files as Secrets. The read route is `records-v1`, issuer is `https://tokens.dev.example`, resource is `https://records.internal/mcp` and revocation cluster is `local-drill`. Use port 9443 for the processor and port 8443 for each other Service. Use the chart's role-specific Service names and the Kubernetes DNS suffix `svc.cluster.local`. The application audience and SVID names are fixed in the signed fixture.
 
 | Chart identity | SPIFFE path under `spiffe://drill.example` |
 | --- | --- |
@@ -45,7 +45,7 @@ The fixture writes files under `inputs/configs/<role>` and `inputs/secrets/<role
 | smoke edge | /ns/tatarus-system/sa/gateway-edge |
 | smoke reader | /ns/rehearsal/sa/reader-0 |
 
-Arrange an authorized smoke-client Pod called `<release>-smoke-client`. After Kubernetes assigns Pod UIDs, record the seven StatefulSet Pod names and the smoke-client Pod name as a JSON object mapping each to its actual `metadata.uid`. Generate the SVIDs once per set of Pod instances.
+Arrange an authorized smoke-client Pod called `<release>-smoke-client`. After Kubernetes assigns Pod UIDs, record a JSON object with nine entries. Map each of the seven StatefulSet Pod names and the smoke-client Pod name to its actual `metadata.uid`. For the ninth entry, use the stable key `<release>-gateway` and the UID of the single running Envoy Deployment Pod with its generated name. An example of this mapping is [observed_identities](kind_read.py). Generate the SVIDs once per set of Pod instances.
 
 ```bash
 export FIXTURE_POD_UIDS="$FIXTURE_OUTPUT/pod-uids.json"
@@ -68,13 +68,13 @@ python3 -I -B read_smoke.py --secrets "$IDENTITIES" --token-host "$FIXTURE_RELEA
 
 An authorized edge can mint a short-lived root for the actual agent SVID and Pod UID. The agent presents it for `get_record` on a seeded record through the gateway. A successful application check compares the returned record ID with the seed. Keep bearer tokens in memory. Record concrete response statuses, replica acknowledgements, identities and content digests separately from the generated inputs. Independent custody, production operator approval and release qualification require their own evidence.
 
-To rebuild the source-only handoff, run the distribution builder or archive the four listed paths from the clean source checkout.
+To rebuild the source-only handoff, run the distribution builder or archive the five listed paths from the clean source checkout.
 
 ```bash
 tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --format=%ct HEAD)" --mode=0644 \
   -cf - crates/tatarus-extproc-server/examples/commission_fixture.rs \
   deploy/rehearsal/commission/README.md deploy/rehearsal/commission/read_smoke.py \
-  deploy/rehearsal/commission/kind_read.py | gzip -n > engineering-fixture-source.tar.gz
+  deploy/rehearsal/commission/kind_read.py deploy/rehearsal/commission/calico.lock.json | gzip -n > engineering-fixture-source.tar.gz
 tar -tzf engineering-fixture-source.tar.gz
 ```
 
