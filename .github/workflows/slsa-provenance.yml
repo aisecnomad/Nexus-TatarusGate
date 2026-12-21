@@ -1,7 +1,6 @@
 # Produces a SLSA provenance attestation for a source archive, then runs the
-# release gate on it. It does not publish a release. A release still needs the
-# second builder and the two-maintainer rule in SECURITY.md, neither of which
-# exists yet.
+# release gate on it. The opt-in service jobs below require an independent
+# builder and two maintainers. No job publishes a release.
 #
 # A push runs this workflow only for a final tag, vMAJOR.MINOR.PATCH. A
 # prerelease or build-metadata tag (v0.1.0-rc.1, v0.1.0+build) is not a
@@ -383,3 +382,208 @@ jobs:
             exit 1
           fi
           echo "branch ref refused"
+
+  # Disabled until the exact tag is selected. The two protected approvals
+  # below, their public keys and the approved request digest are separate
+  # prerequisites. See docs/how-to/verify-release-distribution.md.
+  service-build:
+    needs: gate
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected &&
+      github.repository_id == '1481738990' && github.repository_owner_id == '193167434' &&
+      github.ref_name == vars.TATARUS_BINARY_TAG
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Rebuild all five tagged services without signing authority
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_HOME="$RUNNER_TEMP/cargo" RUSTUP_HOME="$RUNNER_TEMP/rustup"
+          mkdir -m 700 "$CARGO_HOME" "$RUSTUP_HOME"
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          cargo +1.100.0 fetch --locked --target x86_64-unknown-linux-gnu
+          python3 -I -B tools/traceability/build_candidate.py --tag "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/candidate-build" > /dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-services
+          path: ${{ runner.temp }}/candidate-build/candidate/binaries
+          if-no-files-found: error
+          retention-days: 7
+
+  service-authorization:
+    needs: service-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release-1a-signing
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.review.outputs.matrix }}
+      digest: ${{ steps.review.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-services
+          path: ${{ runner.temp }}/unsigned
+      - name: Verify independent build, two approvals and exact reviewed inventories
+        id: review
+        shell: bash
+        env:
+          BUILDER: ${{ vars.TATARUS_BUILDER_PUBLIC_KEY }}
+          FIRST: ${{ vars.TATARUS_MAINTAINER_1_PUBLIC_KEY }}
+          SECOND: ${{ vars.TATARUS_MAINTAINER_2_PUBLIC_KEY }}
+          REQUEST_SHA256: ${{ vars.TATARUS_REQUEST_SHA256 }}
+          INPUT_COMMIT: ${{ vars.TATARUS_INPUT_COMMIT }}
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/trust"
+          printf '%s' "$BUILDER" > "$RUNNER_TEMP/trust/builder.pub"
+          printf '%s' "$FIRST" > "$RUNNER_TEMP/trust/maintainer-1.pub"
+          printf '%s' "$SECOND" > "$RUNNER_TEMP/trust/maintainer-2.pub"
+          matrix=$(python3 -I -B tools/traceability/release_signing.py authorize \
+            --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --binaries "$RUNNER_TEMP/unsigned" \
+            --trust "$RUNNER_TEMP/trust" --output "$RUNNER_TEMP/staged" \
+            --input-commit "$INPUT_COMMIT" --request-sha256 "$REQUEST_SHA256")
+          printf 'matrix=%s\ndigest=%s\n' "$matrix" "$REQUEST_SHA256" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reviewed-services
+          path: ${{ runner.temp }}/staged/reviewed
+          if-no-files-found: error
+          retention-days: 7
+
+  service-provenance:
+    needs: service-authorization
+    if: needs.service-authorization.result == 'success' && github.event_name == 'push' && github.ref_protected
+    strategy:
+      matrix: ${{ fromJSON(needs.service-authorization.outputs.matrix) }}
+    # Same tag requirement and parse-time grant as the source generator.
+    # Each invocation receives exactly one approved sha256sum line.
+    permissions:
+      actions: read
+      id-token: write
+      contents: write
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0 # zizmor: ignore[unpinned-uses]
+    with:
+      base64-subjects: ${{ matrix.subject }}
+      provenance-name: ${{ matrix.name }}.intoto.jsonl
+      upload-assets: false
+
+  service-signatures:
+    needs: [service-authorization, service-provenance]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: release-1a-signing
+    permissions:
+      id-token: write
+    steps:
+      # No checkout, installation from the project, or execution of inputs.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: reviewed-services
+          path: ${{ runner.temp }}/reviewed
+      - name: Validate all ten blobs before the first keyless signature
+        shell: bash
+        env:
+          REQUEST_SHA256: ${{ vars.TATARUS_REQUEST_SHA256 }}
+          APPROVED_SHA256: ${{ needs.service-authorization.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 2 --max-time 120 --max-filesize 536870912 --output cosign \
+            https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          echo '318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  cosign' | sha256sum --check --strict
+          chmod 0500 cosign
+          python3 -I -S - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          root = pathlib.Path("reviewed")
+          approved = os.environ["APPROVED_SHA256"]
+          raw = (root / "request.json").read_bytes()
+          if hashlib.sha256(raw).hexdigest() != approved or approved != os.environ["REQUEST_SHA256"]:
+              raise SystemExit("signing request differs from the approved digest")
+          request = json.loads(raw)
+          build = request["build"]
+          if (build["commit"] != os.environ["GITHUB_SHA"] or build["tag"] != os.environ["GITHUB_REF_NAME"]
+                  or build["repository_id"] != os.environ["GITHUB_REPOSITORY_ID"]):
+              raise SystemExit("signing request differs from the tag push")
+          blobs = {}
+          for name in ("tatarus-connector", "tatarus-extproc-server", "tatarus-tokend", "tatarus-wald", "tatarusctl"):
+              blobs[root / "binaries" / name] = build["sha256"][name]
+              inventory = name + ".cdx.json"
+              blobs[root / "inventories" / inventory] = request["inventories_sha256"][inventory]
+          for path, digest in blobs.items():
+              if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+                  raise SystemExit("expected a regular file")
+              with path.open("rb") as stream:
+                  if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                      raise SystemExit("signing subject changed")
+          pathlib.Path("bundles").mkdir()
+          for path in blobs:
+              subprocess.run(["./cosign", "sign-blob", "--yes", "--oidc-provider=github-actions",
+                              "--bundle", "bundles/" + path.name + ".sigstore.json", str(path)],
+                             check=True, timeout=120)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: service-signatures
+          path: ${{ runner.temp }}/bundles
+          if-no-files-found: error
+          retention-days: 7
+
+  service-verification:
+    needs: [service-authorization, service-signatures]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: reviewed-services
+          path: ${{ runner.temp }}/reviewed
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: service-signatures
+          path: ${{ runner.temp }}/bundles
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: 'tatarus*.intoto.jsonl'
+          merge-multiple: true
+          path: ${{ runner.temp }}/provenance
+      - name: Recheck every subject, provenance and signature with the pinned verifiers
+        shell: bash
+        env:
+          APPROVED_SHA256: ${{ needs.service-authorization.outputs.digest }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 2 --max-time 120 --max-filesize 536870912 --output "$RUNNER_TEMP/cosign" \
+            https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          python3 -I -B tools/traceability/release_signing.py check-output \
+            --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --request-sha256 "$APPROVED_SHA256" \
+            --reviewed "$RUNNER_TEMP/reviewed" --provenance "$RUNNER_TEMP/provenance" \
+            --bundles "$RUNNER_TEMP/bundles" --cosign "$RUNNER_TEMP/cosign" --output "$RUNNER_TEMP/verified"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: awaiting-distribution-review
+          path: ${{ runner.temp }}/verified/review
+          if-no-files-found: error
+          retention-days: 7
