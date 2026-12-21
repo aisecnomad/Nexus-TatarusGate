@@ -89,8 +89,8 @@ consecutive call to one tool in a delegation tree and the fourth identical
 call. The fixture has one read tool, so every call is a consecutive call to
 it. A task of ten reads loses its last five; a read repeated five times loses
 its last two. The caller is told `policy_denied` at gate 5, which is what a
-Cedar denial says too. The binary builds the Engine with the default profile
-and has no flag for another. This is recorded as
+Cedar denial says too. The binary uses this profile unless an eligible tool
+opts in through the signed Registry. This is recorded as
 [limit BM-1](kernel/known-limits.md#the-behaviour-monitors-default-profile).
 A rate over a corpus this run made up is not a rate for any population of
 real agents. It shows where the default thresholds fall.
@@ -116,8 +116,10 @@ limits. Every call still passes all policy and audit checks.
 The v2 runner repeats the two long workloads after loading a freshly signed
 Registry for the same tool. It checks each position, requires all reads to
 complete in the batch arms and checks that the ordinary arms still stop
-at their original limits. An additional gateway test exercises the first
-call beyond each batch limit. The historical v1 report below covers only
+at their original limits. A separate functional test checks the first call
+beyond each limit on both profiles using the standard test recorder. All four
+measurements retain the shipped 15 ms deadline per append.
+The historical v1 report below covers only
 the ordinary profile. Neither profile measurement qualifies a deployment.
 
 ## Results
