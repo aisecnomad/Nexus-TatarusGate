@@ -50,10 +50,9 @@
 //!
 //! Release 1a limits, stated:
 //!
-//! - Exchange serves operation-bound, low-impact reads. The optional
-//!   annotation directory supplies the signed exact task only. The standalone
-//!   server has no interface for staging a verified grant, ticket and agent
-//!   proof. The embedded pilot requires all of these before a write.
+//! - Exchange serves operation-bound, low-impact reads. An optional signed
+//!   grant can bind the annotation task and record. The human ticket and
+//!   agent proof still require the trusted approval host before a write.
 //! - A changed policy bundle takes effect at the next start. Replacing the
 //!   Engine while it runs would discard its budget ledger, which is held in
 //!   memory; so does a restart.
@@ -74,6 +73,7 @@ use clap::{Parser, Subcommand};
 use tatarus_core::{Clock, ResourceUri, Sha256Digest, SpiffeId, SystemClock, TrustDomain};
 use tatarus_dispatch_record::{DEFAULT_MAX_CALL_WINDOW, DispatchRecorder, RecorderConfig};
 use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
+use tatarus_extproc_server::approval_host::annotation::AnnotationAdmission;
 use tatarus_extproc_server::deployment::{
     Deployment, DeploymentConfig, MtlsInventory, SecurityAdapters, TokenServiceExchange,
     WorkingKeyPolicy, attach_gates,
@@ -127,9 +127,22 @@ enum Command {
 #[derive(clap::Args)]
 struct ServeArgs {
     /// Trusted directory with one independently authorized annotation and three public pins.
-    /// Writes also require the trusted host APIs for grants and approval staging.
+    /// A task alone cannot approve a write.
     #[arg(long)]
     annotation_task: Option<PathBuf>,
+    /// Private directory with grant.json and request.json for the same signed task.
+    #[arg(
+        long,
+        requires_all = ["annotation_task", "approval_origin", "approval_rp_id", "security_adapters"],
+        conflicts_with = "evaluation_adapters"
+    )]
+    annotation_authority: Option<PathBuf>,
+    /// Independently pinned HTTPS origin for the owner's grant ceremony.
+    #[arg(long, requires = "annotation_authority")]
+    approval_origin: Option<String>,
+    /// Exact relying-party host for that origin.
+    #[arg(long, requires = "annotation_authority")]
+    approval_rp_id: Option<String>,
     /// The address to accept Envoy on.
     #[arg(long, default_value = "0.0.0.0:9443")]
     listen: SocketAddr,
@@ -531,11 +544,11 @@ async fn run(args: ServeArgs) -> Result<()> {
     )
     .with_outcome_journal(journal.clone());
 
-    let engine = DecisionEngine::new(loaded.policy, BudgetLedger::new(BudgetPolicy::default()));
+    let mut engine = DecisionEngine::new(loaded.policy, BudgetLedger::new(BudgetPolicy::default()));
     // Token exchange presents the Envoy client certificate when one was
     // configured, and this server's certificate otherwise. Envoy's upstream
     // connection has to present that same certificate.
-    let exchange = TokenServiceExchange::new(
+    let mut exchange = TokenServiceExchange::new(
         exchange_identity.clone(),
         token_service_address,
         token_service.clone(),
@@ -543,12 +556,32 @@ async fn run(args: ServeArgs) -> Result<()> {
         exchange_deadline,
         clock.clone(),
     );
-    let exchange = match args.annotation_task.as_ref() {
-        Some(path) => exchange.with_annotation(Arc::new(
-            tatarus_token_service::annotation::AnnotationGrant::load(path, clock.now())?,
-        )),
-        None => exchange,
-    };
+    let mut admission = None;
+    if let Some(path) = args.annotation_task.as_ref() {
+        let task = Arc::new(tatarus_token_service::annotation::AnnotationGrant::load(
+            path,
+            clock.now(),
+        )?);
+        if let Some(directory) = args.annotation_authority.as_ref() {
+            let rp = tatarus_approval::RelyingParty::new(
+                args.approval_origin
+                    .as_deref()
+                    .context("--approval-origin")?,
+                args.approval_rp_id.as_deref().context("--approval-rp-id")?,
+            )?;
+            let checked = Arc::new(AnnotationAdmission::load(
+                directory,
+                task.clone(),
+                &rp,
+                &loaded.trust.registry,
+                *exchange_identity.current().certificate_thumbprint(),
+                clock.now(),
+            )?);
+            admission = Some(checked.grant().clone());
+            engine = engine.with_record_check(checked);
+        }
+        exchange = exchange.with_annotation(task);
+    }
     let inventory = Arc::new(inventory);
     let mut parts = RuntimeParts {
         node,
@@ -604,6 +637,12 @@ async fn run(args: ServeArgs) -> Result<()> {
         .context("deployment")?;
         let deployment = attach_gates(deployment, advisor, relationship, &spool, stream)
             .context("security adapters")?;
+        if let Some(grant) = admission {
+            ensure!(
+                deployment.install_task_grant(grant),
+                "annotation grant expired or conflicted during startup"
+            );
+        }
         parts.spool_recorder = Some(spool.recorder());
         parts.spool = Some(spool);
         eprintln!(

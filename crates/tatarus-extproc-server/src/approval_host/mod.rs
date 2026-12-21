@@ -15,6 +15,7 @@
 //! browser logins or implement an independent notification service by itself.
 
 pub mod adapters;
+pub mod annotation;
 pub mod counters;
 
 use std::collections::BTreeMap;
