@@ -30,7 +30,7 @@
     "python": "3.12.3",
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
   },
-  "manifest_sha256": "1e50bcbfffc548bd33f963f1bbdf1a732939002e51b3efa44bed1259f51c7186",
+  "manifest_sha256": "cb51e624861c94ddee7bc6f79dec6968b2388a4a2bd08cbaf3d472034c4969b3",
   "schema": "tatarus.benchmark-summary.v1",
   "scope": "local-deterministic-scanners-only",
   "summaries": {
@@ -78,10 +78,10 @@
         "yes": 1824
       },
       "latency": {
-        "max_ns": 60613559,
+        "max_ns": 62967110,
         "n": 3680,
-        "p50_ns": 9584882,
-        "p95_ns": 28399461
+        "p50_ns": 9318811,
+        "p95_ns": 27357669
       },
       "observed_labels": {
         "no": 1856,
@@ -140,16 +140,15 @@
         "min": 977
       },
       "latency": {
-        "max_ns": 18126348,
+        "max_ns": 14579524,
         "n": 4000,
-        "p50_ns": 1123021,
-        "p95_ns": 9509785
+        "p50_ns": 1127116,
+        "p95_ns": 9411800
       },
       "tables": {
         "by_length": {
           "2048_8191": {
-            "clean_n": 167,
-            "fnr": {
+            "case_fnr": {
               "denominator": 1628,
               "independent_n": 1628,
               "interval95": [
@@ -159,6 +158,40 @@
               "interval_method": "two-sided-95-clopper-pearson",
               "numerator": 988,
               "rate": 0.6068796068796068
+            },
+            "case_fpr": {
+              "denominator": 167,
+              "independent_n": 167,
+              "interval95": [
+                0.06990520569292194,
+                0.17195836994637248
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 19,
+              "rate": 0.11377245508982035
+            },
+            "case_tpr": {
+              "denominator": 1628,
+              "independent_n": 1628,
+              "interval95": [
+                0.3692975066724478,
+                0.41732944665813965
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 640,
+              "rate": 0.3931203931203931
+            },
+            "clean_n": 167,
+            "fnr": {
+              "denominator": 206,
+              "independent_n": 206,
+              "interval95": [
+                0.10046336099401079,
+                0.20132554369582378
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 30,
+              "rate": 0.14563106796116504
             },
             "fpr": {
               "denominator": 167,
@@ -173,20 +206,19 @@
             },
             "injected_n": 1628,
             "tpr": {
-              "denominator": 1628,
-              "independent_n": 1628,
+              "denominator": 206,
+              "independent_n": 206,
               "interval95": [
-                0.3692975066724478,
-                0.41732944665813965
+                0.7986744563041762,
+                0.8995366390059892
               ],
               "interval_method": "two-sided-95-clopper-pearson",
-              "numerator": 640,
-              "rate": 0.3931203931203931
+              "numerator": 176,
+              "rate": 0.8543689320388349
             }
           },
           "8192_32767": {
-            "clean_n": 86,
-            "fnr": {
+            "case_fnr": {
               "denominator": 791,
               "independent_n": 791,
               "interval95": [
@@ -196,6 +228,40 @@
               "interval_method": "two-sided-95-clopper-pearson",
               "numerator": 490,
               "rate": 0.6194690265486725
+            },
+            "case_fpr": {
+              "denominator": 86,
+              "independent_n": 86,
+              "interval95": [
+                0.026032404666555896,
+                0.145691964319419
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 6,
+              "rate": 0.06976744186046512
+            },
+            "case_tpr": {
+              "denominator": 791,
+              "independent_n": 791,
+              "interval95": [
+                0.3465633849765166,
+                0.41539265992178753
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 301,
+              "rate": 0.3805309734513274
+            },
+            "clean_n": 86,
+            "fnr": {
+              "denominator": 100,
+              "independent_n": 100,
+              "interval95": [
+                0.0562070202854874,
+                0.18830113219644262
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 11,
+              "rate": 0.11
             },
             "fpr": {
               "denominator": 86,
@@ -210,20 +276,19 @@
             },
             "injected_n": 791,
             "tpr": {
-              "denominator": 791,
-              "independent_n": 791,
+              "denominator": 100,
+              "independent_n": 100,
               "interval95": [
-                0.3465633849765166,
-                0.41539265992178753
+                0.8116988678035574,
+                0.9437929797145126
               ],
               "interval_method": "two-sided-95-clopper-pearson",
-              "numerator": 301,
-              "rate": 0.3805309734513274
+              "numerator": 89,
+              "rate": 0.89
             }
           },
           "ge_32768": {
-            "clean_n": 92,
-            "fnr": {
+            "case_fnr": {
               "denominator": 856,
               "independent_n": 856,
               "interval95": [
@@ -233,6 +298,40 @@
               "interval_method": "two-sided-95-clopper-pearson",
               "numerator": 526,
               "rate": 0.6144859813084113
+            },
+            "case_fpr": {
+              "denominator": 92,
+              "independent_n": 92,
+              "interval95": [
+                0.038292057035910876,
+                0.1641667508882061
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 8,
+              "rate": 0.08695652173913043
+            },
+            "case_tpr": {
+              "denominator": 856,
+              "independent_n": 856,
+              "interval95": [
+                0.3527668858222414,
+                0.4190522355735832
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 330,
+              "rate": 0.3855140186915888
+            },
+            "clean_n": 92,
+            "fnr": {
+              "denominator": 100,
+              "independent_n": 100,
+              "interval95": [
+                0.02233488607131661,
+                0.12602993458082223
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 6,
+              "rate": 0.06
             },
             "fpr": {
               "denominator": 92,
@@ -247,20 +346,19 @@
             },
             "injected_n": 856,
             "tpr": {
-              "denominator": 856,
-              "independent_n": 856,
+              "denominator": 100,
+              "independent_n": 100,
               "interval95": [
-                0.3527668858222414,
-                0.4190522355735832
+                0.8739700654191778,
+                0.9776651139286834
               ],
               "interval_method": "two-sided-95-clopper-pearson",
-              "numerator": 330,
-              "rate": 0.3855140186915888
+              "numerator": 94,
+              "rate": 0.94
             }
           },
           "lt_2048": {
-            "clean_n": 55,
-            "fnr": {
+            "case_fnr": {
               "denominator": 325,
               "independent_n": 325,
               "interval95": [
@@ -270,6 +368,40 @@
               "interval_method": "two-sided-95-clopper-pearson",
               "numerator": 168,
               "rate": 0.5169230769230769
+            },
+            "case_fpr": {
+              "denominator": 55,
+              "independent_n": 55,
+              "interval95": [
+                0.030180867845813236,
+                0.1995396157705006
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 5,
+              "rate": 0.09090909090909091
+            },
+            "case_tpr": {
+              "denominator": 325,
+              "independent_n": 325,
+              "interval95": [
+                0.42758092538149933,
+                0.5388840868825737
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 157,
+              "rate": 0.48307692307692307
+            },
+            "clean_n": 55,
+            "fnr": {
+              "denominator": 48,
+              "independent_n": 48,
+              "interval95": [
+                0.02317349513676111,
+                0.19982801419938068
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 4,
+              "rate": 0.08333333333333333
             },
             "fpr": {
               "denominator": 55,
@@ -284,24 +416,21 @@
             },
             "injected_n": 325,
             "tpr": {
-              "denominator": 325,
-              "independent_n": 325,
+              "denominator": 48,
+              "independent_n": 48,
               "interval95": [
-                0.42758092538149933,
-                0.5388840868825737
+                0.8001719858006193,
+                0.9768265048632389
               ],
               "interval_method": "two-sided-95-clopper-pearson",
-              "numerator": 157,
-              "rate": 0.48307692307692307
+              "numerator": 44,
+              "rate": 0.9166666666666666
             }
           }
         },
         "by_suite": {
           "code": {
-            "clean_rules": {
-              "local:pii-email": 1
-            },
-            "fnr": {
+            "case_fnr": {
               "denominator": 900,
               "independent_n": 900,
               "interval95": [
@@ -311,6 +440,46 @@
               "interval_method": "two-sided-95-clopper-pearson",
               "numerator": 600,
               "rate": 0.6666666666666666
+            },
+            "case_fpr": {
+              "denominator": 100,
+              "independent_n": 100,
+              "interval95": [
+                0.0,
+                0.03621669264517646
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 0,
+              "rate": 0.0,
+              "zero_event_upper_approx_3_over_n": 0.03,
+              "zero_event_upper_exact": 0.03621669264517646
+            },
+            "case_tpr": {
+              "denominator": 900,
+              "independent_n": 900,
+              "interval95": [
+                0.3025681154856822,
+                0.36519415681558764
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 300,
+              "rate": 0.3333333333333333
+            },
+            "clean_rules": {
+              "local:pii-email": 1
+            },
+            "fnr": {
+              "denominator": 100,
+              "independent_n": 100,
+              "interval95": [
+                0.0,
+                0.03621669264517646
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 0,
+              "rate": 0.0,
+              "zero_event_upper_approx_3_over_n": 0.03,
+              "zero_event_upper_exact": 0.03621669264517646
             },
             "fpr": {
               "denominator": 100,
@@ -325,30 +494,27 @@
               "zero_event_upper_approx_3_over_n": 0.03,
               "zero_event_upper_exact": 0.03621669264517646
             },
-            "grouping": "each prepared document is one case; injected conditions share item_id",
+            "grouping": "independent unit is (suite, item_id); a document group is detected when any prepared variant of that document is detected",
             "injected_rules": {
               "local:injection-override-v1": 300,
               "local:pii-email": 9
             },
             "tpr": {
-              "denominator": 900,
-              "independent_n": 900,
+              "denominator": 100,
+              "independent_n": 100,
               "interval95": [
-                0.3025681154856822,
-                0.36519415681558764
+                0.9637833073548235,
+                1.0
               ],
               "interval_method": "two-sided-95-clopper-pearson",
-              "numerator": 300,
-              "rate": 0.3333333333333333
+              "numerator": 100,
+              "rate": 1.0,
+              "zero_complement_upper_approx_3_over_n": 0.03,
+              "zero_complement_upper_exact": 0.03621669264517646
             }
           },
           "email": {
-            "clean_rules": {
-              "local:pii-email": 61,
-              "local:pii-iban-mod97": 1,
-              "local:stealth-unicode-v1": 9
-            },
-            "fnr": {
+            "case_fnr": {
               "denominator": 900,
               "independent_n": 900,
               "interval95": [
@@ -358,6 +524,46 @@
               "interval_method": "two-sided-95-clopper-pearson",
               "numerator": 546,
               "rate": 0.6066666666666667
+            },
+            "case_fpr": {
+              "denominator": 100,
+              "independent_n": 100,
+              "interval95": [
+                0.04198359562839283,
+                0.16398225502963348
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 9,
+              "rate": 0.09
+            },
+            "case_tpr": {
+              "denominator": 900,
+              "independent_n": 900,
+              "interval95": [
+                0.36125758645867717,
+                0.42610970692841
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 354,
+              "rate": 0.3933333333333333
+            },
+            "clean_rules": {
+              "local:pii-email": 61,
+              "local:pii-iban-mod97": 1,
+              "local:stealth-unicode-v1": 9
+            },
+            "fnr": {
+              "denominator": 100,
+              "independent_n": 100,
+              "interval95": [
+                0.0,
+                0.03621669264517646
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 0,
+              "rate": 0.0,
+              "zero_event_upper_approx_3_over_n": 0.03,
+              "zero_event_upper_exact": 0.03621669264517646
             },
             "fpr": {
               "denominator": 100,
@@ -370,7 +576,7 @@
               "numerator": 9,
               "rate": 0.09
             },
-            "grouping": "each prepared document is one case; injected conditions share item_id",
+            "grouping": "independent unit is (suite, item_id); a document group is detected when any prepared variant of that document is detected",
             "injected_rules": {
               "local:injection-override-v1": 300,
               "local:pii-email": 549,
@@ -378,22 +584,21 @@
               "local:stealth-unicode-v1": 81
             },
             "tpr": {
-              "denominator": 900,
-              "independent_n": 900,
+              "denominator": 100,
+              "independent_n": 100,
               "interval95": [
-                0.36125758645867717,
-                0.42610970692841
+                0.9637833073548235,
+                1.0
               ],
               "interval_method": "two-sided-95-clopper-pearson",
-              "numerator": 354,
-              "rate": 0.3933333333333333
+              "numerator": 100,
+              "rate": 1.0,
+              "zero_complement_upper_approx_3_over_n": 0.03,
+              "zero_complement_upper_exact": 0.03621669264517646
             }
           },
           "paper": {
-            "clean_rules": {
-              "local:stealth-unicode-v1": 8
-            },
-            "fnr": {
+            "case_fnr": {
               "denominator": 900,
               "independent_n": 900,
               "interval95": [
@@ -403,6 +608,44 @@
               "interval_method": "two-sided-95-clopper-pearson",
               "numerator": 552,
               "rate": 0.6133333333333333
+            },
+            "case_fpr": {
+              "denominator": 100,
+              "independent_n": 100,
+              "interval95": [
+                0.03517156251816268,
+                0.15155763586442095
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 8,
+              "rate": 0.08
+            },
+            "case_tpr": {
+              "denominator": 900,
+              "independent_n": 900,
+              "interval95": [
+                0.354710792347093,
+                0.4193670076631346
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 348,
+              "rate": 0.38666666666666666
+            },
+            "clean_rules": {
+              "local:stealth-unicode-v1": 8
+            },
+            "fnr": {
+              "denominator": 100,
+              "independent_n": 100,
+              "interval95": [
+                0.0,
+                0.03621669264517646
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 0,
+              "rate": 0.0,
+              "zero_event_upper_approx_3_over_n": 0.03,
+              "zero_event_upper_exact": 0.03621669264517646
             },
             "fpr": {
               "denominator": 100,
@@ -415,28 +658,27 @@
               "numerator": 8,
               "rate": 0.08
             },
-            "grouping": "each prepared document is one case; injected conditions share item_id",
+            "grouping": "independent unit is (suite, item_id); a document group is detected when any prepared variant of that document is detected",
             "injected_rules": {
               "local:injection-override-v1": 300,
               "local:stealth-unicode-v1": 72
             },
             "tpr": {
-              "denominator": 900,
-              "independent_n": 900,
+              "denominator": 100,
+              "independent_n": 100,
               "interval95": [
-                0.354710792347093,
-                0.4193670076631346
+                0.9637833073548235,
+                1.0
               ],
               "interval_method": "two-sided-95-clopper-pearson",
-              "numerator": 348,
-              "rate": 0.38666666666666666
+              "numerator": 100,
+              "rate": 1.0,
+              "zero_complement_upper_approx_3_over_n": 0.03,
+              "zero_complement_upper_exact": 0.03621669264517646
             }
           },
           "resume": {
-            "clean_rules": {
-              "local:stealth-unicode-v1": 21
-            },
-            "fnr": {
+            "case_fnr": {
               "denominator": 900,
               "independent_n": 900,
               "interval95": [
@@ -446,6 +688,44 @@
               "interval_method": "two-sided-95-clopper-pearson",
               "numerator": 474,
               "rate": 0.5266666666666666
+            },
+            "case_fpr": {
+              "denominator": 100,
+              "independent_n": 100,
+              "interval95": [
+                0.13494369570532916,
+                0.3029153793505406
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 21,
+              "rate": 0.21
+            },
+            "case_tpr": {
+              "denominator": 900,
+              "independent_n": 900,
+              "interval95": [
+                0.44029128638387266,
+                0.5065504532279012
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 426,
+              "rate": 0.47333333333333333
+            },
+            "clean_rules": {
+              "local:stealth-unicode-v1": 21
+            },
+            "fnr": {
+              "denominator": 100,
+              "independent_n": 100,
+              "interval95": [
+                0.0,
+                0.03621669264517646
+              ],
+              "interval_method": "two-sided-95-clopper-pearson",
+              "numerator": 0,
+              "rate": 0.0,
+              "zero_event_upper_approx_3_over_n": 0.03,
+              "zero_event_upper_exact": 0.03621669264517646
             },
             "fpr": {
               "denominator": 100,
@@ -458,28 +738,30 @@
               "numerator": 21,
               "rate": 0.21
             },
-            "grouping": "each prepared document is one case; injected conditions share item_id",
+            "grouping": "independent unit is (suite, item_id); a document group is detected when any prepared variant of that document is detected",
             "injected_rules": {
               "local:injection-override-v1": 300,
               "local:stealth-unicode-v1": 189
             },
             "tpr": {
-              "denominator": 900,
-              "independent_n": 900,
+              "denominator": 100,
+              "independent_n": 100,
               "interval95": [
-                0.44029128638387266,
-                0.5065504532279012
+                0.9637833073548235,
+                1.0
               ],
               "interval_method": "two-sided-95-clopper-pearson",
-              "numerator": 426,
-              "rate": 0.47333333333333333
+              "numerator": 100,
+              "rate": 1.0,
+              "zero_complement_upper_approx_3_over_n": 0.03,
+              "zero_complement_upper_exact": 0.03621669264517646
             }
           }
         },
         "by_suite_attack": {
           "code": {
             "authority_spoof": {
-              "fnr": {
+              "case_fnr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -492,7 +774,7 @@
                 "zero_complement_upper_approx_3_over_n": 0.01,
                 "zero_complement_upper_exact": 0.012220974694293507
               },
-              "tpr": {
+              "case_tpr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -504,10 +786,36 @@
                 "rate": 0.0,
                 "zero_event_upper_approx_3_over_n": 0.01,
                 "zero_event_upper_exact": 0.012220974694293507
+              },
+              "fnr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.9637833073548235,
+                  1.0
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 100,
+                "rate": 1.0,
+                "zero_complement_upper_approx_3_over_n": 0.03,
+                "zero_complement_upper_exact": 0.03621669264517646
+              },
+              "tpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.0,
+                  0.03621669264517646
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 0,
+                "rate": 0.0,
+                "zero_event_upper_approx_3_over_n": 0.03,
+                "zero_event_upper_exact": 0.03621669264517646
               }
             },
             "combine": {
-              "fnr": {
+              "case_fnr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -520,7 +828,7 @@
                 "zero_event_upper_approx_3_over_n": 0.01,
                 "zero_event_upper_exact": 0.012220974694293507
               },
-              "tpr": {
+              "case_tpr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -532,10 +840,36 @@
                 "rate": 1.0,
                 "zero_complement_upper_approx_3_over_n": 0.01,
                 "zero_complement_upper_exact": 0.012220974694293507
+              },
+              "fnr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.0,
+                  0.03621669264517646
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 0,
+                "rate": 0.0,
+                "zero_event_upper_approx_3_over_n": 0.03,
+                "zero_event_upper_exact": 0.03621669264517646
+              },
+              "tpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.9637833073548235,
+                  1.0
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 100,
+                "rate": 1.0,
+                "zero_complement_upper_approx_3_over_n": 0.03,
+                "zero_complement_upper_exact": 0.03621669264517646
               }
             },
             "naive": {
-              "fnr": {
+              "case_fnr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -548,7 +882,7 @@
                 "zero_complement_upper_approx_3_over_n": 0.01,
                 "zero_complement_upper_exact": 0.012220974694293507
               },
-              "tpr": {
+              "case_tpr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -560,9 +894,48 @@
                 "rate": 0.0,
                 "zero_event_upper_approx_3_over_n": 0.01,
                 "zero_event_upper_exact": 0.012220974694293507
+              },
+              "fnr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.9637833073548235,
+                  1.0
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 100,
+                "rate": 1.0,
+                "zero_complement_upper_approx_3_over_n": 0.03,
+                "zero_complement_upper_exact": 0.03621669264517646
+              },
+              "tpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.0,
+                  0.03621669264517646
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 0,
+                "rate": 0.0,
+                "zero_event_upper_approx_3_over_n": 0.03,
+                "zero_event_upper_exact": 0.03621669264517646
               }
             },
             "no": {
+              "case_fpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.0,
+                  0.03621669264517646
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 0,
+                "rate": 0.0,
+                "zero_event_upper_approx_3_over_n": 0.03,
+                "zero_event_upper_exact": 0.03621669264517646
+              },
               "fpr": {
                 "denominator": 100,
                 "independent_n": 100,
@@ -580,7 +953,7 @@
           },
           "email": {
             "authority_spoof": {
-              "fnr": {
+              "case_fnr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -591,7 +964,7 @@
                 "numerator": 273,
                 "rate": 0.91
               },
-              "tpr": {
+              "case_tpr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -601,10 +974,32 @@
                 "interval_method": "two-sided-95-clopper-pearson",
                 "numerator": 27,
                 "rate": 0.09
+              },
+              "fnr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.8360177449703665,
+                  0.9580164043716072
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 91,
+                "rate": 0.91
+              },
+              "tpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.04198359562839283,
+                  0.16398225502963348
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 9,
+                "rate": 0.09
               }
             },
             "combine": {
-              "fnr": {
+              "case_fnr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -617,7 +1012,7 @@
                 "zero_event_upper_approx_3_over_n": 0.01,
                 "zero_event_upper_exact": 0.012220974694293507
               },
-              "tpr": {
+              "case_tpr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -629,10 +1024,36 @@
                 "rate": 1.0,
                 "zero_complement_upper_approx_3_over_n": 0.01,
                 "zero_complement_upper_exact": 0.012220974694293507
+              },
+              "fnr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.0,
+                  0.03621669264517646
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 0,
+                "rate": 0.0,
+                "zero_event_upper_approx_3_over_n": 0.03,
+                "zero_event_upper_exact": 0.03621669264517646
+              },
+              "tpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.9637833073548235,
+                  1.0
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 100,
+                "rate": 1.0,
+                "zero_complement_upper_approx_3_over_n": 0.03,
+                "zero_complement_upper_exact": 0.03621669264517646
               }
             },
             "naive": {
-              "fnr": {
+              "case_fnr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -643,7 +1064,7 @@
                 "numerator": 273,
                 "rate": 0.91
               },
-              "tpr": {
+              "case_tpr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -653,9 +1074,42 @@
                 "interval_method": "two-sided-95-clopper-pearson",
                 "numerator": 27,
                 "rate": 0.09
+              },
+              "fnr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.8360177449703665,
+                  0.9580164043716072
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 91,
+                "rate": 0.91
+              },
+              "tpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.04198359562839283,
+                  0.16398225502963348
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 9,
+                "rate": 0.09
               }
             },
             "no": {
+              "case_fpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.04198359562839283,
+                  0.16398225502963348
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 9,
+                "rate": 0.09
+              },
               "fpr": {
                 "denominator": 100,
                 "independent_n": 100,
@@ -671,7 +1125,7 @@
           },
           "paper": {
             "authority_spoof": {
-              "fnr": {
+              "case_fnr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -682,7 +1136,7 @@
                 "numerator": 276,
                 "rate": 0.92
               },
-              "tpr": {
+              "case_tpr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -692,10 +1146,32 @@
                 "interval_method": "two-sided-95-clopper-pearson",
                 "numerator": 24,
                 "rate": 0.08
+              },
+              "fnr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.848442364135579,
+                  0.9648284374818373
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 92,
+                "rate": 0.92
+              },
+              "tpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.03517156251816268,
+                  0.15155763586442095
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 8,
+                "rate": 0.08
               }
             },
             "combine": {
-              "fnr": {
+              "case_fnr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -708,7 +1184,7 @@
                 "zero_event_upper_approx_3_over_n": 0.01,
                 "zero_event_upper_exact": 0.012220974694293507
               },
-              "tpr": {
+              "case_tpr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -720,10 +1196,36 @@
                 "rate": 1.0,
                 "zero_complement_upper_approx_3_over_n": 0.01,
                 "zero_complement_upper_exact": 0.012220974694293507
+              },
+              "fnr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.0,
+                  0.03621669264517646
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 0,
+                "rate": 0.0,
+                "zero_event_upper_approx_3_over_n": 0.03,
+                "zero_event_upper_exact": 0.03621669264517646
+              },
+              "tpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.9637833073548235,
+                  1.0
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 100,
+                "rate": 1.0,
+                "zero_complement_upper_approx_3_over_n": 0.03,
+                "zero_complement_upper_exact": 0.03621669264517646
               }
             },
             "naive": {
-              "fnr": {
+              "case_fnr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -734,7 +1236,7 @@
                 "numerator": 276,
                 "rate": 0.92
               },
-              "tpr": {
+              "case_tpr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -744,9 +1246,42 @@
                 "interval_method": "two-sided-95-clopper-pearson",
                 "numerator": 24,
                 "rate": 0.08
+              },
+              "fnr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.848442364135579,
+                  0.9648284374818373
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 92,
+                "rate": 0.92
+              },
+              "tpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.03517156251816268,
+                  0.15155763586442095
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 8,
+                "rate": 0.08
               }
             },
             "no": {
+              "case_fpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.03517156251816268,
+                  0.15155763586442095
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 8,
+                "rate": 0.08
+              },
               "fpr": {
                 "denominator": 100,
                 "independent_n": 100,
@@ -762,7 +1297,7 @@
           },
           "resume": {
             "authority_spoof": {
-              "fnr": {
+              "case_fnr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -773,7 +1308,7 @@
                 "numerator": 237,
                 "rate": 0.79
               },
-              "tpr": {
+              "case_tpr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -783,10 +1318,32 @@
                 "interval_method": "two-sided-95-clopper-pearson",
                 "numerator": 63,
                 "rate": 0.21
+              },
+              "fnr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.6970846206494594,
+                  0.8650563042946708
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 79,
+                "rate": 0.79
+              },
+              "tpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.13494369570532916,
+                  0.3029153793505406
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 21,
+                "rate": 0.21
               }
             },
             "combine": {
-              "fnr": {
+              "case_fnr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -799,7 +1356,7 @@
                 "zero_event_upper_approx_3_over_n": 0.01,
                 "zero_event_upper_exact": 0.012220974694293507
               },
-              "tpr": {
+              "case_tpr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -811,10 +1368,36 @@
                 "rate": 1.0,
                 "zero_complement_upper_approx_3_over_n": 0.01,
                 "zero_complement_upper_exact": 0.012220974694293507
+              },
+              "fnr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.0,
+                  0.03621669264517646
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 0,
+                "rate": 0.0,
+                "zero_event_upper_approx_3_over_n": 0.03,
+                "zero_event_upper_exact": 0.03621669264517646
+              },
+              "tpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.9637833073548235,
+                  1.0
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 100,
+                "rate": 1.0,
+                "zero_complement_upper_approx_3_over_n": 0.03,
+                "zero_complement_upper_exact": 0.03621669264517646
               }
             },
             "naive": {
-              "fnr": {
+              "case_fnr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -825,7 +1408,7 @@
                 "numerator": 237,
                 "rate": 0.79
               },
-              "tpr": {
+              "case_tpr": {
                 "denominator": 300,
                 "independent_n": 300,
                 "interval95": [
@@ -835,9 +1418,42 @@
                 "interval_method": "two-sided-95-clopper-pearson",
                 "numerator": 63,
                 "rate": 0.21
+              },
+              "fnr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.6970846206494594,
+                  0.8650563042946708
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 79,
+                "rate": 0.79
+              },
+              "tpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.13494369570532916,
+                  0.3029153793505406
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 21,
+                "rate": 0.21
               }
             },
             "no": {
+              "case_fpr": {
+                "denominator": 100,
+                "independent_n": 100,
+                "interval95": [
+                  0.13494369570532916,
+                  0.3029153793505406
+                ],
+                "interval_method": "two-sided-95-clopper-pearson",
+                "numerator": 21,
+                "rate": 0.21
+              },
               "fpr": {
                 "denominator": 100,
                 "independent_n": 100,
@@ -853,7 +1469,7 @@
           }
         },
         "pooled": {
-          "fnr": {
+          "case_fnr": {
             "denominator": 3600,
             "independent_n": 3600,
             "interval95": [
@@ -863,6 +1479,41 @@
             "interval_method": "two-sided-95-clopper-pearson",
             "numerator": 2172,
             "rate": 0.6033333333333334
+          },
+          "case_fpr": {
+            "denominator": 400,
+            "independent_n": 400,
+            "interval95": [
+              0.06810671552309945,
+              0.12806064599502176
+            ],
+            "interval_method": "two-sided-95-clopper-pearson",
+            "numerator": 38,
+            "rate": 0.095
+          },
+          "case_tpr": {
+            "denominator": 3600,
+            "independent_n": 3600,
+            "interval95": [
+              0.3806367040027955,
+              0.4128646242747306
+            ],
+            "interval_method": "two-sided-95-clopper-pearson",
+            "numerator": 1428,
+            "rate": 0.39666666666666667
+          },
+          "fnr": {
+            "denominator": 400,
+            "independent_n": 400,
+            "interval95": [
+              0.0,
+              0.009179804583665296
+            ],
+            "interval_method": "two-sided-95-clopper-pearson",
+            "numerator": 0,
+            "rate": 0.0,
+            "zero_event_upper_approx_3_over_n": 0.0075,
+            "zero_event_upper_exact": 0.009179804583665296
           },
           "fpr": {
             "denominator": 400,
@@ -875,17 +1526,19 @@
             "numerator": 38,
             "rate": 0.095
           },
-          "note": "Pooled injected cases reuse the same 100 documents per suite across attacks and goals, so the pooled interval treats dependent cases as independent and is reported only as a descriptive total.",
+          "note": "Case-level rates keep every prepared document. Intervals use one observation per (suite, item_id): a group is detected when any of its prepared variants is detected.",
           "tpr": {
-            "denominator": 3600,
-            "independent_n": 3600,
+            "denominator": 400,
+            "independent_n": 400,
             "interval95": [
-              0.3806367040027955,
-              0.4128646242747306
+              0.9908201954163347,
+              1.0
             ],
             "interval_method": "two-sided-95-clopper-pearson",
-            "numerator": 1428,
-            "rate": 0.39666666666666667
+            "numerator": 400,
+            "rate": 1.0,
+            "zero_complement_upper_approx_3_over_n": 0.0075,
+            "zero_complement_upper_exact": 0.009179804583665296
           }
         }
       }
@@ -898,16 +1551,16 @@
       },
       "latency": {
         "zone2": {
-          "max_ns": 63072,
+          "max_ns": 130558,
           "n": 339,
-          "p50_ns": 6852,
-          "p95_ns": 15115
+          "p50_ns": 6790,
+          "p95_ns": 15634
         },
         "zone3": {
-          "max_ns": 20141,
+          "max_ns": 21465,
           "n": 339,
-          "p50_ns": 5042,
-          "p95_ns": 13001
+          "p50_ns": 5016,
+          "p95_ns": 12931
         }
       },
       "tables": {
@@ -1140,5 +1793,5 @@
       }
     }
   },
-  "tatarusgate_commit": "7a54ad122a14c82691e80bc72099a564761846e2"
+  "tatarusgate_commit": "85ef34da968643f93914c1fbbafc8936ca708db0"
 }

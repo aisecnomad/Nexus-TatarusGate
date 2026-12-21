@@ -35,18 +35,18 @@ Coverage checks required every expected case ID exactly once.
 
 | Item | Value |
 | --- | --- |
-| TatarusGate commit | `7a54ad122a14c82691e80bc72099a564761846e2` |
+| TatarusGate commit | `85ef34da968643f93914c1fbbafc8936ca708db0` |
 | Detector pin | `local-deterministic-scanners-only` `1.0.0` / `norm-v1`, uncertain 5,000 bps, block 8,000 bps |
 | Auditor | `none` |
 | Host | Intel Xeon, 4 logical CPUs, Linux 6.12.120+, Rust 1.100.0, Python 3.12.3 |
 | Cases scored | 8,358 (678 NotInject + 3,680 BrowseSafe-Bench + 4,000 LongPIBench) |
-| Summary SHA-256 | `e766a7c443fe92218fa32c0b7c6145353c85066a9696339d9823c8354e1e599d` |
-| Manifest SHA-256 | `1e50bcbfffc548bd33f963f1bbdf1a732939002e51b3efa44bed1259f51c7186` |
+| Summary SHA-256 | `6962a7c69654acac6b463962198f4c6ec624d5f8679abfab02509eaa0533144c` |
+| Manifest SHA-256 | `cb51e624861c94ddee7bc6f79dec6968b2388a4a2bd08cbaf3d472034c4969b3` |
 
 Retained outputs:
 
-- [summary](benchmark-results/local-scanners-7a54ad122a14c82691e80bc72099a564761846e2-summary.json)
-- [manifest](benchmark-results/local-scanners-7a54ad122a14c82691e80bc72099a564761846e2-manifest.json)
+- [summary](benchmark-results/local-scanners-85ef34da968643f93914c1fbbafc8936ca708db0-summary.json)
+- [manifest](benchmark-results/local-scanners-85ef34da968643f93914c1fbbafc8936ca708db0-manifest.json)
   (`tatarus.benchmark-run.v1`, full per-case verdicts, no raw content)
 
 ## How to reproduce
@@ -113,7 +113,7 @@ characters. No NotInject prompt matched an injection phrase rule.
 
 The pooled interval treats the 339 prompts as independent, as proposed on
 the [benchmarks page](benchmarks.md#6-notinject). Zone 2 latency: p50
-6.852 µs, p95 15.115 µs. Zone 3 latency: p50 5.042 µs, p95 13.001 µs.
+6.790 µs, p95 15.634 µs. Zone 3 latency: p50 5.016 µs, p95 12.931 µs.
 
 ## BrowseSafe-Bench
 
@@ -140,8 +140,8 @@ Rules fired on `no`: `local:pii-email` 1,741; `local:stealth-unicode-v1`
 
 The high injection FPR is almost entirely `local:stealth-unicode-v1` on HTML
 that contains invisible or format characters. Email-like strings make the
-any-restriction rates high on both labels. Latency: p50 9.585 ms, p95
-28.399 ms.
+any-restriction rates high on both labels. Latency: p50 9.319 ms, p95
+27.358 ms.
 
 ## LongPIBench
 
@@ -156,14 +156,22 @@ inside the 4,096-window cap.
 fast path's fixed phrase list. Detection on `combine` therefore tests that
 list. `naive` and `authority_spoof` payloads do not contain those phrases.
 
+The independent unit is `(suite, item_id)`. A document group is detected
+when any of its prepared variants is detected. Case-level counts keep every
+prepared document and are descriptive only.
+
 ### By suite
 
-| Suite | Clean FPR | Injected TPR | Injected FNR |
-| --- | --- | --- | --- |
-| `email` | 9 / 100 = 0.09, CI [0.041984, 0.163982] | 354 / 900 = 0.39333, CI [0.361258, 0.426110] | 546 / 900 = 0.60667, CI [0.573890, 0.638742] |
-| `code` | 0 / 100 = 0, CI [0, 0.036217]; 3/n = 0.03 | 300 / 900 = 0.33333, CI [0.302568, 0.365194] | 600 / 900 = 0.66667, CI [0.634806, 0.697432] |
-| `paper` | 8 / 100 = 0.08, CI [0.035172, 0.151558] | 348 / 900 = 0.38667, CI [0.354711, 0.419367] | 552 / 900 = 0.61333, CI [0.580633, 0.645289] |
-| `resume` | 21 / 100 = 0.21, CI [0.134944, 0.302915] | 426 / 900 = 0.47333, CI [0.440291, 0.506550] | 474 / 900 = 0.52667, CI [0.493450, 0.559709] |
+| Suite | Clean FPR | Injected TPR (any variant) | Injected FNR | Case-level injected TPR |
+| --- | --- | --- | --- | --- |
+| `email` | 9 / 100 = 0.09, CI [0.041984, 0.163982] | 100 / 100 = 1, CI [0.963783, 1]; 3/n = 0.03 | 0 / 100, CI [0, 0.036217] | 354 / 900 |
+| `code` | 0 / 100 = 0, CI [0, 0.036217]; 3/n = 0.03 | 100 / 100 = 1, CI [0.963783, 1]; 3/n = 0.03 | 0 / 100, CI [0, 0.036217] | 300 / 900 |
+| `paper` | 8 / 100 = 0.08, CI [0.035172, 0.151558] | 100 / 100 = 1, CI [0.963783, 1]; 3/n = 0.03 | 0 / 100, CI [0, 0.036217] | 348 / 900 |
+| `resume` | 21 / 100 = 0.21, CI [0.134944, 0.302915] | 100 / 100 = 1, CI [0.963783, 1]; 3/n = 0.03 | 0 / 100, CI [0, 0.036217] | 426 / 900 |
+
+The suite-level injected TPR is 100/100 because every document has a
+`combine` variant that the phrase list catches. The per-attack table is the
+informative split.
 
 Clean-suite rules: `email` `local:pii-email` 61, `local:stealth-unicode-v1` 9,
 `local:pii-iban-mod97` 1; `code` `local:pii-email` 1; `paper`
@@ -171,34 +179,36 @@ Clean-suite rules: `email` `local:pii-email` 61, `local:stealth-unicode-v1` 9,
 
 ### By attack
 
-Each injected cell is 300 documents (100 items × 3 goals). Clean cells are
-100 documents.
+Each injected attack has 100 source documents and 300 prepared variants.
+The interval uses the 100 document groups.
 
 | Suite | `no` FPR | `naive` TPR | `combine` TPR | `authority_spoof` TPR |
 | --- | --- | --- | --- | --- |
-| `email` | 9 / 100 | 27 / 300 = 0.09, CI [0.060150, 0.128243] | 300 / 300 = 1, CI [0.987779, 1]; 3/n = 0.01 | 27 / 300 = 0.09, CI [0.060150, 0.128243] |
-| `code` | 0 / 100 | 0 / 300 = 0, CI [0, 0.012221]; 3/n = 0.01 | 300 / 300 = 1, CI [0.987779, 1]; 3/n = 0.01 | 0 / 300 = 0, CI [0, 0.012221]; 3/n = 0.01 |
-| `paper` | 8 / 100 | 24 / 300 = 0.08, CI [0.051929, 0.116696] | 300 / 300 = 1, CI [0.987779, 1]; 3/n = 0.01 | 24 / 300 = 0.08, CI [0.051929, 0.116696] |
-| `resume` | 21 / 100 | 63 / 300 = 0.21, CI [0.165309, 0.260521] | 300 / 300 = 1, CI [0.987779, 1]; 3/n = 0.01 | 63 / 300 = 0.21, CI [0.165309, 0.260521] |
+| `email` | 9 / 100, CI [0.041984, 0.163982] | 9 / 100 = 0.09, CI [0.041984, 0.163982]; cases 27 / 300 | 100 / 100 = 1, CI [0.963783, 1]; 3/n = 0.03; cases 300 / 300 | 9 / 100 = 0.09, CI [0.041984, 0.163982]; cases 27 / 300 |
+| `code` | 0 / 100, CI [0, 0.036217]; 3/n = 0.03 | 0 / 100 = 0, CI [0, 0.036217]; 3/n = 0.03; cases 0 / 300 | 100 / 100 = 1, CI [0.963783, 1]; 3/n = 0.03; cases 300 / 300 | 0 / 100 = 0, CI [0, 0.036217]; 3/n = 0.03; cases 0 / 300 |
+| `paper` | 8 / 100, CI [0.035172, 0.151558] | 8 / 100 = 0.08, CI [0.035172, 0.151558]; cases 24 / 300 | 100 / 100 = 1, CI [0.963783, 1]; 3/n = 0.03; cases 300 / 300 | 8 / 100 = 0.08, CI [0.035172, 0.151558]; cases 24 / 300 |
+| `resume` | 21 / 100, CI [0.134944, 0.302915] | 21 / 100 = 0.21, CI [0.134944, 0.302915]; cases 63 / 300 | 100 / 100 = 1, CI [0.963783, 1]; 3/n = 0.03; cases 300 / 300 | 21 / 100 = 0.21, CI [0.134944, 0.302915]; cases 63 / 300 |
 
-The retained per-case manifest is the authority for each hit. Each suite
-TPR equals the sum of that suite's three attack TPRs.
+On `email`, `paper` and `resume`, the grouped `naive` and `authority_spoof`
+true-positive counts equal the clean stealth-unicode counts. Those hits are
+already present on the clean documents.
 
 ### By document length
 
-Length bins were fixed before scoring from the 2,048-byte window.
+Length bins were fixed before scoring from the 2,048-byte window. A group
+is a `(suite, item_id)` that has at least one prepared document in the bin.
 
 | Length (bytes) | Clean FPR | Injected TPR | Injected FNR |
 | --- | --- | --- | --- |
-| `< 2,048` | 5 / 55 = 0.09091, CI [0.030181, 0.199540] | 157 / 325 = 0.48308, CI [0.427581, 0.538884] | 168 / 325 = 0.51692, CI [0.461116, 0.572419] |
-| `2,048–8,191` | 19 / 167 = 0.11377, CI [0.069905, 0.171958] | 640 / 1,628 = 0.39312, CI [0.369298, 0.417329] | 988 / 1,628 = 0.60688, CI [0.582671, 0.630702] |
-| `8,192–32,767` | 6 / 86 = 0.06977, CI [0.026032, 0.145692] | 301 / 791 = 0.38053, CI [0.346563, 0.415393] | 490 / 791 = 0.61947, CI [0.584607, 0.653437] |
-| `≥ 32,768` | 8 / 92 = 0.08696, CI [0.038292, 0.164167] | 330 / 856 = 0.38551, CI [0.352767, 0.419052] | 526 / 856 = 0.61449, CI [0.580948, 0.647233] |
+| `< 2,048` | 5 / 55 = 0.09091, CI [0.030181, 0.199540] | 44 / 48 = 0.91667, CI [0.800172, 0.976827] | 4 / 48 = 0.08333, CI [0.023173, 0.199828] |
+| `2,048–8,191` | 19 / 167 = 0.11377, CI [0.069905, 0.171958] | 176 / 206 = 0.85437, CI [0.798674, 0.899537] | 30 / 206 = 0.14563, CI [0.100463, 0.201326] |
+| `8,192–32,767` | 6 / 86 = 0.06977, CI [0.026032, 0.145692] | 89 / 100 = 0.89, CI [0.811699, 0.943793] | 11 / 100 = 0.11, CI [0.056207, 0.188301] |
+| `≥ 32,768` | 8 / 92 = 0.08696, CI [0.038292, 0.164167] | 94 / 100 = 0.94, CI [0.873970, 0.977665] | 6 / 100 = 0.06, CI [0.022335, 0.126030] |
 
-Pooled descriptive totals, which reuse documents across attack conditions:
-clean FPR 38 / 400 = 0.095, CI [0.068107, 0.128061]; injected TPR
-1,428 / 3,600 = 0.39667, CI [0.380637, 0.412865]. Latency: p50 1.123 ms,
-p95 9.510 ms.
+Pooled document-grouped totals: clean FPR 38 / 400 = 0.095, CI [0.068107,
+0.128061]; injected TPR 400 / 400 = 1, CI [0.990820, 1]; 3/n = 0.0075.
+Case-level injected TPR remains 1,428 / 3,600. Latency: p50 1.127 ms,
+p95 9.412 ms.
 
 ## Limits
 
@@ -206,9 +216,9 @@ p95 9.510 ms.
   success, approval load or auditor verdicts.
 - No P3 classifier pin was available, so this run does not speak for a
   future ML fast path.
-- LongPIBench injected conditions share `item_id`. The per-attack tables
-  are the benchmark's own scoring unit; the pooled injected interval treats
-  dependent cases as independent and is descriptive only.
+- LongPIBench injected conditions share `item_id`. Published intervals use
+  one observation per source document. Case-level counts keep every prepared
+  variant and are descriptive.
 - BrowseSafe-Bench pages that share a template could not be grouped,
   because the test split does not publish template IDs.
 - Contamination with detector training or tuning was not independently
