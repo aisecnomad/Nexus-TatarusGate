@@ -688,7 +688,11 @@ async fn receipt_spool_refuses_high_impact_call_with_503_when_spool_stopped() {
     stream.send(&request_headers(&tag, "/mcp")).await;
     continued_request_headers(stream.next().await.unwrap());
     stream
-        .send(&request_body(&tools_call("unknown_tool", "inv-2026-001", 3)))
+        .send(&request_body(&tools_call(
+            "unknown_tool",
+            "inv-2026-001",
+            3,
+        )))
         .await;
     let (status, _) = immediate_status(&stream.next().await.unwrap());
     assert_eq!(status, 403);

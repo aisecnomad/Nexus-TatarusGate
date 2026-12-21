@@ -568,9 +568,10 @@ impl RoutePorts {
         prepared: &'a PreparedCall,
     ) -> Result<PolicyInput<'a>, Refusal> {
         let (index, key) = self.shared.zones();
-        let arg_zones = derive_arg_zones(&prepared.raw_arguments, index, key).map_err(|reason| {
-            Refusal::new(reason, Stage::Validate).with_trace(call.trace_id.clone())
-        })?;
+        let arg_zones =
+            derive_arg_zones(&prepared.raw_arguments, index, key).map_err(|reason| {
+                Refusal::new(reason, Stage::Validate).with_trace(call.trace_id.clone())
+            })?;
         let operation_bytes = random_array::<16>().map_err(|_| {
             Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
                 .with_trace(call.trace_id.clone())
