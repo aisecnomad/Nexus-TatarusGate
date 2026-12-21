@@ -29,6 +29,9 @@ use tatarus_trust::VersionGuard;
 use tatarus_wal::StatementKind;
 use tatarus_wal::outbox::OutcomeJournal;
 
+#[path = "approved/supervisor.rs"]
+mod supervisor;
+
 #[path = "approved/recovery.rs"]
 mod recovery;
 
@@ -293,9 +296,10 @@ async fn authorize(
     if preinstall {
         assert!(deployment.install_task_grant(grant.clone()));
     }
+    let checked = Arc::new(checked);
     deployment.replace_engine(
         World::engine(registry)
-            .with_record_check(Arc::new(checked))
+            .with_record_check(checked.clone())
             .with_grant_counter(Arc::new(tatarus_engine::GrantJournal::new(grant_state))),
     );
 
@@ -387,16 +391,32 @@ async fn authorize(
         .is_err(),
         "an adapter cannot relax separation of duties"
     );
-    let registered = host
-        .register(
-            spec,
-            display,
-            grant.record().clone(),
-            body,
-            proof,
-            &exclusions,
+    let (registered, rule) = if preinstall {
+        // Use the packaged pilot's supplemental self-confirmation through
+        // actual dispatch, including recovery and stock Envoy cases.
+        let summary = display.preview_summary.as_deref().unwrap();
+        let (registered, rule) = host.register_annotation(&checked, summary.as_bytes(), proof)?;
+        assert_eq!(
+            registered.subject.policy_version,
+            spec.subject.policy_version
+        );
+        assert_eq!(registered.subject.preview, spec.subject.preview);
+        assert_eq!(registered.subject.scopes, spec.subject.scopes);
+        (registered, rule)
+    } else {
+        // The duplicate-handoff case needs a caller-chosen duplicate ID.
+        (
+            host.register(
+                spec,
+                display,
+                grant.record().clone(),
+                body,
+                proof,
+                &exclusions,
+            )?,
+            rule,
         )
-        .unwrap();
+    };
     assert_ne!(registered.subject.ticket_nonce, original_nonce);
     let authenticated = adapters
         .authenticator

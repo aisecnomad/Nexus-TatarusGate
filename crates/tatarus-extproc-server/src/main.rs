@@ -53,6 +53,9 @@
 //! - Exchange serves operation-bound, low-impact reads. An optional signed
 //!   grant can bind the annotation task and record. The human ticket and
 //!   agent proof still require the trusted approval host before a write.
+//!   Only `--engineering-approval-pilot` co-hosts it with the Token Service.
+//!   That mode shares both identities, accepts one private confirmation,
+//!   and drains on expiry or SIGHUP. Keep it isolated from production.
 //! - A changed policy bundle takes effect at the next start. Replacing the
 //!   Engine while it runs would discard its budget ledger, which is held in
 //!   memory; so does a restart.
@@ -61,6 +64,8 @@
     clippy::print_stderr,
     reason = "the service writes operator diagnostics to stderr"
 )]
+
+mod pilot;
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -143,6 +148,12 @@ struct ServeArgs {
     /// Exact relying-party host for that origin.
     #[arg(long, requires = "annotation_authority")]
     approval_rp_id: Option<String>,
+    /// Isolated engineering only. Share process authority with the Token
+    /// Service for one supervised annotation. Both listeners must be loopback.
+    #[arg(long, requires_all = ["annotation_authority", "refresh_working_certificates",
+        "envoy_client_certificate_chain", "envoy_client_private_key", "security_adapters"],
+        conflicts_with = "evaluation_adapters")]
+    engineering_approval_pilot: Option<PathBuf>,
     /// The address to accept Envoy on.
     #[arg(long, default_value = "0.0.0.0:9443")]
     listen: SocketAddr,
@@ -312,9 +323,9 @@ async fn run(args: ServeArgs) -> Result<()> {
     // Installed before anything else: until a handler is installed, SIGHUP's
     // default action ends the process, so a reload sent while the server
     // starts would stop it instead.
-    let hangup = signal(SignalKind::hangup()).context("SIGHUP handler")?;
-    let terminate = signal(SignalKind::terminate()).context("SIGTERM handler")?;
-    let interrupt = signal(SignalKind::interrupt()).context("SIGINT handler")?;
+    let mut hangup = signal(SignalKind::hangup()).context("SIGHUP handler")?;
+    let mut terminate = signal(SignalKind::terminate()).context("SIGTERM handler")?;
+    let mut interrupt = signal(SignalKind::interrupt()).context("SIGINT handler")?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
 
     // Every flag is checked before a file is read or a version guard moves.
@@ -382,10 +393,17 @@ async fn run(args: ServeArgs) -> Result<()> {
         SpiffeId::parse(&args.revocation_authority_id).context("--revocation-authority-id")?;
     let replication = replication(&args.wal_replicas, args.wal_quorum)?;
     let journal_dir = args.state_dir.join("dispatch-outcomes");
+    let pilot_bind = args
+        .engineering_approval_pilot
+        .map(|directory| {
+            pilot::check_binds(args.listen, &args.token_service_address)
+                .map(|bind| (directory, bind))
+        })
+        .transpose()?;
+    let roots = Sha256Digest::from_hex(&args.trust_roots_sha256).context("--trust-roots-sha256")?;
     let paths = InputPaths {
         trust_roots: args.trust_roots,
-        trust_roots_sha256: Sha256Digest::from_hex(&args.trust_roots_sha256)
-            .context("--trust-roots-sha256")?,
+        trust_roots_sha256: roots,
         registry: args.registry,
         working_certificates: args.working_certificates,
         policy_bundle: args.policy_bundle,
@@ -443,6 +461,30 @@ async fn run(args: ServeArgs) -> Result<()> {
     // The signed state, every check of which runs before anything is served.
     let (inputs, mut loaded) =
         Inputs::open(paths, trust_domain.clone(), clock.now()).context("signed state")?;
+    let mut pilot = if let Some((directory, bind)) = pilot_bind {
+        let snapshot = inputs.reload_trust_staged(clock.now())?.registry;
+        ensure!(
+            snapshot.digest() == loaded.trust.registry.digest(),
+            "pilot Registry changed during startup"
+        );
+        let registry =
+            Arc::try_unwrap(snapshot).map_err(|_| anyhow::anyhow!("shared startup Registry"))?;
+        eprintln!(
+            "tatarus-extproc-server: isolated engineering pilot shares Token Service authority"
+        );
+        Some(
+            Box::pin(pilot::Pilot::start(
+                directory,
+                bind,
+                &config.issuer,
+                roots,
+                registry,
+            ))
+            .await?,
+        )
+    } else {
+        None
+    };
     let key_client = args.refresh_working_certificates.then(|| {
         TokenServiceClient::new(
             Client::new(exchange_identity.clone()),
@@ -556,6 +598,17 @@ async fn run(args: ServeArgs) -> Result<()> {
         exchange_deadline,
         clock.clone(),
     );
+    let channel = if let Some(service) = &mut pilot {
+        tokio::select! {
+            biased;
+            _ = terminate.recv() => return Ok(()),
+            _ = interrupt.recv() => return Ok(()),
+            _ = hangup.recv() => bail!("pilot requires a fresh start on SIGHUP"),
+            channel = service.receive() => Some(channel?),
+        }
+    } else {
+        None
+    };
     let mut admission = None;
     if let Some(path) = args.annotation_task.as_ref() {
         let task = Arc::new(tatarus_token_service::annotation::AnnotationGrant::load(
@@ -577,7 +630,7 @@ async fn run(args: ServeArgs) -> Result<()> {
                 *exchange_identity.current().certificate_thumbprint(),
                 clock.now(),
             )?);
-            admission = Some(checked.grant().clone());
+            admission = Some((checked.clone(), rp, directory));
             engine = engine.with_record_check(checked);
         }
         exchange = exchange.with_annotation(task);
@@ -586,6 +639,7 @@ async fn run(args: ServeArgs) -> Result<()> {
     let mut parts = RuntimeParts {
         node,
         listen_addr: args.listen,
+        pilot_deadline: None,
         max_in_flight: args.max_in_flight,
         node_key: args.node_key,
         node_chain: args.node_chain,
@@ -637,9 +691,9 @@ async fn run(args: ServeArgs) -> Result<()> {
         .context("deployment")?;
         let deployment = attach_gates(deployment, advisor, relationship, &spool, stream)
             .context("security adapters")?;
-        if let Some(grant) = admission {
+        if let Some((checked, _, _)) = &admission {
             ensure!(
-                deployment.install_task_grant(grant),
+                deployment.install_task_grant(checked.grant().clone()),
                 "annotation grant expired or conflicted during startup"
             );
         }
@@ -649,7 +703,20 @@ async fn run(args: ServeArgs) -> Result<()> {
             "tatarus-extproc-server: security adapters armed (OPA advisor, relationship gate, \
              receipt spool, vault broker)"
         );
-        return finish(Arc::new(deployment), parts).await;
+        let deployment = Arc::new(deployment);
+        if let Some(service) = pilot {
+            let (admission, rp, authority) = admission.context("missing pilot authority")?;
+            return Box::pin(service.serve(
+                deployment,
+                parts,
+                channel.context("missing pilot channel")?,
+                admission,
+                rp,
+                authority,
+            ))
+            .await;
+        }
+        return finish(deployment, parts).await;
     }
     eprintln!(
         "tatarus-extproc-server: evaluation adapters: Gate 5, the OPA advisor, the receipt spool \
@@ -674,6 +741,7 @@ async fn run(args: ServeArgs) -> Result<()> {
 struct RuntimeParts {
     node: tatarus_core::SpiffeId,
     listen_addr: std::net::SocketAddr,
+    pilot_deadline: Option<tokio::time::Instant>,
     max_in_flight: usize,
     node_key: PathBuf,
     node_chain: PathBuf,
@@ -704,6 +772,7 @@ where
     let RuntimeParts {
         node,
         listen_addr,
+        pilot_deadline,
         max_in_flight,
         node_key,
         node_chain,
@@ -795,12 +864,20 @@ where
             }
         }
     };
+    let restart = Arc::new(tokio::sync::Notify::new());
     let reloads = {
+        let restart = restart.clone();
         let clock = clock.clone();
         let reload_journal = journal.clone();
         let refresh_now = refresh_now.clone();
         async move {
             while hangup.recv().await.is_some() {
+                if pilot_deadline.is_some() {
+                    // The co-hosted issuer pins its startup Registry. Drain
+                    // instead of replacing only the processor's snapshot.
+                    restart.notify_one();
+                    continue;
+                }
                 let result = async {
                     if let Some(client) = &key_client {
                         let mut trust = inputs.reload_trust_policy_staged(clock.now())?;
@@ -949,13 +1026,24 @@ where
             }
         }
     };
+    let shutdown = async move {
+        if let Some(deadline) = pilot_deadline {
+            tokio::select! {
+                () = stopped(terminate, interrupt) => {}
+                () = restart.notified() => {}
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+        } else {
+            stopped(terminate, interrupt).await;
+        }
+    };
     let report = tokio::select! {
         report = serve(
             listener,
             tls,
             ServerLimits::default(),
             server.handler(),
-            stopped(terminate, interrupt),
+            shutdown,
         ) => report,
         () = reloads => bail!("the SIGHUP stream ended"),
         () = recovery => bail!("outcome journal recovery ended"),

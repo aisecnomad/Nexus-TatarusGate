@@ -17,6 +17,7 @@
 pub mod adapters;
 pub mod annotation;
 pub mod counters;
+pub mod supervisor;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -78,6 +79,8 @@ struct Pending {
     registry: Sha256Digest,
     body: Vec<u8>,
     proof: String,
+    // A supplemental user confirmation cannot satisfy a Cedar hold.
+    supplemental: bool,
 }
 
 /// A process-local capability for an authenticated approval application.
@@ -210,6 +213,7 @@ impl<X: ExchangeSource> ApprovalHost<X> {
                 registry: *trust.registry.digest(),
                 body,
                 proof,
+                supplemental: false,
             },
         );
         Ok(registered)
@@ -286,10 +290,13 @@ impl<X: ExchangeSource> ApprovalHost<X> {
         if progress == TicketProgress::AllRulesApproved {
             let pending = self.pending.remove(id).ok_or(HostError::Unavailable)?;
             let mut ticket = pending.handler.into_approved()?;
-            let prepared = self
+            let mut prepared = self
                 .deployment
                 .prepare_approved_write(&mut ticket, exclusions, &pending.body, pending.proof)
                 .map_err(HostError::Approval)?;
+            if pending.supplemental {
+                prepared.withhold_policy_approvals();
+            }
             self.deployment.commit_prepared_approval(
                 pending.grant,
                 prepared,

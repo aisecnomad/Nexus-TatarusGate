@@ -198,6 +198,14 @@ pub(crate) struct PreparedWrite {
     write: ApprovedWrite,
 }
 
+impl PreparedWrite {
+    /// Keep the transaction and preview binding for the Token Service, but
+    /// leave every actual policy hold outstanding for the Engine.
+    pub(crate) fn withhold_policy_approvals(&mut self) {
+        self.write.rules = VerifiedApprovals::none();
+    }
+}
+
 impl<X: ExchangeSource> Deployment<X> {
     /// Validates an approved write against the exact canonical MCP message and
     /// Registry without publishing it into [`Authority`].

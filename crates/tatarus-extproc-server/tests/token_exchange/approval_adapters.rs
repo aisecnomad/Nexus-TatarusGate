@@ -7,6 +7,7 @@ use tatarus_extproc_server::approval_host::adapters::{
 };
 
 pub(super) struct Adapters {
+    pub(super) config: ApprovalAdaptersConfig,
     pub(super) authenticator: SessionAuthenticator,
     pub(super) notifier: RemoteNotifier,
     confirmed: Arc<AtomicUsize>,
@@ -96,7 +97,7 @@ impl Adapters {
         }
         let delivery = peers.pop().unwrap();
         let session = peers.pop().unwrap();
-        let (authenticator, notifier) = ApprovalAdaptersConfig {
+        let config = ApprovalAdaptersConfig {
             session: SessionConfig {
                 peer: session,
                 tenant: Namespace::parse("finance").unwrap(),
@@ -105,10 +106,13 @@ impl Adapters {
                 max_session_ttl_ms: 3_600_000,
             },
             notifier: delivery,
-        }
-        .build(tatarus_net::Client::new(source), clock)
-        .unwrap();
+        };
+        let (authenticator, notifier) = config
+            .clone()
+            .build(tatarus_net::Client::new(source), clock)
+            .unwrap();
         Self {
+            config,
             authenticator,
             notifier,
             confirmed,

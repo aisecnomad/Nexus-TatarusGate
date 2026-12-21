@@ -155,7 +155,13 @@ even on a `highest` route with current backend commitments.
 The processor and connector accept `--annotation-task DIR` at startup.
 The processor can also load an exact owner or registered workflow grant.
 The grant alone never releases a write. Staging the human ticket and agent
-proof still requires the trusted approval host. The rehearsal embeds the processor, uses
+proof requires the trusted approval host. For an isolated engineering
+process with both identities, follow the [single-process approval
+pilot](../release-1a-approval-pilot.md). This opt-in mode requires a fresh
+WebAuthn ceremony and stops at task or grant expiry. Keep the Helm
+installation read-only.
+
+The rehearsal embeds the processor, uses
 `TokenServiceExchange::with_annotation` and configures an independent
 connector with `Connector::with_annotation_task`. The three signatures
 bind the exact request to this task. Its

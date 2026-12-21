@@ -1053,3 +1053,47 @@ async fn separate_sender_refreshes_signed_keys_and_rotates_without_changing_the_
     assert!(succeeded, "{said}");
     keys.stop().await;
 }
+
+#[test]
+fn approval_pilot_requires_all_authorities_before_startup() {
+    let files = Files::new();
+    let flags: &[&[&str]] = &[
+        &["--annotation-authority", "authority"],
+        &["--annotation-task", "task"],
+        &["--approval-origin", "https://approve.example.org"],
+        &["--approval-rp-id", "approve.example.org"],
+        &["--refresh-working-certificates"],
+        &["--envoy-client-certificate-chain", "sender.crt"],
+        &["--envoy-client-private-key", "sender.pem"],
+        &["--security-adapters", "adapters.json"],
+    ];
+    for omit in 0..=flags.len() {
+        let mut command = files.base_command(NOWHERE, "127.0.0.1:9444");
+        command.args(["--engineering-approval-pilot", "pilot"]);
+        for (index, group) in flags.iter().enumerate() {
+            if index != omit {
+                command.args(*group);
+            }
+        }
+        let output = command.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{said}");
+        if let Some(missing) = flags.get(omit) {
+            assert_eq!(output.status.code(), Some(2), "{said}");
+            assert!(said.contains(missing[0]), "{said}");
+        } else {
+            // Even a complete set must refuse the fixture's ephemeral
+            // listener before opening files or advancing version guards.
+            assert!(said.contains("distinct loopback listeners"), "{said}");
+        }
+        assert!(!said.contains("serving on"), "{said}");
+        assert!(files.state_files().is_empty());
+    }
+    let output = files
+        .serve(NOWHERE)
+        .args(["--engineering-approval-pilot", "pilot"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("evaluation-adapters"));
+}
