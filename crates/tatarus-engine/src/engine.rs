@@ -758,6 +758,7 @@ struct ValidatedCall {
     target: Target,
     binding: DispatchBinding,
     requires_record: bool,
+    batched_read: bool,
     charges: Vec<GrantDebit>,
 }
 
@@ -1096,8 +1097,7 @@ impl DecisionEngine {
             .unwrap_or_default();
         // A policy retry after a lost debit still holds the first pass's slot.
         if spending_available
-            && let Break(decision) =
-                self.check_behaviour(req, &call.canonical, now, open, &mut facts)
+            && let Break(decision) = self.check_behaviour(req, &call, now, open, &mut facts)
         {
             let _ = self.budgets.release(reservation);
             return facts.finish(req, decision);
@@ -1240,7 +1240,15 @@ impl DecisionEngine {
                 approved_rules: req.approved_rules.clone(),
             },
         };
+        // The Registry has checked the tool and backend. A stricter target
+        // or a different enforcement mode must still use ordinary limits.
+        let batched_read = registered.batched_reads()
+            && req.mode == EnforcementMode::Gateway
+            && matches!(target.kind, TargetKind::Tool)
+            && target.effect == Effect::ReadOnly
+            && !target.classes.is_high_impact();
         Ok(ValidatedCall {
+            batched_read,
             canonical,
             input,
             target,
@@ -1359,7 +1367,7 @@ impl DecisionEngine {
     fn check_behaviour(
         &mut self,
         req: &EngineCallRequest<'_>,
-        canonical: &tatarus_canon::Value,
+        call: &ValidatedCall,
         now: UnixMillis,
         open: u32,
         facts: &mut EvaluationFacts,
@@ -1372,7 +1380,7 @@ impl DecisionEngine {
             tool_name: req.tool.name.clone(),
             call_signature: call_signature(
                 &req.tool.name,
-                &tatarus_canon::to_canonical_bytes(canonical),
+                &tatarus_canon::to_canonical_bytes(&call.canonical),
             ),
         };
         let clock = ManualClock::new(now);
@@ -1382,6 +1390,7 @@ impl DecisionEngine {
             &call_record,
             &clock,
             open,
+            call.batched_read,
         ) {
             let mut refusal = req.refusal(anomaly_reason(anomaly.kind), Stage::Authorize);
             if let Some(secs) = anomaly_retry_after_secs(self.behaviour.profile(), anomaly.kind) {

@@ -25,8 +25,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use tatarus_behaviour_detector::{
-    AnomalyKind, CallRecord, DEFAULT_PROFILE, Profile, ProfileError, TreeCounters, Verdict, check,
-    complete,
+    AnomalyKind, BATCHED_READ_PROFILE, CallRecord, DEFAULT_PROFILE, Profile, ProfileError,
+    TreeCounters, Verdict, check, complete,
 };
 use tatarus_core::{
     Clock, Reason, Sha256Digest, SpiffeId, SpiffeIdError, ToolName, TrustDomain, Txn, UnixMillis,
@@ -71,6 +71,8 @@ type TreeKey = (String, Txn);
 #[derive(Debug)]
 pub struct BehaviourMonitor {
     profile: Profile,
+    // A caller-supplied profile is authoritative, even for a signed batch.
+    use_registry_profile: bool,
     max_trees: usize,
     idle: Duration,
     next_seq: u64,
@@ -88,6 +90,7 @@ impl BehaviourMonitor {
     pub const fn with_default_profile() -> Self {
         Self {
             profile: DEFAULT_PROFILE,
+            use_registry_profile: true,
             max_trees: MAX_TRACKED_TREES,
             idle: DEFAULT_TREE_IDLE,
             next_seq: 0,
@@ -124,6 +127,7 @@ impl BehaviourMonitor {
         }
         Ok(Self {
             profile,
+            use_registry_profile: false,
             max_trees,
             idle,
             next_seq: 0,
@@ -132,7 +136,7 @@ impl BehaviourMonitor {
         })
     }
 
-    /// The active profile.
+    /// The baseline profile used absent a signed batch opt-in.
     #[must_use]
     pub const fn profile(&self) -> &Profile {
         &self.profile
@@ -181,7 +185,7 @@ impl BehaviourMonitor {
     /// even when the verdict is a deny: a retry storm cannot reset the detector.
     #[must_use]
     pub fn check(&mut self, tree: &Txn, record: &CallRecord, clock: &dyn Clock) -> Verdict {
-        self.check_with_open_calls_for_tenant("", tree, record, clock, 0)
+        self.check_with_open_calls_for_tenant("", tree, record, clock, 0, false)
     }
 
     /// Keep the Engine's open operations independent of history eviction and
@@ -193,6 +197,7 @@ impl BehaviourMonitor {
         record: &CallRecord,
         clock: &dyn Clock,
         open: u32,
+        batched_read: bool,
     ) -> Verdict {
         let now = clock.now();
         self.evict_idle(now);
@@ -220,7 +225,14 @@ impl BehaviourMonitor {
         entry.last_seen = now;
         self.recency.insert(seq, key);
         entry.counters.in_flight = entry.counters.in_flight.max(open);
-        check(&self.profile, &mut entry.counters, record, clock)
+        // Select per call. Reloading the Registry or switching tools must
+        // never reset a tree's history, rate window or in-flight slots.
+        let profile = if self.use_registry_profile && batched_read {
+            &BATCHED_READ_PROFILE
+        } else {
+            &self.profile
+        };
+        check(profile, &mut entry.counters, record, clock)
     }
 
     /// Records that a call of `tree` in `tenant_id` has ended.
@@ -422,6 +434,33 @@ mod tests {
             BehaviourMonitor::with_bounds(DEFAULT_PROFILE, 1, Duration::ZERO).err(),
             Some(BehaviourMonitorError::ZeroIdle)
         );
+    }
+
+    #[test]
+    fn a_batch_preserves_history_and_never_overrides_an_operator_profile() {
+        let tree = txn(1);
+        let call = record(&tree);
+        let clock = ManualClock::new(UnixMillis(1_000_000));
+        let attempt = |m: &mut BehaviourMonitor, batch| {
+            m.check_with_open_calls_for_tenant("", &tree, &call, &clock, 0, batch)
+                .is_pass()
+        };
+        let mut default = BehaviourMonitor::default();
+        for _ in 0..3 {
+            assert!(attempt(&mut default, true));
+        }
+        assert!(!attempt(&mut default, false));
+        assert!(attempt(&mut default, true));
+        assert!(attempt(&mut default, true));
+        assert!(!attempt(&mut default, true));
+
+        let mut custom = BehaviourMonitor::new(Profile {
+            max_identical_calls: 1,
+            ..DEFAULT_PROFILE
+        })
+        .unwrap();
+        assert!(attempt(&mut custom, true));
+        assert!(!attempt(&mut custom, true));
     }
 
     #[test]

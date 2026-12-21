@@ -44,17 +44,20 @@ def raw_fixture():
                 "response_phase": timing([3, 1, 2, 4])},
         })
     shapes = []
-    for name in bench.SHAPES:
-        refused = 500 if name == "ten_reads_a_task" else 0
-        endings = {bench.RELEASED: calls - refused}
+    for name, (width, allowed) in bench.READ_PLANS.items():
+        tasks = 2000 // width
+        reads = tasks * width
+        refused = tasks * (width - allowed)
+        endings = {bench.RELEASED: reads - refused}
         if refused:
             endings["refused at request: 403 policy_denied/gate5"] = refused
         shapes.append({
-            "shape": name, "what": "fixture", "tasks": 100, "calls": calls, "refused": refused,
-            "endings": endings,
-            "by_call_in_task": [{"call_in_task": 1, "calls": 500, "refused": 0},
-                                {"call_in_task": 2, "calls": 500, "refused": refused}],
-            "by_kind_of_identifier": [{"kind": "uuid", "calls": calls, "refused": refused}],
+            "shape": name, "what": "fixture", "tasks": tasks, "calls": reads, "refused": refused,
+            "endings": endings, "batched_reads": name.startswith("batch_"),
+            "by_call_in_task": [{"call_in_task": i, "calls": tasks,
+                                 "refused": tasks if i > allowed else 0}
+                                for i in range(1, width + 1)],
+            "by_kind_of_identifier": [{"kind": "uuid", "calls": reads, "refused": refused}],
             "first_refusals": [],
         })
     return {
@@ -205,6 +208,25 @@ class ContractTests(unittest.TestCase):
         report["raw"]["false_denies"]["shapes"].pop()
         self.refused(report, "each shape of traffic once")
 
+    def test_completion_requires_every_position_on_the_signed_profile(self):
+        report = fixture()
+        shapes = bench.validate(report, SOURCE)["false_denies"]["shapes"]
+        self.assertEqual([s["completed_tasks"] for s in shapes], [2000, 400, 0, 666, 0, 200, 400])
+        self.assertIn("Tasks with every read released", bench.render(report))
+        report["raw"]["false_denies"]["shapes"][-1]["batched_reads"] = False
+        self.refused(report, "unexpected read plan")
+        report = fixture()
+        positions = report["raw"]["false_denies"]["shapes"][2]["by_call_in_task"]
+        positions[4]["refused"], positions[5]["refused"] = 200, 0
+        self.refused(report, "refusal boundary changed")
+        report = fixture()
+        row = report["raw"]["false_denies"]["shapes"][-1]
+        row["refused"] = 1
+        row["by_call_in_task"][-1]["refused"] = 1
+        row["by_kind_of_identifier"][0]["refused"] = 1
+        row["endings"] = {bench.RELEASED: 1999, "refused at request: 403 policy_denied/gate5": 1}
+        self.refused(report, "task completion")
+
     def test_the_source_build_and_authority_are_part_of_the_contract(self):
         for change, message in (
             (lambda r: r.__setitem__("release_authorized", True), "engineering report"),
@@ -252,7 +274,7 @@ class ContractTests(unittest.TestCase):
         rows = [line for line in page.splitlines() if line.startswith("| ")]
         names = [bench.PORT_NAMES[name] for name in bench.PORTS]
         self.assertEqual([row.split(" | ")[0][2:] for row in rows[2:12]], names)
-        self.assertIn("| `ten_reads_a_task` | 100 | 1,000 | 500 | 50.00 % |", page)
+        self.assertIn("| `ten_reads_a_task` | 200 | 2,000 | 1,000 | 50.00 % |", page)
         self.assertIn("| two refuse | no | 4 refused at request: 503 record_unavailable/gate7 | 0 |",
                       page)
 
