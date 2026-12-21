@@ -4,15 +4,16 @@ Version `0.1.0-pre.1a.1` installs a stock Envoy gateway for one buffered `POST /
 
 ## What runs
 
-All Services are namespace-local ClusterIP Services on TCP 8443. Substitute the Helm release name for `NAME`.
+This chart creates eight single-port ClusterIP Services. Replace `NAME` with the release name. Envoy resolves `NAME-processor:9443` for both gRPC filters and `NAME-connector:8443` for the upstream call. The processor runs in its own Pod.
 
-| Service | Containers | Persistent state |
+| Service | Workload and containers | Persistent state |
 | --- | --- | --- |
-| `NAME-gateway` | Stock Envoy (UID 10010) accepts mutual TLS. The processor (10011) listens on Pod loopback 9443 for Envoy's authorization and processing filters. | Processor version guards, accepted policy floor and signed outcome journal under `/var/lib/tatarus/private`. The running Engine's budget ledger is in memory. |
-| `NAME-connector` | Connector (10012) calls the backend (10013) through `/run/backend/private/records.sock`. Only these containers mount the socket. The parent is owned by the backend and grants traversal to GID 12000. | The backend alone mounts the volume containing `/var/lib/tatarus/store`. |
-| `NAME-tokend` | Token Service (10014). | Version guards and replay state as configured. The standalone software key store is evaluation custody. |
-| `NAME-revocation` | Revocation authority (10015) with an mTLS reader service and a private operator socket. | `/var/lib/tatarus/private/journal` and the private operator directory. |
-| `NAME-wal-0` through `NAME-wal-2` | One WAL process per Pod, UIDs 10020–10022, with distinct workload identities and access documents. The processor requires two acknowledgements. | Each replica has its own volume. Use separate `/var/lib/tatarus/private/log` and `/var/lib/tatarus/private/guard` directories. |
+| `NAME-gateway:8443` | Deployment with stock Envoy (UID 10010) listening with mutual TLS. | None. Its staged identities use a memory volume. |
+| `NAME-processor:9443` | StatefulSet with the external processor (10011). | Version guards, accepted policy floor and signed outcome journal under `/var/lib/tatarus/private`. The running Engine's budget ledger is in memory. |
+| `NAME-connector:8443` | StatefulSet with the connector (10012) and backend (10013) sharing only the local socket at `/run/backend/private/records.sock`. The backend owns the socket directory and grants traversal to GID 12000. | The backend alone mounts the volume containing `/var/lib/tatarus/store`. |
+| `NAME-tokend:8443` | Token Service StatefulSet (10014). | Version guards and replay state as configured. The software key store is evaluation custody. |
+| `NAME-revocation:8443` | Revocation StatefulSet (10015) with an mTLS reader and private operator socket. | `/var/lib/tatarus/private/journal` and the private operator directory. |
+| `NAME-wal-0:8443`, `NAME-wal-1:8443`, `NAME-wal-2:8443` | Three StatefulSets, UIDs 10020–10022, each with its own selector, identity and access document. The processor requires two acknowledgements. | Each replica has its own volume. Use separate `/var/lib/tatarus/private/log` and `/var/lib/tatarus/private/guard` directories. |
 
 Envoy uses its listener SVID when contacting the processor. The processor listens with a different key, and only the processor mounts that private key. Envoy's connector-facing TLS connection presents the envoy client certificate. The processor mounts that second key only to present it to the Token Service, so the exchanged token is bound to the certificate Envoy shows the connector. The connector checks that binding. Envoy has no mount for the processor server key, audit key, backend credential, record volume or WAL, so a compromised Envoy cannot impersonate the processor. [Processor binding](../../../crates/tatarus-extproc-server/src/main.rs)
 
@@ -20,7 +21,7 @@ Envoy uses its listener SVID when contacting the processor. The processor listen
 
 Use a dedicated namespace with restricted Pod Security admission, an enforcing NetworkPolicy-capable CNI and a ReadWriteOnce StorageClass. The chart creates a tokenless service account per workload and no Kubernetes API grants. Place three WAL replicas on three schedulable node hostnames. For a three-node test cluster with one tainted control-plane node, supply a narrow `wal.tolerations` entry for `node-role.kubernetes.io/control-plane:NoSchedule`. Different virtual nodes on one machine share a failure domain.
 
-Set `images.services` to the full registry reference and SHA-256 digest of your installed five-binary image. The multi-service image needs `/usr/local/bin/tatarus-{extproc-server,connector,tokend,wald}`, `/usr/local/bin/tatarusctl`, POSIX sh and the standard grep, mkdir, install and sync utilities. `images.envoy` defaults to the official stock Envoy 1.40.2 OCI index by digest. Preload by the same digest for an offline cluster. Set `trustRootsSha256` to the independently checked digest of the actual signed roots file. These values are also checked by the calling services where applicable.
+Set `images.services` to the full registry reference and SHA-256 digest of your installed five-binary image. Use the unified [engineering distribution](../../distribution/README.md). The image needs all five programs under `/usr/local/bin`. The chart runs `tatarusctl stage-runtime` for staging and `tatarusctl check-socket` for backend readiness. Neither requires a shell. Individual per-service images lack the other programs. `images.envoy` defaults to the official stock Envoy 1.40.2 OCI index by digest. Preload by the same digest for an offline cluster. Set `trustRootsSha256` to the independently checked digest of the actual signed roots file. These values are also checked by the calling services where applicable.
 
 Configure `trustDomain`, `identities`, `issuer`, `resource`, `route` and `revocationCluster` to match the enrolled identities, signed Registry, entry catalog, floor and revocation documents. Enroll the connector in the Registry using a service DNS name routable to the connector on port 8443. Pin tool definitions and the connector SVID. The public resource URI must agree across the Registry, token catalog and connector. These are separate from the Kubernetes Service names.
 
@@ -47,7 +48,7 @@ The default Secret and ConfigMap names use the `NAME` prefix. Override role-spec
 
 For the operator-authored JSON service configs, use paths under `/run/tatarus/identity` for secret keys, `/run/tatarus/config` for the ConfigMap and `/run/tatarus/keystore` for the Token Service key store. Set the network listener to `0.0.0.0:8443`. Configure tokend with all three `NAME-wal-N:8443` endpoints and majority quorum 2, the receipt intent feed, the revocation reader at `NAME-revocation:8443`, and the trust pins for those identities. Configure the authority's signed reader policy with the enrolled processor and Token Service identities. WAL peer authentication must require the Pod UID. [Token Service configuration](../../../docs/how-to/run-the-token-service.md) · [WAL configuration](../../../crates/tatarus-wald/src/config.rs) · [Revocation network configuration](../../../crates/tatarusctl/src/network.rs)
 
-The default network policy admits no gateway clients. Set **both** `client.namespaceLabels` and `client.podLabels` to select the intended client. This opens only TCP 8443. Mutual TLS must also match the exact URI SAN configured in `identities.agent`. The other rules select the gateway, connector, token, revocation and WAL workloads of this release. Name resolution permits TCP/UDP 53 to CoreDNS Pods labelled `k8s-app=kube-dns` in `kube-system`. Adapt the DNS or external-dependency policy to your deployment if it uses node-local DNS or a separately authorized store. Protect the workload namespaces against label spoofing.
+The default network policy admits no gateway clients. Set **both** `client.namespaceLabels` and `client.podLabels` to select the intended client. This opens only TCP 8443. Mutual TLS must also match the exact URI SAN configured in `identities.agent`. The other rules select the gateway, processor, connector, token, revocation and WAL workloads of this release. Name resolution permits TCP/UDP 53 to CoreDNS Pods labelled `k8s-app=kube-dns` in `kube-system`. Adapt the DNS or external-dependency policy to your deployment if it uses node-local DNS or a separately authorized store. Protect the workload namespaces against label spoofing.
 
 Unless `evaluationAdapters=true`, each non-empty `client.namespaceLabels` and `tokenEntry.namespaceLabels` must contain `kubernetes.io/metadata.name`, the namespace label that the API server sets and that cannot be relabelled. Any other namespace label can be added to an arbitrary namespace by whoever may label namespaces, so it does not name one namespace. The chart refuses a selector without it, a selector that names the release namespace, and a `client` and `tokenEntry` that name the same namespace, whatever other labels the two maps carry.
 
@@ -65,28 +66,46 @@ Prepare your independently reviewed, non-secret `engineering-values.yaml` and pr
 
 The chart reserves each generated PVC name (`state-<release>-<role>-0`) for its original role. That role can adopt the claim on reinstall. Other roles cannot use it, even if the original role now uses a different claim.
 
-On fresh empty volumes, explicitly enable first-time initialization of the records and revocation journal. Each first attempt creates and syncs a marker and its parent on the claim before the service initializes the store or journal. If a Pod is replaced while bootstrap is enabled, it reopens existing state without the seed. If the target disappears after the marker exists, startup stops for recovery. An interrupted initial creation can leave the marker without complete state. Inspect or restore the claim before retrying. Omit both switches when restoring existing state.
+On fresh empty volumes, set `BOOTSTRAP_UNTIL_MS` to a reviewed near-term exclusive Unix timestamp in milliseconds and explicitly enable first-time initialization of the records and revocation journal. Each first attempt creates and syncs a marker and its parent on the claim before the service initializes the store or journal. If a Pod is replaced while bootstrap is enabled, it reopens existing state without the seed. If the target disappears after the marker exists, startup stops for recovery. An interrupted initial creation can leave the marker without complete state. Inspect or restore the claim before retrying. Omit both switches when restoring existing state.
 
 ```sh
+set -eu
+: "${BOOTSTRAP_UNTIL_MS:?Supply the approved bootstrap deadline in Unix milliseconds}"
 helm install "$NAME" deploy/helm/tatarusgate --namespace "$NAMESPACE" \
   -f engineering-values.yaml --set bootstrap.backend=true --set bootstrap.revocation=true \
-  --wait --timeout 10m
+  --set "bootstrap.notAfter=$BOOTSTRAP_UNTIL_MS" --wait=watcher --timeout 10m
+```
+
+Confirm the seeded record and revocation journal. Disabling initialization replaces Pods. Arrange fresh identities bound to their new UIDs and retain the original storage. The example assumes the identity provider can provision replacements as they start. If this requires manual staging, follow the [commissioning sequence](../../rehearsal/commission/README.md) before waiting for readiness.
+
+```sh
 helm upgrade "$NAME" deploy/helm/tatarusgate --namespace "$NAMESPACE" \
   -f engineering-values.yaml --set bootstrap.backend=false --set bootstrap.revocation=false \
-  --wait --timeout 10m
-kubectl -n "$NAMESPACE" get statefulsets,pods,pvc,svc \
+  --reset-values --wait=watcher --timeout 10m
+kubectl -n "$NAMESPACE" get deployments,statefulsets,pods,pvc,svc \
   -l "app.kubernetes.io/instance=$NAME"
 ```
 
-Set the bootstrap switches back to false after provisioning so that even a newly attached empty claim cannot be initialized accidentally. Missing material or invalid signatures keep services unavailable. Check Pod events for source volume or scheduling errors and service logs for configuration refusals. After authenticated input changes, increment `inputRevision` and use a controlled rollout. The init containers stage snapshots of the mounted inputs. A projected Secret update alone does not refresh them. Coordinate the processor server certificate, the envoy client certificate, trust pins, signed versions, expiry and WAL quorum throughout the rollout. The two private keys stay distinct.
+Set the bootstrap switches back to false after provisioning so that even a newly attached empty claim cannot be initialized accidentally. Missing material or invalid signatures keep services unavailable. Check Pod events for source volume or scheduling errors and service logs for configuration refusals. The init containers stage snapshots of the mounted inputs. A projected Secret update alone does not refresh them. Coordinate the processor server certificate, the envoy client certificate, trust pins, signed versions, expiry and WAL quorum throughout the rollout. The two private keys stay distinct.
 
 A listening socket establishes process readiness. Verify an authorized buffered MCP read at the gateway and independently inspect the connector record, token mint and receipts before assigning traffic. Quorum and recovery behavior, isolation and performance require separate observations from this exact deployment. [Release qualification](../../../docs/how-to/qualify-release-1a.md)
 
-For offline inspection, the example references below are intentionally unusable. Supply real verified inputs for an install.
+### Refresh working certificates
+
+The chart stages `working-certificates.json` for both processor and connector. Neither periodically retrieves these certificates. A Token Service restart generates a new working key. The global `inputRevision` changes all eight Pod templates, including the Token Service. Reserve it for coordinated full rollouts.
+
+1. Drain traffic and resolve outstanding operations. Obtain the current `certificates` array from the running Token Service over authenticated mutual TLS as in the [commissioning sequence](../../rehearsal/commission/README.md).
+2. Create two new, versioned ConfigMaps containing the complete processor and connector inputs with the refreshed certificate file. Change only `configMaps.processor` and `configMaps.connector` in the reviewed steady-state values. Render and verify that the Token Service and all other Pod templates stay unchanged.
+3. Preserve the backend volume, complete the [writer handover](../../../docs/how-to/recover-dispatch-outcomes.md) and provision identities bound to replacement Pod UIDs. Recheck the issuer's publication and repeat the governed read before resuming traffic.
+
+### Offline inspection
+
+For offline inspection, the following source checkout commands use intentionally unusable references. The packaged chart excludes the CI fixture. Supply real verified inputs for an install.
 
 ```sh
 helm lint deploy/helm/tatarusgate --strict -f deploy/helm/tatarusgate/ci/render-values.yaml
 helm template review deploy/helm/tatarusgate -f deploy/helm/tatarusgate/ci/render-values.yaml
+python3 -I -B tools/helm/test_chart.py --helm "$(command -v helm)"
 ```
 
 ## WAL access pins and security adapters
@@ -95,5 +114,5 @@ Because the chart configures three receipt WAL replicas, you must set `walAccess
 
 By default `evaluationAdapters` is `false` and `securityAdaptersConfig` is empty, so rendering fails closed until you choose one mode explicitly:
 
-- **Armed security adapters:** Place your adapter configuration file (for example `security-adapters.json`) in ConfigMap `NAME-processor-config` — which `stage-inputs` copies to `/run/tatarus/config/` with mode `0400` owned by UID `10011` — and set `securityAdaptersConfig: security-adapters.json` (mounting the local OPA and Audit Ledger receiver sockets and sealing key required by your deployment).
+- **Armed security adapters:** Place your adapter configuration file (for example `security-adapters.json`) in ConfigMap `NAME-processor-config` — which `stage-inputs` copies to `/run/tatarus/config/` with mode `0400` owned by UID `10011` — and set `securityAdaptersConfig: security-adapters.json` and supply the required local sockets, sealing key and external peer access through a separately reviewed deployment overlay. Selecting the configuration file alone provides none of these resources.
 - **Isolated engineering evaluation:** Set `evaluationAdapters: true` (never combined with `securityAdaptersConfig`) when exercising the governed read pilot without OPA, OpenFGA, receipt spool, or Vault adapters.
