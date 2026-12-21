@@ -33,7 +33,7 @@ mod verdict;
 
 pub use canary::{CanaryOutcome, CanaryProbe, CanaryRecord};
 pub use counters::{CallRecord, TreeCounters};
-pub use profile::{DEFAULT_PROFILE, Profile, ProfileError};
+pub use profile::{BATCHED_READ_PROFILE, DEFAULT_PROFILE, Profile, ProfileError};
 pub use verdict::{Anomaly, AnomalyKind, Verdict};
 
 use tatarus_core::{Clock, SpiffeId};

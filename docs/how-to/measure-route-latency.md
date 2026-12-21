@@ -41,7 +41,7 @@ plus signs and hyphens up to 128 characters.
 
 | Plan field | Value |
 | --- | --- |
-| `schema`, `scope` | `tatarus.route-plan.v1` and the reviewed scope |
+| `schema`, `scope` | `tatarus.route-plan.v2` and the reviewed scope |
 | `candidate` | [Acceptance identity](../traceability/acceptance.md) with the full 40-character Git `commit`, manifest `deployment_sha256` and `environment` name |
 | `baseline_sha256`, `collector_sha256` | Digests of the distinct baseline deployment manifest and the collector executable |
 | `rig`, `versions` | Hardware profile name and a nonempty map of software names to exact versions |
@@ -50,6 +50,41 @@ plus signs and hyphens up to 128 characters.
 | `attempts`, `concurrency`, `window_ms` | Positive sample count per arm, concurrency limit and duration of offered traffic |
 | `warmup_ms`, `caches_warm` | Nonnegative warm-up duration excluded from sampling and boolean cache condition |
 | `dependencies` | Nonempty list of distinct dependency names for this route. Reserve `normal` for the healthy run. |
+
+### Set the route budgets
+
+Add a `budgets` object keyed by `normal` and exactly the names in
+`dependencies`. Supply all six integer fields for each condition. Agree the
+limits before sampling and retain the reviewed plan digest independently.
+The capture pins the complete plan, including these limits.
+
+| Field | Inclusive limit |
+| --- | --- |
+| `max_gateway_p99_ns` | Positive ceiling for gateway p99 in nanoseconds |
+| `max_p99_difference_ns` | Nonnegative ceiling for gateway p99 minus baseline p99 |
+| `max_paired_delta_p99_ns` | Nonnegative ceiling for the p99 of gateway minus baseline time per attempt |
+| `min_paired_successes` | Minimum attempts successful in both arms, at least 100 for normal traffic and optionally zero for an outage |
+| `max_baseline_errors` | Maximum combined errors and timeouts in the baseline arm |
+| `max_gateway_errors` | Maximum combined errors and timeouts in the gateway arm |
+
+All counts must be between zero and `attempts`. For example, on a schedule
+of 10,000 expected successes with at most 0.1% unmatched outcomes, set
+`min_paired_successes` to 9,990. Set error limits separately because
+a policy refusal loses a paired success without counting as a transport error.
+Choose the limits for the actual workload, including expected refusals.
+
+Below 100 observations, nearest-rank p99 always selects the maximum. The
+100-pair floor only establishes minimum resolution. Collect enough data for
+the required precision and justify the sample size in the review. Every
+condition uses the same scheduled population, even if an outage results in
+zero successful pairs. All attempts remain in the timing distributions.
+
+The calculator still reads `tatarus.route-plan.v1` without a `budgets` field
+for historical comparisons. Only a measured v2 plan can qualify. Collect
+new observations after changing the plan or its limits. Never relabel an
+earlier capture.
+
+### Bind the workload
 
 Pin the full hardware, configuration, software, request mix and dependency
 inventory in the review record. For each attempt, hash the approved case
@@ -149,8 +184,8 @@ terminal outcomes. Save the report and its `windows_sha256` with the monitored
 state records. Independently authenticate `capture_sha256` before using it
 in the [RC-10 evidence index](qualify-release-1a.md#files-in-proofs).
 The assembler preserves failures. The qualifier additionally requires
-`measured` scope and a successful normal-load call in both arms. Neither
-command grants release approval.
+`measured` scope and checks all [route budgets](#set-the-route-budgets).
+Neither command grants release approval.
 
 ## Collect actual HTTPS observations
 
@@ -267,8 +302,10 @@ The report gives nearest-rank p50, p95 and p99 over all attempts.
 durations. Keep both, including negative values. Compare outcomes alongside
 timings because an early refusal may be faster than a successful call.
 `paired_successes` counts scheduled attempts that returned `ok` in both
-arms. Qualification requires at least one such pair in the normal run.
-An outage can have zero. All attempts contribute to the latency percentiles.
+arms. With a v2 plan, inspect `runs.<condition>.budget_failures` for every
+condition. Each list names the missed limits. An empty list means the
+observations meet those numerical limits. Any miss blocks RC-10 qualification,
+even if the calculator itself exited successfully.
 
 Throughput uses the full offered window plus any time needed to drain.
 `errors` includes timeouts. `error_rate` divides this count by attempts

@@ -153,8 +153,15 @@ release and review. The gateway requires a current match before exchange
 even on a `highest` route with current backend commitments.
 
 The processor and connector accept `--annotation-task DIR` at startup.
-A standalone processor cannot stage the task grant, ticket and agent proof
-required to enable writes. The rehearsal embeds the processor, uses
+The processor can also load an exact owner or registered workflow grant.
+The grant alone never releases a write. Staging the human ticket and agent
+proof requires the trusted approval host. For an isolated engineering
+process with both identities, follow the [single-process approval
+pilot](../release-1a-approval-pilot.md). This opt-in mode requires a fresh
+WebAuthn ceremony and stops at task or grant expiry. Keep the Helm
+installation read-only.
+
+The rehearsal embeds the processor, uses
 `TokenServiceExchange::with_annotation` and configures an independent
 connector with `Connector::with_annotation_task`. The three signatures
 bind the exact request to this task. Its
@@ -183,6 +190,46 @@ The gateway records an unknown outcome until the resource confirms the result.
 The connector verifies a signed operation and checks the approved preview
 before committing. Use the [connector guide](../../crates/tatarus-connector/README.md)
 to provision the trusted decision versions and persistent resource journal.
+
+### Load an exact grant on the processor
+
+On a single-host engineering deployment with `--security-adapters` and
+`--annotation-task`, add the following options to the processor's
+`serve` command. Provision the origin and RP ID from operator policy.
+
+```sh
+--annotation-authority /run/private/authority \
+--approval-origin https://approve.example.org \
+--approval-rp-id approve.example.org
+```
+
+The authority directory must be inaccessible to agents and other writers.
+Provide these two direct regular files, owned by the processor account,
+with mode 0600. Each must contain canonical JSON without a trailing newline
+and fit in 65,536 bytes.
+
+- `grant.json` contains a previously issued `SignedTaskGrant`. The issuer
+  must have completed the owner ceremony with counter checks or the
+  registered workflow and record provenance checks. Never import
+  authenticator state or an approved ticket into this directory.
+- `request.json` contains the exact buffered `tools/call` for
+  `annotate_record`. Every argument must have one equality clause for
+  this backend and tool. The loader refuses open, cumulative, duplicate,
+  class-wide and unrelated clauses.
+
+The processor matches the grant against the signed Registry, the three
+independent authorizations, the exchange certificate and the exact request.
+It derives the record check from the independently attested record and
+rechecks expiry during evaluation. Keep the live relationship gate enabled.
+There is no cumulative allowance in this profile. Multi-host accounting
+and general task grants are outside its scope. A stale or mismatched input
+stops startup. A restart requires current files. A change of Registry
+invalidates the installed grant.
+
+For the integration exercise run `cargo test --locked -p tatarus-extproc-server
+--test token_exchange approved::`. The test uses private input files and
+a separate human assertion with a test authenticator. The stock Envoy
+exercise above also uses this admission path.
 
 ## Upgrade and recovery
 

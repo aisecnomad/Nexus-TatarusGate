@@ -125,6 +125,15 @@ pub enum ValidationError {
         /// The same denial the first-step runtime gate and lint report.
         reason: crate::assurance::AssuranceDeny,
     },
+    /// The bounded read profile requires an idempotent, non-sensitive
+    /// internal read on a non-agentic first-party backend.
+    #[error("backend {backend} tool {tool}: ineligible for batched reads")]
+    InvalidBatchedReads {
+        /// Backend containing the declaration.
+        backend: String,
+        /// Tool claiming read eligibility.
+        tool: String,
+    },
     /// An undo declaration must identify a distinct write tool of this backend.
     #[error(
         "backend {backend} tool {tool}: undo_tool must name another write tool of the same backend"

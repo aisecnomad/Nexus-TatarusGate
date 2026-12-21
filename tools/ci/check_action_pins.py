@@ -109,6 +109,9 @@ BLOCK_SCALAR_START_RE = re.compile(r":\s*[|>][+-0-9]*\s*$")
 # Top-level permissions may never contain write scopes.
 ALLOWED_WRITE_SCOPES: dict[tuple[str, str], set[str]] = {
     ("slsa-provenance.yml", "provenance"): {"id-token", "contents"},
+    # The generic builder declares an optional upload job (disabled here).
+    ("slsa-provenance.yml", "service-provenance"): {"id-token", "contents"},
+    ("slsa-provenance.yml", "service-signatures"): {"id-token"},
     ("scorecard.yml", "analysis"): {"id-token", "security-events"},
     ("pr-labeler.yml", "labeler"): {"pull-requests"},
 }

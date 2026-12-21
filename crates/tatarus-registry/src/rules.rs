@@ -520,6 +520,8 @@ fn backend_rules(backend: &BackendEntry, index: &mut Index) -> Result<(), Valida
     }
 
     for tool in &backend.tools {
+        let internal = !backend.agentic() && backend.trust_tier().is_internal();
+        batched_read_rules(name, tool, internal)?;
         helper_rules(name, &backend.tools, tool, &by_name)?;
         preview_rules(name, tool)?;
         limit_rules(name, tool)?;
@@ -700,6 +702,7 @@ fn remote_saas_mcp_rules(
     }
 
     for tool in &remote.tools {
+        batched_read_rules(name, tool, false)?;
         helper_rules(name, &remote.tools, tool, &by_name)?;
         preview_rules(name, tool)?;
         limit_rules(name, tool)?;
@@ -824,6 +827,30 @@ fn preview_rules(backend: &str, tool: &ToolEntry) -> Result<(), ValidationError>
     if needs_preview && tool.preview_tool.is_none() && tool.preview_supported.is_none() {
         let (backend, tool) = at();
         return Err(ValidationError::PreviewNotStated { backend, tool });
+    }
+    Ok(())
+}
+
+// Only explicit low-risk classifications qualify. Missing declarations
+// retain their restrictive Registry defaults, including both source labels.
+fn batched_read_rules(
+    backend: &str,
+    tool: &ToolEntry,
+    internal: bool,
+) -> Result<(), ValidationError> {
+    if tool.batched_reads()
+        && (!internal
+            || tool.effect() != Effect::ReadOnly
+            || tool.action_classes().is_high_impact()
+            || !tool.idempotent()
+            || tool.output_zone() != DataZone::Zone2
+            || tool.source_labels().untrusted_content
+            || tool.source_labels().sensitive_data)
+    {
+        return Err(ValidationError::InvalidBatchedReads {
+            backend: backend.to_owned(),
+            tool: tool.name.as_str().to_owned(),
+        });
     }
     Ok(())
 }

@@ -96,6 +96,8 @@ pub struct ToolEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     idempotent: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    batched_reads: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     post_kill_execution: Option<PostKillExecution>,
     /// Record identifier that requires both task membership and relationship checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +151,7 @@ impl ToolEntry {
             source_labels: None,
             output_zone: None,
             idempotent: None,
+            batched_reads: None,
             post_kill_execution: None,
             record_argument: None,
             idempotency_key_argument: None,
@@ -195,6 +198,21 @@ impl ToolEntry {
     pub fn with_idempotent(mut self, idempotent: bool) -> Self {
         self.idempotent = Some(idempotent);
         self
+    }
+
+    /// Requests the bounded read profile for this tool in the signed Registry.
+    /// Validation refuses the opt-in outside the internal read pilot.
+    #[must_use]
+    pub fn with_batched_reads(mut self) -> Self {
+        self.batched_reads = Some(true);
+        self
+    }
+
+    /// Whether reviewers opted into the fixed read profile. An omitted
+    /// declaration always selects the ordinary behaviour limits.
+    #[must_use]
+    pub fn batched_reads(&self) -> bool {
+        self.batched_reads.unwrap_or(false)
     }
 
     /// Records whether a call the backend accepted before a kill may take effect after it.

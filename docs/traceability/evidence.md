@@ -10,29 +10,29 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 484 of 3,889 requirements have an entry (426 of 2,757 security-critical): 6 full and 478 partial, over 1067 named tests.
+Branch `main`. 509 of 3,889 requirements have an entry (451 of 2,757 security-critical): 6 full and 503 partial, over 1087 named tests.
 
 ## By section
 
 | Section | Prefix | Requirements | Full | Partial |
 | --- | --- | ---: | ---: | ---: |
-| Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 9 |
-| Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 14 |
+| Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 15 |
+| Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 20 |
 | Enforcement modes | MODE | 182 | 0 | 28 |
-| Request lifecycle | LIFE | 236 | 0 | 44 |
+| Request lifecycle | LIFE | 236 | 0 | 47 |
 | Identity and trust | IDN | 152 | 0 | 25 |
-| Delegation | DEL | 124 | 3 | 47 |
-| Authorization and policy | POL | 142 | 0 | 49 |
-| Human approval | APR | 129 | 3 | 30 |
-| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 11 |
+| Delegation | DEL | 124 | 3 | 48 |
+| Authorization and policy | POL | 142 | 0 | 53 |
+| Human approval | APR | 129 | 3 | 31 |
+| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 12 |
 | Inspection | INS | 248 | 0 | 14 |
 | Data protection | DAT | 172 | 0 | 1 |
 | Persistent memory | MEM | 144 | 0 | 9 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 9 |
-| Revocation and kill switch | REV | 151 | 0 | 22 |
+| Revocation and kill switch | REV | 151 | 0 | 24 |
 | Key management | KEY | 146 | 0 | 14 |
-| Threat model | THR | 218 | 0 | 2 |
+| Threat model | THR | 218 | 0 | 3 |
 | Observability and audit | OBS | 171 | 0 | 50 |
 | Deployment, availability and performance | DEP | 310 | 0 | 39 |
 | Operations | OPS | 122 | 0 | 14 |
@@ -41,6 +41,30 @@ Branch `main`. 484 of 3,889 requirements have an entry (426 of 2,757 security-cr
 | Roadmap | RMP | 171 | 0 | 45 |
 
 ## The entries
+
+### PRIN-024: Guarantee 3: untrusted content cannot grant authority
+
+Partial; security-critical; components at level library.
+
+**Shows.** The Engine holds refund proposals outside the signed workflow's bounds. The connector refuses an approved annotation with a missing or mismatched task. An advisory allow leaves a Cedar hold in place.
+
+**Does not show.** The cases run separately. They do not exercise a model, a benign inspection verdict and untrusted content on one deployed path.
+
+Tests:
+- `tatarus-engine::task_grants::a_workflow_grant_binds_each_dispatch_to_its_tool_record_amount_time_and_caller`
+- `tatarus-connector::connector_path::the_deployed_connector_needs_both_the_exact_task_and_the_approved_operation`
+- `tatarus-advisor-opa::engine::an_advisor_allow_does_not_permit_what_cedar_forbids_or_lift_what_cedar_holds`
+
+### PRIN-027: A human approval is a WebAuthn signature
+
+Partial; security-critical; components at level library.
+
+**Shows.** The Token Service accepts a software WebAuthn assertion over its challenge after confirmed notice. A changed signature leaves the counter and charge unchanged.
+
+**Does not show.** The test uses a software credential. It does not test a physical authenticator or the full enrollment and missing-credential matrix.
+
+Tests:
+- `tatarus-token-service::approval_redemption::token_service_ceremony::only_the_service_challenge_and_confirmed_notice_allow_one_mint`
 
 ### PRIN-028: The approval signature covers a digest of the exact request
 
@@ -55,6 +79,19 @@ Tests:
 - `tatarus-token-service::approval_redemption::an_approval_for_another_call_is_refused_before_the_ticket_is_touched`
 - `tatarus-token-service::approval_redemption::a_digest_the_node_wrote_is_never_taken_in_place_of_the_subject`
 
+### PRIN-030: An approval is single use
+
+Partial; security-critical; components at level library.
+
+**Shows.** After one mint, the ticket cannot redeem again for the original operation or a second one. The connector returns the original note on an identical retry. A separate backend process restores the same journal entry after restart and replay.
+
+**Does not show.** These are separate service, connector and backend tests. They do not exercise 50 concurrent deliveries of an approval on a deployed route.
+
+Tests:
+- `tatarus-token-service::approval_redemption::an_approved_call_is_minted_with_the_approval_it_was_held_for_and_the_ticket_is_spent`
+- `tatarus-connector::connector_path::the_write_is_made_once_and_the_retry_of_the_same_dispatch_is_the_same_write`
+- `tatarus-connector::backend_restart::an_acknowledged_annotation_survives_a_backend_process_restart_exactly_once`
+
 ### PRIN-031: An approval challenge is fresh for 5 minutes
 
 Partial; security-critical; components at level library.
@@ -66,6 +103,19 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-approval-verifier::ceremony::a_challenge_is_single_use_and_dies_after_five_minutes`
 - `tatarus-approval-verifier::ceremony::a_signature_is_accepted_until_its_challenge_is_five_minutes_old`
+
+### PRIN-032: Guarantee 5: new authority can be stopped, and an effect is bounded at the resource
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A revoked workload receives 401 at Check. A separate enforcement test closes the intent on a revocation at dispatch. A delayed annotation reaching the resource at the signed deadline leaves its journal empty even while the token remains valid.
+
+**Does not show.** The cases share no clock or operation. They measure neither fleet propagation over 30 days nor the time of the last mint, dispatch or backend arrival.
+
+Tests:
+- `tatarus-extproc-server::deployment_path::a_revoked_workload_is_refused_at_check`
+- `tatarus-pep::fail_closed::a_newly_revoked_or_unverified_dispatch_closes_the_intent`
+- `tatarus-connector::commit_guard::commit_guard_rechecks_expiry_at_the_resource_before_writing`
 
 ### PRIN-038: A high-impact action has a durable intent record before it is dispatched
 
@@ -92,6 +142,33 @@ Tests:
 - `tatarus-extproc::wal_intent::the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential`
 - `tatarus-extproc::wal_intent::a_call_that_gets_no_answer_is_recorded_unknown_and_the_caller_must_not_retry`
 - `tatarus-extproc::wal_intent::a_sent_call_that_is_dropped_leaves_its_intent_for_reconciliation_to_report`
+
+### PRIN-047: Only a Cedar permit can allow an action
+
+Partial; security-critical; components at level library.
+
+**Shows.** The policy evaluator denies a refund without a matching permit even when an approval rule matches. A matching permit names the rule and tool. An Engine test confirms that a platform denial stops the request before the advisor is consulted.
+
+**Does not show.** No combined classifier, auditor and advisor population or generated policy corpus is exercised here.
+
+Tests:
+- `tatarus-policy::decision_table::an_empty_bundle_is_a_deny_because_no_permit_matches`
+- `tatarus-policy::decision_table::a_matching_permit_alone_is_an_allow`
+- `tatarus-policy::decision_table::an_approval_rule_and_no_permit_is_a_deny_at_once`
+- `tatarus-advisor-opa::engine::an_advisor_allow_does_not_permit_what_cedar_forbids_or_lift_what_cedar_holds`
+
+### PRIN-050: The external OPA advisor can restrict, raise taint or require approval, and can never grant
+
+Partial; security-critical; components at level library.
+
+**Shows.** In the Engine fixture a Cedar denial prevents the advisor call and a Cedar hold survives advisory allow. For permitted refunds the advisor can instead deny or require two named group approvers.
+
+**Does not show.** The test uses an OPA protocol fixture. It does not measure taint changes or run deployed team policy.
+
+Tests:
+- `tatarus-advisor-opa::engine::an_advisor_allow_does_not_permit_what_cedar_forbids_or_lift_what_cedar_holds`
+- `tatarus-advisor-opa::engine::an_advisor_hold_holds_the_call_for_the_approvers_it_named`
+- `tatarus-advisor-opa::engine::an_advisor_deny_denies_a_call_cedar_permits`
 
 ### PRIN-079: A stale freshness timestamp stops high-impact work
 
@@ -193,6 +270,18 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-vault::vault_broker_security::agent_never_reads_third_party_credential_and_canary_is_scrubbed`
 
+### ARCH-121: The enforcement point checks the in-memory revocation set
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A gateway Check refuses an already issued credential after the workload is revoked. The enforcement point rejects a listed call at token verification across each simulated freshness state.
+
+**Does not show.** The tests do not instrument outbound network activity to establish a purely local lookup.
+
+Tests:
+- `tatarus-extproc-server::deployment_path::a_revoked_workload_is_refused_at_check`
+- `tatarus-pep::fail_closed::a_listed_call_is_revoked_whatever_the_freshness`
+
 ### ARCH-155: The Token Service mints delegation tokens
 
 Partial; security-critical; components at level library.
@@ -206,6 +295,29 @@ Tests:
 - `tatarus-token::mint_transaction::concurrent_mints_never_spend_one_call_twice`
 - `tatarus-token::mint_transaction::a_refused_mint_writes_nothing`
 - `tatarus-token::mint_transaction::a_dependency_that_cannot_answer_is_an_outage_and_no_token_leaves`
+
+### ARCH-159: The Token Service stores approval tickets
+
+Partial; security-critical; components at level library.
+
+**Shows.** Registration rejects the wrong tenant, subject or tool pin before allocating a slot, retains two valid tickets, and rejects a duplicate ticket ID. The signing request uses the ID returned at registration.
+
+**Does not show.** The store is in the service process. Persistence and recovery across Token Service replicas remain untested.
+
+Tests:
+- `tatarus-token-service::approval_redemption::token_service_ceremony::registration_checks_the_live_tree_tenant_and_tool_before_taking_a_slot`
+- `tatarus-token-service::approval_redemption::token_service_ceremony::only_the_service_challenge_and_confirmed_notice_allow_one_mint`
+
+### ARCH-160: The Token Service verifies approval signatures
+
+Partial; security-critical; components at level library.
+
+**Shows.** With a registered ticket, the service rejects a changed session and an altered signature, then records approval for the original signed challenge. A second submission cannot advance the counter again.
+
+**Does not show.** No assertion from a separate unenrolled authenticator is submitted. The counter store is a fixture.
+
+Tests:
+- `tatarus-token-service::approval_redemption::token_service_ceremony::only_the_service_challenge_and_confirmed_notice_allow_one_mint`
 
 ### ARCH-176: A third-party credential is released at egress only against a valid token or call handle
 
@@ -283,6 +395,43 @@ Partial; not security-critical; components at level library.
 
 Tests:
 - `tatarus-relationship::rebac_conformance::optional_route_and_recordless_call_never_query_store`
+
+### ARCH-185: The external policy advisor lets a team's OPA add denials or approval requirements
+
+Partial; security-critical; components at level library.
+
+**Shows.** The Engine accepts a denial for a refund Cedar permits. A separate advisor response creates an approval hold with the requested finance group, rota and two-approver count.
+
+**Does not show.** A local protocol fixture answers the calls. This does not exercise a deployed OPA instance or its configuration.
+
+Tests:
+- `tatarus-advisor-opa::engine::an_advisor_deny_denies_a_call_cedar_permits`
+- `tatarus-advisor-opa::engine::an_advisor_hold_holds_the_call_for_the_approvers_it_named`
+
+### ARCH-190: The Receipt WAL makes the dispatch intent of a high-impact call durable before the call is sent
+
+Partial; security-critical; components at level library.
+
+**Shows.** For a high-impact request the exchange observes at least two acknowledgements for the signed intent before it issues a credential. With one acknowledgement the adapter stops at 503 and the exchange sees no request.
+
+**Does not show.** The exchange and WAL responses are scripted. No deployed backend timestamp is compared against a durable log commit.
+
+Tests:
+- `tatarus-extproc::wal_intent::the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential`
+- `tatarus-extproc::wal_intent::a_wal_without_quorum_stops_the_call_and_no_credential_is_asked_for`
+
+### ARCH-191: The Receipt WAL records the outcome of a high-impact call after it
+
+Partial; security-critical; components at level library.
+
+**Shows.** The WAL records a committed outcome with the intent's operation ID. Dropping a forwarded call leaves an unmatched intent that reconciliation reports. A separate lost-quorum case retries the pending outcome after recovery and clears that finding.
+
+**Does not show.** Dropping the in-process call does not simulate a node crash and durable restart. These cases do not include a backend rejection.
+
+Tests:
+- `tatarus-extproc::wal_intent::the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential`
+- `tatarus-extproc::wal_intent::a_sent_call_that_is_dropped_leaves_its_intent_for_reconciliation_to_report`
+- `tatarus-extproc::wal_intent::a_response_is_delivered_when_the_wal_is_lost_and_the_outcome_is_kept_to_retry`
 
 ### ARCH-217: The Audit Ledger verifies dispatch intents
 
@@ -1178,6 +1327,30 @@ Tests:
 - `tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it`
 - `tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage`
 
+### LIFE-132: H, the dispatch intent and the forwarded bytes all come from the final request
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The service refuses a client message with a progress token and mints for the rebuilt MCP body, recording its digest and approval use. A separate adapter test checks the signed intent against the forwarded bytes and the exchange digest.
+
+**Does not show.** No single operation traverses a redacting gateway, approval host and independently observed backend in these tests.
+
+Tests:
+- `tatarus-token-service::approval_redemption::approval_redeems_the_gateway_rebuilt_modern_call`
+- `tatarus-extproc::wal_intent::the_signed_intent_names_the_bytes_envoy_forwards_and_is_durable_before_the_credential`
+
+### LIFE-134: Nothing after gate 7 may change the destination or the body
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Changing a request after evaluation leaves the authorized dispatch bound to its original bytes and Registry audience. The connector separately rejects disagreement between the operation envelope and token over the operation, policy versions, approval or preview.
+
+**Does not show.** The send callback and connector exercise separate boundaries. There is no live post-dispatch filter, hook or retry configuration in the test.
+
+Tests:
+- `tatarus-engine::task_grants::dispatch_binds_the_exact_final_message_and_the_registry_audience`
+- `tatarus-connector::commit_guard::commit_guard_requires_matching_operation_versions_approval_and_preview`
+
 ### LIFE-136: The dispatch intent is written before the Token Service is asked for a token
 
 Partial; security-critical; components at level library.
@@ -1329,6 +1502,19 @@ Tests:
 - `tatarus-wal::suite::reconcile::an_approval_use_that_never_reached_an_outcome_is_reported_to_be_closed_as_unknown`
 - `tatarus-wal::suite::reconcile::an_approval_use_is_not_reported_while_the_call_may_still_be_running`
 - `tatarus-wal::suite::reconcile::an_approval_use_with_an_outcome_is_not_reported`
+
+### LIFE-177: A committed action is never reported as failed
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The adapter records a committed effect even if the caller receives a response-withheld refusal. When replicas refuse the outcome it delivers the successful reply and retains a retry. A connector that loses the reply reports an unknown outcome with the operation ID and no retry header before resolving it from the journal.
+
+**Does not show.** These tests do not interrupt the deployed gateway after it reads the confirmation or verify the message shown to a user.
+
+Tests:
+- `tatarus-extproc::wal_intent::a_committed_action_whose_response_gate_8_withholds_is_recorded_as_both`
+- `tatarus-extproc::wal_intent::a_response_is_delivered_when_the_wal_is_lost_and_the_outcome_is_kept_to_retry`
+- `tatarus-connector::connector_path::a_lost_write_response_is_resolved_from_the_commit_without_redispatch`
 
 ### LIFE-178: An unknown outcome is reported as outcome_unknown with the operation ID, never as an outage
 
@@ -2248,6 +2434,19 @@ Tests:
 - `tatarus-token::lib::lineage::tests::a_child_replaces_the_scope_at_its_audience_and_keeps_the_rest`
 - `tatarus-token::lib::lineage::tests::a_stored_record_is_one_scope_for_each_audience_and_never_too_many`
 
+### DEL-067: Rule 11: the mint verifies approvals itself, marks them used and writes H into the token
+
+Partial; security-critical; components at level library.
+
+**Shows.** A destructive exchange without a redeemed approval fails. The service rejects an invalid assertion and accepts the valid challenge once. The mint and token each carry H, and a spent ticket cannot authorize another operation.
+
+**Does not show.** These cases use one approver. They do not establish the full assertion chain for multiple signers or replicated redemption.
+
+Tests:
+- `tatarus-token-service::approval_redemption::without_a_redeemed_approval_the_destructive_scope_is_refused_as_before`
+- `tatarus-token-service::approval_redemption::token_service_ceremony::only_the_service_challenge_and_confirmed_notice_allow_one_mint`
+- `tatarus-token-service::approval_redemption::an_approved_call_is_minted_with_the_approval_it_was_held_for_and_the_ticket_is_spent`
+
 ### DEL-068: Rule 11: no mint toward an external sink for a tainted tree holding sensitive data without approval
 
 Partial; security-critical; components at level library.
@@ -2754,6 +2953,18 @@ Tests:
 - `tatarus-policy::shipped_floor::several_holds_are_reported_together_and_released_together`
 - `tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it`
 
+### POL-046: One rule's approval never lifts another rule's hold
+
+Partial; security-critical; components at level library.
+
+**Shows.** Two matching rules produce two holds. Approving the amount rule leaves the self-confirmation rule in force. A rule in another namespace cannot satisfy the finance hold.
+
+**Does not show.** The tests supply the approved rule set directly and do not submit the same signed assertion twice.
+
+Tests:
+- `tatarus-policy::decision_table::an_approval_for_a_different_rule_does_not_lift_the_hold`
+- `tatarus-policy::decision_table::two_approval_rules_with_one_approved_leave_the_other`
+
 ### POL-047: Before opening an approval the Engine re-evaluates as if every hold were satisfied
 
 Partial; security-critical; components at level library.
@@ -2764,6 +2975,32 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+
+### POL-049: An approval-hold forbid stops matching once a verified approval for that rule is in context
+
+Partial; security-critical; components at level library.
+
+**Shows.** The same refund just over the threshold is held without approval and allowed with the matching rule in the approved set. Supplying a different rule leaves the hold intact.
+
+**Does not show.** The policy fixture constructs the approved set. The path from a verified assertion into the evaluator is outside these cases.
+
+Tests:
+- `tatarus-policy::decision_table::an_unapproved_approval_rule_is_require_approval`
+- `tatarus-policy::decision_table::an_approved_approval_rule_is_an_allow`
+- `tatarus-policy::decision_table::an_approval_for_a_different_rule_does_not_lift_the_hold`
+
+### POL-050: A deny caused only by require_approval rules is reported as require approval
+
+Partial; security-critical; components at level library.
+
+**Shows.** The evaluator returns a named approval hold for a permitted refund above the threshold. Adding a plain forbid or removing the underlying permit leads to an immediate denial.
+
+**Does not show.** The tests check the policy result. They do not inspect the gateway's response or an actual approval request.
+
+Tests:
+- `tatarus-policy::decision_table::an_unapproved_approval_rule_is_require_approval`
+- `tatarus-policy::decision_table::an_approval_rule_and_a_plain_forbid_is_a_deny_at_once`
+- `tatarus-policy::decision_table::an_approval_rule_and_no_permit_is_a_deny_at_once`
 
 ### POL-052: An Engine refuses a bundle whose annotationSemantics version it does not implement
 
@@ -2857,6 +3094,17 @@ Tests:
 - `tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample`
 - `tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions`
 - `tatarus-pap::shipped_floor_proofs::the_shipped_floor_proves_and_signs_with_a_registry_backend`
+
+### POL-066: Forbid always beats permit, so a team permit cannot override a floor forbid
+
+Partial; security-critical; components at level library.
+
+**Shows.** The team's refund permit authorizes the ordinary case. For the same request with both taint flags, or with unknown taint, the platform floor decides the denial.
+
+**Does not show.** This is a fixed floor and team bundle. It does not generate pairs of policies or exercise publication.
+
+Tests:
+- `tatarus-policy::decision_table::a_floor_forbid_beats_a_team_permit`
 
 ### POL-070: An amount is never compared without its currency
 
@@ -3243,6 +3491,19 @@ Tests:
 - `tatarus-approval::ticket_lifecycle_and_e2e::mid_flight_group_removal_deactivation_preview_drift_and_pause_signals`
 - `tatarus-approval::adversarial_properties::prop_terminal_ticket_states_are_strictly_absorbing`
 
+### APR-037: The node executes the stored request once, byte for byte, with its original idempotency key
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** An approved operation is bound to the rebuilt MCP request digest. The connector accepts one annotation and returns the same note on identical retry. Replaying an annotation with the same key after a backend process restart also leaves one note and one journal entry.
+
+**Does not show.** The component tests do not compare a single ticket's stored bytes and idempotency key with a deployed backend capture.
+
+Tests:
+- `tatarus-token-service::approval_redemption::approval_redeems_the_gateway_rebuilt_modern_call`
+- `tatarus-connector::connector_path::the_write_is_made_once_and_the_retry_of_the_same_dispatch_is_the_same_write`
+- `tatarus-connector::backend_restart::an_acknowledged_annotation_survives_a_backend_process_restart_exactly_once`
+
 ### APR-042: H is a SHA-256 digest over the RFC 8785 canonical JSON of the approved request fields
 
 Partial; security-critical; components at level library.
@@ -3607,6 +3868,19 @@ Tests:
 - `tatarus-mcp::conformance::the_origin_check_stands_alone_for_a_request_without_a_body`
 - `tatarus-mcp::lib::origin::tests::only_the_listed_text_itself_is_admitted`
 - `tatarus-mcp::lib::origin::tests::an_empty_list_refuses_every_value`
+
+### MED-059: A tool call is never repeated unless the Registry marks the tool idempotent or nothing was sent
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** After a committed write loses its reply, the connector resolves by operation ID with one write and two journal lookups. A separate pre-send outage permits a retry that commits once. The processing adapter records an unanswered financial call as unknown.
+
+**Does not show.** The connector tests exercise two failure points without varying the Registry idempotency flag or running the full proxy retry policy.
+
+Tests:
+- `tatarus-connector::connector_path::a_lost_write_response_is_resolved_from_the_commit_without_redispatch`
+- `tatarus-connector::commit_guard::pre_send_backend_outage_allows_read_and_commit_guard_write_retries`
+- `tatarus-extproc::wal_intent::a_call_that_gets_no_answer_is_recorded_unknown_and_the_caller_must_not_retry`
 
 ### MED-065: Every tool definition is pinned
 
@@ -4090,6 +4364,18 @@ Tests:
 - `tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right`
 - `tatarus-registry::suite::validation::an_instruction_pin_in_another_scheme_is_refused`
 
+### REV-007: A gateway denies requests that match a revocation entry at gate 2
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A credential issued before workload revocation receives 401 at gateway Check and leaves no waiting request. Every simulated freshness state rejects a listed call at token verification with the budget untouched.
+
+**Does not show.** There is no independent backend observation or signed decision receipt naming gate 2 in this pair of tests.
+
+Tests:
+- `tatarus-extproc-server::deployment_path::a_revoked_workload_is_refused_at_check`
+- `tatarus-pep::fail_closed::a_listed_call_is_revoked_whatever_the_freshness`
+
 ### REV-012: The Token Service refuses to mint for anything on the revocation list
 
 Partial; security-critical; components at level library.
@@ -4230,6 +4516,18 @@ Tests:
 - `tatarus-engined::authority::an_older_heartbeat_cannot_undo_a_kill`
 - `tatarus-engined::lib::state::tests::an_older_heartbeat_cannot_replace_a_kill`
 - `tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration`
+
+### REV-066: Ladder: at 5 s a Restricted gateway refuses high-impact calls and new delegations
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** In Restricted state the enforcement point refuses the fixture's high-impact tool at token verification. A separate test refuses even an internal annotation when heartbeat freshness is lost during evaluation while allowing a read on an existing tree.
+
+**Does not show.** The tests supply freshness states. They do not measure elapsed time after a real heartbeat stops, enumerate all high-impact classes or verify the deployed delegation and intent logs.
+
+Tests:
+- `tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage`
+- `tatarus-pep::fail_closed::a_node_with_a_stale_heartbeat_writes_nothing_however_small`
 
 ### REV-111: Work a backend accepted before the kill is outside the figure
 
@@ -4582,6 +4880,19 @@ Tests:
 - `tatarus-approval-verifier::payment::a_payment_ticket_is_confirmed_by_the_browser_and_recorded_as_such`
 - `tatarus-approval-verifier::payment::a_plain_assertion_on_a_payment_ticket_is_refused_by_name`
 - `tatarus-approval-verifier::payment::the_payment_page_shows_the_payment_and_runs_the_script_the_policy_allows`
+
+### THR-146: A backend that enforces the expected preview digest fails a write whose target changed
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Two annotations approved at one record version yield one commit. The stale request cannot override its signed preview with a current header. The guarded connector also rejects mismatched previews and leaves the journal empty when a stale version is presented first.
+
+**Does not show.** These cases use the in-memory backend and controlled order. They do not introduce a concurrent change precisely between deployed dispatch and commit.
+
+Tests:
+- `tatarus-connector::connector_path::two_writes_approved_at_the_same_version_cannot_both_commit`
+- `tatarus-connector::commit_guard::commit_guard_enforces_signed_envelope_replay_and_preview_precondition`
+- `tatarus-connector::commit_guard::commit_guard_requires_matching_operation_versions_approval_and_preview`
 
 ### OBS-003: By default neither receipts nor traces carry raw personal data out of the boundary
 

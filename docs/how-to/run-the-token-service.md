@@ -292,12 +292,13 @@ to rotate sooner. To replace a key you believe is compromised, restart it, and
 read [TD14](../kernel/known-limits.md#tatarus-tokend) first.
 
 The [engineering chart](install-pre-release-1a.md#install-the-helm-chart)
-enables authenticated working-certificate refresh in the processor and
-connector. They validate the current publication at startup and poll every
-five seconds. A failed refresh retains previously valid certificates to
-their original expiry; it does not extend them or guarantee immediate
-retirement during an outage. Staged workload identity files have a separate
-rotation and writer-handover procedure.
+stages `working-certificates.json` at startup in both the processor and
+connector. Neither polls for changes in this configuration. After a key
+rotation or Token Service restart, obtain the current publication over
+authenticated mutual TLS. Update both consumers through the
+[chart rollout procedure](../../deploy/helm/tatarusgate/README.md#refresh-working-certificates)
+before resuming traffic. Staged workload identities and journal writers
+also require a coordinated handover.
 
 ## What the endpoints do
 

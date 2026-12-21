@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from contextlib import closing
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import stat
 import sys
 from tempfile import TemporaryDirectory
 import time
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -113,24 +115,77 @@ def observation(raw, candidate, deadline):
     return row
 
 
-def record(db, path, candidate, deadline, now):
-    raw, pin = review.read(path)
+class MinuteResult(NamedTuple):
+    slot: int
+    roster: str
+    matched: bool
+    failure: ValueError | None
+
+
+def insert_minute(db, raw, pin, candidate, deadline, now, *, resume=False, expected=None):
+    """Store one authenticated receipt. Preserve failed slots across archive retries."""
     row = observation(raw, candidate, deadline)
     slot = row["commit_ms"] // MINUTE * MINUTE
+    require(expected is None or expected == slot, "archive minutes must be consecutive")
     require(slot + MINUTE <= now, "minute has not closed")
     name, members = roster_at(db, row["commit_ms"])
-    # Once a measurement can be placed, a failed result occupies the same unique
-    # slot as a successful result. A second invocation cannot replace it.
+    if resume:
+        existing = db.execute("SELECT receipt, source_sha256, failed FROM minutes WHERE slot = ?",
+                              (slot,)).fetchone()
+        if existing is not None:
+            require(existing[:2] == (raw, pin), f"conflicting archive minute at {slot}")
+            failed = ValueError("previously failed minute") if existing[2] else None
+            return MinuteResult(slot, name, True, failed)
+
+    # Once the receipt is bound to a closed minute with a roster, a
+    # failed measurement must also occupy that slot permanently.
     failure = None
     try:
         drills.validate_minute(row, slot, {name: set(members)}, deadline, now)
     except ValueError as error:
         failure = error
     db.execute("INSERT INTO minutes VALUES (?, ?, ?, ?)", (slot, raw, pin, int(failure is not None)))
-    if failure is not None:
+    return MinuteResult(slot, name, False, failure)
+
+
+def record(db, path, candidate, deadline, now):
+    raw, pin = review.read(path)
+    result = insert_minute(db, raw, pin, candidate, deadline, now)
+    if result.failure is not None:
         db.commit()
-        raise ValueError(f"failed minute retained at {slot}: {failure}") from failure
-    return {"slot_ms": slot, "roster": name, "source_sha256": pin}
+        raise ValueError(f"failed minute retained at {result.slot}: {result.failure}") from result.failure
+    return {"slot_ms": result.slot, "roster": result.roster, "source_sha256": pin}
+
+
+def import_day(db, path, expected_pin, candidate, deadline, now):
+    """Ingest up to one day in a single write transaction, keeping original bytes."""
+    require(expected_pin is not None, "missing archive digest")
+    data, pin = review.read(path, expected_pin)
+    require(data.endswith(b"\n"), "archive requires LF after every receipt")
+    require(data.count(b"\n") <= drills.MINUTES, "archive exceeds one day")
+    first = expected = None
+    imported = matched = failures = 0
+    try:
+        for number, raw in enumerate(io.BytesIO(data), 1):
+            result = insert_minute(
+                db, raw, digest(raw), candidate, deadline, now, resume=True, expected=expected)
+            if first is None:
+                first = result.slot
+            expected = result.slot + MINUTE
+            imported += int(not result.matched)
+            matched += int(result.matched)
+            failures += int(result.failure is not None)
+    except (ValueError, RecursionError, OverflowError) as error:
+        # Never roll back a prior failed measurement because a subsequent
+        # line is unreadable. A retry must match every retained byte.
+        db.commit()
+        retained = "no lines retained" if number == 1 else f"prefix of {number - 1} lines retained"
+        raise ValueError(f"archive stopped at line {number}, {retained}") from error
+    if failures:
+        db.commit()
+        raise ValueError(f"archive contains {failures} failed minutes, retained in status")
+    return {"archive_sha256": pin, "start_ms": first, "end_exclusive_ms": expected,
+            "imported": imported, "matched": matched}
 
 
 def coverage(db, end):
@@ -213,7 +268,7 @@ def run(args):
     if args.action == "init":
         return initialize(args)
     with closing(open_store(args.store.absolute())) as db, db:
-        db.execute("BEGIN IMMEDIATE" if args.action in ("record", "roster") else "BEGIN")
+        db.execute("BEGIN IMMEDIATE" if args.action in ("record", "roster", "import-day") else "BEGIN")
         now = time.time_ns() // 1_000_000
         (raw, deadline), = db.execute("SELECT candidate, deadline FROM plan")
         candidate = json.loads(raw)
@@ -223,6 +278,8 @@ def run(args):
             return register(db, args.input, candidate)
         if args.action == "record":
             return record(db, args.input, candidate, deadline, now)
+        if args.action == "import-day":
+            return import_day(db, args.input, args.archive_sha256, candidate, deadline, now)
         window = coverage(db, now // MINUTE * MINUTE)
         if args.action == "status":
             return {"candidate": candidate, "deadline_ns": deadline, **window}
@@ -240,6 +297,9 @@ def main(argv=None):
     init.add_argument("--deadline-ns", required=True, type=int)
     for action in ("roster", "record"):
         actions.add_parser(action).add_argument("input", type=Path)
+    archive = actions.add_parser("import-day", help="resume up to 1,440 consecutive JSONL receipts")
+    archive.add_argument("input", type=Path)
+    archive.add_argument("--archive-sha256", required=True)
     actions.add_parser("status", help="show population and gaps in the last 30 days")
     finish = actions.add_parser("export", help="prepare RC-6.capture and daily files for review")
     finish.add_argument("--boundary", type=Path, required=True)

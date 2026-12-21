@@ -202,8 +202,7 @@ jobs:
       - name: Prepare isolated Rust toolchain and Debian packaging tools
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends binutils build-essential cmake dpkg-dev pkg-config
+          bash tools/ci/ubuntu-packages.sh distribution
           cargo_cache="$RUNNER_TEMP/commissioned-cargo"
           rustup_home="$RUNNER_TEMP/commissioned-rustup"
           mkdir -m 700 "$cargo_cache" "$rustup_home"

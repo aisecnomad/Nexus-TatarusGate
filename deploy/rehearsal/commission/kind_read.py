@@ -78,13 +78,61 @@ def public_image(reference):
     return reference.split("@")[0] + "@" + children[0]
 
 
+def _snapshot_regular(source, target=None, limit=None):
+    """Read or copy a regular file without following symlinks or blocking on FIFOs."""
+    import stat
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+    try:
+        fd = os.open(source, flags)
+    except OSError as error:
+        raise ValueError(f"expected a regular file: {source.name}") from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (limit is not None and info.st_size > limit):
+            raise ValueError(f"expected a bounded regular file: {source.name}")
+        hasher = hashlib.sha256()
+        total = 0
+        chunks = [] if target is None else None
+        writer = target.open("xb") if target is not None else None
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as reader:
+                while chunk := reader.read(1 << 20):
+                    total += len(chunk)
+                    if limit is not None and total > limit:
+                        raise ValueError(f"file exceeded size limit: {source.name}")
+                    hasher.update(chunk)
+                    if writer is not None:
+                        writer.write(chunk)
+                    else:
+                        chunks.append(chunk)
+        finally:
+            if writer is not None:
+                writer.close()
+        if total != info.st_size:
+            raise ValueError(f"file changed while reading: {source.name}")
+        return hasher.hexdigest(), None if target is not None else b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def digest(path):
-    with path.open("rb") as data:
-        return hashlib.file_digest(data, "sha256").hexdigest()
+    return _snapshot_regular(path)[0]
 
 
-def packaged(dist):
-    receipt = json.loads((dist / "distribution.json").read_bytes())
+def packaged(dist, revision, stage=None):
+    manifest = dist / "distribution.json"
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError("expected a regular distribution manifest")
+    manifest_sha, raw = _snapshot_regular(manifest, limit=1 << 20)
+    receipt = json.loads(raw)
+    if (not re.fullmatch("[0-9a-f]{40}", revision)
+            or receipt.get("binary_source_commit") != revision
+            or receipt.get("packaging_source_commit") != revision
+            or receipt.get("scope") != "engineering"
+            or receipt.get("release_authorized") is not False
+            or receipt.get("platform") != "linux/amd64"):
+        raise ValueError("expected an unsigned Linux amd64 engineering build of this checkout")
     version = receipt["version"]
     if not re.fullmatch(r"[0-9A-Za-z.+-]+", version):
         raise ValueError("invalid version in distribution receipt")
@@ -93,10 +141,16 @@ def packaged(dist):
         raise ValueError("unexpected packaged image reference")
     chart = dist / f"tatarusgate-{version}.tgz"
     oci = dist / f"tatarusgate-{version}-linux-amd64.oci.tar"
+    resolved = []
     for path in (chart, oci):
-        if digest(path) != receipt["files"][path.name]["sha256"]:
+        if path.is_symlink() or not path.is_file():
             raise ValueError("distributed file digest mismatch: " + path.name)
-    return chart, oci, image
+        target = (stage / path.name) if stage is not None else None
+        sha, _ = _snapshot_regular(path, target=target)
+        if sha != receipt["files"][path.name]["sha256"]:
+            raise ValueError("distributed file digest mismatch: " + path.name)
+        resolved.append(target if target is not None else path)
+    return resolved[0], resolved[1], image, manifest_sha
 
 
 def install_calico(kubeconfig, context, private):
@@ -517,22 +571,58 @@ def verified_pods(pods, logical_uids, gateway_pod_name, images):
     return receipt
 
 
-def service_ports(kube):
-    """Read each role's live listening TCP port from its Kubernetes Service."""
-    services = {
-        svc["metadata"]["name"]: svc
-        for svc in json.loads(output(*kube, "get", "services", "-o", "json"))["items"]
-    }
+def verify_services(services, pods, gateway_name, release):
+    """Bind every Calico observation to the intended workload and named port."""
+    expected_names = {f"{release}-{role}" for role in ROLES}
+    if len(services) != len(ROLES) or {s["metadata"]["name"] for s in services} != expected_names:
+        raise RuntimeError("expected just the eight chart Services in the dedicated namespace")
     ports = {}
-    for role in ROLES:
-        svc = services.get(f"{RELEASE}-{role}")
-        if not svc or len(svc["spec"].get("ports") or []) != 1:
-            raise RuntimeError(f"expected single-port Service for {RELEASE}-{role}")
-        port = svc["spec"]["ports"][0]["port"]
-        if type(port) is not int or not (1 <= port <= 65535):
-            raise RuntimeError(f"invalid Service port for {RELEASE}-{role}")
+    for service in services:
+        name = service["metadata"]["name"]
+        role = name.removeprefix(release + "-")
+        component = "wal" if role in WALS else role
+        spec = service["spec"]
+        if (spec.get("type") != "ClusterIP" or spec.get("clusterIP") == "None"
+                or spec.get("externalIPs") or spec.get("publishNotReadyAddresses")):
+            raise RuntimeError(f"unexpected Service exposure for {name}")
+        expected_selector = {
+            "app.kubernetes.io/name": "tatarusgate",
+            "app.kubernetes.io/instance": release,
+            "app.kubernetes.io/component": component,
+        }
+        if role in WALS:
+            expected_selector["tatarusgate.io/replica"] = role.split("-")[1]
+        if spec.get("selector") != expected_selector:
+            raise RuntimeError(f"wrong Service selector for {name}")
+        matched = [
+            pod_name for pod_name, pod in pods.items()
+            if expected_selector.items() <= pod["metadata"].get("labels", {}).items()
+        ]
+        wanted = gateway_name if role == "gateway" else f"{name}-0"
+        if matched != [wanted]:
+            raise RuntimeError(f"Service {name} must select only {wanted}")
+        port = 9443 if role == "processor" else 8443
+        bindings = spec.get("ports", [])
+        if len(bindings) != 1 or any(
+            bindings[0].get(key) != value
+            for key, value in {"name": "tls", "protocol": "TCP", "port": port, "targetPort": "tls"}.items()
+        ) or bindings[0].get("nodePort"):
+            raise RuntimeError(f"unexpected TLS Service port for {name}")
+        listeners = [
+            (container["name"], listener.get("protocol"), listener.get("containerPort"), listener.get("hostPort"))
+            for container in pods[wanted]["spec"]["containers"]
+            for listener in container.get("ports", [])
+            if listener.get("name") == "tls"
+        ]
+        if listeners != [(component, "TCP", port, None)]:
+            raise RuntimeError(f"wrong target container or TLS port for {name}")
         ports[role] = port
     return ports
+
+
+def service_ports(kube, pods, gateway_name):
+    services = json.loads(output(*kube, "get", "services", "-o", "json"))["items"]
+    return verify_services(services, pods, gateway_name, RELEASE)
 
 
 def tcp_probe(kube, from_pod, host, port):
@@ -569,7 +659,7 @@ def tcp_probe(kube, from_pod, host, port):
 
 def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
     """Exercise live Calico L3/L4 NetworkPolicy across caller, gateway, and processor pods."""
-    ports = service_ports(kube)
+    ports = service_ports(kube, pods, gateway_pod_name)
     ips = {"gateway": pods[gateway_pod_name]["status"]["podIP"]}
     for role in STATEFUL_ROLES:
         ips[role] = pods[stateful_pod_name(role)]["status"]["podIP"]
@@ -852,7 +942,9 @@ def commission(kube, fixture, images, calico_lock):
             )
             text = scrub.sub("<redacted>", logs.stdout.decode("utf-8", errors="replace"))
             print(f"--- sanitized {label} diagnostics ---\n{text[:4096]}", file=sys.stderr)
-    verified_pods(snapshot(kube), logical_uids, gateway_pod_name, images)
+    final_pods = snapshot(kube)
+    verified_pods(final_pods, logical_uids, gateway_pod_name, images)
+    service_ports(kube, final_pods, gateway_pod_name)
     return report
 
 
@@ -865,10 +957,15 @@ def main():
         raise ValueError("report path already exists")
     os.umask(0o077)
     os.environ["KIND_EXPERIMENTAL_PROVIDER"] = "docker"
-    chart, archive, service = packaged(args.distribution.resolve())
-    images = {"services": service, "envoy": public_image(ENVOY), "client": public_image(CLIENT)}
+    revision = output("git", "-C", str(REPO), "rev-parse", "--verify", "HEAD").decode("ascii").strip()
+    if output("git", "-C", str(REPO), "status", "--porcelain"):
+        raise ValueError("commission from a clean source revision")
     with tempfile.TemporaryDirectory(prefix="tatarus-kind-read-") as temporary:
         private = Path(temporary)
+        chart, archive, service, manifest_sha = packaged(
+            args.distribution.resolve(), revision, stage=private
+        )
+        images = {"services": service, "envoy": public_image(ENVOY), "client": public_image(CLIENT)}
         fixture = private / "fixture"
         fixture.mkdir(mode=0o700)
         fixtures("generate", fixture, service, images["client"])
@@ -909,7 +1006,8 @@ def main():
                 "--timeout=2m",
             )
             receipt = commission(kube, fixture, images, calico_lock)
-            receipt.update(chart_sha256=digest(chart), service_image=service)
+            receipt.update(source_commit=revision, distribution_sha256=manifest_sha,
+                           chart_sha256=digest(chart), service_image=service)
             with args.report.open("x", encoding="utf-8") as out:
                 json.dump(receipt, out, indent=2)
                 out.write("\n")

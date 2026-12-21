@@ -1,11 +1,12 @@
 """tools/ci/release_on_main.sh against a throwaway repository.
 
-The release workflow has never run, so the rule it enforces is tested here, on
+The source and binary workflows share this guard. It runs here on
 every Verified CI run: a release (a tag) on a commit that main does not contain
 is refused with exit 1, a dispatched build of such a commit is only reported,
 and anything the script cannot check ends with exit 2, never 0 or 1.
 """
 
+import hashlib
 import os
 import pathlib
 import re
@@ -749,7 +750,7 @@ class TheReleaseStepsAreExactlyThese(unittest.TestCase):
         # step may ignore its own failure, be skipped by a condition the list
         # below does not know, or ignore the status of a command.
         code = code_lines(WORKFLOW.read_text(encoding="utf-8"))
-        job = code[code.index("  gate:"):]
+        job = code[code.index("  gate:"):code.index("  service-build:")]
         self.assertEqual([line for line in job if "continue-on-error" in line], [])
         self.assertEqual(
             [line.strip() for line in job if line.strip().startswith("if:")],
@@ -781,20 +782,25 @@ class TheReleaseStepsAreExactlyThese(unittest.TestCase):
         self.assertEqual(code[code.index("  build:"):code.index("  gate:")], BUILD_AND_PROVENANCE_JOBS)
 
     def test_nothing_in_the_workflow_can_publish_or_write_to_the_repository(self):
-        # The header says the workflow does not publish a release. Two grants
-        # are written, both on the generator's job: the OIDC token it signs
-        # with, and the contents: write that GitHub requires of the caller
-        # because the generator's upload-assets job declares it (see the
-        # workflow). With `upload-assets: false` that job is skipped and never
-        # holds the token, so the flag must stay false.
+        # Only the two pinned generic generator calls require a parse-time
+        # contents grant. Both disable their optional upload job. The checkout-
+        # free Cosign job only receives OIDC. All other jobs stay read-only.
         code = code_lines(WORKFLOW.read_text(encoding="utf-8"))
-        writes = [line for line in code if re.search(r":\s*write\b", line)]
-        grants = [re.sub(r"\s*#.*$", "", line).strip() for line in writes]
-        self.assertEqual(grants, ["id-token: write", "contents: write"])
-        provenance = code[code.index("  provenance:"):code.index("  gate:")]
-        self.assertEqual([line for line in provenance if line in writes], writes)
-        self.assertIn("      upload-assets: false", code)
-        self.assertNotIn("      upload-assets: true", code)
+        grants = []
+        upload_flags = []
+        job = None
+        for line in code:
+            if re.fullmatch(r"  [a-z-]+:", line):
+                job = line.strip()[:-1]
+            if re.search(r":\s*write\b", line):
+                grants.append((job, re.sub(r"\s*#.*$", "", line).strip()))
+            if "upload-assets:" in line:
+                upload_flags.append((job, line.strip()))
+        generators = ("provenance", "service-provenance")
+        self.assertEqual(grants, [
+            (name, scope) for name in generators for scope in ("id-token: write", "contents: write")
+        ] + [("service-signatures", "id-token: write")])
+        self.assertEqual(upload_flags, [(name, "upload-assets: false") for name in generators])
 
     def test_the_whole_workflow_is_exactly_this(self):
         # Every line, comments aside, so that no line can be added anywhere
@@ -802,7 +808,29 @@ class TheReleaseStepsAreExactlyThese(unittest.TestCase):
         # comment, a step after the drills, or an `exit 0` inside a drill.
         code = code_lines(WORKFLOW.read_text(encoding="utf-8"))
         expected = WORKFLOW_HEADER + BUILD_AND_PROVENANCE_JOBS + GATE_UNTIL_SECOND_CHECK + DRILLS_AFTER_THE_CHECKS
-        self.assertEqual(code, expected)
+        self.assertEqual(code[:len(expected)], expected)
+        # Pin every subsequent job independently with the same code_lines
+        # normalization. Review any diff to the executable bytes alongside
+        # the semantic and signer tests in test_release_signing.py.
+        service_jobs = {
+            "service-build": "62dafe0d44f366e360b4c3eeb4300460e9ee2f452044dddd6e61d9b5f276bd7b",
+            "service-authorization": "d427f11ce7332762b2d55d9c21b55a69866d8cc1487ecd9ee47d4c1985d3f15d",
+            "service-provenance": "9ff6bd19f4193107480f763f431da4753322eb546a92a51ef039e329c4fa30d8",
+            "service-signatures": "6a27f6fb76157ae0851386d44bc529124ebb82638b62177d21db6536503e6450",
+            "service-verification": "be850c068af564070735a0e35b21c34527817a0a7568995c259ab6daa79bedfc",
+        }
+        remaining = code[len(expected):]
+        for name, digest in service_jobs.items():
+            self.assertEqual(remaining[0], f"  {name}:")
+            end = next((i for i, line in enumerate(remaining[1:], 1)
+                        if not line.startswith("    ")), len(remaining))
+            block = "\n".join(remaining[:end]).encode("utf-8")
+            self.assertEqual(hashlib.sha256(block).hexdigest(), digest, name)
+            self.assertNotIn(b"continue-on-error", block)
+            self.assertNotIn(b"|| true", block)
+            self.assertNotIn(b"|| :", block)
+            remaining = remaining[end:]
+        self.assertEqual(remaining, [])
 
     def test_no_defaults_block_can_change_their_shell(self):
         # `defaults: run: shell:` at the workflow or job level changes how
@@ -826,6 +854,7 @@ class NothingBeforeTheConditionCanChangeWhatItRuns(unittest.TestCase):
         SCRIPT.parent / "read_lock.sh",
         SCRIPT.parent / "release_gate.py",
         SCRIPT.parent / "release_tag_class.py",
+        SCRIPT.parents[1] / "traceability" / "release_signing.py",
         # Both locks are read by read_lock.sh and never sourced; they are held
         # to the same rules, so that a reader of the diff reads them as it does.
         SCRIPT.parent / "release.lock",

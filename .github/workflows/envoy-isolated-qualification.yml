@@ -19,6 +19,7 @@ on:
       - 'rust-toolchain.toml'
       - 'examples/envoy-baseline/main.go'
       - 'tools/qualification/isolated-envoy/**'
+      - 'tools/ci/ubuntu-packages.sh'
   push:
     branches: [main]
     paths:
@@ -37,6 +38,7 @@ on:
       - 'rust-toolchain.toml'
       - 'examples/envoy-baseline/main.go'
       - 'tools/qualification/isolated-envoy/**'
+      - 'tools/ci/ubuntu-packages.sh'
 
 permissions:
   contents: read
@@ -65,7 +67,7 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain && cargo --version
       - name: Install network-namespace tools
-        run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iptables
+        run: bash tools/ci/ubuntu-packages.sh network
       - name: Download the pinned Envoy release
         run: |
           set -euo pipefail
