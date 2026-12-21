@@ -7,9 +7,10 @@ record without access to private deployment reports.
 
 **No release artefact has been published.** The Git tags `v0.1.0-rc.1` and
 `v0.1.0` mark engineering prereleases of the source tree and nothing more. The
-current [provenance workflow](../../.github/workflows/slsa-provenance.yml)
-attests the source archive only. It still needs a protected producer for
-the per-service provenance and signatures below. The [CI inventories](../../.github/workflows/sbom.yml)
+[provenance workflow](../../.github/workflows/slsa-provenance.yml)
+attests only the source archive by default. Its [opt-in service jobs](#authorize-the-protected-service-jobs)
+require protected settings and independent signatures. They have only been
+tested with offline fixtures. Live signing and customer verification remain open. The [CI inventories](../../.github/workflows/sbom.yml)
 describe source trees. Neither an archive attestation nor a source inventory
 satisfies this procedure. No command here signs a tag, grants deployment
 approval, updates the acceptance matrix or publishes files.
@@ -91,6 +92,91 @@ final document against the [CycloneDX schema](https://cyclonedx.org/docs/1.6/jso
 Transfer the reviewed documents and executables by digest to the separate
 protected attestation and signing process. Keep the recorded binary subject
 and digest unchanged. No private inputs belong in the signed inventory.
+
+## Authorize the protected service jobs
+
+This is a release operator procedure. Keep `TATARUS_BINARY_TAG` unset during
+engineering. A PR, a manual run, an ordinary branch push or a prerelease tag
+cannot authorize these jobs. A real run creates public transparency log entries
+for the five services and their inventories. Every uploaded workflow artifact
+must be safe to disclose, even if a later check fails. No job creates a GitHub
+release or grants deployment approval.
+
+1. Select the candidate commit already on `main`. Coordinate the exact final
+   annotated tag object privately, before its first push. Verify the tag,
+   its intended protection and the exact commit independently. Use the
+   same local tag object on each builder and reviewer clone. Retain the
+   [candidate review](review-release-candidate.md), including the independent
+   builder signature, two private reviews and all ten deployment observations.
+   The reviewed evidence can live at a later policy revision. Never move an
+   existing tag or sign an engineering run as a substitute.
+2. Each maintainer completes the inventory review above and independently
+   reconstructs the signing request with the verified policy checkout.
+   `INVENTORIES` must contain only five completed `NAME.cdx.json` files.
+   The request binds their exact bytes, the selected tag object and commit,
+   the independent builder signature, all five service digests, the private
+   review digest and the independently provisioned Sigstore root digest.
+
+   ```sh
+   set -eu
+   umask 077
+   python3 -I -B "$POLICY/tools/traceability/release_signing.py" request \
+     --tag "$TAG" --commit "$COMMIT" --binaries "$BINARIES" \
+     --trust "$TRUST" --proofs "$PROOFS" --deployment "$DEPLOYMENT" \
+     --environment "$ENVIRONMENT" --inventories "$INVENTORIES" > "$OUT/request.json"
+   sha256sum "$OUT/request.json"
+   ssh-keygen -Y sign -n service-signing-request-v1@tatarusgate \
+     -f "$REVIEWER_SIGNER" "$OUT/request.json"
+   ```
+
+3. Compare the two request digests independently. In a reviewed subsequent
+   commit on `main`, stage exactly these public regular files under
+   `release-requests/TAG/`, substituting the tag for `TAG`. Include
+   `request.json`, the original `builder.sig`, the new request signatures
+   `maintainer-1.sig` and `maintainer-2.sig`, `trusted_root.json`, and all five
+   inventories. Only use file mode `100644`. Withhold private candidate
+   signatures, reports, logs, signing keys, credentials and branch policy.
+   Review the workflow code at the candidate commit separately. It runs the
+   authorization checks, so its integrity is part of the trust boundary.
+4. Provision the protected **release-1a-signing** GitHub environment in
+   advance. Require independent reviewers, prevent self-review, disallow
+   bypass, and restrict deployment refs to protected final tags. Check
+   these controls and the live tag ruleset independently. GitHub's
+   `ref_protected` flag alone cannot establish these properties. Supply
+   these public configuration variables only in that environment.
+
+   | Variable | Independently verified value |
+   | --- | --- |
+   | `TATARUS_INPUT_COMMIT` | Full 40-character SHA of the reviewed public input commit on `main` |
+   | `TATARUS_REQUEST_SHA256` | Lowercase digest both maintainers computed in step 2 |
+   | `TATARUS_BUILDER_PUBLIC_KEY` | Independent builder's OpenSSH Ed25519 public key |
+   | `TATARUS_MAINTAINER_1_PUBLIC_KEY`, `TATARUS_MAINTAINER_2_PUBLIC_KEY` | Two distinct maintainer public keys, also distinct from the builder |
+
+5. Only after release approval, set the repository variable
+   `TATARUS_BINARY_TAG` to this exact tag and arrange the protected push of
+   the agreed object. The source gate must pass first. A fresh runner
+   rebuilds with frozen Cargo and no signing authority. At the first
+   environment review, confirm the policy and request pins. The next job
+   reconstructs the approved request and verifies all three signatures.
+   The pinned SLSA generator then attests one subject per service.
+   At the second environment review check all five results and recheck
+   the request digest. The keyless job has no source checkout. It checks
+   every binary and inventory before requesting the first blob signature.
+   The generator's optional asset upload stays disabled.
+6. Remove the repository opt-in after the attempt. A separate read-only job
+   checks all twenty attachments. Retain only a successful
+   `awaiting-distribution-review` artifact for the steps below. Its
+   `binaries/`, `attachments/` and `builder.sig` still need independent
+   distribution review. Compare `request.json` to both offline copies.
+   Never consume intermediate uploads. A failure can leave partial
+   transparency log entries. Record the failure, withhold publication
+   and repeat the complete review for any changed input.
+
+The workflow verifies the signed request as the maintainers' endorsement
+of the private review. The private reports never enter Actions. The
+workflow cannot validate administrative separation, independently attest
+the cluster, or establish that a reviewed inventory is complete.
+Container signing and release publication remain separate.
 
 ## Stage immutable inputs
 
