@@ -55,7 +55,7 @@ class RouteCapture(unittest.TestCase):
             schedule=self.schedule if schedule is None else schedule, invoke=invoke,
         )
 
-    def windows(self):
+    def windows(self, timeline=((0, 100, "ok"), (100, 3000, "denied"), (3000, 1_030_000, "timeout"))):
         windows = {"schema": "tatarus.route-windows.v1", "scope": self.plan["scope"],
                    "plan_sha256": self.pin, "runs": {}}
         for condition in ("normal", "inventory"):
@@ -65,9 +65,8 @@ class RouteCapture(unittest.TestCase):
                 samples = [
                     {"attempt": i, "offset_ns": offset, "case_sha256": digest(case),
                      "started_ns": start + begin, "finished_ns": start + end, "outcome": outcome}
-                    for i, ((offset, case), begin, end, outcome) in enumerate(zip(
-                        self.schedule, (0, 100, 3000), (100, 3000, 1_030_000),
-                        ("ok", "denied", "timeout"), strict=True), 1)]
+                    for i, ((offset, case), (begin, end, outcome)) in enumerate(
+                        zip(self.schedule, timeline, strict=True), 1)]
                 deployment = route.deployment(self.plan, arm)
                 trace = {"schema": "tatarus.route-arm.v1", "plan_sha256": self.pin,
                          "scope": self.plan["scope"], "run_id": run, "arm": arm,
@@ -148,12 +147,30 @@ class RouteCapture(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not for this deployment"):
             qualify_1a.observations("RC-10", capture, self.plan["candidate"], self.root, False)
 
-    def test_temporary_measured_schema_round_trips_through_qualifier(self):
-        # Exercise only the parser handoff. These synthetic bytes never leave the test.
+    def test_unbudgeted_measurement_is_comparable_but_cannot_qualify(self):
         self.plan["scope"] = "measured"
         self.plan_path.write_bytes(json.dumps(self.plan).encode())
         self.pin = digest(self.plan_path.read_bytes())
         capture, report = route.assemble(self.plan, self.pin, self.windows(), self.root)
+        self.assertEqual(report["runs"]["normal"]["paired_successes"], 1)
+        with self.assertRaisesRegex(ValueError, "budgeted route plan"):
+            qualify_1a.observations("RC-10", capture, self.plan["candidate"], self.root, False)
+
+    def test_temporary_measured_schema_round_trips_through_qualifier(self):
+        # Exercise only the parser handoff. These synthetic bytes never leave the test.
+        self.schedule = [(i * 1000, b"read") for i in range(100)]
+        workload = "".join(f"{i} {offset} {digest(case)}\n"
+                           for i, (offset, case) in enumerate(self.schedule, 1))
+        limits = {"max_gateway_p99_ns": 1000, "max_p99_difference_ns": 0,
+                  "max_paired_delta_p99_ns": 0, "min_paired_successes": 100,
+                  "max_baseline_errors": 0, "max_gateway_errors": 0}
+        self.plan.update(scope="measured", schema="tatarus.route-plan.v2", attempts=len(self.schedule),
+                         workload_sha256=digest(workload.encode()),
+                         budgets={"normal": limits, "inventory": limits})
+        self.plan_path.write_bytes(json.dumps(self.plan).encode())
+        self.pin = digest(self.plan_path.read_bytes())
+        timeline = [(t, t + 1000, "ok") for t, _ in self.schedule]
+        capture, report = route.assemble(self.plan, self.pin, self.windows(timeline), self.root)
         self.assertEqual(qualify_1a.observations("RC-10", capture, self.plan["candidate"],
                                                self.root, False), report["runs"])
 

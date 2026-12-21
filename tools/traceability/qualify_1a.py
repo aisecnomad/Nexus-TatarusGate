@@ -257,9 +257,11 @@ def observations(claim, data, candidate, proofs, series):
         plan, pin = document(proofs / "RC-10.plan", data["plan_sha256"])
         require(isinstance(plan, dict) and plan.get("candidate") == candidate
                 and plan.get("scope") == "measured", "route plan is not for this deployment")
+        require(plan.get("schema") == route_latency.BUDGETED_PLAN,
+                "qualification requires a budgeted route plan")
         report = route_latency.compare(plan, data, pin)
-        require(report["runs"]["normal"]["paired_successes"] > 0,
-                "no successful matched normal-load request")
+        require(all(not run["budget_failures"] for run in report["runs"].values()),
+                "route observations exceed the reviewed budgets")
         return report["runs"]
     else:
         raise ValueError("unknown claim")
