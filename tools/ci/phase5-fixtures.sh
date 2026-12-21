@@ -8,6 +8,7 @@ envoy_digest=$(sed -n 's/^[[:space:]]*envoySHA[[:space:]]*=[[:space:]]*"\([0-9a-
 [[ "$envoy_digest" =~ ^[0-9a-f]{64}$ ]] || { echo "main.go pins no Envoy digest" >&2; exit 1; }
 workspace_image=docker.io/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 docker pull "$workspace_image"
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd "$work"
 
 download() {
@@ -35,15 +36,7 @@ for tool in openfga otelcol bao; do
 done
 chmod 0500 opa openfga otelcol bao
 
-# Use the PGDG signing key only for the PostgreSQL package source.
-download https://www.postgresql.org/media/keys/ACCC4CF8.asc pgdg.asc \
-  0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76
-sudo install -m 0644 pgdg.asc /usr/share/keyrings/tatarus-pgdg.asc
-echo 'deb [signed-by=/usr/share/keyrings/tatarus-pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' \
-  | sudo tee /etc/apt/sources.list.d/tatarus-pgdg.list >/dev/null
-sudo apt-get update -qq
-sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-  postgresql-17 postgresql-client-17 ffmpeg fonts-dejavu-core tesseract-ocr tesseract-ocr-eng
+bash "$script_dir/ubuntu-packages.sh" phase5
 echo /usr/lib/postgresql/17/bin >> "$GITHUB_PATH"
 
 download https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kube-apiserver kube-apiserver \
