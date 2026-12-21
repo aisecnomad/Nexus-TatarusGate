@@ -1,11 +1,10 @@
 {
   "schema": "tatarus.coverage-baseline/v1",
-  "lines_percent": null,
+  "lines_percent": 87.54,
   "tolerance_pp": 0.5,
   "source": {
     "commit": "a8fd328fadc1c26e64d8b655e9a9ecadd195d90a",
-    "run": null,
-    "date": null
-  },
-  "note": "Measure this pinned revision alongside the candidate until a reviewed measurement replaces this file."
+    "run": "https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/50832199256",
+    "date": "2026-12-21"
+  }
 }
