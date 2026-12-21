@@ -96,6 +96,14 @@ pub const DEFAULT_PROFILE: Profile = Profile {
     max_concurrent_calls: 10,
 };
 
+/// Bounded profile for a signed first-party batch read. The time window,
+/// concurrency ceiling and total tree budget stay identical to the default.
+pub const BATCHED_READ_PROFILE: Profile = Profile {
+    max_consecutive_same_tool: 10,
+    max_identical_calls: 5,
+    ..DEFAULT_PROFILE
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +111,7 @@ mod tests {
     #[test]
     fn the_default_profile_validates() {
         DEFAULT_PROFILE.validate().unwrap();
+        BATCHED_READ_PROFILE.validate().unwrap();
     }
 
     #[test]

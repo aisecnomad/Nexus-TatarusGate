@@ -95,6 +95,31 @@ and has no flag for another. This is recorded as
 A rate over a corpus this run made up is not a rate for any population of
 real agents. It shows where the default thresholds fall.
 
+## Opting into bounded batches
+
+Keep the default limits unless an internal read workflow needs pagination or
+retries. After reviewing the tool and the workload, set `"batched_reads": true`
+on the tool entry in a new signed Registry version. This affects all gateway
+routes to that backend and tool. Deploy readers that understand the field
+before publishing the Registry. Older decoders reject unknown fields.
+Remove the field in a newer signed version to return to ordinary limits.
+
+The Registry requires a non-agentic internal backend, a read-only, idempotent
+tool in no high-impact class, Zone 2 output and explicit negative source
+labels for both sensitive and untrusted content. Only an ordinary gateway
+tool target can use the profile. The Engine permits at most ten consecutive
+calls to that tool and five uses of an identical argument signature in a
+tree. A custom operator profile takes precedence. Profile selection shares
+the same tenant and tree counters, time window, concurrency and lifetime
+limits. Every call still passes all policy and audit checks.
+
+The v2 runner repeats the two long workloads after loading a freshly signed
+Registry for the same tool. It checks each position, requires all reads to
+complete in the batch arms and checks that the ordinary arms still stop
+at their original limits. An additional gateway test exercises the first
+call beyond each batch limit. The historical v1 report below covers only
+the ordinary profile. Neither profile measurement qualifies a deployment.
+
 ## Results
 
 <!-- gateway-benchmark:begin f3a1a0abd113d500950d079eb2147ad026e86886 7a8798873dff9aeeefa71aa8d66ba1d373f4fd6b0d86bcd71af69b74f2c06079 -->

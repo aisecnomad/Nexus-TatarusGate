@@ -30,7 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from reference_rig import hex_value, object_members, percentiles, read_measurement, require
 
 ROOT = Path(__file__).resolve().parents[2]
-SCHEMA = "tatarus.gateway-benchmark.v1"
+LEGACY_SCHEMA = "tatarus.gateway-benchmark.v1"
+SCHEMA = "tatarus.gateway-benchmark.v2"
 TEST = ("cargo", "test", "--release", "--locked", "-p", "tatarus-extproc-server",
         "--test", "gateway_benchmark")
 BUILD = (*TEST, "--no-run", "--message-format=json")
@@ -62,8 +63,19 @@ SCENARIOS = (
     ("two acknowledge after 60 ms", False),
     ("all three refuse", False),
 )
-SHAPES = ("one_read_a_task", "five_reads_a_task", "ten_reads_a_task",
-          "one_read_three_times", "one_read_five_times")
+# Ordered pairs of task length and permitted prefix for a controlled
+# synthetic workload. A complete task requires every call to be released.
+READ_PLANS = {
+    "one_read_a_task": (1, 1),
+    "five_reads_a_task": (5, 5),
+    "ten_reads_a_task": (10, 5),
+    "one_read_three_times": (3, 3),
+    "one_read_five_times": (5, 3),
+    "batch_ten_reads_a_task": (10, 10),
+    "batch_one_read_five_times": (5, 5),
+}
+SHAPES = tuple(READ_PLANS)
+LEGACY_SHAPES = SHAPES[:5]
 TIMING = {"samples", "p50_ns", "p95_ns", "p99_ns", "max_ns", "samples_ns"}
 
 
@@ -172,9 +184,29 @@ def receipt_log(raw):
             "client_deadline_ms": raw["client_deadline_ms"], "scenarios": scenarios}
 
 
-def false_denies(raw):
+def check_completion(row, endings):
+    """Require the exact per-position outcomes, including both default limits."""
+    width, allowed = READ_PLANS[row["shape"]]
+    tasks = row["tasks"]
+    require(count(tasks) and tasks == 2000 // width and row["calls"] == tasks * width
+            and row["batched_reads"] is row["shape"].startswith("batch_"),
+            "unexpected read plan")
+    expected = {RELEASED: tasks * allowed}
+    if allowed < width:
+        expected["refused at request: 403 policy_denied/gate5"] = tasks * (width - allowed)
+    positions = row["by_call_in_task"]
+    require(endings == expected and len(positions) == width
+            and all(count(c["call_in_task"]) and c["call_in_task"] == i
+                    and c["calls"] == tasks and c["refused"] == (0 if i <= allowed else tasks)
+                    for i, c in enumerate(positions, 1)),
+            f"task completion or refusal boundary changed: {row['shape']}")
+    return tasks if width == allowed else 0
+
+
+def false_denies(raw, *, legacy=False):
     rows = raw["shapes"]
-    require(isinstance(rows, list) and tuple(row.get("shape") for row in rows) == SHAPES,
+    names = LEGACY_SHAPES if legacy else SHAPES
+    require(isinstance(rows, list) and tuple(row.get("shape") for row in rows) == names,
             "expected each shape of traffic once, in order")
     shapes = []
     for row in rows:
@@ -192,7 +224,9 @@ def false_denies(raw):
                     and sum(c["calls"] for c in cells) == calls
                     and sum(c["refused"] for c in cells) == refused,
                     f"{table} does not add up")
+        completion = {} if legacy else {"completed_tasks": check_completion(row, endings)}
         shapes.append({
+            **completion,
             "shape": row["shape"], "tasks": row["tasks"], "calls": calls, "refused": refused,
             "endings": endings,
             "by_call_in_task": [[c["call_in_task"], c["calls"], c["refused"]]
@@ -205,13 +239,14 @@ SUMMARIES = {"latency": latency, "revocation": revocation,
              "receipt_log": receipt_log, "false_denies": false_denies}
 
 
-def summarize(raw):
+def summarize(raw, *, legacy=False):
     require(isinstance(raw, dict) and tuple(sorted(raw)) == tuple(sorted(REPORTS)),
             "expected the four reports of the harness")
     try:
         require(all(raw[name]["build_profile"] == "release" for name in REPORTS),
                 "not a release build")
-        return {name: SUMMARIES[name](raw[name]) for name in REPORTS}
+        return {name: (false_denies(raw[name], legacy=legacy) if name == "false_denies"
+                       else SUMMARIES[name](raw[name])) for name in REPORTS}
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError(f"invalid harness report ({error!r})") from error
 
@@ -248,7 +283,8 @@ def validate(report, expected):
     require(isinstance(report, dict) and report.keys() == {
         "schema", "release_authorized", "source", "binary_sha256", "build", "run",
         "runtime", "raw", "summary",
-    } and report["schema"] == SCHEMA and report["release_authorized"] is False,
+    } and report["schema"] in (SCHEMA, LEGACY_SCHEMA)
+            and report["release_authorized"] is False,
             "expected an engineering report")
     require(report["source"] == expected and report["build"] == list(BUILD)
             and report["run"] == list(RUN) and hex_value(report["binary_sha256"], 64),
@@ -264,7 +300,7 @@ def validate(report, expected):
         "invalid UTC timestamp",
     )
     datetime.strptime(rig["start_utc"], "%Y-%m-%dT%H:%M:%SZ")
-    summary = summarize(report["raw"])
+    summary = summarize(report["raw"], legacy=report["schema"] == LEGACY_SCHEMA)
     require(report["summary"] == summary, "summary disagrees with raw measurements")
     return summary
 
@@ -426,6 +462,11 @@ def render(report):
                   ", ".join(f"{refused}/{calls}" for _, calls, refused in s["by_call_in_task"])]
                  for s in fd["shapes"]]),
     ]
+    if report["schema"] == SCHEMA:
+        parts.append("### Tasks with every read released\n\n"
+                     + table(["Shape of traffic", "Complete tasks", "Completion rate"],
+                             [[f"`{s['shape']}`", f"{s['completed_tasks']:,}/{s['tasks']:,}",
+                               percent(s["completed_tasks"], s["tasks"])] for s in fd["shapes"]]))
     return "\n\n".join(parts) + "\n"
 
 

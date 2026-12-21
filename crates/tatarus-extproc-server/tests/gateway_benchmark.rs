@@ -575,9 +575,24 @@ fn deployment(world: &World) -> Arc<Deployment<StubExchange>> {
 }
 
 async fn serve(world: &mut World) -> (Harness<Measured>, Arc<Samples>) {
+    serve_reads(world, false).await
+}
+
+async fn serve_reads(world: &mut World, batched: bool) -> (Harness<Measured>, Arc<Samples>) {
+    let inner = deployment(world);
+    if batched {
+        let mut file = world.registry_file_at(2);
+        let tool = file.backends[0]
+            .tools
+            .iter_mut()
+            .find(|tool| tool.name.as_str() == READ_TOOL)
+            .unwrap();
+        *tool = tool.clone().with_batched_reads();
+        world.reload_registry(&inner, &file);
+    }
     let samples = Arc::new(Samples::default());
     let gateway = Arc::new(Timed {
-        inner: deployment(world),
+        inner,
         samples: samples.clone(),
     });
     let harness =
@@ -918,6 +933,33 @@ async fn a_refusal_is_told_apart_by_where_it_happened() {
     );
     assert!(!refused.ended.forwarded());
     assert!(world.replicas.sorted(&world.pki.roots).intents.is_empty());
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_batch_limits_still_stop_repetition_and_loops() {
+    let mut world = World::new();
+    let pages = world.credential();
+    let retries = world.credential();
+    let certificate = world.agent_certificate.clone();
+    let (harness, _samples) = serve_reads(&mut world, true).await;
+    let mut envoy = harness.envoy().await;
+    for (token, cap) in [(&pages, 10), (&retries, 5)] {
+        for n in 1..=cap + 1 {
+            let id = if cap == 10 { n } else { 1 };
+            let body = read_body(&format!("inv-{id}"), n);
+            let call = drive(&mut envoy, &certificate, token, &body, n, || {}).await;
+            if n <= cap {
+                assert_eq!(call.ended, Ended::Released);
+            } else {
+                assert_eq!(
+                    call.ended.label(),
+                    "refused at request: 403 policy_denied/gate5"
+                );
+            }
+        }
+    }
+    assert_eq!(world.replicas.sorted(&world.pki.roots).intents.len(), 15);
     harness.stop().await;
 }
 
@@ -1315,37 +1357,57 @@ struct Shape {
     what: &'static str,
     calls_per_task: usize,
     distinct_records: bool,
+    batched: bool,
 }
 
-const SHAPES: [Shape; 5] = [
+const SHAPES: [Shape; 7] = [
     Shape {
         name: "one_read_a_task",
         what: "each task reads one record",
         calls_per_task: 1,
+        batched: false,
         distinct_records: true,
     },
     Shape {
         name: "five_reads_a_task",
-        what: "each task reads five different records, one after another",
+        what: "each task reads five records, changing the identifier at every step",
         calls_per_task: 5,
+        batched: false,
         distinct_records: true,
     },
     Shape {
         name: "ten_reads_a_task",
-        what: "each task reads ten different records, one after another",
+        what: "each task reads ten records, changing the identifier at every step",
         calls_per_task: 10,
+        batched: false,
         distinct_records: true,
     },
     Shape {
         name: "one_read_three_times",
         what: "each task reads the same record three times",
         calls_per_task: 3,
+        batched: false,
         distinct_records: false,
     },
     Shape {
         name: "one_read_five_times",
         what: "each task reads the same record five times",
         calls_per_task: 5,
+        batched: false,
+        distinct_records: false,
+    },
+    Shape {
+        name: "batch_ten_reads_a_task",
+        what: "signed batch, ten successive reads",
+        calls_per_task: 10,
+        batched: true,
+        distinct_records: true,
+    },
+    Shape {
+        name: "batch_one_read_five_times",
+        what: "signed batch, five identical reads",
+        calls_per_task: 5,
+        batched: true,
         distinct_records: false,
     },
 ];
@@ -1365,7 +1427,7 @@ async fn measure_false_denies_under_benign_traffic() {
         let tasks = BENIGN_CALLS / shape.calls_per_task;
         let tokens: Vec<String> = (0..tasks).map(|_| world.credential()).collect();
         let certificate = world.agent_certificate.clone();
-        let (harness, _samples) = serve(&mut world).await;
+        let (harness, _samples) = serve_reads(&mut world, shape.batched).await;
         let mut envoy = harness.envoy().await;
 
         let mut rng = Lcg(20_261_219);
@@ -1434,6 +1496,7 @@ async fn measure_false_denies_under_benign_traffic() {
             .collect();
         rows.push(json!({
             "shape": shape.name,
+            "batched_reads": shape.batched,
             "what": shape.what,
             "tasks": tasks,
             "calls": calls,
