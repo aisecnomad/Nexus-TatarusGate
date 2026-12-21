@@ -146,8 +146,69 @@ class RevocationCapture(unittest.TestCase):
         real.symlink_to(self.root / "saved.db")
         self.cli("status", refusal="private")
 
+    def archive(self, data, *, pin=None, refusal=None):
+        self.source.write_bytes(data)
+        return self.cli("import-day", self.source, "--archive-sha256", pin or capture.digest(data),
+                        refusal=refusal)
+
+    def minute(self, offset, **changes):
+        row = dict(self.row, commit_ms=self.start + offset * capture.MINUTE, **changes)
+        return capture.encode(dict(self.receipt, drill=row))
+
+    def test_archive_checks_exact_pin_file_bounds_and_terminated_lines_before_writing(self):
+        raw = self.minute(0)
+        self.archive(raw, pin="0"*64, refusal="digest")
+        self.archive(raw[:-1], refusal="LF")
+        self.archive(raw*1441, refusal="exceeds one day")
+        link = self.root / "link"
+        link.symlink_to(self.source)
+        self.cli("import-day", link, "--archive-sha256", capture.digest(self.source.read_bytes()),
+                 refusal="refused")
+        self.assertEqual(self.cli("status")["records"], 0)
+
+    def test_archive_refuses_wrong_deployment_deadline_and_unclosed_slots(self):
+        for change in ({"scope": "fixture"}, {"deadline_ns": 201}, {"candidate": {}}):
+            self.archive(capture.encode({**self.receipt, **change}), refusal="line 1")
+        self.archive(self.minute(43_200), refusal="line 1")
+        self.archive(b'{"private":"1","private":"2"}\n', refusal="line 1")
+        self.assertEqual(self.cli("status")["records"], 0)
+
+    def test_archive_stops_at_gap_or_conflict_and_resumes_only_matching_bytes(self):
+        zero, one, two = map(self.minute, range(3))
+        self.archive(zero + two, refusal="line 2")
+        self.assertEqual(self.cli("status")["records"], 1)
+        self.archive(zero + zero, refusal="line 2")
+        self.archive(b" " + zero + one, refusal="line 1")
+        self.assertEqual(self.cli("status")["records"], 1)
+        report = self.archive(zero + one + two)
+        self.assertEqual(report["archive_sha256"], capture.digest(zero + one + two))
+        self.assertEqual((report["imported"], report["matched"]), (2, 1))
+        self.assertEqual(self.archive(one + two)["imported"], 0)
+        self.assertEqual(self.cli("status")["records"], 3)
+        # The single-record CLI continues to reject even byte-identical duplicates.
+        self.source.write_bytes(zero)
+        self.cli("record", self.source, refusal="Duplicate")
+
+    def test_archived_failure_survives_later_invalid_input_replay_and_replacement(self):
+        failed = self.minute(1, last_mint_ns=1)
+        prefix = self.minute(0) + failed
+        self.archive(prefix + b"invalid\n", refusal="line 3")
+        self.assertEqual(self.cli("status")["failed_slots_ms"], [self.start + capture.MINUTE])
+        self.archive(prefix + self.minute(2), refusal="1 failed")
+        self.assertEqual(self.cli("status")["records"], 3)
+        self.archive(self.minute(1), refusal="line 1")
+        self.assertEqual(self.cli("status")["failed_slots_ms"], [self.start + capture.MINUTE])
+
+    def test_import_over_a_roster_change_uses_the_inventory_at_each_commit(self):
+        self.submit("roster", dict(self.roster, effective_ms=self.start + capture.MINUTE,
+                                   roster="west-only", gateways=["west"]))
+        later = self.minute(1, roster="west-only", gateways={"west": self.row["gateways"]["west"]})
+        self.assertEqual(self.archive(self.minute(0) + later)["imported"], 2)
+        self.archive(self.minute(2), refusal="1 failed")
+        self.assertEqual(self.cli("status")["failed_slots_ms"], [self.start + 2*capture.MINUTE])
+
     def populate(self, minutes):
-        """Bulk insert temporary fixture receipts so CI can exercise a real 30-day export."""
+        """Insert a deliberately shortened series for export refusal tests."""
         def rows():
             for i in range(minutes):
                 self.row["commit_ms"] = slot = self.start + i * 60_000
@@ -157,7 +218,12 @@ class RevocationCapture(unittest.TestCase):
             db.executemany("INSERT INTO minutes VALUES (?, ?, ?, 0)", rows())
 
     def test_whole_rolling_window_exports_without_creating_approval(self):
-        self.populate(43_200)
+        for day_index in range(30):
+            first = 1440 * day_index
+            report = self.archive(b"".join(self.minute(i) for i in range(first, first + 1440)))
+            self.assertEqual((report["imported"], report["matched"]), (1440, 0))
+            self.assertEqual(report["start_ms"], self.start + first*capture.MINUTE)
+            self.assertEqual(report["end_exclusive_ms"], self.start + (first + 1440)*capture.MINUTE)
         self.assertTrue(self.cli("status")["complete_population"])
         self.boundaries["observed_ms"] = self.end
         self.export("outside selected window")
