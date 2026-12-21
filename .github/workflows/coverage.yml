@@ -55,12 +55,20 @@ jobs:
           path: candidate
       - name: Identify the reviewed reference
         id: plan
-        run: python3 -I tools/ci/coverage_ratchet.py --plan --baseline tools/ci/coverage-baseline.json >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          plan="$(python3 -I tools/ci/coverage_ratchet.py --plan --baseline tools/ci/coverage-baseline.json)"
+          case "$plan" in
+            reference_commit=|reference_commit=a8fd328fadc1c26e64d8b655e9a9ecadd195d90a)
+              printf '%s\n' "$plan" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unexpected coverage reference. Review the bootstrap pin." >&2
+               exit 1 ;;
+          esac
       - name: Check out the pinned bootstrap revision
         if: steps.plan.outputs.reference_commit != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ steps.plan.outputs.reference_commit }}
+          ref: a8fd328fadc1c26e64d8b655e9a9ecadd195d90a
           persist-credentials: false
           path: reference
       - name: Install the reviewed toolchain
