@@ -681,6 +681,19 @@ async fn receipt_spool_refuses_high_impact_call_with_503_when_spool_stopped() {
     let report = spool.shutdown(Duration::from_secs(5));
     assert!(report.flushed);
 
+    // A request that fails tool validation never reaches the stopped
+    // spool. Its 403 must take precedence over the admission outage.
+    let tag = admit(&mut envoy, &world, &token).await;
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.unwrap());
+    stream
+        .send(&request_body(&tools_call("unknown_tool", "inv-2026-001", 3)))
+        .await;
+    let (status, _) = immediate_status(&stream.next().await.unwrap());
+    assert_eq!(status, 403);
+    assert_eq!(stream.finish().await, 0);
+
     // High-impact financial tool call must be refused with 503 (OBS-062 / DEP-164).
     let tag = admit(&mut envoy, &world, &token).await;
     let mut stream = envoy.process().await;
@@ -703,6 +716,9 @@ async fn receipt_spool_refuses_high_impact_call_with_503_when_spool_stopped() {
         .await;
     let (status, _) = immediate_status(&stream.next().await.unwrap());
     assert_eq!(status, 503);
+    assert_eq!(stream.finish().await, 0);
+    assert_eq!(world.replicas.appends_attempted(), 0);
+    assert!(world.exchange.asked.lock().unwrap().is_empty());
 }
 
 struct HoldingLink;
