@@ -349,6 +349,14 @@ async fn devcontainer_relay_through_stock_envoy_with_mint_quorum_outage() {
     run_read_pilot(Pilot::Relay).await;
 }
 
+/// The README quick start: an unmodified MCP client, in both protocol eras,
+/// through stock Envoy, this gateway, the Token Service and the tool server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TATARUS_ENVOY_BIN and TATARUS_MCP_PYTHON with examples/mcp-client installed"]
+async fn an_unmodified_mcp_client_reads_through_stock_envoy() {
+    run_read_pilot(Pilot::McpClient).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "measures the loopback read pilot with the pinned Envoy executable"]
 async fn measure_buffered_read_response_times() {
@@ -363,6 +371,7 @@ enum Pilot {
     Relay,
     Timing,
     Buffered(usize),
+    McpClient,
 }
 
 async fn run_read_pilot(pilot: Pilot) {
@@ -536,6 +545,17 @@ async fn run_read_pilot(pilot: Pilot) {
             &tokens,
         )
         .await;
+        drop(envoy);
+        harness.stop().await;
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        tokens.stop().await;
+        assert!(store.stop().await.reopen().await.journal().is_empty());
+        world.replicas.verify_recovery(2).await;
+        return;
+    }
+    if matches!(pilot, Pilot::McpClient) {
+        check_mcp_client(dir.path(), &destination, &minted, &observed.reads).await;
         drop(envoy);
         harness.stop().await;
         stop.send(()).unwrap();
@@ -878,6 +898,65 @@ fn exact_task_requires_all_roles_and_the_same_authenticated_actor_and_body() {
 
 #[path = "../../src/bin/tatarus-devproxy/relay.rs"]
 mod relay;
+
+// Drive the gateway with the official MCP client, which is not part of this
+// repository, so that what it accepts is not up to us.
+async fn check_mcp_client(
+    dir: &Path,
+    destination: &Destination,
+    token: &MintedToken,
+    reads: &AtomicUsize,
+) {
+    let python = std::env::var_os("TATARUS_MCP_PYTHON").expect("set TATARUS_MCP_PYTHON");
+    let token_file = dir.join("token");
+    fs::write(&token_file, &token.compact_jws).unwrap();
+    fs::set_permissions(token_file, fs::Permissions::from_mode(0o600)).unwrap();
+    for (mode, protocol) in [("legacy", "2025-11-25"), ("auto", "2026-07-28")] {
+        let before = reads.load(Ordering::SeqCst);
+        let run = tokio::process::Command::new(&python)
+            .args(["-I", "-B"])
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/mcp-client/client.py"
+            ))
+            .arg("--inputs")
+            .arg(dir)
+            .args(["--url", &format!("https://{}/mcp", destination.address)])
+            .args(["--gateway-id", common::envoy::envoy().as_str()])
+            .args(["--mode", mode])
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(GENEROUS, run)
+            .await
+            .expect("the MCP client did not finish")
+            .unwrap();
+        let printed = String::from_utf8(output.stdout).unwrap();
+        #[allow(clippy::print_stdout)]
+        {
+            println!("MCP client, {mode} mode:\n{printed}");
+        }
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            printed,
+            format!(
+                "protocol: {protocol}\n\
+                 tools: annotate_record, get_record\n\
+                 get_record inv-2026-001: Invoice 2026-001\n\
+                 get_record inv-2026-999: tool error\n\
+                 annotate_record: refused: The call could not be authorized.\n"
+            )
+        );
+        assert_eq!(
+            Some(reads.load(Ordering::SeqCst)),
+            before.checked_add(2),
+            "{mode}"
+        );
+    }
+}
 
 // Run the production relay handler in front of stock Envoy. The dedicated
 // process test covers the Unix socket and peer UID check separately.

@@ -23,6 +23,9 @@ until the first stable release.
   rate admission and the revocation check. The list shows only tools whose
   served definition matches its signed pin and that the caller may use
   (ADR 0033).
+- `examples/mcp-client`, the official MCP Python client with hash-pinned
+  dependencies, and a stock Envoy workflow step that runs it in both protocol
+  eras.
 - JSON Schema definitions for TaskGrant, Refusal, KillSwitchSignal,
   AgentManifest and GatewayRequest wire types (`schemas/`).
 - Community health files: CODE_OF_CONDUCT.md, GOVERNANCE.md, SUPPORT.md,

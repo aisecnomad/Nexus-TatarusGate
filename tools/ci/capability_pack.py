@@ -60,12 +60,19 @@ ADAPTER_DIGESTS = {
     "TATARUS_VAULT_BIN": "3bc86bbae4adaa1c79bb84670a09d4add3a4a4533d8f7eae95e23127a64a6ff8",
 }
 # The stock Envoy qualification needs three network namespaces. The
-# isolated-envoy workflow runs it. This pack only classifies the ignore.
+# isolated-envoy workflow runs it. The MCP client run needs the pinned client
+# packages of examples/mcp-client; the envoy-wire-server workflow runs it.
+# This pack only classifies the ignores.
 SEPARATE_HARNESS = (
     (
         "tatarus-extproc-server",
         "isolated_qualification",
         "isolated_envoy_qualification",
+    ),
+    (
+        "tatarus-extproc-server",
+        "token_exchange",
+        "live::an_unmodified_mcp_client_reads_through_stock_envoy",
     ),
 )
 

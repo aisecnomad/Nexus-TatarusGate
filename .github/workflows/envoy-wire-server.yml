@@ -10,6 +10,7 @@ on:
       - 'rust-toolchain.toml'
       - 'crates/**'
       - 'examples/envoy-baseline/main.go'
+      - 'examples/mcp-client/**'
       - 'tools/ci/isolated_pilot.py'
       - 'tools/ci/tests/test_isolated_pilot.py'
       - 'tools/ci/capability_pack.py'
@@ -27,6 +28,7 @@ on:
       - 'rust-toolchain.toml'
       - 'crates/**'
       - 'examples/envoy-baseline/main.go'
+      - 'examples/mcp-client/**'
       - 'tools/ci/isolated_pilot.py'
       - 'tools/ci/tests/test_isolated_pilot.py'
       - 'tools/ci/capability_pack.py'
@@ -153,6 +155,19 @@ jobs:
             | tee "$RUNNER_TEMP/envoy-relay.log"
           grep -Fx "test $name ... ok" "$RUNNER_TEMP/envoy-relay.log"
           grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-relay.log"
+      - name: Require an unmodified MCP client to read through stock Envoy
+        env:
+          TATARUS_ENVOY_BIN: ${{ runner.temp }}/envoy-linux-amd64
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/mcp-client"
+          "$RUNNER_TEMP/mcp-client/bin/python" -m pip install --require-hashes --only-binary=:all: \
+            -r examples/mcp-client/requirements.txt
+          name=live::an_unmodified_mcp_client_reads_through_stock_envoy
+          TATARUS_MCP_PYTHON="$RUNNER_TEMP/mcp-client/bin/python" \
+            cargo test --locked -p tatarus-extproc-server --test token_exchange -- --exact --ignored --color never --nocapture "$name" \
+            | tee "$RUNNER_TEMP/envoy-mcp-client.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/envoy-mcp-client.log"
       - name: Repeat the pilot with only loopback available and measure the read path
         run: |
           python3 -I -B tools/ci/isolated_pilot.py "$RUNNER_TEMP/isolated-pilot.json" \
@@ -188,6 +203,7 @@ jobs:
             ${{ runner.temp }}/loopback-pairs.json
             ${{ runner.temp }}/isolated-pilot.json
             ${{ runner.temp }}/envoy-relay.log
+            ${{ runner.temp }}/envoy-mcp-client.log
             ${{ runner.temp }}/devproxy.log
             ${{ runner.temp }}/grpc-go-interop.log
           if-no-files-found: warn
