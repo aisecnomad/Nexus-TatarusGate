@@ -879,6 +879,21 @@ fn inventory_has_a_nonzero_budget_inside_the_message_timeout() {
 }
 
 #[test]
+fn an_oversized_worker_pool_is_refused_before_opening_state() {
+    let files = Files::new();
+    let mut command = files.serve(NOWHERE);
+    command.arg("--max-in-flight").arg(usize::MAX.to_string());
+    let (succeeded, said) = Running::start(command).exit();
+    assert!(!succeeded, "{said}");
+    assert!(
+        said.contains("--max-in-flight exceeds the worker semaphore limit"),
+        "{said}"
+    );
+    assert!(!said.contains("serving on"), "{said}");
+    assert!(files.state_files().is_empty(), "{:?}", files.state_files());
+}
+
+#[test]
 fn a_caller_limit_that_limits_nothing_or_refuses_everyone_stops_the_binary() {
     let files = Files::new();
     for (limits, diagnostic) in [

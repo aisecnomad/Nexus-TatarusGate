@@ -65,7 +65,7 @@ pub enum CallerLimitsError {
 
 impl CallerLimits {
     /// The limits for a server that runs `workers` calls at once. A tenant's
-    /// limit that is not given is a quarter of them. A tree's is 16, or the
+    /// limit that is not given is a quarter, rounded up. A tree's is 16, or the
     /// tenant's limit when that is lower.
     ///
     /// # Errors
@@ -294,6 +294,8 @@ mod tests {
             CallerLimits::new(workers, tenant, tree).map(|l| (l.per_tenant(), l.per_tree()))
         };
         assert_eq!(limits(256, None, None), Ok((64, 16)));
+        assert_eq!(limits(257, None, None), Ok((65, 16)));
+        assert_eq!(limits(5, None, None), Ok((2, 2)));
         assert_eq!(limits(8, None, None), Ok((2, 2)));
         assert_eq!(limits(1, None, None), Ok((1, 1)));
         assert_eq!(limits(256, Some(256), None), Ok((256, 16)));

@@ -1,8 +1,8 @@
 //! How much of the gateway one caller can hold, and what that leaves for the
 //! others (`LIFE-029`, `DEP-242`).
 //!
-//! Most calls here send their headers and never a body. That costs the caller
-//! nothing, and holds one of the server's workers for as long as it waits.
+//! Most calls here withhold their body until the limits have been checked.
+//! That holds one of the server's workers for as long as it waits.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -14,11 +14,12 @@ use std::time::Duration;
 
 use common::NOW;
 use common::deployment::{
-    OTHER_POD, READ_TOOL, ROUTE, SELF_SCOPE, StubExchange, World, catalog_document, mcp_headers,
-    pod, root_request, scope, tools_call,
+    OTHER_POD, READ_TOOL, ROUTE, SELF_SCOPE, StubExchange, World, backend_result, catalog_document,
+    mcp_headers, pod, root_request, scope, tools_call,
 };
 use common::envoy::{
-    Client, Harness, check_request, ext_authz_value, request_body, request_headers, tag_of,
+    Client, Harness, Stream, check_request, eventually, ext_authz_value, request_body,
+    request_headers, response_body, response_headers, tag_of,
 };
 use common::{HOUR, spiffe};
 use tatarus_core::{BackendName, Namespace, PersonId, ResourceUri, RouteId};
@@ -108,8 +109,8 @@ fn is_refused(answer: &Result<String, (i32, Option<String>)>) -> bool {
     *answer == Err((status, retry_after.map(str::to_owned)))
 }
 
-/// Sends the body of the admitted call `tag`, and says whether it was forwarded.
-async fn body(envoy: &mut Client, tag: &str, tool: &str) -> bool {
+/// A forwarded call stays open until the test supplies its backend response.
+async fn body(envoy: &mut Client, tag: &str, tool: &str) -> Option<Stream> {
     let mut stream = envoy.process().await;
     stream.send(&request_headers(tag, "/mcp")).await;
     let _continue = stream.next().await.unwrap();
@@ -117,9 +118,33 @@ async fn body(envoy: &mut Client, tag: &str, tool: &str) -> bool {
         .send(&request_body(&tools_call(tool, "inv-1", 1)))
         .await;
     match stream.next().await.unwrap().response {
-        Some(EnvoyResponse::RequestBody(_)) => true,
-        Some(EnvoyResponse::ImmediateResponse(_)) => false,
+        Some(EnvoyResponse::RequestBody(_)) => Some(stream),
+        Some(EnvoyResponse::ImmediateResponse(_)) => {
+            assert_eq!(stream.finish().await, 0);
+            None
+        }
         other => panic!("neither forwarded nor refused: {other:?}"),
+    }
+}
+
+async fn finish_read(mut stream: Stream) {
+    stream.send(&response_headers("200")).await;
+    assert!(matches!(
+        stream.next().await.unwrap().response,
+        Some(EnvoyResponse::ResponseHeaders(_))
+    ));
+    stream.send(&response_body(&backend_result(1, false))).await;
+    assert!(matches!(
+        stream.next().await.unwrap().response,
+        Some(EnvoyResponse::ResponseBody(_))
+    ));
+    assert_eq!(stream.finish().await, 0);
+}
+
+/// End the held calls locally so their workers do not outlive the test.
+async fn drain(envoy: &mut Client, held: Vec<String>) {
+    for tag in held {
+        assert!(body(envoy, &tag, "no_such_tool").await.is_none());
     }
 }
 
@@ -135,27 +160,29 @@ async fn one_tree_cannot_hold_the_whole_gateway() {
     let harness = serve(&mut world, &gateway, Duration::from_secs(60)).await;
     let mut envoy = harness.envoy().await;
 
-    let mut held = 0_usize;
+    let mut held = Vec::new();
     for _ in 0..WORKERS.saturating_mul(3) {
         let answer = headers_only(&mut envoy, &world, &flood).await;
-        if answer.is_ok() {
-            held = held.saturating_add(1);
+        if let Ok(tag) = answer {
+            held.push(tag);
         } else {
             assert!(is_refused(&answer), "{answer:?}");
         }
     }
-    assert_eq!(held, 3, "the tree's limit");
+    assert_eq!(held.len(), 3, "the tree's limit");
 
     // The refused calls took nothing that others share, and none of them
     // went anywhere.
     let route = RouteId::parse(ROUTE).unwrap();
     assert_eq!(gateway.route_slots_taken(&route), 3);
     assert!(world.exchange.asked.lock().unwrap().is_empty());
-    assert!(world.replicas.sorted(&world.pki.roots).intents.is_empty());
+    assert_eq!(world.replicas.appends_attempted(), 0);
 
     // While the tree holds what it may, another one is served.
     let tag = headers_only(&mut envoy, &world, &other).await.unwrap();
-    assert!(body(&mut envoy, &tag, READ_TOOL).await);
+    finish_read(body(&mut envoy, &tag, READ_TOOL).await.unwrap()).await;
+    drain(&mut envoy, held).await;
+    assert_eq!(gateway.route_slots_taken(&route), 1);
     harness.stop().await;
 }
 
@@ -223,26 +250,29 @@ async fn a_tenant_at_its_limit_leaves_room_for_another() {
     let harness = serve(&mut world, &gateway, Duration::from_secs(60)).await;
     let mut envoy = harness.envoy().await;
 
-    let mut held = 0_usize;
+    let mut held = Vec::new();
     for tree in &trees {
         let answer = headers_only(&mut envoy, &world, tree).await;
-        if answer.is_ok() {
-            held = held.saturating_add(1);
+        if let Ok(tag) = answer {
+            held.push(tag);
         } else {
             assert!(is_refused(&answer), "{answer:?}");
         }
     }
     assert_eq!(
-        held, 4,
+        held.len(),
+        4,
         "the tenant's limit, one call in each of four trees"
     );
 
     for _ in 0..2 {
-        let answer = headers_only(&mut envoy, &world, &payments).await;
-        assert!(answer.is_ok(), "{answer:?}");
+        held.push(headers_only(&mut envoy, &world, &payments).await.unwrap());
     }
     let answer = headers_only(&mut envoy, &world, &payments).await;
     assert!(is_refused(&answer), "its tree has a limit too: {answer:?}");
+    drain(&mut envoy, held).await;
+    assert!(world.exchange.asked.lock().unwrap().is_empty());
+    assert_eq!(world.replicas.appends_attempted(), 0);
     harness.stop().await;
 }
 
@@ -257,6 +287,7 @@ async fn a_call_gives_its_place_back_when_it_is_answered() {
     let harness = serve(&mut world, &gateway, Duration::from_secs(60)).await;
     let mut envoy = harness.envoy().await;
 
+    let mut awaiting_backend = Vec::new();
     for (tool, forwarded) in [
         ("no_such_tool", false),
         (READ_TOOL, true),
@@ -265,8 +296,18 @@ async fn a_call_gives_its_place_back_when_it_is_answered() {
         let tag = headers_only(&mut envoy, &world, &caller).await.unwrap();
         let second = headers_only(&mut envoy, &world, &caller).await;
         assert!(is_refused(&second), "{second:?}");
-        assert_eq!(body(&mut envoy, &tag, tool).await, forwarded, "{tool}");
+        let stream = body(&mut envoy, &tag, tool).await;
+        assert_eq!(stream.is_some(), forwarded, "{tool}");
+        awaiting_backend.extend(stream);
     }
+    // Both reads reached dispatch before either backend answered.
+    let pending = world.replicas.sorted(&world.pki.roots);
+    assert_eq!(pending.intents.len(), 2);
+    assert!(pending.outcomes.is_empty());
+    for stream in awaiting_backend {
+        finish_read(stream).await;
+    }
+    assert_eq!(world.replicas.sorted(&world.pki.roots).outcomes.len(), 2);
     harness.stop().await;
 }
 
@@ -291,6 +332,7 @@ async fn an_abandoned_call_gives_its_place_back() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
+    assert!(eventually(|| harness.server.waiting() == 0).await);
     harness.stop().await;
 }
 
@@ -304,7 +346,7 @@ async fn a_call_over_the_routes_rate_keeps_no_place() {
     let harness = serve(&mut world, &gateway, Duration::from_secs(60)).await;
     let mut envoy = harness.envoy().await;
 
-    let _held = headers_only(&mut envoy, &world, &caller).await.unwrap();
+    let held = headers_only(&mut envoy, &world, &caller).await.unwrap();
     for _ in 0..4 {
         let answer = headers_only(&mut envoy, &world, &caller).await;
         // The rate says when its next slot is free, which is not in a second.
@@ -313,5 +355,10 @@ async fn a_call_over_the_routes_rate_keeps_no_place() {
         };
         assert!(retry_after.parse::<u32>().unwrap() > 1, "{answer:?}");
     }
+    drain(&mut envoy, vec![held]).await;
+    assert_eq!(
+        gateway.route_slots_taken(&RouteId::parse(ROUTE).unwrap()),
+        0
+    );
     harness.stop().await;
 }

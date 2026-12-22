@@ -18,14 +18,13 @@ until the first stable release.
   certificate file for the processor.
 - JSON Schema definitions for TaskGrant, Refusal, KillSwitchSignal,
   AgentManifest and GatewayRequest wire types (`schemas/`).
-- Limits on how many calls one caller may have on the gateway's request path at
-  once: `--max-in-flight-per-tenant` (a quarter of `--max-in-flight` unless set)
-  and `--max-in-flight-per-tree` (16 unless set). A call over either is refused
-  with `429 rate_limited` and `Retry-After`. Before, one delegation tree could
-  hold every worker by sending request headers and never a body, and every other
-  caller was refused for as long as it kept doing so.
-  [GW1](docs/kernel/known-limits.md#tatarus-extproc-server) says what is still
-  shared. `DeploymentConfig` has a new required field, `caller_limits`.
+- The gateway now limits concurrent requests per caller namespace and per
+  delegation tree within that namespace. With 256 workers the defaults are
+  64 and 16. The tenant default rounds one quarter of `--max-in-flight` up.
+  The tree default is the smaller of 16 and the tenant limit. See
+  [deployment settings](docs/deployment.md#gateway-concurrency-limits)
+  and [GW1](docs/kernel/known-limits.md#tatarus-extproc-server).
+  Embedders must set the new `DeploymentConfig.caller_limits` field.
 - Community health files: CODE_OF_CONDUCT.md, GOVERNANCE.md, SUPPORT.md,
   pull request template, issue templates.
 

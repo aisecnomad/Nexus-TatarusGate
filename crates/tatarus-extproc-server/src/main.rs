@@ -289,7 +289,8 @@ struct ServeArgs {
     #[arg(long, default_value_t = 256)]
     max_in_flight: usize,
     /// How many of those calls one tenant may have. A tenant is the namespace
-    /// in the caller's SPIFFE ID. Defaults to a quarter of `--max-in-flight`.
+    /// in the caller's SPIFFE ID. Defaults to a quarter of `--max-in-flight`,
+    /// rounded up.
     #[arg(long)]
     max_in_flight_per_tenant: Option<usize>,
     /// How many of a tenant's calls one delegation tree may have. Defaults to
@@ -357,6 +358,11 @@ async fn run(args: ServeArgs) -> Result<()> {
         DEFAULT_MAX_CALL_WINDOW.as_millis()
     );
     ensure!(args.max_in_flight > 0, "--max-in-flight must be above zero");
+    ensure!(
+        args.max_in_flight <= tokio::sync::Semaphore::MAX_PERMITS,
+        "--max-in-flight exceeds the worker semaphore limit of {}",
+        tokio::sync::Semaphore::MAX_PERMITS
+    );
     let caller_limits = CallerLimits::new(
         args.max_in_flight,
         args.max_in_flight_per_tenant,
