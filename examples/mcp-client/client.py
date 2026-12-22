@@ -47,7 +47,9 @@ async def run(arguments: argparse.Namespace) -> None:
     token = (arguments.inputs / "token").read_text().strip()
     async with httpx2.AsyncClient(
         verify=tls_context(arguments.inputs, arguments.gateway_id),
-        headers={"authorization": f"Bearer {token}"},
+        # Connect to Envoy at --url. The HTTP/2 authority must name the
+        # enrolled pilot resource, https://records.internal/mcp.
+        headers={"authorization": f"Bearer {token}", "host": "records.internal"},
         http2=True,
         timeout=20,
         trust_env=False,
