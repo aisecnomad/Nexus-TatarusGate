@@ -5,7 +5,7 @@
 //!
 //! | Route | Client | What answers |
 //! |---|---|---|
-//! | `POST /v1/classify` | `ClassifierClient` | [`fast_path`]: the deterministic scanners of `tatarus-inspection`, run per window under the served [`DetectorPin`], behind the 15-minute content-addressed window cache |
+//! | `POST /v1/classify` | `ClassifierClient` | [`fast_path`]: the deterministic scanners of `tatarus-inspection`, run per window under the served [`DetectorPin`], optionally combined with a pinned upstream classifier and cached for 15 minutes |
 //! | `POST /v1/audit` | `AuditorClient` | [`deep_path`]: the admission queue of `tatarus-inspection` with per-tenant shares, then the pinned upstream auditor model when one is configured, or an honest `unsure` when none is |
 //!
 //! Both routes are reached over mutual TLS through `tatarus-net`. The caller is
@@ -31,27 +31,30 @@
 //! | Pin in the request is not the served pin | `409` |
 //! | Body not the schema, not read in time, repeated window index, zero or over-long deadline | `400` |
 //! | Body, window count or window length over the bound | `413` |
+//! | A classification batch has a known block and no complete answer | `424` |
 //! | Admission shed, lane full, or the queue refused | `503` |
 //! | No answer before the deadline, or the upstream call ran into its ceiling | `504` |
-//! | Upstream auditor gave no usable answer | `502` |
+//! | Upstream auditor or classifier gave no usable answer | `502` |
 //!
 //! A request's deadline is bounded, and so is one exchange with the upstream,
 //! whatever deadline the caller asks for: the queue never preempts, so these
 //! bounds are what keep one tenant's slow audits from holding every worker.
 //! See [`deep_path`].
 //!
-//! The fast path is deterministic: the same window under the same pin always
-//! gets the same verdict. The deep path is model-backed when an upstream
-//! auditor is configured and deterministic (`unsure`) when none is.
+//! The fast path is deterministic without an upstream classifier. The deep
+//! path is model-backed when an upstream auditor is configured and returns
+//! `unsure` when none is.
 //!
 //! # What is not built
 //!
 //! No model runs in this process: there is no in-process inference, no
-//! tokenizer and no GPU. A deployment that wants a model-backed deep path runs
-//! the auditor model as a service of its own, which answers the same
-//! `/v1/audit` contract, and names it in the configuration with its SPIFFE ID
-//! and its [`ModelPin`]. The classifier route is served by the deterministic
-//! scanners alone.
+//! tokenizer and no GPU. A deployment that wants a model-backed fast path or
+//! deep path runs the classifier or auditor model as a service of its own
+//! answering `/v1/classify` or `/v1/audit` over mutual TLS, and names it in
+//! the configuration with its SPIFFE ID and pin (`DetectorPin` / [`ModelPin`]).
+//! Without an upstream classifier, `/v1/classify` is served by the
+//! deterministic scanners alone; with one configured, local and upstream
+//! verdicts combine strictly restrict-only (`local ⊔ upstream`).
 //!
 //! # What is logged
 //!
@@ -80,5 +83,8 @@ pub use deep_path::{
     AdmissionShares, AuditRefusal, DeepPath, DeepPathConfig, DeepPathError, TenantShare,
     UpstreamAuditor, WorkerPool,
 };
-pub use fast_path::{ClassifyRefusal, FastPath, FastPathLimits, NO_POLICY_BUNDLE, verdict_for};
+pub use fast_path::{
+    ClassifyRefusal, DEFAULT_CLASSIFIER_UPSTREAM_MARGIN, DEFAULT_MAX_CLASSIFIER_UPSTREAM_CALL,
+    FastPath, FastPathLimits, NO_POLICY_BUNDLE, UpstreamClassifier, verdict_for,
+};
 pub use server::{BodyLimits, InspectionApi, serve_inspection};

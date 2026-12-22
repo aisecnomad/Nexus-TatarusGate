@@ -34,7 +34,9 @@ use crate::deep_path::{
     AdmissionShares, DEFAULT_HOLD_CONTINUATION, DEFAULT_MAX_DEADLINE, DEFAULT_MAX_UPSTREAM_CALL,
     DEFAULT_UPSTREAM_MARGIN, DeepPathConfig, TenantShare, check_upstream_model,
 };
-use crate::fast_path::FastPathLimits;
+use crate::fast_path::{
+    DEFAULT_CLASSIFIER_UPSTREAM_MARGIN, DEFAULT_MAX_CLASSIFIER_UPSTREAM_CALL, FastPathLimits,
+};
 use crate::server::BodyLimits;
 
 /// The largest configuration file.
@@ -91,7 +93,7 @@ pub enum ConfigError {
     #[error("admission")]
     Admission(#[source] Unavailable),
     /// The upstream address is not usable.
-    #[error("upstream_auditor address")]
+    #[error("upstream address")]
     Address(#[source] AddressError),
 }
 
@@ -117,6 +119,9 @@ pub struct Config {
     pub audit_callers: BTreeMap<SpiffeId, Namespace>,
     /// The detector bundle the fast path serves.
     pub detector_pin: DetectorPinConfig,
+    /// Optional pinned upstream ML classifier combined restrict-only on `/v1/classify`.
+    #[serde(default)]
+    pub upstream_classifier: Option<UpstreamClassifierConfig>,
     /// The model pin the deep path answers under.
     pub model_pin: ModelPin,
     /// The model family of the agents whose actions are audited.
@@ -144,7 +149,7 @@ pub struct IdentityFiles {
 }
 
 /// The served detector pin, as the client configures its own.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DetectorPinConfig {
     /// The detector bundle's name.
@@ -157,6 +162,20 @@ pub struct DetectorPinConfig {
     pub uncertain_low_bps: u16,
     /// Scores at or above this block.
     pub block_threshold_bps: u16,
+}
+
+/// Where the upstream fast-path classifier is and what it must prove.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamClassifierConfig {
+    /// Its host.
+    pub host: String,
+    /// Its port.
+    pub port: u16,
+    /// The exact SPIFFE ID it must prove over mutual TLS.
+    pub spiffe_id: SpiffeId,
+    /// Must match the served detector pin, including both thresholds.
+    pub pin: DetectorPinConfig,
 }
 
 /// Where the upstream auditor is and what it must prove.
@@ -215,6 +234,13 @@ pub struct LimitsConfig {
     pub cache_max_entries: usize,
     /// The safety margin taken off the caller's deadline for the upstream.
     pub upstream_margin_ms: u64,
+    /// The safety margin taken off a classify caller's deadline for the
+    /// upstream classifier.
+    pub classifier_upstream_margin_ms: u64,
+    /// Hard ceiling on one exchange with an upstream classifier. When
+    /// omitted, use the smaller of 500 ms and the listener timeout.
+    #[serde(deserialize_with = "explicit_timeout_ms")]
+    pub max_classifier_upstream_call_ms: Option<u64>,
     /// How long a hold-mode audit may run past the caller's hold deadline.
     pub hold_continuation_ms: u64,
     /// The longest `deadline_ms` an audit request may carry. A longer one is
@@ -236,6 +262,11 @@ pub struct LimitsConfig {
     pub request_timeout_ms: u64,
 }
 
+// An omitted member inherits the default. An explicit null is a schema error.
+fn explicit_timeout_ms<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(d).map(Some)
+}
+
 impl Default for LimitsConfig {
     fn default() -> Self {
         let body = BodyLimits::default();
@@ -248,6 +279,8 @@ impl Default for LimitsConfig {
             cache_max_entries: DEFAULT_CACHE_MAX_ENTRIES,
             upstream_margin_ms: u64::try_from(DEFAULT_UPSTREAM_MARGIN.as_millis())
                 .unwrap_or(u64::MAX),
+            classifier_upstream_margin_ms: millis(DEFAULT_CLASSIFIER_UPSTREAM_MARGIN),
+            max_classifier_upstream_call_ms: None,
             hold_continuation_ms: u64::try_from(DEFAULT_HOLD_CONTINUATION.as_millis())
                 .unwrap_or(u64::MAX),
             max_deadline_ms: millis(DEFAULT_MAX_DEADLINE),
@@ -289,6 +322,8 @@ pub struct Checked {
     pub detector_pin: DetectorPin,
     /// The fast path's bounds.
     pub fast_path_limits: FastPathLimits,
+    /// The upstream fast-path classifier, when configured.
+    pub upstream_classifier: Option<Destination>,
     /// The deep path.
     pub deep_path: DeepPathConfig,
     /// The upstream auditor, when configured.
@@ -364,6 +399,21 @@ impl Config {
                 )));
             }
         }
+        let upstream_classifier = match self.upstream_classifier {
+            None => None,
+            Some(upstream) => {
+                // The gateway caches by the served pin and interprets every
+                // score under that pin. Both hops must agree on the bundle.
+                if upstream.pin != self.detector_pin {
+                    return Err(invalid("upstream_classifier.pin must match detector_pin"));
+                }
+                Some(Destination {
+                    address: Address::new(&upstream.host, upstream.port)
+                        .map_err(ConfigError::Address)?,
+                    expected: ExpectedServer::Exact(upstream.spiffe_id),
+                })
+            }
+        };
         let detector_pin = DetectorPin::new(
             self.detector_pin.model_id,
             self.detector_pin.version,
@@ -448,6 +498,14 @@ impl Config {
             ticket_lifetime,
             "the lifetime of a pending ticket",
         )?;
+        let max_classifier_upstream_call = within(
+            "max_classifier_upstream_call_ms",
+            limits.max_classifier_upstream_call_ms.unwrap_or_else(|| {
+                millis(DEFAULT_MAX_CLASSIFIER_UPSTREAM_CALL).min(limits.request_timeout_ms)
+            }),
+            limits.request_timeout_ms,
+            "limits.request_timeout_ms",
+        )?;
         let body_read_timeout = within(
             "body_read_timeout_ms",
             limits.body_read_timeout_ms,
@@ -478,7 +536,10 @@ impl Config {
                 max_windows: limits.max_windows,
                 max_window_bytes: limits.max_window_bytes,
                 cache_max_entries: limits.cache_max_entries,
+                upstream_margin: Duration::from_millis(limits.classifier_upstream_margin_ms),
+                max_upstream_call: max_classifier_upstream_call,
             },
+            upstream_classifier,
             deep_path: DeepPathConfig {
                 pin: self.model_pin,
                 proposer_family: self.proposer_family,

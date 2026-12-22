@@ -89,8 +89,13 @@ type Identities =
 pub struct World {
     pub ca: tatarus_devpki::DevCa,
     _dir: TempDir,
+    /// When everything here is signed and issued. A test that starts the
+    /// binary, which reads the system clock, sets it to the real time.
+    pub now: UnixMillis,
     pub km: SoftwareKeyStore,
     pub roots: TrustRoots,
+    /// The trust-roots document the roots were loaded from.
+    pub roots_bytes: Vec<u8>,
     pub reviewer_a: SigningKey,
     pub reviewer_b: SigningKey,
     pub edge: SpiffeId,
@@ -110,6 +115,10 @@ pub struct World {
 
 impl World {
     pub fn new() -> Self {
+        Self::new_at(T0)
+    }
+
+    pub fn new_at(now: UnixMillis) -> Self {
         let dir = TempDir::new().unwrap();
         let token_service = spiffe("tatarus-system", "token-service");
         let policy = AccessPolicy {
@@ -131,8 +140,8 @@ impl World {
             .map(|class| TrustRoot {
                 class,
                 key: km.root_public_key(class).unwrap(),
-                not_before: T0,
-                not_after: T0.plus(days_100),
+                not_before: now,
+                not_after: now.plus(days_100),
             })
             .collect();
         let reviewer_a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
@@ -142,13 +151,13 @@ impl World {
                 subject: PersonId::parse("person:7f3a9c01").unwrap(),
                 key: reviewer_a.public_key(),
                 roles: BTreeSet::from([Role::RegistryReviewer]),
-                not_after: T0.plus(days_100),
+                not_after: now.plus(days_100),
             },
             TrustSigner {
                 subject: PersonId::parse("person:7f3a9c02").unwrap(),
                 key: reviewer_b.public_key(),
                 roles: BTreeSet::from([Role::RegistryReviewer]),
-                not_after: T0.plus(days_100),
+                not_after: now.plus(days_100),
             },
         ];
         let doc = TrustRootsDocument {
@@ -164,8 +173,10 @@ impl World {
         Self {
             ca: tatarus_devpki::DevCa::generate(&domain()).unwrap(),
             _dir: dir,
+            now,
             km,
             roots,
+            roots_bytes: bytes,
             reviewer_a,
             reviewer_b,
             edge: spiffe("tatarus-system", "gateway-edge"),
@@ -174,7 +185,7 @@ impl World {
             connector: spiffe("finance", CONNECTOR_NAME),
             token_service,
             issuer: ResourceUri::parse("https://tokens.tatarus.internal").unwrap(),
-            clock: Arc::new(ManualClock::new(T0)),
+            clock: Arc::new(ManualClock::new(now)),
             identities: Mutex::new(BTreeMap::new()),
             nonces: operation::Nonces::default(),
             user_key: SigningKey::generate(SignatureAlgorithm::Es256).unwrap(),
@@ -232,11 +243,15 @@ impl World {
         }
     }
 
-    pub fn catalog(&self) -> SignedEntryCatalog {
+    /// The signed entry catalog, as a file on disk holds it.
+    pub fn catalog_bytes(&self) -> Vec<u8> {
         let signers: [&dyn tatarus_crypto::Signer; 2] = [&self.reviewer_a, &self.reviewer_b];
-        let bytes =
-            sign_minimal_entry_catalog(&self.catalog_doc(), &self.roots, &signers, 2, T0).unwrap();
-        SignedEntryCatalog::load_from_bytes(&bytes, &self.roots, 2, T0).unwrap()
+        sign_minimal_entry_catalog(&self.catalog_doc(), &self.roots, &signers, 2, self.now).unwrap()
+    }
+
+    pub fn catalog(&self) -> SignedEntryCatalog {
+        SignedEntryCatalog::load_from_bytes(&self.catalog_bytes(), &self.roots, 2, self.now)
+            .unwrap()
     }
 
     pub fn token_service(&self) -> TokenService {
@@ -246,7 +261,7 @@ impl World {
             SignatureAlgorithm::Es256,
             &self.km,
             self.catalog(),
-            T0,
+            self.now,
         )
         .unwrap()
     }
@@ -274,7 +289,7 @@ impl World {
     }
 
     /// An identity source for `id`, with a certificate that lives an hour
-    /// from `T0`.
+    /// from this world's `now`.
     pub fn source(&self, id: &SpiffeId, pod: Option<&PodUid>) -> Arc<IdentitySource> {
         let key = (id.clone(), pod.cloned());
         let mut identities = self.identities.lock().unwrap();
@@ -283,7 +298,7 @@ impl World {
         }
         let issued = self
             .ca
-            .issue_workload(id, pod, Duration::from_secs(3_600), T0)
+            .issue_workload(id, pod, Duration::from_secs(3_600), self.now)
             .unwrap();
         let workload = WorkloadIdentity::from_pem(
             issued.cert_chain_pem().as_bytes(),
@@ -318,8 +333,8 @@ impl World {
                 edge_pod: None,
                 client_id: "edge-web".to_owned(),
                 sub: Subject::User(UserHandle::from_bytes([0x12; 8])),
-                session_started_at: Some(T0),
-                session_ends_at: Some(T0.plus(Duration::from_secs(7 * 24 * 3_600))),
+                session_started_at: Some(self.now),
+                session_ends_at: Some(self.now.plus(Duration::from_secs(7 * 24 * 3_600))),
                 entry_agent: BackendName::parse(AGENT_NAME).unwrap(),
                 agent_pod_uid: agent.pod_uid().unwrap().clone(),
                 agent_cnf: Confirmation::SvidThumbprint(*agent.certificate_thumbprint()),

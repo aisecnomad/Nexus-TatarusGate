@@ -9,7 +9,8 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use common::deployment::{
     AGENT_POD, CONNECTOR_NAME, CONNECTOR_RESOURCE, OTHER_POD, PROTOCOL, READ_TOOL, ROUTE,
@@ -21,13 +22,16 @@ use common::envoy::{
     response_headers, tag_of,
 };
 use tatarus_canon::Value;
-use tatarus_core::{Outcome, RouteId};
+use tatarus_core::{Outcome, RouteId, UnixMillis};
 use tatarus_crypto::sha256;
-use tatarus_extproc_server::deployment::{Deployment, InventoryUnavailable, ToolInventory};
+use tatarus_extproc_server::deployment::{
+    Deployment, InventoryUnavailable, ToolInventory, TrustState,
+};
 use tatarus_extproc_server::proto::{
     CheckResponse, HttpResponse, Mutation, ProcessingResponse, Response as EnvoyResponse,
     response_status,
 };
+use tatarus_mcp::Era;
 use tatarus_registry::{AssuranceProfile, BackendEntry};
 use tatarus_revocation_state::revocation::{Kind, Selector};
 
@@ -99,11 +103,19 @@ async fn admitted(
     session: &str,
 ) -> (CheckResponse, String) {
     let headers = request_headers_of(token, session);
+    admitted_with_headers(envoy, world, &headers).await
+}
+
+async fn admitted_with_headers(
+    envoy: &mut common::envoy::Client,
+    world: &World,
+    headers: &[(String, String)],
+) -> (CheckResponse, String) {
     let check = envoy
         .check(&check_request(
             Some(world.agent_certificate.clone()),
             Some(ROUTE),
-            &as_refs(&headers),
+            &as_refs(headers),
         ))
         .await;
     assert_eq!(check.status, 0);
@@ -340,6 +352,132 @@ async fn an_unknown_tool_is_refused_before_the_engine_and_frees_its_slot() {
         "a call refused before dispatch gives its slot back"
     );
     assert!(world.replicas.sorted(&world.pki.roots).intents.is_empty());
+    harness.stop().await;
+}
+
+/// A backend that serves the approved tools, after something else happened
+/// while the gateway waited for the list.
+struct Meanwhile<F>(F);
+
+impl<F: Fn() + Send + Sync + 'static> ToolInventory for Meanwhile<F> {
+    fn list(&self, backend: &BackendEntry) -> Result<Vec<Value>, InventoryUnavailable> {
+        (self.0)();
+        Ok(backend.tools.iter().map(|t| t.definition.clone()).collect())
+    }
+}
+
+/// Sends one admitted read's body and returns the gateway's reply to it.
+async fn read_body(envoy: &mut common::envoy::Client, tag: &str) -> ProcessingResponse {
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.expect("a headers response"));
+    stream
+        .send(&request_body(&tools_call(READ_TOOL, "inv-2026-001", 1)))
+        .await;
+    stream.next().await.expect("a body response")
+}
+
+/// The status, reason and stage of a refused call, after checking that it left
+/// no WAL append, no token exchange and no occupied route slot.
+fn refused_without_a_trace(
+    world: &World,
+    gateway: &Gateway,
+    reply: &ProcessingResponse,
+) -> (i32, String, String) {
+    let (status, body) = immediate_status(reply);
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let text = |member: &str| {
+        body.pointer(&format!("/error/data/{member}"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(world.replicas.appends_attempted(), 0);
+    assert!(world.exchange.asked.lock().unwrap().is_empty());
+    assert_eq!(
+        gateway.route_slots_taken(&RouteId::parse(ROUTE).unwrap()),
+        0
+    );
+    (status, text("reason"), text("stage"))
+}
+
+/// Gate 2 found the credential valid. The tool list then took as long to fetch
+/// as the credential had left to live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_credential_that_expires_while_the_tools_are_listed_is_refused() {
+    for still_valid in [true, false] {
+        let mut world = World::new();
+        let thumbprint = world.agent_thumbprint;
+        let minted = world.credential_for(&pod(AGENT_POD), thumbprint);
+        let expiry = UnixMillis::from_secs(minted.claims.exp);
+        let (clock, listed_at) = (
+            world.clock.clone(),
+            if still_valid {
+                expiry.minus(Duration::from_millis(1))
+            } else {
+                expiry
+            },
+        );
+        world.inventory = Arc::new(Meanwhile(move || clock.set(listed_at)));
+        let (harness, gateway) = serve(&mut world, Some(600)).await;
+        let mut envoy = harness.envoy().await;
+        let session = session_of(&mut envoy, &world, &minted.compact_jws).await;
+        let (_, tag) = admitted(&mut envoy, &world, &minted.compact_jws, &session).await;
+
+        let reply = read_body(&mut envoy, &tag).await;
+
+        if still_valid {
+            replaced(reply);
+        } else {
+            assert_eq!(
+                refused_without_a_trace(&world, &gateway, &reply),
+                (401, "invalid_token".to_owned(), "gate4".to_owned())
+            );
+        }
+        harness.stop().await;
+    }
+}
+
+/// A new Registry version replaces the trust snapshot during the fetch.
+/// Even with unchanged roots and working certificates, the caller must retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_is_refused_when_trust_is_replaced_while_the_tools_are_listed() {
+    let mut world = World::new();
+    let (first, second) = (world.credential(), world.credential());
+    let live: Arc<OnceLock<Weak<Deployment<StubExchange>>>> = Arc::default();
+    let next: Arc<Mutex<Option<TrustState>>> = Arc::default();
+    world.inventory = Arc::new(Meanwhile({
+        let (live, next) = (Arc::clone(&live), Arc::clone(&next));
+        move || {
+            if let Some(trust) = next.lock().unwrap().take() {
+                let gateway = live.get().unwrap().upgrade().unwrap();
+                gateway.replace_trust(trust).unwrap();
+            }
+        }
+    }));
+    let (harness, gateway) = serve(&mut world, Some(600)).await;
+    assert!(live.set(Arc::downgrade(&gateway)).is_ok());
+    let mut envoy = harness.envoy().await;
+    let session = session_of(&mut envoy, &world, &first).await;
+    let mut file = world.registry_file(Some(600));
+    file.version = 2;
+    let current = gateway.trust();
+    *next.lock().unwrap() = Some(TrustState {
+        registry: Arc::new(world.load_registry(&file)),
+        roots: current.roots.clone(),
+        working_certificates: current.working_certificates.clone(),
+    });
+    let (_, tag) = admitted(&mut envoy, &world, &first, &session).await;
+    let reply = read_body(&mut envoy, &tag).await;
+    assert_eq!(gateway.trust().registry.version(), file.version);
+    assert_eq!(
+        refused_without_a_trace(&world, &gateway, &reply),
+        (503, "stale_bundle".to_owned(), "gate4".to_owned())
+    );
+
+    let session = session_of(&mut envoy, &world, &second).await;
+    let (_, tag) = admitted(&mut envoy, &world, &second, &session).await;
+    replaced(read_body(&mut envoy, &tag).await);
     harness.stop().await;
 }
 
@@ -592,32 +730,72 @@ async fn a_routes_signed_behaviour_limit_governs_the_calls_on_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_error_result_is_released_and_recorded_rejected() {
+    let released = released_tool_error(Era::Legacy).await;
+    assert!(released["result"].get("resultType").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_modern_tool_error_without_a_result_type_is_released_as_complete() {
+    let released = released_tool_error(Era::Modern).await;
+    assert_eq!(released["result"]["resultType"], "complete");
+}
+
+async fn released_tool_error(era: Era) -> serde_json::Value {
     let mut world = World::new();
     let token = world.credential();
     let (harness, _gateway) = serve(&mut world, Some(600)).await;
     let mut envoy = harness.envoy().await;
-    let session = session_of(&mut envoy, &world, &token).await;
-
-    let (_response, tag) = admitted(&mut envoy, &world, &token, &session).await;
+    let call = tools_call(READ_TOOL, "inv-2026-001", 1);
+    let (headers, call) = match era {
+        Era::Legacy => {
+            let session = session_of(&mut envoy, &world, &token).await;
+            (request_headers_of(&token, &session), call)
+        }
+        Era::Modern => {
+            let mut headers = modern_headers(&token, "tools/call");
+            headers.push(("mcp-name".to_owned(), READ_TOOL.to_owned()));
+            let mut call = json_of(&call);
+            call.get_mut("params")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert(
+                    "_meta".into(),
+                    serde_json::json!({
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }),
+                );
+            (headers, serde_json::to_vec(&call).unwrap())
+        }
+    };
+    let (_, tag) = admitted_with_headers(&mut envoy, &world, &headers).await;
     let mut stream = envoy.process().await;
     stream.send(&request_headers(&tag, "/mcp")).await;
     continued_request_headers(stream.next().await.expect("a headers response"));
-    stream
-        .send(&request_body(&tools_call(READ_TOOL, "inv-2026-001", 1)))
-        .await;
+    stream.send(&request_body(&call)).await;
     let _forwarded = replaced(stream.next().await.expect("a body response"));
     stream.send(&response_headers("200")).await;
     continued_response_headers(stream.next().await.expect("a response headers response"));
     stream.send(&response_body(&backend_result(1, true))).await;
     let released = released_body(stream.next().await.expect("a response body response"));
     let released: serde_json::Value = serde_json::from_slice(&released).unwrap();
-    assert_eq!(released["result"]["isError"], true);
+    assert_eq!(released.get("id").unwrap(), 1);
+    assert_eq!(
+        released.pointer("/result/content/0/text").unwrap(),
+        "Invoice 2026-001"
+    );
+    assert_eq!(released.pointer("/result/isError").unwrap(), true);
     assert_eq!(stream.finish().await, 0);
 
     let sorted = world.replicas.sorted(&world.pki.roots);
     assert_eq!(sorted.outcomes.len(), 1);
-    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Rejected);
+    assert_eq!(
+        sorted.outcomes.first().unwrap().statement().outcome,
+        Outcome::Rejected
+    );
     harness.stop().await;
+    released
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -692,15 +870,7 @@ async fn answered(
     headers: &[(String, String)],
     body: &[u8],
 ) -> (i32, Vec<u8>) {
-    let check = envoy
-        .check(&check_request(
-            Some(world.agent_certificate.clone()),
-            Some(ROUTE),
-            &as_refs(headers),
-        ))
-        .await;
-    assert_eq!(check.status, 0);
-    let tag = tag_of(&check.message.expect("a CheckResponse"));
+    let (_, tag) = admitted_with_headers(envoy, world, headers).await;
     let mut stream = envoy.process().await;
     stream.send(&request_headers(&tag, "/mcp")).await;
     continued_request_headers(stream.next().await.expect("a headers response"));

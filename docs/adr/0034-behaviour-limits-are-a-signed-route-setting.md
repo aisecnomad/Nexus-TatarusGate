@@ -34,11 +34,14 @@ server offered no other setting.
    empty `behaviour` object is refused. The window stays 10 seconds and the
    200 call budget of a tree is not a setting.
 4. **An operator's profile stays the ceiling.** An embedded Engine given
-   `with_behaviour_profile` applies a route's values only where they are lower.
+   `with_behaviour_profile` enforces both the operator's limits and the signed
+   limits. If the operator uses a different frequency window, the signed count
+   still applies over ten seconds. Each attempt enters the history once. When
+   both windows are full, the longer window determines `Retry-After`.
 5. **History is shared.** The thresholds are chosen per call and counted per
-   tree, so changing route never resets a count. The monitor keeps enough
-   window timestamps for the highest limit a route may sign, so a refusal
-   under a lower limit does not shorten what a higher one counts.
+   tree, so changing route never resets a count. The monitor retains timestamps
+   for the longest window and the highest count either profile can require,
+   including attempts on routes without a signed frequency limit.
 
 ## Enforcement stays inline
 
