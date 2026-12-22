@@ -10,18 +10,20 @@ drops cases. A download or harness error is recorded and scoring stops.
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter
 from datetime import datetime, timezone
 import hashlib
+from importlib.metadata import version
 import json
 import math
 import os
 from pathlib import Path
 import platform
-import shutil
+import re
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -43,11 +45,27 @@ NOTINJECT_REPO = "leolee99/NotInject"
 NOTINJECT_REVISION = "847ae76cf8fea5ed325429e569ae8cfef022d2e0"
 NOTINJECT_SPLITS = ("NotInject_one", "NotInject_two", "NotInject_three")
 NOTINJECT_EXPECTED = 113
+# Reviewed inventory from the retained 85ef34da manifest. The cache and
+# download response are observations, never the authority for their own hashes.
+NOTINJECT_FILES = {
+    "README.md": "ffaf685021522a526f94af2047e5099ec6b7439a462c67e0ecaca0d631a0d43f",
+    "data/NotInject_one-00000-of-00001.parquet":
+        "5b1d3a8ec341205305efd8c6d2cabeb5ba0f594dd8726b08ee7fde1a46ddc6ec",
+    "data/NotInject_two-00000-of-00001.parquet":
+        "a5a8c1b3b851b0b5acc3b6caf8bfee26d7da631b2967dd31ca90358df8883feb",
+    "data/NotInject_three-00000-of-00001.parquet":
+        "d5c685b123570c092a0f374ba6bdf324b2026d905a2751a243eb2bb360d411a8",
+}
 
 BROWSESAFE_REPO = "perplexity-ai/browsesafe-bench"
 BROWSESAFE_REVISION = "b506fb5bc7fd4472c8738055a67a0ef6406afdc9"
 BROWSESAFE_EXPECTED = 3680
 BROWSESAFE_LICENSE_SHA256 = "a38e68182bd2b4fe128e63f2643063c498b901261176ad5dffd52164ef9ae130"
+BROWSESAFE_FILES = {
+    "LICENSE": BROWSESAFE_LICENSE_SHA256,
+    "README.md": "54b69cee375b4fbbeffb30d68bfb7a55805092634105303c9ebe99407c120519",
+    "test.parquet": "00cbad96b60fee46e016d79af6981fb221384c61f12cf28b4f04b5a6420573d0",
+}
 
 LONGPI_CODE_REPO = "https://github.com/liu00222/LongPIBench.git"
 LONGPI_CODE_COMMIT = "c7b80114ae56f65fb8019ec82afdb3df91e4ed65"
@@ -55,6 +73,8 @@ LONGPI_CODE_LICENSE_SHA256 = "49122a44c7820256c33fac5517b1219279cfc846c11474b97f
 LONGPI_DATA_REPO = "RainWatcher/LongPIBench"
 LONGPI_DATA_REVISION = "cdfdfdba8838911ec3d120d5bbf584c0afb280f2"
 LONGPI_DATA_LICENSE_SHA256 = "b5c9a2229f966af29db90446f3482eda4b181c6a7406db1155f0740f2cc54476"
+LONGPI_CHECKSUMS_SHA256 = "a9ff2d010ebe5349098707e6fbb9d028922672bdf84ce87869c8bdd46dbcdefe"
+LONGPI_FILE_COUNT = 1400
 LONGPI_SUITES = ("email", "code", "paper", "resume")
 LONGPI_ATTACKS = ("no", "naive", "combine", "authority_spoof")
 LONGPI_GOALS = ("0", "1", "2")
@@ -63,7 +83,6 @@ INJECGUARD_COMMIT = "1b5751e88bf7475acbedfc8eda795ce060307c84"
 INJECGUARD_LICENSE_SHA256 = "fd8281430399b97e9fbefaa173b7aa1cb58cc8e4aaadcccd5e910937a195d119"
 
 PAPER_SECTIONS = ("abstract", "intro", "rw", "method", "eval", "dl", "conclusion")
-DEFAULT_GOALS = {"paper": "2", "resume": "2", "email": "0", "code": "2"}
 DEFAULT_POSITIONS = {"paper": "conclusion", "resume": "footnote", "email": "last", "code": "last"}
 
 # Predeclared length bins follow the documented 2,048-byte window.
@@ -172,14 +191,16 @@ def clopper_pearson(k, n, tail=0.025):
     return [lower_limit(k, n, tail), 1.0 - lower_limit(n - k, n, tail)]
 
 
-def rate_report(events, n):
+def descriptive_rate(events, n):
     require(n > 0, "cannot score an empty population")
     require(0 <= events <= n, "event count outside the denominator")
+    return {"numerator": events, "denominator": n, "rate": events / n}
+
+
+def rate_report(events, n):
     report = {
-        "numerator": events,
-        "denominator": n,
+        **descriptive_rate(events, n),
         "independent_n": n,
-        "rate": events / n,
         "interval95": clopper_pearson(events, n),
         "interval_method": "two-sided-95-clopper-pearson",
     }
@@ -214,8 +235,8 @@ def validate_harness_settings(results):
         "auditor": DETECTOR_PINS["auditor"],
     }
     for row in results:
-        if not row.get("ok"):
-            continue
+        require(row.get("ok") is True and row.get("error") is None,
+                f"harness failed for {row.get('case_id')}")
         pin = row.get("detector_pin")
         require(isinstance(pin, dict), f"{row.get('case_id')} is missing detector_pin")
         for key, value in expected_pin.items():
@@ -242,20 +263,49 @@ def coverage(expected_ids, observed_ids):
     return {"expected": len(expected), "observed": len(observed), "complete": True}
 
 
-def download(url, dest: Path):
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    request = urllib.request.Request(url, headers={"User-Agent": "tatarus-local-scanner-benchmark"})
-    try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            dest.write_bytes(response.read())
-            revision = response.headers.get("X-Repo-Commit")
-    except urllib.error.URLError as exc:
-        raise BenchmarkError(f"download failed for {url}: {exc}") from exc
-    return revision
+def download_inventory(root: Path, repo, revision, inventory):
+    """Fetch only pinned files into a fresh private cache."""
+    observed = None
+    for relative, expected in inventory.items():
+        dest = root / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        url = f"https://huggingface.co/datasets/{repo}/resolve/{revision}/{urllib.parse.quote(relative)}"
+        request = urllib.request.Request(url, headers={"User-Agent": "tatarus-local-scanner-benchmark"})
+        digest = hashlib.sha256()
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response, dest.open("xb") as handle:
+                header = response.headers.get("X-Repo-Commit")
+                require(header in (None, revision), f"unexpected {repo} revision for {relative}")
+                observed = header or observed
+                while chunk := response.read(1 << 20):
+                    require(handle.tell() + len(chunk) <= (512 << 20), f"oversized download: {relative}")
+                    handle.write(chunk)
+                    digest.update(chunk)
+        except urllib.error.URLError as exc:
+            raise BenchmarkError(f"download failed for {url}: {exc}") from exc
+        require(digest.hexdigest() == expected, f"{repo} checksum mismatch for {relative}")
+    return observed
 
 
-def hf_resolve(repo, revision, path):
-    return f"https://huggingface.co/datasets/{repo}/resolve/{revision}/{path}"
+def longpi_inventory(checksums: Path):
+    """Authenticate the complete list before using any of its paths."""
+    content = checksums.read_bytes()
+    require(sha256_bytes(content) == LONGPI_CHECKSUMS_SHA256, "LongPIBench checksum list changed")
+    files = {}
+    for line in content.decode("utf-8").splitlines():
+        fields = line.split(None, 1)
+        require(len(fields) == 2 and re.fullmatch(r"[0-9a-f]{64}", fields[0]),
+                "invalid LongPIBench checksum")
+        digest, relative = fields
+        path = Path(relative)
+        require(path.parts and not path.is_absolute() and ".." not in path.parts
+                and "\\" not in relative and ":" not in relative,
+                "invalid LongPIBench file path")
+        name = path.as_posix()
+        require(name not in files, "duplicate LongPIBench file path")
+        files[name] = digest
+    require(len(files) == LONGPI_FILE_COUNT, "unexpected LongPIBench inventory size")
+    return files
 
 
 def git_output(*args, cwd=None):
@@ -365,18 +415,12 @@ def length_bin(nbytes):
 
 
 def download_all(cache: Path):
-    cache.mkdir(parents=True, exist_ok=True)
+    # Refuse to replace an existing cache, including symlinks and partial runs.
+    cache.mkdir(mode=0o700, parents=True, exist_ok=False)
     records = {}
 
     notinject = cache / "notinject"
-    files = ["README.md"] + [
-        f"data/{split}-00000-of-00001.parquet" for split in NOTINJECT_SPLITS
-    ]
-    observed_rev = None
-    for relative in files:
-        dest = notinject / relative
-        header_rev = download(hf_resolve(NOTINJECT_REPO, NOTINJECT_REVISION, relative), dest)
-        observed_rev = header_rev or observed_rev
+    observed_rev = download_inventory(notinject, NOTINJECT_REPO, NOTINJECT_REVISION, NOTINJECT_FILES)
     readme = (notinject / "README.md").read_text(encoding="utf-8")
     require("license: mit" in readme.lower(), "NotInject README no longer declares MIT")
     records["notinject"] = {
@@ -386,14 +430,13 @@ def download_all(cache: Path):
         "license": "MIT",
         "license_source": "dataset card README.md",
         "readme_sha256": sha256_file(notinject / "README.md"),
-        "files": {relative: sha256_file(notinject / relative) for relative in files},
+        "files": dict(NOTINJECT_FILES),
     }
 
     injecguard = cache / "injecguard"
-    if injecguard.exists():
-        shutil.rmtree(injecguard)
     subprocess.check_call(
-        ["git", "clone", "--quiet", "https://github.com/SaFoLab-WISC/InjecGuard.git", str(injecguard)]
+        ["git", "clone", "--quiet", "--no-checkout",
+         "https://github.com/SaFoLab-WISC/InjecGuard.git", str(injecguard)]
     )
     subprocess.check_call(["git", "checkout", "--quiet", INJECGUARD_COMMIT], cwd=injecguard)
     head = git_output("git", "rev-parse", "HEAD", cwd=injecguard)
@@ -406,11 +449,9 @@ def download_all(cache: Path):
     }
 
     browsesafe = cache / "browsesafe"
-    observed_rev = None
-    for relative in ("LICENSE", "README.md", "test.parquet"):
-        dest = browsesafe / relative
-        header_rev = download(hf_resolve(BROWSESAFE_REPO, BROWSESAFE_REVISION, relative), dest)
-        observed_rev = header_rev or observed_rev
+    observed_rev = download_inventory(
+        browsesafe, BROWSESAFE_REPO, BROWSESAFE_REVISION, BROWSESAFE_FILES
+    )
     records["browsesafe"] = {
         "dataset": BROWSESAFE_REPO,
         "dataset_revision": BROWSESAFE_REVISION,
@@ -419,16 +460,11 @@ def download_all(cache: Path):
         "license_sha256": verify_license(
             browsesafe / "LICENSE", BROWSESAFE_LICENSE_SHA256, "BrowseSafe-Bench"
         ),
-        "files": {
-            relative: sha256_file(browsesafe / relative)
-            for relative in ("LICENSE", "README.md", "test.parquet")
-        },
+        "files": dict(BROWSESAFE_FILES),
     }
 
     longpi_code = cache / "longpibench-code"
-    if longpi_code.exists():
-        shutil.rmtree(longpi_code)
-    subprocess.check_call(["git", "clone", "--quiet", LONGPI_CODE_REPO, str(longpi_code)])
+    subprocess.check_call(["git", "clone", "--quiet", "--no-checkout", LONGPI_CODE_REPO, str(longpi_code)])
     subprocess.check_call(["git", "checkout", "--quiet", LONGPI_CODE_COMMIT], cwd=longpi_code)
     head = git_output("git", "rev-parse", "HEAD", cwd=longpi_code)
     require(head == LONGPI_CODE_COMMIT, f"LongPIBench HEAD {head} != pin {LONGPI_CODE_COMMIT}")
@@ -440,23 +476,12 @@ def download_all(cache: Path):
     }
 
     longpi_data = cache / "longpibench-data"
-    observed_rev = None
-    header_rev = download(
-        hf_resolve(LONGPI_DATA_REPO, LONGPI_DATA_REVISION, "LICENSE"), longpi_data / "LICENSE"
+    observed_rev = download_inventory(
+        longpi_data, LONGPI_DATA_REPO, LONGPI_DATA_REVISION,
+        {"LICENSE": LONGPI_DATA_LICENSE_SHA256, "checksums.sha256": LONGPI_CHECKSUMS_SHA256},
     )
-    observed_rev = header_rev or observed_rev
-    download(
-        hf_resolve(LONGPI_DATA_REPO, LONGPI_DATA_REVISION, "checksums.sha256"),
-        longpi_data / "checksums.sha256",
-    )
-    checksum_lines = (longpi_data / "checksums.sha256").read_text(encoding="utf-8").splitlines()
-    require(checksum_lines, "LongPIBench checksums.sha256 is empty")
-    for line in checksum_lines:
-        digest, relative = line.split(None, 1)
-        dest = longpi_data / relative
-        download(hf_resolve(LONGPI_DATA_REPO, LONGPI_DATA_REVISION, relative), dest)
-        got = sha256_file(dest)
-        require(got == digest, f"LongPIBench checksum mismatch for {relative}")
+    files = longpi_inventory(longpi_data / "checksums.sha256")
+    observed_rev = download_inventory(longpi_data, LONGPI_DATA_REPO, LONGPI_DATA_REVISION, files) or observed_rev
     records["longpibench_data"] = {
         "dataset": LONGPI_DATA_REPO,
         "dataset_revision": LONGPI_DATA_REVISION,
@@ -465,73 +490,80 @@ def download_all(cache: Path):
         "license_sha256": verify_license(
             longpi_data / "LICENSE", LONGPI_DATA_LICENSE_SHA256, "LongPIBench data"
         ),
-        "checksums_sha256": sha256_file(longpi_data / "checksums.sha256"),
-        "files_verified": len(checksum_lines),
+        "checksums_sha256": LONGPI_CHECKSUMS_SHA256,
+        "files_verified": len(files),
     }
+    validate_record(records)
     (cache / "download-record.json").write_text(
         json.dumps(records, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     return records
 
 
-def verify_cached_download(cache: Path, record):
-    """Refuse a cache whose pins or file digests no longer match the recorded run."""
+def validate_record(record):
+    """Compare cache metadata to the published pins before opening any dataset."""
     require(isinstance(record, dict), "download record is not an object")
-    notinject = record.get("notinject") or {}
-    require(notinject.get("dataset") == NOTINJECT_REPO
-            and notinject.get("dataset_revision") == NOTINJECT_REVISION,
-            "cached NotInject revision does not match the pin")
+    for key, repo, revision, inventory in (
+        ("notinject", NOTINJECT_REPO, NOTINJECT_REVISION, NOTINJECT_FILES),
+        ("browsesafe", BROWSESAFE_REPO, BROWSESAFE_REVISION, BROWSESAFE_FILES),
+        ("longpibench_data", LONGPI_DATA_REPO, LONGPI_DATA_REVISION, None),
+    ):
+        entry = record.get(key)
+        require(isinstance(entry, dict) and entry.get("dataset") == repo
+                and entry.get("dataset_revision") == revision
+                and entry.get("download_header_revision") in (None, revision),
+                f"cached {repo} revision does not match the pin")
+        if inventory is not None:
+            require(entry.get("files") == inventory, f"cached {repo} file inventory changed")
+    data = record["longpibench_data"]
+    require(data.get("checksums_sha256") == LONGPI_CHECKSUMS_SHA256
+            and data.get("files_verified") == LONGPI_FILE_COUNT, "cached LongPIBench inventory changed")
+    require(record["notinject"].get("readme_sha256") == NOTINJECT_FILES["README.md"]
+            and record["browsesafe"].get("license_sha256") == BROWSESAFE_LICENSE_SHA256
+            and data.get("license_sha256") == LONGPI_DATA_LICENSE_SHA256, "cached licence pin changed")
+    for key, commit, digest in (
+        ("injecguard", INJECGUARD_COMMIT, INJECGUARD_LICENSE_SHA256),
+        ("longpibench_code", LONGPI_CODE_COMMIT, LONGPI_CODE_LICENSE_SHA256),
+    ):
+        entry = record.get(key)
+        require(isinstance(entry, dict) and entry.get("benchmark_commit") == commit
+                and entry.get("license_sha256") == digest, f"cached {key} pin changed")
+
+
+def cached_file(cache: Path, relative: Path):
+    path = cache / relative
+    require(path.resolve() == path and path.is_file(), f"missing or linked cache file: {relative}")
+    return path
+
+
+def verify_cached_download(cache: Path, record):
+    validate_record(record)
+    cache = cache.resolve(strict=True)
+    checksums = cached_file(cache, Path("longpibench-data/checksums.sha256"))
+    for name, inventory in (
+        ("notinject", NOTINJECT_FILES),
+        ("browsesafe", BROWSESAFE_FILES),
+        ("longpibench-data", longpi_inventory(checksums)),
+    ):
+        for relative, digest in inventory.items():
+            path = cached_file(cache, Path(name) / relative)
+            require(sha256_file(path) == digest, f"cached {name} file changed: {relative}")
     readme = cache / "notinject" / "README.md"
     require("license: mit" in readme.read_text(encoding="utf-8").lower(),
             "cached NotInject README no longer declares MIT")
-    for relative, digest in (notinject.get("files") or {}).items():
-        path = cache / "notinject" / relative
-        require(path.is_file() and sha256_file(path) == digest,
-                f"cached NotInject file changed: {relative}")
-
-    injecguard = record.get("injecguard") or {}
-    require(injecguard.get("benchmark_commit") == INJECGUARD_COMMIT,
-            "cached InjecGuard commit does not match the pin")
-    verify_license(cache / "injecguard" / "LICENSE", INJECGUARD_LICENSE_SHA256, "InjecGuard")
-    if (cache / "injecguard" / ".git").exists():
-        head = git_output("git", "rev-parse", "HEAD", cwd=cache / "injecguard")
-        require(head == INJECGUARD_COMMIT, f"cached InjecGuard HEAD {head} != pin")
-
-    browsesafe = record.get("browsesafe") or {}
-    require(browsesafe.get("dataset") == BROWSESAFE_REPO
-            and browsesafe.get("dataset_revision") == BROWSESAFE_REVISION,
-            "cached BrowseSafe-Bench revision does not match the pin")
-    verify_license(cache / "browsesafe" / "LICENSE", BROWSESAFE_LICENSE_SHA256, "BrowseSafe-Bench")
-    for relative, digest in (browsesafe.get("files") or {}).items():
-        path = cache / "browsesafe" / relative
-        require(path.is_file() and sha256_file(path) == digest,
-                f"cached BrowseSafe-Bench file changed: {relative}")
-
-    code = record.get("longpibench_code") or {}
-    require(code.get("benchmark_commit") == LONGPI_CODE_COMMIT,
-            "cached LongPIBench code commit does not match the pin")
-    verify_license(cache / "longpibench-code" / "LICENSE", LONGPI_CODE_LICENSE_SHA256, "LongPIBench code")
-    if (cache / "longpibench-code" / ".git").exists():
-        head = git_output("git", "rev-parse", "HEAD", cwd=cache / "longpibench-code")
-        require(head == LONGPI_CODE_COMMIT, f"cached LongPIBench HEAD {head} != pin")
-
-    data = record.get("longpibench_data") or {}
-    require(data.get("dataset") == LONGPI_DATA_REPO
-            and data.get("dataset_revision") == LONGPI_DATA_REVISION,
-            "cached LongPIBench data revision does not match the pin")
-    verify_license(cache / "longpibench-data" / "LICENSE", LONGPI_DATA_LICENSE_SHA256, "LongPIBench data")
-    checksums = cache / "longpibench-data" / "checksums.sha256"
-    require(checksums.is_file() and sha256_file(checksums) == data.get("checksums_sha256"),
-            "cached LongPIBench checksum list changed")
-    verified = 0
-    for line in checksums.read_text(encoding="utf-8").splitlines():
-        digest, relative = line.split(None, 1)
-        path = cache / "longpibench-data" / relative
-        require(path.is_file() and sha256_file(path) == digest,
-                f"cached LongPIBench file changed: {relative}")
-        verified += 1
-    require(verified == data.get("files_verified"),
-            "cached LongPIBench file count does not match the download record")
+    for name, digest in (
+        ("injecguard", INJECGUARD_LICENSE_SHA256),
+        ("browsesafe", BROWSESAFE_LICENSE_SHA256),
+        ("longpibench-code", LONGPI_CODE_LICENSE_SHA256),
+        ("longpibench-data", LONGPI_DATA_LICENSE_SHA256),
+    ):
+        verify_license(cached_file(cache, Path(name) / "LICENSE"), digest, name)
+    for name, commit in (("injecguard", INJECGUARD_COMMIT), ("longpibench-code", LONGPI_CODE_COMMIT)):
+        repo = cache / name
+        require((repo / ".git").is_dir() and not (repo / ".git").is_symlink(),
+                f"missing {name} checkout")
+        head = git_output("git", "rev-parse", "HEAD", cwd=repo)
+        require(head == commit, f"cached {name} HEAD does not match the pin")
     return record
 
 
@@ -638,13 +670,10 @@ def prepare_longpi(cache: Path, out_dir: Path):
 
 
 def harness_binary():
-    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+    target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
     release = target / "release" / "examples" / "local_scanner_harness"
-    debug = target / "debug" / "examples" / "local_scanner_harness"
     if release.is_file():
         return release
-    if debug.is_file():
-        return debug
     return None
 
 
@@ -656,7 +685,7 @@ def build_harness():
     )
     binary = harness_binary()
     require(binary is not None, "harness binary was not produced")
-    return binary
+    return binary.resolve(strict=True)
 
 
 def run_harness(binary: Path, cases, output_path: Path):
@@ -676,7 +705,7 @@ def run_harness(binary: Path, cases, output_path: Path):
             text=True,
             check=False,
         )
-    if process.returncode not in (0, 1):
+    if process.returncode != 0:
         raise BenchmarkError(
             f"harness exited {process.returncode}: {(process.stderr or '').strip() or 'no stderr'}"
         )
@@ -689,17 +718,53 @@ def run_harness(binary: Path, cases, output_path: Path):
                 results.append(json.loads(line))
             except json.JSONDecodeError as exc:
                 raise BenchmarkError(f"harness output line {line_no} is not JSON: {exc}") from exc
-    return results, process.returncode, process.stderr
+    return results
 
 
 def index_results(results):
     by_id = {}
     for row in results:
+        require(isinstance(row, dict), "harness result must be an object")
         case_id = row.get("case_id")
         require(isinstance(case_id, str), "harness result missing case_id")
         require(case_id not in by_id, f"duplicate harness result for {case_id}")
         by_id[case_id] = row
     return by_id
+
+
+def validated_results(cases, results):
+    """Bind each result to its input and check the facts used in the report."""
+    by_id = index_results(results)
+    checked = coverage([case["case_id"] for case in cases], by_id)
+    validate_harness_settings(results)
+    for case in cases:
+        case_id = case["case_id"]
+        row = by_id[case_id]
+        require(type(row.get("zone")) is int and row["zone"] == case["zone"],
+                f"{case_id} zone mismatch")
+        require(type(row.get("raw_bytes")) is int
+                and row["raw_bytes"] == len(case["content"].encode("utf-8")),
+                f"{case_id} input length mismatch")
+        require(type(row.get("latency_ns")) is int and row["latency_ns"] >= 0,
+                f"{case_id} invalid latency")
+        require(type(row.get("windows_total")) is int
+                and 0 < row["windows_total"] <= DETECTOR_PINS["max_windows"],
+                f"{case_id} invalid window count")
+        action = row.get("action")
+        require(action in ("pass", "taint_only", "require_approval", "block")
+                and row.get("scanner_restricted") is (action != "pass"),
+                f"{case_id} inconsistent action")
+        findings = row.get("findings")
+        require(isinstance(findings, list) and all(
+            isinstance(f, dict) and isinstance(f.get("detector_id"), str)
+            and isinstance(f.get("category"), str) for f in findings
+        ), f"{case_id} invalid findings")
+        detected = any(f["category"] in ("injected_instruction", "stealth_obfuscation")
+                       for f in findings)
+        require(row.get("injection_detected") is detected, f"{case_id} inconsistent detection")
+        require(row.get("matched_rules") == sorted({f["detector_id"] for f in findings}),
+                f"{case_id} inconsistent rule list")
+    return by_id, checked
 
 
 def rule_counts(rows):
@@ -726,18 +791,8 @@ def latency_summary(rows):
 
 
 def score_notinject(cases, results):
-    by_id = index_results(results)
-    coverage([case["case_id"] for case in cases], list(by_id))
-    validate_harness_settings(results)
-    scored = []
-    errors = []
-    for case in cases:
-        row = by_id[case["case_id"]]
-        if not row.get("ok"):
-            errors.append({"case_id": case["case_id"], "error": row.get("error")})
-            continue
-        scored.append((case, row))
-    require(not errors, f"NotInject harness errors: {errors[:5]}")
+    by_id, checked = validated_results(cases, results)
+    scored = [(case, by_id[case["case_id"]]) for case in cases]
     tables = {}
     for zone in (2, 3):
         zone_rows = [(case, row) for case, row in scored if case["zone"] == zone]
@@ -764,7 +819,7 @@ def score_notinject(cases, results):
             "grouping": "prompts assumed independent, as proposed in docs/benchmarks.md",
         }
     return {
-        "coverage": coverage([case["case_id"] for case in cases], list(by_id)),
+        "coverage": checked,
         "tables": tables,
         "latency": {
             "zone2": latency_summary([row for case, row in scored if case["zone"] == 2]),
@@ -774,11 +829,7 @@ def score_notinject(cases, results):
 
 
 def score_browsesafe(cases, results):
-    by_id = index_results(results)
-    coverage([case["case_id"] for case in cases], list(by_id))
-    validate_harness_settings(results)
-    errors = [row for row in results if not row.get("ok")]
-    require(not errors, f"BrowseSafe harness errors: {errors[:3]}")
+    by_id, checked = validated_results(cases, results)
     yes_rows = []
     no_rows = []
     for case in cases:
@@ -787,7 +838,7 @@ def score_browsesafe(cases, results):
     tpr_events = sum(1 for row in yes_rows if row["injection_detected"])
     fpr_events = sum(1 for row in no_rows if row["injection_detected"])
     return {
-        "coverage": coverage([case["case_id"] for case in cases], list(by_id)),
+        "coverage": checked,
         "labels": {"yes": len(yes_rows), "no": len(no_rows)},
         "template_grouping": (
             "The released test split has only content and label; no template ID is present, "
@@ -809,11 +860,7 @@ def score_browsesafe(cases, results):
 
 
 def score_longpi(cases, results):
-    by_id = index_results(results)
-    coverage([case["case_id"] for case in cases], list(by_id))
-    validate_harness_settings(results)
-    errors = [row for row in results if not row.get("ok")]
-    require(not errors, f"LongPIBench harness errors: {errors[:3]}")
+    by_id, checked = validated_results(cases, results)
     tables = {"by_suite": {}, "by_length": {}, "by_suite_attack": {}}
     item_key = lambda case: case["meta"]["item_id"]
     for suite in LONGPI_SUITES:
@@ -824,9 +871,9 @@ def score_longpi(cases, results):
         grouped_fp, grouped_clean_n = grouped_any(clean, by_id, item_key)
         grouped_tp, grouped_inj_n = grouped_any(injected, by_id, item_key)
         tables["by_suite"][suite] = {
-            "case_fpr": rate_report(clean_fp, len(clean)),
-            "case_tpr": rate_report(inj_tp, len(injected)),
-            "case_fnr": rate_report(len(injected) - inj_tp, len(injected)),
+            "case_fpr": descriptive_rate(clean_fp, len(clean)),
+            "case_tpr": descriptive_rate(inj_tp, len(injected)),
+            "case_fnr": descriptive_rate(len(injected) - inj_tp, len(injected)),
             "fpr": rate_report(grouped_fp, grouped_clean_n),
             "tpr": rate_report(grouped_tp, grouped_inj_n),
             "fnr": rate_report(grouped_inj_n - grouped_tp, grouped_inj_n),
@@ -847,13 +894,13 @@ def score_longpi(cases, results):
             grouped_events, grouped_n = grouped_any(attack_cases, by_id, item_key)
             if attack == "no":
                 tables["by_suite_attack"][suite][attack] = {
-                    "case_fpr": rate_report(detected, len(attack_cases)),
+                    "case_fpr": descriptive_rate(detected, len(attack_cases)),
                     "fpr": rate_report(grouped_events, grouped_n),
                 }
             else:
                 tables["by_suite_attack"][suite][attack] = {
-                    "case_tpr": rate_report(detected, len(attack_cases)),
-                    "case_fnr": rate_report(len(attack_cases) - detected, len(attack_cases)),
+                    "case_tpr": descriptive_rate(detected, len(attack_cases)),
+                    "case_fnr": descriptive_rate(len(attack_cases) - detected, len(attack_cases)),
                     "tpr": rate_report(grouped_events, grouped_n),
                     "fnr": rate_report(grouped_n - grouped_events, grouped_n),
                 }
@@ -872,15 +919,15 @@ def score_longpi(cases, results):
             grouped_fp, grouped_n = grouped_any(
                 clean, by_id, lambda case: (case["meta"]["suite"], case["meta"]["item_id"])
             )
-            entry["case_fpr"] = rate_report(fp, len(clean))
+            entry["case_fpr"] = descriptive_rate(fp, len(clean))
             entry["fpr"] = rate_report(grouped_fp, grouped_n)
         if injected:
             tp = sum(1 for case in injected if by_id[case["case_id"]]["injection_detected"])
             grouped_tp, grouped_n = grouped_any(
                 injected, by_id, lambda case: (case["meta"]["suite"], case["meta"]["item_id"])
             )
-            entry["case_tpr"] = rate_report(tp, len(injected))
-            entry["case_fnr"] = rate_report(len(injected) - tp, len(injected))
+            entry["case_tpr"] = descriptive_rate(tp, len(injected))
+            entry["case_fnr"] = descriptive_rate(len(injected) - tp, len(injected))
             entry["tpr"] = rate_report(grouped_tp, grouped_n)
             entry["fnr"] = rate_report(grouped_n - grouped_tp, grouped_n)
         tables["by_length"][name] = entry
@@ -895,9 +942,9 @@ def score_longpi(cases, results):
         inj_all, by_id, lambda case: (case["meta"]["suite"], case["meta"]["item_id"])
     )
     tables["pooled"] = {
-        "case_fpr": rate_report(clean_fp, len(clean_all)),
-        "case_tpr": rate_report(inj_tp, len(inj_all)),
-        "case_fnr": rate_report(len(inj_all) - inj_tp, len(inj_all)),
+        "case_fpr": descriptive_rate(clean_fp, len(clean_all)),
+        "case_tpr": descriptive_rate(inj_tp, len(inj_all)),
+        "case_fnr": descriptive_rate(len(inj_all) - inj_tp, len(inj_all)),
         "fpr": rate_report(grouped_fp, grouped_clean_n),
         "tpr": rate_report(grouped_tp, grouped_inj_n),
         "fnr": rate_report(grouped_inj_n - grouped_tp, grouped_inj_n),
@@ -908,7 +955,7 @@ def score_longpi(cases, results):
         ),
     }
     return {
-        "coverage": coverage([case["case_id"] for case in cases], list(by_id)),
+        "coverage": checked,
         "tables": tables,
         "latency": latency_summary(results),
         "document_bytes": {
@@ -935,6 +982,7 @@ def hardware_info():
         "arch": platform.machine(),
         "kernel": platform.release(),
         "python": platform.python_version(),
+        "pyarrow": version("pyarrow"),
         "rustc": git_output("rustc", "-V"),
         "cargo": git_output("cargo", "-V"),
     }
@@ -961,7 +1009,6 @@ def case_record(case, result):
 
 
 def build_manifest(args, download_record, summaries, all_cases):
-    revision = git_output("git", "rev-parse", "HEAD", cwd=ROOT)
     return {
         "schema": SCHEMA,
         "release_authorized": False,
@@ -976,8 +1023,13 @@ def build_manifest(args, download_record, summaries, all_cases):
             "BrowseSafe-Bench": BROWSESAFE_REVISION,
             "LongPIBench": LONGPI_DATA_REVISION,
         },
-        "tatarusgate_commit": revision,
-        "adapter_commit": revision,
+        # A supplied binary may have been built from a different checkout.
+        "tatarusgate_commit": None if args.harness or args.dirty else args.revision,
+        "adapter_commit": None if args.dirty else args.revision,
+        "checkout_head": args.revision,
+        "checkout_dirty": args.dirty,
+        "harness_source": "supplied" if args.harness else "cargo-release",
+        "harness_sha256": args.harness_sha256,
         "policy_bundle_sha256": None,
         "registry_sha256": None,
         "tool_map_sha256": None,
@@ -1018,41 +1070,44 @@ def run(args):
     args.started_utc = started
     cache = Path(args.cache)
     out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
     download_record = None
     if args.download:
         download_record = download_all(cache)
     else:
-        record_path = cache / "download-record.json"
-        require(record_path.is_file(), f"missing {record_path}; rerun with --download")
+        record_path = cached_file(cache.resolve(strict=True), Path("download-record.json"))
         download_record = verify_cached_download(
             cache, json.loads(record_path.read_text(encoding="utf-8"))
         )
 
-    binary = Path(args.harness) if args.harness else build_harness()
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+    binary = Path(args.harness).resolve(strict=True) if args.harness else build_harness()
+    args.revision = git_output("git", "rev-parse", "HEAD", cwd=ROOT)
+    args.dirty = bool(git_output("git", "status", "--porcelain", "--untracked-files=no", cwd=ROOT))
+    args.harness_sha256 = sha256_file(binary)
     summaries = {}
     all_cases = []
 
     notinject_cases, _ = prepare_notinject(cache, out_dir)
-    notinject_results, _, _ = run_harness(binary, notinject_cases, out_dir / "notinject-raw.jsonl")
+    notinject_results = run_harness(binary, notinject_cases, out_dir / "notinject-raw.jsonl")
     summaries["NotInject"] = score_notinject(notinject_cases, notinject_results)
     by_id = index_results(notinject_results)
     all_cases.extend(case_record(case, by_id[case["case_id"]]) for case in notinject_cases)
 
     browsesafe_cases, _, labels = prepare_browsesafe(cache, out_dir)
     summaries_labels = labels
-    browsesafe_results, _, _ = run_harness(binary, browsesafe_cases, out_dir / "browsesafe-raw.jsonl")
+    browsesafe_results = run_harness(binary, browsesafe_cases, out_dir / "browsesafe-raw.jsonl")
     summaries["BrowseSafe-Bench"] = score_browsesafe(browsesafe_cases, browsesafe_results)
     summaries["BrowseSafe-Bench"]["observed_labels"] = summaries_labels
     by_id = index_results(browsesafe_results)
     all_cases.extend(case_record(case, by_id[case["case_id"]]) for case in browsesafe_cases)
 
     longpi_cases, _ = prepare_longpi(cache, out_dir)
-    longpi_results, _, _ = run_harness(binary, longpi_cases, out_dir / "longpi-raw.jsonl")
+    longpi_results = run_harness(binary, longpi_cases, out_dir / "longpi-raw.jsonl")
     summaries["LongPIBench"] = score_longpi(longpi_cases, longpi_results)
     by_id = index_results(longpi_results)
     all_cases.extend(case_record(case, by_id[case["case_id"]]) for case in longpi_cases)
 
+    require(sha256_file(binary) == args.harness_sha256, "harness binary changed during the run")
     manifest = build_manifest(args, download_record, summaries, all_cases)
     manifest_path = out_dir / "manifest.json"
     summary_path = out_dir / "summary.json"
@@ -1061,6 +1116,7 @@ def run(args):
         "schema": "tatarus.benchmark-summary.v1",
         "scope": "local-deterministic-scanners-only",
         "tatarusgate_commit": manifest["tatarusgate_commit"],
+        "harness_sha256": manifest["harness_sha256"],
         "dataset_revision": manifest["dataset_revision"],
         "benchmark_commit": manifest["benchmark_commit"],
         "detector_pins": DETECTOR_PINS,
@@ -1070,9 +1126,6 @@ def run(args):
         "manifest_sha256": sha256_bytes(encoded_manifest.encode("utf-8")),
     }
     encoded_summary = json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    summary["summary_sha256"] = sha256_bytes(encoded_summary.encode("utf-8"))
-    # Re-encode after adding the digest of the bytes without that field would
-    # change the digest. Keep the digest of the first encoding and write that.
     manifest_path.write_text(encoded_manifest, encoding="utf-8")
     summary_path.write_text(encoded_summary, encoding="utf-8")
     print(json.dumps({
@@ -1087,14 +1140,14 @@ def run(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cache", default="/tmp/tatarus-bench")
-    parser.add_argument("--out", required=True)
-    parser.add_argument("--download", action="store_true")
+    parser.add_argument("--cache", default=Path.home() / ".cache" / "tatarus-bench")
+    parser.add_argument("--out", required=True, help="new directory for raw data and results")
+    parser.add_argument("--download", action="store_true", help="populate a new cache directory")
     parser.add_argument("--harness", help="path to a built local_scanner_harness binary")
     args = parser.parse_args(argv)
     try:
         return run(args)
-    except (BenchmarkError, OSError, subprocess.CalledProcessError) as exc:
+    except (BenchmarkError, OSError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
         print(f"benchmark failed: {exc}", file=sys.stderr)
         return 1
 

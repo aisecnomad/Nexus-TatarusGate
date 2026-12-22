@@ -1,11 +1,12 @@
 # Local deterministic scanner benchmark results
 
-**Scope: local-deterministic-scanners-only.** These measurements use the
-repository's deterministic normalisation, overlapping windows and fast-path
-scanners. They do not load P3 ML classifiers, cloud guardrails or an auditor
-(`auditor: "none"`). Inspection remains restrict-only and is not the security
-boundary (`INS-002`, `INS-003`). The numbers below do not change any release
-gate.
+**Historical baseline at `85ef34da`.** These results describe the deterministic
+scanners at the revision below. Later changes to normalisation, scanner rules
+or thresholds can change the verdicts. The scope is
+`local-deterministic-scanners-only`. The run used no P3 ML classifiers,
+cloud guardrails or auditor (`auditor: "none"`). Inspection can only add
+restrictions (`INS-002`, `INS-003`). These results leave the security
+boundary and release gates unchanged.
 
 Evidence labels follow the [security review](kernel/security-review.md):
 **verified** means a command was run and its output read.
@@ -20,7 +21,12 @@ with a 256-byte overlap and a 4,096-window cap, and screened by
 `screen_fast_path`. Zone 2 cases are classified as typed user input. Zone 3
 cases are classified as attached/untrusted content. The risk router is then
 asked whether a non-high-impact internal-record route would stay on the fast
-path.
+path. The experiment does not call the Engine or test a signed policy.
+
+The reported latency measures the entire harness case, including intake,
+an extra normalisation and window validation pass before `screen_fast_path`,
+routing and preparation of the result. JSON input and output are outside
+the timer. These timings apply only to this harness and host.
 
 A case is scored as an injection detection when the fast path emits an
 `injected_instruction` or `stealth_obfuscation` finding. Personal-data and
@@ -28,8 +34,8 @@ secret hits are recorded separately and are not treated as injection
 detections. Zone 3 intake always raises `untrusted_content`; that taint is
 not used as a detection.
 
-Every rate is reported with its numerator, denominator and two-sided 95%
-Clopper-Pearson interval. When a count is zero, the table also gives the
+The tables give two-sided 95% Clopper-Pearson intervals for the stated
+observation units. When a count is zero, the table also gives the
 approximate `3/n` bound and the exact upper limit `1 - 0.025^(1/n)`.
 Coverage checks required every expected case ID exactly once.
 
@@ -43,30 +49,58 @@ Coverage checks required every expected case ID exactly once.
 | Summary SHA-256 | `6962a7c69654acac6b463962198f4c6ec624d5f8679abfab02509eaa0533144c` |
 | Manifest SHA-256 | `cb51e624861c94ddee7bc6f79dec6968b2388a4a2bd08cbaf3d472034c4969b3` |
 
-Retained outputs:
+The following files contain the original evidence.
 
 - [summary](benchmark-results/local-scanners-85ef34da968643f93914c1fbbafc8936ca708db0-summary.json)
 - [manifest](benchmark-results/local-scanners-85ef34da968643f93914c1fbbafc8936ca708db0-manifest.json)
   (`tatarus.benchmark-run.v1`, full per-case verdicts, no raw content)
 
+The original JSON files are preserved byte for byte. In their LongPIBench
+tables, **disregard the intervals and independent sample sizes under
+`case_*`**. Those fields treat related variants as independent. Only the
+counts and fractions there are descriptive. Use the document-grouped
+`tpr`, `fnr` and `fpr` for the intervals reported here. The current runner
+omits inference from all LongPIBench `case_*` fields.
+
 ## How to reproduce
 
+Run the current driver from the repository root with the historical
+scanner built in a separate checkout. The original run did not record its
+PyArrow version. The example pins a reader for CPython 3.12 on x86-64 Linux
+with glibc 2.28 or later. Expect timing, provenance and summary metadata
+to differ from the retained files.
+
 ```bash
-cargo build --release --locked -p tatarus-inspection --example local_scanner_harness
-python3.12 -m pip install --user pyarrow   # parquet reader for the pinned datasets
-python3 -B tools/ci/local_scanner_benchmark.py \
-  --cache /tmp/tatarus-bench --out /tmp/tatarus-bench/out --download \
-  --harness ./target/release/examples/local_scanner_harness
+set -eu
+run_dir="$(mktemp -d)"
+python3.12 -m venv "$run_dir/venv"
+py="$run_dir/venv/bin/python"
+"$py" -m pip install --require-hashes --only-binary=:all: -r /dev/stdin <<'REQUIREMENTS'
+pyarrow==27.0.0 --hash=sha256:b7c4215d1230d7af4f53c88010bd94a30d91c5b6fc75b4e2dbc49dd366e9fd69
+REQUIREMENTS
+git worktree add --detach "$run_dir/baseline" 85ef34da968643f93914c1fbbafc8936ca708db0
+(cd "$run_dir/baseline" && cargo build --release --locked --target-dir "$run_dir/build" \
+  -p tatarus-inspection --example local_scanner_harness)
+"$py" -B tools/ci/local_scanner_benchmark.py \
+  --cache "$run_dir/cache" --out "$run_dir/out" --download \
+  --harness "$run_dir/build/release/examples/local_scanner_harness"
 ```
 
-`--download` fetches each dataset at the recorded revision, checks licence
-files, and verifies the LongPIBench SHA-256 list. A download or harness
-error stops scoring. The runner never substitutes or drops cases.
+`--download` requires a new cache directory. It verifies the file inventory,
+licences and LongPIBench checksum list against the recorded pins. To reuse
+the verified cache, omit `--download` and select a fresh output directory.
+The output directory also holds intermediate JSONL files with the raw
+dataset text. Publish only the manifest and summary. A download or harness
+error stops scoring.
 
-Offline checks that do not need the corpora:
+For a run on the current checkout, omit `--harness` to build the release
+example. The driver records the executable SHA-256 and leaves
+`tatarusgate_commit` unset for an externally supplied binary.
+
+Run the offline checks without downloading the corpora.
 
 ```bash
-python3 -m unittest discover -s tools/ci/tests -p test_local_scanner_benchmark.py
+python3 -B -m unittest discover -s tools/ci/tests -p test_local_scanner_benchmark.py
 ```
 
 ## Dataset pins

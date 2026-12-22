@@ -20,7 +20,7 @@
 )]
 
 use std::env;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -30,9 +30,9 @@ use tatarus_core::{
 };
 use tatarus_inspection::{
     DEFAULT_MAX_WINDOWS, DEFAULT_OVERLAP_BYTES, DEFAULT_WINDOW_BYTES, DetectorPin, FastPathInput,
-    Finding, FindingCategory, InputMethod, InspectionAction, PastedContentPolicy,
-    RouteInspectionConfig, RouterMode, RoutingDecision, RoutingInput, WindowConfig,
-    classify_user_block, normalize_for_screening, route_inspection, screen_fast_path,
+    Finding, FindingCategory, InputMethod, InspectionAction, MAX_NORMALIZE_BYTES,
+    PastedContentPolicy, RouteInspectionConfig, RouterMode, RoutingDecision, RoutingInput,
+    WindowConfig, classify_user_block, normalize_for_screening, route_inspection, screen_fast_path,
     sliding_windows,
 };
 
@@ -331,6 +331,25 @@ fn usage() {
     );
 }
 
+// JSON can expand one input byte to six bytes (a Unicode escape). Leave
+// room for the case identifier and framing, and stop before allocating an
+// unbounded line, even if the sender never writes a newline.
+const MAX_RECORD_BYTES: usize = 6 * MAX_NORMALIZE_BYTES + 4096;
+
+fn read_case(reader: &mut impl BufRead, limit: usize) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    let size = reader
+        .take(limit.saturating_add(1) as u64)
+        .read_line(&mut line)?;
+    if size > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "case exceeds JSONL limit",
+        ));
+    }
+    Ok((size != 0).then_some(line))
+}
+
 fn main() {
     let mut args = env::args().skip(1);
     if let Some(arg) = args.next() {
@@ -373,9 +392,11 @@ fn main() {
     let mut stdout = io::stdout();
     let mut failed = false;
 
-    for (index, line) in stdin.lock().lines().enumerate() {
-        let line = match line {
-            Ok(line) => line,
+    let mut reader = stdin.lock();
+    for index in 0_usize.. {
+        let line = match read_case(&mut reader, MAX_RECORD_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
             Err(error) => {
                 eprintln!("stdin line {index}: {error}");
                 std::process::exit(1);
@@ -390,7 +411,7 @@ fn main() {
             Err(error) => error_output(
                 format!("unparsed-{index}"),
                 0,
-                format!("invalid case JSON: {error}"),
+                format!("invalid case JSON at column {}", error.column()),
                 0,
             ),
         };
@@ -412,5 +433,24 @@ fn main() {
     }
     if failed {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_each_record_before_parsing_and_handles_final_line() {
+        let mut input = &b"123\n4567"[..];
+        assert_eq!(read_case(&mut input, 4).unwrap().as_deref(), Some("123\n"));
+        assert_eq!(read_case(&mut input, 4).unwrap().as_deref(), Some("4567"));
+        assert_eq!(read_case(&mut input, 4).unwrap(), None);
+        let mut long = &b"123456789"[..];
+        assert_eq!(
+            read_case(&mut long, 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(long, b"6789");
     }
 }
