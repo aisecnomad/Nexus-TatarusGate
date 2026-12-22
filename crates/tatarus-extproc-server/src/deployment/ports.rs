@@ -534,7 +534,7 @@ impl RoutePorts {
                 arguments: prepared.verified_call.call().arguments(),
                 tool_effect: prepared.tool.effect(),
                 trace_id: &call.trace_id,
-                now,
+                clock: self.shared.clock(),
             })
         {
             if let Some(spool) = &receipt_spool {

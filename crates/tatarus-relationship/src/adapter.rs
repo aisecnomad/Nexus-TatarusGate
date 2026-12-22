@@ -322,7 +322,7 @@ impl RelationshipAdapter {
             ControlFlow::Break(outcome) => outcome,
             ControlFlow::Continue(question) => {
                 let answer = question.ask(store);
-                self.close(question, answer, now)
+                self.close(question, answer, now, now)
             }
         }
     }
@@ -396,11 +396,13 @@ impl RelationshipAdapter {
         })
     }
 
-    /// Turns the store's answer into the outcome, and keeps it for an outage.
+    /// Record a live answer at receipt. Check an outage fallback at lookup,
+    /// after any wait to reacquire the cache lock (DEP-129).
     pub(crate) fn close(
         &mut self,
         question: Question<'_>,
         answer: Answer,
+        answered_at: UnixMillis,
         now: UnixMillis,
     ) -> RelationshipOutcome {
         let Question {
@@ -439,7 +441,7 @@ impl RelationshipAdapter {
                     key,
                     reply.user_has_relationship,
                     reply.record_in_task_scope,
-                    now,
+                    answered_at,
                     asked_at,
                 );
                 decide_conjunction(

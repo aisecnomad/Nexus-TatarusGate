@@ -20,7 +20,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use tatarus_canon::{Object, Value};
 use tatarus_core::{
-    BackendName, Effect, Namespace, Reason, Refusal, RouteId, Stage, Subject, TraceId, UnixMillis,
+    BackendName, Clock, Effect, Namespace, Reason, Refusal, RouteId, Stage, Subject, TraceId,
 };
 use tatarus_registry::{Registry, RouteEntry};
 use tatarus_relationship::{
@@ -187,7 +187,7 @@ pub(crate) struct RelationshipCheckInput<'a> {
     pub(crate) arguments: &'a Object,
     pub(crate) tool_effect: Effect,
     pub(crate) trace_id: &'a TraceId,
-    pub(crate) now: UnixMillis,
+    pub(crate) clock: &'a dyn Clock,
 }
 
 impl RelationshipGate {
@@ -386,7 +386,7 @@ impl RelationshipGate {
         };
 
         let mut store = self.store.handle();
-        match self.adapter.evaluate(&query, &mut *store, input.now) {
+        match self.adapter.evaluate(&query, &mut *store, input.clock) {
             RelationshipOutcome::Allowed { .. } | RelationshipOutcome::Skipped { .. } => Ok(()),
             RelationshipOutcome::Denied { reason, .. } => {
                 Err(Refusal::new(reason, Stage::Authorize).with_trace(input.trace_id.clone()))

@@ -14,7 +14,7 @@
 use std::ops::ControlFlow;
 use std::sync::Mutex;
 
-use tatarus_core::{Reason, UnixMillis};
+use tatarus_core::{Clock, Reason};
 
 use crate::adapter::{
     DEFAULT_RETRY_AFTER_SECS, RelationshipAdapter, RelationshipOutage, RelationshipOutcome,
@@ -37,7 +37,9 @@ impl SharedRelationshipAdapter {
     }
 
     /// Checks one call as [`RelationshipAdapter::evaluate`] does, without
-    /// holding up the others while `store` answers.
+    /// holding up the others while `store` answers. The cache lifetime starts
+    /// when the reply arrives. A fallback must still be fresh when the
+    /// adapter reads it under the lock.
     ///
     /// After a panic left the cache in an unknown state, every check is an
     /// [`RelationshipOutcome::Outage`].
@@ -45,7 +47,7 @@ impl SharedRelationshipAdapter {
         &self,
         query: &RelationshipQuery<'_>,
         store: &mut dyn RelationshipStorePort,
-        now: UnixMillis,
+        clock: &dyn Clock,
     ) -> RelationshipOutcome {
         let question = match self.with(|adapter| adapter.open(query)) {
             Some(ControlFlow::Continue(question)) => question,
@@ -53,7 +55,8 @@ impl SharedRelationshipAdapter {
             None => return poisoned(),
         };
         let answer = question.ask(store);
-        self.with(|adapter| adapter.close(question, answer, now))
+        let answered_at = clock.now();
+        self.with(|adapter| adapter.close(question, answer, answered_at, clock.now()))
             .unwrap_or_else(poisoned)
     }
 
@@ -76,7 +79,7 @@ const fn poisoned() -> RelationshipOutcome {
 mod tests {
     use super::*;
     use crate::{InMemoryOpenFga, RecordRef, Relation, StoreId, TaskId};
-    use tatarus_core::{Effect, Namespace, Subject};
+    use tatarus_core::{Effect, ManualClock, Namespace, Subject, UnixMillis};
 
     #[test]
     fn a_poisoned_cache_refuses_a_call_the_store_would_allow() {
@@ -102,7 +105,7 @@ mod tests {
                     tool_effect: Effect::ReadOnly,
                 },
                 &mut store,
-                UnixMillis(1_800_000_000_000),
+                &ManualClock::new(UnixMillis(1_800_000_000_000)),
             )
         };
         assert!(matches!(check(), RelationshipOutcome::Allowed { .. }));

@@ -7,7 +7,7 @@
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
-use tatarus_core::{Effect, Namespace, Subject, UnixMillis};
+use tatarus_core::{Clock, Effect, ManualClock, Namespace, Subject, UnixMillis};
 use tatarus_relationship::{
     MAX_CACHE_TTL, RELATIONSHIP_DEADLINE, RecordRef, Relation, RelationshipAdapter,
     RelationshipOutcome, RelationshipQuery, RelationshipStorePort, SharedRelationshipAdapter,
@@ -86,6 +86,15 @@ fn check(
     record: &str,
     store: &mut dyn RelationshipStorePort,
 ) -> RelationshipOutcome {
+    check_with_clock(adapter, record, store, &ManualClock::new(T0))
+}
+
+fn check_with_clock(
+    adapter: &SharedRelationshipAdapter,
+    record: &str,
+    store: &mut dyn RelationshipStorePort,
+    clock: &dyn Clock,
+) -> RelationshipOutcome {
     adapter.evaluate(
         &RelationshipQuery {
             tenant: &Namespace::parse("finance").unwrap(),
@@ -99,7 +108,7 @@ fn check(
             tool_effect: Effect::ReadOnly,
         },
         store,
-        T0,
+        clock,
     )
 }
 
@@ -115,6 +124,41 @@ fn shared(max_entries: usize) -> Arc<SharedRelationshipAdapter> {
         MAX_CACHE_TTL,
         max_entries,
     )))
+}
+
+#[test]
+fn outage_fallback_must_still_be_fresh_after_the_store_wait() {
+    let adapter = shared(1);
+    let clock = Arc::new(ManualClock::new(T0));
+    let read = |store: &mut dyn RelationshipStorePort| {
+        check_with_clock(&adapter, "doc:1", store, clock.as_ref())
+    };
+    assert!(matches!(
+        read(&mut Always(YES)),
+        RelationshipOutcome::Allowed {
+            served_from_cache: false,
+            ..
+        }
+    ));
+
+    // A read at exactly five seconds can still use the cached answer.
+    clock.advance(MAX_CACHE_TTL);
+    assert!(matches!(
+        read(&mut Always(DOWN)),
+        RelationshipOutcome::Allowed {
+            served_from_cache: true,
+            ..
+        }
+    ));
+
+    // The next read starts at the same instant, but the entry expires
+    // while the store is unavailable. No real-time sleep is needed.
+    let waiting = Arc::clone(&clock);
+    let outcome = read(&mut Meanwhile {
+        event: Some(move || waiting.advance(Duration::from_millis(1))),
+        answer: DOWN,
+    });
+    assert!(matches!(outcome, RelationshipOutcome::Outage(_)));
 }
 
 #[test]
