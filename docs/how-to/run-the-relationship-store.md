@@ -207,11 +207,14 @@ encoded response size when deploying large models. The server's storage
 limit and the size of the JSON returned over HTTP can differ. The probe
 does not review model logic or permissions.
 
-A check blocks the calling thread until the answer or the deadline, and one
-adapter asks one question at a time
-([RS3](../kernel/known-limits.md#tatarus-relationship-openfga)). The adapter
-asks the store it was configured with, whatever store the query names: a
-service with more than one store holds one adapter for each
+A check blocks the calling thread until the answer or the deadline
+([RS3](../kernel/known-limits.md#tatarus-relationship-openfga)). Clones of an
+`OpenFgaStore` share its connections and have at most 32 checks in flight
+between them. Threads that share one Gate 5 adapter share it as
+`tatarus_relationship::SharedRelationshipAdapter`, each with its own clone of
+the store. Their calls then wait for OpenFGA side by side. The processing server
+does this. The adapter asks the store it was configured with, whatever store the
+query names: a service with more than one store holds one adapter for each
 ([RS5](../kernel/known-limits.md#tatarus-relationship-openfga)).
 
 ## What each failure does to a call

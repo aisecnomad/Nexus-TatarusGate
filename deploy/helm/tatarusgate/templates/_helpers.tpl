@@ -111,6 +111,9 @@ capabilities: {drop: ["ALL"]}
     "--wal-quorum" "2"
     "--wal-access-version" (printf "%d" (int $v.walAccess.version))
     "--wal-access-sha256" $v.walAccess.sha256 -}}
+{{- if $v.refreshWorkingCertificates -}}
+{{- $args = append $args "--refresh-working-certificates" -}}
+{{- end -}}
 {{- if ne $v.securityAdaptersConfig "" -}}
 {{- $args = concat $args (list "--security-adapters" (printf "%s/%s" $c $v.securityAdaptersConfig)) -}}
 {{- else -}}
@@ -119,7 +122,7 @@ capabilities: {drop: ["ALL"]}
 {{- range $n, $id := $v.identities.wal }}{{ $args = concat $args (list "--wal-replica" (printf "%s-wal-%d:8443=%s" $p $n $id)) }}{{ end -}}
 {{ toJson $args }}
 {{- else if eq .component "connector" -}}
-{{ toJson (list "serve"
+{{- $args := list "serve"
     "--listen" "0.0.0.0:8443"
     "--certificate-chain" (printf "%s/tls.crt" $i)
     "--private-key" (printf "%s/tls.key" $i)
@@ -135,7 +138,11 @@ capabilities: {drop: ["ALL"]}
     "--working-certificates" (printf "%s/working-certificates.json" $c)
     "--backend-socket" "/run/backend/private/records.sock"
     "--backend-credential" "/run/tatarus/private/credential"
-    "--backend-uid" "10013") }}
+    "--backend-uid" "10013" -}}
+{{- if $v.refreshWorkingCertificates -}}
+{{- $args = concat $args (list "--token-service-address" (printf "%s-tokend:8443" $p)) -}}
+{{- end -}}
+{{ toJson $args }}
 {{- else if eq .component "revocation" -}}
 {{ toJson (list "serve" "--dir" "/var/lib/tatarus/private/operator" "--journal" "/var/lib/tatarus/private/journal" "--cluster" $v.revocationCluster "--key" (printf "%s/entry.key" $i) "--freshness-key" (printf "%s/freshness.key" $i) "--network-config" (printf "%s/network.json" $c)) }}
 {{- else -}}

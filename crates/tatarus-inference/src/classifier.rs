@@ -10,7 +10,8 @@
 //!    not in the classifier's own [`WindowCache`] are sent to it, with the
 //!    [`DetectorPin`], under a short deadline (100 ms by default, the
 //!    specification's fast-path budget). Its answer must echo the pin and name
-//!    a verdict for exactly the windows sent. Each verdict goes through
+//!    a verdict for exactly the windows sent. Each verdict is restricted
+//!    by the pin's score thresholds before it goes through
 //!    [`apply_content_classifier_verdict`] and is combined with
 //!    [`InspectionAction::restrict`] and [`TaintFlags::join`], so the result is
 //!    never less restrictive than the deterministic one: a remote "clean" never
@@ -53,6 +54,10 @@ pub const CLASSIFY_PATH: &str = "/v1/classify";
 
 /// The default deadline of one remote classification: the fast-path budget.
 pub const DEFAULT_CLASSIFIER_DEADLINE: Duration = Duration::from_millis(100);
+
+/// An incomplete classification with a confirmed block. Fail the whole
+/// batch closed without inventing or caching verdicts for missing windows.
+pub const CLASSIFY_BLOCKED_INCOMPLETE: StatusCode = StatusCode::FAILED_DEPENDENCY;
 
 /// The most bytes read from a classifier's response.
 pub const MAX_CLASSIFY_RESPONSE_BYTES: usize = 64 * 1024;
@@ -446,6 +451,9 @@ impl ClassifierClient {
     ) -> ScreenOutcome {
         let fallback = handle_inline_timeout_or_shed();
         outcome.action = outcome.action.restrict(fallback.action);
+        if failure == ClassifierFailure::Rejected(CLASSIFY_BLOCKED_INCOMPLETE) {
+            outcome.action = InspectionAction::Block;
+        }
         outcome.taint_delta = outcome.taint_delta.join(fallback.taint_delta);
         outcome.remote = RemoteScreen::Unavailable(failure);
         tracing::warn!(
@@ -544,7 +552,7 @@ fn cached_verdict(
     score_bps: u16,
     span: (usize, usize),
 ) -> CachedWindowVerdict {
-    let effect = apply_content_classifier_verdict(verdict);
+    let effect = apply_content_classifier_verdict(verdict.restrict_by_score(pin, score_bps));
     let findings = if effect.action == InspectionAction::Pass {
         Vec::new()
     } else {
