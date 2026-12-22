@@ -1,6 +1,6 @@
 //! Calls the gateway decides at the same time. They wait for OPA and for the
-//! relationship store side by side (`OA2`, `RS3`), and a policy reload that
-//! overtakes one of them refuses it.
+//! relationship store side by side (`OA2`, `RS3`), and a reload of the policy or
+//! of the trust that overtakes one of them refuses it.
 //!
 //! Every call is in a delegation tree of its own: the behaviour detector
 //! refuses a tree's sixth call to one tool in a row, whatever its timing.
@@ -22,7 +22,9 @@ use common::envoy::{Harness, check_request, request_body, request_headers, tag_o
 use tatarus_advisor_opa::{DecisionPath, MAX_DEADLINE, OpaAdvisor, OpaConfig};
 use tatarus_core::{Namespace, RouteId, Subject};
 use tatarus_engine::DecisionEngine;
-use tatarus_extproc_server::deployment::{Deployment, RelationshipGate, RelationshipRouteRule};
+use tatarus_extproc_server::deployment::{
+    Deployment, RelationshipGate, RelationshipRouteRule, TrustState,
+};
 use tatarus_extproc_server::proto::{ProcessingResponse, Response as EnvoyResponse};
 use tatarus_net::PeerCredPolicy;
 use tatarus_relationship::{
@@ -280,7 +282,7 @@ async fn calls_ask_the_relationship_store_side_by_side() {
 async fn answered_in_time(
     harness: &Harness<Deployment<StubExchange>>,
     world: &mut World,
-    prepare: impl Fn(),
+    mut prepare: impl FnMut(),
 ) -> ProcessingResponse {
     for _ in 0..40 {
         prepare();
@@ -351,5 +353,65 @@ async fn a_policy_reload_while_opa_answers_refuses_the_call_it_overtook() {
     let next = answered_in_time(&harness, &mut world, || ()).await;
     assert!(matches!(next.response, Some(EnvoyResponse::RequestBody(_))));
     assert!(asked.load(Ordering::SeqCst) > before);
+    harness.stop().await;
+}
+
+/// The Registry and the trust roots are replaced while OPA answers. The Engine
+/// is the same, so it allows the call. The gateway must still not send what it
+/// prepared under trust that is no longer in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trust_reload_while_opa_answers_refuses_the_call_it_overtook() {
+    let mut world = World::new();
+    let dir = TempDir::new().unwrap();
+    let live: Arc<OnceLock<Arc<Deployment<StubExchange>>>> = Arc::new(OnceLock::new());
+    let next: Arc<Mutex<Option<TrustState>>> = Arc::default();
+    let (operator, reload) = (Arc::clone(&live), Arc::clone(&next));
+    let advisor = opa(dir.path().join("opa.sock"), move || {
+        // Replaced under this lock, so no late answer can replace the trust
+        // once the slot is cleared below.
+        let mut reload = reload.lock().unwrap();
+        if let Some(trust) = reload.take() {
+            operator.get().unwrap().replace_trust(trust).unwrap();
+        }
+    });
+    let gateway = Arc::new(deployment(&world).with_opa_advisor(advisor));
+    assert!(live.set(Arc::clone(&gateway)).is_ok());
+    let harness = serve(&mut world, Arc::clone(&gateway)).await;
+    let current = gateway.trust();
+    let mut file = world.registry_file(Some(600));
+    let mut newer = (0..40)
+        .map(|_| {
+            file.version = file.version.saturating_add(1);
+            TrustState {
+                registry: Arc::new(world.load_registry(&file)),
+                roots: current.roots.clone(),
+                working_certificates: current.working_certificates.clone(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+
+    let overtaken = answered_in_time(&harness, &mut world, || {
+        *next.lock().unwrap() = newer.next();
+    })
+    .await;
+
+    assert_eq!(
+        refusal(&overtaken),
+        (503, Some("1".to_owned()), "stale_bundle".to_owned())
+    );
+    assert!(world.replicas.sorted(&world.pki.roots).intents.is_empty());
+    assert!(world.exchange.asked.lock().unwrap().is_empty());
+    assert_eq!(
+        gateway.route_slots_taken(&RouteId::parse(ROUTE).unwrap()),
+        0
+    );
+
+    *next.lock().unwrap() = None;
+    let after = answered_in_time(&harness, &mut world, || ()).await;
+    assert!(matches!(
+        after.response,
+        Some(EnvoyResponse::RequestBody(_))
+    ));
     harness.stop().await;
 }

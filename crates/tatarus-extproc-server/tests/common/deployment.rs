@@ -730,7 +730,7 @@ impl World {
         self.load_registry(&self.registry_file(rate))
     }
 
-    fn load_registry(&self, file: &RegistryFile) -> Registry {
+    pub fn load_registry(&self, file: &RegistryFile) -> Registry {
         let bytes = self.signed_registry(file);
         let guard = VersionGuard::open(&self._dir.path().join("registry-versions.json")).unwrap();
         Registry::load(&bytes, &self.roots, &guard, self.now).unwrap()
