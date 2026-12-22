@@ -284,9 +284,8 @@ class CompositeChartTests(unittest.TestCase):
         self.assertTrue(permits(policies, self.pod("processor"), self.pod("wal"), 8443))
         self.assertFalse(permits(policies, self.pod("processor"), self.pod("gateway"), 8443))
 
-        # Revocation and WAL have zero lateral egress. The connector reaches tokend:8443
-        # alone, to fetch the signing certificates.
-        for isolated, allowed in (("connector", {"tokend"}), ("revocation", set()), ("wal", set())):
+        # Connector, revocation, and WAL have zero lateral egress by default.
+        for isolated in ("connector", "revocation", "wal"):
             for target, port in (
                 ("gateway", 8443),
                 ("processor", 9443),
@@ -295,10 +294,9 @@ class CompositeChartTests(unittest.TestCase):
                 ("revocation", 8443),
                 ("wal", 8443),
             ):
-                self.assertEqual(
+                self.assertFalse(
                     permits(policies, self.pod(isolated), self.pod(target), port),
-                    target in allowed,
-                    f"{isolated} to {target}:{port}",
+                    f"{isolated} must not reach {target}:{port}",
                 )
 
         # Every NetworkPolicy must govern both Ingress and Egress with zero wildcard podSelector ingress (Low #7).
@@ -468,10 +466,11 @@ class CompositeChartTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "wrong target container"):
             verify_services(services, changed, gateway, "r1a")
 
-    def test_certificate_refresh_opens_one_edge_and_leaves_none_when_it_is_off(self) -> None:
+    def test_certificate_refresh_is_opt_in_and_opens_only_dns_and_tokend(self) -> None:
+        self.assertEqual(self.documents, render({"refreshWorkingCertificates": False}))
         on, off = (
             {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
-            for docs in (self.documents, render({"refreshWorkingCertificates": False}))
+            for docs in (render({"refreshWorkingCertificates": True}), self.documents)
         )
         self.assertEqual(on.keys(), off.keys())
         self.assertEqual(
@@ -500,8 +499,7 @@ class CompositeChartTests(unittest.TestCase):
             self.assertEqual(with_refresh[at : at + len(added)], added)
             self.assertEqual(with_refresh[:at] + with_refresh[at + len(added) :], without)
 
-        # The pod that holds the backend credential has no way out unless it needs one,
-        # and then only to cluster DNS and the Token Service.
+        # The connector shares its Pod's egress rules with the backend and init containers.
         policy = ("NetworkPolicy", "r1a-connector-traffic")
         self.assertEqual(off[policy]["spec"]["egress"], [])
         self.assertEqual(
@@ -522,6 +520,16 @@ class CompositeChartTests(unittest.TestCase):
                 },
             ],
         )
+        tokend = ("NetworkPolicy", "r1a-tokend-traffic")
+        from_connector = {
+            "from": [{"podSelector": {"matchLabels": self.pod("connector")[2]}}],
+            "ports": [{"protocol": "TCP", "port": 8443}],
+        }
+        self.assertNotIn(from_connector, off[tokend]["spec"]["ingress"])
+        self.assertCountEqual(
+            on[tokend]["spec"]["ingress"],
+            [*off[tokend]["spec"]["ingress"], from_connector],
+        )
 
     def test_the_rehearsal_expects_what_the_rendered_policies_allow(self) -> None:
         """Run the live isolation check's expectations against the policies of its own values.
@@ -529,9 +537,9 @@ class CompositeChartTests(unittest.TestCase):
         Only the nightly rehearsal runs them against Calico. A change to one side alone fails here.
         """
         image = "registry.invalid/services@sha256:" + "1" * 64
-        policies = by_kind(
-            render(kind_read.values(image, kind_read.ENVOY, "2" * 64, "3" * 64)), "NetworkPolicy"
-        )
+        values = kind_read.values(image, kind_read.ENVOY, "2" * 64, "3" * 64)
+        self.assertIs(values["refreshWorkingCertificates"], True)
+        policies = by_kind(render(values), "NetworkPolicy")
         caller = kind_read.checker(image)["metadata"]
         sources = {
             caller["name"]: (
@@ -563,17 +571,14 @@ class CompositeChartTests(unittest.TestCase):
         )
 
     def test_staged_certificate_refresh_replaces_only_consumer_inputs(self):
-        staged = {"refreshWorkingCertificates": False}
         replacements = {"processor": "processor-config-v2", "connector": "connector-config-v2"}
-        before = render(staged)
-        workloads = by_kind(before, "Deployment") + by_kind(before, "StatefulSet")
-        docs = render({**staged, "configMaps": replacements})
+        docs = render({"configMaps": replacements})
         updated = {
             doc["metadata"]["name"]: doc["spec"]["template"]
             for doc in by_kind(docs, "Deployment") + by_kind(docs, "StatefulSet")
         }
-        self.assertCountEqual(updated, [doc["metadata"]["name"] for doc in workloads])
-        for doc in workloads:
+        self.assertCountEqual(updated, [doc["metadata"]["name"] for doc in self.workloads])
+        for doc in self.workloads:
             name = doc["metadata"]["name"]
             role = name.removeprefix("r1a-")
             expected = copy.deepcopy(doc["spec"]["template"])

@@ -191,6 +191,12 @@ single-process annotation pilot on an isolated engineering host with
 disposable identities. Combining those identities in this deployment
 would break its key separation and would not test independent custody.
 
+By default the processor and connector use staged signing certificates
+and the chart grants the connector Pod no egress. To enable automatic
+refresh, set `refreshWorkingCertificates: true` in your values file. This
+allows the entire connector Pod, including the backend and init containers,
+to reach the Token Service on TCP 8443 and cluster DNS on TCP/UDP 53.
+
 Set `CHART` to the packaged chart, `VALUES` to a reviewed values file and
 `NAMESPACE` to the prepared release namespace. On **new, empty volumes**
 only, choose a short initialization window and render both states for
@@ -215,12 +221,11 @@ to work around a missing journal. Plan for replacement Pod UIDs and
 coordinate new SVIDs before rolling out the steady-state manifest.
 
 Check the installed resources and image digests against the retained
-manifest. The processor and the connector fetch the Token Service's current
-signing certificates over mTLS before they listen, and follow its key
-rotations. If you turn that off to leave the connector without egress,
+manifest. With the default `refreshWorkingCertificates: false`,
 [restage both inputs](../../deploy/helm/tatarusgate/README.md#refresh-working-certificates)
-after every rotation, at least every six hours, without restarting the Token
-Service. The global `inputRevision` changes all eight workload templates.
+after each six-hour rotation and every Token Service restart. Keep the
+Token Service running while restaging the files.
+The global `inputRevision` changes all eight workload templates.
 Preserve volumes and identity continuity.
 For a Pod-bound writer, drain and complete a reviewed
 handover before replacing the Pod. A retained volume alone cannot assign
@@ -232,11 +237,16 @@ a journal to a new writer.
    the CNI that actually enforces NetworkPolicy. Admission must prevent
    workloads from obtaining host networking, privileged execution or host
    mounts. A policy object alone does not prove packet isolation.
-2. Start the WAL replicas and revocation authority, then tokend and the
-   connector/backend, then the processor and stock Envoy. Require current
-   verified revocation state and WAL quorum. A TCP listener proves only
-   that the process is listening; it does not prove signed-input, policy,
-   revocation or backend readiness.
+2. Start the WAL replicas and revocation authority, then tokend. Call
+   `GET /v1/token/keys` over authenticated mTLS on the running Token Service.
+   Stage the response's nonempty `certificates` array as `working-certificates.json`
+   in the processor and connector ConfigMaps as in the
+   [commissioning sequence](../../deploy/rehearsal/commission/README.md).
+   The processor requires this file even with automatic refresh enabled.
+   Start the connector and backend, then the processor and stock Envoy.
+   Require current verified revocation state and WAL quorum. A TCP listener
+   proves only that the process is listening. Verify signed inputs, policy,
+   revocation and backend readiness separately.
 3. Send a reviewed read through Envoy. Confirm its operation ID, request
    digest and audience at decision, intent, mint, dispatch and backend.
    Join its signed outcome and receipt. Check the actual backend journal,

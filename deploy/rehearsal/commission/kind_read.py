@@ -292,6 +292,7 @@ def values(service, envoy, roots, wal_access):
         "resource": "https://records.internal/mcp",
         "route": "records-v1",
         "revocationCluster": "local-drill",
+        "refreshWorkingCertificates": True,
         "walAccess": {"version": 1, "sha256": wal_access},
         "evaluationAdapters": True,
         "identities": {
@@ -721,7 +722,7 @@ def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
         for target in ("tokend", "revocation", *WALS):
             expect(f"gateway_to_{target}_denied", GATEWAY_PROBE, target, "timeout")
         expect("processor_to_gateway_denied", PROCESSOR_PROBE, "gateway", "timeout")
-        # The connector holds the backend credential. The Token Service is its only way out.
+        # With refresh enabled, tokend is the only chart service the connector Pod can reach.
         for target in ("gateway", "processor", "revocation", *WALS):
             expect(f"connector_to_{target}_denied", CONNECTOR_PROBE, target, "timeout")
 
