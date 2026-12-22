@@ -332,7 +332,17 @@ async fn an_abandoned_call_gives_its_place_back() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
-    assert!(eventually(|| harness.server.waiting() == 0).await);
+    // Workers release abandoned calls on their own deadlines. In production
+    // the periodic sweep also removes expired tags. This harness has no timer.
+    let route = RouteId::parse(ROUTE).unwrap();
+    assert!(eventually(|| gateway.route_slots_taken(&route) == 0).await);
+    assert!(
+        eventually(|| {
+            harness.server.sweep();
+            harness.server.waiting() == 0
+        })
+        .await
+    );
     harness.stop().await;
 }
 

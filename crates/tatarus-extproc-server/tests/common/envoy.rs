@@ -138,6 +138,8 @@ fn facts() -> IntentFacts {
 /// What the script makes the gates do.
 #[derive(Debug, Clone, Default)]
 pub struct Script {
+    /// Test-only WAL deadline for ordering the append and stream timeouts.
+    pub wal_deadline: Option<Duration>,
     /// The Engine refuses instead of allowing.
     pub engine_refuses: bool,
     /// The Token Service is down.
@@ -194,7 +196,7 @@ impl ScriptedGateway {
         let replicas = Replicas::new(vec![Mode::Ack, Mode::Ack, Mode::Ack]);
         let clock = Arc::new(ManualClock::new(NOW));
         let recorder = DispatchRecorder::new(
-            replicas.client(2, Duration::from_secs(1)),
+            replicas.client(2, script.wal_deadline.unwrap_or(Duration::from_secs(1))),
             pki.signer(&node),
             clock.clone(),
             RecorderConfig::default(),
