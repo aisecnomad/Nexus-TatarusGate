@@ -1363,6 +1363,20 @@ evidence:
     fail a check. Resetting an open stream is not shown.
 
     '
+- requirement: LIFE-029
+  covers: partial
+  tests:
+  - tatarus-extproc-server::caller_limits::a_tenant_at_its_limit_leaves_room_for_another
+  - tatarus-extproc-server::caller_limits::one_tree_cannot_hold_the_whole_gateway
+  - tatarus-extproc-server::caller_limits::a_call_gives_its_place_back_when_it_is_answered
+  - tatarus-extproc-server::caller_limits::an_abandoned_call_gives_its_place_back
+  shows: >-
+    One tenant opens more calls than it may hold, each in a delegation tree of its own. Those over the
+    limit are refused at Check with 429 and Retry-After, and an agent of a second tenant is admitted by
+    the same gateway. A place is free again once its call is forwarded, refused or abandoned.
+  not_shown: >-
+    The calls that fill the bulkhead are slow because their body never arrives. A call that was sent and
+    waits for its backend is not counted. One gateway process runs, over loopback.
 - requirement: LIFE-031
   covers: partial
   tests:
@@ -7195,6 +7209,18 @@ evidence:
     is enforced locally at once, is pushed to the global tier when the cluster reconnects, and is then
     listed by other clusters.'
   not_shown: Operator CLI/console warning presentation and retry reconciliation.
+- requirement: DEP-242
+  covers: partial
+  tests:
+  - tatarus-extproc-server::caller_limits::a_tenant_at_its_limit_leaves_room_for_another
+  - tatarus-extproc-server::caller_limits::one_tree_cannot_hold_the_whole_gateway
+  shows: >-
+    The cap is a count in the gateway's memory. The calls over it are refused at Check: no intent is
+    written, no credential is asked for and no slot of the route's rate is taken. A second tenant is
+    admitted while the first is at its cap.
+  not_shown: >-
+    The second tenant does not send at a steady rate, and neither its latency nor its success rate is
+    measured. Calls that wait for their backend are not counted.
 - requirement: DEP-246
   covers: partial
   tests:

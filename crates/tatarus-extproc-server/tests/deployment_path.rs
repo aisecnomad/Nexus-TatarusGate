@@ -9,7 +9,8 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use common::deployment::{
     AGENT_POD, CONNECTOR_NAME, CONNECTOR_RESOURCE, OTHER_POD, PROTOCOL, READ_TOOL, ROUTE, SESSION,
@@ -20,14 +21,17 @@ use common::envoy::{
     Harness, check_request, eventually, request_body, request_headers, response_body,
     response_headers, tag_of,
 };
-use tatarus_core::{Outcome, RouteId};
+use tatarus_canon::Value;
+use tatarus_core::{Outcome, RouteId, UnixMillis};
 use tatarus_crypto::sha256;
-use tatarus_extproc_server::deployment::Deployment;
+use tatarus_extproc_server::deployment::{
+    Deployment, InventoryUnavailable, ToolInventory, TrustState,
+};
 use tatarus_extproc_server::proto::{
     CheckResponse, HttpResponse, Mutation, ProcessingResponse, Response as EnvoyResponse,
     response_status,
 };
-use tatarus_registry::AssuranceProfile;
+use tatarus_registry::{AssuranceProfile, BackendEntry};
 use tatarus_revocation_state::revocation::{Kind, Selector};
 
 type Gateway = Arc<Deployment<StubExchange>>;
@@ -332,6 +336,130 @@ async fn an_unknown_tool_is_refused_before_the_engine_and_frees_its_slot() {
         "a call refused before dispatch gives its slot back"
     );
     assert!(world.replicas.sorted(&world.pki.roots).intents.is_empty());
+    harness.stop().await;
+}
+
+/// A backend that serves the approved tools, after something else happened
+/// while the gateway waited for the list.
+struct Meanwhile<F>(F);
+
+impl<F: Fn() + Send + Sync + 'static> ToolInventory for Meanwhile<F> {
+    fn list(&self, backend: &BackendEntry) -> Result<Vec<Value>, InventoryUnavailable> {
+        (self.0)();
+        Ok(backend.tools.iter().map(|t| t.definition.clone()).collect())
+    }
+}
+
+/// Sends one admitted read's body and returns the gateway's reply to it.
+async fn read_body(envoy: &mut common::envoy::Client, tag: &str) -> ProcessingResponse {
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.expect("a headers response"));
+    stream
+        .send(&request_body(&tools_call(READ_TOOL, "inv-2026-001", 1)))
+        .await;
+    stream.next().await.expect("a body response")
+}
+
+/// The status, reason and stage of a refused call, after checking that it left
+/// no WAL append, no token exchange and no occupied route slot.
+fn refused_without_a_trace(
+    world: &World,
+    gateway: &Gateway,
+    reply: &ProcessingResponse,
+) -> (i32, String, String) {
+    let (status, body) = immediate_status(reply);
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let text = |member: &str| {
+        body.pointer(&format!("/error/data/{member}"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(world.replicas.appends_attempted(), 0);
+    assert!(world.exchange.asked.lock().unwrap().is_empty());
+    assert_eq!(
+        gateway.route_slots_taken(&RouteId::parse(ROUTE).unwrap()),
+        0
+    );
+    (status, text("reason"), text("stage"))
+}
+
+/// Gate 2 found the credential valid. The tool list then took as long to fetch
+/// as the credential had left to live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_credential_that_expires_while_the_tools_are_listed_is_refused() {
+    for still_valid in [true, false] {
+        let mut world = World::new();
+        let thumbprint = world.agent_thumbprint;
+        let minted = world.credential_for(&pod(AGENT_POD), thumbprint);
+        let expiry = UnixMillis::from_secs(minted.claims.exp);
+        let (clock, listed_at) = (
+            world.clock.clone(),
+            if still_valid {
+                expiry.minus(Duration::from_millis(1))
+            } else {
+                expiry
+            },
+        );
+        world.inventory = Arc::new(Meanwhile(move || clock.set(listed_at)));
+        let (harness, gateway) = serve(&mut world, Some(600)).await;
+        let mut envoy = harness.envoy().await;
+        let (_, tag) = admitted(&mut envoy, &world, &minted.compact_jws).await;
+
+        let reply = read_body(&mut envoy, &tag).await;
+
+        if still_valid {
+            replaced(reply);
+        } else {
+            assert_eq!(
+                refused_without_a_trace(&world, &gateway, &reply),
+                (401, "invalid_token".to_owned(), "gate4".to_owned())
+            );
+        }
+        harness.stop().await;
+    }
+}
+
+/// A new Registry version replaces the trust snapshot during the fetch.
+/// Even with unchanged roots and working certificates, the caller must retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_is_refused_when_trust_is_replaced_while_the_tools_are_listed() {
+    let mut world = World::new();
+    let (first, second) = (world.credential(), world.credential());
+    let live: Arc<OnceLock<Weak<Deployment<StubExchange>>>> = Arc::default();
+    let next: Arc<Mutex<Option<TrustState>>> = Arc::default();
+    world.inventory = Arc::new(Meanwhile({
+        let (live, next) = (Arc::clone(&live), Arc::clone(&next));
+        move || {
+            if let Some(trust) = next.lock().unwrap().take() {
+                let gateway = live.get().unwrap().upgrade().unwrap();
+                gateway.replace_trust(trust).unwrap();
+            }
+        }
+    }));
+    let (harness, gateway) = serve(&mut world, Some(600)).await;
+    assert!(live.set(Arc::downgrade(&gateway)).is_ok());
+    let mut file = world.registry_file(Some(600));
+    file.version = 2;
+    let current = gateway.trust();
+    *next.lock().unwrap() = Some(TrustState {
+        registry: Arc::new(world.load_registry(&file)),
+        roots: current.roots.clone(),
+        working_certificates: current.working_certificates.clone(),
+    });
+    let mut envoy = harness.envoy().await;
+
+    let (_, tag) = admitted(&mut envoy, &world, &first).await;
+    let reply = read_body(&mut envoy, &tag).await;
+    assert_eq!(gateway.trust().registry.version(), file.version);
+    assert_eq!(
+        refused_without_a_trace(&world, &gateway, &reply),
+        (503, "stale_bundle".to_owned(), "gate4".to_owned())
+    );
+
+    let (_, tag) = admitted(&mut envoy, &world, &second).await;
+    replaced(read_body(&mut envoy, &tag).await);
     harness.stop().await;
 }
 

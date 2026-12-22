@@ -12,6 +12,8 @@
 pub(crate) mod authority;
 
 use std::collections::BTreeSet;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use serde_json::json;
 use tatarus_core::{
@@ -19,14 +21,53 @@ use tatarus_core::{
     Namespace, OperationId, ScopeName, SpiffeId, Subject, TaintFlags, TaintView, TicketId,
     ToolName, TraceId, TrustDomain, TrustTier, Txn,
 };
-use tatarus_engine::{EngineCallRequest, OutageShare};
+use tatarus_engine::{
+    AdvisorFailure, AdvisorVerdict, EngineCallRequest, OutageShare, PolicyAdvisorPort,
+};
 use tatarus_pep::{Target, TargetKind};
 use tatarus_policy::{
-    ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleOwner, BundleSource, BundleVersion, PlatformFloor,
-    PolicyAction, PolicySchema, PolicyStore, Principal, TeamPolicy, Tool, VerifiedApprovals,
-    compile_rules,
+    ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleOwner, BundleSource, BundleVersion, DecisionInput,
+    PlatformFloor, PolicyAction, PolicySchema, PolicyStore, Principal, TeamPolicy, Tool,
+    VerifiedApprovals, compile_rules,
 };
 use tatarus_schema::{CompiledSchema, Limits as SchemaLimits, compile, policy_type, to_cedar_type};
+
+/// Longer than any scheduler needs. Only a failing test waits this long.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Has no objection once `expected` calls are being judged at the same time.
+/// Times out, which refuses the call, when they are asked about one by one.
+pub(crate) struct Meeting {
+    present: Mutex<usize>,
+    arrived: Condvar,
+    expected: usize,
+}
+
+impl Meeting {
+    pub(crate) fn of(expected: usize) -> Self {
+        Self {
+            present: Mutex::new(0),
+            arrived: Condvar::new(),
+            expected,
+        }
+    }
+}
+
+impl PolicyAdvisorPort for &Meeting {
+    fn consult(&mut self, _: &DecisionInput) -> Result<AdvisorVerdict, AdvisorFailure> {
+        let mut present = self.present.lock().unwrap();
+        *present = present.saturating_add(1);
+        self.arrived.notify_all();
+        let (_present, wait) = self
+            .arrived
+            .wait_timeout_while(present, PATIENCE, |present| *present < self.expected)
+            .unwrap();
+        if wait.timed_out() {
+            return Err(AdvisorFailure::Timeout);
+        }
+        Ok(AdvisorVerdict::NoObjection)
+    }
+}
 
 pub(crate) fn refund_schema() -> CompiledSchema {
     let raw = br#"{

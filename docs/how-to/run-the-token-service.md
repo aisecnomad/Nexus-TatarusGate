@@ -291,14 +291,19 @@ server, and publishes the certificates at `/v1/token/keys`. It cannot be asked
 to rotate sooner. To replace a key you believe is compromised, restart it, and
 read [TD14](../kernel/known-limits.md#tatarus-tokend) first.
 
-The [engineering chart](install-pre-release-1a.md#install-the-helm-chart)
-stages `working-certificates.json` at startup in both the processor and
-connector. Neither polls for changes in this configuration. After a key
-rotation or Token Service restart, obtain the current publication over
-authenticated mutual TLS. Update both consumers through the
-[chart rollout procedure](../../deploy/helm/tatarusgate/README.md#refresh-working-certificates)
-before resuming traffic. Staged workload identities and journal writers
-also require a coordinated handover.
+When commissioning the [engineering chart](install-pre-release-1a.md#install-the-helm-chart),
+stage the published `certificates` array as `working-certificates.json` for the
+processor and connector. The processor requires a nonempty file even with
+automatic refresh enabled. By default, after every rotation or restart the
+gateway refuses tokens signed with the new key until you
+[restage both files](../../deploy/helm/tatarusgate/README.md#refresh-working-certificates).
+
+Set `refreshWorkingCertificates: true` in Helm values to let both programs
+fetch certificates over mutual TLS before listening and every five seconds
+afterward. This allows the entire connector Pod, including the backend and
+init containers, to reach the Token Service and cluster DNS. If a later fetch
+fails, the last verified certificates remain usable until they expire. Staged
+workload identities and journal writers still need a coordinated handover.
 
 ## What the endpoints do
 

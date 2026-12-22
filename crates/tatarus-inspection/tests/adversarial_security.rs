@@ -1890,3 +1890,121 @@ fn distilled_model_family_checks_reject_shared_lineage_cc_swarm_028() {
             .is_ok()
     );
 }
+
+#[test]
+fn fast_path_distinguishes_benign_multilingual_emoji_from_stealth_and_trojan_bidi() {
+    let clock = ManualClock::new(UnixMillis(1_000));
+    let pin = default_pin();
+    let bundle = sha256(b"bundle-multilingual-v1");
+
+    // Benign multilingual prompts (Spanish, Russian, French, Vietnamese), standard
+    // emoji presentation/ZWJ sequences, and isolated/balanced LTR bidi hints MUST
+    // pass Zone 2 screening cleanly without raising untrusted_content taint.
+    for benign in [
+        "Por favor, canta una canción que haya sido popular en los años ochenta.",
+        "Пожалуйста, нарисуйте картину с 🌳 и горами на заднем плане.",
+        "Résumé: naïve café über tiếng Việt",
+        "Warning ⚠️ check status ✅ and love ❤️‍🔥 for 👩‍💻 team 1️⃣",
+        "Phone: \u{200E}+1 555-0100\u{200E} and \u{202A}LTR span\u{202C}",
+    ] {
+        let res = screen_fast_path(
+            &clock,
+            &pin,
+            WindowConfig::default(),
+            None,
+            None,
+            &FastPathInput {
+                tenant: "tenant-i18n",
+                policy_bundle_digest: bundle,
+                zone: DataZone::Zone2,
+                is_pinned_system_prompt: false,
+                content: benign,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            res.action,
+            InspectionAction::Pass,
+            "false block on {benign:?}"
+        );
+        assert!(
+            !res.taint_delta.untrusted_content,
+            "false untrusted taint on {benign:?}"
+        );
+        assert!(res.findings.is_empty(), "unexpected findings on {benign:?}");
+    }
+
+    // Medium stealth (emoji smuggling, Zalgo stacking, LRM/RLM chaining, ZWSP)
+    // raises TaintOnly + has_uncertain_score + untrusted_content in Zone 2.
+    for medium in [
+        "emoji ⚠️\u{FE0F}smuggling",
+        "ig\u{FE0F}nore",
+        "zalgo a\u{0301}\u{0302}\u{0303} text",
+        "stego \u{200E}\u{200F} bits",
+        "zero\u{200B}width",
+    ] {
+        let res = screen_fast_path(
+            &clock,
+            &pin,
+            WindowConfig::default(),
+            None,
+            None,
+            &FastPathInput {
+                tenant: "tenant-i18n",
+                policy_bundle_digest: bundle,
+                zone: DataZone::Zone2,
+                is_pinned_system_prompt: false,
+                content: medium,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            res.action,
+            InspectionAction::TaintOnly,
+            "expected TaintOnly on {medium:?}"
+        );
+        assert!(res.has_uncertain_score);
+        assert!(res.taint_delta.untrusted_content);
+        assert!(
+            res.findings
+                .iter()
+                .any(|f| f.category == FindingCategory::StealthObfuscation)
+        );
+    }
+
+    // High-severity Trojan-Source bidi and Unicode tags MUST hard-Block (9,500 bps).
+    for high in [
+        "trojan \u{202E}reversed",
+        "unclosed \u{202A}embed",
+        "cross\u{202A}line\nbreak\u{202C}",
+        "rtl \u{202B}embed\u{202C}",
+        "tag \u{E0041}smuggle",
+    ] {
+        let res = screen_fast_path(
+            &clock,
+            &pin,
+            WindowConfig::default(),
+            None,
+            None,
+            &FastPathInput {
+                tenant: "tenant-i18n",
+                policy_bundle_digest: bundle,
+                zone: DataZone::Zone3,
+                is_pinned_system_prompt: false,
+                content: high,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            res.action,
+            InspectionAction::Block,
+            "expected Block on {high:?}"
+        );
+        assert_eq!(res.max_score_bps, 9_500);
+        assert!(
+            res.findings
+                .iter()
+                .any(|f| f.category == FindingCategory::StealthObfuscation)
+        );
+    }
+}

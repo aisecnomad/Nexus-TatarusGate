@@ -73,6 +73,38 @@ def rule(ruleset, kind):
     return found[0]
 
 
+class StatedControls(unittest.TestCase):
+    """What README.md and SECURITY.md say about dependencies is what the configuration does."""
+
+    def row(self, document, control):
+        lines = (ROOT / document).read_text(encoding="utf-8").splitlines()
+        rows = [line for line in lines if line.startswith(f"| **{control}** |")]
+        self.assertEqual(len(rows), 1, f"{document} has one row on {control}")
+        return rows[0]
+
+    def test_the_security_policy_states_dependabots_cooldown(self):
+        config = code_lines((ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+        starts = [i for i, line in enumerate(config) if line.startswith("  - package-ecosystem:")]
+        self.assertTrue(starts, "expected configured ecosystems")
+        stated = re.findall(r"(\d+)-day cooldown", self.row("SECURITY.md", "Dependabot cooldown"))
+        self.assertEqual(len(stated), 1)
+        for start, end in zip(starts, [*starts[1:], len(config)]):
+            update = config[start:end]
+            with self.subTest(ecosystem=update[0], directory=update[1]):
+                self.assertEqual(update.count("    cooldown:"), 1)
+                days = [line for line in update if line.strip().startswith("default-days:")]
+                self.assertEqual(days, [f"      default-days: {stated[0]}"])
+                self.assertEqual(update.index(days[0]), update.index("    cooldown:") + 1)
+
+    def test_the_readme_names_only_auditors_that_verified_ci_runs(self):
+        audit = self.row("README.md", "Dependency & licence audit")
+        tools = re.findall(r"`([a-z]+-[a-z]+)`", audit)
+        self.assertEqual(tools, ["cargo-deny"])
+        workflow = code_lines(VERIFIED_CI.read_text(encoding="utf-8"))
+        self.assertTrue(any(line.strip().startswith("run: cargo deny ")
+                            for line in job_lines(workflow, "deny")))
+
+
 class BranchRuleset(unittest.TestCase):
     def setUp(self):
         self.ruleset = json.loads((GOVERNANCE / "recommended-ruleset.json").read_text(encoding="utf-8"))

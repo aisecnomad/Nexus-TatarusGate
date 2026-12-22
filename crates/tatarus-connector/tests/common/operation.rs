@@ -40,9 +40,7 @@ use tatarus_token_service::{
 use tatarus_trust::VersionGuard;
 use tatarus_wal::statement::{BundleVersions, DispatchIntent};
 
-use super::{
-    AGENT_NAME, AGENT_RESOURCE, CONNECTOR_NAME, T0, World, domain, versions, wal, webauthn,
-};
+use super::{AGENT_NAME, AGENT_RESOURCE, CONNECTOR_NAME, World, domain, versions, wal, webauthn};
 
 #[derive(Default)]
 pub(super) struct Nonces(Mutex<BTreeSet<(SpiffeId, Jti)>>);
@@ -117,9 +115,9 @@ impl World {
             credential_id: CredentialId::parse(&b64url_encode(&[seed; 16])).unwrap(),
             public_key: key.public_key(),
             rp_id: webauthn::RP_ID.to_owned(),
-            enrolled_at: T0,
+            enrolled_at: self.now,
         };
-        let file = RegistryFile::new(versions().registry_version, domain(), T0)
+        let file = RegistryFile::new(versions().registry_version, domain(), self.now)
             .with_backend(backend)
             .with_agent(agent)
             .with_approver(ApproverEntry {
@@ -137,7 +135,7 @@ impl World {
         let signers: [&dyn Signer; 2] = [&self.reviewer_a, &self.reviewer_b];
         let bytes = canonical_bytes_of(&sign_registry(&file, &signers).unwrap()).unwrap();
         let guard = VersionGuard::open(&self._dir.path().join("versions.json")).unwrap();
-        Registry::load(&bytes, &self.roots, &guard, T0).unwrap()
+        Registry::load(&bytes, &self.roots, &guard, self.now).unwrap()
     }
 
     // The Engine evaluates the same Registry and exact owner-approved task
@@ -167,8 +165,8 @@ impl World {
             claims.txn.clone(),
             claims.sub.clone(),
             self.agent.clone(),
-            T0,
-            T0.plus(webauthn::HOUR),
+            self.now,
+            self.now.plus(webauthn::HOUR),
             clauses,
         )
         .unwrap();
@@ -185,7 +183,9 @@ impl World {
             client_data_json: &assertion.client_data_json,
             signature: &assertion.signature_der,
         };
-        let (grant, _) = ticket.approve(&registry, &rp, &response, 1, T0).unwrap();
+        let (grant, _) = ticket
+            .approve(&registry, &rp, &response, 1, self.now)
+            .unwrap();
         (registry, grant)
     }
 
@@ -217,7 +217,7 @@ impl World {
             holding_rules: BTreeSet::from([rule.clone()]),
             scopes: BTreeSet::from([Tool::AnnotateRecord.scope().unwrap()]),
             ticket_nonce: random_array().unwrap(),
-            expires_at: T0.plus(SINGLE_APPROVER_TTL),
+            expires_at: self.now.plus(SINGLE_APPROVER_TTL),
             preview: PreviewBinding::Digest {
                 digest: preview,
                 enforced_at_commit: true,
@@ -230,7 +230,7 @@ impl World {
             action_classes: ActionClasses::try_from(vec![Tool::AnnotateRecord.class()]).unwrap(),
             effect: Tool::AnnotateRecord.effect(),
             holds: vec![hold],
-            created_at: T0,
+            created_at: self.now,
             async_ttl: None,
             max_wrong_code_attempts: 3,
             min_read_duration: Duration::from_secs(3),
@@ -238,7 +238,7 @@ impl World {
         };
         let exclusions = ExclusionContext::default();
         let mut ticket = Ticket::register(spec, &registry, &exclusions).unwrap();
-        let (challenge_id, _) = ticket.issue_challenge(&rule, T0).unwrap();
+        let (challenge_id, _) = ticket.issue_challenge(&rule, self.now).unwrap();
         let entry = registry
             .approver_by_person(&PersonId::parse("person:requester").unwrap())
             .unwrap();
@@ -278,7 +278,7 @@ impl World {
                     None,
                     &registry,
                     &exclusions,
-                    T0.plus(Duration::from_secs(4))
+                    self.now.plus(Duration::from_secs(4))
                 )
                 .unwrap(),
             TicketProgress::AllRulesApproved,
@@ -356,9 +356,9 @@ impl World {
         body: &str,
         approved_preview: Option<Sha256Digest>,
     ) -> (MintedToken, Sha256Digest) {
-        let now = T0.plus(Duration::from_secs(5));
+        let now = self.now.plus(Duration::from_secs(5));
         self.clock.set(now);
-        let root = self.root(svc, agent, T0);
+        let root = self.root(svc, agent, self.now);
         let request = parse(body.as_bytes(), &Limits::DEFAULT).unwrap();
         let params = request.get("params").unwrap();
         let name = ToolName::parse(params.get("name").unwrap().as_str().unwrap()).unwrap();
@@ -382,7 +382,7 @@ impl World {
             registry_version: versions().registry_version,
             policy_bundle_versions: BundleVersions::new(versions().policy_bundle_versions).unwrap(),
             revocation_seq: 1,
-            call_deadline: T0.plus(wal::MINUTE),
+            call_deadline: self.now.plus(wal::MINUTE),
             high_impact: tool.effect().is_write(),
             approval_h: None,
             task_grant_digest: None,
@@ -390,7 +390,7 @@ impl World {
         let approval =
             approved_preview.map(|preview| self.approve(svc, &intent, arguments.clone(), preview));
         intent.approval_h = approval.as_ref().map(|a| a.subject.digest().unwrap());
-        let attested = wal::attested_intent(self, intent.clone());
+        let attested = wal::ReceiptWal::at(self, self.now).attest(intent.clone());
         assert_eq!(
             svc.register_durable_intent(&attested, now),
             Ok(IntentRegistration::Stored)

@@ -27,8 +27,8 @@ use tatarus_pep::{
     Allowed, EchoedTag, EngineAnswer, EngineReply, Pending, Reservation, Target, TargetKind,
 };
 use tatarus_policy::{
-    Approvers, CallContext, Decision, DecisionInput, Denial, DispatchBinding, Holds, Permit,
-    PolicyAction, PolicyStore, Principal, Tool, VerifiedApprovals, evaluate,
+    Approvers, BundleVersion, CallContext, Decision, DecisionInput, Denial, DispatchBinding, Holds,
+    Permit, PolicyAction, PolicyStore, Principal, Tool, VerifiedApprovals, evaluate,
 };
 use tatarus_schema::{CompiledSchema, project};
 
@@ -368,6 +368,8 @@ pub struct EngineDecisionRecord {
     pub action_classes: ActionClasses,
     /// Registry-authoritative effect.
     pub effect: Effect,
+    /// Version of the platform floor the call was judged under.
+    pub floor_version: BundleVersion,
     /// Outcome classification.
     pub outcome: RecordedOutcome,
     /// Signed grant considered by the decision, when present and valid.
@@ -706,8 +708,8 @@ impl EvaluationOutput {
 
 // Only stages actually reached can contribute these fields. Derive the recorded
 // outcome from the final decision so a new decision cannot silently diverge.
-#[derive(Default)]
 struct EvaluationFacts {
+    floor_version: BundleVersion,
     task_grant_digest: Option<Sha256Digest>,
     input_digest: Option<Sha256Digest>,
     policy_eval_micros: u64,
@@ -715,6 +717,16 @@ struct EvaluationFacts {
 }
 
 impl EvaluationFacts {
+    const fn new(floor_version: BundleVersion) -> Self {
+        Self {
+            floor_version,
+            task_grant_digest: None,
+            input_digest: None,
+            policy_eval_micros: 0,
+            anomaly: None,
+        }
+    }
+
     fn finish(self, req: &EngineCallRequest<'_>, decision: EngineDecision) -> EvaluationOutput {
         let outcome = match &decision {
             EngineDecision::Allow(_) => RecordedOutcome::Allow,
@@ -729,6 +741,7 @@ impl EvaluationFacts {
                 tenant_id: req.tenant_id.to_owned(),
                 action_classes: req.tool.classes.clone(),
                 effect: req.tool.effect,
+                floor_version: self.floor_version,
                 outcome,
                 task_grant_digest: self.task_grant_digest,
                 input_digest: self.input_digest,
@@ -752,6 +765,7 @@ impl EngineCallRequest<'_> {
     }
 }
 
+#[derive(Clone)]
 struct ValidatedCall {
     canonical: tatarus_canon::Value,
     input: DecisionInput,
@@ -769,6 +783,56 @@ impl ValidatedCall {
                 == Some(self.binding.policy_version)
             && (!self.requires_record || self.input.context.record_in_task_scope)
     }
+
+    /// Whether an allow must first charge the grant's cumulative allowance.
+    fn spends_grant(&self) -> bool {
+        self.input.context.task_grant.covers_call() && !self.charges.is_empty()
+    }
+}
+
+/// What every call is judged by: the policy store, and what the deployment
+/// chose about evaluation.
+///
+/// The engine keeps it behind an [`Arc`] and never edits a value that a call
+/// is being judged by: a change makes a new one ([`Arc::make_mut`]). When a
+/// judgement comes back, the engine can therefore tell whether the rules it
+/// was made under are still the ones in force.
+#[derive(Clone)]
+struct Rules {
+    policy_store: Arc<PolicyStore>,
+    /// Whether Gate 5b consults the advisor. This is deployment configuration.
+    /// [`EngineCallRequest::consult_advisor`] does not turn it on or off.
+    advisor_required: bool,
+    grant_counter: Option<Arc<dyn GrantCounter>>,
+    record_check: Option<Arc<dyn RecordCheck>>,
+}
+
+/// One call on its way to a judgement. It has read what it needs from the
+/// engine and holds nothing of it, so other calls go on while it waits.
+#[must_use]
+pub(crate) struct Evaluation {
+    rules: Arc<Rules>,
+    /// The operation was already open or finalized when the call arrived.
+    reused: bool,
+}
+
+/// What Gate 4, Cedar and the advisor said about one call. Nothing has been
+/// reserved or counted for it: only [`DecisionEngine::commit`] turns a permit
+/// into an allow.
+#[must_use]
+pub(crate) struct Judgement {
+    rules: Arc<Rules>,
+    facts: EvaluationFacts,
+    ruling: ControlFlow<EngineDecision, Box<PermittedCall>>,
+}
+
+/// A call that every rule permits, before the engine has counted it.
+struct PermittedCall {
+    call: ValidatedCall,
+    permit: Permit,
+    /// The ruling for the same call when the grant's allowance is already
+    /// spent. Present for a call that would charge one.
+    if_spent: Option<Judgement>,
 }
 
 /// Maximum finalized `OperationId` tombstones retained per tenant by
@@ -831,8 +895,16 @@ struct OpenOperation {
 }
 
 /// Phase 2 Local Decision Engine (`engine` component).
+///
+/// A decision has two parts. *Judging* the call (Gate 4, the record check,
+/// Cedar and the advisor) reads only the `Rules` and may wait on the advisor.
+/// *Committing* it (budget, detector, tree limits, grant debit and the open
+/// operation) changes the engine and takes it exclusively.
+/// [`Self::evaluate_call`] does one after the other for a caller that owns the
+/// engine. [`crate::SharedEngine`] does the same for calls that share one, and
+/// is not held while a call is judged.
 pub struct DecisionEngine {
-    policy_store: PolicyStore,
+    rules: Arc<Rules>,
     budgets: BudgetLedger,
     open_operations: BTreeMap<(String, OperationId), OpenOperation>,
     // Index only trees with open operations, isolated per `(tenant_id, Txn)`.
@@ -843,35 +915,32 @@ pub struct DecisionEngine {
     finalized_operations: BTreeMap<String, TenantFinalized>,
     finalized_total: usize,
     finalized_seq: u64,
-    /// Whether Gate 5b consults the advisor. This is deployment configuration.
-    /// [`EngineCallRequest::consult_advisor`] does not turn it on or off.
-    advisor_required: bool,
     /// Fixed-threshold behaviour detector, always on (`THR-050`). Its profile is
     /// deployment configuration; a request cannot choose it.
     behaviour: BehaviourMonitor,
     /// Explicit bounded task grants per `(tenant_id, Txn)` (`#238`, `RC-4`).
     task_grants: TaskGrantTracker,
-    grant_counter: Option<Arc<dyn GrantCounter>>,
-    record_check: Option<Arc<dyn RecordCheck>>,
 }
 
 impl DecisionEngine {
     /// Constructs a new [`DecisionEngine`] from a validated [`PolicyStore`] and [`BudgetLedger`].
     #[must_use]
-    pub const fn new(policy_store: PolicyStore, budgets: BudgetLedger) -> Self {
+    pub fn new(policy_store: PolicyStore, budgets: BudgetLedger) -> Self {
         Self {
-            policy_store,
+            rules: Arc::new(Rules {
+                policy_store: Arc::new(policy_store),
+                advisor_required: false,
+                grant_counter: None,
+                record_check: None,
+            }),
             budgets,
             open_operations: BTreeMap::new(),
             open_by_tree: BTreeMap::new(),
             finalized_operations: BTreeMap::new(),
             finalized_total: 0,
             finalized_seq: 0,
-            advisor_required: false,
             behaviour: BehaviourMonitor::with_default_profile(),
             task_grants: TaskGrantTracker::new(),
-            grant_counter: None,
-            record_check: None,
         }
     }
 
@@ -879,6 +948,14 @@ impl DecisionEngine {
         self.finalized_operations
             .get(tenant_id)
             .is_some_and(|bucket| bucket.contains(tree, operation))
+    }
+
+    /// One live reservation per `(tenant_id, OperationId)` (CCA-044), and no
+    /// re-evaluation of an operation already finalized for this tenant (`H7`).
+    fn is_reused(&self, req: &EngineCallRequest<'_>) -> bool {
+        self.open_operations
+            .contains_key(&(req.tenant_id.to_owned(), req.operation_id.clone()))
+            || self.is_finalized(req.tenant_id, req.txn, &req.operation_id)
     }
 
     fn record_finalized(&mut self, tenant_id: String, tree: Txn, operation: OperationId) {
@@ -1009,14 +1086,14 @@ impl DecisionEngine {
     /// call that needs a cumulative grant is held for fresh approval.
     #[must_use]
     pub fn with_grant_counter(mut self, counter: Arc<dyn GrantCounter>) -> Self {
-        self.grant_counter = Some(counter);
+        Arc::make_mut(&mut self.rules).grant_counter = Some(counter);
         self
     }
 
     /// Configure the relationship store for Registry-declared record tools.
     #[must_use]
     pub fn with_record_check(mut self, check: Arc<dyn RecordCheck>) -> Self {
-        self.record_check = Some(check);
+        Arc::make_mut(&mut self.rules).record_check = Some(check);
         self
     }
 
@@ -1024,20 +1101,21 @@ impl DecisionEngine {
     ///
     /// A request cannot choose this. The deployment does.
     #[must_use]
-    pub const fn with_advisor(mut self, required: bool) -> Self {
-        self.advisor_required = required;
+    pub fn with_advisor(mut self, required: bool) -> Self {
+        self.set_advisor(required);
         self
     }
 
     /// Same choice as [`Self::with_advisor`] for an engine that already exists.
+    /// A call judged before the change is refused when it is committed.
     pub fn set_advisor(&mut self, required: bool) {
-        self.advisor_required = required;
+        Arc::make_mut(&mut self.rules).advisor_required = required;
     }
 
     /// Borrow the underlying [`PolicyStore`].
     #[must_use]
-    pub const fn policy_store(&self) -> &PolicyStore {
-        &self.policy_store
+    pub fn policy_store(&self) -> &PolicyStore {
+        &self.rules.policy_store
     }
 
     /// Read-only access to the identity-keyed [`BudgetLedger`].
@@ -1059,26 +1137,59 @@ impl DecisionEngine {
         advisor: &mut dyn PolicyAdvisorPort,
         now: UnixMillis,
     ) -> EvaluationOutput {
-        self.evaluate_with_spend(req, advisor, now, true)
+        let judgement = self.begin(req).judge(req, advisor, now);
+        self.commit(req, judgement, now)
     }
 
-    fn evaluate_with_spend(
+    /// Reads what judging `req` needs from the engine.
+    pub(crate) fn begin(&self, req: &EngineCallRequest<'_>) -> Evaluation {
+        Evaluation {
+            rules: Arc::clone(&self.rules),
+            reused: self.is_reused(req),
+        }
+    }
+
+    /// Gates 5c to 5e, the grant debit and the open operation: everything one
+    /// call changes in the engine, in one exclusive step. Only the debit can
+    /// wait, on whatever the [`GrantCounter`] writes to.
+    ///
+    /// `judgement` must be [`Evaluation::judge`]'s answer for the same `req`.
+    /// Other calls may have been committed since, so a permit is first checked
+    /// against the engine as it is now ([`Self::recheck`]).
+    pub(crate) fn commit(
         &mut self,
         req: &EngineCallRequest<'_>,
-        advisor: &mut dyn PolicyAdvisorPort,
+        judgement: Judgement,
         now: UnixMillis,
-        spending_available: bool,
     ) -> EvaluationOutput {
-        let mut facts = EvaluationFacts::default();
-        let call = match self.validate_call(req, now, spending_available) {
-            Ok(call) => call,
-            Err(reason) => return facts.finish(req, req.deny(reason, Stage::Validate)),
-        };
-        facts.task_grant_digest = call.input.context.task_grant.digest;
-        let permit = match self.authorize(req, &call.input, advisor, &mut facts) {
-            Continue(permit) => permit,
+        self.commit_attempt(req, judgement, now, false)
+    }
+
+    /// `counted` is true for the second pass of a call whose debit was lost:
+    /// the detector counted the attempt, and its in-flight slot, in the first.
+    fn commit_attempt(
+        &mut self,
+        req: &EngineCallRequest<'_>,
+        judgement: Judgement,
+        now: UnixMillis,
+        counted: bool,
+    ) -> EvaluationOutput {
+        let Judgement {
+            rules,
+            mut facts,
+            ruling,
+        } = judgement;
+        let PermittedCall {
+            call,
+            permit,
+            if_spent,
+        } = match ruling {
+            Continue(permitted) => *permitted,
             Break(decision) => return facts.finish(req, decision),
         };
+        if let Break(decision) = self.recheck(req, &rules, &call, now) {
+            return facts.finish(req, decision);
+        }
         let reservation = match self.reserve_budget(req, now) {
             Continue(reservation) => reservation,
             Break(decision) => return facts.finish(req, decision),
@@ -1095,9 +1206,7 @@ impl DecisionEngine {
             .get(&tree_key)
             .copied()
             .unwrap_or_default();
-        // A policy retry after a lost debit still holds the first pass's slot.
-        if spending_available
-            && let Break(decision) = self.check_behaviour(req, &call, now, open, &mut facts)
+        if !counted && let Break(decision) = self.check_behaviour(req, &call, now, open, &mut facts)
         {
             let _ = self.budgets.release(reservation);
             return facts.finish(req, decision);
@@ -1118,19 +1227,19 @@ impl DecisionEngine {
             Ok(grant) => grant,
             Err(_) => {
                 let _ = self.budgets.release(reservation);
-                // On a retry the outer evaluation closes the single in-flight call.
-                if spending_available {
+                // On a second pass the first closes the single in-flight call.
+                if !counted {
                     self.behaviour.complete_for_tenant(req.tenant_id, req.txn);
                 }
                 return facts.finish(req, req.deny(Reason::PolicyDenied, Stage::Authorize));
             }
         };
-        // Charge only a fully permitted operation. If another Engine spent
-        // the allowance first, release the reservation and rerun once with
-        // that bound unsatisfied. The original permit is never released.
-        if call.input.context.task_grant.covers_call()
-            && !call.charges.is_empty()
-            && !self
+        // Charge only a fully permitted operation. If another call or Engine
+        // spent the allowance first, release the reservation and take the
+        // ruling made with that bound unsatisfied. The first permit is never
+        // released.
+        if call.spends_grant()
+            && !rules
                 .grant_counter
                 .as_ref()
                 .zip(facts.task_grant_digest)
@@ -1140,7 +1249,10 @@ impl DecisionEngine {
                 self.task_grants.release(hold);
             }
             let _ = self.budgets.release(reservation);
-            let retry = self.evaluate_with_spend(req, advisor, now, false);
+            let retry = match if_spent {
+                Some(judgement) => self.commit_attempt(req, judgement, now, true),
+                None => facts.finish(req, req.deny(Reason::PolicyError, Stage::Authorize)),
+            };
             if !matches!(retry.decision, EngineDecision::Allow(_)) {
                 self.behaviour.complete_for_tenant(req.tenant_id, req.txn);
             }
@@ -1173,12 +1285,109 @@ impl DecisionEngine {
         facts.finish(req, EngineDecision::Allow(Box::new(allowed)))
     }
 
+    /// Whether a permit still counts, when time has passed and other calls
+    /// have run since it was made.
+    ///
+    /// The record check and the advisor are not asked again. An answer of
+    /// theirs is always somewhat older than the allow it leads to, and the
+    /// dispatch still checks revocation and the call's deadline after this.
+    fn recheck(
+        &self,
+        req: &EngineCallRequest<'_>,
+        rules: &Arc<Rules>,
+        call: &ValidatedCall,
+        now: UnixMillis,
+    ) -> ControlFlow<EngineDecision> {
+        // A bundle or a setting was replaced. The old permit says nothing
+        // about the new rules, and a retry is judged under them.
+        if !Arc::ptr_eq(&self.rules, rules) {
+            return Break(EngineDecision::Deny {
+                refusal: req
+                    .refusal(Reason::StaleBundle, Stage::Authorize)
+                    .with_retry_after_secs(1),
+                policy_denial: None,
+            });
+        }
+        // Another call may have opened the same operation in the meantime.
+        if self.is_reused(req) {
+            return Break(req.deny(Reason::PolicyError, Stage::Validate));
+        }
+        // The policy read a grant that was in force then. It must be now.
+        if call.input.context.task_grant.digest.is_some()
+            && !req
+                .task_grant
+                .as_ref()
+                .is_some_and(|grant| grant.applies_to(req.txn, &req.sub, &req.principal.id, now))
+        {
+            return Break(req.deny(Reason::PolicyDenied, Stage::Authorize));
+        }
+        Continue(())
+    }
+}
+
+impl Evaluation {
+    /// Judges the call. May wait on the advisor and the record check.
+    ///
+    /// A call that would charge a grant's cumulative allowance needs two
+    /// policy rulings, as asked and as if the allowance were already spent.
+    /// Both must use the same Gate 4 facts, including the record lookup.
+    /// Only the debit at commit tells us which ruling to use.
+    pub(crate) fn judge(
+        self,
+        req: &EngineCallRequest<'_>,
+        advisor: &mut dyn PolicyAdvisorPort,
+        now: UnixMillis,
+    ) -> Judgement {
+        let validated = self.rules.validate_call(req, now, self.reused);
+        let mut judgement = self.judge_once(req, advisor, validated);
+        if let Continue(permitted) = &mut judgement.ruling
+            && permitted.call.spends_grant()
+        {
+            let mut spent = permitted.call.clone();
+            spent.input.context.task_grant.covered = false;
+            permitted.if_spent = Some(self.judge_once(req, advisor, Ok(spent)));
+        }
+        judgement
+    }
+
+    fn judge_once(
+        &self,
+        req: &EngineCallRequest<'_>,
+        advisor: &mut dyn PolicyAdvisorPort,
+        validated: Result<ValidatedCall, Reason>,
+    ) -> Judgement {
+        let rules = &self.rules;
+        let mut facts = EvaluationFacts::new(rules.policy_store.floor_version());
+        let ruling = match validated {
+            Err(reason) => Break(req.deny(reason, Stage::Validate)),
+            Ok(call) => {
+                facts.task_grant_digest = call.input.context.task_grant.digest;
+                rules
+                    .authorize(req, &call.input, advisor, &mut facts)
+                    .map_continue(|permit| {
+                        Box::new(PermittedCall {
+                            call,
+                            permit,
+                            if_spent: None,
+                        })
+                    })
+            }
+        };
+        Judgement {
+            rules: Arc::clone(rules),
+            facts,
+            ruling,
+        }
+    }
+}
+
+impl Rules {
     // Gate 4 (RMP-048). Build the exact input shared by Cedar and the advisor.
     fn validate_call(
         &self,
         req: &EngineCallRequest<'_>,
         now: UnixMillis,
-        spending_available: bool,
+        reused: bool,
     ) -> Result<ValidatedCall, Reason> {
         let limits = &tatarus_canon::Limits::DEFAULT;
         let canonical = tatarus_canon::parse(req.raw_arguments_json, limits)
@@ -1205,19 +1414,13 @@ impl DecisionEngine {
         let binding = dispatch_binding(req, &canonical, registered, &self.policy_store)
             .ok_or(Reason::PolicyError)?;
 
-        // One live reservation per `(tenant_id, OperationId)` (CCA-044), and no
-        // re-evaluation of an operation already finalized for this tenant (`H7`).
-        if self
-            .open_operations
-            .contains_key(&(req.tenant_id.to_owned(), req.operation_id.clone()))
-            || self.is_finalized(req.tenant_id, req.txn, &req.operation_id)
-        {
+        if reused {
             return Err(Reason::PolicyError);
         }
 
         let argument = registered.record_argument.as_deref();
         let mut grant = grant::assess(req, &canonical, argument, self.record_check.as_deref(), now);
-        if !grant.charges.is_empty() && (!spending_available || self.grant_counter.is_none()) {
+        if !grant.charges.is_empty() && self.grant_counter.is_none() {
             grant.facts.covered = false;
         }
         let input = DecisionInput {
@@ -1330,7 +1533,9 @@ impl DecisionEngine {
             None => Break(req.deny(Reason::PolicyError, Stage::Authorize)),
         }
     }
+}
 
+impl DecisionEngine {
     // Gate 5c (RMP-053, LIFE-199, DEP-246).
     fn reserve_budget(
         &mut self,
@@ -1372,7 +1577,7 @@ impl DecisionEngine {
         open: u32,
         facts: &mut EvaluationFacts,
     ) -> ControlFlow<EngineDecision> {
-        let Ok(tree_id) = tree_identity(self.policy_store.trust_domain(), req.txn) else {
+        let Ok(tree_id) = tree_identity(self.policy_store().trust_domain(), req.txn) else {
             return Break(req.deny(Reason::PolicyError, Stage::Authorize));
         };
         let call_record = CallRecord {
