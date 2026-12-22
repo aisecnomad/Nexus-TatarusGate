@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use tatarus_canon::{Object, Value, canonical_bytes_of};
 use tatarus_core::{
-    ActionClass, BackendName, DataZone, Effect, KeyCustody, ManualClock, Namespace, PersonId,
-    PodUid, ResourceUri, RevocationCheck, ScopeName, Sha256Digest, SpiffeId, Subject, TrustDomain,
-    TrustTier, UnixMillis,
+    ActionClass, BackendName, Clock as _, DataZone, Effect, KeyCustody, ManualClock, Namespace,
+    PersonId, PodUid, ResourceUri, RevocationCheck, ScopeName, Sha256Digest, SpiffeId, Subject,
+    TrustDomain, TrustTier, UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
@@ -730,7 +730,7 @@ impl World {
         self.load_registry(&self.registry_file(rate))
     }
 
-    fn load_registry(&self, file: &RegistryFile) -> Registry {
+    pub fn load_registry(&self, file: &RegistryFile) -> Registry {
         let bytes = self.signed_registry(file);
         let guard = VersionGuard::open(&self._dir.path().join("registry-versions.json")).unwrap();
         Registry::load(&bytes, &self.roots, &guard, self.now).unwrap()
@@ -1003,6 +1003,20 @@ impl World {
             ("authorization".to_owned(), format!("Bearer {token}")),
             ("x-request-id".to_owned(), "req-1".to_owned()),
         ]
+    }
+
+    /// Delivers a new signed heartbeat, as the revocation feed does. The
+    /// replica ages in real time whatever this world's clock says, so a test
+    /// that can run for seconds needs one before each call.
+    pub fn renew_heartbeat(&self) {
+        self.clock.advance(Duration::from_millis(1));
+        let now_ms = u64::try_from(self.clock.now().0).unwrap();
+        let heartbeat = self.authority.lock().unwrap().heartbeat(now_ms).unwrap();
+        self.replica
+            .lock()
+            .unwrap()
+            .apply_heartbeat(&heartbeat, now_ms, Instant::now())
+            .unwrap();
     }
 
     /// Revokes `selector` at the authority and brings the replica up to date.

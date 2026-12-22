@@ -32,6 +32,11 @@
 //! Gate 5e (registered tree limits), durable grant debit, then `Allow`.
 //! A post-detector grant denial releases the budget and in-flight slot while
 //! preserving detector history.
+//!
+//! The gates up to the advisor read only the rules in force. The ones from the
+//! budget on change the engine. [`SharedEngine`] uses that split so that the
+//! calls of a gateway wait for the advisor side by side, and are counted one
+//! at a time.
 
 pub mod advisor;
 pub mod behaviour;
@@ -44,6 +49,7 @@ pub mod envelope;
 mod grant;
 pub mod metrics;
 pub mod route_exemptions;
+pub mod shared;
 pub mod state_verification;
 pub mod task_grant;
 
@@ -76,6 +82,7 @@ pub use envelope::{
 pub use grant::{GrantCounter, GrantDebit, GrantJournal, RecordCheck};
 pub use metrics::DecisionMetrics;
 pub use route_exemptions::{ExemptionError, RouteExemption, RouteExemptionIndex};
+pub use shared::{EnginePoisoned, SharedEngine};
 pub use state_verification::{
     EngineStateInvariant, EngineStateVerifier, InvariantViolation, OperationPhase, StateTransition,
     TransitionError,
