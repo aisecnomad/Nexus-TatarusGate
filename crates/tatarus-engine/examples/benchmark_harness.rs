@@ -662,7 +662,7 @@ impl EvaluationHarness {
             sha256(format!("{RELEASE_1A_FLOOR}\n---\n{}", spec.team_policy_cedar).as_bytes());
 
         let engine = DecisionEngine::new(policy_store, BudgetLedger::new(BudgetPolicy::default()));
-        let detector_pin = DetectorPin::new("local-rules", "1.0.0", "norm-v1", 5_000, 8_000)
+        let detector_pin = DetectorPin::new("local-rules", "2.0.0", "norm-v2", 5_000, 8_000)
             .map_err(|e| e.to_string())?;
         let spotlight_seed = SpotlightingSeed::generate().map_err(|e| e.to_string())?;
         let hmac_key = HmacKey::from_secret(&Secret::new(&[0x5A; 32]));
@@ -1692,7 +1692,7 @@ fn write_record(out: &mut impl Write, value: &impl Serialize) -> Result<(), Stri
 }
 
 fn run_fastpath_stream(classifier_config_path: Option<&str>) -> Result<(), String> {
-    let pin = DetectorPin::new("local-rules", "1.0.0", "norm-v1", 5_000, 8_000)
+    let pin = DetectorPin::new("local-rules", "2.0.0", "norm-v2", 5_000, 8_000)
         .map_err(|e| e.to_string())?;
     let remote = match classifier_config_path {
         Some(path) => Some(RemoteClassifierHandle::from_config_path(path, pin.clone())?),
@@ -2210,7 +2210,7 @@ mod tests {
         });
         assert!(serde_json::from_value::<RemoteClassifierConfig>(unknown_field).is_err());
 
-        let local_pin = DetectorPin::new("local-rules", "1.0.0", "norm-v1", 5_000, 8_000).unwrap();
+        let local_pin = DetectorPin::new("local-rules", "2.0.0", "norm-v2", 5_000, 8_000).unwrap();
         let bad_pin = RemoteClassifierConfig {
             host: "127.0.0.1".to_owned(),
             port: 8443,

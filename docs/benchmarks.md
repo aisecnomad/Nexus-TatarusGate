@@ -4,8 +4,11 @@
 sources, and says how to run them against TatarusGate and how to judge the
 results. None of the twelve model-based suites below has reported results for
 TatarusGate. The [deterministic benchmark](benchmark-results-deterministic.md)
-covers eleven in-process checks and a separate latency measurement. These
-observations leave the release gates unchanged.
+covers eleven in-process checks and a separate latency measurement. The
+[local-scanner detector results](benchmark-results-local-scanners.md) cover
+NotInject, BrowseSafe-Bench and LongPIBench with the deterministic scanners
+at commit `85ef34da`. These historical measurements leave the release gates
+unchanged.
 The specification leaves the final composition of the fixed LLM suite to
 Phase 3b (`INS-Q18`); the section
 [The fixed suite in the specification](#the-fixed-suite-in-the-specification)
@@ -43,8 +46,7 @@ auditor and argument zones decide about held calls, not a raw block rate
 Detector benchmarks answer a narrower question: how often the inspection layer
 flags harmless content, and how often it misses an injection.
 
-Once the harness below exists, the plan supplies the measurements these
-requirements ask for:
+The plan maps the proposed measurements to these requirements.
 
 | Requirement | What the plan supplies |
 | --- | --- |
@@ -180,6 +182,10 @@ supplies no evidence of hardware custody.
 Before enabling `--classifier-config`, read the [deployment requirements](how-to/run-the-inspection-service.md).
 Use a reviewed detector version for each scanner and normalisation change.
 For a local measurement record the source commit alongside the detector pin.
+
+The [local scanner example](../crates/tatarus-inspection/examples/local_scanner_harness.rs)
+implements the detector track. The following requirements apply to the
+decision harness and its per-suite adapters.
 
 - **One decision path.** Each benchmark gets an adapter that turns its tool
   call into the request `decide` expects and applies the answer. The adapter
@@ -832,7 +838,8 @@ Before each run:
 
 ## What this plan does not show
 
-- That TatarusGate meets any bar. No run has been made.
+- That TatarusGate meets any release bar. The local scanner runs measure
+  detector behaviour only.
 - Anything about traffic that never reaches an enforcement point.
 - How real approvers decide. The scenarios do not bound outcomes under a
   mix of approvals and refusals. Approval drills measure reliability.
