@@ -30,8 +30,8 @@ use tatarus_connector::{
 
 use common::deployment::{
     AGENT_POD, CONNECTOR_RESOURCE, READ_TOOL, ROUTE, UNHELD_SESSION, World, agent, backend_result,
-    canonical_tools_call, domain, issuer, mcp_headers, mint_credential, open_session, pod, scope,
-    token_service_id, tools_call,
+    canonical_tools_call, domain, initialize_body, issuer, mcp_headers, mint_credential,
+    open_session, pod, scope, token_service_id, tools_call,
 };
 use common::envoy::{
     Client, GENEROUS, Harness, Stream, check_request, identity_of, request_body, request_headers,
@@ -534,11 +534,17 @@ async fn gateway_peer(
 }
 
 fn request(body: &[u8], token: &str) -> http::Request<Full<Bytes>> {
+    // The connector keeps no sessions, so any identifier does.
+    request_in(UNHELD_SESSION, body, token)
+}
+
+/// A call that names `session`. One sent to the gateway must name a session
+/// the gateway issued: see [`gateway_session`].
+fn request_in(session: &str, body: &[u8], token: &str) -> http::Request<Full<Bytes>> {
     let mut request = http::Request::post(CONNECTOR_RESOURCE)
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {token}"));
-    // The connector keeps no sessions, so any identifier does.
-    for (name, value) in mcp_headers(UNHELD_SESSION) {
+    for (name, value) in mcp_headers(session) {
         request = request.header(name, value);
     }
     request
@@ -564,6 +570,28 @@ fn decision_versions(registry_version: u64) -> tatarus_connector::DecisionVersio
         ]
         .into(),
     }
+}
+
+/// Opens a session with the gateway through the proxy, as a legacy client
+/// does before its first call.
+async fn gateway_session(
+    client: &tatarus_net::Client,
+    destination: &tatarus_net::Destination,
+    token: &str,
+) -> String {
+    let opening = http::Request::post(CONNECTOR_RESOURCE)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Full::new(Bytes::from(initialize_body(0))))
+        .unwrap();
+    let response = client.send(destination, opening, GENEROUS).await.unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK, "no session");
+    let session = response.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    drop(response.into_body().collect().await);
+    session
 }
 
 // ---- The tests ---------------------------------------------------------------
