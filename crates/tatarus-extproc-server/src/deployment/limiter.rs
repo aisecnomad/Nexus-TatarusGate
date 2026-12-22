@@ -25,9 +25,12 @@ const WINDOW_MS: i64 = 60_000;
 /// record.
 pub(crate) const DISCOVERY_PER_MINUTE: usize = 120;
 /// What a legacy client asks before its first call: `initialize`, the
-/// `initialized` notification and `tools/list`. No allowance is smaller, or a
-/// route with a low rate could not be connected to.
+/// `initialized` notification and `tools/list`. No caller's allowance is
+/// smaller, or a route with a low rate could not be connected to.
 const HANDSHAKE_AND_LIST: usize = 3;
+/// The least a route with a rate answers: room for two callers to connect, so
+/// that one alone cannot take it all.
+const LEAST_ROUTE_ALLOWANCE: usize = 2 * HANDSHAKE_AND_LIST;
 /// Callers counted at once.
 const MAX_DISCOVERY_CALLERS: usize = 4096;
 
@@ -62,10 +65,11 @@ impl DiscoveryLimiter {
     /// in the last minute, a further one is refused and none is forgotten.
     ///
     /// `rate` is the route's calls per minute. A route that has one answers at
-    /// most that many requests a minute, apart from its calls, and one caller
-    /// at most half as many, so that it cannot keep the others from
-    /// connecting. Neither allowance is under one handshake and list, and one
-    /// caller never has more than [`DISCOVERY_PER_MINUTE`].
+    /// most that many requests a minute, apart from its calls and never fewer
+    /// than two handshakes and lists. One caller is answered at most half the
+    /// rate, never fewer than one handshake and list and never more than
+    /// [`DISCOVERY_PER_MINUTE`], so that it alone cannot keep another from
+    /// connecting. Several callers together can.
     pub(crate) fn take(
         &mut self,
         caller: DiscoveryCaller,
@@ -86,7 +90,7 @@ impl DiscoveryLimiter {
         let mut route = rate.map(|rate| {
             let taken = self.routes.entry(caller.0.clone()).or_default();
             forget_before(taken, floor);
-            (rate.max(HANDSHAKE_AND_LIST), taken)
+            (rate.max(LEAST_ROUTE_ALLOWANCE), taken)
         });
         if let Some((allowance, taken)) = &route
             && taken.len() >= *allowance
@@ -303,13 +307,18 @@ mod tests {
     }
 
     #[test]
-    fn a_low_rate_still_leaves_room_to_connect() {
+    fn a_low_rate_still_leaves_a_second_caller_room_to_connect() {
         let now = UnixMillis(1_000_000);
-        for rate in [0, 1, 2, 3] {
+        for rate in 0..=7 {
             let mut limiter = DiscoveryLimiter::new();
             assert_eq!(answered(&mut limiter, 1, rate, now), 3, "rate {rate}");
-            assert_eq!(answered(&mut limiter, 2, rate, now), 0, "rate {rate}");
+            assert_eq!(answered(&mut limiter, 2, rate, now), 3, "rate {rate}");
         }
+        // Two callers together can take all a low rate answers.
+        let mut limiter = DiscoveryLimiter::new();
+        assert_eq!(answered(&mut limiter, 1, 4, now), 3);
+        assert_eq!(answered(&mut limiter, 2, 4, now), 3);
+        assert_eq!(answered(&mut limiter, 3, 4, now), 0);
     }
 
     #[test]

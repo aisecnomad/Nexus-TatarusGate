@@ -973,8 +973,8 @@ async fn discovery_leaves_every_call_slot_of_the_route_free() {
         let (status, _) = answered(&mut envoy, &world, &headers, &discover).await;
         statuses.push(status);
     }
-    // One caller has three of the four a minute this route answers, the
-    // handshake among them.
+    // One caller is answered three a minute on a route of four, the handshake
+    // among them.
     assert_eq!(statuses, [200, 200, 429, 429, 429, 429, 429, 429]);
     assert!(eventually(|| gateway.route_slots_taken(&route) == 0).await);
 

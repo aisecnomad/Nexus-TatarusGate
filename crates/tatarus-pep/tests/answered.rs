@@ -1,7 +1,8 @@
 //! A request the enforcement point answers itself, such as `initialize` or
 //! `tools/list`, ends at [`Admitted::answered`]. The Engine is never asked
 //! and nothing is forwarded, but the call is still judged against the
-//! revocation copy as it is now, and its slot stays taken.
+//! revocation copy as it is now, and this crate settles its slot rather than
+//! releasing it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

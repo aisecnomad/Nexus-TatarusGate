@@ -455,7 +455,8 @@ impl<'c> Admitted<'c> {
     /// [`Cleared::revocation`] applies before a dispatch, judged against the
     /// route's target. On success the call owes only its slot, which stays
     /// taken: the enforcement point did the work, so a caller cannot repeat
-    /// it without limit. On a refusal the slot is released.
+    /// it without limit. A deployment that has already given the slot back
+    /// has to bound repetition itself. On a refusal the slot is released.
     ///
     /// # Errors
     /// - A kill in the copy is `revoked`.

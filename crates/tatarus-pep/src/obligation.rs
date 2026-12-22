@@ -108,7 +108,8 @@ impl Orphan {
 
     /// What a request the enforcement point answered itself owes. Nothing
     /// was sent, and the slot gate 3 gave it stays taken, so the request
-    /// cannot be repeated without limit.
+    /// cannot be repeated without limit. Settling a slot the deployment gave
+    /// back earlier does nothing, and such a deployment bounds repeats itself.
     pub(crate) fn served(tag: CallTag, trace_id: &TraceId, reservation: Reservation) -> Self {
         Self {
             tag,

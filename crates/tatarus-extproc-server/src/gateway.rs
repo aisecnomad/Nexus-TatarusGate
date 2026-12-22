@@ -167,8 +167,9 @@ pub trait RequestSink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalAnswer {
     /// The request is answered. The server judges the call once more against
-    /// the revocation copy before the reply leaves, and its rate slot stays
-    /// taken.
+    /// the revocation copy before the reply leaves. Its rate slot stays taken
+    /// unless the ports have given it back, and ports that do must bound how
+    /// often a caller is answered themselves.
     Served(HttpReply),
     /// The request is refused. Its rate slot is released, as for every refusal
     /// before the Engine.

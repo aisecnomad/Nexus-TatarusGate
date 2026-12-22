@@ -24,8 +24,8 @@ until the first stable release.
   served definition matches its signed pin and that the caller may use. They
   are answered only for an agent with a grant on that server. They do not count
   against the route's rate for calls and have an allowance of their own: as
-  many again, half of that for one caller, and never more than 120 a minute for
-  one (ADR 0033).
+  many again and never fewer than six, with one caller held to half the rate,
+  at least three and at most 120 a minute (ADR 0033).
 - `examples/mcp-client`, the official MCP Python client with hash-pinned
   dependencies, and a stock Envoy workflow step that runs it in both protocol
   eras.

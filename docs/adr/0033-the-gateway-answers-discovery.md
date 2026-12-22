@@ -52,14 +52,14 @@ list of tools is what a model is given to choose from.
 6. **Discovery is for granted agents, and is bounded apart from calls.** A
    handshake or a list is answered only for an agent the signed Registry grants
    a scope on that server. Any other is refused `policy_denied`. Gate 3 admits
-   a request before its body says what it is, so a discovery request takes a
-   slot of the route's rate and gives it back once it is known for one: no
-   caller can use up the route's calls by repeating a handshake. What bounds it
-   instead is a window of its own. A route with a rate answers at most that
-   many such requests a minute, and one caller (route, agent and pod) at most
-   half as many, neither under three, which is one handshake and list. One
-   caller is never answered more than 120 times a minute, with a rate or
-   without.
+   a request before its body says what it is, so a discovery request holds a
+   slot of the route's rate while its body is read and gives it back once it is
+   known for one: repeated handshakes do not add up against the route's calls.
+   What bounds them is a window of their own. A route with a rate answers at
+   most that many such requests a minute and never fewer than six, and one
+   caller (route, agent and pod) at most half the rate and never fewer than
+   three, which is one handshake and list. One caller is never answered more
+   than 120 times a minute, with a rate or without.
 7. **A list stops where a dispatch stops.** At the receipt spool's critical
    level a list is refused before the tool server is asked, so listing cannot
    use up what is left for the receipts of calls in flight.
