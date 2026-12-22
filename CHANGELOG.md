@@ -21,15 +21,17 @@ until the first stable release.
   the gateway asked about one call at a time. Budgets, limits and the grant
   debit are still counted under one lock (`SharedEngine`,
   `SharedRelationshipAdapter`).
-- A call whose policy, advisor setting or Engine is replaced while it is being
-  judged is refused with `503 stale_bundle` and `Retry-After`, before anything is
-  reserved or recorded.
-- A call that would spend from a cumulative task grant is judged twice, so OPA
-  sees a second question for it with `task_grant.covered` false. The second
-  answer is used only when another call spends the allowance first.
+- If the policy, advisor setting or Engine changes during evaluation, the
+  Engine rejects a stale permit with `503 stale_bundle` and `Retry-After`
+  before reserving resources. Holds, denials and outages stand.
+- For a cumulative task grant, both policy rulings use the same record
+  lookup. The second ruling treats `task_grant.covered` as false and applies
+  if the Engine cannot confirm the debit, including when the allowance is
+  exhausted or the journal is unavailable.
 - `RelationshipGate::new` (`tatarus-extproc-server`) takes a store that can be cloned
   (`RelationshipStoreHandles`). `EngineDecisionRecord` has a new field,
-  `floor_version`.
+  `floor_version`. The `DecisionEngine` methods `new`, `with_advisor` and
+  `policy_store` can no longer be called in a const context.
 
 ## [Engineering checkpoint] - 2026-12-19
 

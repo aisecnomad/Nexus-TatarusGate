@@ -492,6 +492,56 @@ fn the_grant_cumulative_window_survives_a_new_engine_and_an_unknown_outcome() {
     );
 }
 
+#[test]
+fn both_grant_rulings_use_one_record_lookup_per_call() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tatarus_engine::{AdvisorFailure, AdvisorVerdict, PolicyAdvisorPort};
+    use tatarus_policy::DecisionInput;
+
+    struct Records(AtomicUsize);
+
+    impl RecordCheck for Records {
+        fn related(&self, sub: &Subject, tool: &Tool, record: &Value, now: UnixMillis) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Relationship.related(sub, tool, record, now)
+        }
+    }
+
+    struct Advisor(Vec<DecisionInput>);
+
+    impl PolicyAdvisorPort for Advisor {
+        fn consult(&mut self, input: &DecisionInput) -> Result<AdvisorVerdict, AdvisorFailure> {
+            self.0.push(input.clone());
+            Ok(AdvisorVerdict::NoObjection)
+        }
+    }
+
+    let f = Fixture::new();
+    let journal = tempfile::tempdir().unwrap();
+    let records = Arc::new(Records(AtomicUsize::new(0)));
+    let mut engine = f
+        .engine()
+        .with_advisor(true)
+        .with_record_check(records.clone())
+        .with_grant_counter(Arc::new(GrantJournal::new(journal.path())));
+    let mut req = f.request(case_bounds(), true);
+
+    // The first debit succeeds. The second exceeds the remaining allowance
+    // and takes the prepared hold. Each call has its own record snapshot.
+    for (n, expected) in [(1, RecordedOutcome::Allow), (2, RecordedOutcome::Hold)] {
+        req.operation_id = OperationId::from_random([n; 16]);
+        let mut advisor = Advisor(Vec::new());
+        let output = engine.evaluate_call(&req, &mut advisor, NOW);
+        assert_eq!(output.record.outcome, expected);
+        assert_eq!(records.0.load(Ordering::Relaxed), usize::from(n));
+        let [mut covered, spent]: [DecisionInput; 2] = advisor.0.try_into().unwrap();
+        assert!(covered.context.record_in_task_scope);
+        assert!(covered.context.task_grant.covered);
+        covered.context.task_grant.covered = false;
+        assert_eq!(covered, spent);
+    }
+}
+
 /// Two refunds of 3,000 are judged at the same moment under one allowance of
 /// 5,000, and both rulings say it covers them. Only one can have it. The other
 /// ends as the policy rules when the allowance is spent: held for approval,

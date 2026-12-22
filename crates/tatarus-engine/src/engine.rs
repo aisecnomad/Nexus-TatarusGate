@@ -765,6 +765,7 @@ impl EngineCallRequest<'_> {
     }
 }
 
+#[derive(Clone)]
 struct ValidatedCall {
     canonical: tatarus_canon::Value,
     input: DecisionInput,
@@ -1327,21 +1328,24 @@ impl DecisionEngine {
 impl Evaluation {
     /// Judges the call. May wait on the advisor and the record check.
     ///
-    /// A call that would charge a grant's cumulative allowance is judged
-    /// twice, as asked and as if the allowance were already spent. Whether it
-    /// is spent is only known when the call is committed, and the commit must
-    /// not wait for a second answer.
+    /// A call that would charge a grant's cumulative allowance needs two
+    /// policy rulings, as asked and as if the allowance were already spent.
+    /// Both must use the same Gate 4 facts, including the record lookup.
+    /// Only the debit at commit tells us which ruling to use.
     pub(crate) fn judge(
         self,
         req: &EngineCallRequest<'_>,
         advisor: &mut dyn PolicyAdvisorPort,
         now: UnixMillis,
     ) -> Judgement {
-        let mut judgement = self.judge_once(req, advisor, now, true);
+        let validated = self.rules.validate_call(req, now, self.reused);
+        let mut judgement = self.judge_once(req, advisor, validated);
         if let Continue(permitted) = &mut judgement.ruling
             && permitted.call.spends_grant()
         {
-            permitted.if_spent = Some(self.judge_once(req, advisor, now, false));
+            let mut spent = permitted.call.clone();
+            spent.input.context.task_grant.covered = false;
+            permitted.if_spent = Some(self.judge_once(req, advisor, Ok(spent)));
         }
         judgement
     }
@@ -1350,12 +1354,11 @@ impl Evaluation {
         &self,
         req: &EngineCallRequest<'_>,
         advisor: &mut dyn PolicyAdvisorPort,
-        now: UnixMillis,
-        spending_available: bool,
+        validated: Result<ValidatedCall, Reason>,
     ) -> Judgement {
         let rules = &self.rules;
         let mut facts = EvaluationFacts::new(rules.policy_store.floor_version());
-        let ruling = match rules.validate_call(req, now, self.reused, spending_available) {
+        let ruling = match validated {
             Err(reason) => Break(req.deny(reason, Stage::Validate)),
             Ok(call) => {
                 facts.task_grant_digest = call.input.context.task_grant.digest;
@@ -1385,7 +1388,6 @@ impl Rules {
         req: &EngineCallRequest<'_>,
         now: UnixMillis,
         reused: bool,
-        spending_available: bool,
     ) -> Result<ValidatedCall, Reason> {
         let limits = &tatarus_canon::Limits::DEFAULT;
         let canonical = tatarus_canon::parse(req.raw_arguments_json, limits)
@@ -1418,7 +1420,7 @@ impl Rules {
 
         let argument = registered.record_argument.as_deref();
         let mut grant = grant::assess(req, &canonical, argument, self.record_check.as_deref(), now);
-        if !grant.charges.is_empty() && (!spending_available || self.grant_counter.is_none()) {
+        if !grant.charges.is_empty() && self.grant_counter.is_none() {
             grant.facts.covered = false;
         }
         let input = DecisionInput {
