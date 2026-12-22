@@ -11,8 +11,9 @@ change branch protection.
 
 The run's step summary carries the measured line coverage, the committed
 baseline, and the verdict. The `coverage-json` artifact (kept 30 days) is
-the full LLVM export for the current tree and, during bootstrap, a separate
-export for the pinned reference. Inspect per-file totals to locate a drop.
+the full LLVM export for the current tree, and during bootstrap the
+`coverage-reference-json` artifact holds the separate export for the pinned
+reference. Inspect per-file totals to locate a drop.
 
 Read the number inside its scope, or it misleads:
 

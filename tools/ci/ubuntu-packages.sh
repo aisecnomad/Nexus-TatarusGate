@@ -51,9 +51,13 @@ Signed-By: $root/pgdg.asc
 SOURCES
 fi
 
+# Inherit /etc/apt/apt.conf.d for runner proxy/retry defaults, but clear ambient
+# trusted keyrings because every configured stanza specifies Signed-By:.
 options=(
   -o "Dir::Etc::sourcelist=$root/required.sources"
   -o "Dir::Etc::sourceparts=-"
+  -o "Dir::Etc::trusted=/dev/null"
+  -o "Dir::Etc::trustedparts=/dev/null"
   -o "Dir::State::lists=$root/lists"
   -o "Dir::Cache::pkgcache="
   -o "Dir::Cache::srcpkgcache="

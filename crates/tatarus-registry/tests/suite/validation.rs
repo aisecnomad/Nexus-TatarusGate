@@ -777,6 +777,12 @@ fn only_explicitly_classified_internal_reads_can_request_batches() {
         read_tool("transfer_status", "ledger:read").with_idempotent(false),
         read_tool("transfer_status", "ledger:read")
             .with_action_classes(vec![ActionClass::ProductionDatabase]),
+        read_tool("transfer_status", "ledger:read")
+            .with_source_labels(tatarus_registry::SourceLabels::new(false, true)),
+        read_tool("transfer_status", "ledger:read")
+            .with_source_labels(tatarus_registry::SourceLabels::new(true, false)),
+        read_tool("transfer_status", "ledger:read").with_output_zone(tatarus_core::DataZone::Zone1),
+        read_tool("transfer_status", "ledger:read").with_output_zone(tatarus_core::DataZone::Zone3),
     ] {
         assert!(matches!(
             refused(|f| {
@@ -785,6 +791,22 @@ fn only_explicitly_classified_internal_reads_can_request_batches() {
             ValidationError::InvalidBatchedReads { .. }
         ));
     }
+    assert!(matches!(
+        refused(|f| {
+            let backend = f
+                .backends
+                .iter_mut()
+                .find(|b| b.name.as_str() == "ledger")
+                .unwrap();
+            *backend = backend.clone().with_trust_tier(TrustTier::new(2).unwrap());
+            *backend
+                .tools
+                .iter_mut()
+                .find(|t| t.name.as_str() == "transfer_status")
+                .unwrap() = read_tool("transfer_status", "ledger:read").with_batched_reads();
+        }),
+        ValidationError::InvalidBatchedReads { .. }
+    ));
 }
 
 #[test]

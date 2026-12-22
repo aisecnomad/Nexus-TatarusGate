@@ -534,6 +534,7 @@ fn the_full_bound_evicts_the_oldest_at_65_537_trees() {
         let tree = txn(n);
         let record = CallRecord {
             tree_id: tree_identity(&td, &tree).unwrap(),
+            backend: None,
             tool_name: tool.clone(),
             call_signature: Sha256Digest::from_bytes([1; 32]),
         };

@@ -98,8 +98,9 @@ impl Supervisor {
         );
         let (auth, mut notifier) = adapters.build(client, clock.clone())?;
         let session = Zeroizing::new(open.session);
+        let proof = Zeroizing::new(open.proof);
         let login = auth.authenticate(&open.origin, &session).await?;
-        let (registered, rule) = host.register_annotation(admission, preview, open.proof)?;
+        let (registered, rule) = host.register_annotation(admission, preview, (*proof).clone())?;
         let id = registered.ticket_id;
         // SelfUser alone is eligible. There are no group rules, linked trees
         // or delegated actors. Recheck active status at the IdP on both actions.

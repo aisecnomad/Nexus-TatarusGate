@@ -146,7 +146,15 @@ impl Pilot {
             result = pilot => result,
         };
         let _stopped = shutdown.send(());
-        service.await.context("embedded Token Service failed")?;
+        match tokio::time::timeout(Duration::from_secs(10), &mut service).await {
+            Ok(joined) => {
+                joined.context("embedded Token Service failed")?;
+            }
+            Err(_) => {
+                service.abort();
+                tracing::error!("embedded Token Service did not stop within 10s; aborted");
+            }
+        }
         result
     }
 }

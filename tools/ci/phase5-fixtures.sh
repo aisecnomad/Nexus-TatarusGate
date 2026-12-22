@@ -12,8 +12,8 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd "$work"
 
 download() {
-  curl --proto '=https' --proto-redir '=https' --retry 3 --fail --silent --show-error \
-    --location --max-time 180 "$1" --output "$2"
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --fail --silent --show-error \
+    --location --max-time 180 --max-filesize 536870912 "$1" --output "$2"
   printf '%s  %s\n' "$3" "$2" | sha256sum --check --strict -
 }
 

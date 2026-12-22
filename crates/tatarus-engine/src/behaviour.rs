@@ -29,7 +29,8 @@ use tatarus_behaviour_detector::{
     TreeCounters, Verdict, check, complete,
 };
 use tatarus_core::{
-    Clock, Reason, Sha256Digest, SpiffeId, SpiffeIdError, ToolName, TrustDomain, Txn, UnixMillis,
+    BackendName, Clock, Reason, Sha256Digest, SpiffeId, SpiffeIdError, ToolName, TrustDomain, Txn,
+    UnixMillis,
 };
 
 /// The most delegation trees a [`BehaviourMonitor`] tracks at once.
@@ -101,14 +102,36 @@ impl BehaviourMonitor {
 
     /// A monitor on `profile` with the default bounds.
     ///
+    /// Suppresses Registry `batched_reads` opt-ins in favour of the explicit
+    /// `profile`. Use [`Self::with_default_profile`] or
+    /// [`Self::with_default_profile_and_bounds`] to retain Registry opt-ins.
+    ///
     /// # Errors
     /// Returns [`BehaviourMonitorError::Profile`] when `profile` fails [`Profile::validate`].
     pub fn new(profile: Profile) -> Result<Self, BehaviourMonitorError> {
         Self::with_bounds(profile, MAX_TRACKED_TREES, DEFAULT_TREE_IDLE)
     }
 
+    /// A monitor on [`DEFAULT_PROFILE`] with custom bounds, retaining signed
+    /// Registry `batched_reads` opt-ins.
+    ///
+    /// # Errors
+    /// Returns [`BehaviourMonitorError`] when `max_trees` or `idle` is zero.
+    pub fn with_default_profile_and_bounds(
+        max_trees: usize,
+        idle: Duration,
+    ) -> Result<Self, BehaviourMonitorError> {
+        let mut monitor = Self::with_bounds(DEFAULT_PROFILE, max_trees, idle)?;
+        monitor.use_registry_profile = true;
+        Ok(monitor)
+    }
+
     /// A monitor on `profile` tracking at most `max_trees` trees and forgetting a
     /// tree unseen for `idle`.
+    ///
+    /// Suppresses Registry `batched_reads` opt-ins in favour of the explicit
+    /// `profile`. Use [`Self::with_default_profile_and_bounds`] to tune bounds
+    /// while keeping Registry opt-ins enabled.
     ///
     /// # Errors
     /// Returns [`BehaviourMonitorError`] when the profile does not validate, when
@@ -140,6 +163,16 @@ impl BehaviourMonitor {
     #[must_use]
     pub const fn profile(&self) -> &Profile {
         &self.profile
+    }
+
+    /// The active profile applied for a call with `batched_read`.
+    #[must_use]
+    pub const fn active_profile(&self, batched_read: bool) -> &Profile {
+        if self.use_registry_profile && batched_read {
+            &BATCHED_READ_PROFILE
+        } else {
+            &self.profile
+        }
     }
 
     /// The tracked-tree bound.
@@ -352,6 +385,21 @@ pub fn call_signature(tool: &ToolName, canonical_arguments: &[u8]) -> Sha256Dige
     ]))
 }
 
+/// Like [`call_signature`], additionally framing the backend name so identical
+/// tool names and arguments on distinct backends never collide.
+#[must_use]
+pub fn call_signature_for_backend(
+    backend: &BackendName,
+    tool: &ToolName,
+    canonical_arguments: &[u8],
+) -> Sha256Digest {
+    tatarus_crypto::sha256(&tatarus_crypto::frame_fields(&[
+        backend.as_str().as_bytes(),
+        tool.as_str().as_bytes(),
+        canonical_arguments,
+    ]))
+}
+
 /// The canonical [`Reason`] for an anomaly of `kind`.
 ///
 /// - [`AnomalyKind::StepBudgetExhausted`] is [`Reason::CallBudgetExhausted`]: the
@@ -402,6 +450,7 @@ mod tests {
         let td = TrustDomain::parse("corp.example").unwrap();
         CallRecord {
             tree_id: tree_identity(&td, tree).unwrap(),
+            backend: None,
             tool_name: ToolName::parse("read_file").unwrap(),
             call_signature: Sha256Digest::from_bytes([7; 32]),
         }
@@ -422,6 +471,39 @@ mod tests {
         let a = call_signature(&ToolName::parse("ab").unwrap(), b"c");
         let b = call_signature(&ToolName::parse("a").unwrap(), b"bc");
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn call_signature_for_backend_separates_backends_and_boundaries() {
+        let alpha = BackendName::parse("alpha").unwrap();
+        let beta = BackendName::parse("beta").unwrap();
+        let tool = ToolName::parse("status").unwrap();
+        assert_ne!(
+            call_signature_for_backend(&alpha, &tool, b"{}"),
+            call_signature_for_backend(&beta, &tool, b"{}")
+        );
+        assert_ne!(
+            call_signature_for_backend(
+                &BackendName::parse("ab").unwrap(),
+                &ToolName::parse("c").unwrap(),
+                b"d"
+            ),
+            call_signature_for_backend(
+                &BackendName::parse("a").unwrap(),
+                &ToolName::parse("bc").unwrap(),
+                b"d"
+            )
+        );
+    }
+
+    #[test]
+    fn with_default_profile_and_bounds_retains_registry_opt_in() {
+        let bounded =
+            BehaviourMonitor::with_default_profile_and_bounds(16, DEFAULT_TREE_IDLE).unwrap();
+        assert_eq!(bounded.active_profile(true), &BATCHED_READ_PROFILE);
+        assert_eq!(bounded.active_profile(false), &DEFAULT_PROFILE);
+        let custom = BehaviourMonitor::with_bounds(DEFAULT_PROFILE, 16, DEFAULT_TREE_IDLE).unwrap();
+        assert_eq!(custom.active_profile(true), &DEFAULT_PROFILE);
     }
 
     #[test]
