@@ -941,7 +941,10 @@ async fn check_mcp_client(
             .args(["--mode", mode])
             .kill_on_drop(true)
             .output();
-        let output = tokio::time::timeout(GENEROUS, run)
+        // A new interpreter imports the whole SDK before it sends anything,
+        // which from a cold file cache can outlast one gateway deadline. This
+        // bound only stops a hang.
+        let output = tokio::time::timeout(GENEROUS.saturating_mul(12), run)
             .await
             .expect("the MCP client did not finish")
             .unwrap();
