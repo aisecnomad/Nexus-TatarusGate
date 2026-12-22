@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "ci"))
 sys.path.insert(0, str(ROOT / "deploy" / "rehearsal" / "commission"))
 import engineering_distribution as distribution
+import kind_read
 from kind_read import verify_services
 
 CHART = ROOT / "deploy" / "helm" / "tatarusgate"
@@ -282,7 +284,7 @@ class CompositeChartTests(unittest.TestCase):
         self.assertTrue(permits(policies, self.pod("processor"), self.pod("wal"), 8443))
         self.assertFalse(permits(policies, self.pod("processor"), self.pod("gateway"), 8443))
 
-        # Connector, revocation, and WAL have zero lateral egress.
+        # Connector, revocation, and WAL have zero lateral egress by default.
         for isolated in ("connector", "revocation", "wal"):
             for target, port in (
                 ("gateway", 8443),
@@ -464,6 +466,110 @@ class CompositeChartTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "wrong target container"):
             verify_services(services, changed, gateway, "r1a")
 
+    def test_certificate_refresh_is_opt_in_and_opens_only_dns_and_tokend(self) -> None:
+        self.assertEqual(self.documents, render({"refreshWorkingCertificates": False}))
+        on, off = (
+            {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
+            for docs in (render({"refreshWorkingCertificates": True}), self.documents)
+        )
+        self.assertEqual(on.keys(), off.keys())
+        self.assertEqual(
+            {key for key in on if on[key] != off[key]},
+            {
+                ("StatefulSet", "r1a-processor"),
+                ("StatefulSet", "r1a-connector"),
+                ("NetworkPolicy", "r1a-connector-traffic"),
+                ("NetworkPolicy", "r1a-tokend-traffic"),
+            },
+        )
+        for role, added in (
+            ("processor", ["--refresh-working-certificates"]),
+            ("connector", ["--token-service-address", "r1a-tokend:8443"]),
+        ):
+            with_refresh, without = (
+                next(
+                    container["args"]
+                    for container in docs[("StatefulSet", f"r1a-{role}")]["spec"]["template"]["spec"]["containers"]
+                    if container["name"] == role
+                )
+                for docs in (on, off)
+            )
+            self.assertNotIn(added[0], without)
+            at = with_refresh.index(added[0])
+            self.assertEqual(with_refresh[at : at + len(added)], added)
+            self.assertEqual(with_refresh[:at] + with_refresh[at + len(added) :], without)
+
+        # The connector shares its Pod's egress rules with the backend and init containers.
+        policy = ("NetworkPolicy", "r1a-connector-traffic")
+        self.assertEqual(off[policy]["spec"]["egress"], [])
+        self.assertEqual(
+            on[policy]["spec"]["egress"],
+            [
+                {
+                    "to": [
+                        {
+                            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                            "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+                        }
+                    ],
+                    "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+                },
+                {
+                    "to": [{"podSelector": {"matchLabels": self.pod("tokend")[2]}}],
+                    "ports": [{"protocol": "TCP", "port": 8443}],
+                },
+            ],
+        )
+        tokend = ("NetworkPolicy", "r1a-tokend-traffic")
+        from_connector = {
+            "from": [{"podSelector": {"matchLabels": self.pod("connector")[2]}}],
+            "ports": [{"protocol": "TCP", "port": 8443}],
+        }
+        self.assertNotIn(from_connector, off[tokend]["spec"]["ingress"])
+        self.assertCountEqual(
+            on[tokend]["spec"]["ingress"],
+            [*off[tokend]["spec"]["ingress"], from_connector],
+        )
+
+    def test_the_rehearsal_expects_what_the_rendered_policies_allow(self) -> None:
+        """Run the live isolation check's expectations against the policies of its own values.
+
+        Only the nightly rehearsal runs them against Calico. A change to one side alone fails here.
+        """
+        image = "registry.invalid/services@sha256:" + "1" * 64
+        values = kind_read.values(image, kind_read.ENVOY, "2" * 64, "3" * 64)
+        self.assertIs(values["refreshWorkingCertificates"], True)
+        policies = by_kind(render(values), "NetworkPolicy")
+        caller = kind_read.checker(image)["metadata"]
+        sources = {
+            caller["name"]: (
+                kind_read.NAMESPACE,
+                {"kubernetes.io/metadata.name": kind_read.NAMESPACE},
+                caller["labels"],
+            ),
+            kind_read.GATEWAY_PROBE: self.pod("gateway"),
+            kind_read.PROCESSOR_PROBE: self.pod("processor"),
+            kind_read.CONNECTOR_PROBE: self.pod("connector"),
+        }
+        # Each Pod's address is the name of its role, so the fake probe can tell them apart.
+        pods = {kind_read.stateful_pod_name(role): {"status": {"podIP": role}} for role in kind_read.STATEFUL_ROLES}
+        pods["envoy"] = {"status": {"podIP": "gateway"}}
+        ports = {role: 9443 if role == "processor" else 8443 for role in kind_read.ROLES}
+
+        def probe(_kube, source, role, port):
+            target = self.pod("wal" if role in kind_read.WALS else role)
+            return "open" if permits(policies, sources[source], target, port) else "timeout"
+
+        with mock.patch.multiple(
+            kind_read, checked=mock.DEFAULT, service_ports=lambda *_: ports, tcp_probe=probe
+        ):
+            seen = kind_read.verify_network_isolation([], pods, "envoy", image)["probes"]
+        reached = {name for name, state in seen.items() if state == "open"}
+        self.assertTrue(all(name.endswith("_denied") != (name in reached) for name in seen), seen)
+        self.assertEqual(
+            {name for name in reached if name.startswith("connector_to_")}, {"connector_to_tokend"}
+        )
+
     def test_staged_certificate_refresh_replaces_only_consumer_inputs(self):
         replacements = {"processor": "processor-config-v2", "connector": "connector-config-v2"}
         docs = render({"configMaps": replacements})
@@ -552,6 +658,9 @@ class CompositeChartTests(unittest.TestCase):
             {"bootstrap": {"backend": False, "revocation": True, "notAfter": None}},
             {"bootstrap": {"backend": True, "revocation": False, "notAfter": 0}},
             {"unknownTopLevelKey": True},
+            # In a template the string "false" is true.
+            {"refreshWorkingCertificates": "false"},
+            {"refreshWorkingCertificates": None},
         ]
         for bad in invalid:
             with self.subTest(bad=bad):

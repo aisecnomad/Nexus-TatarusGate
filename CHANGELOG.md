@@ -9,6 +9,13 @@ until the first stable release.
 ## [Unreleased]
 
 ### Added
+- The Helm chart supports automatic signing certificate refresh. Set
+  `refreshWorkingCertificates: true` to let the processor and connector follow
+  key rotations and Token Service restarts. This allows the entire connector
+  Pod, including the records backend and init containers, to reach the Token
+  Service and cluster DNS. The default remains isolated and requires manual
+  restaging after each rotation or restart. Both modes require an initial
+  certificate file for the processor.
 - JSON Schema definitions for TaskGrant, Refusal, KillSwitchSignal,
   AgentManifest and GatewayRequest wire types (`schemas/`).
 - Community health files: CODE_OF_CONDUCT.md, GOVERNANCE.md, SUPPORT.md,
