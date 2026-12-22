@@ -9,7 +9,7 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use common::deployment::{
@@ -362,7 +362,7 @@ async fn read_body(envoy: &mut common::envoy::Client, tag: &str) -> ProcessingRe
 }
 
 /// The status, reason and stage of a refused call, after checking that it left
-/// nothing behind: no intent, no minted credential and no slot of the rate.
+/// no WAL append, no token exchange and no occupied route slot.
 fn refused_without_a_trace(
     world: &World,
     gateway: &Gateway,
@@ -376,7 +376,7 @@ fn refused_without_a_trace(
             .unwrap()
             .to_owned()
     };
-    assert!(world.replicas.sorted(&world.pki.roots).intents.is_empty());
+    assert_eq!(world.replicas.appends_attempted(), 0);
     assert!(world.exchange.asked.lock().unwrap().is_empty());
     assert_eq!(
         gateway.route_slots_taken(&RouteId::parse(ROUTE).unwrap()),
@@ -421,25 +421,25 @@ async fn a_credential_that_expires_while_the_tools_are_listed_is_refused() {
     }
 }
 
-/// The Registry and the trust roots were replaced while the tool list was
-/// fetched. What the call was prepared with is no longer what the gateway
-/// trusts, so the caller has to try again.
+/// A new Registry version replaces the trust snapshot during the fetch.
+/// Even with unchanged roots and working certificates, the caller must retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_is_refused_when_trust_is_replaced_while_the_tools_are_listed() {
     let mut world = World::new();
     let (first, second) = (world.credential(), world.credential());
-    let live: Arc<OnceLock<Gateway>> = Arc::default();
+    let live: Arc<OnceLock<Weak<Deployment<StubExchange>>>> = Arc::default();
     let next: Arc<Mutex<Option<TrustState>>> = Arc::default();
     world.inventory = Arc::new(Meanwhile({
         let (live, next) = (Arc::clone(&live), Arc::clone(&next));
         move || {
             if let Some(trust) = next.lock().unwrap().take() {
-                live.get().unwrap().replace_trust(trust).unwrap();
+                let gateway = live.get().unwrap().upgrade().unwrap();
+                gateway.replace_trust(trust).unwrap();
             }
         }
     }));
     let (harness, gateway) = serve(&mut world, Some(600)).await;
-    assert!(live.set(Arc::clone(&gateway)).is_ok());
+    assert!(live.set(Arc::downgrade(&gateway)).is_ok());
     let mut file = world.registry_file(Some(600));
     file.version = 2;
     let current = gateway.trust();
@@ -452,6 +452,7 @@ async fn a_call_is_refused_when_trust_is_replaced_while_the_tools_are_listed() {
 
     let (_, tag) = admitted(&mut envoy, &world, &first).await;
     let reply = read_body(&mut envoy, &tag).await;
+    assert_eq!(gateway.trust().registry.version(), file.version);
     assert_eq!(
         refused_without_a_trace(&world, &gateway, &reply),
         (503, "stale_bundle".to_owned(), "gate4".to_owned())
