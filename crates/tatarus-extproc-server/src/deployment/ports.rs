@@ -42,6 +42,7 @@ use tatarus_wal::statement::BundleVersions;
 
 use super::authority::ApprovedWrite;
 use super::response::{ContextCell, ResponseContext, RouteResponse};
+use super::shares::CallerShare;
 use super::spool::{ReceiptSpoolGate, SpoolReceiptContext, SpoolRecordInput};
 use super::{Shared, TrustState};
 use crate::gateway::RequestSink;
@@ -172,6 +173,9 @@ pub struct RoutePorts {
     headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
     verified: Option<Verified>,
+    /// The call's place among those its caller may hold, from admission until
+    /// the request path ends and the ports are dropped.
+    share: Option<CallerShare>,
     /// The tool the Engine allowed, for the dispatch-time revocation and assurance checks.
     allowed_tool: Option<ToolName>,
     /// The MCP headers `forward_tools_call` wrote for the allowed call.
@@ -218,6 +222,7 @@ impl RoutePorts {
                 headers: Vec::new(),
                 body: Vec::new(),
                 verified: None,
+                share: None,
                 allowed_tool: None,
                 upstream: Vec::new(),
             },
@@ -1076,7 +1081,34 @@ impl Ports<Vec<u8>> for RoutePorts {
         self.view(token, None)
     }
 
+    /// Gate 3. The caller must have room among the calls it may hold, and the
+    /// route must have a slot left in its rate. The caller's own limit comes
+    /// first: a route's rate is shared by everyone who may call it, and a call
+    /// that is refused here takes nothing from the others.
     fn admit(&mut self, call: &Call<'_>, _token: Option<&TokenFacts>) -> Port<AdmissionAnswer> {
+        // Gate 2 has verified a credential, and the Registry admits no agent
+        // outside a namespace. A call without either has no tenant to count
+        // it under and is refused.
+        let verified = self.verified.as_ref().ok_or(PortFailure::Malformed)?;
+        let tenant = verified
+            .agent
+            .spiffe_id
+            .namespace()
+            .ok_or(PortFailure::Malformed)?;
+        let Some(share) = self
+            .shared
+            .callers()
+            .take(tenant, verified.claims.txn.clone())
+            .map_err(|_| PortFailure::Unavailable)?
+        else {
+            tracing::debug!(
+                agent = %verified.agent.spiffe_id,
+                "the caller holds all the calls it may; refused at gate 3"
+            );
+            return Ok(AdmissionAnswer::RateLimited {
+                retry_after_secs: Some(1),
+            });
+        };
         let rate = self
             .route
             .as_ref()
@@ -1087,7 +1119,10 @@ impl Ports<Vec<u8>> for RoutePorts {
             .with_limiter(|limiter| limiter.reserve(&call.route, rate, now))
             .map_err(|_| PortFailure::Unavailable)?;
         Ok(match reserved {
-            Ok(reservation) => AdmissionAnswer::Admitted(reservation),
+            Ok(reservation) => {
+                self.share = Some(share);
+                AdmissionAnswer::Admitted(reservation)
+            }
             Err(limited) => AdmissionAnswer::RateLimited {
                 retry_after_secs: Some(limited.retry_after_secs),
             },

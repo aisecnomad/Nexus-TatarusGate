@@ -879,6 +879,40 @@ fn inventory_has_a_nonzero_budget_inside_the_message_timeout() {
 }
 
 #[test]
+fn a_caller_limit_that_limits_nothing_or_refuses_everyone_stops_the_binary() {
+    let files = Files::new();
+    for (limits, diagnostic) in [
+        (
+            ["--max-in-flight-per-tenant", "0"].as_slice(),
+            "must be above zero",
+        ),
+        (&["--max-in-flight-per-tree", "0"], "must be above zero"),
+        // The server runs 256 calls unless it is told otherwise.
+        (
+            &["--max-in-flight-per-tenant", "257"],
+            "one tenant may hold 257 calls, and the server runs only 256",
+        ),
+        // A tenant may then hold a quarter of 40.
+        (
+            &["--max-in-flight", "40", "--max-in-flight-per-tree", "11"],
+            "one delegation tree may hold 11 calls, and its tenant only 10",
+        ),
+    ] {
+        let mut command = files.serve(NOWHERE);
+        command.args(limits);
+        let (succeeded, said) = Running::start(command).exit();
+        assert!(!succeeded, "{said}");
+        assert!(
+            said.contains("--max-in-flight-per-tenant and --max-in-flight-per-tree"),
+            "{said}"
+        );
+        assert!(said.contains(diagnostic), "{said}");
+        assert!(!said.contains("serving on"), "{said}");
+        assert!(files.state_files().is_empty(), "{:?}", files.state_files());
+    }
+}
+
+#[test]
 fn the_binary_refuses_a_message_timeout_that_leaves_no_room_for_the_exchange() {
     let files = Files::new();
     // The intent may take 1000 ms and the exchange 1000 ms more, with the

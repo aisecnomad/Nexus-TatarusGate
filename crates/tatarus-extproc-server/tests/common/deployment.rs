@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use tatarus_canon::{Object, Value, canonical_bytes_of};
 use tatarus_core::{
-    ActionClass, BackendName, DataZone, Effect, KeyCustody, ManualClock, Namespace, PersonId,
-    PodUid, ResourceUri, RevocationCheck, ScopeName, Sha256Digest, SpiffeId, Subject, TrustDomain,
-    TrustTier, UnixMillis,
+    ActionClass, BackendName, Clock as _, DataZone, Effect, KeyCustody, ManualClock, Namespace,
+    PersonId, PodUid, ResourceUri, RevocationCheck, ScopeName, Sha256Digest, SpiffeId, Subject,
+    TrustDomain, TrustTier, UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
@@ -24,7 +24,7 @@ use tatarus_dispatch_record::{DispatchRecorder, RecorderConfig};
 use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
 use tatarus_envoy::{ExchangedCredential, TokenExchangePort, TokenExchangeRequest};
 use tatarus_extproc_server::deployment::{
-    CallExchange, Deployment, DeploymentConfig, ExchangeSource, InventoryUnavailable,
+    CallExchange, CallerLimits, Deployment, DeploymentConfig, ExchangeSource, InventoryUnavailable,
     ToolInventory, TrustState,
 };
 use tatarus_mcp::Implementation;
@@ -342,13 +342,14 @@ pub fn catalog_document() -> MinimalEntryCatalogDoc {
 }
 
 fn signed_catalog(
+    document: &MinimalEntryCatalogDoc,
     roots: &TrustRoots,
     reviewers: [&SigningKey; 2],
     now: UnixMillis,
 ) -> SignedEntryCatalog {
     let [first, second] = reviewers;
     let signers: [&dyn Signer; 2] = [first, second];
-    let bytes = sign_minimal_entry_catalog(&catalog_document(), roots, &signers, 2, now).unwrap();
+    let bytes = sign_minimal_entry_catalog(document, roots, &signers, 2, now).unwrap();
     SignedEntryCatalog::load_from_bytes(&bytes, roots, 2, now).unwrap()
 }
 
@@ -356,6 +357,7 @@ fn signed_catalog(
 /// a working key of its own at start, so a credential verifies only against
 /// the working certificate of the service that minted it.
 fn token_service(
+    catalog: &MinimalEntryCatalogDoc,
     km: &SoftwareKeyStore,
     roots: &TrustRoots,
     reviewers: [&SigningKey; 2],
@@ -366,7 +368,7 @@ fn token_service(
         issuer(),
         SignatureAlgorithm::Es256,
         km,
-        signed_catalog(roots, reviewers, now),
+        signed_catalog(catalog, roots, reviewers, now),
         now,
     )
     .unwrap()
@@ -441,6 +443,7 @@ pub struct World {
     pub exchange: StubExchange,
     pub connector_address: String,
     pub inventory: Arc<dyn ToolInventory>,
+    pub caller_limits: CallerLimits,
 }
 
 // The isolated policy and exchange tests have no listening connector.
@@ -513,7 +516,13 @@ impl World {
         let roots = TrustRoots::load(&roots_bytes, &sha256(&roots_bytes)).unwrap();
 
         // The Token Service with its signed entry catalog.
-        let token_service = token_service(&km, &roots, [&reviewer_a, &reviewer_b], now);
+        let token_service = token_service(
+            &catalog_document(),
+            &km,
+            &roots,
+            [&reviewer_a, &reviewer_b],
+            now,
+        );
 
         // The revocation authority and a fresh replica of it.
         let journal = dir.path().join("kills");
@@ -563,6 +572,7 @@ impl World {
             now,
             connector_address: "records-connector.finance.svc.cluster.local:8443".to_owned(),
             inventory: Arc::new(FixtureInventory),
+            caller_limits: Self::config().caller_limits,
             roots,
             roots_bytes,
             km,
@@ -896,6 +906,7 @@ impl World {
             message_timeout: GENEROUS,
             intent_wait: Duration::from_secs(2),
             estimated_units: 1,
+            caller_limits: CallerLimits::new(256, None, None).unwrap(),
         }
     }
 
@@ -939,7 +950,10 @@ impl World {
         let registry = self.registry(rate);
         let engine_state = Self::engine(&registry);
         Deployment::new(
-            Self::config(),
+            DeploymentConfig {
+                caller_limits: self.caller_limits,
+                ..Self::config()
+            },
             TrustState {
                 registry: Arc::new(registry),
                 roots: self.roots.clone(),
@@ -980,7 +994,13 @@ impl World {
     /// A second Token Service from the same keys and catalog, with a
     /// working key of its own: the one a test serves over mutual TLS.
     pub fn another_token_service(&self) -> TokenService {
+        self.token_service_for(&catalog_document())
+    }
+
+    /// The same for another entry catalog.
+    pub fn token_service_for(&self, catalog: &MinimalEntryCatalogDoc) -> TokenService {
         token_service(
+            catalog,
             &self.km,
             &self.roots,
             [&self.reviewer_a, &self.reviewer_b],
@@ -1003,6 +1023,20 @@ impl World {
             ("authorization".to_owned(), format!("Bearer {token}")),
             ("x-request-id".to_owned(), "req-1".to_owned()),
         ]
+    }
+
+    /// Delivers a new signed heartbeat, as the revocation feed does. The
+    /// replica ages in real time whatever this world's clock says, so a test
+    /// that can run for seconds needs one before each call.
+    pub fn renew_heartbeat(&self) {
+        self.clock.advance(Duration::from_millis(1));
+        let now_ms = u64::try_from(self.clock.now().0).unwrap();
+        let heartbeat = self.authority.lock().unwrap().heartbeat(now_ms).unwrap();
+        self.replica
+            .lock()
+            .unwrap()
+            .apply_heartbeat(&heartbeat, now_ms, Instant::now())
+            .unwrap();
     }
 
     /// Revokes `selector` at the authority and brings the replica up to date.
