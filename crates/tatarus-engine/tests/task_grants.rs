@@ -6,6 +6,7 @@ mod support;
 
 use std::sync::Arc;
 use support::{
+    Meeting,
     authority::{OTHER_TOOL, Workflow, audience, clause, grant, other_actor, workflow},
     make_request, single_class,
 };
@@ -18,7 +19,7 @@ use tatarus_core::{
 use tatarus_engine::{
     AmountCap, BudgetLedger, DecisionEngine, DispatchSeal, EngineCallRequest, EngineDecision,
     EnvelopeError, GrantCounter, GrantDebit, GrantJournal, NoOpAdvisor, RecordCheck,
-    RecordedOutcome, TaskGrant, verify_task_grant,
+    RecordedOutcome, SharedEngine, TaskGrant, verify_task_grant,
 };
 use tatarus_policy::{
     ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleSource, BundleVersion, PlatformFloor, PolicySchema,
@@ -489,6 +490,62 @@ fn the_grant_cumulative_window_survives_a_new_engine_and_an_unknown_outcome() {
             .outcome,
         RecordedOutcome::Allow
     );
+}
+
+/// Two refunds of 3,000 are judged at the same moment under one allowance of
+/// 5,000, and both rulings say it covers them. Only one can have it. The other
+/// ends as the policy rules when the allowance is spent: held for approval,
+/// with nothing reserved.
+#[test]
+fn two_calls_judged_together_cannot_both_spend_one_allowance() {
+    let f = Fixture::new();
+    let journal = tempfile::tempdir().unwrap();
+    let workflow = f.refund_workflow();
+    let grant = f.workflow_grant(&workflow, case_bounds());
+    let engine = SharedEngine::new(
+        f.engine()
+            .with_advisor(true)
+            .with_record_check(Arc::new(CaseRecord))
+            .with_grant_counter(Arc::new(GrantJournal::new(journal.path()))),
+    );
+    let clock = tatarus_core::ManualClock::new(NOW);
+    let meeting = Meeting::of(2);
+
+    let outputs: Vec<_> = std::thread::scope(|scope| {
+        let calls: Vec<_> = [1, 2]
+            .map(|n| {
+                let mut req = f.refund_under(&grant, &workflow);
+                req.operation_id = OperationId::from_random([n; 16]);
+                let (engine, clock, mut advisor) = (&engine, &clock, &meeting);
+                scope.spawn(move || engine.evaluate_call(&req, &mut advisor, clock).unwrap())
+            })
+            .into();
+        calls.into_iter().map(|c| c.join().unwrap()).collect()
+    });
+
+    let mut outcomes: Vec<_> = outputs.iter().map(|o| o.record.outcome).collect();
+    outcomes.sort_by_key(|outcome| *outcome != RecordedOutcome::Allow);
+    assert_eq!(outcomes, [RecordedOutcome::Allow, RecordedOutcome::Hold]);
+    for output in outputs {
+        if let EngineDecision::Hold { cedar_holds, .. } = output.decision {
+            assert!(
+                cedar_holds
+                    .unwrap()
+                    .contains(&RuleId::parse(TASK_HOLD).unwrap())
+            );
+        }
+    }
+    let (calls, counters) = engine
+        .with(|e| {
+            (
+                e.budgets().txn_call_count("payments", &f.txn),
+                e.behaviour().counters(&f.txn).unwrap().clone(),
+            )
+        })
+        .unwrap();
+    assert_eq!(calls, 1, "the held call kept its budget reservation");
+    assert_eq!(counters.in_flight, 1, "the held call kept its slot");
+    assert_eq!(counters.total_calls, 2, "each attempt counts once");
 }
 
 #[test]

@@ -13,6 +13,8 @@
 //!   (`DEP-128`, `DEP-129`), optional per-route / record-present gating
 //!   (`ARCH-183`, `LIFE-051`), and the conjunction of BOTH user relationship
 //!   AND task-scope membership (`POL-010`, `POL-129`).
+//! - [`shared`]: [`SharedRelationshipAdapter`], the same check for calls that
+//!   share one adapter, which wait for the store side by side.
 //! - [`evaluator`]: cycle-safe, depth- and node-bounded [`InMemoryOpenFga`]
 //!   tuple evaluator for local conformance testing.
 
@@ -20,14 +22,17 @@
 
 pub mod adapter;
 pub mod evaluator;
+pub mod shared;
 pub mod types;
 
 pub use adapter::{
     DEFAULT_RETRY_AFTER_SECS, MAX_CACHE_ENTRIES, MAX_CACHE_TTL, RELATIONSHIP_DEADLINE,
     RelationshipAdapter, RelationshipDenyReason, RelationshipOutage, RelationshipOutcome,
-    RelationshipQuery, RelationshipStorePort, StoreCheckReply, StoreError,
+    RelationshipQuery, RelationshipStoreHandles, RelationshipStorePort, StoreCheckReply,
+    StoreError,
 };
 pub use evaluator::{InMemoryOpenFga, MAX_TRAVERSAL_DEPTH, MAX_VISITED_NODES, Principal};
+pub use shared::SharedRelationshipAdapter;
 pub use types::{
     GroupId, MAX_IDENT_LEN, MAX_TASK_RECORDS, RecordRef, Relation, StoreId, TaskId, TaskScope,
     TypeError,

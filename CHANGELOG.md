@@ -14,6 +14,23 @@ until the first stable release.
 - Community health files: CODE_OF_CONDUCT.md, GOVERNANCE.md, SUPPORT.md,
   pull request template, issue templates.
 
+### Changed
+- The processing server no longer holds the Decision Engine while it waits for
+  OPA, or the relationship cache while it waits for OpenFGA. Calls wait for each
+  of them side by side, up to the 32 in flight that each adapter allows. Before,
+  the gateway asked about one call at a time. Budgets, limits and the grant
+  debit are still counted under one lock (`SharedEngine`,
+  `SharedRelationshipAdapter`).
+- A call whose policy, advisor setting or Engine is replaced while it is being
+  judged is refused with `503 stale_bundle` and `Retry-After`, before anything is
+  reserved or recorded.
+- A call that would spend from a cumulative task grant is judged twice, so OPA
+  sees a second question for it with `task_grant.covered` false. The second
+  answer is used only when another call spends the allowance first.
+- `RelationshipGate::new` (`tatarus-extproc-server`) takes a store that can be cloned
+  (`RelationshipStoreHandles`). `EngineDecisionRecord` has a new field,
+  `floor_version`.
+
 ## [Engineering checkpoint] - 2026-12-19
 
 Engineering checkpoint on `main`. Release 1a is not qualified: README and

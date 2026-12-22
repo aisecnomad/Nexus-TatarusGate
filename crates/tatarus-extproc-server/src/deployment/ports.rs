@@ -19,7 +19,8 @@ use tatarus_core::{
 use tatarus_crypto::random::random_array;
 use tatarus_dispatch_record::IntentFacts;
 use tatarus_engine::{
-    DispatchSeal, EngineAllowed, EngineCallRequest, NoOpAdvisor, OutageShare, derive_arg_zones,
+    DispatchSeal, EngineAllowed, EngineCallRequest, NoOpAdvisor, OutageShare, PolicyAdvisorPort,
+    derive_arg_zones,
 };
 use tatarus_envoy::{HeaderMutation, RouteAudiencePort};
 use tatarus_extproc::FactsSlot;
@@ -670,22 +671,19 @@ impl RoutePorts {
         advisor: Option<OpaAdvisor>,
         now: UnixMillis,
     ) -> Result<(EngineReply<EngineAllowed>, u64), Refusal> {
-        let eval_result = if let Some(mut opa) = advisor {
-            self.shared.with_engine(|engine| {
-                let version = engine.policy_store().floor_version().0;
-                (engine.evaluate_call(request, &mut opa, now), version)
-            })
-        } else {
-            self.shared.with_engine(|engine| {
-                let version = engine.policy_store().floor_version().0;
-                (
-                    engine.evaluate_call(request, &mut NoOpAdvisor, now),
-                    version,
-                )
-            })
+        // Each call has its own handle on OPA. The engine is not held while it
+        // answers, so a slow answer keeps only its own call waiting.
+        let mut opa = advisor;
+        let advisor: &mut dyn PolicyAdvisorPort = match &mut opa {
+            Some(opa) => opa,
+            None => &mut NoOpAdvisor,
         };
-        let (output, policy_bundle_version) =
-            eval_result.map_err(|_| unavailable(request.trace_id, 1))?;
+        let output = self
+            .shared
+            .engine()
+            .evaluate_call(request, advisor, self.shared.clock())
+            .map_err(|_| unavailable(request.trace_id, 1))?;
+        let policy_bundle_version = output.record.floor_version.0;
         if let Some(sink) = self.shared.span_sink()
             && let Ok((span_ctx, origin)) = tatarus_trace::SpanContext::accept(&[], &[])
         {

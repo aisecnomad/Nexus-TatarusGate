@@ -1,0 +1,394 @@
+//! One engine behind many calls. They wait for the advisor side by side, a
+//! permit made meanwhile is checked again before it counts, and budgets and
+//! limits still hold for all of them together.
+//!
+//! The race for a grant's cumulative allowance is in `task_grants.rs`, beside
+//! the grants it needs.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use support::{Meeting, PATIENCE, build_policy_store, make_request, refund_schema, single_class};
+use tatarus_behaviour_detector::{AnomalyKind, Profile};
+use tatarus_core::{
+    ActionClass, Effect, ManualClock, OperationId, Outcome, Reason, Stage, Subject, TraceId, Txn,
+    UnixMillis,
+};
+use tatarus_engine::{
+    AdvisorFailure, AdvisorVerdict, BehaviourMonitor, BudgetKey, BudgetLedger, BudgetPolicy,
+    DecisionEngine, EngineCallRequest, EngineDecision, EvaluationOutput, NoOpAdvisor,
+    PolicyAdvisorPort, RecordedOutcome, SharedEngine,
+};
+use tatarus_policy::{BundleVersion, DecisionInput};
+use tatarus_schema::CompiledSchema;
+
+const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+const TENANT: &str = "tenant-a";
+const SUB: &str = "usr_0000000000000001";
+const UNITS: u64 = 100;
+
+/// Everything one refund request borrows.
+struct Call {
+    schema: CompiledSchema,
+    trace: TraceId,
+    tree: Txn,
+    operation: OperationId,
+}
+
+impl Call {
+    fn new(tree: u8, operation: u8) -> Self {
+        Self {
+            schema: refund_schema(),
+            trace: TraceId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+            tree: Txn::from_random([tree; 16]),
+            operation: OperationId::from_random([operation; 16]),
+        }
+    }
+
+    fn request(&self) -> EngineCallRequest<'_> {
+        let mut req = make_request(
+            &self.schema,
+            &self.trace,
+            &self.tree,
+            SUB,
+            TENANT,
+            br#"{"amount_usd": 50.00}"#,
+            single_class(ActionClass::FinancialTransaction),
+            Effect::Additive,
+            true,
+        );
+        req.estimated_budget_units = UNITS;
+        req.operation_id = self.operation.clone();
+        req
+    }
+}
+
+fn engine(budgets: BudgetPolicy) -> DecisionEngine {
+    DecisionEngine::new(
+        build_policy_store(&refund_schema()),
+        BudgetLedger::new(budgets),
+    )
+    .with_advisor(true)
+}
+
+fn used(engine: &SharedEngine) -> u64 {
+    let key = BudgetKey {
+        tenant_id: TENANT.to_owned(),
+        subject: Subject::parse(SUB).unwrap(),
+        pod: None,
+    };
+    engine.with(|e| e.budgets().total_used(&key)).unwrap()
+}
+
+/// How many attempts and open calls the detector has on record for `tree`.
+fn counted(engine: &SharedEngine, tree: &Txn) -> (u64, u32) {
+    engine
+        .with(|e| {
+            e.behaviour()
+                .counters_for_tenant(TENANT, tree)
+                .map_or((0, 0), |c| (c.total_calls, c.in_flight))
+        })
+        .unwrap()
+}
+
+fn refused_with(output: &EvaluationOutput) -> (Reason, Stage) {
+    match &output.decision {
+        EngineDecision::Deny { refusal, .. }
+        | EngineDecision::Hold { refusal, .. }
+        | EngineDecision::BudgetDenied { refusal, .. }
+        | EngineDecision::Outage { refusal, .. } => (refusal.reason, refusal.stage),
+        EngineDecision::Allow(_) => panic!("the call was allowed"),
+    }
+}
+
+/// Has no objection, after something else has happened on another thread.
+/// Times out when the engine is not free for it to happen.
+struct Meanwhile<F>(Option<F>);
+
+impl<F: FnOnce() + Send + 'static> PolicyAdvisorPort for Meanwhile<F> {
+    fn consult(&mut self, _: &DecisionInput) -> Result<AdvisorVerdict, AdvisorFailure> {
+        let event = self.0.take().expect("the advisor is asked once");
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            event();
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(PATIENCE)
+            .map(|()| AdvisorVerdict::NoObjection)
+            .map_err(|_| AdvisorFailure::Timeout)
+    }
+}
+
+/// Judges `calls` at the same moment and commits them in whatever order the
+/// scheduler picks.
+fn all_at_once(engine: &SharedEngine, calls: &[Call]) -> Vec<EvaluationOutput> {
+    let clock = ManualClock::new(T0);
+    let meeting = Meeting::of(calls.len());
+    std::thread::scope(|scope| {
+        let running: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                let (clock, mut advisor) = (&clock, &meeting);
+                scope.spawn(move || {
+                    engine
+                        .evaluate_call(&call.request(), &mut advisor, clock)
+                        .unwrap()
+                })
+            })
+            .collect();
+        running.into_iter().map(|c| c.join().unwrap()).collect()
+    })
+}
+
+fn how_many(outputs: &[EvaluationOutput], outcome: RecordedOutcome) -> usize {
+    outputs
+        .iter()
+        .filter(|output| output.record.outcome == outcome)
+        .count()
+}
+
+#[test]
+fn calls_wait_for_the_advisor_side_by_side() {
+    let engine = SharedEngine::new(engine(BudgetPolicy::default()));
+    let calls: Vec<_> = (1..=8).map(|n| Call::new(n, n)).collect();
+
+    let outputs = all_at_once(&engine, &calls);
+
+    assert_eq!(how_many(&outputs, RecordedOutcome::Allow), 8);
+    assert_eq!(used(&engine), 8 * UNITS);
+}
+
+#[test]
+fn concurrent_calls_cannot_together_pass_a_budget() {
+    let engine = SharedEngine::new(engine(BudgetPolicy {
+        unit_cap: 3 * UNITS,
+        ..BudgetPolicy::default()
+    }));
+    let calls: Vec<_> = (1..=8).map(|n| Call::new(n, n)).collect();
+
+    let outputs = all_at_once(&engine, &calls);
+
+    assert_eq!(how_many(&outputs, RecordedOutcome::Allow), 3);
+    assert_eq!(how_many(&outputs, RecordedOutcome::BudgetExhausted), 5);
+    assert_eq!(used(&engine), 3 * UNITS);
+}
+
+#[test]
+fn concurrent_calls_of_one_tree_cannot_together_pass_its_concurrency_limit() {
+    let monitor = BehaviourMonitor::new(Profile {
+        max_calls_per_tree: 100,
+        max_calls_per_window: 100,
+        frequency_window_ms: 10_000,
+        max_consecutive_same_tool: 100,
+        max_identical_calls: 100,
+        max_concurrent_calls: 3,
+    })
+    .unwrap();
+    let engine = SharedEngine::new(engine(BudgetPolicy::default()).with_behaviour_monitor(monitor));
+    let calls: Vec<_> = (1..=8).map(|n| Call::new(1, n)).collect();
+
+    let outputs = all_at_once(&engine, &calls);
+
+    assert_eq!(how_many(&outputs, RecordedOutcome::Allow), 3);
+    for denied in outputs
+        .iter()
+        .filter(|o| o.record.outcome != RecordedOutcome::Allow)
+    {
+        assert_eq!(
+            denied.record.anomaly.as_ref().map(|a| a.kind),
+            Some(AnomalyKind::ConcurrencyExceeded)
+        );
+        assert_eq!(
+            refused_with(denied),
+            (Reason::RateLimited, Stage::Authorize)
+        );
+    }
+    // A refused call holds nothing: only the three allowed ones are open.
+    assert_eq!(used(&engine), 3 * UNITS);
+    assert_eq!(counted(&engine, &calls[0].tree).1, 3);
+    for call in &calls {
+        engine
+            .with(|e| e.close_operation(&call.operation, Outcome::Committed, None))
+            .unwrap();
+    }
+    assert_eq!(counted(&engine, &calls[0].tree).1, 0);
+}
+
+#[test]
+fn two_calls_judged_together_cannot_both_open_one_operation() {
+    let engine = SharedEngine::new(engine(BudgetPolicy::default()));
+    let calls = [Call::new(1, 7), Call::new(1, 7)];
+
+    let outputs = all_at_once(&engine, &calls);
+
+    assert_eq!(how_many(&outputs, RecordedOutcome::Allow), 1);
+    let loser = outputs
+        .iter()
+        .find(|o| o.record.outcome != RecordedOutcome::Allow)
+        .unwrap();
+    assert_eq!(refused_with(loser), (Reason::PolicyError, Stage::Validate));
+    // The loser reserved nothing and was not counted.
+    assert_eq!(used(&engine), UNITS);
+    assert_eq!(counted(&engine, &calls[0].tree), (1, 1));
+}
+
+/// A permit made under rules that were replaced while the advisor answered is
+/// refused, and leaves no trace in the engine that takes over. The retry is
+/// judged under the new rules.
+#[test]
+fn a_permit_made_under_replaced_rules_is_refused() {
+    type Change = fn(&mut DecisionEngine);
+    let changes: [(&str, Change); 2] = [
+        ("a new engine", |current| {
+            *current = engine(BudgetPolicy::default());
+        }),
+        // Even the same setting, set again, is a change to the rules.
+        ("a new setting", |current| current.set_advisor(true)),
+    ];
+    for (what, change) in changes {
+        let engine = Arc::new(SharedEngine::new(engine(BudgetPolicy::default())));
+        let call = Call::new(1, 1);
+        let clock = ManualClock::new(T0);
+        let operator = Arc::clone(&engine);
+        let mut advisor = Meanwhile(Some(move || operator.with(change).unwrap()));
+
+        let output = engine
+            .evaluate_call(&call.request(), &mut advisor, &clock)
+            .unwrap();
+
+        let EngineDecision::Deny { refusal, .. } = &output.decision else {
+            panic!("{what}: a permit outlived its rules");
+        };
+        assert_eq!(
+            (refusal.reason, refusal.stage, refusal.retry_after_secs),
+            (Reason::StaleBundle, Stage::Authorize, Some(1)),
+            "{what}"
+        );
+        assert_eq!(output.record.outcome, RecordedOutcome::Deny, "{what}");
+        assert_eq!(used(&engine), 0, "{what}");
+        assert_eq!(counted(&engine, &call.tree), (0, 0), "{what}");
+
+        let retry = engine
+            .evaluate_call(&call.request(), &mut NoOpAdvisor, &clock)
+            .unwrap();
+        assert_eq!(retry.record.outcome, RecordedOutcome::Allow, "{what}");
+        assert_eq!(retry.record.floor_version, BundleVersion(1), "{what}");
+    }
+}
+
+#[test]
+fn a_grant_must_still_be_in_force_when_the_call_is_committed() {
+    let call = Call::new(1, 1);
+    let request = call.request();
+    let end = request.task_grant.as_ref().unwrap().expires_at();
+    let last_moment = UnixMillis(end.0 - 1);
+    for (committed_at, expected) in [
+        (last_moment, RecordedOutcome::Allow),
+        (end, RecordedOutcome::Deny),
+    ] {
+        let engine = SharedEngine::new(engine(BudgetPolicy::default()));
+        let clock = Arc::new(ManualClock::new(T0));
+        let time = Arc::clone(&clock);
+        let mut advisor = Meanwhile(Some(move || time.set(committed_at)));
+
+        let output = engine
+            .evaluate_call(&request, &mut advisor, &*clock)
+            .unwrap();
+
+        assert_eq!(output.record.outcome, expected);
+        if expected == RecordedOutcome::Deny {
+            assert_eq!(
+                refused_with(&output),
+                (Reason::PolicyDenied, Stage::Authorize)
+            );
+            assert_eq!(used(&engine), 0);
+            assert_eq!(counted(&engine, &call.tree), (0, 0));
+        }
+    }
+}
+
+/// Calls are counted at the time they are committed. With the time they
+/// arrived, a call that waited longer would be counted in a window that
+/// others have already moved past.
+#[test]
+fn a_call_is_counted_at_the_time_it_is_committed() {
+    let engine = SharedEngine::new(engine(BudgetPolicy::default()));
+    let call = Call::new(1, 1);
+    let clock = Arc::new(ManualClock::new(T0));
+    let time = Arc::clone(&clock);
+    let mut advisor = Meanwhile(Some(move || time.advance(Duration::from_secs(5))));
+
+    let output = engine
+        .evaluate_call(&call.request(), &mut advisor, &*clock)
+        .unwrap();
+
+    assert_eq!(output.record.outcome, RecordedOutcome::Allow);
+    let seen = engine
+        .with(|e| {
+            e.behaviour()
+                .counters_for_tenant(TENANT, &call.tree)
+                .unwrap()
+                .recent_timestamps
+                .clone()
+        })
+        .unwrap();
+    assert_eq!(seen, [T0.plus(Duration::from_secs(5))]);
+}
+
+/// A panic in an advisor ends its own call. The engine was not being changed,
+/// so its state is sound and the other calls go on.
+#[test]
+fn a_panicking_advisor_takes_down_only_its_own_call() {
+    struct Broken;
+    impl PolicyAdvisorPort for Broken {
+        fn consult(&mut self, _: &DecisionInput) -> Result<AdvisorVerdict, AdvisorFailure> {
+            panic!("a broken advisor");
+        }
+    }
+    let engine = SharedEngine::new(engine(BudgetPolicy::default()));
+    let clock = ManualClock::new(T0);
+    let first = Call::new(1, 1);
+
+    let panicked = std::thread::scope(|scope| {
+        scope
+            .spawn(|| engine.evaluate_call(&first.request(), &mut Broken, &clock))
+            .join()
+            .is_err()
+    });
+
+    assert!(panicked);
+    assert_eq!(used(&engine), 0);
+    assert_eq!(counted(&engine, &first.tree), (0, 0));
+    let next = engine
+        .evaluate_call(&Call::new(2, 2).request(), &mut NoOpAdvisor, &clock)
+        .unwrap();
+    assert_eq!(next.record.outcome, RecordedOutcome::Allow);
+}
+
+/// A panic while the engine was being changed is another matter: the state it
+/// leaves cannot be trusted, and every later call is refused.
+#[test]
+fn a_panic_inside_the_engine_refuses_every_later_call() {
+    let engine = SharedEngine::new(engine(BudgetPolicy::default()));
+    let clock = ManualClock::new(T0);
+
+    let panicked = std::thread::scope(|scope| {
+        scope
+            .spawn(|| engine.with(|_| panic!("a change was interrupted")))
+            .join()
+            .is_err()
+    });
+
+    assert!(panicked);
+    assert!(
+        engine
+            .evaluate_call(&Call::new(1, 1).request(), &mut NoOpAdvisor, &clock)
+            .is_err()
+    );
+    assert!(engine.with(|_| ()).is_err());
+}
