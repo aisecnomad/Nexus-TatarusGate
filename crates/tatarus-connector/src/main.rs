@@ -422,7 +422,8 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
         .with_context(|| format!("listen on {}", args.listen))?;
     eprintln!(
         "tatarus-connector: serving {} on {}",
-        args.resource, args.listen
+        args.resource,
+        listener.local_addr().unwrap_or(args.listen)
     );
 
     let handler = {
