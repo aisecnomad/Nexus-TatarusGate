@@ -140,15 +140,23 @@ fn definitions(body: &[u8], nonce: &str) -> Option<Vec<Value>> {
     let (JsonRpcResponse::Result(mut result), _) = response.into_parts() else {
         return None;
     };
-    // A later page must not be able to shadow a name on the first one.
     let object = result.as_object_mut()?;
-    if object.len() != 1 {
-        return None;
-    }
     let Value::Array(tools) = object.remove("tools")? else {
         return None;
     };
-    Some(tools)
+    // What may stand beside the list is what the 2026-07-28 revision puts
+    // there. A cursor is not in it: a later page must not be able to shadow a
+    // name on this one. Neither is any member this reader does not know.
+    object
+        .iter()
+        .all(|(name, value)| match name {
+            "resultType" => value.as_str() == Some("complete"),
+            "ttlMs" => value.as_u64().is_some(),
+            "cacheScope" => matches!(value.as_str(), Some("public" | "private")),
+            "_meta" => value.as_object().is_some(),
+            _ => false,
+        })
+        .then_some(tools)
 }
 
 #[cfg(test)]
@@ -170,10 +178,40 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":"$id","result":{"tools":[],"tools":[]}}"#,
             r#"{"jsonrpc":"2.0","id":"$id","result":{"tools":[],"nextCursor":"more"}}"#,
             r#"{"jsonrpc":"2.0","id":"$id","result":{"tools":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":"$id","result":{"tools":[],"resultType":"input_required"}}"#,
+            r#"{"jsonrpc":"2.0","id":"$id","result":{"tools":[],"ttlMs":-1}}"#,
+            r#"{"jsonrpc":"2.0","id":"$id","result":{"tools":[],"cacheScope":"shared"}}"#,
+            r#"{"jsonrpc":"2.0","id":"$id","result":{"tools":[],"_meta":1}}"#,
+            r#"{"jsonrpc":"2.0","id":"$id","result":{"tools":[],"more":true}}"#,
         ] {
             assert!(definitions(invalid.replace("$id", &id).as_bytes(), &id).is_none());
         }
         Ok(())
+    }
+
+    /// The official MCP Python SDK (2.4.0) answers the probe with this: the
+    /// members the revision requires stand beside the list, and a gateway
+    /// that refuses them serves nothing in front of a standard server.
+    #[test]
+    fn a_list_from_the_official_sdk_server_is_an_inventory() {
+        let body = concat!(
+            r#"{"jsonrpc":"2.0","id":"12345","result":{"cacheScope":"private","#,
+            r#""resultType":"complete","tools":[{"description":"Read one record.","#,
+            r#""inputSchema":{"type":"object","properties":{"record_id":{"type":"string"}},"#,
+            r#""required":["record_id"]},"name":"get_record","outputSchema":{"#,
+            r#""properties":{"result":{"type":"string"}},"required":["result"],"#,
+            r#""type":"object"}}],"ttlMs":0,"_meta":{"#,
+            r#""io.modelcontextprotocol/serverInfo":{"name":"probe","version":""}}}}"#
+        );
+        let tools = definitions(body.as_bytes(), "12345");
+        assert_eq!(
+            tools
+                .as_deref()
+                .and_then(<[Value]>::first)
+                .and_then(|tool| tool.get("name"))
+                .and_then(Value::as_str),
+            Some("get_record")
+        );
     }
 
     /// `CA-M9.3`: the probe goes to the path the processing server binds

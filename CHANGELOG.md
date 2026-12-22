@@ -14,6 +14,12 @@ until the first stable release.
 - Community health files: CODE_OF_CONDUCT.md, GOVERNANCE.md, SUPPORT.md,
   pull request template, issue templates.
 
+### Fixed
+- A tool server's list is read when it carries the members the 2026-07-28
+  revision puts beside it (`resultType`, `ttlMs`, `cacheScope`, `_meta`). The
+  gateway refused those, so no tool behind a server built on the official MCP
+  Python SDK could be called.
+
 ## [Engineering checkpoint] - 2026-12-19
 
 Engineering checkpoint on `main`. Release 1a is not qualified: README and
