@@ -541,6 +541,48 @@ impl RoutePorts {
 
     /// Runs `f` on what a session of this call's caller on this route is bound
     /// to, or gives `None` when the call has no verified caller and pod.
+    /// Whether the gateway answers this caller itself: only an agent the
+    /// signed Registry grants something on the route's server, and no more
+    /// often than [`DiscoveryLimiter`] allows (ADR 0033). A refusal releases
+    /// the route's rate slot, so a caller with no business on the route
+    /// cannot use it up.
+    ///
+    /// [`DiscoveryLimiter`]: super::limiter::DiscoveryLimiter
+    fn admit_discovery(&self, call: &Call<'_>) -> Result<(), Refusal> {
+        let trace = &call.trace_id;
+        let refuse = |reason, stage| Refusal::new(reason, stage).with_trace(trace.clone());
+        let (Some(resolved), Some(verified), Some(pod)) = (
+            self.resolved_route(&call.route),
+            self.verified.as_ref(),
+            self.peer.as_ref().and_then(PresentedPeer::pod_uid),
+        ) else {
+            return Err(refuse(Reason::PolicyError, Stage::Validate));
+        };
+        let backend = &resolved.backend.name;
+        if !self
+            .trust
+            .registry
+            .maximum_grants(&verified.agent.name)
+            .iter()
+            .any(|(granted, _)| *granted == backend)
+        {
+            return Err(refuse(Reason::PolicyDenied, Stage::Authorize));
+        }
+        let caller = (
+            call.route.clone(),
+            verified.agent.spiffe_id.clone(),
+            pod.clone(),
+        );
+        let now = self.shared.now();
+        self.shared
+            .with_discovery(|limiter| limiter.take(caller, now))
+            .map_err(|_| unavailable(trace, 1))?
+            .map_err(|limited| {
+                refuse(Reason::RateLimited, Stage::Admit)
+                    .with_retry_after_secs(limited.retry_after_secs)
+            })
+    }
+
     fn with_session_binding<T>(
         &self,
         call: &Call<'_>,
@@ -615,6 +657,16 @@ impl RoutePorts {
         let backend = &resolved.backend;
         if backend.review_status(self.shared.now()).tools_hidden() {
             return Err(refuse(Reason::ToolUnavailable));
+        }
+        // A served list writes a receipt, so it stops where a dispatch does:
+        // what is left of the spool is for the calls already in flight.
+        if let Some(spool) = self
+            .shared
+            .receipt_spool()
+            .map_err(|_| unavailable(trace, 1))?
+            && let Admission::Refuse { retry_after_secs } = spool.admit_for_dispatch()
+        {
+            return Err(unavailable(trace, retry_after_secs));
         }
         let Ok(served) = self.shared.inventory.list(backend) else {
             tracing::warn!(backend = backend.name.as_str(), "MCP inventory unavailable");
@@ -1254,6 +1306,11 @@ impl RequestSink for RoutePorts {
         let era = classified.era();
         let session = classified.session().cloned();
         let request = classified.into_request();
+        if !matches!(request, Request::ToolsCall(_))
+            && let Err(refusal) = self.admit_discovery(call)
+        {
+            return Some(LocalAnswer::Refused(refusal_reply(request.id(), &refusal)));
+        }
         if let Request::Initialize(request) = &request {
             return Some(self.initialize(call, request));
         }

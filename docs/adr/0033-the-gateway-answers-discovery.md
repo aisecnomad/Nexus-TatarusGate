@@ -49,9 +49,16 @@ list of tools is what a model is given to choose from.
 5. **A list is recorded.** When the gateway keeps a receipt spool, a served
    `tools/list` writes a receipt after the last revocation check. If it cannot
    be written the list is withheld with `record_unavailable`.
-6. **The rate slot stays taken.** An answered request keeps its admission
-   slot, so discovery counts against the caller's rate limit as other traffic
-   does. A refused one releases it.
+6. **Discovery is for granted agents, and is bounded.** A handshake or a list
+   is answered only for an agent the signed Registry grants a scope on that
+   server. Any other is refused `policy_denied` and holds no slot, so it
+   cannot use up the rate of a route it has no business on. An answered
+   request keeps its admission slot, so discovery counts against the route's
+   rate as calls do. One caller (route, agent and pod) is answered at most 120
+   times a minute, whether or not the route has a rate.
+7. **A list stops where a dispatch stops.** At the receipt spool's critical
+   level a list is refused before the tool server is asked, so listing cannot
+   use up what is left for the receipts of calls in flight.
 
 ## Consequences
 

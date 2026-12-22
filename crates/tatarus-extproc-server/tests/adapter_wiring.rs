@@ -2629,6 +2629,147 @@ async fn a_served_tool_list_is_recorded_and_is_withheld_when_it_cannot_be() {
     let (status, body) = immediate_status(&stream.next().await.unwrap());
     assert_eq!(status, 503);
     let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("dependency_unavailable"), "{body}");
+    assert!(!body.contains(READ_TOOL), "{body}");
+}
+
+/// A spool that admits and then refuses the receipt withholds the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tool_list_whose_receipt_is_rejected_is_withheld() {
+    let mut world = World::new();
+    let token = world.credential();
+    let dir = tempfile::tempdir().unwrap();
+    let stream_of = |service: &str| NodeInstanceId {
+        node_id: SpiffeId::parse(&format!("spiffe://acme.internal/ns/tatarus/sa/{service}"))
+            .unwrap(),
+        pod_uid: None,
+    };
+    let config = SpoolConfig::new(dir.path().join("spool-other"), stream_of("gateway"), 64);
+    let sealing_key = SealingKey::new(&Secret::<32>::random().unwrap()).unwrap();
+    let signer = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+    let spool = Spool::open(
+        config,
+        sealing_key,
+        signer,
+        world.clock.clone(),
+        Box::new(HoldingLink),
+        Arc::new(NoObserver),
+    )
+    .unwrap();
+    // The receipts name a stream the spool does not hold, so it refuses each.
+    let deployment = Arc::new(
+        world
+            .build_deployment_with(
+                Some(600),
+                world.exchange.clone(),
+                world
+                    .token_service
+                    .published_working_certificates()
+                    .to_vec(),
+            )
+            .with_receipt_spool(spool.recorder(), stream_of("other"), 1)
+            .unwrap(),
+    );
+    let harness = Harness::start_gateway(
+        deployment,
+        world.take_ca(),
+        world.clock.clone(),
+        |settings| settings,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+    let session = open_session(&mut envoy, &world.agent_certificate, ROUTE, &token).await;
+    let list = br#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#;
+
+    let tag = admit_in(&mut envoy, &world, &token, &session).await;
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.unwrap());
+    stream.send(&request_body(list)).await;
+    let (status, body) = immediate_status(&stream.next().await.unwrap());
+    assert_eq!(status, 503);
+    let body = String::from_utf8_lossy(&body);
     assert!(body.contains("record_unavailable"), "{body}");
     assert!(!body.contains(READ_TOOL), "{body}");
+    assert_eq!(stream.finish().await, 0);
+    harness.stop().await;
+}
+
+/// A served list writes a receipt. It stops where a dispatch stops, so that
+/// listing cannot use up what is left for the receipts of calls in flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tool_list_is_refused_at_the_spool_critical_level_and_writes_nothing() {
+    let mut world = World::new();
+    let token = world.credential();
+    let dir = tempfile::tempdir().unwrap();
+    let stream_id = NodeInstanceId {
+        node_id: SpiffeId::parse("spiffe://acme.internal/ns/tatarus/sa/gateway").unwrap(),
+        pod_uid: None,
+    };
+    let config = SpoolConfig::new(dir.path().join("spool-critical"), stream_id.clone(), 10);
+    let sealing_key = SealingKey::new(&Secret::<32>::random().unwrap()).unwrap();
+    let signer = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+    let spool = Spool::open(
+        config,
+        sealing_key,
+        signer,
+        world.clock.clone(),
+        Box::new(HoldingLink),
+        Arc::new(NoObserver),
+    )
+    .unwrap();
+    let recorder = spool.recorder();
+    let mut n = 0u64;
+    while spool.status().level < FillLevel::Critical {
+        recorder
+            .record(filler_receipt(&stream_id, n, world.clock.now()))
+            .unwrap();
+        n = n.checked_add(1).unwrap();
+    }
+    let fill = spool.status().fill;
+    assert!(
+        fill < spool.status().capacity,
+        "there is still room to write"
+    );
+
+    let deployment = Arc::new(
+        world
+            .build_deployment_with(
+                Some(600),
+                world.exchange.clone(),
+                world
+                    .token_service
+                    .published_working_certificates()
+                    .to_vec(),
+            )
+            .with_receipt_spool(spool.recorder(), stream_id, 1)
+            .unwrap(),
+    );
+    let harness = Harness::start_gateway(
+        deployment,
+        world.take_ca(),
+        world.clock.clone(),
+        |settings| settings,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+    let session = open_session(&mut envoy, &world.agent_certificate, ROUTE, &token).await;
+    let list = br#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#;
+
+    let tag = admit_in(&mut envoy, &world, &token, &session).await;
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.unwrap());
+    stream.send(&request_body(list)).await;
+    let (status, body) = immediate_status(&stream.next().await.unwrap());
+    assert_eq!(status, 503);
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body.pointer("/error/data/reason")
+            .and_then(serde_json::Value::as_str),
+        Some("dependency_unavailable")
+    );
+    assert_eq!(stream.finish().await, 0);
+    assert_eq!(spool.status().fill, fill, "nothing was recorded");
+    harness.stop().await;
 }

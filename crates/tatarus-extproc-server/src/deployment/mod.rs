@@ -102,6 +102,7 @@ use crate::gateway::{CallParts, Gateway, RouteSettings};
 use crate::peer::PresentedPeer;
 pub use exchange::{CallExchange, ExchangeSource, ServicePort, TokenServiceExchange};
 pub use inventory::{InventoryUnavailable, MtlsInventory, ToolInventory};
+use limiter::DiscoveryLimiter;
 pub use limiter::{Limited, RouteLimiter};
 pub use ports::RoutePorts;
 pub use relationship::{RelationshipGate, RelationshipRouteRule};
@@ -210,6 +211,7 @@ pub(crate) struct Shared {
     recorder: DispatchRecorder,
     inventory: Arc<dyn ToolInventory>,
     limiter: Mutex<RouteLimiter>,
+    discovery: Mutex<DiscoveryLimiter>,
     zones: ArgZoneIndex,
     zone_key: HmacKey,
     sessions: session::SessionKey,
@@ -260,6 +262,14 @@ impl Shared {
         f: impl FnOnce(&mut RouteLimiter) -> T,
     ) -> Result<T, LockPoisoned> {
         let mut guard = self.limiter.lock().map_err(|_| LockPoisoned)?;
+        Ok(f(&mut guard))
+    }
+
+    pub(crate) fn with_discovery<T>(
+        &self,
+        f: impl FnOnce(&mut DiscoveryLimiter) -> T,
+    ) -> Result<T, LockPoisoned> {
+        let mut guard = self.discovery.lock().map_err(|_| LockPoisoned)?;
         Ok(f(&mut guard))
     }
 
@@ -368,6 +378,7 @@ impl<X: ExchangeSource> Deployment<X> {
                 recorder,
                 inventory,
                 limiter: Mutex::new(RouteLimiter::new()),
+                discovery: Mutex::new(DiscoveryLimiter::new()),
                 zones: ArgZoneIndex::new(WorkloadIsolation::SharedMutable, 0),
                 zone_key,
                 sessions,

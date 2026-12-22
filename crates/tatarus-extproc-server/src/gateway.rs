@@ -152,8 +152,9 @@ pub trait RequestSink {
 
     /// Called when a [`LocalAnswer::Served`] reply has passed the last
     /// revocation check and is about to leave. An error withholds it. A
-    /// gateway that keeps receipts records the decision here, so that no
-    /// receipt claims a reply the caller never got.
+    /// gateway that keeps receipts records the decision here, after the last
+    /// check of its own that can withhold the reply. A receipt does not say
+    /// that the caller was still there to read it.
     ///
     /// # Errors
     /// The refusal the caller is given instead of the reply.

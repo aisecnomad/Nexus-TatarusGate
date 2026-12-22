@@ -905,3 +905,68 @@ async fn the_list_follows_grants_kills_and_quarantine_and_takes_no_cursor() {
     assert_eq!(reason(&body), "tool_unavailable");
     harness.stop().await;
 }
+
+/// The reason a refused answer gives.
+fn refusal_reason(body: &[u8]) -> serde_json::Value {
+    json_of(body)
+        .pointer("/error/data/reason")
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The rate of a route is its callers' to share, and only theirs: an agent the
+/// Registry grants nothing on the server is told so and holds no slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_with_no_grant_on_the_server_is_not_answered_and_takes_no_rate_slot() {
+    let mut world = World::new();
+    let token = world.credential();
+    let (harness, gateway) = serve(&mut world, Some(2)).await;
+    let mut envoy = harness.envoy().await;
+
+    let mut file = world.registry_file(Some(2));
+    file.version = 2;
+    file.agents.first_mut().unwrap().grants.clear();
+    world.reload_registry(&gateway, &file);
+
+    let discover = modern_request("server/discover");
+    let list = modern_request("tools/list");
+    for _ in 0..3 {
+        for (method, request) in [("server/discover", &discover), ("tools/list", &list)] {
+            let headers = modern_headers(&token, method);
+            let (status, body) = answered(&mut envoy, &world, &headers, request).await;
+            assert_eq!(status, 403, "{method}");
+            assert_eq!(refusal_reason(&body), "policy_denied", "{method}");
+        }
+    }
+
+    // Two a minute, and none of the six took one.
+    let mut file = world.registry_file(Some(2));
+    file.version = 3;
+    world.reload_registry(&gateway, &file);
+    let headers = modern_headers(&token, "server/discover");
+    for _ in 0..2 {
+        let (status, _) = answered(&mut envoy, &world, &headers, &discover).await;
+        assert_eq!(status, 200);
+    }
+    harness.stop().await;
+}
+
+/// A route without a rate still bounds what one caller has the gateway answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_caller_is_answered_at_most_120_times_a_minute() {
+    let mut world = World::new();
+    let token = world.credential();
+    let (harness, _gateway) = serve(&mut world, None).await;
+    let mut envoy = harness.envoy().await;
+
+    let discover = modern_request("server/discover");
+    let headers = modern_headers(&token, "server/discover");
+    for n in 0..120 {
+        let (status, _) = answered(&mut envoy, &world, &headers, &discover).await;
+        assert_eq!(status, 200, "request {n}");
+    }
+    let (status, body) = answered(&mut envoy, &world, &headers, &discover).await;
+    assert_eq!(status, 429);
+    assert_eq!(refusal_reason(&body), "rate_limited");
+    harness.stop().await;
+}
