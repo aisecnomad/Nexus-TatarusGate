@@ -1153,7 +1153,8 @@ async fn run_write_pilot(scenario: WriteCase) {
     )
     .await;
     let client = tatarus_net::Client::new(pilot.workload);
-    let call = || request(&pilot.body, &pilot.root.compact_jws);
+    let session = gateway_session(&client, &destination, &pilot.root.compact_jws).await;
+    let call = || request_in(&session, &pilot.body, &pilot.root.compact_jws);
     if scenario == WriteCase::WalUnavailable {
         // The first append for a write is the signed task grant.
         world.replicas.set_all(common::Mode::Refuse);
