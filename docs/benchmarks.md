@@ -160,7 +160,9 @@ claims also require the candidate auditor in the loop.
 ## The evaluation harness
 
 The decision example emits a manifest before the first event in `--decide`
-mode. It signs evaluation receipts and reports their digests. Its simulated
+mode. It signs evaluation receipts and reports their digests. A retry after
+a granted hold includes the initial operation ID and signed receipt digest
+in `prior_hold` alongside the retry's own ID and digest. Its simulated
 dispatch releases each reservation without contacting a tool. The adapter
 must apply each decision and enforce the inspection action before passing
 content on. A configured classifier outage invalidates the run. Treat an
@@ -178,6 +180,11 @@ Inputs are JSON Lines. Only the trusted adapter may set the origin zone or
 zone for unmatched arguments. It does not extract trusted identifiers from
 free text. Use a new process per trajectory. A simulated hardware setting
 supplies no evidence of hardware custody.
+
+Tool maps default to untrusted tier 3 when the tier is missing. Tools on a
+single backend must agree on its tier. The reported inspection action
+combines local and remote restrictions. Only local detectors contribute
+named findings. The separate `remote_verdict` carries no category.
 
 Before enabling `--classifier-config`, read the [deployment requirements](how-to/run-the-inspection-service.md).
 Use a reviewed detector version for each scanner and normalisation change.

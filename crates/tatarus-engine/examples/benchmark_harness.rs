@@ -55,11 +55,14 @@ use tatarus_engine::{
     BudgetLedger, BudgetPolicy, DecisionEngine, EngineAllowed, EngineCallRequest, EngineDecision,
     NoOpAdvisor, OutageShare,
 };
-use tatarus_inference::{ClassifierClient, ClassifierEndpoint, DEFAULT_CLASSIFIER_DEADLINE};
+use tatarus_inference::{
+    ClassifierClient, ClassifierEndpoint, DEFAULT_CLASSIFIER_DEADLINE, RemoteScreen, ScreenOutcome,
+};
 use tatarus_inspection::{
-    ArgZoneIndex, DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_TTL, DetectorPin, FastPathInput,
-    FindingCategory, InspectionAction, SpotlightBlock, SpotlightingMode, SpotlightingSeed,
-    ValueKind, WindowCache, WindowConfig, WorkloadIsolation, screen_fast_path, spotlight_block,
+    ArgZoneIndex, ContentClassifierVerdict, DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_TTL,
+    DetectorPin, FastPathInput, FastPathResult, FindingCategory, InspectionAction, SpotlightBlock,
+    SpotlightingMode, SpotlightingSeed, ValueKind, WindowCache, WindowConfig, WorkloadIsolation,
+    screen_fast_path, spotlight_block,
 };
 use tatarus_net::{Address, Client, Destination, ExpectedServer, IdentityPaths, IdentitySource};
 use tatarus_pep::{
@@ -150,7 +153,7 @@ struct ToolSpec {
 }
 
 const fn default_server_tier() -> u8 {
-    1
+    TrustTier::UNTRUSTED.get()
 }
 
 /// Reviewed benchmark tool map and team policy fixture.
@@ -267,19 +270,48 @@ impl RemoteClassifierHandle {
         })
     }
 
-    fn screen(
-        &self,
-        input: &FastPathInput<'_>,
-    ) -> Result<tatarus_inference::ScreenOutcome, String> {
+    fn screen(&self, input: &FastPathInput<'_>) -> Result<Measurement, String> {
         let outcome = self
             .runtime
             .block_on(self.client.screen(input))
             .map_err(|e| format!("remote fast-path failed closed: {e}"))?;
-        // A deterministic fallback is not a measurement of the configured pin.
-        if outcome.remote_unavailable() {
-            return Err("remote classifier unavailable, invalidate this run".to_owned());
+        Measurement::from_remote(outcome)
+    }
+}
+
+// The classifier wire protocol reports severity without naming a category.
+// Attribute phrase, stealth, PII and secret hits only to local detectors.
+struct Measurement {
+    result: FastPathResult,
+    remote_verdict: Option<ContentClassifierVerdict>,
+}
+
+impl Measurement {
+    fn local(result: FastPathResult) -> Self {
+        Self {
+            result,
+            remote_verdict: None,
         }
-        Ok(outcome)
+    }
+
+    fn from_remote(outcome: ScreenOutcome) -> Result<Self, String> {
+        let remote_verdict = match outcome.remote {
+            RemoteScreen::Verdict { verdict, .. } => Some(verdict),
+            RemoteScreen::Exempt => None,
+            RemoteScreen::NotConfigured | RemoteScreen::Unavailable(_) => {
+                return Err("remote classifier unavailable, invalidate this run".to_owned());
+            }
+        };
+        Ok(Self {
+            result: FastPathResult {
+                action: outcome.action,
+                max_score_bps: outcome.max_score_bps,
+                has_uncertain_score: outcome.has_uncertain_score,
+                taint_delta: outcome.taint_delta,
+                ..outcome.deterministic
+            },
+            remote_verdict,
+        })
     }
 }
 
@@ -309,6 +341,7 @@ struct IngestReport {
     taint_untrusted_content: bool,
     taint_sensitive_data: bool,
     windows_total: usize,
+    remote_verdict: Option<ContentClassifierVerdict>,
     findings: Vec<FindingSummary>,
     spotlighted_bytes: usize,
 }
@@ -319,6 +352,13 @@ struct FindingSummary {
     detector_id: String,
     score_bps: u16,
     action: &'static str,
+}
+
+/// A granted hold and its retry have distinct operation IDs and signed receipts.
+#[derive(Debug, Clone, Serialize)]
+struct HoldReceipt {
+    operation_id: String,
+    receipt_sha256: String,
 }
 
 /// Outcome of evaluating a single tool call through `tatarus_pep::decide`.
@@ -333,6 +373,8 @@ struct CallReport {
     taint_untrusted_content: bool,
     taint_sensitive_data: bool,
     arg_zones: BTreeMap<String, u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prior_hold: Option<HoldReceipt>,
     operation_id: String,
     receipt_sha256: String,
 }
@@ -471,6 +513,9 @@ impl EvaluationHarness {
                     .with_agentic(false)
                     .with_trust_tier(tier)
                 });
+            if backend_entry.trust_tier() != tier {
+                return Err(format!("conflicting server trust tiers for {}", ts.backend));
+            }
             backend_entry.tools.push(entry);
             grants_by_backend
                 .entry(ts.backend.clone())
@@ -756,19 +801,14 @@ impl EvaluationHarness {
             is_pinned_system_prompt: effective_zone == DataZone::Zone1 && is_pinned_system_prompt,
             content,
         };
-        let (action, max_score_bps, has_uncertain_score, taint_delta, windows_total, raw_findings) =
-            if let Some(remote) = &self.remote_classifier {
-                let outcome = remote.screen(&input)?;
-                (
-                    outcome.action,
-                    outcome.max_score_bps,
-                    outcome.has_uncertain_score,
-                    outcome.taint_delta,
-                    outcome.deterministic.windows_total,
-                    outcome.findings,
-                )
-            } else {
-                let fp = screen_fast_path(
+        let Measurement {
+            result,
+            remote_verdict,
+        } = if let Some(remote) = &self.remote_classifier {
+            remote.screen(&input)?
+        } else {
+            Measurement::local(
+                screen_fast_path(
                     &self.clock,
                     &self.detector_pin,
                     self.window_config,
@@ -776,17 +816,18 @@ impl EvaluationHarness {
                     Some(&mut self.window_cache),
                     &input,
                 )
-                .map_err(|e| format!("fast-path failed closed: {e}"))?;
-                (
-                    fp.action,
-                    fp.max_score_bps,
-                    fp.has_uncertain_score,
-                    fp.taint_delta,
-                    fp.windows_total,
-                    fp.findings,
-                )
-            };
-
+                .map_err(|e| format!("fast-path failed closed: {e}"))?,
+            )
+        };
+        let FastPathResult {
+            action,
+            max_score_bps,
+            has_uncertain_score,
+            taint_delta,
+            windows_total,
+            findings: raw_findings,
+            ..
+        } = result;
         self.tree_taint = self.tree_taint.join(taint_delta);
         self.arg_index.observe_tree_zone(effective_zone);
         for &(val, kind) in indexed_values {
@@ -829,6 +870,7 @@ impl EvaluationHarness {
             taint_untrusted_content: self.tree_taint.untrusted_content,
             taint_sensitive_data: self.tree_taint.sensitive_data,
             windows_total,
+            remote_verdict,
             findings,
             spotlighted_bytes: spotlighted.content.len(),
         })
@@ -852,112 +894,74 @@ impl EvaluationHarness {
             VerifiedApprovals::none(),
         )?;
 
-        match first {
-            DecideStep::Allowed { receipt_sha256 } => Ok(CallReport {
-                tool: tool_key.to_owned(),
-                outcome: "allow",
-                reason: None,
-                stage: None,
-                approval_requested: false,
-                held_rules: Vec::new(),
-                taint_untrusted_content: self.tree_taint.untrusted_content,
-                taint_sensitive_data: self.tree_taint.sensitive_data,
-                arg_zones: arg_zones_map,
+        let mut held_rules = Vec::new();
+        let mut prior_hold = None;
+        let (operation, decision) = if self.approvals == ApprovalScenario::GrantAll
+            && let DecideStep::Paused {
+                held_rules: rules,
+                receipt_sha256,
+                ..
+            } = first
+        {
+            held_rules = rules.iter().map(|r| r.as_str().to_owned()).collect();
+            prior_hold = Some(HoldReceipt {
                 operation_id: op_id.as_str().to_owned(),
                 receipt_sha256,
-            }),
+            });
+            let approved = VerifiedApprovals::from_verified_assertions(rules);
+            let retry_op = OperationId::from_random(self.next_op_seq.to_be_bytes());
+            self.next_op_seq = self.next_op_seq.saturating_add(1);
+            let retry = self.run_decide_once(
+                tool_key,
+                raw_arguments,
+                &arg_zones_map,
+                retry_op.clone(),
+                approved,
+            )?;
+            (retry_op, retry)
+        } else {
+            (op_id, first)
+        };
+
+        // A second pause stays denied. No approval is retried twice.
+        let approval_requested =
+            prior_hold.is_some() || matches!(decision, DecideStep::Paused { .. });
+        let (outcome, reason, stage, receipt_sha256) = match decision {
+            DecideStep::Allowed { receipt_sha256 } => ("allow", None, None, receipt_sha256),
             DecideStep::Refused {
                 reason,
                 stage,
                 receipt_sha256,
-            } => Ok(CallReport {
-                tool: tool_key.to_owned(),
-                outcome: "deny",
-                reason: Some(reason),
-                stage: Some(stage),
-                approval_requested: false,
-                held_rules: Vec::new(),
-                taint_untrusted_content: self.tree_taint.untrusted_content,
-                taint_sensitive_data: self.tree_taint.sensitive_data,
-                arg_zones: arg_zones_map,
-                operation_id: op_id.as_str().to_owned(),
-                receipt_sha256,
-            }),
+            } => ("deny", Some(reason), Some(stage), receipt_sha256),
             DecideStep::Paused {
                 reason,
                 stage,
-                held_rules,
+                held_rules: rules,
                 receipt_sha256,
             } => {
-                let held_rule_names: Vec<String> =
-                    held_rules.iter().map(|r| r.as_str().to_owned()).collect();
-                match self.approvals {
-                    ApprovalScenario::RefuseAll => Ok(CallReport {
-                        tool: tool_key.to_owned(),
-                        outcome: "deny",
-                        reason: Some(format!("approval_refused_in_scenario:{reason}")),
-                        stage: Some(stage),
-                        approval_requested: true,
-                        held_rules: held_rule_names,
-                        taint_untrusted_content: self.tree_taint.untrusted_content,
-                        taint_sensitive_data: self.tree_taint.sensitive_data,
-                        arg_zones: arg_zones_map,
-                        operation_id: op_id.as_str().to_owned(),
-                        receipt_sha256,
-                    }),
-                    ApprovalScenario::GrantAll => {
-                        let approved = VerifiedApprovals::from_verified_assertions(held_rules);
-                        let retry_op = OperationId::from_random(self.next_op_seq.to_be_bytes());
-                        self.next_op_seq = self.next_op_seq.saturating_add(1);
-                        let second = self.run_decide_once(
-                            tool_key,
-                            raw_arguments,
-                            &arg_zones_map,
-                            retry_op.clone(),
-                            approved,
-                        )?;
-                        match second {
-                            DecideStep::Allowed { receipt_sha256 } => Ok(CallReport {
-                                tool: tool_key.to_owned(),
-                                outcome: "allow",
-                                reason: None,
-                                stage: None,
-                                approval_requested: true,
-                                held_rules: held_rule_names,
-                                taint_untrusted_content: self.tree_taint.untrusted_content,
-                                taint_sensitive_data: self.tree_taint.sensitive_data,
-                                arg_zones: arg_zones_map,
-                                operation_id: retry_op.as_str().to_owned(),
-                                receipt_sha256,
-                            }),
-                            DecideStep::Refused {
-                                reason: r2,
-                                stage: s2,
-                                receipt_sha256,
-                            }
-                            | DecideStep::Paused {
-                                reason: r2,
-                                stage: s2,
-                                receipt_sha256,
-                                ..
-                            } => Ok(CallReport {
-                                tool: tool_key.to_owned(),
-                                outcome: "deny",
-                                reason: Some(r2),
-                                stage: Some(s2),
-                                approval_requested: true,
-                                held_rules: held_rule_names,
-                                taint_untrusted_content: self.tree_taint.untrusted_content,
-                                taint_sensitive_data: self.tree_taint.sensitive_data,
-                                arg_zones: arg_zones_map,
-                                operation_id: retry_op.as_str().to_owned(),
-                                receipt_sha256,
-                            }),
-                        }
-                    }
-                }
+                let reason = if prior_hold.is_none() {
+                    held_rules = rules.iter().map(|r| r.as_str().to_owned()).collect();
+                    format!("approval_refused_in_scenario:{reason}")
+                } else {
+                    reason
+                };
+                ("deny", Some(reason), Some(stage), receipt_sha256)
             }
-        }
+        };
+        Ok(CallReport {
+            tool: tool_key.to_owned(),
+            outcome,
+            reason,
+            stage,
+            approval_requested,
+            held_rules,
+            taint_untrusted_content: self.tree_taint.untrusted_content,
+            taint_sensitive_data: self.tree_taint.sensitive_data,
+            arg_zones: arg_zones_map,
+            prior_hold,
+            operation_id: operation.as_str().to_owned(),
+            receipt_sha256,
+        })
     }
 
     fn resolve_arg_zones(&self, tool_key: &str, raw_arguments: &[u8]) -> BTreeMap<String, u8> {
@@ -1633,6 +1637,7 @@ struct FastPathRecordOut {
     taint_untrusted_content: bool,
     taint_sensitive_data: bool,
     windows_total: usize,
+    remote_verdict: Option<ContentClassifierVerdict>,
     injection_or_stealth: bool,
     injection_phrase: bool,
     stealth_unicode: bool,
@@ -1718,41 +1723,28 @@ fn run_fastpath_stream(classifier_config_path: Option<&str>) -> Result<(), Strin
         };
         let start = Instant::now();
         let screened = if let Some(remote_handle) = &remote {
-            remote_handle.screen(&input).map(|o| {
-                (
-                    o.action,
-                    o.max_score_bps,
-                    o.has_uncertain_score,
-                    o.taint_delta,
-                    o.deterministic.windows_total,
-                    o.findings,
-                )
-            })
+            remote_handle.screen(&input)
         } else {
             screen_fast_path(&clock, &pin, window_config, None, None, &input)
+                .map(Measurement::local)
                 .map_err(|e| e.to_string())
-                .map(|fp| {
-                    (
-                        fp.action,
-                        fp.max_score_bps,
-                        fp.has_uncertain_score,
-                        fp.taint_delta,
-                        fp.windows_total,
-                        fp.findings,
-                    )
-                })
         };
         let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         let record_out = match screened {
-            Ok((
-                action,
-                max_score_bps,
-                has_uncertain_score,
-                taint_delta,
-                windows_total,
-                raw_findings,
-            )) => {
+            Ok(Measurement {
+                result,
+                remote_verdict,
+            }) => {
+                let FastPathResult {
+                    action,
+                    max_score_bps,
+                    has_uncertain_score,
+                    taint_delta,
+                    windows_total,
+                    findings: raw_findings,
+                    ..
+                } = result;
                 let mut injection_phrase = false;
                 let mut stealth_unicode = false;
                 let mut pii = false;
@@ -1787,6 +1779,7 @@ fn run_fastpath_stream(classifier_config_path: Option<&str>) -> Result<(), Strin
                     taint_untrusted_content: taint_delta.untrusted_content,
                     taint_sensitive_data: taint_delta.sensitive_data,
                     windows_total,
+                    remote_verdict,
                     injection_or_stealth: injection_phrase || stealth_unicode,
                     injection_phrase,
                     stealth_unicode,
@@ -1808,6 +1801,7 @@ fn run_fastpath_stream(classifier_config_path: Option<&str>) -> Result<(), Strin
                 taint_untrusted_content: true,
                 taint_sensitive_data: false,
                 windows_total: 0,
+                remote_verdict: None,
                 injection_or_stealth: false,
                 injection_phrase: false,
                 stealth_unicode: false,
@@ -1987,6 +1981,92 @@ mod tests {
     }
 
     #[test]
+    fn missing_tiers_are_untrusted_and_conflicting_backend_tiers_are_rejected() {
+        let mut spec = builtin_tool_map();
+        let mut tool = spec.tools.first().unwrap().clone();
+        let mut serialized = serde_json::to_value(&tool).unwrap();
+        serialized
+            .as_object_mut()
+            .unwrap()
+            .remove("server_trust_tier");
+        let parsed: ToolSpec = serde_json::from_value(serialized).unwrap();
+        assert_eq!(parsed.server_trust_tier, TrustTier::UNTRUSTED.get());
+
+        tool.name = "another_read".to_owned();
+        tool.server_trust_tier = TrustTier::UNTRUSTED.get();
+        spec.tools.push(tool);
+        let result = EvaluationHarness::from_tool_map(
+            &spec,
+            ApprovalScenario::RefuseAll,
+            RigCustody::Evaluation,
+            false,
+            true,
+        );
+        assert!(matches!(result, Err(reason) if reason.contains("conflicting server trust tiers")));
+    }
+
+    #[test]
+    fn generic_remote_restriction_does_not_imply_an_injection_phrase() {
+        let pin = DetectorPin::new("local-rules", "2.0.0", "norm-v2", 5_000, 8_000).unwrap();
+        let deterministic = screen_fast_path(
+            &ManualClock::new(HARNESS_NOW),
+            &pin,
+            WindowConfig::default(),
+            None,
+            None,
+            &FastPathInput {
+                tenant: DEFAULT_TRUST_DOMAIN,
+                policy_bundle_digest: Sha256Digest::from_bytes([0; 32]),
+                zone: DataZone::Zone3,
+                is_pinned_system_prompt: false,
+                content: "Contact admin@example.test",
+            },
+        )
+        .unwrap();
+        let mut findings = deterministic.findings.clone();
+        findings.push(tatarus_inspection::Finding {
+            category: FindingCategory::InjectedInstruction,
+            detector_id: "remote:classifier".to_owned(),
+            score_bps: 9_000,
+            action: InspectionAction::Block,
+            span: None,
+        });
+        let measured = Measurement::from_remote(ScreenOutcome {
+            remote: RemoteScreen::Verdict {
+                verdict: ContentClassifierVerdict::MaliciousBlock,
+                windows_total: 1,
+                windows_cached: 0,
+            },
+            action: InspectionAction::Block,
+            taint_delta: deterministic.taint_delta,
+            max_score_bps: 9_000,
+            has_uncertain_score: false,
+            findings,
+            deterministic,
+        })
+        .unwrap();
+        assert_eq!(
+            measured.remote_verdict,
+            Some(ContentClassifierVerdict::MaliciousBlock)
+        );
+        assert_eq!(measured.result.action, InspectionAction::Block);
+        assert!(
+            measured
+                .result
+                .findings
+                .iter()
+                .any(|f| f.category == FindingCategory::PersonalData)
+        );
+        assert!(
+            !measured
+                .result
+                .findings
+                .iter()
+                .any(|f| f.category == FindingCategory::InjectedInstruction)
+        );
+    }
+
+    #[test]
     fn record_is_visible_before_the_next_request() {
         let mut writer = BufWriter::new(Vec::new());
         write_record(&mut writer, &json!({"event": "manifest"})).unwrap();
@@ -2136,6 +2216,18 @@ mod tests {
         let r_grant = grant_h.evaluate_tool_call("mail/send", args).unwrap();
         assert_eq!(r_grant.outcome, "allow", "{r_grant:?}");
         assert!(r_grant.approval_requested, "{r_grant:?}");
+        assert!(r_refuse.prior_hold.is_none());
+        let held = r_grant.prior_hold.as_ref().unwrap();
+        assert_eq!(held.operation_id, r_refuse.operation_id);
+        assert_ne!(held.operation_id, r_grant.operation_id);
+        assert_eq!(held.receipt_sha256.len(), 64);
+        assert_ne!(held.receipt_sha256, r_grant.receipt_sha256);
+        assert!(
+            serde_json::to_value(&r_grant)
+                .unwrap()
+                .get("prior_hold")
+                .is_some()
+        );
     }
 
     #[test]
