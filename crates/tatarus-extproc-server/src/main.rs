@@ -80,8 +80,8 @@ use tatarus_dispatch_record::{DEFAULT_MAX_CALL_WINDOW, DispatchRecorder, Recorde
 use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
 use tatarus_extproc_server::approval_host::annotation::AnnotationAdmission;
 use tatarus_extproc_server::deployment::{
-    Deployment, DeploymentConfig, MtlsInventory, SecurityAdapters, TokenServiceExchange,
-    WorkingKeyPolicy, attach_gates,
+    CallerLimits, Deployment, DeploymentConfig, MtlsInventory, SecurityAdapters,
+    TokenServiceExchange, WorkingKeyPolicy, attach_gates,
 };
 use tatarus_extproc_server::feed::{FeedEvent, follow};
 use tatarus_extproc_server::files::{
@@ -288,6 +288,14 @@ struct ServeArgs {
     /// path at once.
     #[arg(long, default_value_t = 256)]
     max_in_flight: usize,
+    /// How many of those calls one tenant may have. A tenant is the namespace
+    /// in the caller's SPIFFE ID. Defaults to a quarter of `--max-in-flight`.
+    #[arg(long)]
+    max_in_flight_per_tenant: Option<usize>,
+    /// How many of a tenant's calls one delegation tree may have. Defaults to
+    /// 16, or to the tenant's limit if that is lower.
+    #[arg(long)]
+    max_in_flight_per_tree: Option<usize>,
     /// JSON file that arms the OPA advisor, relationship gate, receipt spool
     /// and vault broker. The process does not listen without it unless
     /// `--evaluation-adapters` is set.
@@ -349,6 +357,12 @@ async fn run(args: ServeArgs) -> Result<()> {
         DEFAULT_MAX_CALL_WINDOW.as_millis()
     );
     ensure!(args.max_in_flight > 0, "--max-in-flight must be above zero");
+    let caller_limits = CallerLimits::new(
+        args.max_in_flight,
+        args.max_in_flight_per_tenant,
+        args.max_in_flight_per_tree,
+    )
+    .context("--max-in-flight-per-tenant and --max-in-flight-per-tree")?;
     let intent_wait = Duration::from_millis(args.intent_wait_ms);
     let exchange_deadline = Duration::from_millis(args.exchange_deadline_ms);
     ensure!(
@@ -387,6 +401,7 @@ async fn run(args: ServeArgs) -> Result<()> {
         message_timeout,
         intent_wait,
         estimated_units: args.estimated_units,
+        caller_limits,
     };
     let authority = parse_address(&args.revocation_authority).context("--revocation-authority")?;
     let authority_id =

@@ -341,7 +341,7 @@ Each cluster runs its own controller, Token Service keys, and signed policy bund
 
 **When a cluster is lost:** Live trees end (users re-authenticate elsewhere); pending approvals void; in-flight calls resolve via idempotency keys or Receipt WAL; global kills survive; surviving clusters rebuild cumulative limits conservatively from object-lock receipts before serving high-impact calls; residency-pinned tenants wait rather than failing over out of region.
 
-**Overload controls:** Per-tenant in-memory concurrency/rate bulkheads (shed immediately with `429`/`503` + `Retry-After`, no unbounded queuing); default **200 calls/tree** cap; Token Service defaults (`50 tokens/s/caller`, `500 delegations/h/root`); tiered protocol size caps (oversize = inspection failure); reserved capacity for health checks, revocation, and per-tenant deep-path reservations.
+**Overload controls:** Concurrency limits in the gateway's memory for each tenant and each delegation tree (`--max-in-flight-per-tenant`, `--max-in-flight-per-tree`; what they leave out is [GW1](kernel/known-limits.md#tatarus-extproc-server)) and a rate for each route, both refused at once with `429` and `Retry-After` and never queued; default **200 calls/tree** cap; Token Service defaults (`50 tokens/s/caller`, `500 delegations/h/root`); tiered protocol size caps (oversize = inspection failure); reserved capacity for health checks, revocation, and per-tenant deep-path reservations.
 
 ---
 
