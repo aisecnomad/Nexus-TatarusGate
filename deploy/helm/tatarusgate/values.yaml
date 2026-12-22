@@ -9,6 +9,14 @@ issuer: https://tokens.tatarus.example
 resource: https://records.tatarus.example/mcp
 route: records-v1
 revocationCluster: pilot
+# The Token Service replaces its signing key every six hours and at each start.
+# With true, the processor and the connector fetch its current certificates
+# before they listen and every five seconds after that. This opens the
+# connector's only egress: cluster DNS and the Token Service.
+# With false, the connector has no egress, and both use the certificates staged
+# for them. After a rotation the gateway then refuses every new token until you
+# restage them by hand.
+refreshWorkingCertificates: true
 identities:
   agent: spiffe://tatarus.example/ns/agents/sa/agent
   gateway: spiffe://tatarus.example/ns/gateway/sa/envoy

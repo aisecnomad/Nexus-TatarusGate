@@ -8,6 +8,14 @@ until the first stable release.
 
 ## [Unreleased]
 
+### Fixed
+- The Helm chart's gateway refused every new token once the Token Service had
+  replaced its signing key, about six hours after an install. The processor and
+  the connector now fetch the current certificates themselves. This gives the
+  connector its first egress: the Token Service and cluster DNS. Set
+  `refreshWorkingCertificates: false` to keep it without any and restage the
+  certificates by hand.
+
 ### Added
 - JSON Schema definitions for TaskGrant, Refusal, KillSwitchSignal,
   AgentManifest and GatewayRequest wire types (`schemas/`).

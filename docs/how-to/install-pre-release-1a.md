@@ -215,12 +215,13 @@ to work around a missing journal. Plan for replacement Pod UIDs and
 coordinate new SVIDs before rolling out the steady-state manifest.
 
 Check the installed resources and image digests against the retained
-manifest. The chart stages working certificates in the processor and
-connector at startup. Obtain the current public signing certificates over
-authenticated mTLS from the running Token Service before staging those
-two inputs. After rotation, [replace the two consumer ConfigMaps](../../deploy/helm/tatarusgate/README.md#refresh-working-certificates)
-without restarting the Token Service. The global `inputRevision` changes
-all eight workload templates. Preserve volumes and identity continuity.
+manifest. The processor and the connector fetch the Token Service's current
+signing certificates over mTLS before they listen, and follow its key
+rotations. If you turn that off to leave the connector without egress,
+[restage both inputs](../../deploy/helm/tatarusgate/README.md#refresh-working-certificates)
+after every rotation, at least every six hours, without restarting the Token
+Service. The global `inputRevision` changes all eight workload templates.
+Preserve volumes and identity continuity.
 For a Pod-bound writer, drain and complete a reviewed
 handover before replacing the Pod. A retained volume alone cannot assign
 a journal to a new writer.

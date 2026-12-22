@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "ci"))
 sys.path.insert(0, str(ROOT / "deploy" / "rehearsal" / "commission"))
 import engineering_distribution as distribution
+import kind_read
 from kind_read import verify_services
 
 CHART = ROOT / "deploy" / "helm" / "tatarusgate"
@@ -282,8 +284,9 @@ class CompositeChartTests(unittest.TestCase):
         self.assertTrue(permits(policies, self.pod("processor"), self.pod("wal"), 8443))
         self.assertFalse(permits(policies, self.pod("processor"), self.pod("gateway"), 8443))
 
-        # Connector, revocation, and WAL have zero lateral egress.
-        for isolated in ("connector", "revocation", "wal"):
+        # Revocation and WAL have zero lateral egress. The connector reaches tokend:8443
+        # alone, to fetch the signing certificates.
+        for isolated, allowed in (("connector", {"tokend"}), ("revocation", set()), ("wal", set())):
             for target, port in (
                 ("gateway", 8443),
                 ("processor", 9443),
@@ -292,9 +295,10 @@ class CompositeChartTests(unittest.TestCase):
                 ("revocation", 8443),
                 ("wal", 8443),
             ):
-                self.assertFalse(
+                self.assertEqual(
                     permits(policies, self.pod(isolated), self.pod(target), port),
-                    f"{isolated} must not reach {target}:{port}",
+                    target in allowed,
+                    f"{isolated} to {target}:{port}",
                 )
 
         # Every NetworkPolicy must govern both Ingress and Egress with zero wildcard podSelector ingress (Low #7).
@@ -464,15 +468,112 @@ class CompositeChartTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "wrong target container"):
             verify_services(services, changed, gateway, "r1a")
 
+    def test_certificate_refresh_opens_one_edge_and_leaves_none_when_it_is_off(self) -> None:
+        on, off = (
+            {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
+            for docs in (self.documents, render({"refreshWorkingCertificates": False}))
+        )
+        self.assertEqual(on.keys(), off.keys())
+        self.assertEqual(
+            {key for key in on if on[key] != off[key]},
+            {
+                ("StatefulSet", "r1a-processor"),
+                ("StatefulSet", "r1a-connector"),
+                ("NetworkPolicy", "r1a-connector-traffic"),
+                ("NetworkPolicy", "r1a-tokend-traffic"),
+            },
+        )
+        for role, added in (
+            ("processor", ["--refresh-working-certificates"]),
+            ("connector", ["--token-service-address", "r1a-tokend:8443"]),
+        ):
+            with_refresh, without = (
+                next(
+                    container["args"]
+                    for container in docs[("StatefulSet", f"r1a-{role}")]["spec"]["template"]["spec"]["containers"]
+                    if container["name"] == role
+                )
+                for docs in (on, off)
+            )
+            self.assertNotIn(added[0], without)
+            at = with_refresh.index(added[0])
+            self.assertEqual(with_refresh[at : at + len(added)], added)
+            self.assertEqual(with_refresh[:at] + with_refresh[at + len(added) :], without)
+
+        # The pod that holds the backend credential has no way out unless it needs one,
+        # and then only to cluster DNS and the Token Service.
+        policy = ("NetworkPolicy", "r1a-connector-traffic")
+        self.assertEqual(off[policy]["spec"]["egress"], [])
+        self.assertEqual(
+            on[policy]["spec"]["egress"],
+            [
+                {
+                    "to": [
+                        {
+                            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                            "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+                        }
+                    ],
+                    "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+                },
+                {
+                    "to": [{"podSelector": {"matchLabels": self.pod("tokend")[2]}}],
+                    "ports": [{"protocol": "TCP", "port": 8443}],
+                },
+            ],
+        )
+
+    def test_the_rehearsal_expects_what_the_rendered_policies_allow(self) -> None:
+        """Run the live isolation check's expectations against the policies of its own values.
+
+        Only the nightly rehearsal runs them against Calico. A change to one side alone fails here.
+        """
+        image = "registry.invalid/services@sha256:" + "1" * 64
+        policies = by_kind(
+            render(kind_read.values(image, kind_read.ENVOY, "2" * 64, "3" * 64)), "NetworkPolicy"
+        )
+        caller = kind_read.checker(image)["metadata"]
+        sources = {
+            caller["name"]: (
+                kind_read.NAMESPACE,
+                {"kubernetes.io/metadata.name": kind_read.NAMESPACE},
+                caller["labels"],
+            ),
+            kind_read.GATEWAY_PROBE: self.pod("gateway"),
+            kind_read.PROCESSOR_PROBE: self.pod("processor"),
+            kind_read.CONNECTOR_PROBE: self.pod("connector"),
+        }
+        # Each Pod's address is the name of its role, so the fake probe can tell them apart.
+        pods = {kind_read.stateful_pod_name(role): {"status": {"podIP": role}} for role in kind_read.STATEFUL_ROLES}
+        pods["envoy"] = {"status": {"podIP": "gateway"}}
+        ports = {role: 9443 if role == "processor" else 8443 for role in kind_read.ROLES}
+
+        def probe(_kube, source, role, port):
+            target = self.pod("wal" if role in kind_read.WALS else role)
+            return "open" if permits(policies, sources[source], target, port) else "timeout"
+
+        with mock.patch.multiple(
+            kind_read, checked=mock.DEFAULT, service_ports=lambda *_: ports, tcp_probe=probe
+        ):
+            seen = kind_read.verify_network_isolation([], pods, "envoy", image)["probes"]
+        reached = {name for name, state in seen.items() if state == "open"}
+        self.assertTrue(all(name.endswith("_denied") != (name in reached) for name in seen), seen)
+        self.assertEqual(
+            {name for name in reached if name.startswith("connector_to_")}, {"connector_to_tokend"}
+        )
+
     def test_staged_certificate_refresh_replaces_only_consumer_inputs(self):
+        staged = {"refreshWorkingCertificates": False}
         replacements = {"processor": "processor-config-v2", "connector": "connector-config-v2"}
-        docs = render({"configMaps": replacements})
+        before = render(staged)
+        workloads = by_kind(before, "Deployment") + by_kind(before, "StatefulSet")
+        docs = render({**staged, "configMaps": replacements})
         updated = {
             doc["metadata"]["name"]: doc["spec"]["template"]
             for doc in by_kind(docs, "Deployment") + by_kind(docs, "StatefulSet")
         }
-        self.assertCountEqual(updated, [doc["metadata"]["name"] for doc in self.workloads])
-        for doc in self.workloads:
+        self.assertCountEqual(updated, [doc["metadata"]["name"] for doc in workloads])
+        for doc in workloads:
             name = doc["metadata"]["name"]
             role = name.removeprefix("r1a-")
             expected = copy.deepcopy(doc["spec"]["template"])
@@ -552,6 +653,9 @@ class CompositeChartTests(unittest.TestCase):
             {"bootstrap": {"backend": False, "revocation": True, "notAfter": None}},
             {"bootstrap": {"backend": True, "revocation": False, "notAfter": 0}},
             {"unknownTopLevelKey": True},
+            # In a template the string "false" is true.
+            {"refreshWorkingCertificates": "false"},
+            {"refreshWorkingCertificates": None},
         ]
         for bad in invalid:
             with self.subTest(bad=bad):

@@ -27,6 +27,7 @@ ROLES = ("gateway", *STATEFUL_ROLES)
 CHECKER = f"{RELEASE}-smoke-client"
 GATEWAY_PROBE = f"{RELEASE}-gateway-network-probe"
 PROCESSOR_PROBE = f"{RELEASE}-processor-network-probe"
+CONNECTOR_PROBE = f"{RELEASE}-connector-network-probe"
 DOMAIN = "spiffe://drill.example/"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 READ_REASONS = (
@@ -658,7 +659,7 @@ def tcp_probe(kube, from_pod, host, port):
 
 
 def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
-    """Exercise live Calico L3/L4 NetworkPolicy across caller, gateway, and processor pods."""
+    """Exercise live Calico L3/L4 NetworkPolicy across caller, gateway, processor, and connector pods."""
     ports = service_ports(kube, pods, gateway_pod_name)
     ips = {"gateway": pods[gateway_pod_name]["status"]["podIP"]}
     for role in STATEFUL_ROLES:
@@ -667,6 +668,7 @@ def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
     probe_specs = [
         (GATEWAY_PROBE, "gateway"),
         (PROCESSOR_PROBE, "processor"),
+        (CONNECTOR_PROBE, "connector"),
     ]
     for probe_name, component in probe_specs:
         checked(
@@ -711,6 +713,7 @@ def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
         expect("processor_to_revocation", PROCESSOR_PROBE, "revocation", "open")
         for wal in WALS:
             expect(f"processor_to_{wal}", PROCESSOR_PROBE, wal, "open")
+        expect("connector_to_tokend", CONNECTOR_PROBE, "tokend", "open")
 
         # Negative isolation probes MUST time out (Calico DROP), never connect or ECONNREFUSED.
         for target in ("processor", "connector", "revocation", *WALS):
@@ -718,6 +721,9 @@ def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
         for target in ("tokend", "revocation", *WALS):
             expect(f"gateway_to_{target}_denied", GATEWAY_PROBE, target, "timeout")
         expect("processor_to_gateway_denied", PROCESSOR_PROBE, "gateway", "timeout")
+        # The connector holds the backend credential. The Token Service is its only way out.
+        for target in ("gateway", "processor", "revocation", *WALS):
+            expect(f"connector_to_{target}_denied", CONNECTOR_PROBE, target, "timeout")
 
         # Post-check positive controls confirm no listener exited during negative probes.
         expect("post_caller_to_gateway", CHECKER, "gateway", "open")
@@ -728,6 +734,7 @@ def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
         expect("post_processor_to_revocation", PROCESSOR_PROBE, "revocation", "open")
         for wal in WALS:
             expect(f"post_processor_to_{wal}", PROCESSOR_PROBE, wal, "open")
+        expect("post_connector_to_tokend", CONNECTOR_PROBE, "tokend", "open")
     finally:
         for probe_name, _ in probe_specs:
             checked(
@@ -759,6 +766,8 @@ def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
         "processor_to_revocation_8443_allowed": True,
         "processor_to_all_wal_8443_allowed": True,
         "processor_to_gateway_8443_denied": True,
+        "connector_to_tokend_8443_allowed": True,
+        "connector_to_every_other_service_denied": True,
     }
 
 

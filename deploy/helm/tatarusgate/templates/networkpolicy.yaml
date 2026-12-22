@@ -13,6 +13,8 @@ spec:
   egress: []
 {{- $ports := dict "gateway" 8443 "processor" 9443 "connector" 8443 "tokend" 8443 "revocation" 8443 "wal" 8443 -}}
 {{- $edges := dict "gateway" (list "processor" "connector") "processor" (list "connector" "tokend" "revocation" "wal") "tokend" (list "revocation" "wal") "connector" list "revocation" list "wal" list -}}
+{{- /* The connector holds the backend credential. It gets a way out only to fetch the Token Service's certificates. */ -}}
+{{- if $root.Values.refreshWorkingCertificates }}{{ $_ := set $edges "connector" (list "tokend") }}{{ end -}}
 {{- $callers := dict "gateway" .Values.client "tokend" .Values.tokenEntry -}}
 {{- range $component, $destinations := $edges }}
 {{- $caller := get $callers $component | default dict }}

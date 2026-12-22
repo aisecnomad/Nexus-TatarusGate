@@ -28,7 +28,7 @@
       ]
     }
   },
-  "required": ["images", "trustRootsSha256", "trustDomain", "identities", "issuer", "resource", "route", "revocationCluster", "imagePullPolicy", "bootstrap", "storage", "wal", "walAccess", "client", "tokenEntry"],
+  "required": ["images", "trustRootsSha256", "trustDomain", "identities", "issuer", "resource", "route", "revocationCluster", "refreshWorkingCertificates", "imagePullPolicy", "bootstrap", "storage", "wal", "walAccess", "client", "tokenEntry"],
   "properties": {
     "images": {
       "type": "object", "additionalProperties": false, "required": ["services", "envoy"],
@@ -41,6 +41,7 @@
     "resource": {"$ref": "#/definitions/httpsUri"},
     "route": {"type": "string", "minLength": 1},
     "revocationCluster": {"type": "string", "minLength": 1},
+    "refreshWorkingCertificates": {"type": "boolean"},
     "identities": {
       "type": "object", "additionalProperties": false,
       "required": ["agent", "gateway", "processor", "envoyClient", "connector", "tokenService", "revocation", "wal"],
