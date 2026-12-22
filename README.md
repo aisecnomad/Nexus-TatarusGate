@@ -96,9 +96,9 @@ In December 2025, [Forrester formally recognized the Agent Control Plane](https:
 
 - **Middleware enforcement:** Intercepts every governed tool call and API request in real time before external side effects occur.
 - **Deterministic policy:** Software-enforced Cedar rules categorically block forbidden actions regardless of what a hijacked model attempts.
-- **Non-deterministic guardrails as backup:** Origin zones, spotlighting, fast-path classifiers, and cross-family deep-path auditors layer defense in depth.
+- **Inspection libraries** provide origin zones, spotlighting, fast-path classifiers and cross-family deep-path auditors. The Release 1a gateway runs without content inspection.
 - **Verifiable observability:** Hash-chained signed decision receipts, quorum pre-dispatch Receipt WAL, and OpenTelemetry traces across LLM/MCP/A2A hops (continuous dynamic governance aligned with [NIST CAISI](https://www.nist.gov/news-events/news/2026/02/announcing-ai-agent-standards-initiative-interoperable-and-secure) and [NCCoE](https://www.nccoe.nist.gov/projects/software-and-ai-agent-identity-and-authorization) initiatives).
-- **Active intervention:** Refuses high-impact calls, judges every call as if its delegation tree were tainted, and enforces cluster kill switches. Holding a high-impact call for WebAuthn human approval and tracking taint as it arises are in the design, and not yet in the gateway ([Release 1a path](docs/release-contract.md#the-path)).
+- The **standalone [Release 1a gateway](docs/release-contract.md#the-path)** refuses high-impact calls, treats unknown tree taint as tainted and enforces cluster kill switches. Embedders can supply a [live taint source](crates/tatarus-extproc-server/src/deployment/mod.rs) and integrate a [WebAuthn approval host](docs/how-to/service-approval-ceremony.md) for the supported annotation operation.
 
 #### Why a vendor-neutral control plane
 
@@ -164,7 +164,11 @@ go -C contracts/jcs/go test -count=1 ./...
   </picture>
 </p>
 
-The design takes every request through an **eight-gate lifecycle**: `Authenticate → Verify Token → Admit → Validate → Authorize → Inspect Request → Preview / Approve / Dispatch → Inspect & Record Response`. Failure or evaluation error at any gate denies the call. Post-dispatch checks can withhold a response, never undo a committed backend action. The Release 1a gateway [does not inspect content](docs/release-contract.md#the-path): gate 6 does not run, and gate 8 checks the form of a response and records it.
+The **eight-gate lifecycle** describes the design.
+
+`Authenticate → Verify Token → Admit → Validate → Authorize → Inspect Request → Preview / Approve / Dispatch → Inspect & Record Response`
+
+The [Release 1a gateway](docs/release-contract.md#the-path) skips content inspection at gate 6. Before dispatch, an evaluation error denies the call. At gate 8, the gateway validates the MCP response and records the outcome. If the receipt write fails, the gateway can [release a valid response marked unrecorded](crates/tatarus-extproc-server/src/deployment/response.rs). Withholding a response cannot undo a committed backend action.
 
 The workspace has **71 Rust crates** and builds **11 binaries**. The 53 crates linked into binaries form the trusted computing base and are the workspace's `default-members`. Each of the 18 library-only crates declares its tier in its own manifest. There are 17 experimental crates and one test support crate. CI rejects any binary that links one until a maintainer explicitly promotes the crate. See [Crate Status](docs/kernel/crate-status.md) and its machine-readable form, [`trusted-computing-base.json`](docs/kernel/trusted-computing-base.json), [Kernel Status](docs/kernel/status.md), [Component Map](docs/traceability/coverage.md), and [Known Limits](docs/kernel/known-limits.md) to distinguish shipped binary paths from library-only code.
 
@@ -223,7 +227,7 @@ Every agent-to-agent or agent-to-tool hop performs [RFC 8693](https://www.rfc-ed
 | **Memory & panic safety** | `forbid(unsafe_code)` plus `deny` on `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, and truncation casts |
 | **Single crypto & TLS 1.3** | `aws-lc-rs` only via `tatarus-crypto`; `ring`, `openssl`, `openssl-sys`, `native-tls` banned; TLS 1.2 not compiled in |
 | **No ambient network trust** | `reqwest`, `rustls-native-certs`, and `webpki-roots` banned; all TLS uses `tatarus-net` with explicit trust bundles |
-| **Dependency & licence audit** | `cargo-deny` enforces RustSec advisories, permissive licence allowlist (no AGPL/SSPL/RSAL/BUSL), and crates.io-only sources. The [Scorecard](.github/workflows/scorecard.yml) also looks the dependencies up in OSV, and blocks nothing |
+| **Dependency & licence audit** | `cargo-deny` checks RustSec advisories, the licence allowlist and crates.io-only sources. The separate [Scorecard](.github/workflows/scorecard.yml) workflow reports findings on `main` and weekly. Its OSV checks are advisory. |
 | **Cross-language verification & CI attestation** | Rust/Go/Python JCS differential fuzzing (`canon-difffuzz`), SHA-pinned GitHub Actions, read-only default token, [SLSA source provenance](.github/workflows/slsa-provenance.yml), [CycloneDX SBOM](.github/workflows/sbom.yml), OpenSSF Scorecard |
 
 ---
