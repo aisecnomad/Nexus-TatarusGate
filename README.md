@@ -163,6 +163,8 @@ None of these is on the gateway's request path today.
 | AgentBOM admission, memory guard, legal holds, multi-cluster revocation | Libraries in no binary |
 | Agent framework integration | [Cooperative middleware](docs/how-to/framework-middleware.md) and `tatarus-hook`. The agent's host has to call them, so they are not a boundary |
 
+The [proposed editions](docs/background.md#proposed-editions) describe an open-weight auditor for Core and a customer-supplied auditor model for Enterprise. Neither edition has shipped.
+
 ## Architecture
 
 The workspace has **71 Rust crates** and builds **11 binaries**. The 53 crates linked into binaries form the trusted computing base and are the workspace's `default-members`. Each of the 18 library-only crates declares its tier in its own manifest: 17 experimental crates and one test support crate. CI rejects any binary that links one until a maintainer explicitly promotes it. See [crate status](docs/kernel/crate-status.md), its machine-readable [`trusted-computing-base.json`](docs/kernel/trusted-computing-base.json), [kernel status](docs/kernel/status.md) and the [component map](docs/traceability/coverage.md).
@@ -185,7 +187,7 @@ The Token Service exchanges a token at each hop, using [RFC 8693](https://www.rf
 - **60-second maximum lifetime**, which bounds a missed revocation.
 - **Single audience**, valid at exactly one destination.
 - **Key-bound (`cnf`)**, so a stolen token cannot be replayed from another workload.
-- **Hop budget**, default 2 and at most 3.
+- **Hop budget** defaults to 2 with a ceiling of 3. Agents and tool servers marked `agentic: true` in the Registry spend a hop. Plain tool servers and models do not.
 
 ---
 
