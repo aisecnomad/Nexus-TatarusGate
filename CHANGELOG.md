@@ -16,16 +16,20 @@ until the first stable release.
 - A team policy must permit `tools/list` for a tool to be listed.
 - `tatarus-devproxy` performs the handshake itself and no longer reads a
   `session` input file.
+- The README describes what the binaries do today and lists the rest as
+  planned. The problem statement, control plane design, platform comparison,
+  design diagrams and proposed editions moved to `docs/background.md`.
 
 ### Added
 - `tatarus-extproc-server` answers `initialize`, `ping`, the legacy
   notifications, `server/discover` and `tools/list`, after identity, token and
   rate admission and the revocation check. The list shows only tools whose
-  served definition matches its signed pin and that the caller may use. They
-  are answered only for an agent with a grant on that server. They do not count
-  against the route's rate for calls and have an allowance of their own: as
-  many again and never fewer than six, with one caller held to half the rate,
-  at least three and at most 120 a minute (ADR 0033).
+  served definition matches its signed pin, that the agent is granted and that
+  policy lets it list. They are answered only for an agent with a grant on that
+  server. They do not count against the route's rate for calls and have an
+  allowance of their own: as many again and never fewer than six, with one
+  caller held to half the rate, at least three and at most 120 a minute
+  (ADR 0033).
 - A Registry route may sign `behaviour` thresholds. It raises one only for a
   call to a tool that opted into `batched_reads` and lowers one for any call,
   within fixed ceilings. Upgrade every service that loads the Registry before
