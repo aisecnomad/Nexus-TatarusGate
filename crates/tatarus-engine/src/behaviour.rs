@@ -83,9 +83,7 @@ pub struct BehaviourMonitor {
 }
 
 impl BehaviourMonitor {
-    /// A monitor on [`DEFAULT_PROFILE`] with the default bounds.
-    ///
-    /// `const` so [`crate::DecisionEngine::new`] can stay `const`; the default
+    /// A monitor on [`DEFAULT_PROFILE`] with the default bounds. The default
     /// profile is known to validate (the detector crate tests it).
     #[must_use]
     pub const fn with_default_profile() -> Self {

@@ -82,7 +82,7 @@ use tatarus_core::{
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{HmacKey, Secret};
 use tatarus_dispatch_record::{DispatchRecorder, OutcomeRecord};
-use tatarus_engine::DecisionEngine;
+use tatarus_engine::{DecisionEngine, EnginePoisoned, SharedEngine};
 use tatarus_envoy::ExchangeBinding;
 use tatarus_extproc::{FactsSlot, WalIntentPort};
 use tatarus_inspection::{ArgZoneIndex, WorkloadIsolation};
@@ -116,6 +116,12 @@ pub use vault::{VaultBrokerExchange, VaultExchangePort, VaultRouteBinding};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("internal security state lock poisoned; failing closed")]
 pub struct LockPoisoned;
+
+impl From<EnginePoisoned> for LockPoisoned {
+    fn from(_: EnginePoisoned) -> Self {
+        Self
+    }
+}
 
 /// What a deployment is told once, at start.
 #[derive(Debug, Clone)]
@@ -203,7 +209,7 @@ pub(crate) struct Shared {
     trust_domain: TrustDomain,
     tenant: String,
     trust: RwLock<Arc<TrustState>>,
-    engine: Mutex<DecisionEngine>,
+    engine: SharedEngine,
     authority: authority::Authority,
     replica: Arc<Mutex<Replica>>,
     recorder: DispatchRecorder,
@@ -240,12 +246,17 @@ impl Shared {
         }
     }
 
+    /// The Decision Engine every call is evaluated on.
+    pub(crate) fn engine(&self) -> &SharedEngine {
+        &self.engine
+    }
+
+    /// Runs `f` on the Decision Engine while every other call waits.
     pub(crate) fn with_engine<T>(
         &self,
         f: impl FnOnce(&mut DecisionEngine) -> T,
     ) -> Result<T, LockPoisoned> {
-        let mut guard = self.engine.lock().map_err(|_| LockPoisoned)?;
-        Ok(f(&mut guard))
+        Ok(self.engine.with(f)?)
     }
 
     pub(crate) fn with_replica<T>(&self, f: impl FnOnce(&Replica) -> T) -> Result<T, LockPoisoned> {
@@ -302,6 +313,10 @@ impl Shared {
         (&self.zones, &self.zone_key)
     }
 
+    pub(crate) fn clock(&self) -> &dyn Clock {
+        &*self.clock
+    }
+
     pub(crate) fn now(&self) -> UnixMillis {
         self.clock.now()
     }
@@ -355,7 +370,7 @@ impl<X: ExchangeSource> Deployment<X> {
                 trust_domain,
                 tenant,
                 trust: RwLock::new(Arc::new(trust)),
-                engine: Mutex::new(engine),
+                engine: SharedEngine::new(engine),
                 authority: authority::Authority::default(),
                 replica,
                 recorder,
