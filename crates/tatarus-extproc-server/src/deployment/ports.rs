@@ -32,7 +32,8 @@ use tatarus_mcp::{
 };
 use tatarus_pep::{
     AdmissionAnswer, Admitted, Allowed, Call, EchoedTag, EngineAnswer, EngineReply, Port,
-    PortFailure, Ports, RevocationView, RouteRules, Target, TargetKind, TokenAnswer, TokenFacts,
+    PortFailure, Ports, Reservation, RevocationView, RouteRules, Target, TargetKind, TokenAnswer,
+    TokenFacts,
 };
 use tatarus_policy::{
     CallContext, Decision, DecisionInput, GrantContext, PolicyAction, Principal, Tool,
@@ -186,6 +187,8 @@ pub struct RoutePorts {
     /// The policy bundle a served tool list was masked under, until the
     /// receipt is written as the reply leaves.
     listed_under: Option<u64>,
+    /// The slot gate 3 took of the route's call rate.
+    call_slot: Option<Reservation>,
 }
 
 impl std::fmt::Debug for RoutePorts {
@@ -231,6 +234,7 @@ impl RoutePorts {
                 allowed_tool: None,
                 upstream: Vec::new(),
                 listed_under: None,
+                call_slot: None,
             },
             response,
         )
@@ -539,13 +543,11 @@ impl RoutePorts {
         Ok(now)
     }
 
-    /// Runs `f` on what a session of this call's caller on this route is bound
-    /// to, or gives `None` when the call has no verified caller and pod.
     /// Whether the gateway answers this caller itself: only an agent the
     /// signed Registry grants something on the route's server, and no more
-    /// often than [`DiscoveryLimiter`] allows (ADR 0033). A refusal releases
-    /// the route's rate slot, so a caller with no business on the route
-    /// cannot use it up.
+    /// often than [`DiscoveryLimiter`] allows (ADR 0033). Such a request is
+    /// not a call: it gives back the slot gate 3 took of the route's rate,
+    /// before its body had said what it was.
     ///
     /// [`DiscoveryLimiter`]: super::limiter::DiscoveryLimiter
     fn admit_discovery(&self, call: &Call<'_>) -> Result<(), Refusal> {
@@ -573,16 +575,25 @@ impl RoutePorts {
             verified.agent.spiffe_id.clone(),
             pod.clone(),
         );
+        let rate = resolved.route.rate_per_minute;
         let now = self.shared.now();
         self.shared
-            .with_discovery(|limiter| limiter.take(caller, now))
+            .with_discovery(|limiter| limiter.take(caller, rate, now))
             .map_err(|_| unavailable(trace, 1))?
             .map_err(|limited| {
                 refuse(Reason::RateLimited, Stage::Admit)
                     .with_retry_after_secs(limited.retry_after_secs)
-            })
+            })?;
+        if let Some(slot) = self.call_slot {
+            self.shared
+                .with_limiter(|limiter| limiter.release(slot))
+                .map_err(|_| unavailable(trace, 1))?;
+        }
+        Ok(())
     }
 
+    /// Runs `f` on what a session of this call's caller on this route is bound
+    /// to, or gives `None` when the call has no verified caller and pod.
     fn with_session_binding<T>(
         &self,
         call: &Call<'_>,
@@ -1465,6 +1476,7 @@ impl Ports<Vec<u8>> for RoutePorts {
             .shared
             .with_limiter(|limiter| limiter.reserve(&call.route, rate, now))
             .map_err(|_| PortFailure::Unavailable)?;
+        self.call_slot = reserved.as_ref().ok().copied();
         Ok(match reserved {
             Ok(reservation) => AdmissionAnswer::Admitted(reservation),
             Err(limited) => AdmissionAnswer::RateLimited {

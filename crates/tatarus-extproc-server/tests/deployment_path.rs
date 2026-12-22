@@ -176,14 +176,18 @@ async fn a_governed_read_is_authorised_forwarded_recorded_and_released() {
     let mut envoy = harness.envoy().await;
     let route = RouteId::parse(ROUTE).unwrap();
     let session = session_of(&mut envoy, &world, &token).await;
-    assert_eq!(gateway.route_slots_taken(&route), 1, "the handshake's slot");
+    assert_eq!(
+        gateway.route_slots_taken(&route),
+        0,
+        "a handshake is not a call"
+    );
 
     let (response, tag) = admitted(&mut envoy, &world, &token, &session).await;
     let Some(HttpResponse::OkResponse(ok)) = &response.http_response else {
         panic!("not allowed: {response:?}");
     };
     assert!(ok.headers_to_remove.iter().any(|h| h == "authorization"));
-    assert_eq!(gateway.route_slots_taken(&route), 2);
+    assert_eq!(gateway.route_slots_taken(&route), 1);
 
     let mut stream = envoy.process().await;
     stream.send(&request_headers(&tag, "/mcp")).await;
@@ -245,7 +249,7 @@ async fn a_governed_read_is_authorised_forwarded_recorded_and_released() {
     assert!(!intent.high_impact);
     assert_eq!(sorted.outcomes.len(), 1);
     assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
-    assert_eq!(gateway.route_slots_taken(&route), 2);
+    assert_eq!(gateway.route_slots_taken(&route), 1);
     harness.stop().await;
 }
 
@@ -318,7 +322,7 @@ async fn an_unknown_tool_is_refused_before_the_engine_and_frees_its_slot() {
     let session = session_of(&mut envoy, &world, &token).await;
 
     let (_response, tag) = admitted(&mut envoy, &world, &token, &session).await;
-    assert_eq!(gateway.route_slots_taken(&route), 2);
+    assert_eq!(gateway.route_slots_taken(&route), 1);
     let mut stream = envoy.process().await;
     stream.send(&request_headers(&tag, "/mcp")).await;
     continued_request_headers(stream.next().await.expect("a headers response"));
@@ -332,8 +336,8 @@ async fn an_unknown_tool_is_refused_before_the_engine_and_frees_its_slot() {
     assert_eq!(stream.finish().await, 0);
 
     assert!(
-        eventually(|| gateway.route_slots_taken(&route) == 1).await,
-        "a call refused before dispatch gives its slot back; the handshake's stays"
+        eventually(|| gateway.route_slots_taken(&route) == 0).await,
+        "a call refused before dispatch gives its slot back"
     );
     assert!(world.replicas.sorted(&world.pki.roots).intents.is_empty());
     harness.stop().await;
@@ -518,7 +522,7 @@ async fn a_call_no_policy_permits_is_refused_by_the_engine_with_nothing_recorded
     let (status, body) = immediate_status(&stream.next().await.expect("a refusal"));
     assert_eq!(status, 403, "{}", String::from_utf8_lossy(&body));
     assert_eq!(stream.finish().await, 0);
-    assert!(eventually(|| gateway.route_slots_taken(&route) == 1).await);
+    assert!(eventually(|| gateway.route_slots_taken(&route) == 0).await);
     assert!(world.exchange.asked.lock().unwrap().is_empty());
     assert!(world.replicas.sorted(&world.pki.roots).intents.is_empty());
     harness.stop().await;
@@ -727,10 +731,10 @@ async fn the_gateway_answers_a_legacy_client_and_lists_only_what_it_may_call() {
     assert!(json_of(&body)["result"].get("nextCursor").is_none());
 
     // The gateway answered each itself: nothing was exchanged or recorded,
-    // and every admitted request, the handshake included, keeps its slot.
+    // and none of them, the handshake included, keeps a slot of the call rate.
     assert!(world.exchange.asked.lock().unwrap().is_empty());
     assert_eq!(world.replicas.appends_attempted(), 0);
-    assert_eq!(gateway.route_slots_taken(&route), 4);
+    assert!(eventually(|| gateway.route_slots_taken(&route) == 0).await);
     harness.stop().await;
 }
 
@@ -948,6 +952,45 @@ async fn an_agent_with_no_grant_on_the_server_is_not_answered_and_takes_no_rate_
         let (status, _) = answered(&mut envoy, &world, &headers, &discover).await;
         assert_eq!(status, 200);
     }
+    harness.stop().await;
+}
+
+/// What the gateway answers itself is not a call, so no amount of it uses up
+/// the route's rate for calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovery_leaves_every_call_slot_of_the_route_free() {
+    let mut world = World::new();
+    let token = world.credential();
+    let (harness, gateway) = serve(&mut world, Some(4)).await;
+    let mut envoy = harness.envoy().await;
+    let route = RouteId::parse(ROUTE).unwrap();
+    let session = session_of(&mut envoy, &world, &token).await;
+
+    let discover = modern_request("server/discover");
+    let headers = modern_headers(&token, "server/discover");
+    let mut statuses = Vec::new();
+    for _ in 0..8 {
+        let (status, _) = answered(&mut envoy, &world, &headers, &discover).await;
+        statuses.push(status);
+    }
+    // One caller has three of the four a minute this route answers, the
+    // handshake among them.
+    assert_eq!(statuses, [200, 200, 429, 429, 429, 429, 429, 429]);
+    assert!(eventually(|| gateway.route_slots_taken(&route) == 0).await);
+
+    // All four calls of the rate are still there, and no fifth.
+    for _ in 0..4 {
+        let _ = admitted(&mut envoy, &world, &token, &session).await;
+    }
+    let headers = request_headers_of(&token, &session);
+    let check = envoy
+        .check(&check_request(
+            Some(world.agent_certificate.clone()),
+            Some(ROUTE),
+            &as_refs(&headers),
+        ))
+        .await;
+    assert_eq!(denied_status(&check.message.expect("a CheckResponse")), 429);
     harness.stop().await;
 }
 

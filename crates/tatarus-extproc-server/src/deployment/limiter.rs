@@ -7,9 +7,9 @@
 //! once. A route without a rate has no limit here; the Engine's budget
 //! ledger still bounds its calls.
 //!
-//! A request the gateway answers itself reaches no Engine and no budget, so
-//! [`DiscoveryLimiter`] also holds each caller to a fixed count a minute
-//! (ADR 0033).
+//! A request the gateway answers itself is not a call. It gives its slot back
+//! and is counted by [`DiscoveryLimiter`] instead, so that a caller repeating
+//! a handshake cannot use up what the route's calls have (ADR 0033).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -19,10 +19,15 @@ use tatarus_pep::Reservation;
 /// One minute, the Registry's rate window.
 const WINDOW_MS: i64 = 60_000;
 
-/// Requests of one caller on one route that the gateway answers itself in a
-/// minute. A judgement and not a measurement: it leaves a client two a second,
-/// and bounds what one caller can have the gateway fetch and record.
+/// The most requests of one caller on one route that the gateway answers
+/// itself in a minute. A judgement and not a measurement: it leaves a client
+/// two a second, and bounds what one caller can have the gateway fetch and
+/// record.
 pub(crate) const DISCOVERY_PER_MINUTE: usize = 120;
+/// What a legacy client asks before its first call: `initialize`, the
+/// `initialized` notification and `tools/list`. No allowance is smaller, or a
+/// route with a low rate could not be connected to.
+const HANDSHAKE_AND_LIST: usize = 3;
 /// Callers counted at once.
 const MAX_DISCOVERY_CALLERS: usize = 4096;
 
@@ -30,10 +35,19 @@ const MAX_DISCOVERY_CALLERS: usize = 4096;
 /// pod its certificate names.
 pub(crate) type DiscoveryCaller = (RouteId, SpiffeId, PodUid);
 
-/// A sliding window of the requests each caller had the gateway answer.
+/// A sliding window of the requests the gateway answered, by caller and, on a
+/// route with a rate, by route.
 #[derive(Debug, Default)]
 pub(crate) struct DiscoveryLimiter {
     callers: BTreeMap<DiscoveryCaller, VecDeque<UnixMillis>>,
+    routes: BTreeMap<RouteId, VecDeque<UnixMillis>>,
+}
+
+/// Drops what has left the window that began at `floor`.
+fn forget_before(taken: &mut VecDeque<UnixMillis>, floor: i64) {
+    while taken.front().is_some_and(|at| at.0 <= floor) {
+        taken.pop_front();
+    }
 }
 
 impl DiscoveryLimiter {
@@ -46,7 +60,18 @@ impl DiscoveryLimiter {
     /// Counts a request of `caller` at `now`, or says when it may ask again. A
     /// refused request is not counted. When the table is full of callers seen
     /// in the last minute, a further one is refused and none is forgotten.
-    pub(crate) fn take(&mut self, caller: DiscoveryCaller, now: UnixMillis) -> Result<(), Limited> {
+    ///
+    /// `rate` is the route's calls per minute. A route that has one answers at
+    /// most that many requests a minute, apart from its calls, and one caller
+    /// at most half as many, so that it cannot keep the others from
+    /// connecting. Neither allowance is under one handshake and list, and one
+    /// caller never has more than [`DISCOVERY_PER_MINUTE`].
+    pub(crate) fn take(
+        &mut self,
+        caller: DiscoveryCaller,
+        rate: Option<u32>,
+        now: UnixMillis,
+    ) -> Result<(), Limited> {
         let floor = now.0.saturating_sub(WINDOW_MS);
         if self.callers.len() >= MAX_DISCOVERY_CALLERS && !self.callers.contains_key(&caller) {
             self.callers
@@ -57,15 +82,35 @@ impl DiscoveryLimiter {
                 });
             }
         }
-        let taken = self.callers.entry(caller).or_default();
-        while taken.front().is_some_and(|at| at.0 <= floor) {
-            taken.pop_front();
+        let rate = rate.map(|rate| usize::try_from(rate).unwrap_or(usize::MAX));
+        let mut route = rate.map(|rate| {
+            let taken = self.routes.entry(caller.0.clone()).or_default();
+            forget_before(taken, floor);
+            (rate.max(HANDSHAKE_AND_LIST), taken)
+        });
+        if let Some((allowance, taken)) = &route
+            && taken.len() >= *allowance
+        {
+            return Err(Limited::until_free(
+                taken.front().copied().unwrap_or(now),
+                now,
+            ));
         }
-        if taken.len() >= DISCOVERY_PER_MINUTE {
-            let oldest = taken.front().copied().unwrap_or(now);
-            return Err(Limited::until_free(oldest, now));
+        let allowance = rate.map_or(DISCOVERY_PER_MINUTE, |rate| {
+            (rate / 2).clamp(HANDSHAKE_AND_LIST, DISCOVERY_PER_MINUTE)
+        });
+        let taken = self.callers.entry(caller).or_default();
+        forget_before(taken, floor);
+        if taken.len() >= allowance {
+            return Err(Limited::until_free(
+                taken.front().copied().unwrap_or(now),
+                now,
+            ));
         }
         taken.push_back(now);
+        if let Some((_, taken)) = &mut route {
+            taken.push_back(now);
+        }
         Ok(())
     }
 }
@@ -223,15 +268,47 @@ mod tests {
         let mut limiter = DiscoveryLimiter::new();
         let now = UnixMillis(1_000_000);
         for _ in 0..DISCOVERY_PER_MINUTE {
-            limiter.take(caller(1), now).unwrap();
+            limiter.take(caller(1), None, now).unwrap();
         }
-        let limited = limiter.take(caller(1), now).unwrap_err();
+        let limited = limiter.take(caller(1), None, now).unwrap_err();
         assert_eq!(limited.retry_after_secs, 60);
-        limiter.take(caller(2), now).unwrap();
+        limiter.take(caller(2), None, now).unwrap();
         // A refused request was not counted: the whole window is free again.
         let later = UnixMillis(now.0 + WINDOW_MS);
         for _ in 0..DISCOVERY_PER_MINUTE {
-            limiter.take(caller(1), later).unwrap();
+            limiter.take(caller(1), None, later).unwrap();
+        }
+    }
+
+    /// How many requests of `who` are answered before the first refusal.
+    fn answered(limiter: &mut DiscoveryLimiter, who: u64, rate: u32, at: UnixMillis) -> usize {
+        (0..1_000)
+            .take_while(|_| limiter.take(caller(who), Some(rate), at).is_ok())
+            .count()
+    }
+
+    #[test]
+    fn one_caller_cannot_use_up_what_a_route_answers() {
+        let now = UnixMillis(1_000_000);
+        let mut limiter = DiscoveryLimiter::new();
+        assert_eq!(answered(&mut limiter, 1, 60, now), 30);
+        assert_eq!(answered(&mut limiter, 2, 60, now), 30);
+        // The route has answered its 60: a third caller waits.
+        assert_eq!(answered(&mut limiter, 3, 60, now), 0);
+        let later = UnixMillis(now.0 + WINDOW_MS);
+        assert_eq!(answered(&mut limiter, 3, 60, later), 30);
+        // A high rate leaves one caller its own ceiling.
+        let mut limiter = DiscoveryLimiter::new();
+        assert_eq!(answered(&mut limiter, 1, 6_000, now), DISCOVERY_PER_MINUTE);
+    }
+
+    #[test]
+    fn a_low_rate_still_leaves_room_to_connect() {
+        let now = UnixMillis(1_000_000);
+        for rate in [0, 1, 2, 3] {
+            let mut limiter = DiscoveryLimiter::new();
+            assert_eq!(answered(&mut limiter, 1, rate, now), 3, "rate {rate}");
+            assert_eq!(answered(&mut limiter, 2, rate, now), 0, "rate {rate}");
         }
     }
 
@@ -240,12 +317,14 @@ mod tests {
         let mut limiter = DiscoveryLimiter::new();
         let now = UnixMillis(1_000_000);
         for n in 0..MAX_DISCOVERY_CALLERS {
-            limiter.take(caller(n as u64), now).unwrap();
+            limiter.take(caller(n as u64), None, now).unwrap();
         }
         let next = caller(MAX_DISCOVERY_CALLERS as u64);
-        assert!(limiter.take(next.clone(), now).is_err());
+        assert!(limiter.take(next.clone(), None, now).is_err());
         // A caller already counted is not turned away by the full table.
-        limiter.take(caller(0), now).unwrap();
-        limiter.take(next, UnixMillis(now.0 + WINDOW_MS)).unwrap();
+        limiter.take(caller(0), None, now).unwrap();
+        limiter
+            .take(next, None, UnixMillis(now.0 + WINDOW_MS))
+            .unwrap();
     }
 }
