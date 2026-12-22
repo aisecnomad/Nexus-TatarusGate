@@ -12,9 +12,8 @@ mod common;
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use common::deployment::{READ_TOOL, ROUTE, StubExchange, World, mcp_headers, tools_call};
@@ -35,11 +34,33 @@ use tempfile::TempDir;
 use tokio::sync::Barrier;
 
 const CALLS: usize = 8;
+const OPA_SOCKET: &str = "opa.sock";
+
+/// Keep the listener and its request threads within the test's lifetime.
+struct OpaServer {
+    dir: TempDir,
+    stopping: Arc<AtomicBool>,
+    listener: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for OpaServer {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        // Wake accept without polling or sending a policy question.
+        let _wake = UnixStream::connect(self.dir.path().join(OPA_SOCKET));
+        if let Some(listener) = self.listener.take()
+            && let Err(error) = listener.join()
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(error);
+        }
+    }
+}
 
 /// An OPA that answers every question with `allow`, after `before_answer`.
 /// Each connection has a thread of its own, so nothing here puts the
 /// questions in line.
-fn opa(socket: PathBuf, before_answer: impl Fn() + Send + Sync + 'static) -> OpaAdvisor {
+fn opa(before_answer: impl Fn() + Send + Sync + 'static) -> (OpaAdvisor, OpaServer) {
     fn read_request(stream: &mut UnixStream) -> Option<()> {
         let mut bytes = Vec::new();
         let mut chunk = [0_u8; 8192];
@@ -58,28 +79,42 @@ fn opa(socket: PathBuf, before_answer: impl Fn() + Send + Sync + 'static) -> Opa
             }
         }
     }
+    let dir = TempDir::new().unwrap();
+    let socket = dir.path().join(OPA_SOCKET);
     let listener = UnixListener::bind(&socket).unwrap();
-    let before_answer = Arc::new(before_answer);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let before_answer = Arc::clone(&before_answer);
-            std::thread::spawn(move || {
-                if read_request(&mut stream).is_none() {
-                    return;
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&stopping);
+    let thread = std::thread::spawn(move || {
+        std::thread::scope(|scope| {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                if stop.load(Ordering::Acquire) {
+                    break;
                 }
-                before_answer();
-                let body = r#"{"result":{"decision":"allow"}}"#;
-                // The adapter may have stopped waiting.
-                let _sent = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-            });
-        }
+                let before_answer = &before_answer;
+                scope.spawn(move || {
+                    stream.set_read_timeout(Some(common::envoy::GENEROUS)).unwrap();
+                    if read_request(&mut stream).is_none() {
+                        return;
+                    }
+                    before_answer();
+                    let body = r#"{"result":{"decision":"allow"}}"#;
+                    // The adapter may have stopped waiting.
+                    let _sent = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
     });
-    OpaAdvisor::start(OpaConfig {
+    let server = OpaServer {
+        dir,
+        stopping,
+        listener: Some(thread),
+    };
+    let advisor = OpaAdvisor::start(OpaConfig {
         deadline: MAX_DEADLINE,
         ..OpaConfig::local(
             socket,
@@ -88,7 +123,8 @@ fn opa(socket: PathBuf, before_answer: impl Fn() + Send + Sync + 'static) -> Opa
             Namespace::parse("opa").unwrap(),
         )
     })
-    .unwrap()
+    .unwrap();
+    (advisor, server)
 }
 
 fn deployment(world: &World) -> Deployment<StubExchange> {
@@ -186,10 +222,9 @@ fn refusal(reply: &ProcessingResponse) -> (i32, Option<String>, String) {
 async fn calls_ask_opa_side_by_side() {
     let mut world = World::new();
     let tokens = (0..CALLS).map(|_| world.credential()).collect();
-    let dir = TempDir::new().unwrap();
     let (in_hand, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let peak = Arc::clone(&most);
-    let advisor = opa(dir.path().join("opa.sock"), move || {
+    let (advisor, _server) = opa(move || {
         let now = in_hand.fetch_add(1, Ordering::SeqCst).saturating_add(1);
         peak.fetch_max(now, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(20));
@@ -304,24 +339,25 @@ async fn answered_in_time(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_policy_reload_while_opa_answers_refuses_the_call_it_overtook() {
     let mut world = World::new();
-    let dir = TempDir::new().unwrap();
-    let live: Arc<OnceLock<Arc<Deployment<StubExchange>>>> = Arc::new(OnceLock::new());
+    let live: Arc<OnceLock<Weak<Deployment<StubExchange>>>> = Arc::default();
     // Made before each call: loading a policy can take longer than OPA has.
     let reloads: Arc<Mutex<Vec<DecisionEngine>>> = Arc::default();
     let asked = Arc::new(AtomicUsize::new(0));
     let (operator, engines, questions) =
         (Arc::clone(&live), Arc::clone(&reloads), Arc::clone(&asked));
-    let advisor = opa(dir.path().join("opa.sock"), move || {
+    let (advisor, _server) = opa(move || {
         questions.fetch_add(1, Ordering::SeqCst);
         // Replaced under this lock, so no late answer can replace the Engine
         // once the list is cleared below.
         let mut engines = engines.lock().unwrap();
-        if let Some(engine) = engines.pop() {
-            operator.get().unwrap().replace_engine(engine);
+        if let Some(engine) = engines.pop()
+            && let Some(gateway) = operator.get().and_then(Weak::upgrade)
+        {
+            gateway.replace_engine(engine);
         }
     });
     let gateway = Arc::new(deployment(&world).with_opa_advisor(advisor));
-    assert!(live.set(Arc::clone(&gateway)).is_ok());
+    assert!(live.set(Arc::downgrade(&gateway)).is_ok());
     let harness = serve(&mut world, Arc::clone(&gateway)).await;
     let registry = gateway.trust().registry.clone();
 
@@ -356,26 +392,27 @@ async fn a_policy_reload_while_opa_answers_refuses_the_call_it_overtook() {
     harness.stop().await;
 }
 
-/// The Registry and the trust roots are replaced while OPA answers. The Engine
+/// A new Registry version replaces the trust snapshot while OPA answers. The Engine
 /// is the same, so it allows the call. The gateway must still not send what it
 /// prepared under trust that is no longer in force.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_trust_reload_while_opa_answers_refuses_the_call_it_overtook() {
     let mut world = World::new();
-    let dir = TempDir::new().unwrap();
-    let live: Arc<OnceLock<Arc<Deployment<StubExchange>>>> = Arc::new(OnceLock::new());
+    let live: Arc<OnceLock<Weak<Deployment<StubExchange>>>> = Arc::default();
     let next: Arc<Mutex<Option<TrustState>>> = Arc::default();
     let (operator, reload) = (Arc::clone(&live), Arc::clone(&next));
-    let advisor = opa(dir.path().join("opa.sock"), move || {
+    let (advisor, _server) = opa(move || {
         // Replaced under this lock, so no late answer can replace the trust
         // once the slot is cleared below.
         let mut reload = reload.lock().unwrap();
-        if let Some(trust) = reload.take() {
-            operator.get().unwrap().replace_trust(trust).unwrap();
+        if let Some(trust) = reload.take()
+            && let Some(gateway) = operator.get().and_then(Weak::upgrade)
+        {
+            gateway.replace_trust(trust).unwrap();
         }
     });
     let gateway = Arc::new(deployment(&world).with_opa_advisor(advisor));
-    assert!(live.set(Arc::clone(&gateway)).is_ok());
+    assert!(live.set(Arc::downgrade(&gateway)).is_ok());
     let harness = serve(&mut world, Arc::clone(&gateway)).await;
     let current = gateway.trust();
     let mut file = world.registry_file(Some(600));
