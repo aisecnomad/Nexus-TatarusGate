@@ -120,7 +120,9 @@ The processor makes one additional mutual TLS POST to `/mcp` per admitted
 tool call, and one for each client `tools/list`. Permit this from the gateway identity to the signed backend
 address only. The backend must present the signed SPIFFE ID and serve
 a sessionless `2026-07-28` `tools/list` request without a delegated token.
-The pilot accepts a single complete JSON result containing only `tools`.
+The pilot accepts one complete JSON result containing `tools`. It may also
+include `resultType` set to `complete`, `ttlMs`, `cacheScope` and `_meta`.
+A cursor or an unknown result member invalidates the inventory.
 It never forwards caller credentials, a session or tool arguments on this
 probe. A client's `tools/list` is answered by the gateway from this list and
 the signed pins ([ADR 0033](../adr/0033-the-gateway-answers-discovery.md)).
