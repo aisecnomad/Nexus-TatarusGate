@@ -27,8 +27,8 @@ pub struct ClassifyRequest {
     pub pin: DetectorPin,
     /// The data zone of the content the windows were cut from.
     pub zone: DataZone,
-    /// The caller's deadline for the whole exchange, in milliseconds. The
-    /// scanners take far less; the caller enforces it on its side.
+    /// The caller's deadline for the whole exchange, in milliseconds.
+    /// The service deducts elapsed processing time before forwarding.
     pub deadline_ms: u64,
     /// The normalised windows the caller has no cached verdict for.
     pub windows: Vec<WindowWire>,

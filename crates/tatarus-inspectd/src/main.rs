@@ -108,10 +108,11 @@ fn describe(checked: &Checked) -> String {
         checked.deep_path.admission.tenants.len(),
         checked.detector_pin.model_id,
         checked.detector_pin.version,
-        checked.upstream_classifier.as_ref().map_or_else(
-            || "none (deterministic scanners only)".to_owned(),
-            |upstream| format!("{} {}", upstream.pin.model_id, upstream.pin.version)
-        ),
+        if checked.upstream_classifier.is_some() {
+            "enabled (same detector pin)"
+        } else {
+            "none (deterministic scanners only)"
+        },
         checked.deep_path.pin.model_id(),
         checked.deep_path.pin.model_family(),
         checked.upstream.as_ref().map_or_else(
@@ -133,10 +134,9 @@ async fn run_serve(checked: Checked) -> Result<()> {
         checked
             .upstream_classifier
             .as_ref()
-            .map(|target| UpstreamClassifier {
+            .map(|destination| UpstreamClassifier {
                 client: Client::new(identity.clone()),
-                destination: target.destination.clone(),
-                pin: target.pin.clone(),
+                destination: destination.clone(),
             });
     let fast_path = Arc::new(FastPath::with_upstream(
         checked.detector_pin.clone(),

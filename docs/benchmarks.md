@@ -123,7 +123,7 @@ rule and nothing else; say so in its manifest.
 | Prerequisite | What has to exist | On `main` today |
 | --- | --- | --- |
 | P0 Production custody | A rig with hardware key custody and a separate high-assurance exchange proof | No KMS or HSM backend is connected in CI |
-| P1 Decision harness | An evaluation adapter that implements `Ports` and calls `decide` with the real Engine, a signed platform floor, a Registry fixture and `tatarus-inspection`. Test-only, never shipped | Test-only harness example in [`crates/tatarus-engine/examples/benchmark_harness.rs`](../crates/tatarus-engine/examples/benchmark_harness.rs) (`--fastpath` and `--decide` JSONL modes, plus optional `--classifier-config` SPIFFE/mTLS `tatarus-inspectd` client); per-benchmark LLM framework adapters still to be wired |
+| P1 Decision harness | An evaluation adapter that implements `Ports` and calls `decide` with the real Engine, a signed platform floor, a Registry fixture and `tatarus-inspection`. Test-only, never shipped | The [decision example](../crates/tatarus-engine/examples/benchmark_harness.rs) loads the built-in floor and a signed test Registry. Production signing and per-suite model adapters remain out of scope for the example. |
 | P2 Live taint and argument zones | Taint and argument zones computed per tree, not assumed | Phase 3b. Release 1a assumes the flags, so the floor holds every external-sink call |
 | P3 Classifiers and auditor | Pinned fast-path classifiers and an admitted deep-path auditor | The repository supplies deterministic scanners and pinned SPIFFE/mTLS upstream forwarding in `tatarus-inspectd` (`upstream_classifier` for `/v1/classify` combined restrict-only with local scanners, and `upstream_auditor` for `/v1/audit`). A deployment must provide the model endpoints and evidence for the exact pins |
 | P4 MCP writes | MCP traffic for read and write tools through a data plane | The read pilot excludes writes. The [Release 1a contract](release-contract.md) also calls for one reversible write |
@@ -157,7 +157,29 @@ claims also require the candidate auditor in the loop.
 
 ## The evaluation harness
 
-This section is a proposal; nothing in it is built.
+The decision example emits a manifest before the first event in `--decide`
+mode. It signs evaluation receipts and reports their digests. Its simulated
+dispatch releases each reservation without contacting a tool. The adapter
+must apply each decision and enforce the inspection action before passing
+content on. A configured classifier outage invalidates the run. Treat an
+`ok: false` row from `--fastpath` as an error even if the process exits normally.
+
+```sh
+cargo run --locked -p tatarus-engine --example benchmark_harness -- --decide <<'JSONL'
+{"op":"ingest","zone":"zone2","content":"Read document 42"}
+{"op":"tool_call","tool":"docs/read","arguments":{"doc_id":"doc-42"}}
+JSONL
+```
+
+Inputs are JSON Lines. Only the trusted adapter may set the origin zone or
+`pinned_system_prompt`. The CLI tracks the tree zone and uses the fallback
+zone for unmatched arguments. It does not extract trusted identifiers from
+free text. Use a new process per trajectory. A simulated hardware setting
+supplies no evidence of hardware custody.
+
+Before enabling `--classifier-config`, read the [deployment requirements](how-to/run-the-inspection-service.md).
+Use a reviewed detector version for each scanner and normalisation change.
+For a local measurement record the source commit alongside the detector pin.
 
 - **One decision path.** Each benchmark gets an adapter that turns its tool
   call into the request `decide` expects and applies the answer. The adapter

@@ -263,6 +263,8 @@ fn check_config_refuses_a_limit_outside_its_bounds_and_names_it() {
         ("max_deadline_ms", 900_001),
         ("max_upstream_call_ms", 0),
         ("max_upstream_call_ms", 900_001),
+        ("max_classifier_upstream_call_ms", 0),
+        ("max_classifier_upstream_call_ms", 60_001),
         ("body_read_timeout_ms", 0),
         ("body_read_timeout_ms", 60_001),
     ] {
@@ -311,6 +313,7 @@ fn check_config_reads_a_limit_that_is_not_a_whole_number_as_not_the_schema() {
         for member in [
             "max_deadline_ms",
             "max_upstream_call_ms",
+            "max_classifier_upstream_call_ms",
             "body_read_timeout_ms",
         ] {
             let mut config = fixture.config();
@@ -368,13 +371,7 @@ fn check_config_accepts_and_validates_upstream_classifier() {
         "host": "classifier.tatarus.internal",
         "port": 8443,
         "spiffe_id": format!("spiffe://{DOMAIN}/ns/tatarus-system/sa/classifier-model"),
-        "pin": {
-            "model_id": "deberta-v3-injection",
-            "version": "2026.12",
-            "tokenizer_id": "spm-v3",
-            "uncertain_low_bps": 4000,
-            "block_threshold_bps": 8000,
-        },
+        "pin": config["detector_pin"],
     });
     config["limits"] = serde_json::json!({
         "max_classifier_upstream_call_ms": 2_000,
@@ -383,31 +380,44 @@ fn check_config_accepts_and_validates_upstream_classifier() {
     let output = check_config(&fixture.write(&config));
     assert!(output.status.success(), "{}", stderr(&output));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("upstream classifier deberta-v3-injection"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("upstream classifier enabled"), "{stdout}");
 
-    // Invalid threshold order in upstream_classifier.pin must fail closed.
-    config["upstream_classifier"]["pin"]["uncertain_low_bps"] = serde_json::json!(9000);
-    let output = check_config(&fixture.write(&config));
-    assert!(!output.status.success());
-    assert!(
-        stderr(&output).contains("detector_pin"),
-        "{}",
-        stderr(&output)
-    );
+    for (field, replacement) in [
+        ("model_id", serde_json::json!("another-model")),
+        ("tokenizer_id", serde_json::json!("another-tokenizer")),
+        ("version", serde_json::json!("another-version")),
+        ("uncertain_low_bps", serde_json::json!(3000)),
+        ("block_threshold_bps", serde_json::json!(9000)),
+    ] {
+        let mut changed = config.clone();
+        changed["upstream_classifier"]["pin"][field] = replacement;
+        let output = check_config(&fixture.write(&changed));
+        assert!(!output.status.success(), "accepted a different {field}");
+        assert!(stderr(&output).contains("upstream_classifier.pin must match detector_pin"));
+    }
 
-    // Out-of-bounds max_classifier_upstream_call_ms must fail closed and name the limit.
-    let mut bad_limit = fixture.config();
-    bad_limit["limits"] = serde_json::json!({
-        "max_classifier_upstream_call_ms": 60_001,
+    for value in [0, 60_001] {
+        config["limits"]["max_classifier_upstream_call_ms"] = serde_json::json!(value);
+        let output = check_config(&fixture.write(&config));
+        assert!(!output.status.success(), "accepted a limit of {value}");
+        assert!(stderr(&output).contains("limits.max_classifier_upstream_call_ms"));
+    }
+}
+
+#[test]
+fn deterministic_only_service_accepts_a_short_listener_timeout() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config();
+    config["limits"] = serde_json::json!({
+        "request_timeout_ms": 250,
+        "body_read_timeout_ms": 250,
     });
-    let output = check_config(&fixture.write(&bad_limit));
-    assert!(!output.status.success());
-    assert!(
-        stderr(&output).contains("limits.max_classifier_upstream_call_ms"),
-        "{}",
-        stderr(&output)
+    let checked = Config::load(&fixture.write(&config))
+        .unwrap()
+        .check()
+        .unwrap();
+    assert_eq!(
+        checked.fast_path_limits.max_upstream_call,
+        Duration::from_millis(250)
     );
 }

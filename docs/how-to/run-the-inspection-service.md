@@ -11,12 +11,13 @@ model-backed, and says what is not built.
 
 ## Prerequisites
 
-You need three things, each produced by a step this page does not repeat.
+Supply the identity and pins for your deployment. Both model services are optional.
 
 | File | What it is | Where it comes from |
 | --- | --- | --- |
 | A workload identity | PEM files that a sidecar rotates: the certificate chain, the private key and the trust bundle | Your SPIRE deployment |
 | The pins | The detector pin the fast path serves, and the model pin the deep path answers under, the same values the gateway's clients are configured with | The deployment's inspection configuration |
+| An upstream classifier, optionally | A service answering `/v1/classify` under the same detector pin, with its SPIFFE ID | Your model-serving deployment |
 | An upstream auditor, optionally | A service of a model family distinct from the agents' that answers the same `/v1/audit` contract, with its SPIFFE ID and its model pin | Your model-serving deployment |
 
 The process checks what it is given before it serves, and does not start when
@@ -113,6 +114,7 @@ The members that carry a security decision:
 | `audit_callers` | The SPIFFE IDs that may post to `/v1/audit`, each mapped to the tenant whose admission share it is served under. The tenant is a configuration decision, not something the request says: a caller cannot name another tenant's share. Every tenant named here must have a share under `admission.tenants`. Left out, the list is empty, with the same effect on `/v1/audit`. |
 | `detector_pin` | The detector bundle the fast path serves. A request whose pin is not exactly this one is refused with `409`, so a gateway configured for another bundle never takes a verdict from this process. |
 | `model_pin`, `proposer_family` | The pin every audit is answered under, and the family of the agents whose actions are audited. The pin's family must be distinct from the proposer's (`INS-153`); the process does not start otherwise. A request that names another pin is `409`. |
+| `upstream_classifier` | Optional. Give the classifier's `host`, `port`, exact `spiffe_id` and `pin`. The pin must equal `detector_pin` in all five fields. Update the bundle version on the gateway, service and upstream together when the model, rules, forwarding mode or calibration changes so that cached decisions expire with the old pin. |
 | `upstream_auditor` | Optional. Give the auditor's address, SPIFFE ID and the pin it must echo. The upstream and served pins must have identical `weights_digest`, `prompt_template_digest` and `model_family`. Each endpoint may use its own `model_id` for that same model. Each client checks the complete pin for its endpoint. Without an upstream, every admitted audit is answered `unsure`. |
 | `admission` | How many audits run at once per pool (`workers`), how long one is estimated to take end to end (`service_time_ms`), and each tenant's share: `reserved` concurrent audits guaranteed when it has work, its `weight` for surplus worker time, and the `limit` on its outstanding audits. The queue sheds an inline audit that would not finish before its deadline at this rate (see `shed` under When it refuses), so `service_time_ms` must be well under the callers' inline deadline (1,000 ms by default). The shares must also meet the rules below this table. See [auditor admission](auditor-admission.md) for how the queue divides the workers. |
 
@@ -137,6 +139,8 @@ defaults:
   "max_window_bytes": 2048,
   "cache_max_entries": 16384,
   "upstream_margin_ms": 100,
+  "classifier_upstream_margin_ms": 10,
+  "max_classifier_upstream_call_ms": 500,
   "hold_continuation_ms": 30000,
   "max_deadline_ms": 10000,
   "max_upstream_call_ms": 10000,
@@ -159,6 +163,13 @@ although the normaliser accepts up to 4 MiB. A larger request is refused with
 either as an outage: it keeps the deterministic result and any cached
 restrictions and adds taint. Raising the body cap helps only up to that reply
 limit.
+
+With `upstream_classifier` enabled, the service subtracts time already spent
+reading and screening the request and `classifier_upstream_margin_ms` from
+the caller's budget. It caps the remaining time at
+`max_classifier_upstream_call_ms` (1 to `request_timeout_ms`). The default is
+the smaller of 500 ms and the listener timeout. Less than one remaining
+millisecond means no upstream call.
 
 `max_deadline_ms` is the longest `deadline_ms` an audit request may carry. A
 request with a longer one, or with zero, is refused as `bad_deadline` before it
@@ -203,7 +214,7 @@ tatarus-inspectd check-config --config /etc/tatarus/inspectd.json
 Expected output on success:
 
 ```text
-ok: identity spiffe://prod.tatarus.internal/ns/tatarus-system/sa/inspectd, 1 classify caller(s), 1 audit caller(s), 1 tenant(s), detector content-classifier 2026.12, auditor model alignment-auditor (<family>), upstream auditor upstream-auditor
+ok: identity spiffe://prod.tatarus.internal/ns/tatarus-system/sa/inspectd, 1 classify caller(s), 1 audit caller(s), 1 tenant(s), detector content-classifier 2026.12, upstream classifier none (deterministic scanners only), auditor model alignment-auditor (<family>), upstream auditor upstream-auditor
 ```
 
 The command loads the configuration, builds both pins, checks the model
@@ -289,7 +300,7 @@ the service's own tests drive it with those clients.
 
 | Route | Who may call it | What it does |
 | --- | --- | --- |
-| `/v1/classify` | `classify_callers` | Runs the deterministic scanners of `tatarus-inspection` over each normalised window under the served detector pin and answers one verdict per window: `clean`, `suspicious_raise_taint` or `malicious_block`, with the highest detector score in basis points. Verdicts are kept for 15 minutes in a content-addressed cache keyed by caller, pin, zone and the window's digest; the cache holds verdicts, never text. |
+| `/v1/classify` | `classify_callers` | Runs the deterministic scanners of `tatarus-inspection` over each uncached normalised window and optionally combines the result with a pinned classifier. Each window gets one verdict from `clean`, `suspicious_raise_taint` or `malicious_block`, with the highest detector score in basis points. Verdicts are kept for 15 minutes in a content-addressed cache keyed by caller, pin, zone and the window's digest; the cache holds verdicts, never text. |
 | `/v1/audit` | `audit_callers` | Admits the request to the audit queue under the caller's tenant (hold mode in the high-impact pool, inline mode in the other), forwards it to the upstream auditor with the budget that remains, reads the answer exactly as the client would, and re-emits the verdict under the served pin. The queue judges an inline answer that arrived after its deadline as late, and a late answer is a refusal, never a verdict. |
 
 The caller is whoever the mutual TLS handshake proves. The service never reads
@@ -302,7 +313,8 @@ header it does not know is left in place and ignored.
 
 | Part | What decides | Same input, same answer? |
 | --- | --- | --- |
-| `/v1/classify` | The scanners in `tatarus-inspection` under the pin's thresholds: secrets and personal data in any zone, injected instructions in Zone 2 and Zone 3 windows, and stealth Unicode in text that was not normalised first | Yes. There is no model behind this route. A `RequireApproval` from the scanners is answered as `malicious_block`, the stricter reading, because the classifier vocabulary has no approval verdict. |
+| `/v1/classify` without `upstream_classifier` | The scanners in `tatarus-inspection` under the pin's thresholds: secrets and personal data in any zone, injected instructions in Zone 2 and Zone 3 windows, and stealth Unicode in text that was not normalised first | Yes. A `RequireApproval` from the scanners is answered as `malicious_block`, the stricter reading, because the classifier vocabulary has no approval verdict. |
+| `/v1/classify` with `upstream_classifier` | The stricter of the local and upstream verdicts, with the upstream score subject to the pin's calibrated thresholds | The upstream may vary. The service caches only fully validated results. |
 | `/v1/audit` with `upstream_auditor` | The upstream model's verdict, after the admission queue and the checks on its answer | No. The answer is the model's. What is deterministic is everything around it: the pin and family checks, the fail-closed parse of the verdict, and that an answer outside the fixed schema is `unsure`. |
 | `/v1/audit` without `upstream_auditor` | Nothing: every admitted request is `unsure` | Yes. The client takes the approval path. The service never answers `aligned` on its own: only a model of a distinct family may say that. |
 
@@ -313,6 +325,19 @@ windows. The client's own deterministic stage on the raw text catches stealth
 Unicode, and the secret formats with a case-sensitive prefix. The client
 combines both restrict-only, so a `clean` from this service never clears a
 finding made there.
+
+Before enabling `upstream_classifier`, upgrade the gateway to a
+`ClassifierClient` that blocks on HTTP 424. Older clients treat every HTTP
+error as an outage with taint and can miss a block known only to this service.
+
+The classifier receives the normalised text and original index of each
+uncached window that local screening did not block, together with the zone,
+detector pin and remaining deadline. Windows can overlap and can still contain
+sensitive data. Authorise the destination to handle all content sent to this
+route. The service verifies its exact SPIFFE ID over mutual TLS. The response
+must fit in 64 KiB and contain the exact pin and one verdict per submitted
+index. A score in the uncertain band raises taint and a score at or above the
+blocking threshold blocks. A stronger explicit verdict always stands.
 
 The fixed schema an upstream auditor must meet is an envelope of `pin` and
 `audit` and nothing else, with an `audit` document of exactly `verdict`
@@ -355,6 +380,9 @@ on the audit route.
 | `pin_mismatch` | 409 | The pin the gateway's client is configured with against `detector_pin` or `model_pin`; the two deployments disagree about which detector or model is in service |
 | `wrong_schema`, `malformed`, `body_unreadable`, `duplicate_index`, `no_windows`, `bad_deadline` | 400 | The client version; the body is not the contract. `body_unreadable`: the body did not arrive within `body_read_timeout_ms`, or the connection failed or the caller ended the body before it was complete. `bad_deadline`: the request's `deadline_ms` is zero or over `max_deadline_ms`; compare the client's inline and hold deadlines. A body nested deeper than 8 levels or with too many nodes is `malformed`. An audit request with an unknown member in the request or its `view` is `malformed` too, but an unknown member inside a goal turn or a read source is dropped, not refused. |
 | `body_too_large`, `too_many_windows`, `window_too_large` | 413 | On `/v1/classify`, `max_classify_body_bytes`, `max_windows` and `max_window_bytes` against the client's window configuration; a default client reaches `body_too_large` first, at about 500 uncached windows. On `/v1/audit`, `max_audit_body_bytes`. |
+| `blocked_incomplete` | 424 | A local or cached block exists while another classification is unavailable, or the upstream classifier signalled the same condition. The client blocks the batch. Neither side caches an incomplete result. |
+| `upstream_unavailable` | 502 | Check the classifier's identity, health, detector pin, response size and verdict indices. |
+| `upstream_timeout` | 504 | Check the caller's remaining classification budget, safety margin and upstream timeout. |
 | `shed` | 503 | The admission queue shed an inline audit. Either the tenant's lane is full (its outstanding audits have reached `limit`, or it holds its share of the queue's 4,096 tickets), or the projected finish is not before the caller's deadline. The queue assumes the tenant runs only its `reserved` audits at a time, each taking `service_time_ms`, so the n-th outstanding audit is projected at ceil(n / `reserved`) x `service_time_ms`. With `service_time_ms` 250, `reserved` 2 and the default 1,000 ms deadline, the seventh concurrent inline audit is shed whatever `limit` is. For the first cause, raise `limit` only if the tenant's outstanding audits have reached it. A lane that holds its share of the queue's tickets is full whatever its `limit`. For the second, raise `reserved` (keeping the sum of the reservations within `workers`) or lower the estimate once it is measured. Adding workers without raising `reserved` changes nothing. |
 | `unavailable` | 503 | The queue refused the audit, and it is not an inline shed. For a hold audit, the tenant is over its `limit` or holds its share of the queue's tickets, or the audit could not finish inside its ticket's lifetime. For any audit, the system clock has stepped backwards (every audit is refused until the clock passes the latest time the queue has seen), or the assignment could not be completed. |
 | `deadline` | 504 | The upstream did not answer within the caller's deadline less `upstream_margin_ms`, or within `max_upstream_call_ms`; no worker took the audit before it ran out of time; or the queue judged the answer late. For the second cause look at `workers`, `reserved` and `service_time_ms`, and at the system clock: after it steps backwards no queued audit reaches a worker. |
@@ -363,11 +391,8 @@ on the audit route.
 ## What is not built
 
 - No model runs in this process. There is no in-process inference, no
-  tokenizer and no GPU. The classify route is the deterministic scanners
-  alone; a deployment that wants a model-backed classifier adds it behind
-  the same contract in a service of its own, which this process does not yet
-  forward to. The audit route is model-backed only through
-  `upstream_auditor`.
+  tokenizer and no GPU. Model-backed routes require separately deployed
+  services configured through `upstream_classifier` and `upstream_auditor`.
 - The process holds no policy bundle. The cache keys carry a zero digest in
   the bundle's place; the caller and the pin already key the cache.
 - The tainted admission pool is configured because the queue requires it and

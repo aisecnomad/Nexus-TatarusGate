@@ -149,7 +149,7 @@ pub struct IdentityFiles {
 }
 
 /// The served detector pin, as the client configures its own.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DetectorPinConfig {
     /// The detector bundle's name.
@@ -174,7 +174,7 @@ pub struct UpstreamClassifierConfig {
     pub port: u16,
     /// The exact SPIFFE ID it must prove over mutual TLS.
     pub spiffe_id: SpiffeId,
-    /// The detector pin it must echo verbatim.
+    /// Must match the served detector pin, including both thresholds.
     pub pin: DetectorPinConfig,
 }
 
@@ -237,8 +237,10 @@ pub struct LimitsConfig {
     /// The safety margin taken off a classify caller's deadline for the
     /// upstream classifier.
     pub classifier_upstream_margin_ms: u64,
-    /// Hard ceiling on one exchange with an upstream classifier.
-    pub max_classifier_upstream_call_ms: u64,
+    /// Hard ceiling on one exchange with an upstream classifier. When
+    /// omitted, use the smaller of 500 ms and the listener timeout.
+    #[serde(deserialize_with = "explicit_timeout_ms")]
+    pub max_classifier_upstream_call_ms: Option<u64>,
     /// How long a hold-mode audit may run past the caller's hold deadline.
     pub hold_continuation_ms: u64,
     /// The longest `deadline_ms` an audit request may carry. A longer one is
@@ -260,6 +262,11 @@ pub struct LimitsConfig {
     pub request_timeout_ms: u64,
 }
 
+// An omitted member inherits the default. An explicit null is a schema error.
+fn explicit_timeout_ms<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(d).map(Some)
+}
+
 impl Default for LimitsConfig {
     fn default() -> Self {
         let body = BodyLimits::default();
@@ -273,7 +280,7 @@ impl Default for LimitsConfig {
             upstream_margin_ms: u64::try_from(DEFAULT_UPSTREAM_MARGIN.as_millis())
                 .unwrap_or(u64::MAX),
             classifier_upstream_margin_ms: millis(DEFAULT_CLASSIFIER_UPSTREAM_MARGIN),
-            max_classifier_upstream_call_ms: millis(DEFAULT_MAX_CLASSIFIER_UPSTREAM_CALL),
+            max_classifier_upstream_call_ms: None,
             hold_continuation_ms: u64::try_from(DEFAULT_HOLD_CONTINUATION.as_millis())
                 .unwrap_or(u64::MAX),
             max_deadline_ms: millis(DEFAULT_MAX_DEADLINE),
@@ -285,15 +292,6 @@ impl Default for LimitsConfig {
                 .unwrap_or(u64::MAX),
         }
     }
-}
-
-/// The upstream fast-path classifier as the fast path reaches it.
-#[derive(Debug, Clone)]
-pub struct UpstreamClassifierTarget {
-    /// Where, and who must answer.
-    pub destination: Destination,
-    /// The detector pin it must echo verbatim.
-    pub pin: DetectorPin,
 }
 
 /// The upstream auditor as the deep path reaches it.
@@ -325,7 +323,7 @@ pub struct Checked {
     /// The fast path's bounds.
     pub fast_path_limits: FastPathLimits,
     /// The upstream fast-path classifier, when configured.
-    pub upstream_classifier: Option<UpstreamClassifierTarget>,
+    pub upstream_classifier: Option<Destination>,
     /// The deep path.
     pub deep_path: DeepPathConfig,
     /// The upstream auditor, when configured.
@@ -401,6 +399,21 @@ impl Config {
                 )));
             }
         }
+        let upstream_classifier = match self.upstream_classifier {
+            None => None,
+            Some(upstream) => {
+                // The gateway caches by the served pin and interprets every
+                // score under that pin. Both hops must agree on the bundle.
+                if upstream.pin != self.detector_pin {
+                    return Err(invalid("upstream_classifier.pin must match detector_pin"));
+                }
+                Some(Destination {
+                    address: Address::new(&upstream.host, upstream.port)
+                        .map_err(ConfigError::Address)?,
+                    expected: ExpectedServer::Exact(upstream.spiffe_id),
+                })
+            }
+        };
         let detector_pin = DetectorPin::new(
             self.detector_pin.model_id,
             self.detector_pin.version,
@@ -409,27 +422,6 @@ impl Config {
             self.detector_pin.block_threshold_bps,
         )
         .map_err(ConfigError::DetectorPin)?;
-        let upstream_classifier = match self.upstream_classifier {
-            None => None,
-            Some(upstream) => {
-                let pin = DetectorPin::new(
-                    upstream.pin.model_id,
-                    upstream.pin.version,
-                    upstream.pin.tokenizer_id,
-                    upstream.pin.uncertain_low_bps,
-                    upstream.pin.block_threshold_bps,
-                )
-                .map_err(ConfigError::DetectorPin)?;
-                Some(UpstreamClassifierTarget {
-                    destination: Destination {
-                        address: Address::new(&upstream.host, upstream.port)
-                            .map_err(ConfigError::Address)?,
-                        expected: ExpectedServer::Exact(upstream.spiffe_id),
-                    },
-                    pin,
-                })
-            }
-        };
         verify_distinct_model_family(&self.proposer_family, self.model_pin.model_family())
             .map_err(|source| ConfigError::Family {
                 which: "model_pin",
@@ -508,7 +500,9 @@ impl Config {
         )?;
         let max_classifier_upstream_call = within(
             "max_classifier_upstream_call_ms",
-            limits.max_classifier_upstream_call_ms,
+            limits.max_classifier_upstream_call_ms.unwrap_or_else(|| {
+                millis(DEFAULT_MAX_CLASSIFIER_UPSTREAM_CALL).min(limits.request_timeout_ms)
+            }),
             limits.request_timeout_ms,
             "limits.request_timeout_ms",
         )?;
