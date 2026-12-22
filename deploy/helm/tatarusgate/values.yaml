@@ -9,6 +9,13 @@ issuer: https://tokens.tatarus.example
 resource: https://records.tatarus.example/mcp
 route: records-v1
 revocationCluster: pilot
+# Stage working-certificates.json in both consumer ConfigMaps at startup.
+# By default the chart grants no egress to the connector Pod. Restage both
+# files after each six-hour signing key rotation and Token Service restart.
+# Set true for automatic refresh before listening and every five seconds.
+# This lets the whole connector Pod, including the backend and init containers,
+# reach the Token Service on TCP 8443 and cluster DNS on TCP/UDP 53.
+refreshWorkingCertificates: false
 identities:
   agent: spiffe://tatarus.example/ns/agents/sa/agent
   gateway: spiffe://tatarus.example/ns/gateway/sa/envoy

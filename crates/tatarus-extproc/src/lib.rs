@@ -173,7 +173,6 @@ impl RecordedForward {
     }
 
     /// The durable intent.
-    #[must_use]
     pub const fn intent(&self) -> &IntentByDigest {
         &self.intent
     }
