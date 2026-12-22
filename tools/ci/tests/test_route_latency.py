@@ -77,6 +77,56 @@ class RouteLatencyTests(unittest.TestCase):
         self.assertEqual((arm["denied"], arm["errors"], arm["timeouts"]), (1, 2, 1))
         self.assertEqual(arm["error_rate"], 2 / 3)
 
+    def test_budgeted_plan_requires_complete_limits_and_a_resolvable_normal_p99(self):
+        plan, _ = fixture()
+        limits = {"max_gateway_p99_ns": 20, "max_p99_difference_ns": 5,
+                  "max_paired_delta_p99_ns": 6, "min_paired_successes": 100,
+                  "max_baseline_errors": 0, "max_gateway_errors": 0}
+        plan.update(schema="tatarus.route-plan.v2", attempts=100,
+                    budgets={key: limits.copy() for key in ("normal", "wal", "mint")})
+        plan["budgets"]["wal"].update(min_paired_successes=0, max_gateway_errors=100)
+        route_latency.validate_plan(plan)
+        for patch in ({"attempts": 99}, {"schema": "tatarus.route-plan.v1"}, {"budgets": None},
+                      {"budgets": {"normal": limits}}, {"budgets": {**plan["budgets"], "extra": limits}}):
+            with self.subTest(change=patch), self.assertRaises(ValueError):
+                route_latency.validate_plan({**plan, **patch})
+        for key in limits:
+            for invalid in (False, -1, 0.5, 2**63, None, "42"):
+                changed = deepcopy(plan)
+                changed["budgets"]["mint"][key] = invalid
+                with self.subTest(field=key, invalid=invalid), self.assertRaises(ValueError):
+                    route_latency.validate_plan(changed)
+            changed = deepcopy(plan)
+            del changed["budgets"]["wal"][key]
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                route_latency.validate_plan(changed)
+        for patch in ({"min_paired_successes": 99}, {"min_paired_successes": 101},
+                      {"max_gateway_errors": 101}, {"max_baseline_errors": 101},
+                      {"max_gateway_p99_ns": 0}, {"extra": 1}):
+            changed = deepcopy(plan)
+            changed["budgets"]["normal"].update(patch)
+            with self.subTest(change=patch), self.assertRaises(ValueError):
+                route_latency.validate_plan(changed)
+
+    def test_each_limit_is_inclusive_and_reported_independently(self):
+        plan, capture = fixture()
+        result = route_latency.compare(plan, capture, capture["plan_sha256"])
+        run = result["runs"]["mint"]
+        # One timeout and one terminal error, plus one denial excluded from errors.
+        limits = {"max_gateway_p99_ns": 14_000_000, "max_p99_difference_ns": 8_000_000,
+                  "max_paired_delta_p99_ns": 13_000_000, "min_paired_successes": 0,
+                  "max_baseline_errors": 0, "max_gateway_errors": 2}
+        self.assertEqual(route_latency.budget_failures(run, limits), [])
+        for key in limits:
+            if key == "max_baseline_errors":
+                changed = deepcopy(run)
+                changed["baseline"]["errors"] = 1
+                self.assertEqual(route_latency.budget_failures(changed, limits), [key])
+            else:
+                change = limits[key] + (1 if key == "min_paired_successes" else -1)
+                with self.subTest(field=key):
+                    self.assertEqual(route_latency.budget_failures(run, {**limits, key: change}), [key])
+
     def test_invalid_plan_or_missing_outage(self):
         plan, capture = fixture()
         for change in ({"attempts": True}, {"bundles": {"f" * 64: False}}, {"versions": {}},
@@ -145,6 +195,16 @@ class RouteLatencyTests(unittest.TestCase):
             self.assertEqual(route_latency.main(argv), 1)
         self.assertEqual(out.getvalue(), "")
         self.assertIn("Refused", err.getvalue())
+
+    def test_reject_contradictory_error_and_success_budgets(self):
+        plan, _ = fixture()
+        limits = {"max_gateway_p99_ns": 20, "max_p99_difference_ns": 5,
+                  "max_paired_delta_p99_ns": 6, "min_paired_successes": 100,
+                  "max_baseline_errors": 0, "max_gateway_errors": 1}
+        plan.update(schema="tatarus.route-plan.v2", attempts=100,
+                    budgets={key: limits.copy() for key in ("normal", "wal", "mint")})
+        with self.assertRaisesRegex(ValueError, "contradictory error budget"):
+            route_latency.validate_plan(plan)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ See the [17 December 2026 build comparison](../engineering-results/fb040fe.md) f
 
 ## Build from a fresh checkout
 
-Use Debian 13 x86-64, the pinned Rust toolchain, a native C compiler and linker, Python 3.12, Git, Docker with the local Unix socket, Helm 3.19, dpkg-dev, binutils, jq and OpenSSL. Keep the Cargo cache, virtual environments and build output outside the checkout. Allow several GiB for temporary compilation and packaging. The [manual CI workflow](../../.github/workflows/pre-release-1a.yml) shows the pinned Helm and Envoy setup. It retains unsigned engineering artifacts for seven days when explicitly run. It has no publishing permission.
+Use Debian 13 x86-64, the pinned Rust toolchain, a native C compiler and linker, Python 3.12, Git, Docker with the local Unix socket, Helm 4.3.3, dpkg-dev, binutils, jq and OpenSSL. Keep the Cargo cache, virtual environments and build output outside the checkout. Allow several GiB for temporary compilation and packaging. The [manual CI workflow](../../.github/workflows/pre-release-1a.yml) shows the pinned Helm and Envoy setup. It retains unsigned engineering artifacts for seven days when explicitly run. It has no publishing permission.
 
 Run from the trusted repository root. Docker fetches the pinned Debian runtime on first use. Cargo compiles from the frozen lockfile after the fetch.
 
@@ -72,16 +72,14 @@ The test runs every executable on the host and in the image. It installs the Deb
 
 ```bash
 chart="$out/tatarusgate-0.1.0-1a.1.tgz"
-example=deploy/helm/tatarusgate/examples/engineering.yaml
+example=deploy/helm/tatarusgate/ci/render-values.yaml
 helm template pilot "$chart" --namespace gate -f "$example" -f "$out/image-values.yaml" \
-  --set bootstrap=true > "$reports/bootstrap.yaml"
-helm template pilot "$chart" --namespace gate -f "$example" -f "$out/image-values.yaml" \
-  --set gateway.enabled=false > "$reports/issuer.yaml"
+  --set bootstrap.backend=true,bootstrap.revocation=true,bootstrap.notAfter=1 > "$reports/bootstrap.yaml"
 helm template pilot "$chart" --namespace gate -f "$example" -f "$out/image-values.yaml" \
   > "$reports/read-path.yaml"
 ```
 
-The example is for rendering only. To use an authorized cluster, follow the [operator guide](../../deploy/helm/tatarusgate/README.md). Supply real identities, trust roots, signed policy, a revocation authority, persistent storage and a registry accessible to the nodes. Transfer the image while preserving its OCI manifest digest and check it against `engineering.json`. A mismatch requires investigation and another review. Do not replace the digest with a mutable tag.
+The example is for rendering only. The fixed deadline of one Unix millisecond has expired. The generated `images.services` points at an offline registry name. Replace that name with your verified repository while preserving the manifest digest. To use an authorized cluster, follow the [operator guide](../../deploy/helm/tatarusgate/README.md). Supply real identities, trust roots, signed policy, a revocation authority, persistent storage and a registry accessible to the nodes. Transfer the image while preserving its OCI manifest digest and check it against `engineering.json`. A mismatch requires investigation and another review. Do not replace the digest with a mutable tag.
 
 The standalone path intentionally refuses writes without an authenticated grant and human approval. The [approved-write rehearsal](qualify-the-read-pilot.md) uses the trusted in-process interfaces to stage a single-use approval. Its success does not grant the chart that capability.
 

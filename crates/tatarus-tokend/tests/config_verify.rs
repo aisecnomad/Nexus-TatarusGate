@@ -398,6 +398,147 @@ fn check_config_refuses_what_the_node_would_refuse_and_creates_nothing_on_a_firs
     );
 }
 
+fn pilot_registry(deployment: &Deployment, revoked: bool) -> tatarus_registry::Registry {
+    use tatarus_registry::{
+        ApproverEntry, Credential, CredentialId, Registry, RegistryFile, sign_registry,
+    };
+
+    let file = RegistryFile::new(1, deployment.roots.trust_domain().clone(), deployment.now)
+        .with_approver(ApproverEntry {
+            person: PersonId::parse("person:operator").unwrap(),
+            user: None,
+            credentials: vec![Credential {
+                credential_id: CredentialId::parse(&tatarus_crypto::b64url_encode(&[7; 16]))
+                    .unwrap(),
+                public_key: SigningKey::generate(SignatureAlgorithm::Es256)
+                    .unwrap()
+                    .public_key(),
+                rp_id: "approve.eval.example".to_owned(),
+                enrolled_at: deployment.now,
+            }],
+            revoked,
+        });
+    let [first, second] = &deployment.reviewers;
+    let envelope = sign_registry(&file, &[first, second]).unwrap();
+    let guard = tatarus_trust::VersionGuard::open(&deployment.path("pilot-registry.json")).unwrap();
+    Registry::load_staged(
+        &tatarus_canon::canonical_bytes_of(&envelope).unwrap(),
+        &deployment.roots,
+        &guard,
+        deployment.now,
+    )
+    .unwrap()
+}
+
+#[test]
+fn approval_pilot_requires_both_authorities_to_match_the_processor() {
+    let deployment = Deployment::new();
+    let config = deployment.load(&deployment.config()).unwrap();
+    let issuer = ResourceUri::parse("https://tokens.tatarus.internal").unwrap();
+    let other = ResourceUri::parse("https://tokens.tatarus.internal/other").unwrap();
+    let roots = sha256(&deployment.roots_bytes);
+    config.check_approval_authorities(&issuer, roots).unwrap();
+    assert!(refused(config.check_approval_authorities(&other, roots)).contains("issuer"));
+    assert!(
+        refused(config.check_approval_authorities(&issuer, sha256(b"other roots")))
+            .contains("trust roots")
+    );
+    assert!(state_files(&deployment).is_empty());
+}
+
+fn pilot_config(deployment: &Deployment) -> Value {
+    let mut config = deployment.config();
+    config["bind"] = json!("127.0.0.1:7400");
+    config["replay"] = json!("single_replica_memory");
+    config["intent_feed"] = json!({
+        "replica": config["receipt_wal"]["replicas"][0],
+        "grants": [{
+            "workload": spiffe("tatarus-system", "gateway"),
+            "kinds": ["dispatch_intent"],
+        }],
+    });
+    config
+}
+
+#[tokio::test]
+async fn approval_pilot_rejects_invalid_startup_before_recording_versions() {
+    let deployment = Deployment::new();
+    let other = Deployment::new();
+    let config = pilot_config(&deployment);
+    let bind = "127.0.0.1:7400".parse().unwrap();
+    for (address, expected) in [
+        ("0.0.0.0:7400", "0.0.0.0:7400"),
+        ("127.0.0.1:0", "127.0.0.1:0"),
+        ("127.0.0.1:7400", "127.0.0.1:7401"),
+    ] {
+        let mut wrong = config.clone();
+        wrong["bind"] = json!(address);
+        let result = Box::pin(deployment.load(&wrong).unwrap().start_approval_pilot(
+            expected.parse().unwrap(),
+            pilot_registry(&deployment, false),
+        ))
+        .await;
+        assert!(refused(result).contains("loopback bind"));
+    }
+    for (field, value, message) in [
+        ("replay", json!("none"), "explicit replay"),
+        ("intent_feed", Value::Null, "requires intent_feed"),
+    ] {
+        let mut wrong = config.clone();
+        wrong[field] = value;
+        let result = Box::pin(
+            deployment
+                .load(&wrong)
+                .unwrap()
+                .start_approval_pilot(bind, pilot_registry(&deployment, false)),
+        )
+        .await;
+        assert!(refused(result).contains(message));
+    }
+    let mut wrong = config.clone();
+    wrong["intent_feed"]["replica"]["port"] = json!(7001);
+    let result = Box::pin(
+        deployment
+            .load(&wrong)
+            .unwrap()
+            .start_approval_pilot(bind, pilot_registry(&deployment, false)),
+    )
+    .await;
+    assert!(refused(result).contains("configured Receipt WAL replica"));
+
+    let mut wrong = config.clone();
+    wrong["intent_feed"]["grants"][0]["kinds"] = json!(["dispatch_outcome"]);
+    let result = Box::pin(
+        deployment
+            .load(&wrong)
+            .unwrap()
+            .start_approval_pilot(bind, pilot_registry(&deployment, false)),
+    )
+    .await;
+    assert!(refused(result).contains("dispatch_intent writer"));
+
+    // Same domain, different reviewers. A revoked approver and a catalog
+    // without an authorized sender are separate refusals.
+    for (roots, revoked, message) in [
+        (&other, false, "Registry reviewers"),
+        (&deployment, true, "no active approver"),
+        (&deployment, false, "forwarding gateway"),
+    ] {
+        let result = Box::pin(
+            deployment
+                .load(&config)
+                .unwrap()
+                .start_approval_pilot(bind, pilot_registry(roots, revoked)),
+        )
+        .await;
+        let reason = refused(result);
+        assert!(reason.contains(message), "{reason}");
+    }
+    assert!(state_files(&deployment).is_empty());
+    // No pilot settings can turn the normal daemon into a ticket recipient.
+    deployment.load(&config).unwrap().check().unwrap();
+}
+
 #[test]
 fn a_setting_the_process_does_not_know_is_an_error_and_not_ignored() {
     let deployment = Deployment::new();
@@ -751,9 +892,7 @@ fn postgres_replay_is_explicit_strict_and_checked_without_a_connection() {
     }
 }
 
-#[tokio::test]
-async fn unreachable_proof_writer_prevents_startup() {
-    let deployment = Deployment::new();
+fn use_pem_identity(deployment: &Deployment, config: &mut Value) {
     let ca = tatarus_devpki::DevCa::generate(&TrustDomain::parse(DOMAIN).unwrap()).unwrap();
     let cert = ca
         .issue_workload(&deployment.service, None, HOUR, deployment.now)
@@ -761,12 +900,43 @@ async fn unreachable_proof_writer_prevents_startup() {
     deployment.write("cert.pem", cert.cert_chain_pem().as_bytes());
     deployment.write("key.pem", cert.private_key_pem().as_bytes());
     deployment.write("ca.pem", ca.bundle_pem().as_bytes());
-    let mut config = deployment.config();
     config["identity"] = json!({
         "certificate_chain": deployment.path("cert.pem"),
         "private_key": deployment.path("key.pem"),
         "trust_bundle": deployment.path("ca.pem")
     });
+}
+
+#[tokio::test]
+async fn approval_pilot_binds_with_separate_intent_writer_and_exchange_sender() {
+    let deployment = Deployment::new();
+    let mut catalog = deployment.catalog_doc(2);
+    catalog
+        .forwarding_gateways
+        .insert(spiffe("tatarus-system", "sender"));
+    deployment.write_doc(catalog, 2);
+    let mut config = pilot_config(&deployment);
+    use_pem_identity(&deployment, &mut config);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    config["bind"] = json!(address);
+    drop(listener);
+    let (running, _endpoint) = Box::pin(
+        deployment
+            .load(&config)
+            .unwrap()
+            .start_approval_pilot(address, pilot_registry(&deployment, false)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(running.local_addr().unwrap(), address);
+}
+
+#[tokio::test]
+async fn unreachable_proof_writer_prevents_startup() {
+    let deployment = Deployment::new();
+    let mut config = deployment.config();
+    use_pem_identity(&deployment, &mut config);
     let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     config["replay"] = json!({"postgres": {
         "address": stalled.local_addr().unwrap(),

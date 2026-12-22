@@ -197,9 +197,12 @@ For a negative case the event count must be zero.
 * **RC-10** uses the [paired route format](measure-route-latency.md).
   Place the exact reviewed plan in `RC-10.plan` and the original measured
   capture in `RC-10.capture`. The checker recomputes both p99 measures for
-  every condition, retains errors and requires at least one scheduled request
-  to succeed in both normal-load arms. Review sample sufficiency, errors,
-  dependency coverage and the agreed latency budget before accepting a result.
+  every condition and checks the [v2 plan budgets](measure-route-latency.md#set-the-route-budgets).
+  At least 100 normal-load requests must succeed on the same attempts in
+  both arms. The checker retains all errors and refusals. Missing budgets
+  or any missed limit block qualification. Confirm the independently
+  reviewed plan digest predates sampling and review sample sufficiency,
+  workload, budget choices and dependency coverage before accepting a result.
 
 ## RC-6 drill series
 

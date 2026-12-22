@@ -46,10 +46,11 @@ use tatarus_net::{
     Address, Client, IdentityPaths, IdentitySource, ServerLimits, ServerTls, ServerTlsPolicy,
     server_config,
 };
+use tatarus_registry::Registry;
 use tatarus_revocation_api::DistributionClient;
 use tatarus_revocation_state::{local_file, revocation::Replica};
 use tatarus_token_service::{SignedEntryCatalog, TokenService};
-use tatarus_trust::{NodeChain, TrustRoots, VersionGuard};
+use tatarus_trust::{NodeChain, Role, TrustRoots, VersionGuard};
 use tatarus_wal::{
     MtlsTransport, NodeSigner, ReplicaSpec, Replication, StatementKind, WalAccess, WalClient,
 };
@@ -425,6 +426,13 @@ impl Verified {
     }
 }
 
+// Only the trusted embedding host can select the pilot. A daemon config
+// cannot request an in-process ticket recipient or switch a live endpoint.
+enum Startup {
+    Daemon(Option<SessionChecks>),
+    ApprovalPilot(Box<Registry>),
+}
+
 /// The running pieces of the process.
 pub struct Running {
     listener: TcpListener,
@@ -645,8 +653,51 @@ impl Config {
     /// node accepted, the key store does not open, or the node key is not the one the node
     /// chain certifies.
     pub fn verify(&self) -> Result<Verified> {
+        self.verify_for_start(None)
+    }
+
+    fn verify_for_start(&self, pilot: Option<&Registry>) -> Result<Verified> {
         let now = SystemClock.now();
         let (roots, catalog) = self.signed_inputs(now)?;
+        // Reject mismatched inputs before advancing the durable version state.
+        if let Some(registry) = pilot {
+            ensure!(
+                registry.trust_domain() == roots.trust_domain()
+                    && registry.signers().iter().all(|signed| {
+                        roots
+                            .signer_by_key(&signed.key_id, now)
+                            .is_some_and(|signer| {
+                                signer.subject == signed.subject
+                                    && signer.has_role(Role::RegistryReviewer)
+                            })
+                    }),
+                "approval pilot Registry reviewers must be trusted by the Token Service"
+            );
+            ensure!(
+                registry
+                    .approvers()
+                    .iter()
+                    .any(|approver| !approver.revoked),
+                "approval pilot Registry has no active approver"
+            );
+            let feed = self
+                .intent_feed
+                .as_ref()
+                .context("approval pilot requires intent_feed")?;
+            // The processor signs WAL intents with its node identity. The
+            // forwarding client presents its separate sender certificate.
+            ensure!(
+                feed.grants.iter().any(|grant| {
+                    grant.kinds.contains(&StatementKind::DispatchIntent)
+                        && grant.workload.trust_domain() == roots.trust_domain().as_str()
+                }),
+                "approval pilot needs a dispatch_intent writer in the trust domain"
+            );
+            ensure!(
+                !catalog.forwarding_gateways().is_empty(),
+                "approval pilot needs a forwarding gateway in the signed catalog"
+            );
+        }
         let versions = VersionGuard::open(&self.state_dir.join(VERSION_STATE))
             .context("open the durable version state")?;
         // Check both records under the guard's lock before either can advance.
@@ -704,7 +755,7 @@ impl Config {
     /// Anything in [`Config::verify`], the identity cannot be loaded, the node key or issuer
     /// key is not for this service's identity, or a socket cannot be bound.
     pub async fn start(self) -> Result<Running> {
-        self.start_inner(None).await
+        self.start_inner(Startup::Daemon(None)).await
     }
 
     /// Starts with the host's trusted session adapters and policies. User roots
@@ -713,11 +764,84 @@ impl Config {
     /// # Errors
     /// The same errors as [`Self::start`].
     pub async fn start_with_session_checks(self, checks: SessionChecks) -> Result<Running> {
-        self.start_inner(Some(checks)).await
+        self.start_inner(Startup::Daemon(Some(checks))).await
     }
 
-    async fn start_inner(self, checks: Option<SessionChecks>) -> Result<Running> {
-        let verified = self.verify()?;
+    /// Require the embedded Token Service to use the processor's issuer
+    /// and exact trust-root bytes. This check reads no files and takes no
+    /// version lock. Startup still verifies the pinned file and its signers.
+    ///
+    /// # Errors
+    /// Returns an error when either configured authority differs from the
+    /// processor's independently pinned value.
+    pub fn check_approval_authorities(
+        &self,
+        issuer: &ResourceUri,
+        roots: Sha256Digest,
+    ) -> Result<()> {
+        ensure!(
+            &self.issuer == issuer,
+            "approval pilot issuer does not match the processor"
+        );
+        ensure!(
+            self.trust_roots_sha256 == roots,
+            "approval pilot trust roots do not match the processor"
+        );
+        Ok(())
+    }
+
+    /// Start the opt-in, single-process approval pilot. The trusted processor
+    /// host supplies its verified Registry and the exact loopback address it
+    /// will use for exchanges. Only this API returns a ticket recipient, and
+    /// it is the same endpoint that [`Running::run`] serves over mutual TLS.
+    ///
+    /// Keep one instance. With `single_replica_memory`, stop admitting calls
+    /// and drain outstanding proofs before restarting. The usual PostgreSQL
+    /// verification and signed cumulative-limit requirements still apply.
+    ///
+    /// # Errors
+    /// Rejects an absent replay store, a missing or unrelated intent feed,
+    /// a non-loopback, zero-port or mismatched bind, an incompatible Registry
+    /// or any ordinary startup error. Never falls back to daemon mode.
+    pub async fn start_approval_pilot(
+        self,
+        expected_bind: SocketAddr,
+        registry: Registry,
+    ) -> Result<(Running, Arc<TokenEndpoint>)> {
+        self.validate()?;
+        ensure!(
+            self.bind == expected_bind && self.bind.ip().is_loopback() && self.bind.port() != 0,
+            "approval pilot requires the exact configured loopback bind with a nonzero port"
+        );
+        ensure!(
+            !matches!(self.replay, ReplayMode::None),
+            "approval pilot requires an explicit replay store"
+        );
+        let feed = self
+            .intent_feed
+            .as_ref()
+            .context("approval pilot requires intent_feed")?;
+        ensure!(
+            self.receipt_wal.replicas.iter().any(|peer| {
+                peer.host == feed.replica.host
+                    && peer.port == feed.replica.port
+                    && peer.identity == feed.replica.identity
+            }),
+            "approval pilot intent_feed must read a configured Receipt WAL replica"
+        );
+        let running = self
+            .start_inner(Startup::ApprovalPilot(Box::new(registry)))
+            .await?;
+        let endpoint = Arc::clone(&running.endpoint);
+        Ok((running, endpoint))
+    }
+
+    async fn start_inner(self, startup: Startup) -> Result<Running> {
+        let (checks, registry) = match startup {
+            Startup::Daemon(checks) => (checks, None),
+            Startup::ApprovalPilot(registry) => (None, Some(registry)),
+        };
+        let verified = self.verify_for_start(registry.as_deref())?;
         let identity = self.identity.load().await?;
         let own = identity.current().spiffe_id().clone();
         ensure!(
@@ -739,6 +863,9 @@ impl Config {
         .context(
             "start the token service: the key store may not assign the issuer key to this identity",
         )?;
+        if let Some(registry) = registry {
+            service.set_approver_registry(*registry);
+        }
         // Before anything is served: a pod that held one tree's or one user's state before
         // the restart is still held for it. A journal that cannot be read stops the start.
         let (bindings, restored) =

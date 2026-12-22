@@ -297,6 +297,15 @@ impl FactsSlot {
         Ok(call)
     }
 
+    /// Spend and drop the prepared facts of `operation` when a post-deposit
+    /// failure aborts the call before the intent port records it.
+    pub fn discard(&self, operation: &OperationId) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(&*state, SlotState::Prepared(prepared) if prepared.operation == *operation) {
+            *state = SlotState::Spent;
+        }
+    }
+
     fn acknowledged(&self, operation: OperationId, exchange: Option<Box<ExchangeFacts>>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(*state, SlotState::Recording) {
@@ -657,5 +666,45 @@ mod tests {
     fn a_ready_view_without_an_acknowledged_digest_is_not_an_intent() {
         let slot = slot_in(SlotState::Ready(operation(1), facts(None)));
         assert!(slot.take_acknowledged_for(&operation(1)).is_none());
+    }
+
+    #[test]
+    fn discard_spends_only_the_matching_prepared_operation() {
+        let intent_facts = IntentFacts {
+            txn: Txn::parse("del-00000000-0000-4000-8000-000000000001").unwrap(),
+            sub: Subject::parse("usr_0123456789abcdef").unwrap(),
+            actor: SpiffeId::parse("spiffe://prod.example/ns/fin/agent/a").unwrap(),
+            backend: BackendName::parse("billing").unwrap(),
+            tool: ToolName::parse("get_invoice").unwrap(),
+            tool_pin: Sha256Digest::from_bytes([1; 32]),
+            target: ResourceUri::parse("https://billing.acme.internal/mcp").unwrap(),
+            idempotency_key_digest: None,
+            registry_version: 1,
+            policy_bundle_versions: tatarus_wal::statement::BundleVersions::new(
+                std::collections::BTreeMap::from([(
+                    tatarus_core::Namespace::parse("platform").unwrap(),
+                    1,
+                )]),
+            )
+            .unwrap(),
+            revocation_seq: 0,
+            call_deadline: UnixMillis::from_secs(1_800_000_060),
+            approval_h: None,
+            task_grant: None,
+        };
+        let slot = slot_in(SlotState::Prepared(Box::new(Prepared {
+            operation: operation(1),
+            facts: intent_facts,
+            exchange: Some(facts(None)),
+        })));
+        slot.discard(&operation(2));
+        assert!(matches!(
+            *slot.state.lock().unwrap(),
+            SlotState::Prepared(_)
+        ));
+        slot.discard(&operation(1));
+        assert!(matches!(*slot.state.lock().unwrap(), SlotState::Spent));
+        assert!(slot.take_acknowledged_for(&operation(1)).is_none());
+        assert!(slot.take_exchange_for(&operation(1)).is_none());
     }
 }

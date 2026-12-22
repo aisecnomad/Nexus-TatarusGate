@@ -95,6 +95,41 @@ failures. The command can succeed while the population is incomplete.
 `complete_population` is a coverage check only. The percentile and boundary
 checks run at export.
 
+## Import an authenticated archive
+
+Use `import-day` to load up to 1,440 consecutive closed minutes in one
+invocation. For a full 30-day window, use 30 daily files or smaller batches.
+Obtain each SHA-256 digest from an independently authenticated manifest.
+Verify the collector, signatures and actual measurements before import.
+The digest check only compares bytes.
+
+1. Register all historical rosters in effective order before loading minutes.
+2. Supply a regular UTF-8 JSON Lines file of at most 32 MiB. Each line is
+   one original `tatarus.drill-minute.v1` receipt, including its final LF.
+   Use the exact bytes retained at collection. If originals span multiple
+   lines or lack a trailing LF, use the single-file `record` command.
+3. Import in time order and check the returned digest, half-open interval,
+   newly imported count and exact matches against the manifest.
+
+```sh
+rc6 import-day "$REVIEWED_ARCHIVE" --archive-sha256 "$ARCHIVE_SHA256"
+rc6 status
+```
+
+A digest mismatch, missing final LF or oversized archive stops the import
+before the first write. A gap, duplicate minute within a file, malformed
+line or conflicting receipt stops at that line and retains the verified
+prefix. A bound drill that failed its checks occupies its slot permanently.
+The importer continues through subsequent valid lines and exits nonzero
+if any imported or matched minute failed. Check `failed_slots_ms` and
+`gaps_ms` in `status` after any error.
+
+After an interruption, replay the authenticated file. The importer counts
+a receipt as `matched` only if the stored bytes and digest both match. It
+cannot replace a receipt or clear a failed slot. The single-file `record`
+command still refuses duplicates. A completed import alone says nothing
+about the rolling p99 or the heartbeat checks.
+
 ## Export for independent review
 
 After importing the last closed minute, use a new destination and the

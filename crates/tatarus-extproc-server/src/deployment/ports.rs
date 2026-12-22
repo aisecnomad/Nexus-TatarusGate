@@ -9,11 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use http::{HeaderMap, HeaderName, HeaderValue};
+use tatarus_advisor_opa::OpaAdvisor;
 use tatarus_audit_ledger::ReceiptDecision;
 use tatarus_canon::to_canonical_bytes;
 use tatarus_core::{
     BackendName, EnforcementMode, OperationId, Reason, Refusal, ResourceUri, RouteId, Stage,
-    ToolName, UnixMillis,
+    ToolName, TraceId, UnixMillis,
 };
 use tatarus_crypto::random::random_array;
 use tatarus_dispatch_record::IntentFacts;
@@ -23,7 +24,8 @@ use tatarus_engine::{
 use tatarus_envoy::{HeaderMutation, RouteAudiencePort};
 use tatarus_extproc::FactsSlot;
 use tatarus_mcp::{
-    HeaderBindings, Request, SessionId, Upstream, VerifiedToolsCall, classify, forward_tools_call,
+    Era, ForwardRequest, HeaderBindings, Request, SessionId, Upstream, VerifiedToolsCall, classify,
+    forward_tools_call,
 };
 use tatarus_pep::{
     AdmissionAnswer, Admitted, Allowed, Call, EchoedTag, EngineAnswer, EngineReply, Port,
@@ -33,13 +35,14 @@ use tatarus_policy::{PolicyAction, Principal, Tool, VerifiedApprovals};
 use tatarus_receipt_spool::Admission;
 use tatarus_registry::{AgentEntry, BackendEntry, RouteEntry, ToolEntry};
 use tatarus_revocation_state::revocation::{Kind, Selector};
-use tatarus_schema::{Limits as SchemaLimits, compile};
+use tatarus_schema::{CompiledSchema, Limits as SchemaLimits, compile};
 use tatarus_token::{Confirmation, DelegationClaims};
 use tatarus_token_service::{OAuthResourceServer, PeerBinding};
 use tatarus_wal::statement::BundleVersions;
 
+use super::authority::ApprovedWrite;
 use super::response::{ContextCell, ResponseContext, RouteResponse};
-use super::spool::{SpoolReceiptContext, SpoolRecordInput};
+use super::spool::{ReceiptSpoolGate, SpoolReceiptContext, SpoolRecordInput};
 use super::{Shared, TrustState};
 use crate::gateway::RequestSink;
 use crate::peer::PresentedPeer;
@@ -65,6 +68,97 @@ struct Resolved {
 struct Verified {
     claims: DelegationClaims,
     agent: AgentEntry,
+}
+
+/// Gate 4 owns the one verified request and its exact upstream representation.
+/// Policy, receipts and dispatch all read the same arguments.
+struct PreparedCall {
+    resolved: Resolved,
+    verified: Verified,
+    peer: PresentedPeer,
+    era: Era,
+    tool: ToolEntry,
+    verified_call: VerifiedToolsCall,
+    schema: CompiledSchema,
+    forward: ForwardRequest,
+    raw_arguments: Vec<u8>,
+}
+
+impl PreparedCall {
+    fn decision_record<'a>(
+        &'a self,
+        trace_id: &'a TraceId,
+        timestamp: UnixMillis,
+        policy_bundle_version: u64,
+        decision: ReceiptDecision,
+        refusal_reason: Option<Reason>,
+    ) -> SpoolRecordInput<'a> {
+        SpoolRecordInput {
+            timestamp,
+            trace_id,
+            txn: &self.verified.claims.txn,
+            sub: &self.verified.claims.sub,
+            actor: &self.verified.agent.spiffe_id,
+            backend: Some(&self.resolved.backend.name),
+            tool: Some(&self.tool.name),
+            tool_pin: Some(self.tool.pin.digest),
+            raw_arguments: &self.raw_arguments,
+            policy_bundle_version,
+            decision,
+            refusal_reason,
+            operation_id: None,
+            dispatch_outcome: None,
+        }
+    }
+}
+
+/// Take the one-use approval only after inventory, relationship and spool admission.
+struct PolicyInput<'a> {
+    request: EngineCallRequest<'a>,
+    advisor: Option<OpaAdvisor>,
+    approval: Option<ApprovedWrite>,
+    receipt_spool: Option<Arc<ReceiptSpoolGate>>,
+    now: UnixMillis,
+}
+
+/// Only a sealed call may deposit intent facts. Only a successful deposit
+/// gives the remaining stages the body and headers to publish.
+struct SealedCall {
+    allowed: Allowed<Vec<u8>>,
+    headers: Vec<(String, String)>,
+    facts: IntentFacts,
+    proof: Option<String>,
+}
+
+struct DepositedCall {
+    allowed: Allowed<Vec<u8>>,
+    headers: Vec<(String, String)>,
+}
+
+impl SealedCall {
+    fn deposit(self, slot: &FactsSlot) -> Result<DepositedCall, Reason> {
+        let Self {
+            allowed,
+            headers,
+            facts,
+            proof,
+        } = self;
+        let operation = allowed.operation.clone();
+        match proof {
+            Some(proof) => {
+                slot.put_approved(operation, facts, &allowed.target, &allowed.payload, proof)
+            }
+            None => slot.put_bound(operation, facts, &allowed.target, &allowed.payload),
+        }
+        .map_err(|_| Reason::PolicyError)?;
+        Ok(DepositedCall { allowed, headers })
+    }
+}
+
+fn unavailable(trace: &TraceId, retry_after_secs: u32) -> Refusal {
+    Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
+        .with_trace(trace.clone())
+        .with_retry_after_secs(retry_after_secs)
 }
 
 /// The ports of one call.
@@ -129,20 +223,6 @@ impl RoutePorts {
             },
             response,
         )
-    }
-
-    fn refuse(
-        call: &Call<'_>,
-        admitted: &Admitted<'_>,
-        reason: Reason,
-        stage: Stage,
-    ) -> EngineReply<Vec<u8>> {
-        EngineReply {
-            tag: EchoedTag::from_wire(admitted.tag().wire()),
-            answer: EngineAnswer::Refuse(
-                Refusal::new(reason, stage).with_trace(call.trace_id.clone()),
-            ),
-        }
     }
 
     fn refuse_with(admitted: &Admitted<'_>, refusal: Refusal) -> EngineReply<Vec<u8>> {
@@ -315,115 +395,100 @@ impl RoutePorts {
         Some(tatarus_crypto::sha256(&to_canonical_bytes(value)))
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn evaluate(&mut self, call: &Call<'_>, admitted: &Admitted<'_>) -> EngineReply<Vec<u8>> {
-        let trace = call.trace_id.clone();
-        let Some(resolved) = self.resolved_route(&call.route).cloned() else {
-            return Self::refuse(call, admitted, Reason::PolicyError, Stage::Authorize);
-        };
-        let Some(verified) = self.verified.clone() else {
-            // Gate 2 never verified a credential: the pipeline would not
-            // have come this far, so this is the adapter's own fault.
-            return Self::refuse(call, admitted, Reason::PolicyError, Stage::Authorize);
-        };
-        let Some(peer) = self.peer.clone() else {
-            return Self::refuse(call, admitted, Reason::PolicyError, Stage::Authorize);
-        };
+    fn prepare_call(&self, call: &Call<'_>) -> Result<PreparedCall, Refusal> {
+        let trace = &call.trace_id;
+        let missing =
+            || Refusal::new(Reason::PolicyError, Stage::Authorize).with_trace(trace.clone());
+        let invalid = |reason| Refusal::new(reason, Stage::Validate).with_trace(trace.clone());
+        let resolved = self
+            .resolved_route(&call.route)
+            .cloned()
+            .ok_or_else(missing)?;
+        let verified = self.verified.clone().ok_or_else(missing)?;
+        let peer = self.peer.clone().ok_or_else(missing)?;
 
         // Gate 4, first half: one strict JSON-RPC `tools/call` whose
         // mirrored headers agree with its body.
         let headers = self.header_map();
-        let classified = match classify(&headers, &self.body) {
-            Ok(classified) => classified,
-            Err(rejected) => return Self::refuse_with(admitted, rejected.refusal(Some(trace))),
-        };
+        let classified = classify(&headers, &self.body)
+            .map_err(|rejected| rejected.refusal(Some(call.trace_id.clone())))?;
         let era = classified.era();
         let session: Option<SessionId> = classified.session().cloned();
         let Request::ToolsCall(tools_call) = classified.into_request() else {
-            return Self::refuse(
-                call,
-                admitted,
-                Reason::UnsupportedOperation,
-                Stage::Validate,
-            );
+            return Err(invalid(Reason::UnsupportedOperation));
         };
-        let Some(tool) = self
+        let tool = self
             .trust
             .registry
             .tool(&resolved.backend.name, tools_call.name())
             .cloned()
-        else {
-            return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
-        };
-        let Some(input_schema) = tool.definition.get("inputSchema").cloned() else {
-            return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
-        };
-        let Ok(bindings) = HeaderBindings::from_input_schema(&input_schema) else {
-            return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
-        };
-        let verified_call = match tools_call.verify_headers(&headers, &bindings) {
-            Ok(verified_call) => verified_call,
-            Err(rejected) => return Self::refuse_with(admitted, rejected.refusal(Some(trace))),
-        };
-        let Ok(schema) = compile(&input_schema, &SchemaLimits::DEFAULT) else {
-            return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
-        };
-        let config = self.shared.config();
+            .ok_or_else(|| invalid(Reason::ToolUnavailable))?;
+        let input_schema = tool
+            .definition
+            .get("inputSchema")
+            .ok_or_else(|| invalid(Reason::ToolUnavailable))?;
+        let bindings = HeaderBindings::from_input_schema(input_schema)
+            .map_err(|_| invalid(Reason::ToolUnavailable))?;
+        let verified_call = tools_call
+            .verify_headers(&headers, &bindings)
+            .map_err(|rejected| rejected.refusal(Some(call.trace_id.clone())))?;
+        let schema = compile(input_schema, &SchemaLimits::DEFAULT)
+            .map_err(|_| invalid(Reason::ToolUnavailable))?;
         let upstream = Upstream::new(
             verified_call.call().revision(),
             session.as_ref(),
-            &config.implementation,
+            &self.shared.config().implementation,
         );
-        let Ok(forward) = forward_tools_call(&verified_call, &upstream) else {
-            return Self::refuse(call, admitted, Reason::PolicyError, Stage::Validate);
-        };
-        let Some(raw_arguments) = Self::forwarded_arguments(
+        let forward = forward_tools_call(&verified_call, &upstream)
+            .map_err(|_| invalid(Reason::PolicyError))?;
+        let raw_arguments = Self::forwarded_arguments(
             forward.body(),
             verified_call.call().id(),
             &tool.name,
             verified_call.call().arguments(),
-        ) else {
-            return Self::refuse(call, admitted, Reason::PolicyError, Stage::Validate);
-        };
-        let (index, key) = self.shared.zones();
-        let arg_zones = match derive_arg_zones(&raw_arguments, index, key) {
-            Ok(zones) => zones,
-            Err(reason) => return Self::refuse(call, admitted, reason, Stage::Validate),
-        };
-        let Ok(operation_bytes) = random_array::<16>() else {
-            return Self::refuse(
-                call,
-                admitted,
-                Reason::DependencyUnavailable,
-                Stage::Authorize,
-            );
-        };
-        let operation = OperationId::from_random(operation_bytes);
-        let target = Self::tool_target(&tool, &resolved.backend.resource);
+        )
+        .ok_or_else(|| invalid(Reason::PolicyError))?;
+        Ok(PreparedCall {
+            resolved,
+            verified,
+            peer,
+            era,
+            tool,
+            verified_call,
+            schema,
+            forward,
+            raw_arguments,
+        })
+    }
+
+    /// Inventory is a blocking dependency. Check freshness again when it returns.
+    fn check_inventory(
+        &self,
+        call: &Call<'_>,
+        prepared: &PreparedCall,
+    ) -> Result<UnixMillis, Refusal> {
+        let trace = &call.trace_id;
+        let invalid = |reason| Refusal::new(reason, Stage::Validate).with_trace(trace.clone());
+        let tool = &prepared.tool;
+        let backend = &prepared.resolved.backend;
         if self
             .assured_route(&call.route, &tool.name, self.shared.now())
             .is_none()
         {
-            return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
+            return Err(invalid(Reason::ToolUnavailable));
         }
         // A direct tools/call contains no definition. Fetch it before
         // taking a budget reservation, recording intent or minting a token.
-        let backend = &resolved.backend;
         let Ok(served) = self.shared.inventory.list(backend) else {
             tracing::warn!(backend = backend.name.as_str(), "MCP inventory unavailable");
-            return Self::refuse(
-                call,
-                admitted,
-                Reason::DependencyUnavailable,
-                Stage::Validate,
-            );
+            return Err(invalid(Reason::DependencyUnavailable));
         };
         let now = self.shared.now();
         if !Arc::ptr_eq(&self.trust, &self.shared.trust()) {
-            return Self::refuse(call, admitted, Reason::StaleBundle, Stage::Validate);
+            return Err(invalid(Reason::StaleBundle));
         }
-        if now >= UnixMillis::from_secs(verified.claims.exp) {
-            return Self::refuse(call, admitted, Reason::InvalidToken, Stage::Validate);
+        if now >= UnixMillis::from_secs(prepared.verified.claims.exp) {
+            return Err(invalid(Reason::InvalidToken));
         }
         let pins = self
             .trust
@@ -440,33 +505,33 @@ impl RoutePorts {
                 tool = tool.name.as_str(),
                 "MCP tool missing, changed or quarantined"
             );
-            return Self::refuse(call, admitted, Reason::ToolUnavailable, Stage::Validate);
+            return Err(invalid(Reason::ToolUnavailable));
         }
+        Ok(now)
+    }
 
-        let Ok(receipt_spool) = self.shared.receipt_spool() else {
-            return Self::refuse_with(
-                admitted,
-                Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
-                    .with_trace(call.trace_id.clone())
-                    .with_retry_after_secs(1),
-            );
-        };
-        let Ok(relationship) = self.shared.relationship() else {
-            return Self::refuse_with(
-                admitted,
-                Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
-                    .with_trace(call.trace_id.clone())
-                    .with_retry_after_secs(1),
-            );
-        };
+    fn check_relationship_and_spool(
+        &self,
+        call: &Call<'_>,
+        prepared: &PreparedCall,
+        now: UnixMillis,
+    ) -> Result<Option<Arc<ReceiptSpoolGate>>, Refusal> {
+        let receipt_spool = self
+            .shared
+            .receipt_spool()
+            .map_err(|_| unavailable(&call.trace_id, 1))?;
+        let relationship = self
+            .shared
+            .relationship()
+            .map_err(|_| unavailable(&call.trace_id, 1))?;
         if let Some(gate) = relationship
             && let Err(refusal) = gate.check(&super::relationship::RelationshipCheckInput {
                 route: &call.route,
-                backend: &resolved.backend.name,
-                subject: &verified.claims.sub,
-                task_id_raw: verified.claims.txn.as_str(),
-                arguments: verified_call.call().arguments(),
-                tool_effect: tool.effect(),
+                backend: &prepared.resolved.backend.name,
+                subject: &prepared.verified.claims.sub,
+                task_id_raw: prepared.verified.claims.txn.as_str(),
+                arguments: prepared.verified_call.call().arguments(),
+                tool_effect: prepared.tool.effect(),
                 trace_id: &call.trace_id,
                 now,
             })
@@ -476,52 +541,57 @@ impl RoutePorts {
                     .shared
                     .with_engine(|engine| engine.policy_store().floor_version().0)
                     .unwrap_or(0);
-                if let Err(fault) = spool.record(&SpoolRecordInput {
-                    timestamp: now,
-                    trace_id: &call.trace_id,
-                    txn: &verified.claims.txn,
-                    sub: &verified.claims.sub,
-                    actor: &verified.agent.spiffe_id,
-                    backend: Some(&resolved.backend.name),
-                    tool: Some(&tool.name),
-                    tool_pin: Some(tool.pin.digest),
-                    raw_arguments: &raw_arguments,
+                let record = prepared.decision_record(
+                    &call.trace_id,
+                    now,
                     policy_bundle_version,
-                    decision: ReceiptDecision::Deny,
-                    refusal_reason: Some(refusal.reason),
-                    operation_id: None,
-                    dispatch_outcome: None,
-                }) {
+                    ReceiptDecision::Deny,
+                    Some(refusal.reason),
+                );
+                if let Err(fault) = spool.record(&record) {
                     tracing::error!(%fault, "relationship denial was not recorded");
                 }
             }
-            return Self::refuse_with(admitted, refusal);
+            return Err(refusal);
         }
         if let Some(spool) = &receipt_spool
             && let Admission::Refuse { retry_after_secs } = spool.admit_for_dispatch()
         {
-            return Self::refuse_with(
-                admitted,
-                Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
-                    .with_trace(call.trace_id.clone())
-                    .with_retry_after_secs(retry_after_secs),
-            );
+            return Err(unavailable(&call.trace_id, retry_after_secs));
         }
+        Ok(receipt_spool)
+    }
 
-        let Ok(advisor) = self.shared.advisor() else {
-            return Self::refuse_with(
-                admitted,
-                Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
-                    .with_trace(call.trace_id.clone())
-                    .with_retry_after_secs(1),
-            );
-        };
-        let has_advisor = advisor.is_some();
+    fn policy_input<'a>(
+        &'a self,
+        call: &'a Call<'_>,
+        prepared: &'a PreparedCall,
+    ) -> Result<PolicyInput<'a>, Refusal> {
+        let (index, key) = self.shared.zones();
+        let arg_zones =
+            derive_arg_zones(&prepared.raw_arguments, index, key).map_err(|reason| {
+                Refusal::new(reason, Stage::Validate).with_trace(call.trace_id.clone())
+            })?;
+        let operation_bytes = random_array::<16>().map_err(|_| {
+            Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
+                .with_trace(call.trace_id.clone())
+        })?;
+        let operation = OperationId::from_random(operation_bytes);
+        let verified = &prepared.verified;
+        let tool = &prepared.tool;
+        let backend = &prepared.resolved.backend;
+        let target = Self::tool_target(tool, &backend.resource);
+        let now = self.check_inventory(call, prepared)?;
+        let receipt_spool = self.check_relationship_and_spool(call, prepared, now)?;
+        let advisor = self
+            .shared
+            .advisor()
+            .map_err(|_| unavailable(&call.trace_id, 1))?;
         let approval = self.shared.authority.take_write(
             &verified.claims,
             &verified.agent.spiffe_id,
             &backend.name,
-            forward.body(),
+            prepared.forward.body(),
             &self.trust.registry,
             now,
         );
@@ -537,19 +607,19 @@ impl RoutePorts {
             },
             action: PolicyAction::ToolsCall,
             tool: Tool {
-                namespace: resolved.backend.namespace.clone(),
-                backend: resolved.backend.name.clone(),
+                namespace: backend.namespace.clone(),
+                backend: backend.name.clone(),
                 name: tool.name.clone(),
                 classes: tool.action_classes(),
                 effect: tool.effect(),
-                server_trust_tier: resolved.backend.trust_tier(),
-                agentic: resolved.backend.agentic(),
+                server_trust_tier: backend.trust_tier(),
+                agentic: backend.agentic(),
             },
-            schema: &schema,
-            raw_arguments_json: &raw_arguments,
+            schema: &prepared.schema,
+            raw_arguments_json: &prepared.raw_arguments,
             arg_zones,
             sub: verified.claims.sub.clone(),
-            pod: peer.pod_uid().cloned(),
+            pod: prepared.peer.pod_uid().cloned(),
             scope: verified.claims.scope.names().cloned().collect(),
             // Consult the configured fail-closed taint source using only the
             // cryptographically verified agent namespace and tree (`INV-10`).
@@ -561,7 +631,7 @@ impl RoutePorts {
                 now,
             ),
             registry: self.trust.registry.clone(),
-            request_payload: forward.body(),
+            request_payload: prepared.forward.body(),
             task_grant: self.shared.authority.grant(
                 &verified.claims,
                 &verified.agent.spiffe_id,
@@ -577,35 +647,45 @@ impl RoutePorts {
             approved_rules: approval
                 .as_ref()
                 .map_or_else(VerifiedApprovals::none, |a| a.rules.clone()),
-            estimated_budget_units: config.estimated_units,
+            estimated_budget_units: self.shared.config().estimated_units,
             outage_share: OutageShare::CONNECTED,
-            consult_advisor: has_advisor,
-            operation_id: operation.clone(),
+            consult_advisor: advisor.is_some(),
+            operation_id: operation,
             target,
             hold_ticket_id: None,
         };
+        Ok(PolicyInput {
+            request,
+            advisor,
+            approval,
+            receipt_spool,
+            now,
+        })
+    }
+
+    fn decide(
+        &self,
+        admitted: &Admitted<'_>,
+        request: &EngineCallRequest<'_>,
+        advisor: Option<OpaAdvisor>,
+        now: UnixMillis,
+    ) -> Result<(EngineReply<EngineAllowed>, u64), Refusal> {
         let eval_result = if let Some(mut opa) = advisor {
             self.shared.with_engine(|engine| {
                 let version = engine.policy_store().floor_version().0;
-                (engine.evaluate_call(&request, &mut opa, now), version)
+                (engine.evaluate_call(request, &mut opa, now), version)
             })
         } else {
             self.shared.with_engine(|engine| {
                 let version = engine.policy_store().floor_version().0;
                 (
-                    engine.evaluate_call(&request, &mut NoOpAdvisor, now),
+                    engine.evaluate_call(request, &mut NoOpAdvisor, now),
                     version,
                 )
             })
         };
-        let Ok((output, policy_bundle_version)) = eval_result else {
-            return Self::refuse_with(
-                admitted,
-                Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
-                    .with_trace(call.trace_id.clone())
-                    .with_retry_after_secs(1),
-            );
-        };
+        let (output, policy_bundle_version) =
+            eval_result.map_err(|_| unavailable(request.trace_id, 1))?;
         if let Some(sink) = self.shared.span_sink()
             && let Ok((span_ctx, origin)) = tatarus_trace::SpanContext::accept(&[], &[])
         {
@@ -623,77 +703,24 @@ impl RoutePorts {
             sink.record(span);
         }
         let reply = output.into_pep_reply(EchoedTag::from_wire(admitted.tag().wire()));
-        let allowed: Allowed<EngineAllowed> = match reply.answer {
-            EngineAnswer::Allow(allowed) => allowed,
-            EngineAnswer::Refuse(refusal) => {
-                if let Some(spool) = &receipt_spool
-                    && let Err(fault) = spool.record(&SpoolRecordInput {
-                        timestamp: self.shared.now(),
-                        trace_id: &call.trace_id,
-                        txn: &verified.claims.txn,
-                        sub: &verified.claims.sub,
-                        actor: &verified.agent.spiffe_id,
-                        backend: Some(&resolved.backend.name),
-                        tool: Some(&tool.name),
-                        tool_pin: Some(tool.pin.digest),
-                        raw_arguments: &raw_arguments,
-                        policy_bundle_version,
-                        decision: ReceiptDecision::Deny,
-                        refusal_reason: Some(refusal.reason),
-                        operation_id: None,
-                        dispatch_outcome: None,
-                    })
-                {
-                    tracing::error!(%fault, "policy denial was not recorded");
-                }
-                return Self::refuse_with(admitted, refusal);
-            }
-            EngineAnswer::Pause(pending) => {
-                if let Some(spool) = &receipt_spool
-                    && let Err(fault) = spool.record(&SpoolRecordInput {
-                        timestamp: self.shared.now(),
-                        trace_id: &call.trace_id,
-                        txn: &verified.claims.txn,
-                        sub: &verified.claims.sub,
-                        actor: &verified.agent.spiffe_id,
-                        backend: Some(&resolved.backend.name),
-                        tool: Some(&tool.name),
-                        tool_pin: Some(tool.pin.digest),
-                        raw_arguments: &raw_arguments,
-                        policy_bundle_version,
-                        decision: ReceiptDecision::RequireApproval,
-                        refusal_reason: None,
-                        operation_id: None,
-                        dispatch_outcome: None,
-                    })
-                {
-                    tracing::error!(%fault, "approval hold was not recorded");
-                }
-                return EngineReply {
-                    tag: reply.tag,
-                    answer: EngineAnswer::Pause(pending),
-                };
-            }
-        };
+        Ok((reply, policy_bundle_version))
+    }
 
-        // The permit must cover the input it was evaluated on; a permit
-        // that does not is the Engine contradicting itself, and the call
-        // is refused rather than forwarded on it.
-        //
-        // Every refusal from here to the deposit happens before an intent
-        // is written or a credential minted, so nothing has left the
-        // enforcement point: the operation closes as `NotSent`, whether the
-        // cause was a contradiction or an unavailable dependency. `Rejected`
-        // is the backend's refusal, and the backend never saw this call.
-        let rejected = |this: &Self, reason: Reason| {
-            let _released = this.shared.with_engine(|engine| {
-                engine.close_operation(&operation, tatarus_core::Outcome::NotSent, None)
-            });
-            Self::refuse(call, admitted, reason, Stage::Authorize)
-        };
-        if allowed.operation != operation
+    /// Redeem only a permit covering this request under the active policy store.
+    fn seal_dispatch(
+        &self,
+        prepared: &PreparedCall,
+        request: &EngineCallRequest<'_>,
+        allowed: Allowed<EngineAllowed>,
+        approval: Option<ApprovedWrite>,
+        now: UnixMillis,
+    ) -> Result<SealedCall, Reason> {
+        let tool = &prepared.tool;
+        let verified = &prepared.verified;
+        let resolved = &prepared.resolved;
+        if allowed.operation != request.operation_id
             || allowed.target != request.target
-            || !allowed.payload.covers(&request)
+            || !allowed.payload.covers(request)
             || (tool.effect().is_write() && approval.is_none())
             || approval
                 .as_ref()
@@ -702,28 +729,31 @@ impl RoutePorts {
             || allowed.payload.registry_version() != allowed.registry_version
             || allowed.payload.policy_version() != allowed.policy_version
         {
-            return rejected(self, Reason::PolicyError);
+            return Err(Reason::PolicyError);
         }
         // Checked here, before the intent is written or a credential
         // minted, by the rule the server applies when it sets them.
-        let Some(upstream_headers) = upstream_headers(forward.headers()) else {
-            return rejected(self, Reason::PolicyError);
+        let Some(upstream_headers) = upstream_headers(prepared.forward.headers()) else {
+            return Err(Reason::PolicyError);
         };
         let Some(versions) = allowed
             .payload
             .policy_bundle_versions()
             .and_then(|versions| BundleVersions::new(versions).ok())
         else {
-            return rejected(self, Reason::PolicyError);
+            return Err(Reason::PolicyError);
         };
+        if !Arc::ptr_eq(&self.trust, &self.shared.trust()) {
+            return Err(Reason::StaleBundle);
+        }
         let Ok(revocation_seq) = self.shared.with_replica(|replica| replica.head().sequence) else {
-            return rejected(self, Reason::DependencyUnavailable);
+            return Err(Reason::DependencyUnavailable);
         };
         let task_grant = match allowed.payload.task_grant_digest() {
             Some(digest) => {
                 let Some(grant) = request.task_grant.as_ref().filter(|g| g.digest() == digest)
                 else {
-                    return rejected(self, Reason::PolicyError);
+                    return Err(Reason::PolicyError);
                 };
                 Some(Box::new(grant.record().clone()))
             }
@@ -731,7 +761,7 @@ impl RoutePorts {
         };
         // A registered restriction can expire before the approved task.
         // The Token Service also caps the credential at this intent deadline.
-        let timeout = now.plus(config.message_timeout);
+        let timeout = now.plus(self.shared.config().message_timeout);
         let call_deadline = allowed
             .payload
             .grant_deadline()
@@ -752,12 +782,12 @@ impl RoutePorts {
                 .into_authorized_dispatch(engine.policy_store(), seal, self.shared.now())
         }) {
             Ok(Ok(dispatch)) => dispatch,
-            Ok(Err(_)) => return rejected(self, Reason::PolicyError),
-            Err(_) => return rejected(self, Reason::DependencyUnavailable),
+            Ok(Err(_)) => return Err(Reason::PolicyError),
+            Err(_) => return Err(Reason::DependencyUnavailable),
         };
         let Ok(body) = dispatch.consume_for_send(self.shared.now(), |bytes, _| bytes.to_vec())
         else {
-            return rejected(self, Reason::PolicyError);
+            return Err(Reason::PolicyError);
         };
         let facts = IntentFacts {
             txn: verified.claims.txn.clone(),
@@ -766,7 +796,7 @@ impl RoutePorts {
             backend: resolved.backend.name.clone(),
             tool: tool.name.clone(),
             target: resolved.backend.resource.clone(),
-            idempotency_key_digest: Self::idempotency_digest(&tool, &verified_call),
+            idempotency_key_digest: Self::idempotency_digest(tool, &prepared.verified_call),
             tool_pin: tool.pin.digest,
             registry_version: self.trust.registry.version(),
             policy_bundle_versions: versions,
@@ -775,22 +805,43 @@ impl RoutePorts {
             task_grant,
             approval_h: approval.as_ref().map(|a| a.h),
         };
-        let deposit = match approval {
-            Some(approval) => self.slot.put_approved(
-                operation.clone(),
-                facts,
-                &request.target,
-                &body,
-                approval.proof,
-            ),
-            None => self
-                .slot
-                .put_bound(operation.clone(), facts, &request.target, &body),
-        };
-        if deposit.is_err() {
-            return rejected(self, Reason::PolicyError);
-        }
-        if let Some(spool) = &receipt_spool
+        Ok(SealedCall {
+            allowed: Allowed {
+                operation: allowed.operation,
+                target: allowed.target,
+                request_digest: allowed.request_digest,
+                registry_version: allowed.registry_version,
+                policy_version: allowed.policy_version,
+                payload: body,
+            },
+            headers: upstream_headers,
+            facts,
+            proof: approval.map(|a| a.proof),
+        })
+    }
+
+    /// Publish response state only after both tracking and release admission succeed.
+    fn track_and_publish(
+        &mut self,
+        call: &Call<'_>,
+        admitted: &Admitted<'_>,
+        prepared: PreparedCall,
+        receipt_spool: Option<&ReceiptSpoolGate>,
+        policy_bundle_version: u64,
+        deposited: DepositedCall,
+    ) -> Result<Allowed<Vec<u8>>, Reason> {
+        let DepositedCall { allowed, headers } = deposited;
+        let operation = &allowed.operation;
+        let PreparedCall {
+            resolved,
+            verified,
+            era,
+            tool,
+            verified_call,
+            raw_arguments,
+            ..
+        } = prepared;
+        if let Some(spool) = receipt_spool
             && let Err(fault) = spool.track_pending(
                 operation.clone(),
                 SpoolReceiptContext {
@@ -807,7 +858,7 @@ impl RoutePorts {
             )
         {
             tracing::error!(%fault, %operation, "allowed call was not tracked for settlement");
-            return rejected(self, Reason::DependencyUnavailable);
+            return Err(Reason::DependencyUnavailable);
         }
         if let Some(authority) = &self.shared.releases
             && authority.covers(&resolved.backend.name)
@@ -824,11 +875,11 @@ impl RoutePorts {
                 },
             )
         {
-            if let Some(spool) = &receipt_spool {
-                spool.discard_pending(&operation);
+            if let Some(spool) = receipt_spool {
+                spool.discard_pending(operation);
             }
             tracing::error!(%fault, %operation, "vault release grant was not issued");
-            return rejected(self, super::release::admission_reason(fault));
+            return Err(super::release::admission_reason(fault));
         }
         let context = ResponseContext {
             write: tool.effect().is_write(),
@@ -841,17 +892,94 @@ impl RoutePorts {
             Err(poisoned) => *poisoned.into_inner() = Some(context),
         }
         self.allowed_tool = Some(tool.name.clone());
-        self.upstream = upstream_headers;
-        EngineReply {
-            tag: reply.tag,
-            answer: EngineAnswer::Allow(Allowed {
-                operation: allowed.operation,
-                target: allowed.target,
-                request_digest: allowed.request_digest,
-                registry_version: allowed.registry_version,
-                policy_version: allowed.policy_version,
-                payload: body,
+        self.upstream = headers;
+        Ok(allowed)
+    }
+
+    fn evaluate(
+        &mut self,
+        call: &Call<'_>,
+        admitted: &Admitted<'_>,
+    ) -> Result<EngineReply<Vec<u8>>, Refusal> {
+        let prepared = self.prepare_call(call)?;
+        let PolicyInput {
+            request,
+            advisor,
+            approval,
+            receipt_spool,
+            now,
+        } = self.policy_input(call, &prepared)?;
+        let (reply, version) = self.decide(admitted, &request, advisor, now)?;
+        let spool = receipt_spool.as_deref();
+        let allowed = match reply.answer {
+            EngineAnswer::Allow(allowed) => allowed,
+            EngineAnswer::Refuse(refusal) => {
+                if let Some(spool) = spool
+                    && let Err(fault) = spool.record(&prepared.decision_record(
+                        &call.trace_id,
+                        self.shared.now(),
+                        version,
+                        ReceiptDecision::Deny,
+                        Some(refusal.reason),
+                    ))
+                {
+                    tracing::error!(%fault, "policy denial was not recorded");
+                }
+                return Err(refusal);
+            }
+            EngineAnswer::Pause(pending) => {
+                if let Some(spool) = spool
+                    && let Err(fault) = spool.record(&prepared.decision_record(
+                        &call.trace_id,
+                        self.shared.now(),
+                        version,
+                        ReceiptDecision::RequireApproval,
+                        None,
+                    ))
+                {
+                    tracing::error!(%fault, "approval hold was not recorded");
+                }
+                return Ok(EngineReply {
+                    tag: reply.tag,
+                    answer: EngineAnswer::Pause(pending),
+                });
+            }
+        };
+
+        // From the engine's Allow to publication, every failure closes the
+        // original operation as NotSent. No backend has seen this call.
+        let operation = request.operation_id.clone();
+        let sealed = self.seal_dispatch(&prepared, &request, allowed, approval, now);
+        let dispatch = sealed
+            .and_then(|sealed| sealed.deposit(&self.slot))
+            .and_then(|deposited| {
+                self.track_and_publish(call, admitted, prepared, spool, version, deposited)
+            });
+        match dispatch {
+            Ok(allowed) => Ok(EngineReply {
+                tag: reply.tag,
+                answer: EngineAnswer::Allow(allowed),
             }),
+            Err(reason) => {
+                self.slot.discard(&operation);
+                match self.shared.with_engine(|engine| {
+                    engine.close_operation(&operation, tatarus_core::Outcome::NotSent, None)
+                }) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::error!(%operation, "post-allow NotSent close found no open operation");
+                    }
+                    Err(_) => {
+                        tracing::error!(%operation, "post-allow NotSent close failed");
+                    }
+                }
+                let mut refusal =
+                    Refusal::new(reason, Stage::Authorize).with_trace(call.trace_id.clone());
+                if reason == Reason::DependencyUnavailable {
+                    refusal = refusal.with_retry_after_secs(1);
+                }
+                Err(refusal)
+            }
         }
     }
 }
@@ -975,7 +1103,9 @@ impl Ports<Vec<u8>> for RoutePorts {
     }
 
     fn engine(&mut self, call: &Call<'_>, admitted: &Admitted<'_>) -> Port<EngineReply<Vec<u8>>> {
-        Ok(self.evaluate(call, admitted))
+        Ok(self
+            .evaluate(call, admitted)
+            .unwrap_or_else(|refusal| Self::refuse_with(admitted, refusal)))
     }
 
     fn revocation_at_dispatch(

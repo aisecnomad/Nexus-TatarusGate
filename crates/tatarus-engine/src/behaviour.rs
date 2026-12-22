@@ -25,11 +25,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use tatarus_behaviour_detector::{
-    AnomalyKind, CallRecord, DEFAULT_PROFILE, Profile, ProfileError, TreeCounters, Verdict, check,
-    complete,
+    AnomalyKind, BATCHED_READ_PROFILE, CallRecord, DEFAULT_PROFILE, Profile, ProfileError,
+    TreeCounters, Verdict, check, complete,
 };
 use tatarus_core::{
-    Clock, Reason, Sha256Digest, SpiffeId, SpiffeIdError, ToolName, TrustDomain, Txn, UnixMillis,
+    BackendName, Clock, Reason, Sha256Digest, SpiffeId, SpiffeIdError, ToolName, TrustDomain, Txn,
+    UnixMillis,
 };
 
 /// The most delegation trees a [`BehaviourMonitor`] tracks at once.
@@ -71,6 +72,8 @@ type TreeKey = (String, Txn);
 #[derive(Debug)]
 pub struct BehaviourMonitor {
     profile: Profile,
+    // A caller-supplied profile is authoritative, even for a signed batch.
+    use_registry_profile: bool,
     max_trees: usize,
     idle: Duration,
     next_seq: u64,
@@ -88,6 +91,7 @@ impl BehaviourMonitor {
     pub const fn with_default_profile() -> Self {
         Self {
             profile: DEFAULT_PROFILE,
+            use_registry_profile: true,
             max_trees: MAX_TRACKED_TREES,
             idle: DEFAULT_TREE_IDLE,
             next_seq: 0,
@@ -98,14 +102,36 @@ impl BehaviourMonitor {
 
     /// A monitor on `profile` with the default bounds.
     ///
+    /// Suppresses Registry `batched_reads` opt-ins in favour of the explicit
+    /// `profile`. Use [`Self::with_default_profile`] or
+    /// [`Self::with_default_profile_and_bounds`] to retain Registry opt-ins.
+    ///
     /// # Errors
     /// Returns [`BehaviourMonitorError::Profile`] when `profile` fails [`Profile::validate`].
     pub fn new(profile: Profile) -> Result<Self, BehaviourMonitorError> {
         Self::with_bounds(profile, MAX_TRACKED_TREES, DEFAULT_TREE_IDLE)
     }
 
+    /// A monitor on [`DEFAULT_PROFILE`] with custom bounds, retaining signed
+    /// Registry `batched_reads` opt-ins.
+    ///
+    /// # Errors
+    /// Returns [`BehaviourMonitorError`] when `max_trees` or `idle` is zero.
+    pub fn with_default_profile_and_bounds(
+        max_trees: usize,
+        idle: Duration,
+    ) -> Result<Self, BehaviourMonitorError> {
+        let mut monitor = Self::with_bounds(DEFAULT_PROFILE, max_trees, idle)?;
+        monitor.use_registry_profile = true;
+        Ok(monitor)
+    }
+
     /// A monitor on `profile` tracking at most `max_trees` trees and forgetting a
     /// tree unseen for `idle`.
+    ///
+    /// Suppresses Registry `batched_reads` opt-ins in favour of the explicit
+    /// `profile`. Use [`Self::with_default_profile_and_bounds`] to tune bounds
+    /// while keeping Registry opt-ins enabled.
     ///
     /// # Errors
     /// Returns [`BehaviourMonitorError`] when the profile does not validate, when
@@ -124,6 +150,7 @@ impl BehaviourMonitor {
         }
         Ok(Self {
             profile,
+            use_registry_profile: false,
             max_trees,
             idle,
             next_seq: 0,
@@ -132,10 +159,20 @@ impl BehaviourMonitor {
         })
     }
 
-    /// The active profile.
+    /// The baseline profile used absent a signed batch opt-in.
     #[must_use]
     pub const fn profile(&self) -> &Profile {
         &self.profile
+    }
+
+    /// The active profile applied for a call with `batched_read`.
+    #[must_use]
+    pub const fn active_profile(&self, batched_read: bool) -> &Profile {
+        if self.use_registry_profile && batched_read {
+            &BATCHED_READ_PROFILE
+        } else {
+            &self.profile
+        }
     }
 
     /// The tracked-tree bound.
@@ -181,7 +218,7 @@ impl BehaviourMonitor {
     /// even when the verdict is a deny: a retry storm cannot reset the detector.
     #[must_use]
     pub fn check(&mut self, tree: &Txn, record: &CallRecord, clock: &dyn Clock) -> Verdict {
-        self.check_with_open_calls_for_tenant("", tree, record, clock, 0)
+        self.check_with_open_calls_for_tenant("", tree, record, clock, 0, false)
     }
 
     /// Keep the Engine's open operations independent of history eviction and
@@ -193,6 +230,7 @@ impl BehaviourMonitor {
         record: &CallRecord,
         clock: &dyn Clock,
         open: u32,
+        batched_read: bool,
     ) -> Verdict {
         let now = clock.now();
         self.evict_idle(now);
@@ -220,7 +258,14 @@ impl BehaviourMonitor {
         entry.last_seen = now;
         self.recency.insert(seq, key);
         entry.counters.in_flight = entry.counters.in_flight.max(open);
-        check(&self.profile, &mut entry.counters, record, clock)
+        // Select per call. Reloading the Registry or switching tools must
+        // never reset a tree's history, rate window or in-flight slots.
+        let profile = if self.use_registry_profile && batched_read {
+            &BATCHED_READ_PROFILE
+        } else {
+            &self.profile
+        };
+        check(profile, &mut entry.counters, record, clock)
     }
 
     /// Records that a call of `tree` in `tenant_id` has ended.
@@ -340,6 +385,21 @@ pub fn call_signature(tool: &ToolName, canonical_arguments: &[u8]) -> Sha256Dige
     ]))
 }
 
+/// Like [`call_signature`], additionally framing the backend name so identical
+/// tool names and arguments on distinct backends never collide.
+#[must_use]
+pub fn call_signature_for_backend(
+    backend: &BackendName,
+    tool: &ToolName,
+    canonical_arguments: &[u8],
+) -> Sha256Digest {
+    tatarus_crypto::sha256(&tatarus_crypto::frame_fields(&[
+        backend.as_str().as_bytes(),
+        tool.as_str().as_bytes(),
+        canonical_arguments,
+    ]))
+}
+
 /// The canonical [`Reason`] for an anomaly of `kind`.
 ///
 /// - [`AnomalyKind::StepBudgetExhausted`] is [`Reason::CallBudgetExhausted`]: the
@@ -390,6 +450,7 @@ mod tests {
         let td = TrustDomain::parse("corp.example").unwrap();
         CallRecord {
             tree_id: tree_identity(&td, tree).unwrap(),
+            backend: None,
             tool_name: ToolName::parse("read_file").unwrap(),
             call_signature: Sha256Digest::from_bytes([7; 32]),
         }
@@ -413,6 +474,39 @@ mod tests {
     }
 
     #[test]
+    fn call_signature_for_backend_separates_backends_and_boundaries() {
+        let alpha = BackendName::parse("alpha").unwrap();
+        let beta = BackendName::parse("beta").unwrap();
+        let tool = ToolName::parse("status").unwrap();
+        assert_ne!(
+            call_signature_for_backend(&alpha, &tool, b"{}"),
+            call_signature_for_backend(&beta, &tool, b"{}")
+        );
+        assert_ne!(
+            call_signature_for_backend(
+                &BackendName::parse("ab").unwrap(),
+                &ToolName::parse("c").unwrap(),
+                b"d"
+            ),
+            call_signature_for_backend(
+                &BackendName::parse("a").unwrap(),
+                &ToolName::parse("bc").unwrap(),
+                b"d"
+            )
+        );
+    }
+
+    #[test]
+    fn with_default_profile_and_bounds_retains_registry_opt_in() {
+        let bounded =
+            BehaviourMonitor::with_default_profile_and_bounds(16, DEFAULT_TREE_IDLE).unwrap();
+        assert_eq!(bounded.active_profile(true), &BATCHED_READ_PROFILE);
+        assert_eq!(bounded.active_profile(false), &DEFAULT_PROFILE);
+        let custom = BehaviourMonitor::with_bounds(DEFAULT_PROFILE, 16, DEFAULT_TREE_IDLE).unwrap();
+        assert_eq!(custom.active_profile(true), &DEFAULT_PROFILE);
+    }
+
+    #[test]
     fn bounds_are_refused_at_zero() {
         assert_eq!(
             BehaviourMonitor::with_bounds(DEFAULT_PROFILE, 0, DEFAULT_TREE_IDLE).err(),
@@ -422,6 +516,33 @@ mod tests {
             BehaviourMonitor::with_bounds(DEFAULT_PROFILE, 1, Duration::ZERO).err(),
             Some(BehaviourMonitorError::ZeroIdle)
         );
+    }
+
+    #[test]
+    fn a_batch_preserves_history_and_never_overrides_an_operator_profile() {
+        let tree = txn(1);
+        let call = record(&tree);
+        let clock = ManualClock::new(UnixMillis(1_000_000));
+        let attempt = |m: &mut BehaviourMonitor, batch| {
+            m.check_with_open_calls_for_tenant("", &tree, &call, &clock, 0, batch)
+                .is_pass()
+        };
+        let mut default = BehaviourMonitor::default();
+        for _ in 0..3 {
+            assert!(attempt(&mut default, true));
+        }
+        assert!(!attempt(&mut default, false));
+        assert!(attempt(&mut default, true));
+        assert!(attempt(&mut default, true));
+        assert!(!attempt(&mut default, true));
+
+        let mut custom = BehaviourMonitor::new(Profile {
+            max_identical_calls: 1,
+            ..DEFAULT_PROFILE
+        })
+        .unwrap();
+        assert!(attempt(&mut custom, true));
+        assert!(!attempt(&mut custom, true));
     }
 
     #[test]

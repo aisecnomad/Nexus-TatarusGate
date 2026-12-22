@@ -126,8 +126,10 @@ widens it.
   supplies unknown taint. The reusable [trusted approval host](how-to/service-approval-ceremony.md#embed-the-trusted-processor-approval-host)
   verifies a WebAuthn ceremony with durable authenticator counters and stages approved rules
   for the exact request with the [gateway](../crates/tatarus-extproc-server/src/deployment/authority.rs).
-  The application supplies authenticated logins and independent notification. The standalone processor
-  cannot stage approvals. A service that runs its own [approval ceremony](how-to/service-approval-ceremony.md)
+  The application supplies authenticated logins and independent notification. The packaged processor
+  can also run an [isolated engineering pilot](release-1a-approval-pilot.md).
+  Its user confirmation binds the exact annotation and discharges no policy hold.
+  The pilot shares both identities and supplies no deployed evidence. A service that runs its own [approval ceremony](how-to/service-approval-ceremony.md)
   refuses imported tickets.
 - The [annotation grant](../crates/tatarus-token-service/src/annotation.rs) requires three distinct
   signatures on one exact request and lasts at most 60 seconds. The processor and connector each

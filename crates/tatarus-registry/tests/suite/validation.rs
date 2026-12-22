@@ -753,6 +753,63 @@ fn a_tool_that_names_a_preview_tool_and_declares_none_is_refused() {
 }
 
 #[test]
+fn only_explicitly_classified_internal_reads_can_request_batches() {
+    assert!(accepted(|f| {
+        let read = tool_mut(f, "ledger", "transfer_status");
+        assert!(!read.batched_reads());
+        *read = read.clone().with_batched_reads();
+    }));
+    for (backend, name) in [
+        ("ledger", "add_note"),
+        ("ledger", "get_balance"),
+        ("summary-service", "summarise"),
+        ("web-search", "search"),
+    ] {
+        assert!(matches!(
+            refused(|f| {
+                let tool = tool_mut(f, backend, name);
+                *tool = tool.clone().with_batched_reads();
+            }),
+            ValidationError::InvalidBatchedReads { .. }
+        ));
+    }
+    for tool in [
+        read_tool("transfer_status", "ledger:read").with_idempotent(false),
+        read_tool("transfer_status", "ledger:read")
+            .with_action_classes(vec![ActionClass::ProductionDatabase]),
+        read_tool("transfer_status", "ledger:read")
+            .with_source_labels(tatarus_registry::SourceLabels::new(false, true)),
+        read_tool("transfer_status", "ledger:read")
+            .with_source_labels(tatarus_registry::SourceLabels::new(true, false)),
+        read_tool("transfer_status", "ledger:read").with_output_zone(tatarus_core::DataZone::Zone1),
+        read_tool("transfer_status", "ledger:read").with_output_zone(tatarus_core::DataZone::Zone3),
+    ] {
+        assert!(matches!(
+            refused(|f| {
+                *tool_mut(f, "ledger", "transfer_status") = tool.with_batched_reads();
+            }),
+            ValidationError::InvalidBatchedReads { .. }
+        ));
+    }
+    assert!(matches!(
+        refused(|f| {
+            let backend = f
+                .backends
+                .iter_mut()
+                .find(|b| b.name.as_str() == "ledger")
+                .unwrap();
+            *backend = backend.clone().with_trust_tier(TrustTier::new(2).unwrap());
+            *backend
+                .tools
+                .iter_mut()
+                .find(|t| t.name.as_str() == "transfer_status")
+                .unwrap() = read_tool("transfer_status", "ledger:read").with_batched_reads();
+        }),
+        ValidationError::InvalidBatchedReads { .. }
+    ));
+}
+
+#[test]
 fn a_cumulative_limit_needs_a_window() {
     let error = refused(|f| {
         tool_mut(f, "ledger", "transfer_funds").cumulative_limit = Some(CumulativeLimit {

@@ -17,16 +17,20 @@ use tatarus_canon::{Value, canonical_bytes_of, from_serde_json, to_canonical_str
 use tatarus_connector::tools::Tool;
 use tatarus_core::{
     ActionClasses, BackendName, GrantBound, GrantClause, GrantSelector, Namespace, PersonId,
-    RouteId, Subject, TicketId, ToolName, UnixMillis, UserHandle,
+    RouteId, Subject, TicketId, ToolName, UserHandle,
 };
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, b64url_encode, random::random_array, sha256};
 use tatarus_dispatch_record::{DispatchRecorder, RecorderConfig};
 use tatarus_exchange_proof::{ExchangeRequest, sign};
+use tatarus_extproc_server::approval_host::annotation::AnnotationAdmission;
 use tatarus_extproc_server::approval_host::{ApprovalHost, DurableCounters, HostError};
 use tatarus_registry::{ApproverEntry, Credential, CredentialId, Registry, RegistryFile};
 use tatarus_trust::VersionGuard;
 use tatarus_wal::StatementKind;
 use tatarus_wal::outbox::OutcomeJournal;
+
+#[path = "approved/supervisor.rs"]
+mod supervisor;
 
 #[path = "approved/recovery.rs"]
 mod recovery;
@@ -49,22 +53,6 @@ fn private_dir() -> TempDir {
 
 fn user() -> UserHandle {
     UserHandle::from_bytes([0x12; 8])
-}
-
-struct Related;
-
-impl tatarus_engine::RecordCheck for Related {
-    fn related(
-        &self,
-        sub: &Subject,
-        tool: &tatarus_policy::Tool,
-        record: &Value,
-        _: UnixMillis,
-    ) -> bool {
-        sub == &Subject::User(user())
-            && tool.name.as_str() == WRITE.name()
-            && record.as_str() == Some(RECORD)
-    }
 }
 
 fn registry_file(world: &World, key: &SigningKey) -> RegistryFile {
@@ -114,26 +102,15 @@ fn registry_file(world: &World, key: &SigningKey) -> RegistryFile {
     })
 }
 
-// The signed grant and the individual approval are distinct ceremonies. Both
-// must bind the same user, agent, transaction and exact argument values.
-#[allow(clippy::too_many_arguments)]
-async fn authorize(
-    deployment: Arc<Deployment<TokenServiceExchange>>,
-    endpoint: Arc<TokenEndpoint>,
-    clock: Arc<tatarus_core::ManualClock>,
-    ca: &DevCa,
-    source: Arc<IdentitySource>,
+fn signed_scope(
+    registry: &Registry,
     root: &MintedToken,
     key: &SigningKey,
-    arguments: Value,
-    preview: Sha256Digest,
-    preview_summary: String,
-    body: Vec<u8>,
-    proof: String,
-    duplicate_ticket: bool,
-) -> Result<(Sha256Digest, Sha256Digest), HostError> {
-    let loaded = deployment.trust();
-    let registry = &loaded.registry;
+    arguments: &Value,
+    body: &[u8],
+    annotation: Arc<tatarus_token_service::annotation::AnnotationGrant>,
+    gateway: Sha256Digest,
+) -> (AnnotationAdmission, u32) {
     let entry = registry
         .approver_by_person(&PersonId::parse("person:requester").unwrap())
         .unwrap();
@@ -180,7 +157,151 @@ async fn authorize(
             NOW,
         )
         .unwrap();
+    let ingress = private_dir();
+    write_inputs(ingress.path(), grant.record(), body);
+    let checked =
+        AnnotationAdmission::load(ingress.path(), annotation, &rp, registry, gateway, NOW).unwrap();
+    assert_eq!(checked.grant().digest(), grant.digest());
+    (checked, counter)
+}
+
+fn write_inputs(dir: &std::path::Path, signed: &tatarus_core::SignedTaskGrant, body: &[u8]) {
+    let statement = dir.join("grant.json");
+    let request = dir.join("request.json");
+    fs::write(&statement, canonical_bytes_of(signed).unwrap()).unwrap();
+    fs::write(&request, body).unwrap();
+    for path in [statement, request] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn annotation_requires_the_exact_signed_task_private_files_and_current_sender() {
+    let mut world = World::new();
+    world.annotation = true;
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let file = registry_file(&world, &key);
+    let dir = private_dir();
+    let guard = VersionGuard::open(&dir.path().join("versions.json")).unwrap();
+    let registry =
+        Registry::load(&world.signed_registry(&file), &world.roots, &guard, NOW).unwrap();
+    let mut service = world.another_token_service();
+    let mut req = root_request(&pod(AGENT_POD), world.agent_thumbprint);
+    req.sub = Subject::User(user());
+    req.session_started_at = Some(NOW);
+    let root = service
+        .mint_root(req, &world.roots, &RevocationSet::new(), NOW)
+        .unwrap();
+    let args = serde_json::json!({"record_id":RECORD, "note":"paid","idempotency_key":"k1"});
+    let body = canonical_bytes_of(&serde_json::json!({
+        "id":1, "jsonrpc":"2.0", "method":"tools/call",
+        "params":{"name":WRITE.name(),"arguments":args}
+    }))
+    .unwrap();
+    let gateway = sha256(b"sender certificate");
+    let rp = RelyingParty::new(webauthn::ORIGIN, webauthn::RP_ID).unwrap();
+    let annotation = live::task(&root, &body, gateway);
+    let (checked, _) = signed_scope(
+        &registry,
+        &root,
+        &key,
+        &from_serde_json(&args).unwrap(),
+        &body,
+        annotation.clone(),
+        gateway,
+    );
+    let grant = checked.grant();
+    let ingress = private_dir();
+    let request = ingress.path().join("request.json");
+    let statement = ingress.path().join("grant.json");
+    let bytes = canonical_bytes_of(grant.record()).unwrap();
+    fs::write(&statement, &bytes).unwrap();
+    fs::write(&request, &body).unwrap();
+    for path in [&statement, &request] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let load = |sender, now| {
+        AnnotationAdmission::load(
+            ingress.path(),
+            annotation.clone(),
+            &rp,
+            &registry,
+            sender,
+            now,
+        )
+    };
+    assert!(load(sha256(b"another gateway"), NOW).is_err());
+    assert!(load(gateway, annotation.task().expires).is_err());
+    fs::write(&request, b"{}").unwrap();
+    assert!(load(gateway, NOW).is_err());
+    fs::write(&request, &body).unwrap();
+    let mut padded = bytes.clone();
+    padded.push(b' ');
+    fs::write(&statement, padded).unwrap();
+    assert!(load(gateway, NOW).is_err());
+    fs::write(&statement, bytes).unwrap();
+    fs::set_permissions(&statement, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(load(gateway, NOW).is_err());
+    fs::set_permissions(&statement, fs::Permissions::from_mode(0o600)).unwrap();
+    let reloaded = load(gateway, NOW).unwrap();
+    assert_eq!(reloaded.grant().digest(), grant.digest());
+    let mut other = grant.record().clone();
+    other.subject.clauses[0].bound = GrantBound::Unbounded;
+    write_inputs(ingress.path(), &other, &body);
+    assert!(load(gateway, NOW).is_err());
+}
+
+// The signed grant and the individual approval are distinct ceremonies. Both
+// must bind the same user, agent, transaction and exact argument values.
+#[allow(clippy::too_many_arguments)]
+async fn authorize(
+    deployment: Arc<Deployment<TokenServiceExchange>>,
+    endpoint: Arc<TokenEndpoint>,
+    clock: Arc<tatarus_core::ManualClock>,
+    ca: &DevCa,
+    source: Arc<IdentitySource>,
+    root: &MintedToken,
+    key: &SigningKey,
+    arguments: Value,
+    preview: Sha256Digest,
+    preview_summary: String,
+    body: Vec<u8>,
+    proof: String,
+    duplicate_ticket: bool,
+    annotation: Arc<tatarus_token_service::annotation::AnnotationGrant>,
+    grant_state: &std::path::Path,
+    preinstall: bool,
+) -> Result<(Sha256Digest, Sha256Digest), HostError> {
+    let loaded = deployment.trust();
+    let registry = &loaded.registry;
+    let entry = registry
+        .approver_by_person(&PersonId::parse("person:requester").unwrap())
+        .unwrap();
+    let credential = &entry.credentials[0];
+    let rp = RelyingParty::new(webauthn::ORIGIN, webauthn::RP_ID).unwrap();
+    let backend = BackendName::parse(CONNECTOR_NAME).unwrap();
+    let tool = ToolName::parse(WRITE.name()).unwrap();
+    let (checked, counter) = signed_scope(
+        registry,
+        root,
+        key,
+        &arguments,
+        &body,
+        annotation,
+        *source.current().certificate_thumbprint(),
+    );
+    let grant = checked.grant().clone();
     let grant_digest = grant.digest();
+    if preinstall {
+        assert!(deployment.install_task_grant(grant.clone()));
+    }
+    let checked = Arc::new(checked);
+    deployment.replace_engine(
+        World::engine(registry)
+            .with_record_check(checked.clone())
+            .with_grant_counter(Arc::new(tatarus_engine::GrantJournal::new(grant_state))),
+    );
 
     let hold = webauthn::self_hold("finance::approve-note", CodeMode::Compare);
     let rule = hold.rule.clone();
@@ -270,16 +391,32 @@ async fn authorize(
         .is_err(),
         "an adapter cannot relax separation of duties"
     );
-    let registered = host
-        .register(
-            spec,
-            display,
-            grant.record().clone(),
-            body,
-            proof,
-            &exclusions,
+    let (registered, rule) = if preinstall {
+        // Use the packaged pilot's supplemental self-confirmation through
+        // actual dispatch, including recovery and stock Envoy cases.
+        let summary = display.preview_summary.as_deref().unwrap();
+        let (registered, rule) = host.register_annotation(&checked, summary.as_bytes(), proof)?;
+        assert_eq!(
+            registered.subject.policy_version,
+            spec.subject.policy_version
+        );
+        assert_eq!(registered.subject.preview, spec.subject.preview);
+        assert_eq!(registered.subject.scopes, spec.subject.scopes);
+        (registered, rule)
+    } else {
+        // The duplicate-handoff case needs a caller-chosen duplicate ID.
+        (
+            host.register(
+                spec,
+                display,
+                grant.record().clone(),
+                body,
+                proof,
+                &exclusions,
+            )?,
+            rule,
         )
-        .unwrap();
+    };
     assert_ne!(registered.subject.ticket_nonce, original_nonce);
     let authenticated = adapters
         .authenticator
@@ -532,7 +669,7 @@ impl Pilot {
             GENEROUS,
             world.clock.clone(),
         )
-        .with_annotation(annotation);
+        .with_annotation(annotation.clone());
         let (deployment, recovery) = if recover {
             let (gateway, trial) = recovery::Trial::new(&world, exchange, working);
             (Arc::new(gateway), Some(trial))
@@ -557,14 +694,6 @@ impl Pilot {
             )
         };
         world.reload_registry(&deployment, &file);
-        deployment.replace_engine(
-            World::engine(&deployment.trust().registry)
-                .with_record_check(Arc::new(Related))
-                .with_grant_counter(Arc::new(tatarus_engine::GrantJournal::new(
-                    grant_state.path(),
-                ))),
-        );
-
         let pkcs8 =
             PrivatePkcs8KeyDer::from_pem_slice(issued.private_key_pem().as_bytes()).unwrap();
         let key =
@@ -589,6 +718,9 @@ impl Pilot {
                 body.clone(),
                 proof.clone(),
                 duplicate,
+                annotation.clone(),
+                grant_state.path(),
+                !retry_after_refusal,
             ))
         };
         if retry_after_refusal {

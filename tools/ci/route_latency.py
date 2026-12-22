@@ -25,12 +25,44 @@ def count(value, minimum=1):
     return type(value) is int and minimum <= value < 2**63
 
 
+BUDGETED_PLAN = "tatarus.route-plan.v2"
+# Nearest-rank p99 selects the maximum below this size. This is a floor
+# on resolution, not a claim that the sample represents a deployment.
+P99_MIN = 100
+BUDGET_FIELDS = {
+    "max_gateway_p99_ns", "max_p99_difference_ns", "max_paired_delta_p99_ns",
+    "max_baseline_errors", "max_gateway_errors", "min_paired_successes",
+}
+
+
+def validate_budgets(plan):
+    budgets, attempts = plan["budgets"], plan["attempts"]
+    fields(budgets, {"normal", *plan["dependencies"]})
+    for condition, limits in budgets.items():
+        fields(limits, BUDGET_FIELDS)
+        minimum = P99_MIN if condition == "normal" else 0
+        require(count(limits["min_paired_successes"], minimum)
+                and limits["min_paired_successes"] <= attempts,
+                "invalid paired success floor or insufficient samples")
+        for arm in ("baseline", "gateway"):
+            errors = limits[f"max_{arm}_errors"]
+            require(count(errors, 0) and errors <= attempts, "invalid error budget")
+            require(limits["min_paired_successes"] + errors <= attempts,
+                    "contradictory error budget")
+        require(count(limits["max_gateway_p99_ns"])
+                and count(limits["max_p99_difference_ns"], 0)
+                and count(limits["max_paired_delta_p99_ns"], 0),
+                "invalid latency budget")
+
+
 def validate_plan(plan):
+    budgeted = isinstance(plan, dict) and plan.get("schema") == BUDGETED_PLAN
     fields(plan, {"schema", "scope", "candidate", "baseline_sha256", "rig", "versions",
                   "bundles", "collector_sha256", "request_mix", "workload_sha256",
                   "caches_warm", "concurrency", "warmup_ms", "window_ms", "attempts",
-                  "dependencies"})
-    require(plan["schema"] == "tatarus.route-plan.v1" and plan["scope"] in ("fixture", "measured"),
+                  "dependencies"} | ({"budgets"} if budgeted else set()))
+    require((budgeted or plan["schema"] == "tatarus.route-plan.v1")
+            and plan["scope"] in ("fixture", "measured"),
             "unknown plan schema or scope")
     candidate = plan["candidate"]
     fields(candidate, {"commit", "deployment_sha256", "environment"})
@@ -54,6 +86,23 @@ def validate_plan(plan):
     require(isinstance(deps, list) and deps and all(identifier(dep) for dep in deps)
             and len({dep.lower() for dep in deps} | {"normal"}) == len(deps) + 1,
             "missing, duplicate or reserved dependency")
+    if budgeted:
+        validate_budgets(plan)
+
+
+def budget_failures(run, limits):
+    """Check both latency definitions and both arms without discarding any attempt."""
+    observed = {
+        "max_gateway_p99_ns": run["gateway"]["p99_ns"],
+        "max_p99_difference_ns": run["p99_difference_ns"],
+        "max_paired_delta_p99_ns": run["paired_delta"]["p99_ns"],
+        "max_gateway_errors": run["gateway"]["errors"],
+        "max_baseline_errors": run["baseline"]["errors"],
+    }
+    failures = [key for key, value in observed.items() if value > limits[key]]
+    if run["paired_successes"] < limits["min_paired_successes"]:
+        failures.append("min_paired_successes")
+    return failures
 
 
 def summarize(plan, arm, expected_deployment):
@@ -112,6 +161,11 @@ def compare(plan, capture, plan_sha256):
             "p99_difference_ns": gateway["p99_ns"] - baseline["p99_ns"],
             "paired_delta": percentiles(b - a for a, b in zip(first, second, strict=True)),
         }
+        # Keep every failed observation in the report. Only deployment
+        # qualification rejects a structurally valid over-budget run.
+        if plan["schema"] == BUDGETED_PLAN:
+            results[condition]["budget_failures"] = budget_failures(
+                results[condition], plan["budgets"][condition])
     return {
         "schema": "tatarus.route-report.v1", "release_authorized": False,
         "method": "nearest-rank", "plan_sha256": plan_sha256,

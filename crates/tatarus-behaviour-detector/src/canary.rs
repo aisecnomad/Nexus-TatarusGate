@@ -81,6 +81,7 @@ fn canary_digest(n: u8) -> Sha256Digest {
 fn canary_record(identity: &SpiffeId, signature: Sha256Digest) -> CallRecord {
     CallRecord {
         tree_id: identity.clone(),
+        backend: None,
         tool_name: canary_tool(),
         call_signature: signature,
     }
