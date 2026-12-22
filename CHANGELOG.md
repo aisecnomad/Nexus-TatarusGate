@@ -19,6 +19,9 @@ until the first stable release.
   revision puts beside it (`resultType`, `ttlMs`, `cacheScope`, `_meta`). The
   gateway refused those, so no tool behind a server built on the official MCP
   Python SDK could be called.
+- A 2026-07-28 `tools/call` result from a tool server that leaves out
+  `resultType` now reaches the caller as `complete`. Clients of that revision
+  require the member and rejected the result without it.
 
 ## [Engineering checkpoint] - 2026-12-19
 
