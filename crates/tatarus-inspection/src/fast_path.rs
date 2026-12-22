@@ -134,6 +134,7 @@ pub enum FastPathError {
 /// The uncertain band `[uncertain_low_bps, block_threshold_bps)` triggers
 /// deep-path escalation (`INS-137`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DetectorPin {
     /// Model or rule-pack identifier.
     pub model_id: String,
@@ -187,7 +188,7 @@ impl DetectorPin {
         })
     }
 
-    /// Computes a stable SHA-256 digest covering all four pinned fields so any
+    /// Computes a stable SHA-256 digest covering all five pinned fields so any
     /// change invalidates cached fast-path verdicts (`INS-120`, `INS-124`).
     #[must_use]
     pub fn pin_digest(&self) -> Sha256Digest {
@@ -764,18 +765,20 @@ pub fn screen_fast_path(
     //    600–2,000 byte compact JWT or PEM block straddling a window seam) are
     //    caught by a linear whole-message pass reusing the precomputed detection view.
     if raw_windows.len() > 1 {
-        let full_view = if normalized.signals.truncated {
-            detection_view(input.content, &mut Default::default())
-        } else {
-            whole_view
-        };
-        let full_unescaped = unescape_json_and_url_delimiters(&full_view);
+        // sliding_windows rejects inputs above the normalisation limit, so
+        // whole_view covers all bytes. Check the window findings at most once
+        // per detector, even when a document contains many repeated hits.
+        let full_unescaped = unescape_json_and_url_delimiters(&whole_view);
+        let mut seen = BTreeSet::new();
         for (detector_id, span) in scan_with_views(
             input.content,
-            &full_view,
+            &whole_view,
             full_unescaped.as_deref(),
             scan_secrets,
         ) {
+            if !seen.insert((FindingCategory::Secret, detector_id)) {
+                continue;
+            }
             let already = result
                 .findings
                 .iter()
@@ -799,15 +802,19 @@ pub fn screen_fast_path(
         }
         for (detector_id, span) in scan_with_views(
             input.content,
-            &full_view,
+            &whole_view,
             full_unescaped.as_deref(),
             scan_pii,
         ) {
+            if !seen.insert((FindingCategory::PersonalData, detector_id)) {
+                continue;
+            }
             let already = result.findings.iter().any(|f| {
                 f.category == FindingCategory::PersonalData && f.detector_id == detector_id
             });
             if !already {
                 let (act, score) = pii_action_and_score(detector_pin, input.zone, detector_id);
+                result.has_uncertain_score |= detector_pin.is_uncertain(score);
                 result.action = result.action.restrict(act);
                 result.max_score_bps = result.max_score_bps.max(score);
                 result.taint_delta = result.taint_delta.join(TaintFlags {
@@ -831,22 +838,19 @@ pub fn screen_fast_path(
 
 /// Computes the monotonic action and score for a local PII finding (`INS-059`, `DAT-004`).
 ///
-/// High-sensitivity identifiers (payment cards, IBANs, US SSNs) and any PII in
-/// Zone 1/Zone 2 escalate to `RequireApproval` (`8_500` bps). Contact email
-/// addresses observed in inbound untrusted Zone 3 content (e.g. web footers or
-/// incoming messages) raise `sensitive_data` taint and `DataClass::PersonalData`
-/// (`TaintOnly`, `4_000` bps) without halting the read, so downstream
-/// exfiltration to any `external_sink` remains held by the platform floor
-/// (`platform::tainted-sink-needs-approval`, `POL-102`).
+/// Contact email addresses in untrusted Zone 3 content score `4_000` bps.
+/// Other PII scores `8_500` bps. All PII raises `sensitive_data` taint, and
+/// scores meeting the configured blocking threshold require approval.
 fn pii_action_and_score(
     detector_pin: &DetectorPin,
     zone: DataZone,
     detector_id: &str,
 ) -> (InspectionAction, u16) {
-    if zone == DataZone::Zone3 && detector_id == "local:pii-email" {
-        return (InspectionAction::TaintOnly, 4_000);
-    }
-    let score: u16 = 8_500;
+    let score = if zone == DataZone::Zone3 && detector_id == "local:pii-email" {
+        4_000
+    } else {
+        8_500
+    };
     let act = if detector_pin.is_blocking(score) {
         InspectionAction::RequireApproval
     } else {
@@ -903,6 +907,7 @@ fn scan_window(
         scan_pii,
     ) {
         let (act, score) = pii_action_and_score(detector_pin, zone, detector_id);
+        uncertain |= detector_pin.is_uncertain(score);
         action = action.restrict(act);
         max_score_bps = max_score_bps.max(score);
         taint_delta = taint_delta.join(TaintFlags {
@@ -985,16 +990,20 @@ fn scan_with_views(
         .into_iter()
         .map(|(id, span)| (id, Some(span)))
         .collect();
-    if view != raw {
-        for (id, _) in scan(view) {
-            if !hits.iter().any(|(known, _)| *known == id) {
-                hits.push((id, None));
-            }
-        }
+    let alternate_view = (view != raw).then_some(view);
+    if alternate_view.is_none() && unescaped.is_none() {
+        return hits;
     }
-    if let Some(unescaped) = unescaped {
-        for (id, _) in scan(unescaped) {
-            if !hits.iter().any(|(known, _)| *known == id) {
+    // Keep every raw span, and one spanless finding per additional detector.
+    // The set is bounded by the number of local detectors, regardless of how
+    // many matches the raw or transformed input contains.
+    let mut seen = BTreeSet::new();
+    for &(id, _) in &hits {
+        seen.insert(id);
+    }
+    for alternate in alternate_view.into_iter().chain(unescaped) {
+        for (id, _) in scan(alternate) {
+            if seen.insert(id) {
                 hits.push((id, None));
             }
         }
@@ -1766,7 +1775,6 @@ fn detect_ibans(text: &str) -> Vec<(usize, usize)> {
             && let (Some(&b0), Some(&b1)) = (bytes.get(i), bytes.get(i.saturating_add(1)))
             && b0.is_ascii_alphabetic()
             && b1.is_ascii_alphabetic()
-            && b0.is_ascii_uppercase() == b1.is_ascii_uppercase()
             && let Some(expected_len) =
                 iban_country_length(b0.to_ascii_uppercase(), b1.to_ascii_uppercase())
         {
@@ -1776,12 +1784,11 @@ fn detect_ibans(text: &str) -> Vec<(usize, usize)> {
                     .copied()
                     .unwrap_or(0)
                     .is_ascii_alphanumeric();
-            let is_upper_country = b0.is_ascii_uppercase();
+            let mut all_upper = b0.is_ascii_uppercase() && b1.is_ascii_uppercase();
 
             let mut j = i.saturating_add(4);
             let mut alnum = 4usize;
             let mut digit_count = 2usize;
-            let mut has_mixed_case = false;
             let mut alpha_run = 0usize;
             let mut max_alpha_run = 2usize;
             let mut matched_end: Option<usize> = None;
@@ -1794,9 +1801,7 @@ fn detect_ibans(text: &str) -> Vec<(usize, usize)> {
                         digit_count = digit_count.saturating_add(1);
                         alpha_run = 0;
                     } else {
-                        if c.is_ascii_uppercase() != is_upper_country {
-                            has_mixed_case = true;
-                        }
+                        all_upper &= c.is_ascii_uppercase();
                         alpha_run = alpha_run.saturating_add(1);
                         max_alpha_run = max_alpha_run.max(alpha_run);
                     }
@@ -1804,15 +1809,15 @@ fn detect_ibans(text: &str) -> Vec<(usize, usize)> {
                     j = cand_end;
                     if alnum == expected_len {
                         let next_is_alnum = bytes.get(j).is_some_and(u8::is_ascii_alphanumeric);
-                        let valid_shape = !has_mixed_case
-                            && if is_upper_country {
-                                (left_ok && !next_is_alnum) || digit_count >= 8
-                            } else {
-                                left_ok
-                                    && !next_is_alnum
-                                    && digit_count.saturating_mul(2) >= alnum
-                                    && max_alpha_run <= 4
-                            };
+                        // MOD-97 is case-insensitive. For lowercase and mixed-case
+                        // text, require token boundaries and a numeric shape to
+                        // distinguish account numbers from prose and web IDs.
+                        let bounded = left_ok && !next_is_alnum;
+                        let valid_shape = if all_upper {
+                            bounded || digit_count >= 8
+                        } else {
+                            bounded && digit_count.saturating_mul(2) >= alnum && max_alpha_run <= 4
+                        };
                         if valid_shape
                             && let Some(slice) = text.get(i..cand_end)
                             && iban_mod97_valid(slice)
@@ -2061,6 +2066,23 @@ mod tests {
 
     fn pin() -> DetectorPin {
         DetectorPin::new("local-rules", "1.0.0", "norm-v1", 5_000, 8_000).unwrap()
+    }
+
+    #[test]
+    fn detector_pin_round_trips_and_rejects_unknown_fields() {
+        let mut wire = serde_json::to_value(pin()).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DetectorPin>(wire.clone()).unwrap(),
+            pin()
+        );
+        let fields = wire.as_object_mut().unwrap();
+        assert_eq!(fields.len(), 5);
+        assert!(
+            fields
+                .insert("extra".to_owned(), serde_json::json!(true))
+                .is_none()
+        );
+        assert!(serde_json::from_value::<DetectorPin>(wire).is_err());
     }
 
     #[test]
@@ -2542,6 +2564,64 @@ mod tests {
     }
 
     #[test]
+    fn pii_honours_custom_thresholds_for_cached_windows_and_whole_messages() {
+        let clock = ManualClock::new(UnixMillis(10_000));
+        let input = FastPathInput {
+            tenant: "acme",
+            policy_bundle_digest: Sha256Digest::from_bytes([9u8; 32]),
+            zone: DataZone::Zone3,
+            is_pinned_system_prompt: false,
+            content: "contact@example.org",
+        };
+        // The small windows split the address so only the whole-message pass finds it.
+        for windows in [
+            WindowConfig::default(),
+            WindowConfig::new(5, 0, 32).unwrap(),
+        ] {
+            let mut cache = WindowCache::new(DEFAULT_CACHE_TTL, 32);
+            for (low, high, expected, uncertain) in [
+                (4_000, 8_000, InspectionAction::TaintOnly, true),
+                (3_000, 4_000, InspectionAction::RequireApproval, false),
+            ] {
+                let detector = DetectorPin::new("local", "1", "norm", low, high).unwrap();
+                for cached in [false, true] {
+                    let result = screen_fast_path(
+                        &clock,
+                        &detector,
+                        windows,
+                        None,
+                        Some(&mut cache),
+                        &input,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        result.windows_cached,
+                        if cached { result.windows_total } else { 0 }
+                    );
+                    assert_eq!(result.findings.len(), 1);
+                    assert!(result.taint_delta.sensitive_data);
+                    assert_eq!(result.action, expected);
+                    assert_eq!(result.has_uncertain_score, uncertain);
+                    assert_eq!(result.max_score_bps, 4_000);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alternate_views_keep_raw_spans_and_deduplicate_additional_detectors() {
+        let hits = detect_pii("a@x.test b@y.test 123-45-67\u{200B}89 and 123-45-678%39");
+        assert_eq!(
+            hits,
+            [
+                ("local:pii-email", Some((0, 8))),
+                ("local:pii-email", Some((9, 17))),
+                ("local:pii-us-ssn", None),
+            ]
+        );
+    }
+
+    #[test]
     fn luhn_and_iban_reject_web_ids_hashes_base64_and_prose_while_catching_real_pii() {
         // Non-IIN Snowflake IDs and Unix millisecond timestamps must not trigger Luhn.
         for (case_idx, sample) in [
@@ -2580,10 +2660,12 @@ mod tests {
             );
         }
 
-        // Valid uppercase and lowercase IBANs remain detected.
+        // Valid uppercase, mixed-case and lowercase IBANs remain detected.
         for (case_idx, sample) in [
             "DE89 3704 0044 0532 0130 00",
             "GB29 NWBK 6016 1331 9268 19",
+            "account=Gb29 NwBk 6016 1331 9268 19&ok=1",
+            "GB29 nwbk 6016 1331 9268 19",
             "account=de89 3704 0044 0532 0130 00&ok=1",
         ]
         .iter()

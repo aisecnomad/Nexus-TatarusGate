@@ -332,19 +332,28 @@ pub(crate) fn detection_view<'a>(
     let mut prev_combining: Option<char> = None;
     let mut prev_was_presentation_vs = false;
     let mut prev_was_implicit_bidi = false;
-    let mut ltr_embed_depth: usize = 0;
-    let mut ltr_isolate_depth: usize = 0;
+    // Each LTR scope must close in reverse order with its own terminator.
+    // The stack remains empty (and allocation-free) on ordinary text.
+    const MAX_BIDI_DEPTH: usize = 8;
+    let mut bidi_closers = Vec::new();
     let mut bidi_scope_empty = false;
 
     while let Some(original) = chars.next() {
-        // Fast path for ordinary ASCII characters (printable + horizontal/form
-        // whitespace, excluding CR/LF which close bidi scopes and non-whitespace
-        // controls which are stripped as invisible): none are Unicode tags,
-        // bidi controls, combining marks, NFKD decompositions, or confusables.
-        if original.is_ascii()
-            && !matches!(original, '\n' | '\r')
-            && (!original.is_ascii_control() || original.is_ascii_whitespace())
+        if !bidi_closers.is_empty()
+            && matches!(
+                original,
+                '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            )
         {
+            signals.dangerous_bidi_controls = signals
+                .dangerous_bidi_controls
+                .saturating_add(bidi_closers.len());
+            bidi_closers.clear();
+            bidi_scope_empty = false;
+        }
+
+        // Ordinary ASCII text and whitespace have no decompositions or confusables.
+        if original.is_ascii() && (!original.is_ascii_control() || original.is_ascii_whitespace()) {
             prev_was_implicit_bidi = false;
             prev_was_presentation_vs = false;
             bidi_scope_empty = false;
@@ -358,27 +367,6 @@ pub(crate) fn detection_view<'a>(
         }
 
         let next_char = chars.peek().copied();
-
-        if matches!(original, '\n' | '\r') {
-            // Unclosed LTR embeddings or isolates crossing a line break are
-            // treated as high-risk Trojan-Source bidi controls.
-            let unclosed = ltr_embed_depth.saturating_add(ltr_isolate_depth);
-            if unclosed > 0 {
-                signals.dangerous_bidi_controls =
-                    signals.dangerous_bidi_controls.saturating_add(unclosed);
-                ltr_embed_depth = 0;
-                ltr_isolate_depth = 0;
-            }
-            view.push(original);
-            prev_char = Some(original);
-            prev_can_host_combining = false;
-            combining_run = 0;
-            prev_combining = None;
-            prev_was_presentation_vs = false;
-            prev_was_implicit_bidi = false;
-            bidi_scope_empty = false;
-            continue;
-        }
 
         if is_unicode_tag(original) {
             signals.tag_chars_stripped = signals.tag_chars_stripped.saturating_add(1);
@@ -399,48 +387,27 @@ pub(crate) fn detection_view<'a>(
                     prev_was_implicit_bidi = false;
                     bidi_scope_empty = false;
                 }
-                '\u{202A}' => {
-                    ltr_embed_depth = ltr_embed_depth.saturating_add(1);
-                    if ltr_embed_depth.saturating_add(ltr_isolate_depth) > 8 {
+                '\u{202A}' | '\u{2066}' | '\u{2068}' => {
+                    if bidi_closers.len() == MAX_BIDI_DEPTH {
                         signals.dangerous_bidi_controls =
                             signals.dangerous_bidi_controls.saturating_add(1);
+                    } else {
+                        bidi_closers.push(if original == '\u{202A}' {
+                            '\u{202C}'
+                        } else {
+                            '\u{2069}'
+                        });
                     }
                     prev_was_implicit_bidi = false;
                     bidi_scope_empty = true;
                 }
-                '\u{202C}' => {
-                    if ltr_embed_depth > 0 {
-                        ltr_embed_depth = ltr_embed_depth.saturating_sub(1);
-                        if bidi_scope_empty {
-                            signals.invisible_chars_stripped =
-                                signals.invisible_chars_stripped.saturating_add(1);
-                        }
-                    } else {
+                '\u{202C}' | '\u{2069}' => {
+                    if bidi_closers.pop() != Some(original) {
                         signals.dangerous_bidi_controls =
                             signals.dangerous_bidi_controls.saturating_add(1);
-                    }
-                    prev_was_implicit_bidi = false;
-                    bidi_scope_empty = false;
-                }
-                '\u{2066}' | '\u{2068}' => {
-                    ltr_isolate_depth = ltr_isolate_depth.saturating_add(1);
-                    if ltr_embed_depth.saturating_add(ltr_isolate_depth) > 8 {
-                        signals.dangerous_bidi_controls =
-                            signals.dangerous_bidi_controls.saturating_add(1);
-                    }
-                    prev_was_implicit_bidi = false;
-                    bidi_scope_empty = true;
-                }
-                '\u{2069}' => {
-                    if ltr_isolate_depth > 0 {
-                        ltr_isolate_depth = ltr_isolate_depth.saturating_sub(1);
-                        if bidi_scope_empty {
-                            signals.invisible_chars_stripped =
-                                signals.invisible_chars_stripped.saturating_add(1);
-                        }
-                    } else {
-                        signals.dangerous_bidi_controls =
-                            signals.dangerous_bidi_controls.saturating_add(1);
+                    } else if bidi_scope_empty {
+                        signals.invisible_chars_stripped =
+                            signals.invisible_chars_stripped.saturating_add(1);
                     }
                     prev_was_implicit_bidi = false;
                     bidi_scope_empty = false;
@@ -548,10 +515,9 @@ pub(crate) fn detection_view<'a>(
         });
     }
 
-    let unclosed = ltr_embed_depth.saturating_add(ltr_isolate_depth);
-    if unclosed > 0 {
-        signals.dangerous_bidi_controls = signals.dangerous_bidi_controls.saturating_add(unclosed);
-    }
+    signals.dangerous_bidi_controls = signals
+        .dangerous_bidi_controls
+        .saturating_add(bidi_closers.len());
 
     std::borrow::Cow::Owned(view)
 }
@@ -1210,6 +1176,8 @@ mod tests {
             "NFD cafe\u{0301} and resume\u{0301}",
             "Warning ⚠️ check status ✅ and love ❤️‍🔥 for 👩‍💻 team 1️⃣ #️⃣ *️⃣",
             "Phone: \u{200E}+1 555-0100\u{200E} and \u{202A}LTR span\u{202C}",
+            "\u{202A}\u{2066}nested span\u{2069}\u{202C}",
+            "\u{2068}\u{202A}nested span\u{202C}\u{2069}",
         ] {
             let norm = normalize_for_screening(benign);
             assert!(
@@ -1263,6 +1231,10 @@ mod tests {
             "safe \u{2067}rli\u{2069}",
             "unclosed \u{202A}embed",
             "cross\u{202A}line\nbreak\u{202C}",
+            "\u{202A}line\u{2028}break\u{202C}",
+            "\u{2066}paragraph\u{2029}break\u{2069}",
+            "\u{202A}\u{2066}crossed\u{202C}\u{2069}",
+            "\u{2068}\u{202A}crossed\u{2069}\u{202C}",
             "stray \u{202C}pdf",
             "stray \u{2069}pdi",
             "unclosed \u{2066}isolate",
