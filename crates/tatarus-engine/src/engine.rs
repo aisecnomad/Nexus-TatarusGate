@@ -35,7 +35,7 @@ use tatarus_schema::{CompiledSchema, project};
 use crate::advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, PolicyAdvisorPort};
 use crate::behaviour::{
     BehaviourMonitor, BehaviourMonitorError, anomaly_reason, anomaly_retry_after_secs,
-    call_signature, tree_identity,
+    call_signature_for_backend, tree_identity,
 };
 use crate::budget::{BudgetDenyReason, BudgetKey, BudgetLedger, OutageShare, StreamBudgetVerdict};
 use crate::envelope::{AuthorizedDispatch, DispatchSeal, EnvelopeError};
@@ -1377,8 +1377,10 @@ impl DecisionEngine {
         };
         let call_record = CallRecord {
             tree_id,
+            backend: Some(req.tool.backend.clone()),
             tool_name: req.tool.name.clone(),
-            call_signature: call_signature(
+            call_signature: call_signature_for_backend(
+                &req.tool.backend,
                 &req.tool.name,
                 &tatarus_canon::to_canonical_bytes(&call.canonical),
             ),
@@ -1393,7 +1395,10 @@ impl DecisionEngine {
             call.batched_read,
         ) {
             let mut refusal = req.refusal(anomaly_reason(anomaly.kind), Stage::Authorize);
-            if let Some(secs) = anomaly_retry_after_secs(self.behaviour.profile(), anomaly.kind) {
+            if let Some(secs) = anomaly_retry_after_secs(
+                self.behaviour.active_profile(call.batched_read),
+                anomaly.kind,
+            ) {
                 refusal = refusal.with_retry_after_secs(secs);
             }
             facts.anomaly = Some(anomaly);

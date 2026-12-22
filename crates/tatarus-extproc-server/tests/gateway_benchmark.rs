@@ -838,7 +838,9 @@ fn benign_record(kind: &str, rng: &mut Lcg) -> String {
             hex(rng, 12)
         ),
         "numeric" => format!("{}", rng.next()),
-        "one_character" => rng.pick(&["a", "7", "Z", "é", "記"]).to_owned(),
+        "one_character" => rng
+            .pick(&["a", "b", "c", "7", "9", "Z", "X", "é", "ñ", "Ω", "記", "中"])
+            .to_owned(),
         "sixty_four_ascii" => hex(rng, 64),
         "path_like" => format!(
             "{}/{}/{}.{}",

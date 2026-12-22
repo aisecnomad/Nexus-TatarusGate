@@ -283,7 +283,34 @@ class TestWorkflowWiring(unittest.TestCase):
         self.assertIn('test "$(git rev-parse HEAD)" = "$EXPECTED"', self.code)
         self.assertIn("--reference-commit", self.code)
         self.assertEqual(self.code.count("llvm-cov --workspace --locked --json"), 2)
-        self.assertIn("coverage-full.json\n            coverage-reference.json", self.code)
+        self.assertIn("path: coverage-full.json", self.code)
+        self.assertIn("steps.plan.outputs.reference_commit != ''", self.code)
+        self.assertIn("path: coverage-reference.json", self.code)
+
+    def test_refuses_symlinked_inputs_and_summary(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            real = root / "real.json"
+            real.write_text(json.dumps(export(80.0, 80, 100)), encoding="utf-8")
+            link = root / "link.json"
+            link.symlink_to(real)
+            base = root / "baseline.json"
+            base.write_text(json.dumps(baseline(80.0)), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(RATCHET), "--current", str(link), "--baseline", str(base)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 2)
+            target = root / "summary-real.md"
+            target.write_text("", encoding="utf-8")
+            slink = root / "summary-link.md"
+            slink.symlink_to(target)
+            proc2 = subprocess.run(
+                [sys.executable, str(RATCHET), "--current", str(real),
+                 "--baseline", str(base), "--summary", str(slink)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc2.returncode, 2)
 
     def test_workflow_file_stays_named_coverage(self):
         self.assertIn("name: Coverage", self.code)

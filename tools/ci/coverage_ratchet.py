@@ -22,10 +22,12 @@ import datetime
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
 SCHEMA = "tatarus.coverage-baseline/v1"
+MAX_JSON_BYTES = 256 * 1024 * 1024
 
 
 class InputError(Exception):
@@ -45,11 +47,25 @@ def read_object(path: Path) -> dict:
         raise InputError(f"non-standard JSON constant in {path}: {token!r}")
 
     try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+        fd = os.open(path, flags)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JSON_BYTES:
+                raise InputError(f"expected a bounded regular file in {path}")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read(MAX_JSON_BYTES + 1)
+            if len(raw) > MAX_JSON_BYTES:
+                raise InputError(f"file exceeds size bound in {path}")
+        finally:
+            os.close(fd)
         value = json.loads(
-            path.read_text(encoding="utf-8"),
+            raw.decode("utf-8"),
             object_pairs_hook=unique,
             parse_constant=reject_constant,
         )
+    except InputError:
+        raise
     except (OSError, ValueError, RecursionError) as exc:
         raise InputError(f"cannot read {path}: {exc}") from exc
     if not isinstance(value, dict):
@@ -224,8 +240,27 @@ def main(argv: list[str] | None = None) -> int:
         ]
     report = "\n".join(lines) + "\n"
     if args.summary is not None:
-        with args.summary.open("a", encoding="utf-8") as fh:
-            fh.write(report)
+        try:
+            fd = os.open(
+                args.summary,
+                os.O_WRONLY
+                | os.O_APPEND
+                | os.O_CREAT
+                | os.O_NOFOLLOW
+                | os.O_NONBLOCK
+                | os.O_NOCTTY,
+                0o600,
+            )
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise InputError(f"summary path is not a regular file: {args.summary}")
+                with os.fdopen(fd, "a", encoding="utf-8", closefd=False) as fh:
+                    fh.write(report)
+            finally:
+                os.close(fd)
+        except (InputError, OSError) as exc:
+            print(f"coverage ratchet input error: {exc}", file=sys.stderr)
+            return 2
     sys.stdout.write(report)
     if not passed:
         print(

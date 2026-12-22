@@ -66,7 +66,7 @@ pub fn check(
         .saturating_add(1)
         .max(MIN_RETAINED_WINDOW_TIMESTAMPS);
     let recent = counters.record_and_count_window(now, profile.frequency_window_ms, window_cap);
-    let repetitions = counters.record_tool(&record.tool_name);
+    let repetitions = counters.record_tool(record.backend.as_ref(), &record.tool_name);
 
     // 1. Step budget: has the tree exceeded its lifetime call count?
     //    Checked before inserting into `call_signatures` so retries with random
@@ -162,9 +162,48 @@ mod tests {
     fn record() -> CallRecord {
         CallRecord {
             tree_id: identity(),
+            backend: None,
             tool_name: ToolName::parse("read_file").unwrap(),
             call_signature: Sha256Digest::from_bytes([1; 32]),
         }
+    }
+
+    #[test]
+    fn same_tool_name_across_backends_does_not_collide() {
+        let profile = Profile {
+            max_consecutive_same_tool: 2,
+            max_identical_calls: 10,
+            max_calls_per_window: 10,
+            max_calls_per_tree: 10,
+            ..DEFAULT_PROFILE
+        };
+        let clock = ManualClock::new(UnixMillis(1_000));
+        let mut counters = TreeCounters::new();
+        let alpha = CallRecord {
+            tree_id: identity(),
+            backend: Some(tatarus_core::BackendName::parse("alpha").unwrap()),
+            tool_name: ToolName::parse("status").unwrap(),
+            call_signature: Sha256Digest::from_bytes([1; 32]),
+        };
+        let beta = CallRecord {
+            tree_id: identity(),
+            backend: Some(tatarus_core::BackendName::parse("beta").unwrap()),
+            tool_name: ToolName::parse("status").unwrap(),
+            call_signature: Sha256Digest::from_bytes([2; 32]),
+        };
+        assert!(matches!(
+            check(&profile, &mut counters, &alpha, &clock),
+            Verdict::Pass
+        ));
+        assert!(matches!(
+            check(&profile, &mut counters, &alpha, &clock),
+            Verdict::Pass
+        ));
+        // Switching to beta's identically named tool resets the consecutive counter.
+        assert!(matches!(
+            check(&profile, &mut counters, &beta, &clock),
+            Verdict::Pass
+        ));
     }
 
     #[test]
@@ -274,6 +313,7 @@ mod tests {
         for i in 0..250_u8 {
             let r = CallRecord {
                 tree_id: identity(),
+                backend: None,
                 tool_name: ToolName::parse("read_file").unwrap(),
                 call_signature: Sha256Digest::from_bytes([i; 32]),
             };
@@ -326,6 +366,7 @@ mod property_tests {
             let mut counters = TreeCounters::new();
             let r = CallRecord {
                 tree_id: identity(),
+                backend: None,
                 tool_name: ToolName::parse("tool_a").unwrap(),
                 call_signature: Sha256Digest::from_bytes([1; 32]),
             };
