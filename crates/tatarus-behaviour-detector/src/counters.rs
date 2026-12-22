@@ -2,15 +2,18 @@
 
 use std::collections::BTreeMap;
 
-use tatarus_core::{Sha256Digest, SpiffeId, ToolName, UnixMillis};
+use tatarus_core::{BackendName, Sha256Digest, SpiffeId, ToolName, UnixMillis};
 
 /// One call presented to the detector.
 pub struct CallRecord {
     /// The tree (agent session) making the call.
     pub tree_id: SpiffeId,
+    /// The backend owning the tool, when known. Prevents same-named tools on
+    /// distinct backends from colliding in consecutive-repetition counters.
+    pub backend: Option<BackendName>,
     /// The tool being called.
     pub tool_name: ToolName,
-    /// A digest of (tool_name, canonical_arguments), used for loop detection.
+    /// A digest of (backend, tool_name, canonical_arguments), used for loop detection.
     /// Two calls with the same signature are the same operation repeated.
     pub call_signature: Sha256Digest,
 }
@@ -26,6 +29,8 @@ pub struct TreeCounters {
     /// Timestamps of recent calls, used for the sliding frequency window.
     /// Kept sorted; entries older than the window are drained on each check.
     pub recent_timestamps: Vec<UnixMillis>,
+    /// The backend owning `last_tool`, when provided by the caller.
+    pub last_backend: Option<BackendName>,
     /// The name of the last tool called, and how many consecutive times.
     pub last_tool: Option<(ToolName, u64)>,
     /// How many times each (tool, arguments) signature has been seen.
@@ -42,6 +47,7 @@ impl TreeCounters {
         Self {
             total_calls: 0,
             recent_timestamps: Vec::new(),
+            last_backend: None,
             last_tool: None,
             call_signatures: BTreeMap::new(),
             in_flight: 0,
@@ -91,13 +97,14 @@ impl TreeCounters {
     }
 
     /// Records a tool call and returns the consecutive-repetition count.
-    pub(crate) fn record_tool(&mut self, tool: &ToolName) -> u64 {
+    pub(crate) fn record_tool(&mut self, backend: Option<&BackendName>, tool: &ToolName) -> u64 {
         match &mut self.last_tool {
-            Some((last, count)) if last == tool => {
+            Some((last, count)) if self.last_backend.as_ref() == backend && last == tool => {
                 *count = count.saturating_add(1);
                 *count
             }
             other => {
+                self.last_backend = backend.cloned();
                 *other = Some((tool.clone(), 1));
                 1
             }
@@ -178,11 +185,16 @@ mod tests {
     #[test]
     fn tool_repetition_resets_on_different_tool() {
         let mut c = TreeCounters::new();
-        assert_eq!(c.record_tool(&tool("read")), 1);
-        assert_eq!(c.record_tool(&tool("read")), 2);
-        assert_eq!(c.record_tool(&tool("read")), 3);
-        assert_eq!(c.record_tool(&tool("write")), 1);
-        assert_eq!(c.record_tool(&tool("read")), 1);
+        assert_eq!(c.record_tool(None, &tool("read")), 1);
+        assert_eq!(c.record_tool(None, &tool("read")), 2);
+        assert_eq!(c.record_tool(None, &tool("read")), 3);
+        assert_eq!(c.record_tool(None, &tool("write")), 1);
+        assert_eq!(c.record_tool(None, &tool("read")), 1);
+        let alpha = BackendName::parse("alpha").unwrap();
+        let beta = BackendName::parse("beta").unwrap();
+        assert_eq!(c.record_tool(Some(&alpha), &tool("read")), 1);
+        assert_eq!(c.record_tool(Some(&alpha), &tool("read")), 2);
+        assert_eq!(c.record_tool(Some(&beta), &tool("read")), 1);
     }
 
     #[test]

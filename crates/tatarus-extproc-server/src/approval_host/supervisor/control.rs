@@ -24,14 +24,49 @@ const LIMITS: Limits = Limits {
 pub(super) struct Control(UnixStream);
 
 pub(super) fn private_directory(dir: &Path, owner: u32) -> Result<(u64, u64)> {
+    use std::path::{Component, PathBuf};
+
     // Remove trailing separators before lstat so a symlink with a trailing
-    // slash cannot be mistaken for the private directory it points to.
-    let path = dir.components().collect::<std::path::PathBuf>();
-    let meta = fs::symlink_metadata(path)?;
+    // slash cannot be mistaken for the private directory it points to, and
+    // refuse parent-traversal segments.
+    let mut path = PathBuf::new();
+    for component in dir.components() {
+        ensure!(
+            !matches!(component, Component::ParentDir),
+            "approval directory must not contain '..'"
+        );
+        path.push(component);
+    }
+    let meta = fs::symlink_metadata(&path)?;
     ensure!(
         meta.is_dir() && meta.mode() & 0o7777 == 0o700 && meta.uid() == owner,
         "approval directory must belong to the process user and have mode 0700"
     );
+    let mut ancestor = path.parent();
+    while let Some(current) = ancestor {
+        if current.as_os_str().is_empty() {
+            break;
+        }
+        let ameta = fs::symlink_metadata(current)?;
+        ensure!(
+            ameta.is_dir(),
+            "approval directory ancestor is not a directory"
+        );
+        let auid = ameta.uid();
+        ensure!(
+            auid == 0 || auid == owner,
+            "approval directory ancestor has untrusted owner"
+        );
+        let amode = ameta.mode();
+        let sticky = amode & 0o1000 != 0;
+        let other_writable = amode & 0o002 != 0;
+        let group_writable = amode & 0o020 != 0;
+        ensure!(
+            !((other_writable || (group_writable && auid != owner)) && !(sticky && auid == 0)),
+            "approval directory ancestor is writable by other accounts without sticky bit"
+        );
+        ancestor = current.parent();
+    }
     Ok((meta.dev(), meta.ino()))
 }
 
@@ -137,6 +172,17 @@ mod tests {
         assert!(private_directory(&link.join(""), owner).is_err());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
         assert!(private_directory(&dir, owner).is_err());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(private_directory(&dir.join("..").join("approval"), owner).is_err());
+        let parent = temp.path().join("writable-parent");
+        fs::create_dir(&parent).unwrap();
+        let nested = parent.join("approval");
+        fs::create_dir(&nested).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(private_directory(&nested, owner).is_err());
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(private_directory(&nested, owner).is_ok());
     }
 
     #[tokio::test]

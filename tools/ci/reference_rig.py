@@ -24,16 +24,40 @@ def object_members(pairs):
     return result
 
 
+def _reject_constant(token):
+    raise ValueError(f"non-standard JSON constant in measurement report: {token!r}")
+
+
 def read_measurement(path, expected_digest):
-    require(path.is_file() and not path.is_symlink(), "expected a regular measurement file")
-    with path.open("rb") as report:
-        data = report.read(MAX_REPORT_BYTES + 1)
+    import os
+    import stat
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        raise ValueError("expected a regular measurement file") from error
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode), "expected a regular measurement file")
+        require(info.st_size <= MAX_REPORT_BYTES, "measurement report exceeds 32 MiB")
+        with os.fdopen(fd, "rb", closefd=False) as report:
+            data = report.read(MAX_REPORT_BYTES + 1)
+    finally:
+        os.close(fd)
     if len(data) > MAX_REPORT_BYTES:
         raise ValueError("measurement report exceeds 32 MiB")
     digest = hashlib.sha256(data).hexdigest()
     if expected_digest is not None:
         require(digest == expected_digest, "measurement digest mismatch")
-    return json.loads(data.decode("utf-8"), object_pairs_hook=object_members), digest
+    return (
+        json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=object_members,
+            parse_constant=_reject_constant,
+        ),
+        digest,
+    )
 
 
 def load_report(path, expected_sha256=None):

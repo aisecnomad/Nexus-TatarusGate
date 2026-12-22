@@ -743,6 +743,9 @@ impl RoutePorts {
         else {
             return Err(Reason::PolicyError);
         };
+        if !Arc::ptr_eq(&self.trust, &self.shared.trust()) {
+            return Err(Reason::StaleBundle);
+        }
         let Ok(revocation_seq) = self.shared.with_replica(|replica| replica.head().sequence) else {
             return Err(Reason::DependencyUnavailable);
         };
@@ -958,6 +961,7 @@ impl RoutePorts {
                 answer: EngineAnswer::Allow(allowed),
             }),
             Err(reason) => {
+                self.slot.discard(&operation);
                 match self.shared.with_engine(|engine| {
                     engine.close_operation(&operation, tatarus_core::Outcome::NotSent, None)
                 }) {
@@ -969,7 +973,12 @@ impl RoutePorts {
                         tracing::error!(%operation, "post-allow NotSent close failed");
                     }
                 }
-                Err(Refusal::new(reason, Stage::Authorize).with_trace(call.trace_id.clone()))
+                let mut refusal =
+                    Refusal::new(reason, Stage::Authorize).with_trace(call.trace_id.clone());
+                if reason == Reason::DependencyUnavailable {
+                    refusal = refusal.with_retry_after_secs(1);
+                }
+                Err(refusal)
             }
         }
     }

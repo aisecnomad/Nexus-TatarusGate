@@ -33,7 +33,9 @@ def normalize_chart(package, output):
     """Retain Helm's packaged content and remove wall-clock timestamps."""
     with tarfile.open(package, "r:gz") as src, output.open("xb") as raw:
         members = sorted(src.getmembers(), key=lambda member: member.name)
+        require(len(members) <= 256, "Helm chart contains too many members")
         names = set()
+        total_bytes = 0
         with gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as stream:
             with tarfile.open(fileobj=stream, mode="w|", format=tarfile.USTAR_FORMAT) as dst:
                 for member in members:
@@ -42,6 +44,8 @@ def normalize_chart(package, output):
                     require(member.isfile() and name not in names and path.as_posix() == name
                             and name.startswith("tatarusgate/") and ".." not in path.parts
                             and 0 <= member.size <= 2 << 20, "unexpected Helm member")
+                    total_bytes += member.size
+                    require(total_bytes <= 16 << 20, "Helm chart exceeds total size limit")
                     names.add(name)
                     dst.addfile(bundle.header(name, member.size, 0o644), src.extractfile(member))
         require({"tatarusgate/Chart.yaml", "tatarusgate/values.yaml",
