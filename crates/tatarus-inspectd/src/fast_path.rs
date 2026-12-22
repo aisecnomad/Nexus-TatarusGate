@@ -662,13 +662,7 @@ fn interpret_upstream_reply(
     }
     let mut by_index = BTreeMap::new();
     for mut v in envelope.verdicts {
-        // An explicit verdict can add restriction to the configured score
-        // bands, but cannot override them with a weaker action.
-        if pin.is_blocking(v.score_bps) {
-            v.verdict = ContentClassifierVerdict::MaliciousBlock;
-        } else if pin.is_uncertain(v.score_bps) {
-            v.verdict = more_restrictive(v.verdict, ContentClassifierVerdict::SuspiciousRaiseTaint);
-        }
+        v.verdict = v.verdict.restrict_by_score(pin, v.score_bps);
         if v.score_bps > MAX_SCORE_BPS
             || !expected_indices.contains(&v.index)
             || by_index.insert(v.index, v).is_some()

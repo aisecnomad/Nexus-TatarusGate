@@ -10,7 +10,8 @@
 //!    not in the classifier's own [`WindowCache`] are sent to it, with the
 //!    [`DetectorPin`], under a short deadline (100 ms by default, the
 //!    specification's fast-path budget). Its answer must echo the pin and name
-//!    a verdict for exactly the windows sent. Each verdict goes through
+//!    a verdict for exactly the windows sent. Each verdict is restricted
+//!    by the pin's score thresholds before it goes through
 //!    [`apply_content_classifier_verdict`] and is combined with
 //!    [`InspectionAction::restrict`] and [`TaintFlags::join`], so the result is
 //!    never less restrictive than the deterministic one: a remote "clean" never
@@ -551,7 +552,7 @@ fn cached_verdict(
     score_bps: u16,
     span: (usize, usize),
 ) -> CachedWindowVerdict {
-    let effect = apply_content_classifier_verdict(verdict);
+    let effect = apply_content_classifier_verdict(verdict.restrict_by_score(pin, score_bps));
     let findings = if effect.action == InspectionAction::Pass {
         Vec::new()
     } else {
