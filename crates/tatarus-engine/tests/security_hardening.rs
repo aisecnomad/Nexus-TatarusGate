@@ -142,6 +142,7 @@ fn make_request<'a>(
         scope: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
         tree_taint: TaintView::Known(TaintFlags::CLEAN),
         registry,
+        route: None,
         task_grant: Some(grant),
         request_payload: raw_arguments,
         mode: EnforcementMode::Gateway,

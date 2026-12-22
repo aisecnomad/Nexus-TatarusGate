@@ -14,13 +14,15 @@ use support::{authority, build_policy_store, make_request, refund_schema, single
 use tatarus_behaviour_detector::{AnomalyKind, CallRecord, DEFAULT_PROFILE, Profile, ProfileError};
 use tatarus_core::{
     ActionClass, Clock, Effect, GrantBound, GrantClause, GrantSelector, ManualClock, OperationId,
-    Outcome, Reason, Sha256Digest, Stage, Subject, ToolName, TraceId, TrustDomain, Txn, UnixMillis,
+    Outcome, Reason, RouteId, Sha256Digest, Stage, Subject, ToolName, TraceId, TrustDomain, Txn,
+    UnixMillis,
 };
 use tatarus_engine::{
     BehaviourMonitor, BehaviourMonitorError, BudgetKey, BudgetLedger, BudgetPolicy, DecisionEngine,
     EngineAllowed, EngineDecision, EvaluationOutput, MAX_TRACKED_TREES, NoOpAdvisor,
     RecordedOutcome, tree_identity,
 };
+use tatarus_registry::RouteBehaviour;
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 const UNITS: u64 = 100;
@@ -771,4 +773,139 @@ fn grant_denial_keeps_attempt_history_and_releases_the_slot_and_budget() {
     assert_eq!(engine.behaviour().counters(&tree).unwrap().in_flight, 1);
     assert!(engine.close_operation(accepted.operation(), Outcome::NotSent, None));
     assert_eq!(engine.budgets().total_used(&key()), 0);
+}
+
+/// A call that arrived on a route of the signed Registry. `batched` calls the
+/// route's eligible read; otherwise the call is an ordinary refund.
+fn routed_call(
+    engine: &mut DecisionEngine,
+    tree: &Txn,
+    route: &RouteId,
+    behaviour: RouteBehaviour,
+    batched: bool,
+    op_n: u64,
+) -> EvaluationOutput {
+    let schema = refund_schema();
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let mut req = make_request(
+        &schema,
+        &trace,
+        tree,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 7.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    req.estimated_budget_units = UNITS;
+    req.operation_id = op(op_n);
+    let (grant, registry) = authority::routed(tree, "usr_0000000000000001", T0, behaviour, batched);
+    req.registry = registry;
+    req.task_grant = Some(grant);
+    req.route = Some(route);
+    if batched {
+        let classes = single_class(ActionClass::InternalRecord);
+        req.tool.classes = classes.clone();
+        req.tool.effect = Effect::ReadOnly;
+        req.target.classes = classes;
+        req.target.effect = Effect::ReadOnly;
+    }
+    engine.evaluate_call(&req, &mut NoOpAdvisor, T0)
+}
+
+/// How many identical calls pass before the loop detector stops the next one.
+fn identical_calls_allowed(
+    engine: &mut DecisionEngine,
+    tree: &Txn,
+    behaviour: RouteBehaviour,
+    batched: bool,
+) -> u64 {
+    for n in 1..=20 {
+        let out = routed_call(engine, tree, &authority::route_id(), behaviour, batched, n);
+        if let EngineDecision::Allow(allowed) = out.decision {
+            assert!(engine.close_operation(allowed.operation(), Outcome::Committed, Some(10)));
+            continue;
+        }
+        denied_for(out, AnomalyKind::LoopDetected, Reason::PolicyDenied);
+        return n.saturating_sub(1);
+    }
+    panic!("twenty identical calls passed");
+}
+
+fn default_engine() -> DecisionEngine {
+    let schema = refund_schema();
+    DecisionEngine::new(
+        build_policy_store(&schema),
+        BudgetLedger::new(BudgetPolicy {
+            unit_cap: u64::MAX,
+            txn_call_cap: 10_000,
+            window_secs: 60,
+        }),
+    )
+}
+
+#[test]
+fn a_signed_route_raises_a_limit_only_for_an_opted_in_read() {
+    let looser = RouteBehaviour {
+        max_consecutive_same_tool: Some(20),
+        max_identical_calls: Some(8),
+        ..RouteBehaviour::default()
+    };
+    let mut engine = default_engine();
+    assert_eq!(
+        identical_calls_allowed(&mut engine, &txn(40), looser, true),
+        8
+    );
+    // The same numbers leave a write on the default profile: three.
+    assert_eq!(
+        identical_calls_allowed(&mut engine, &txn(41), looser, false),
+        3
+    );
+}
+
+#[test]
+fn a_signed_route_lowers_a_limit_for_any_call() {
+    let stricter = RouteBehaviour {
+        max_identical_calls: Some(1),
+        ..RouteBehaviour::default()
+    };
+    let mut engine = default_engine();
+    assert_eq!(
+        identical_calls_allowed(&mut engine, &txn(42), stricter, false),
+        1
+    );
+    assert_eq!(
+        identical_calls_allowed(&mut engine, &txn(43), stricter, true),
+        1
+    );
+    // A profile the operator gave the Engine stays the ceiling.
+    let mut custom = engine_with(Profile {
+        max_identical_calls: 2,
+        ..OPEN
+    });
+    let looser = RouteBehaviour {
+        max_identical_calls: Some(9),
+        ..RouteBehaviour::default()
+    };
+    assert_eq!(
+        identical_calls_allowed(&mut custom, &txn(44), looser, true),
+        2
+    );
+}
+
+#[test]
+fn a_route_the_signed_registry_does_not_hold_is_refused() {
+    let mut engine = default_engine();
+    let unknown = RouteId::parse("another-route").unwrap();
+    let behaviour = RouteBehaviour {
+        max_identical_calls: Some(9),
+        ..RouteBehaviour::default()
+    };
+    let out = routed_call(&mut engine, &txn(45), &unknown, behaviour, false, 1);
+    let EngineDecision::Deny { refusal, .. } = out.decision else {
+        panic!("expected a refusal");
+    };
+    assert_eq!(refusal.reason, Reason::PolicyError);
+    assert!(engine.behaviour().counters(&txn(45)).is_none());
 }

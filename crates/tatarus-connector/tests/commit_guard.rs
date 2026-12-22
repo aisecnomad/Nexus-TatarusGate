@@ -144,6 +144,7 @@ fn mint_signed_envelope_header(
         scope: BTreeSet::from([ScopeName::parse("records:write").unwrap()]),
         tree_taint: TaintView::Known(TaintFlags::CLEAN),
         registry: Arc::new(registry),
+        route: None,
         request_payload: body.as_bytes(),
         task_grant: Some(grant),
         mode: EnforcementMode::Gateway,

@@ -38,6 +38,8 @@ pub struct TreeCounters {
     pub call_signatures: BTreeMap<Sha256Digest, u64>,
     /// How many calls are currently in flight (started but not completed).
     pub in_flight: u32,
+    /// Window timestamps to keep whatever the profile of one check allows.
+    retain_window: usize,
 }
 
 impl TreeCounters {
@@ -51,7 +53,26 @@ impl TreeCounters {
             last_tool: None,
             call_signatures: BTreeMap::new(),
             in_flight: 0,
+            retain_window: 0,
         }
+    }
+
+    /// A fresh counter set for a tree whose calls may be checked against
+    /// different profiles. `largest_window_limit` is the highest
+    /// `max_calls_per_window` among them: a check under a lower one then keeps
+    /// the history that a higher one counts.
+    #[must_use]
+    pub fn retaining(largest_window_limit: u64) -> Self {
+        Self {
+            retain_window: usize::try_from(largest_window_limit)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1),
+            ..Self::new()
+        }
+    }
+
+    pub(crate) const fn retain_window(&self) -> usize {
+        self.retain_window
     }
 
     /// Records a call timestamp in tests.

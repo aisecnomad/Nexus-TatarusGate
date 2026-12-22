@@ -943,6 +943,7 @@ impl RoutePorts {
                 now,
             ),
             registry: self.trust.registry.clone(),
+            route: Some(&prepared.resolved.route.id),
             request_payload: prepared.forward.body(),
             task_grant: self.shared.authority.grant(
                 &verified.claims,

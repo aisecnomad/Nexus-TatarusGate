@@ -9,8 +9,10 @@ use tatarus_core::{ActionClass, AutonomyLevel, Effect, TrustTier};
 use tatarus_crypto::{b64url_encode, sha256};
 use tatarus_registry::pin::{Pin, PinError, pin_instructions, pin_tool_definition};
 use tatarus_registry::{
-    CredentialId, CredentialIdError, CumulativeLimit, EntryKind, Grant, Helper, RotaEntry,
-    RotaSchedule, Shift, StateIsolation, TextField, ValidationError, validate,
+    CredentialId, CredentialIdError, CumulativeLimit, EntryKind, Grant, Helper,
+    ROUTE_MAX_CALLS_PER_WINDOW, ROUTE_MAX_CONCURRENT_CALLS, ROUTE_MAX_CONSECUTIVE_SAME_TOOL,
+    ROUTE_MAX_IDENTICAL_CALLS, RotaEntry, RotaSchedule, RouteBehaviour, RouteEntry, Shift,
+    StateIsolation, TextField, ValidationError, validate,
 };
 
 use crate::common::{
@@ -993,6 +995,86 @@ fn a_route_to_a_backend_in_another_namespace_is_refused() {
             backend: s("ledger")
         }
     );
+}
+
+#[test]
+fn a_route_moves_behaviour_thresholds_only_within_their_bounds() {
+    let lowest = RouteBehaviour {
+        max_calls_per_window: Some(1),
+        max_consecutive_same_tool: Some(1),
+        max_identical_calls: Some(1),
+        max_concurrent_calls: Some(1),
+    };
+    let highest = RouteBehaviour {
+        max_calls_per_window: Some(ROUTE_MAX_CALLS_PER_WINDOW),
+        max_consecutive_same_tool: Some(ROUTE_MAX_CONSECUTIVE_SAME_TOOL),
+        max_identical_calls: Some(ROUTE_MAX_IDENTICAL_CALLS),
+        max_concurrent_calls: Some(ROUTE_MAX_CONCURRENT_CALLS),
+    };
+    for behaviour in [lowest, highest] {
+        assert!(accepted(|f| {
+            f.routes[0] = f.routes[0].clone().with_behaviour(behaviour);
+        }));
+    }
+    let none = RouteBehaviour::default();
+    for (behaviour, member) in [
+        (none, "behaviour"),
+        (
+            RouteBehaviour {
+                max_calls_per_window: Some(ROUTE_MAX_CALLS_PER_WINDOW + 1),
+                ..none
+            },
+            "max_calls_per_window",
+        ),
+        (
+            RouteBehaviour {
+                max_consecutive_same_tool: Some(ROUTE_MAX_CONSECUTIVE_SAME_TOOL + 1),
+                ..none
+            },
+            "max_consecutive_same_tool",
+        ),
+        (
+            RouteBehaviour {
+                max_identical_calls: Some(ROUTE_MAX_IDENTICAL_CALLS + 1),
+                ..none
+            },
+            "max_identical_calls",
+        ),
+        (
+            RouteBehaviour {
+                max_concurrent_calls: Some(ROUTE_MAX_CONCURRENT_CALLS + 1),
+                ..none
+            },
+            "max_concurrent_calls",
+        ),
+        (
+            RouteBehaviour {
+                max_concurrent_calls: Some(0),
+                ..none
+            },
+            "max_concurrent_calls",
+        ),
+    ] {
+        assert_eq!(
+            refused(|f| f.routes[0] = f.routes[0].clone().with_behaviour(behaviour)),
+            ValidationError::InvalidRouteBehaviour {
+                route: s("ledger-route"),
+                member
+            }
+        );
+    }
+}
+
+#[test]
+fn a_route_without_behaviour_thresholds_is_written_as_before() {
+    let route = valid_file().routes.remove(0);
+    let written = to_canonical_string(&to_value(&route).unwrap());
+    assert!(!written.contains("behaviour"));
+    // The call budget of a delegation tree is not a route setting.
+    let unknown = written.replacen('{', r#"{"behaviour":{"max_calls_per_tree":1000},"#, 1);
+    let unknown =
+        tatarus_canon::parse(unknown.as_bytes(), &tatarus_canon::Limits::DEFAULT).unwrap();
+    assert!(from_value::<RouteEntry>(&unknown).is_err());
 }
 
 // ---- Approvers, groups and rotas --------------------------------------------------------

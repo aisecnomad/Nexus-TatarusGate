@@ -26,6 +26,10 @@ until the first stable release.
   against the route's rate for calls and have an allowance of their own: as
   many again and never fewer than six, with one caller held to half the rate,
   at least three and at most 120 a minute (ADR 0033).
+- A Registry route may sign `behaviour` thresholds. It raises one only for a
+  call to a tool that opted into `batched_reads` and lowers one for any call,
+  within fixed ceilings. Upgrade every service that loads the Registry before
+  signing the member; an older one refuses the file (ADR 0034).
 - `examples/mcp-client`, the official MCP Python client with hash-pinned
   dependencies, and a stock Envoy workflow step that runs it in both protocol
   eras.

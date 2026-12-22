@@ -12,14 +12,14 @@ use std::time::Instant;
 
 use crate::grant::{self, GrantCounter, GrantDebit, RecordCheck};
 use tatarus_approval::VerifiedTaskGrant as VerifiedAuthority;
-use tatarus_registry::{Registry, ToolEntry};
+use tatarus_registry::{Registry, RouteBehaviour, ToolEntry};
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use tatarus_behaviour_detector::{Anomaly, CallRecord, Profile, Verdict};
 use tatarus_core::{
     ActionClasses, DataZone, Effect, EnforcementMode, KeyCustody, ManualClock, Namespace,
-    OperationId, Outcome, Reason, Refusal, ScopeName, Sha256Digest, Stage, Subject, TaintView,
-    TicketId, TraceId, Txn, UnixMillis,
+    OperationId, Outcome, Reason, Refusal, RouteId, ScopeName, Sha256Digest, Stage, Subject,
+    TaintView, TicketId, TraceId, Txn, UnixMillis,
 };
 use tatarus_crypto::HmacKey;
 use tatarus_inspection::{ArgZoneIndex, ValueKind};
@@ -314,6 +314,10 @@ pub struct EngineCallRequest<'a> {
     pub tree_taint: TaintView,
     /// Registry snapshot captured for this request, after signature and version checks.
     pub registry: Arc<Registry>,
+    /// The route the call arrived on. The Engine reads the route's signed
+    /// behaviour thresholds from `registry`. `None` for an enforcement point
+    /// that has no route; a route the snapshot does not hold is refused.
+    pub route: Option<&'a RouteId>,
     /// The final transport message. It must carry exactly the validated arguments.
     pub request_payload: &'a [u8],
     /// Authority independently verified by the workflow or owner verifier.
@@ -759,6 +763,7 @@ struct ValidatedCall {
     binding: DispatchBinding,
     requires_record: bool,
     batched_read: bool,
+    route_behaviour: Option<RouteBehaviour>,
     charges: Vec<GrantDebit>,
 }
 
@@ -1204,6 +1209,15 @@ impl DecisionEngine {
             .ok_or(Reason::PolicyError)?;
         let binding = dispatch_binding(req, &canonical, registered, &self.policy_store)
             .ok_or(Reason::PolicyError)?;
+        let route_behaviour = match req.route {
+            None => None,
+            Some(id) => req
+                .registry
+                .route(id)
+                .filter(|route| route.backend == req.tool.backend)
+                .ok_or(Reason::PolicyError)?
+                .behaviour(),
+        };
 
         // One live reservation per `(tenant_id, OperationId)` (CCA-044), and no
         // re-evaluation of an operation already finalized for this tenant (`H7`).
@@ -1249,6 +1263,7 @@ impl DecisionEngine {
             && !target.classes.is_high_impact();
         Ok(ValidatedCall {
             batched_read,
+            route_behaviour,
             canonical,
             input,
             target,
@@ -1386,19 +1401,19 @@ impl DecisionEngine {
             ),
         };
         let clock = ManualClock::new(now);
+        let profile = self
+            .behaviour
+            .profile_for(call.batched_read, call.route_behaviour);
         if let Verdict::Deny(anomaly) = self.behaviour.check_with_open_calls_for_tenant(
             req.tenant_id,
             req.txn,
             &call_record,
             &clock,
             open,
-            call.batched_read,
+            &profile,
         ) {
             let mut refusal = req.refusal(anomaly_reason(anomaly.kind), Stage::Authorize);
-            if let Some(secs) = anomaly_retry_after_secs(
-                self.behaviour.active_profile(call.batched_read),
-                anomaly.kind,
-            ) {
+            if let Some(secs) = anomaly_retry_after_secs(&profile, anomaly.kind) {
                 refusal = refusal.with_retry_after_secs(secs);
             }
             facts.anomaly = Some(anomaly);

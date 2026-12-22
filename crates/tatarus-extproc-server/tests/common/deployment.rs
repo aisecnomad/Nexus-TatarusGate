@@ -39,8 +39,8 @@ use tatarus_policy::{
 use tatarus_registry::pin::pin_tool_definition;
 use tatarus_registry::{
     AgentEntry, BackendEntry, CommitAuthorization, EdgeEntry, Grant, ImageRepository, Registry,
-    RegistryFile, ReviewPolicy, RouteEntry, SourceLabels, StateIsolation, ToolEntry, UndoEvidence,
-    sign_registry,
+    RegistryFile, ReviewPolicy, RouteBehaviour, RouteEntry, SourceLabels, StateIsolation,
+    ToolEntry, UndoEvidence, sign_registry,
 };
 use tatarus_revocation_state::revocation::{Authority, Replica};
 use tatarus_revocation_state::signing_key_from_seed;
@@ -501,6 +501,8 @@ pub struct World {
     /// it, and its thumbprint.
     pub agent_certificate: String,
     pub annotation: bool,
+    /// The behaviour thresholds the route signs, if any.
+    pub route_behaviour: Option<RouteBehaviour>,
     pub agent_thumbprint: Sha256Digest,
     pub exchange: StubExchange,
     pub connector_address: String,
@@ -642,6 +644,7 @@ impl World {
             ca: Some(ca),
             agent_certificate,
             annotation: false,
+            route_behaviour: None,
             agent_thumbprint,
             exchange: StubExchange {
                 down: false,
@@ -780,6 +783,9 @@ impl World {
         }))
         .unwrap();
         route.rate_per_minute = rate;
+        if let Some(behaviour) = self.route_behaviour {
+            route = route.with_behaviour(behaviour);
+        }
         let mut file = RegistryFile::new(self.registry_version, domain(), self.now)
             .with_backend(backend)
             .with_agent(agent_entry)

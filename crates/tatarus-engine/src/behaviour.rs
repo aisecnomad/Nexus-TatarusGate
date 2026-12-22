@@ -18,8 +18,8 @@
 //!
 //! Eviction can also forget recent history under load. The Engine restores
 //! the count of open operations before enforcing concurrency. The 200-call tree cap
-//! is also enforced durably by the [`crate::BudgetLedger`], so an evicted tree
-//! cannot buy a fresh step budget by going quiet.
+//! is also enforced by the [`crate::BudgetLedger`], so an evicted tree cannot buy
+//! a fresh step budget by going quiet.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -32,6 +32,7 @@ use tatarus_core::{
     BackendName, Clock, Reason, Sha256Digest, SpiffeId, SpiffeIdError, ToolName, TrustDomain, Txn,
     UnixMillis,
 };
+use tatarus_registry::{ROUTE_MAX_CALLS_PER_WINDOW, RouteBehaviour};
 
 /// The most delegation trees a [`BehaviourMonitor`] tracks at once.
 pub const MAX_TRACKED_TREES: usize = 65_536;
@@ -218,7 +219,34 @@ impl BehaviourMonitor {
     /// even when the verdict is a deny: a retry storm cannot reset the detector.
     #[must_use]
     pub fn check(&mut self, tree: &Txn, record: &CallRecord, clock: &dyn Clock) -> Verdict {
-        self.check_with_open_calls_for_tenant("", tree, record, clock, 0, false)
+        let profile = self.profile.clone();
+        self.check_with_open_calls_for_tenant("", tree, record, clock, 0, &profile)
+    }
+
+    /// The thresholds for one call. A route's signed values replace those of
+    /// the Registry's bounded read profile. Everywhere else, a profile the
+    /// operator gave the Engine included, they only lower a threshold.
+    pub(crate) fn profile_for(&self, batched_read: bool, route: Option<RouteBehaviour>) -> Profile {
+        let batch = self.use_registry_profile && batched_read;
+        let base = self.active_profile(batched_read);
+        let Some(route) = route else {
+            return base.clone();
+        };
+        let limit = |signed: Option<u32>, base: u64| match signed.map(u64::from) {
+            Some(signed) if batch => signed,
+            Some(signed) => signed.min(base),
+            None => base,
+        };
+        Profile {
+            max_calls_per_window: limit(route.max_calls_per_window, base.max_calls_per_window),
+            max_consecutive_same_tool: limit(
+                route.max_consecutive_same_tool,
+                base.max_consecutive_same_tool,
+            ),
+            max_identical_calls: limit(route.max_identical_calls, base.max_identical_calls),
+            max_concurrent_calls: limit(route.max_concurrent_calls, base.max_concurrent_calls),
+            ..base.clone()
+        }
     }
 
     /// Keep the Engine's open operations independent of history eviction and
@@ -230,7 +258,7 @@ impl BehaviourMonitor {
         record: &CallRecord,
         clock: &dyn Clock,
         open: u32,
-        batched_read: bool,
+        profile: &Profile,
     ) -> Verdict {
         let now = clock.now();
         self.evict_idle(now);
@@ -243,11 +271,16 @@ impl BehaviourMonitor {
             }
         }
         let seq = self.allocate_seq();
+        // Calls of one tree may be checked against different limits.
+        let largest_window = self
+            .profile
+            .max_calls_per_window
+            .max(u64::from(ROUTE_MAX_CALLS_PER_WINDOW));
         let entry = self
             .trees
             .entry(key.clone())
             .or_insert_with(|| TrackedTree {
-                counters: TreeCounters::new(),
+                counters: TreeCounters::retaining(largest_window),
                 last_seen: now,
                 seq,
             });
@@ -258,13 +291,9 @@ impl BehaviourMonitor {
         entry.last_seen = now;
         self.recency.insert(seq, key);
         entry.counters.in_flight = entry.counters.in_flight.max(open);
-        // Select per call. Reloading the Registry or switching tools must
-        // never reset a tree's history, rate window or in-flight slots.
-        let profile = if self.use_registry_profile && batched_read {
-            &BATCHED_READ_PROFILE
-        } else {
-            &self.profile
-        };
+        // Limits are chosen per call. Reloading the Registry or switching
+        // tools or routes must never reset a tree's history, rate window or
+        // in-flight slots.
         check(profile, &mut entry.counters, record, clock)
     }
 
@@ -524,7 +553,8 @@ mod tests {
         let call = record(&tree);
         let clock = ManualClock::new(UnixMillis(1_000_000));
         let attempt = |m: &mut BehaviourMonitor, batch| {
-            m.check_with_open_calls_for_tenant("", &tree, &call, &clock, 0, batch)
+            let profile = m.profile_for(batch, None);
+            m.check_with_open_calls_for_tenant("", &tree, &call, &clock, 0, &profile)
                 .is_pass()
         };
         let mut default = BehaviourMonitor::default();
@@ -543,6 +573,54 @@ mod tests {
         .unwrap();
         assert!(attempt(&mut custom, true));
         assert!(!attempt(&mut custom, true));
+    }
+
+    #[test]
+    fn a_route_loosens_only_a_batched_read_and_tightens_every_call() {
+        let route = Some(RouteBehaviour {
+            max_calls_per_window: Some(60),
+            max_consecutive_same_tool: Some(40),
+            max_identical_calls: Some(2),
+            max_concurrent_calls: None,
+        });
+        let monitor = BehaviourMonitor::default();
+        assert_eq!(monitor.profile_for(false, None), DEFAULT_PROFILE);
+        assert_eq!(monitor.profile_for(true, None), BATCHED_READ_PROFILE);
+        assert_eq!(
+            monitor.profile_for(true, route),
+            Profile {
+                max_calls_per_window: 60,
+                max_consecutive_same_tool: 40,
+                max_identical_calls: 2,
+                ..BATCHED_READ_PROFILE
+            }
+        );
+        // A call outside the signed read opt-in keeps the lower of the two.
+        assert_eq!(
+            monitor.profile_for(false, route),
+            Profile {
+                max_identical_calls: 2,
+                ..DEFAULT_PROFILE
+            }
+        );
+        // An operator's profile is a ceiling, for a batched read too.
+        let custom = BehaviourMonitor::new(Profile {
+            max_calls_per_window: 80,
+            max_consecutive_same_tool: 2,
+            ..DEFAULT_PROFILE
+        })
+        .unwrap();
+        for batch in [false, true] {
+            assert_eq!(
+                custom.profile_for(batch, route),
+                Profile {
+                    max_calls_per_window: 60,
+                    max_consecutive_same_tool: 2,
+                    max_identical_calls: 2,
+                    ..DEFAULT_PROFILE
+                }
+            );
+        }
     }
 
     #[test]

@@ -59,12 +59,14 @@ pub fn check(
 
     // Prune and bound sliding-window timestamps up front so denied retry storms
     // still advance the frequency window without growing `recent_timestamps`
-    // without bound (capped to `max(max_calls_per_window + 1, 64)`).
+    // without bound (capped to `max(max_calls_per_window + 1, 64)`, or to the
+    // floor the counters were built with when that is higher).
     const MIN_RETAINED_WINDOW_TIMESTAMPS: usize = 64;
     let window_cap = usize::try_from(profile.max_calls_per_window)
         .unwrap_or(usize::MAX)
         .saturating_add(1)
-        .max(MIN_RETAINED_WINDOW_TIMESTAMPS);
+        .max(MIN_RETAINED_WINDOW_TIMESTAMPS)
+        .max(counters.retain_window());
     let recent = counters.record_and_count_window(now, profile.frequency_window_ms, window_cap);
     let repetitions = counters.record_tool(record.backend.as_ref(), &record.tool_name);
 
@@ -296,6 +298,34 @@ mod tests {
         assert!(matches!(denied, Verdict::Deny(_)));
         // The denied call's timestamp is in the window.
         assert_eq!(counters.calls_in_window(UnixMillis(100_000), 10_000), 3);
+    }
+
+    #[test]
+    fn a_stricter_check_keeps_the_history_a_looser_one_counts() {
+        let strict = DEFAULT_PROFILE;
+        let loose = Profile {
+            max_calls_per_window: 100,
+            max_consecutive_same_tool: 1_000,
+            max_identical_calls: 1_000,
+            max_concurrent_calls: 1_000,
+            ..DEFAULT_PROFILE
+        };
+        let clock = ManualClock::new(UnixMillis(100_000));
+        let mut counters = TreeCounters::retaining(loose.max_calls_per_window);
+        let r = record();
+        for _ in 0..100 {
+            assert!(check(&loose, &mut counters, &r, &clock).is_pass());
+        }
+        // A denied call under the lower limit must not shorten the window.
+        assert!(!check(&strict, &mut counters, &r, &clock).is_pass());
+        assert!(matches!(
+            check(&loose, &mut counters, &r, &clock),
+            Verdict::Deny(Anomaly {
+                kind: AnomalyKind::CallFrequencyExceeded,
+                ..
+            })
+        ));
+        assert!(counters.recent_timestamps.len() <= 101);
     }
 
     #[test]

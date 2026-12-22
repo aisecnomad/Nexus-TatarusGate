@@ -180,6 +180,7 @@ fn make_request<'a>(
     let (grant, registry) = authority::fixture(txn, "usr_0000000000000001", &classes, effect);
     EngineCallRequest {
         registry,
+        route: None,
         request_payload: raw_args,
         task_grant: Some(grant),
         tenant_id: "bench-tenant",
