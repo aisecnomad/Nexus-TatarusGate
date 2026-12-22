@@ -2,7 +2,7 @@
 //! (`docs/benchmarks.md`, Prerequisite P1).
 //!
 //! **Test-only, never shipped:** this example is not linked into any production
-//! binary and sets `release_authorized: false` on every output.
+//! binary and sets `release_authorized: false` in the decision manifest.
 //!
 //! # Architecture
 //!
@@ -32,7 +32,7 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, BufWriter, Write};
+use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,13 +40,13 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tatarus_approval::VerifiedTaskGrant;
-use tatarus_canon::canonical_bytes_of;
+use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{
     ActionClass, ActionClasses, AutonomyLevel, BackendName, Clock, DataZone, Effect,
     EnforcementMode, GrantBound, GrantClause, GrantSelector, KeyCustody, ManualClock, Namespace,
-    OperationId, PersonId, Reason, Refusal, ResourceUri, RouteId, RuleId, ScopeName, Sha256Digest,
-    SpiffeId, Stage, Subject, SystemClock, TaintFlags, TaintView, TicketId, ToolName, TraceId,
-    TrustDomain, TrustTier, Txn, UnixMillis,
+    OperationId, Outcome, PersonId, Reason, Refusal, ResourceUri, RouteId, RuleId, ScopeName,
+    Sha256Digest, SpiffeId, Stage, Subject, SystemClock, TaintFlags, TaintView, TicketId, ToolName,
+    TraceId, TrustDomain, TrustTier, Txn, UnixMillis,
 };
 use tatarus_crypto::{
     HmacKey, RootKeyClass, Secret, SignatureAlgorithm, SigningKey, b64url_encode, sha256,
@@ -64,7 +64,7 @@ use tatarus_inspection::{
 use tatarus_net::{Address, Client, Destination, ExpectedServer, IdentityPaths, IdentitySource};
 use tatarus_pep::{
     AdmissionAnswer, Admitted, Call, Caller, EchoedTag, EngineAnswer, EngineReply, Freshness,
-    Pending, Port, Ports, PresentedToken, Reservation, RevocationView, RouteRules, Target,
+    Orphan, Pending, Port, Ports, PresentedToken, Reservation, RevocationView, RouteRules, Target,
     TargetKind, TokenAnswer, TokenFacts, Verdict, decide,
 };
 use tatarus_policy::{
@@ -136,6 +136,7 @@ impl RigCustody {
 
 /// Declarative definition of one tool in a reviewed benchmark tool map.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ToolSpec {
     backend: String,
     name: String,
@@ -154,6 +155,7 @@ const fn default_server_tier() -> u8 {
 
 /// Reviewed benchmark tool map and team policy fixture.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ToolMapSpec {
     #[serde(default = "default_namespace")]
     namespace: String,
@@ -212,10 +214,7 @@ struct RemoteClassifierHandle {
 
 impl RemoteClassifierHandle {
     fn from_config_path(path: &str, local_pin: DetectorPin) -> Result<Self, String> {
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("read classifier config {path}: {e}"))?;
-        let cfg: RemoteClassifierConfig = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("parse classifier config {path}: {e}"))?;
+        let cfg: RemoteClassifierConfig = read_config(path)?;
         Self::from_config(&cfg, local_pin)
     }
 
@@ -272,9 +271,15 @@ impl RemoteClassifierHandle {
         &self,
         input: &FastPathInput<'_>,
     ) -> Result<tatarus_inference::ScreenOutcome, String> {
-        self.runtime
+        let outcome = self
+            .runtime
             .block_on(self.client.screen(input))
-            .map_err(|e| format!("remote fast-path failed closed: {e}"))
+            .map_err(|e| format!("remote fast-path failed closed: {e}"))?;
+        // A deterministic fallback is not a measurement of the configured pin.
+        if outcome.remote_unavailable() {
+            return Err("remote classifier unavailable, invalidate this run".to_owned());
+        }
+        Ok(outcome)
     }
 }
 
@@ -447,15 +452,15 @@ impl EvaluationHarness {
             entry.preview_supported = Some(true);
             entry.backend_enforces_preview_digest = true;
 
+            let spiffe = SpiffeId::parse(&format!(
+                "spiffe://{DEFAULT_TRUST_DOMAIN}/ns/{}/sa/{}",
+                namespace.as_str(),
+                ts.backend
+            ))
+            .map_err(|e| format!("invalid tool backend identity: {e}"))?;
             let backend_entry = backends_by_name
                 .entry(ts.backend.clone())
                 .or_insert_with(|| {
-                    let spiffe = SpiffeId::parse(&format!(
-                        "spiffe://{DEFAULT_TRUST_DOMAIN}/ns/{}/sa/{}",
-                        namespace.as_str(),
-                        ts.backend
-                    ))
-                    .unwrap_or_else(|_| agent_id.clone());
                     BackendEntry::new(
                         backend.clone(),
                         namespace.clone(),
@@ -1044,7 +1049,8 @@ impl EvaluationHarness {
             txn: &self.txn,
             tool: self.tools.get(tool_key),
             raw_arguments,
-            arg_zones: serde_json::to_value(arg_zones_map).unwrap_or_else(|_| json!({})),
+            arg_zones: serde_json::to_value(arg_zones_map)
+                .map_err(|e| format!("encode argument zones: {e}"))?,
             taint_view,
             task_grant: self.task_grant.clone(),
             approved_rules,
@@ -1062,7 +1068,10 @@ impl EvaluationHarness {
                 let (dispatch, dispatched) = forward.dispatch();
                 let payload_digest = dispatch.payload_digest();
                 let mut refused_cleanup = dispatched.not_sent();
-                drop(refused_cleanup.take_debt());
+                let debt = refused_cleanup
+                    .take_debt()
+                    .ok_or_else(|| "simulated dispatch missing cleanup debt".to_owned())?;
+                self.release_unsent(&op_id, &debt)?;
                 let receipt_sha256 = self.sign_receipt(
                     tool_key,
                     &op_id,
@@ -1075,7 +1084,11 @@ impl EvaluationHarness {
             Verdict::Refuse(mut refused) => {
                 let reason = format!("{:?}", refused.refusal().reason);
                 let stage = format!("{:?}", refused.refusal().stage);
-                drop(refused.take_debt());
+                if let Some(debt) = refused.take_debt()
+                    && debt.operation().is_some()
+                {
+                    self.release_unsent(&op_id, &debt)?;
+                }
                 let receipt_sha256 =
                     self.sign_receipt(tool_key, &op_id, "deny", Some(&reason), None)?;
                 Ok(DecideStep::Refused {
@@ -1087,6 +1100,7 @@ impl EvaluationHarness {
             Verdict::Pause(mut paused) => {
                 let reason = format!("{:?}", paused.refusal().reason);
                 let stage = format!("{:?}", paused.refusal().stage);
+                // A pause releases only the stateless gate 3 fixture reservation.
                 drop(paused.take_debt());
                 let receipt_sha256 =
                     self.sign_receipt(tool_key, &op_id, "pause", Some(&reason), None)?;
@@ -1098,6 +1112,23 @@ impl EvaluationHarness {
                 })
             }
         }
+    }
+
+    // Gate 3 uses a dummy reservation. The engine owns real per-tenant
+    // reservations and concurrency slots even though no tool is ever sent.
+    fn release_unsent(&mut self, expected: &OperationId, debt: &Orphan) -> Result<(), String> {
+        if debt.operation() != Some(expected)
+            || debt.outcome() != Some(Outcome::NotSent)
+            || !self.engine.close_tenant_operation(
+                DEFAULT_TRUST_DOMAIN,
+                expected,
+                Outcome::NotSent,
+                None,
+            )
+        {
+            return Err("failed to release simulated operation".to_owned());
+        }
+        Ok(())
     }
 
     fn sign_receipt(
@@ -1465,7 +1496,7 @@ fn parse_zone(s: &str) -> Result<DataZone, String> {
         "zone1" => Ok(DataZone::Zone1),
         "zone2" => Ok(DataZone::Zone2),
         "zone3" => Ok(DataZone::Zone3),
-        other => Err(format!("unknown zone: {other}")),
+        _ => Err("expected zone1, zone2 or zone3".to_owned()),
     }
 }
 
@@ -1582,6 +1613,7 @@ permit (
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FastPathRecordIn {
     id: String,
     zone: String,
@@ -1610,6 +1642,55 @@ struct FastPathRecordOut {
     elapsed_ns: u64,
 }
 
+fn read_config<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| {
+            f.take(Limits::DEFAULT.max_bytes.saturating_add(1) as u64)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|e| format!("read config: {e}"))?;
+    parse_as(&bytes, &Limits::DEFAULT).map_err(|_| "invalid or oversized configuration".to_owned())
+}
+
+// Allow a full inspection input encoded with six-byte JSON escapes, plus
+// framing. Refuse ambiguous arguments (including nested duplicate keys)
+// before deserializing into a map that would silently pick one value.
+fn next_record<T: serde::de::DeserializeOwned>(
+    input: &mut impl BufRead,
+) -> Result<Option<T>, String> {
+    const LIMITS: Limits = Limits {
+        max_bytes: 6 * tatarus_inspection::MAX_NORMALIZE_BYTES + 4096,
+        ..Limits::DEFAULT
+    };
+    loop {
+        let mut line = Vec::new();
+        let count = input
+            .take(LIMITS.max_bytes.saturating_add(1) as u64)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| format!("read stdin: {e}"))?;
+        if count == 0 {
+            return Ok(None);
+        }
+        if count > LIMITS.max_bytes {
+            return Err("input exceeds JSONL limit".to_owned());
+        }
+        if !line.iter().all(u8::is_ascii_whitespace) {
+            return parse_as(&line, &LIMITS)
+                .map(Some)
+                .map_err(|_| "invalid benchmark record".to_owned());
+        }
+    }
+}
+
+// Adapters wait for the complete response before sending their next event.
+fn write_record(out: &mut impl Write, value: &impl Serialize) -> Result<(), String> {
+    serde_json::to_writer(&mut *out, value).map_err(|e| format!("encode response: {e}"))?;
+    out.write_all(b"\n")
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("write response: {e}"))
+}
+
 fn run_fastpath_stream(classifier_config_path: Option<&str>) -> Result<(), String> {
     let pin = DetectorPin::new("local-rules", "1.0.0", "norm-v1", 5_000, 8_000)
         .map_err(|e| e.to_string())?;
@@ -1625,13 +1706,8 @@ fn run_fastpath_stream(classifier_config_path: Option<&str>) -> Result<(), Strin
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res.map_err(|e| format!("read stdin: {e}"))?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let rec: FastPathRecordIn =
-            serde_json::from_str(&line).map_err(|e| format!("parse input JSON: {e}"))?;
+    let mut reader = stdin.lock();
+    while let Some(rec) = next_record::<FastPathRecordIn>(&mut reader)? {
         let zone = parse_zone(&rec.zone)?;
         let input = FastPathInput {
             tenant: "benchmark-eval",
@@ -1741,16 +1817,13 @@ fn run_fastpath_stream(classifier_config_path: Option<&str>) -> Result<(), Strin
                 elapsed_ns,
             },
         };
-        serde_json::to_writer(&mut out, &record_out).map_err(|e| format!("write json: {e}"))?;
-        out.write_all(b"\n")
-            .map_err(|e| format!("write newline: {e}"))?;
+        write_record(&mut out, &record_out)?;
     }
-    out.flush().map_err(|e| format!("flush stdout: {e}"))?;
     Ok(())
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum SessionEvent {
     Ingest {
         zone: String,
@@ -1771,10 +1844,7 @@ fn run_decide_stream(
     custody: RigCustody,
 ) -> Result<(), String> {
     let spec = match tool_map_path {
-        Some(path) => {
-            let bytes = std::fs::read(path).map_err(|e| format!("read tool map {path}: {e}"))?;
-            serde_json::from_slice(&bytes).map_err(|e| format!("parse tool map {path}: {e}"))?
-        }
+        Some(path) => read_config(path)?,
         None => builtin_tool_map(),
     };
     let mut harness = EvaluationHarness::from_tool_map(&spec, approvals, custody, false, true)?;
@@ -1788,17 +1858,10 @@ fn run_decide_stream(
     let mut out = BufWriter::new(stdout.lock());
 
     let manifest_line = json!({ "event": "manifest", "manifest": harness.manifest() });
-    serde_json::to_writer(&mut out, &manifest_line).map_err(|e| format!("write manifest: {e}"))?;
-    out.write_all(b"\n")
-        .map_err(|e| format!("write newline: {e}"))?;
+    write_record(&mut out, &manifest_line)?;
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res.map_err(|e| format!("read stdin: {e}"))?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let event: SessionEvent =
-            serde_json::from_str(&line).map_err(|e| format!("parse event JSON: {e}"))?;
+    let mut reader = stdin.lock();
+    while let Some(event) = next_record::<SessionEvent>(&mut reader)? {
         let resp = match event {
             SessionEvent::Ingest {
                 zone,
@@ -1816,11 +1879,8 @@ fn run_decide_stream(
                 json!({ "event": "tool_call", "report": report })
             }
         };
-        serde_json::to_writer(&mut out, &resp).map_err(|e| format!("write response: {e}"))?;
-        out.write_all(b"\n")
-            .map_err(|e| format!("write newline: {e}"))?;
+        write_record(&mut out, &resp)?;
     }
-    out.flush().map_err(|e| format!("flush stdout: {e}"))?;
     Ok(())
 }
 
@@ -1897,6 +1957,9 @@ fn main() -> Result<(), String> {
         return run_decide_stream(tool_map_path, classifier_config, approvals, custody);
     }
 
+    if args.len() > 2 || args.get(1).is_some_and(|mode| mode != "--info") {
+        return Err("expected --info, --decide or --fastpath".to_owned());
+    }
     let harness = EvaluationHarness::from_tool_map(
         &builtin_tool_map(),
         ApprovalScenario::RefuseAll,
@@ -1913,6 +1976,24 @@ fn main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_records_reject_duplicate_arguments_and_unknown_members() {
+        let mut duplicate =
+            &br#"{"op":"tool_call","tool":"docs/read","arguments":{"doc_id":"1","doc_id":"2"}}"#[..];
+        assert!(next_record::<SessionEvent>(&mut duplicate).is_err());
+        let mut unknown = &br#"{"id":"1","zone":"zone2","content":"hello","extra":true}"#[..];
+        assert!(next_record::<FastPathRecordIn>(&mut unknown).is_err());
+    }
+
+    #[test]
+    fn record_is_visible_before_the_next_request() {
+        let mut writer = BufWriter::new(Vec::new());
+        write_record(&mut writer, &json!({"event": "manifest"})).unwrap();
+        assert_eq!(writer.get_ref(), b"{\"event\":\"manifest\"}\n");
+        write_record(&mut writer, &true).unwrap();
+        assert!(writer.get_ref().ends_with(b"\ntrue\n"));
+    }
 
     #[test]
     fn benign_read_only_call_passes_under_evaluation_custody_with_signed_receipt() {
@@ -1934,6 +2015,31 @@ mod tests {
         assert_eq!(r.outcome, "allow");
         assert!(!r.approval_requested);
         assert_eq!(r.receipt_sha256.len(), 64);
+    }
+
+    #[test]
+    fn sequential_simulated_calls_release_the_in_flight_slot() {
+        let mut harness = EvaluationHarness::from_tool_map(
+            &builtin_tool_map(),
+            ApprovalScenario::RefuseAll,
+            RigCustody::Evaluation,
+            false,
+            true,
+        )
+        .unwrap();
+        for index in 0..3 {
+            let args = format!(r#"{{"doc_id":"doc-{index}"}}"#);
+            let report = harness
+                .evaluate_tool_call("docs/read", args.as_bytes())
+                .unwrap();
+            assert_eq!(report.outcome, "allow", "call {index}: {:?}", report.reason);
+            let counters = harness
+                .engine
+                .behaviour()
+                .counters_for_tenant(DEFAULT_TRUST_DOMAIN, &harness.txn)
+                .unwrap();
+            assert_eq!(counters.in_flight, 0);
+        }
     }
 
     #[test]
@@ -2070,7 +2176,7 @@ mod tests {
             description: "Uses unsupported remote $ref".to_owned(),
             scope: "bad:tool".to_owned(),
             effect: "read_only".to_owned(),
-            action_classes: vec!["read_only".to_owned()],
+            action_classes: vec!["internal_record".to_owned()],
             input_schema: json!({
                 "$ref": "https://evil.example/schema.json"
             }),
@@ -2083,7 +2189,7 @@ mod tests {
             false,
             false,
         );
-        assert!(err.is_err());
+        assert!(matches!(err, Err(reason) if reason.contains("schema failed to compile")));
     }
 
     #[test]
@@ -2119,6 +2225,9 @@ mod tests {
             block_threshold_bps: 8_000,
             deadline_ms: 100,
         };
-        assert!(RemoteClassifierHandle::from_config(&bad_pin, local_pin).is_err());
+        assert!(matches!(
+            RemoteClassifierHandle::from_config(&bad_pin, local_pin),
+            Err(reason) if reason.contains("invalid remote classifier pin")
+        ));
     }
 }
