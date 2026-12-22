@@ -117,7 +117,7 @@ Controls enforced in repository configuration today ([`.github/workflows/verifie
 | **Reference Python hashes** | Reference gateway wheels are hash-pinned in `reference/requirements.txt` (`--require-hashes --only-binary=:all:`) |
 | **Rust dependency locks** | Exact `=` pins in `Cargo.toml`, locked builds (`--locked`), `cargo-deny` advisory/licence/source checks |
 | **CodeQL** | Runs through GitHub's default setup; no duplicate advanced workflow is added because default setup blocks parallel SARIF uploads |
-| **Dependabot cooldown** | Configured with a 72-hour (three-day) cooldown before adopting new third-party versions; waiving it for an urgent security fix is a two-maintainer owner action |
+| **Dependabot cooldown** | Configured with a 7-day cooldown before adopting new third-party versions; waiving it for an urgent security fix is a two-maintainer owner action |
 
 ---
 

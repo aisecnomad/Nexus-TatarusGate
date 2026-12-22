@@ -73,6 +73,32 @@ def rule(ruleset, kind):
     return found[0]
 
 
+class StatedControls(unittest.TestCase):
+    """What README.md and SECURITY.md say about dependencies is what the configuration does."""
+
+    def row(self, document, control):
+        lines = (ROOT / document).read_text(encoding="utf-8").splitlines()
+        rows = [line for line in lines if line.startswith(f"| **{control}** |")]
+        self.assertEqual(len(rows), 1, f"{document} has one row on {control}")
+        return rows[0]
+
+    def test_the_security_policy_states_dependabots_cooldown(self):
+        config = code_lines((ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+        updates = [line for line in config if "package-ecosystem:" in line]
+        days = [line.split()[-1] for line in config if line.strip().startswith("default-days:")]
+        self.assertEqual(len(days), len(updates), "every ecosystem has a cooldown")
+        stated = re.findall(r"(\d+)-day cooldown", self.row("SECURITY.md", "Dependabot cooldown"))
+        self.assertEqual(stated, sorted(set(days)))
+
+    def test_the_readme_names_only_auditors_that_verified_ci_runs(self):
+        audit = self.row("README.md", "Dependency & licence audit")
+        tools = re.findall(r"`([a-z]+-[a-z]+)`", audit)
+        self.assertIn("cargo-deny", tools)
+        workflow = VERIFIED_CI.read_text(encoding="utf-8")
+        for tool in tools:
+            self.assertIn(tool.replace("cargo-", "cargo ") + " ", workflow, tool)
+
+
 class BranchRuleset(unittest.TestCase):
     def setUp(self):
         self.ruleset = json.loads((GOVERNANCE / "recommended-ruleset.json").read_text(encoding="utf-8"))
