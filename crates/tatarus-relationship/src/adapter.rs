@@ -5,6 +5,7 @@
 //! relationship AND task-scope membership (`POL-010`, `POL-129`).
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -94,6 +95,24 @@ pub trait RelationshipStorePort {
         task_id: &TaskId,
         deadline: Duration,
     ) -> Result<StoreCheckReply, StoreError>;
+}
+
+/// A store that several calls can ask at the same time, each through a handle
+/// of its own, so that a question the store is slow to answer holds up no
+/// other.
+///
+/// Every store whose port can be cloned is one. A clone must stand for the
+/// same store and share its limit on questions in flight, as the clones of
+/// `tatarus_relationship_openfga::OpenFgaStore` do.
+pub trait RelationshipStoreHandles: Send + Sync {
+    /// A handle for one call.
+    fn handle(&self) -> Box<dyn RelationshipStorePort + '_>;
+}
+
+impl<S: RelationshipStorePort + Clone + Send + Sync> RelationshipStoreHandles for S {
+    fn handle(&self) -> Box<dyn RelationshipStorePort + '_> {
+        Box::new(self.clone())
+    }
 }
 
 /// Why a Gate 5 relationship check denied a call (`POL-010`, `POL-129`).
@@ -186,6 +205,43 @@ struct CacheEntry {
     record_in_task_scope: bool,
     recorded_at: UnixMillis,
     fifo_seq: u64,
+    /// When the store last refused this key, on the adapter's own count of
+    /// events ([`RelationshipAdapter::next_event`]). Zero if it never did.
+    refused_at: u64,
+}
+
+/// A question that must go to the store. Asking it takes no part of the
+/// adapter, so others can be asked and answered meanwhile.
+pub(crate) struct Question<'a> {
+    query: &'a RelationshipQuery<'a>,
+    record: &'a RecordRef,
+    key: CacheKey,
+    /// When it was asked, on the adapter's own count of events.
+    asked_at: u64,
+}
+
+/// What the store said, and how long the call really waited for it.
+pub(crate) struct Answer {
+    reply: Result<StoreCheckReply, StoreError>,
+    waited: Duration,
+}
+
+impl Question<'_> {
+    /// Asks the store, with the strict 50 ms deadline (`DEP-126`).
+    pub(crate) fn ask(&self, store: &mut dyn RelationshipStorePort) -> Answer {
+        let started = Instant::now();
+        let reply = store.check(
+            self.query.subject,
+            self.query.relation,
+            self.record,
+            self.query.task_id,
+            RELATIONSHIP_DEADLINE,
+        );
+        Answer {
+            reply,
+            waited: started.elapsed(),
+        }
+    }
 }
 
 /// Fail-closed OpenFGA relationship adapter with bounded 5-second read-only
@@ -198,6 +254,12 @@ pub struct RelationshipAdapter {
     cache: HashMap<Arc<CacheKey>, CacheEntry>,
     fifo_order: std::collections::BTreeMap<u64, Arc<CacheKey>>,
     next_fifo_seq: u64,
+    /// Counts the questions asked and the refusals received, in the order in
+    /// which they happened.
+    events: u64,
+    /// The latest refusal of any key that is no longer in the cache. A "yes"
+    /// asked for before it is not kept, whichever key it is for.
+    forgotten_refusal: u64,
 }
 
 impl Default for RelationshipAdapter {
@@ -218,6 +280,8 @@ impl RelationshipAdapter {
             cache: HashMap::new(),
             fifo_order: std::collections::BTreeMap::new(),
             next_fifo_seq: 0,
+            events: 0,
+            forgotten_refusal: 0,
         }
     }
 
@@ -245,57 +309,75 @@ impl RelationshipAdapter {
     /// Runs Gate 5 relationship and task-scope verification at explicit
     /// timestamp `now` (`ARCH-181..183`, `LIFE-051`, `POL-010`, `POL-129`,
     /// `DEP-126..129`).
+    ///
+    /// Takes the adapter exclusively while the store answers. Calls that share
+    /// one use [`crate::SharedRelationshipAdapter`], which does not.
     pub fn evaluate(
         &mut self,
         query: &RelationshipQuery<'_>,
         store: &mut dyn RelationshipStorePort,
         now: UnixMillis,
     ) -> RelationshipOutcome {
+        match self.open(query) {
+            ControlFlow::Break(outcome) => outcome,
+            ControlFlow::Continue(question) => {
+                let answer = question.ask(store);
+                self.close(question, answer, now, now)
+            }
+        }
+    }
+
+    /// Settles what can be settled without the store, or makes the question
+    /// for it.
+    pub(crate) fn open<'a>(
+        &mut self,
+        query: &'a RelationshipQuery<'a>,
+    ) -> ControlFlow<RelationshipOutcome, Question<'a>> {
         // 0. If the adapter is bound to one `(tenant, store_id)`, reject mismatches fail-closed.
         if let Some((ref bound_tenant, ref bound_store)) = self.bound_scope
             && (query.tenant != bound_tenant || query.store_id != bound_store)
         {
-            return RelationshipOutcome::Denied {
+            return ControlFlow::Break(RelationshipOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyDenied,
                 detail: RelationshipDenyReason::NoRelationshipAndOutsideTaskScope,
                 record_in_task_scope: false,
-            };
+            });
         }
 
         // 1. Bind `token_task_scope` consistently even on routes/calls that skip OpenFGA
         //    queries (`NTG-SWARM-027`).
         if let Some(scope) = query.token_task_scope {
             if scope.task_id() != query.task_id {
-                return RelationshipOutcome::Denied {
+                return ControlFlow::Break(RelationshipOutcome::Denied {
                     http_status: 403,
                     reason: Reason::PolicyDenied,
                     detail: RelationshipDenyReason::RecordOutsideTaskScope,
                     record_in_task_scope: false,
-                };
+                });
             }
             if let Some(record) = query.record
                 && !scope.contains(record)
             {
-                return RelationshipOutcome::Denied {
+                return ControlFlow::Break(RelationshipOutcome::Denied {
                     http_status: 403,
                     reason: Reason::PolicyDenied,
                     detail: RelationshipDenyReason::RecordOutsideTaskScope,
                     record_in_task_scope: false,
-                };
+                });
             }
         }
 
         // 2. Optional per route (`ARCH-183`) and only when a record is named (`LIFE-051`).
         if !query.route_requires_check {
-            return RelationshipOutcome::Skipped {
+            return ControlFlow::Break(RelationshipOutcome::Skipped {
                 record_in_task_scope: false,
-            };
+            });
         }
         let Some(record) = query.record else {
-            return RelationshipOutcome::Skipped {
+            return ControlFlow::Break(RelationshipOutcome::Skipped {
                 record_in_task_scope: false,
-            };
+            });
         };
 
         let key = CacheKey {
@@ -306,20 +388,33 @@ impl RelationshipAdapter {
             record: record.clone(),
             task_id: query.task_id.clone(),
         };
-
-        // 3. Query OpenFGA with strict 50 ms deadline (`DEP-126`), verifying BOTH
-        //    wall-clock elapsed time and store-reported elapsed time (`TG-AUD-096`).
-        let started = Instant::now();
-        let store_reply = store.check(
-            query.subject,
-            query.relation,
+        ControlFlow::Continue(Question {
+            query,
             record,
-            query.task_id,
-            RELATIONSHIP_DEADLINE,
-        );
-        let wall_elapsed = started.elapsed();
-        let live_result = match store_reply {
-            Ok(reply) if reply.elapsed.max(wall_elapsed) <= RELATIONSHIP_DEADLINE => Ok(reply),
+            key,
+            asked_at: self.next_event(),
+        })
+    }
+
+    /// Record a live answer at receipt. Check an outage fallback at lookup,
+    /// after any wait to reacquire the cache lock (DEP-129).
+    pub(crate) fn close(
+        &mut self,
+        question: Question<'_>,
+        answer: Answer,
+        answered_at: UnixMillis,
+        now: UnixMillis,
+    ) -> RelationshipOutcome {
+        let Question {
+            query,
+            record,
+            key,
+            asked_at,
+        } = question;
+        // 3. Hold the answer to the 50 ms deadline (`DEP-126`), verifying BOTH
+        //    wall-clock elapsed time and store-reported elapsed time (`TG-AUD-096`).
+        let live_result = match answer.reply {
+            Ok(reply) if reply.elapsed.max(answer.waited) <= RELATIONSHIP_DEADLINE => Ok(reply),
             Ok(late_reply) => {
                 // `CC-SWARM-021`: Even when a store answer arrives past the 50 ms
                 // deadline, an authoritative NEGATIVE answer (revoked relationship
@@ -346,7 +441,8 @@ impl RelationshipAdapter {
                     key,
                     reply.user_has_relationship,
                     reply.record_in_task_scope,
-                    now,
+                    answered_at,
+                    asked_at,
                 );
                 decide_conjunction(
                     reply.user_has_relationship,
@@ -402,32 +498,63 @@ impl RelationshipAdapter {
         }
     }
 
+    /// Counts one more question or refusal. The count cannot realistically
+    /// reach its end. If it did, new questions would tie with the last refusal
+    /// and no longer be cached.
+    fn next_event(&mut self) -> u64 {
+        self.events = self.events.saturating_add(1);
+        self.events
+    }
+
     fn remove_cached_answer(&mut self, key: &CacheKey) {
+        self.forgotten_refusal = self.next_event();
         if let Some(previous) = self.cache.remove(key) {
             self.fifo_order.remove(&previous.fifo_seq);
         }
     }
 
+    /// Keeps the answer to a question asked at `asked_at`.
+    ///
+    /// Questions about one key can overlap, and the order in which their
+    /// answers arrive does not say which of them the store gave last. So a
+    /// refusal always counts, and a "yes" only if no refusal has arrived since
+    /// it was asked for: an outage must not bring back a relationship that the
+    /// store has said is gone (`CC-SWARM-021`).
     fn insert_cache(
         &mut self,
         key: CacheKey,
         user_has_relationship: bool,
         record_in_task_scope: bool,
         recorded_at: UnixMillis,
+        asked_at: u64,
     ) {
         if self.max_entries == 0 {
             return;
         }
+        let refused_at = if user_has_relationship && record_in_task_scope {
+            let last_refusal = self
+                .cache
+                .get(&key)
+                .map_or(self.forgotten_refusal, |entry| entry.refused_at);
+            if asked_at <= last_refusal {
+                return;
+            }
+            last_refusal
+        } else {
+            self.next_event()
+        };
         if let Some(existing) = self.cache.get_mut(&key) {
             existing.user_has_relationship = user_has_relationship;
             existing.record_in_task_scope = record_in_task_scope;
             existing.recorded_at = recorded_at;
+            existing.refused_at = refused_at;
             return;
         }
         if self.cache.len() >= self.max_entries
             && let Some((_, oldest_key)) = self.fifo_order.pop_first()
+            && let Some(evicted) = self.cache.remove(&oldest_key)
         {
-            self.cache.remove(&oldest_key);
+            self.forgotten_refusal = self.forgotten_refusal.max(evicted.refused_at);
         }
         let seq = self.next_fifo_seq;
         self.next_fifo_seq = self.next_fifo_seq.saturating_add(1);
@@ -440,6 +567,7 @@ impl RelationshipAdapter {
                 record_in_task_scope,
                 recorded_at,
                 fifo_seq: seq,
+                refused_at,
             },
         );
     }

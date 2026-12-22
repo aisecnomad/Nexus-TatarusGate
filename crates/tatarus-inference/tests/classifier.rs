@@ -174,6 +174,60 @@ async fn a_malicious_remote_verdict_blocks_content_the_scanners_passed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_classifier_preserves_the_stricter_label_or_score_on_cache_hits_and_misses() {
+    let pki = Pki::new();
+    let fake = Fake::spawn(
+        &pki,
+        scoring_endpoint(remote_pin(), |text| match text {
+            "review" => ("clean", 4_000),
+            "agenda" => ("clean", 8_000),
+            "calendar" => ("malicious_block", 1),
+            _ => panic!("unexpected fixture window"),
+        }),
+    )
+    .await;
+    let client = client(&pki, &fake);
+    for (text, verdict, action, uncertain) in [
+        (
+            "review",
+            ContentClassifierVerdict::SuspiciousRaiseTaint,
+            InspectionAction::TaintOnly,
+            true,
+        ),
+        (
+            "agenda",
+            ContentClassifierVerdict::MaliciousBlock,
+            InspectionAction::Block,
+            false,
+        ),
+        (
+            "calendar",
+            ContentClassifierVerdict::MaliciousBlock,
+            InspectionAction::Block,
+            false,
+        ),
+    ] {
+        for windows_cached in [0, 1] {
+            let outcome = client.screen(&input(text, DataZone::Zone2)).await.unwrap();
+            assert_eq!(outcome.deterministic.action, InspectionAction::Pass);
+            assert_eq!(outcome.action, action);
+            assert!(outcome.taint_delta.untrusted_content);
+            assert_eq!(outcome.has_uncertain_score, uncertain);
+            assert_eq!(
+                outcome.remote,
+                RemoteScreen::Verdict {
+                    verdict,
+                    windows_total: 1,
+                    windows_cached,
+                }
+            );
+        }
+    }
+    assert_eq!(fake.requests(), 3);
+    fake.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_suspicious_remote_verdict_raises_taint_and_an_uncertain_score_escalates() {
     let pki = Pki::new();
     let fake = Fake::spawn(

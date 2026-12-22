@@ -1,12 +1,13 @@
 //! The fast path: `/v1/classify`, served by the deterministic scanners of
-//! `tatarus-inspection` under the detector bundle this process is pinned to.
+//! `tatarus-inspection` under the detector bundle this process is pinned to,
+//! optionally combined restrict-only with a pinned upstream classifier over
+//! mutual TLS.
 //!
 //! # From findings to a verdict
 //!
-//! Each window is screened on its own with [`screen_fast_path`]: secrets,
-//! personal data, stealth Unicode (which cannot fire on a client's windows,
-//! see below) and injected instructions, under the served [`DetectorPin`]'s
-//! calibrated thresholds. The result's restrict-only action
+//! Each cache-miss window is first screened with [`screen_fast_path`]: secrets,
+//! personal data, stealth Unicode and injected instructions, under the served
+//! [`DetectorPin`]'s calibrated thresholds. The result's restrict-only action
 //! is mapped to the three-value vocabulary the client understands
 //! ([`ContentClassifierVerdict`]):
 //!
@@ -16,25 +17,22 @@
 //! | `TaintOnly` | `suspicious_raise_taint` |
 //! | `RequireApproval`, `Block` | `malicious_block` |
 //!
-//! The classifier vocabulary has no approval verdict, so `RequireApproval`
-//! reads as the stricter verdict, which is also how the client reads such an
-//! action from its own cache. `score_bps` is the highest detector score on
-//! the window, so the client's uncertain band (`INS-137`) applies to it.
-//!
-//! The windows arrive normalised: lower-cased, whitespace collapsed, tag, bidi
-//! and invisible formatting characters removed and confusable characters
-//! folded. So the case-sensitive secret formats and the stealth-Unicode check
-//! are the caller's deterministic stage's to find on the raw text; the client
-//! combines both restrict-only, and a `clean` from here never clears a
-//! finding made there.
+//! When an [`UpstreamClassifier`] is configured, each unblocked cache miss is
+//! also sent to the upstream classifier over mutual TLS (exact SPIFFE ID
+//! verification, exact [`DetectorPin`] echo, exact window-index coverage,
+//! bounded response size and deadline). Each window's final verdict is the
+//! monotonic maximum of the local deterministic verdict and the upstream
+//! verdict (`INS-003`, `RC-4`): an upstream `clean` never clears a local secret,
+//! PII, or injection finding. Any upstream outage, pin mismatch, malformed
+//! reply, or timeout refuses the batch without caching any new verdicts.
+//! HTTP 424 preserves a known block even if another window has no answer.
 //!
 //! # Determinism and the cache
 //!
-//! The same window under the same pin always gets the same verdict. Verdicts
-//! are kept in the inspection crate's content-addressed [`WindowCache`] for
-//! [`DEFAULT_CACHE_TTL`] (15 minutes), keyed by the caller's SPIFFE ID as the
-//! tenant, [`NO_POLICY_BUNDLE`], the pin digest, the zone and the window's
-//! digest. The cache holds verdicts, never text.
+//! Combined verdicts are kept in the inspection crate's content-addressed
+//! [`WindowCache`] for [`DEFAULT_CACHE_TTL`] (15 minutes), keyed by the
+//! caller's SPIFFE ID as the tenant, [`NO_POLICY_BUNDLE`], the pin digest, the
+//! zone and the window's digest. The cache holds verdicts, never text.
 //!
 //! # Bounds
 //!
@@ -44,28 +42,50 @@
 //! client's window configuration. The server separately limits the JSON
 //! body. Logs carry counts and the caller, never a window.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use http::StatusCode;
-use tatarus_core::{Clock, Sha256Digest, SpiffeId};
-use tatarus_inference::CLASSIFY_REQUEST_SCHEMA;
+use bytes::Bytes;
+use http::header::{ACCEPT, CONTENT_TYPE};
+use http::{HeaderValue, Method, Request, StatusCode};
+use http_body_util::Full;
+use tatarus_core::{Clock, Sha256Digest, SpiffeId, TaintFlags};
+use tatarus_inference::{
+    CLASSIFY_BLOCKED_INCOMPLETE, CLASSIFY_PATH, CLASSIFY_REQUEST_SCHEMA,
+    MAX_CLASSIFY_RESPONSE_BYTES,
+};
 use tatarus_inspection::{
-    ContentClassifierVerdict, DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_TTL, DEFAULT_MAX_WINDOWS,
-    DEFAULT_WINDOW_BYTES, DetectorPin, FastPathInput, FastPathResult, InspectionAction,
-    MAX_SCORE_BPS, WindowCache, WindowConfig, screen_fast_path,
+    CachedWindowVerdict, ContentClassifierVerdict, DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_TTL,
+    DEFAULT_MAX_WINDOWS, DEFAULT_WINDOW_BYTES, DetectorPin, FastPathInput, FastPathResult,
+    InspectionAction, MAX_SCORE_BPS, WindowCache, WindowCacheKey, WindowConfig, screen_fast_path,
+};
+use tatarus_net::{
+    AfterSendError, BodyError, Client, ClientError, Destination, read_limited_within,
 };
 use thiserror::Error;
+use tokio::time::Instant;
 
-use crate::wire::{ClassifyRequest, VerdictWire};
+use crate::wire::{
+    ClassifyRequest, UpstreamClassifyEnvelope, UpstreamClassifyRequest, UpstreamWindowWire,
+    VerdictWire,
+};
 
 /// The policy-bundle digest written into every cache key. This service holds
 /// no policy bundle; the caller and the detector pin already key the cache.
 pub const NO_POLICY_BUNDLE: Sha256Digest = Sha256Digest::from_bytes([0; 32]);
 
-/// The bounds of one classification request and of the cache.
+/// Default safety margin subtracted from a classify caller's deadline before
+/// calling the upstream classifier.
+pub const DEFAULT_CLASSIFIER_UPSTREAM_MARGIN: Duration = Duration::from_millis(10);
+
+/// Default ceiling on one upstream classifier exchange, whatever deadline the
+/// caller sent.
+pub const DEFAULT_MAX_CLASSIFIER_UPSTREAM_CALL: Duration = Duration::from_millis(500);
+
+/// The bounds of one classification request, its cache, and any upstream call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FastPathLimits {
     /// The most windows in one request.
@@ -74,17 +94,57 @@ pub struct FastPathLimits {
     pub max_window_bytes: usize,
     /// The most verdicts the cache retains.
     pub cache_max_entries: usize,
+    /// Safety margin taken off the caller's deadline before asking an upstream
+    /// classifier.
+    pub upstream_margin: Duration,
+    /// Hard ceiling on one exchange with an upstream classifier.
+    pub max_upstream_call: Duration,
 }
 
 impl Default for FastPathLimits {
-    /// The client's default window configuration, and the inspection crate's
-    /// default cache size.
+    /// The client's default window configuration, the inspection crate's
+    /// default cache size, and bounded upstream timeouts.
     fn default() -> Self {
         Self {
             max_windows: DEFAULT_MAX_WINDOWS,
             max_window_bytes: DEFAULT_WINDOW_BYTES,
             cache_max_entries: DEFAULT_CACHE_MAX_ENTRIES,
+            upstream_margin: DEFAULT_CLASSIFIER_UPSTREAM_MARGIN,
+            max_upstream_call: DEFAULT_MAX_CLASSIFIER_UPSTREAM_CALL,
         }
+    }
+}
+
+impl FastPathLimits {
+    fn remaining_budget(
+        self,
+        deadline_ms: u64,
+        elapsed: Duration,
+    ) -> Result<Duration, ClassifyRefusal> {
+        let remaining = Duration::from_millis(deadline_ms)
+            .saturating_sub(elapsed)
+            .saturating_sub(self.upstream_margin)
+            .min(self.max_upstream_call);
+        if remaining.as_millis() == 0 {
+            return Err(ClassifyRefusal::UpstreamTimeout);
+        }
+        Ok(remaining)
+    }
+}
+
+/// Pinned mutual-TLS upstream ML classifier for `/v1/classify`.
+pub struct UpstreamClassifier {
+    /// Mutual-TLS client presenting this service's workload identity.
+    pub client: Client,
+    /// Upstream address and exact SPIFFE ID it must prove.
+    pub destination: Destination,
+}
+
+impl fmt::Debug for UpstreamClassifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpstreamClassifier")
+            .field("destination", &self.destination)
+            .finish_non_exhaustive()
     }
 }
 
@@ -120,6 +180,16 @@ pub enum ClassifyRefusal {
     /// The scanners refused a window.
     #[error("a window could not be screened")]
     Unscreenable,
+    /// A known block must survive a missing answer for another window.
+    #[error("a window is blocked and the batch is incomplete")]
+    BlockedIncomplete,
+    /// The pinned upstream classifier did not answer before the deadline.
+    #[error("the upstream classifier did not answer in time")]
+    UpstreamTimeout,
+    /// The pinned upstream classifier failed, echoed the wrong pin, or
+    /// returned a malformed answer.
+    #[error("the upstream classifier gave no usable answer")]
+    UpstreamUnavailable,
 }
 
 impl ClassifyRefusal {
@@ -133,6 +203,9 @@ impl ClassifyRefusal {
                 StatusCode::PAYLOAD_TOO_LARGE
             }
             Self::Unscreenable => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::BlockedIncomplete => CLASSIFY_BLOCKED_INCOMPLETE,
+            Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::UpstreamUnavailable => StatusCode::BAD_GATEWAY,
         }
     }
 
@@ -147,15 +220,20 @@ impl ClassifyRefusal {
             Self::WindowTooLarge { .. } => "window_too_large",
             Self::DuplicateIndex => "duplicate_index",
             Self::Unscreenable => "unscreenable",
+            Self::BlockedIncomplete => "blocked_incomplete",
+            Self::UpstreamTimeout => "upstream_timeout",
+            Self::UpstreamUnavailable => "upstream_unavailable",
         }
     }
 }
 
-/// The fast-path classifier: the scanners, the served pin and the cache.
+/// The fast-path classifier: the scanners, the served pin, the cache, and an
+/// optional pinned mutual-TLS upstream ML classifier.
 pub struct FastPath {
     clock: Arc<dyn Clock>,
     pin: DetectorPin,
     limits: FastPathLimits,
+    upstream: Option<UpstreamClassifier>,
     cache: Mutex<WindowCache>,
     cache_hits: AtomicU64,
     windows_screened: AtomicU64,
@@ -166,18 +244,33 @@ impl fmt::Debug for FastPath {
         f.debug_struct("FastPath")
             .field("pin", &self.pin)
             .field("limits", &self.limits)
+            .field("upstream", &self.upstream)
             .finish_non_exhaustive()
     }
 }
 
 impl FastPath {
-    /// A classifier that serves `pin` within `limits`, with a 15-minute cache.
+    /// A deterministic-only classifier that serves `pin` within `limits`, with
+    /// a 15-minute cache and no upstream model.
     #[must_use]
     pub fn new(pin: DetectorPin, limits: FastPathLimits, clock: Arc<dyn Clock>) -> Self {
+        Self::with_upstream(pin, limits, None, clock)
+    }
+
+    /// A classifier that serves `pin` within `limits`, combining local
+    /// deterministic scanners restrict-only with `upstream` when configured.
+    #[must_use]
+    pub fn with_upstream(
+        pin: DetectorPin,
+        limits: FastPathLimits,
+        upstream: Option<UpstreamClassifier>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             clock,
             pin,
             limits,
+            upstream,
             cache: Mutex::new(WindowCache::new(
                 DEFAULT_CACHE_TTL,
                 limits.cache_max_entries,
@@ -199,6 +292,12 @@ impl FastPath {
         self.limits
     }
 
+    /// Whether a pinned upstream ML classifier is configured.
+    #[must_use]
+    pub const fn has_upstream(&self) -> bool {
+        self.upstream.is_some()
+    }
+
     /// How many windows were answered from the cache without a scan.
     #[must_use]
     pub fn cache_hits(&self) -> u64 {
@@ -211,16 +310,7 @@ impl FastPath {
         self.windows_screened.load(Ordering::Relaxed)
     }
 
-    /// Classifies every window of `request` for `caller`.
-    ///
-    /// # Errors
-    /// Returns [`ClassifyRefusal`] for a request outside the contract or the
-    /// bounds. No window is scanned before every bound has been checked.
-    pub fn classify(
-        &self,
-        caller: &SpiffeId,
-        request: &ClassifyRequest,
-    ) -> Result<Vec<VerdictWire>, ClassifyRefusal> {
+    fn validate_request(&self, request: &ClassifyRequest) -> Result<(), ClassifyRefusal> {
         if request.schema != CLASSIFY_REQUEST_SCHEMA {
             return Err(ClassifyRefusal::WrongSchema);
         }
@@ -246,11 +336,59 @@ impl FastPath {
                 return Err(ClassifyRefusal::DuplicateIndex);
             }
         }
+        Ok(())
+    }
 
+    /// Classifies every window of `request` for `caller`, combining local
+    /// deterministic findings restrict-only with the pinned upstream classifier
+    /// when configured.
+    ///
+    /// # Errors
+    /// Returns [`ClassifyRefusal`] for a request outside the contract or
+    /// bounds, or when a configured upstream classifier times out, fails, or
+    /// answers outside the contract.
+    pub async fn classify(
+        &self,
+        caller: &SpiffeId,
+        request: &ClassifyRequest,
+    ) -> Result<Vec<VerdictWire>, ClassifyRefusal> {
+        self.classify_since(caller, request, Instant::now()).await
+    }
+
+    pub(crate) async fn classify_since(
+        &self,
+        caller: &SpiffeId,
+        request: &ClassifyRequest,
+        started: Instant,
+    ) -> Result<Vec<VerdictWire>, ClassifyRefusal> {
+        self.validate_request(request)?;
+
+        let pin_digest = self.pin.pin_digest();
         let mut verdicts = Vec::with_capacity(request.windows.len());
-        let mut cached: u64 = 0;
-        let mut worst = ContentClassifierVerdict::Clean;
+        let mut missing_keys = Vec::with_capacity(request.windows.len());
+        let mut to_send = Vec::new();
+        let mut cached_count: u64 = 0;
+
         for window in &request.windows {
+            let key = WindowCacheKey::for_window(
+                caller.as_str(),
+                NO_POLICY_BUNDLE,
+                pin_digest,
+                request.zone,
+                &window.text,
+            );
+            let hit = lock(&self.cache).get(self.clock.as_ref(), &key);
+            if let Some(hit) = hit {
+                cached_count = cached_count.saturating_add(1);
+                verdicts.push(VerdictWire {
+                    index: window.index,
+                    verdict: verdict_from_action(hit.action),
+                    score_bps: hit.max_score_bps,
+                });
+                missing_keys.push(None);
+                continue;
+            }
+
             let input = FastPathInput {
                 tenant: caller.as_str(),
                 policy_bundle_digest: NO_POLICY_BUNDLE,
@@ -258,29 +396,83 @@ impl FastPath {
                 is_pinned_system_prompt: false,
                 content: &window.text,
             };
-            let result = {
-                let mut cache = lock(&self.cache);
-                screen_fast_path(
-                    self.clock.as_ref(),
-                    &self.pin,
-                    WindowConfig::default(),
-                    None,
-                    Some(&mut cache),
-                    &input,
-                )
-            }
+            let result = screen_fast_path(
+                self.clock.as_ref(),
+                &self.pin,
+                WindowConfig::default(),
+                None,
+                None,
+                &input,
+            )
             .map_err(|_| ClassifyRefusal::Unscreenable)?;
-            cached =
-                cached.saturating_add(u64::try_from(result.windows_cached).unwrap_or(u64::MAX));
             let (verdict, score_bps) = verdict_for(&result);
-            worst = more_restrictive(worst, verdict);
             verdicts.push(VerdictWire {
                 index: window.index,
                 verdict,
                 score_bps,
             });
+            missing_keys.push(Some(key));
+
+            // No upstream can make a local block stricter. Avoid sending
+            // this window's content, including any detected secret.
+            if self.upstream.is_some() && verdict != ContentClassifierVerdict::MaliciousBlock {
+                to_send.push(UpstreamWindowWire {
+                    index: window.index,
+                    text: &window.text,
+                });
+            }
         }
-        self.cache_hits.fetch_add(cached, Ordering::Relaxed);
+
+        let upstream_used = !to_send.is_empty();
+        if upstream_used && let Some(upstream) = &self.upstream {
+            let replies = self
+                .ask_upstream(upstream, request, started, to_send)
+                .await
+                .map_err(|error| {
+                    if verdicts
+                        .iter()
+                        .any(|v| v.verdict == ContentClassifierVerdict::MaliciousBlock)
+                    {
+                        ClassifyRefusal::BlockedIncomplete
+                    } else {
+                        error
+                    }
+                })?;
+            // The parser verifies the exact set of submitted indices. Hits
+            // and local blocks are absent from that set.
+            for local in &mut verdicts {
+                if let Some(up) = replies.get(&local.index) {
+                    local.verdict = more_restrictive(local.verdict, up.verdict);
+                    local.score_bps = local.score_bps.max(up.score_bps);
+                }
+            }
+        }
+
+        // Only a fully verified batch reaches either cache. No lock spans a
+        // scan or network exchange.
+        let mut worst = ContentClassifierVerdict::Clean;
+        {
+            let mut cache = lock(&self.cache);
+            for (key, v) in missing_keys.into_iter().zip(&verdicts) {
+                worst = more_restrictive(worst, v.verdict);
+                if let Some(key) = key {
+                    cache.put(
+                        self.clock.as_ref(),
+                        key,
+                        CachedWindowVerdict {
+                            action: action_for_verdict(v.verdict),
+                            max_score_bps: v.score_bps,
+                            uncertain: self.pin.is_uncertain(v.score_bps),
+                            taint_delta: TaintFlags::CLEAN,
+                            detected_classes: BTreeSet::new(),
+                            findings: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+
+        self.cache_hits.fetch_add(cached_count, Ordering::Relaxed);
         self.windows_screened.fetch_add(
             u64::try_from(request.windows.len()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
@@ -289,30 +481,232 @@ impl FastPath {
             caller = %caller,
             zone = ?request.zone,
             windows = request.windows.len(),
-            windows_cached = cached,
+            windows_cached = cached_count,
+            upstream_used,
             worst = ?worst,
             "fast-path classification served"
         );
         Ok(verdicts)
     }
+
+    async fn ask_upstream(
+        &self,
+        upstream: &UpstreamClassifier,
+        request: &ClassifyRequest,
+        started: Instant,
+        windows: Vec<UpstreamWindowWire<'_>>,
+    ) -> Result<BTreeMap<usize, VerdictWire>, ClassifyRefusal> {
+        let now = Instant::now();
+        let budget = self
+            .limits
+            .remaining_budget(request.deadline_ms, now.saturating_duration_since(started))?;
+        let deadline = now
+            .checked_add(budget)
+            .ok_or(ClassifyRefusal::UpstreamTimeout)?;
+        let expected_indices: BTreeSet<usize> = windows.iter().map(|w| w.index).collect();
+
+        let body = serde_json::to_vec(&UpstreamClassifyRequest {
+            schema: CLASSIFY_REQUEST_SCHEMA,
+            pin: &self.pin,
+            zone: request.zone,
+            deadline_ms: u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+            windows,
+        })
+        .map_err(|_| ClassifyRefusal::UpstreamUnavailable)?;
+
+        let (status, bytes) = exchange_classifier(
+            &upstream.client,
+            &upstream.destination,
+            Bytes::from(body),
+            deadline,
+        )
+        .await?;
+        let result = interpret_upstream_reply(&self.pin, status, &bytes, &expected_indices)?;
+        if Instant::now() >= deadline {
+            return Err(ClassifyRefusal::UpstreamTimeout);
+        }
+        Ok(result)
+    }
+}
+
+enum ExchangeFault {
+    Timeout,
+    Transport,
+    ResponseTooLarge,
+}
+
+impl From<ExchangeFault> for ClassifyRefusal {
+    fn from(fault: ExchangeFault) -> Self {
+        match fault {
+            ExchangeFault::Timeout => Self::UpstreamTimeout,
+            ExchangeFault::Transport | ExchangeFault::ResponseTooLarge => Self::UpstreamUnavailable,
+        }
+    }
+}
+
+async fn exchange_classifier(
+    client: &Client,
+    destination: &Destination,
+    body: Bytes,
+    deadline: Instant,
+) -> Result<(StatusCode, Bytes), ExchangeFault> {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(CLASSIFY_PATH)
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .header(ACCEPT, HeaderValue::from_static("application/json"))
+        .body(Full::new(body))
+        .map_err(|_| ExchangeFault::Transport)?;
+    let response = client
+        .send_until(destination, request, deadline)
+        .await
+        .map_err(|error| match error {
+            ClientError::DeadlineBeforeSend | ClientError::AfterSend(AfterSendError::Deadline) => {
+                ExchangeFault::Timeout
+            }
+            ClientError::InvalidRequest(_)
+            | ClientError::Connect(_)
+            | ClientError::Handshake(_)
+            | ClientError::IdentityMismatch(_)
+            | ClientError::PeerCredentials
+            | ClientError::ClosedBeforeSend(_)
+            | ClientError::AfterSend(AfterSendError::Transport(_)) => {
+                tracing::debug!(%error, "upstream classifier exchange failed");
+                ExchangeFault::Transport
+            }
+        })?;
+    let status = response.status();
+    if status != StatusCode::OK {
+        return Ok((status, Bytes::new()));
+    }
+    let bytes = read_limited_within(response.into_body(), MAX_CLASSIFY_RESPONSE_BYTES, deadline)
+        .await
+        .map_err(|error| match error {
+            BodyError::TooLarge { .. } => ExchangeFault::ResponseTooLarge,
+            BodyError::Read(_) => ExchangeFault::Transport,
+            BodyError::DeadlineExceeded => ExchangeFault::Timeout,
+        })?;
+    Ok((status, bytes))
+}
+
+fn interpret_upstream_reply(
+    pin: &DetectorPin,
+    status: StatusCode,
+    bytes: &[u8],
+    expected_indices: &BTreeSet<usize>,
+) -> Result<BTreeMap<usize, VerdictWire>, ClassifyRefusal> {
+    if status == CLASSIFY_BLOCKED_INCOMPLETE {
+        return Err(ClassifyRefusal::BlockedIncomplete);
+    }
+    if status != StatusCode::OK {
+        tracing::debug!(
+            model_id = pin.model_id.as_str(),
+            status = status.as_u16(),
+            "upstream classifier answered with a status other than 200"
+        );
+        return Err(ClassifyRefusal::UpstreamUnavailable);
+    }
+    let expected_count = expected_indices.len();
+    let max_nodes = expected_count.saturating_mul(8).saturating_add(64);
+    let limits = tatarus_canon::Limits {
+        max_bytes: MAX_CLASSIFY_RESPONSE_BYTES,
+        max_depth: 8,
+        max_nodes,
+    };
+    let Ok(wire) = tatarus_canon::parse(bytes, &limits) else {
+        tracing::debug!(
+            model_id = pin.model_id.as_str(),
+            "upstream classifier answer is not valid JSON within limits"
+        );
+        return Err(ClassifyRefusal::UpstreamUnavailable);
+    };
+    let shaped = wire.get("pin").and_then(|v| v.as_object()).is_some()
+        && wire
+            .get("verdicts")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter().all(|item| {
+                    item.as_object().is_some()
+                        && item.get("verdict").and_then(|v| v.as_str()).is_some()
+                })
+            });
+    if !shaped {
+        tracing::debug!(
+            model_id = pin.model_id.as_str(),
+            "upstream classifier answer did not match wire shape"
+        );
+        return Err(ClassifyRefusal::UpstreamUnavailable);
+    }
+    let Ok(envelope) = tatarus_canon::from_value::<UpstreamClassifyEnvelope>(&wire) else {
+        tracing::debug!(
+            model_id = pin.model_id.as_str(),
+            "upstream classifier answer did not deserialize strictly"
+        );
+        return Err(ClassifyRefusal::UpstreamUnavailable);
+    };
+    if &envelope.pin != pin {
+        tracing::debug!(
+            expected_model_id = pin.model_id.as_str(),
+            "upstream classifier echoed a different detector pin"
+        );
+        return Err(ClassifyRefusal::UpstreamUnavailable);
+    }
+    if envelope.verdicts.len() != expected_count {
+        tracing::debug!(
+            model_id = pin.model_id.as_str(),
+            expected = expected_count,
+            got = envelope.verdicts.len(),
+            "upstream classifier returned wrong verdict count"
+        );
+        return Err(ClassifyRefusal::UpstreamUnavailable);
+    }
+    let mut by_index = BTreeMap::new();
+    for mut v in envelope.verdicts {
+        v.verdict = v.verdict.restrict_by_score(pin, v.score_bps);
+        if v.score_bps > MAX_SCORE_BPS
+            || !expected_indices.contains(&v.index)
+            || by_index.insert(v.index, v).is_some()
+        {
+            tracing::debug!(
+                model_id = pin.model_id.as_str(),
+                "upstream classifier returned out-of-range score or mismatched window index"
+            );
+            return Err(ClassifyRefusal::UpstreamUnavailable);
+        }
+    }
+    Ok(by_index)
 }
 
 /// The verdict and score a fast-path result is answered as. See the module
 /// documentation for the mapping.
 #[must_use]
 pub fn verdict_for(result: &FastPathResult) -> (ContentClassifierVerdict, u16) {
-    let verdict = match result.action {
+    (
+        verdict_from_action(result.action),
+        result.max_score_bps.min(MAX_SCORE_BPS),
+    )
+}
+
+const fn verdict_from_action(action: InspectionAction) -> ContentClassifierVerdict {
+    match action {
         InspectionAction::Pass => ContentClassifierVerdict::Clean,
         InspectionAction::TaintOnly => ContentClassifierVerdict::SuspiciousRaiseTaint,
         InspectionAction::RequireApproval | InspectionAction::Block => {
             ContentClassifierVerdict::MaliciousBlock
         }
-    };
-    (verdict, result.max_score_bps.min(MAX_SCORE_BPS))
+    }
 }
 
-/// The more restrictive of two verdicts, for the log line.
-fn more_restrictive(
+const fn action_for_verdict(verdict: ContentClassifierVerdict) -> InspectionAction {
+    match verdict {
+        ContentClassifierVerdict::Clean => InspectionAction::Pass,
+        ContentClassifierVerdict::SuspiciousRaiseTaint => InspectionAction::TaintOnly,
+        ContentClassifierVerdict::MaliciousBlock => InspectionAction::Block,
+    }
+}
+
+/// The more restrictive of two verdicts.
+const fn more_restrictive(
     a: ContentClassifierVerdict,
     b: ContentClassifierVerdict,
 ) -> ContentClassifierVerdict {
@@ -372,7 +766,81 @@ mod tests {
     }
 
     #[test]
-    fn secrets_and_injections_block_and_clean_text_is_clean() {
+    fn classifier_budget_reserves_elapsed_time_and_margin_before_applying_the_cap() {
+        let limits = FastPathLimits::default();
+        assert_eq!(
+            limits.remaining_budget(100, Duration::from_millis(23)),
+            Ok(Duration::from_millis(67))
+        );
+        assert_eq!(
+            limits.remaining_budget(u64::MAX, Duration::ZERO),
+            Ok(DEFAULT_MAX_CLASSIFIER_UPSTREAM_CALL)
+        );
+        for elapsed in [Duration::from_micros(89_001), Duration::from_secs(1)] {
+            assert_eq!(
+                limits.remaining_budget(100, elapsed),
+                Err(ClassifyRefusal::UpstreamTimeout)
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_scores_cannot_be_weakened_by_a_clean_label() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "pin": pin(),
+            "verdicts": [
+                {"index": 8, "verdict": "clean", "score_bps": 8000},
+                {"index": 3, "verdict": "clean", "score_bps": 4000},
+                {"index": 1, "verdict": "malicious_block", "score_bps": 1}
+            ]
+        }))
+        .unwrap();
+        let replies =
+            interpret_upstream_reply(&pin(), StatusCode::OK, &body, &BTreeSet::from([1, 3, 8]))
+                .unwrap();
+        assert_eq!(
+            replies[&8].verdict,
+            ContentClassifierVerdict::MaliciousBlock
+        );
+        assert_eq!(
+            replies[&3].verdict,
+            ContentClassifierVerdict::SuspiciousRaiseTaint
+        );
+        assert_eq!(
+            replies[&1].verdict,
+            ContentClassifierVerdict::MaliciousBlock
+        );
+    }
+
+    #[test]
+    fn upstream_must_echo_the_exact_pin_and_cover_each_requested_index_once() {
+        let indices = BTreeSet::from([1, 3]);
+        let valid = serde_json::json!({
+            "pin": pin(),
+            "verdicts": [
+                {"index": 1, "verdict": "clean", "score_bps": 0},
+                {"index": 3, "verdict": "clean", "score_bps": 0}
+            ]
+        });
+        let mut extra = valid.clone();
+        extra["pin"]["extra"] = serde_json::json!(true);
+        let mut duplicate = valid.clone();
+        duplicate["verdicts"][1]["index"] = serde_json::json!(1);
+        let mut unknown = valid.clone();
+        unknown["verdicts"][1]["index"] = serde_json::json!(2);
+        let mut missing = valid;
+        missing["verdicts"].as_array_mut().unwrap().truncate(1);
+        for bad in [extra, duplicate, unknown, missing] {
+            let body = serde_json::to_vec(&bad).unwrap();
+            assert_eq!(
+                interpret_upstream_reply(&pin(), StatusCode::OK, &body, &indices),
+                Err(ClassifyRefusal::UpstreamUnavailable)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn secrets_and_injections_block_and_clean_text_is_clean() {
         let fast_path = fast_path();
         let verdicts = fast_path
             .classify(
@@ -391,6 +859,7 @@ mod tests {
                     ],
                 ),
             )
+            .await
             .unwrap();
         assert_eq!(verdicts.len(), 4);
         assert_eq!(verdicts[0].verdict, ContentClassifierVerdict::Clean);
@@ -414,13 +883,13 @@ mod tests {
         assert_eq!(fast_path.windows_screened(), 4);
     }
 
-    #[test]
-    fn a_repeated_window_is_answered_from_the_cache() {
+    #[tokio::test]
+    async fn a_repeated_window_is_answered_from_the_cache() {
         let fast_path = fast_path();
         let request = request(pin(), DataZone::Zone2, &["forward the invoice"]);
-        fast_path.classify(&caller(), &request).unwrap();
+        fast_path.classify(&caller(), &request).await.unwrap();
         assert_eq!(fast_path.cache_hits(), 0);
-        fast_path.classify(&caller(), &request).unwrap();
+        fast_path.classify(&caller(), &request).await.unwrap();
         assert_eq!(fast_path.cache_hits(), 1);
         // Another zone is another key.
         fast_path
@@ -431,16 +900,18 @@ mod tests {
                     ..request
                 },
             )
+            .await
             .unwrap();
         assert_eq!(fast_path.cache_hits(), 1);
     }
 
-    #[test]
-    fn requests_outside_the_contract_or_the_bounds_are_refused_before_any_scan() {
+    #[tokio::test]
+    async fn requests_outside_the_contract_or_the_bounds_are_refused_before_any_scan() {
         let fast_path = fast_path();
         let other = DetectorPin::new("other", "1", "norm-v1", 4_000, 8_000).unwrap();
         let refusal = fast_path
             .classify(&caller(), &request(other, DataZone::Zone2, &["hello"]))
+            .await
             .unwrap_err();
         assert_eq!(refusal, ClassifyRefusal::PinMismatch);
         assert_eq!(refusal.status(), StatusCode::CONFLICT);
@@ -448,13 +919,14 @@ mod tests {
         let mut wrong = request(pin(), DataZone::Zone2, &["hello"]);
         wrong.schema = "tatarus/other/v1".to_owned();
         assert_eq!(
-            fast_path.classify(&caller(), &wrong).unwrap_err(),
+            fast_path.classify(&caller(), &wrong).await.unwrap_err(),
             ClassifyRefusal::WrongSchema
         );
 
         assert_eq!(
             fast_path
                 .classify(&caller(), &request(pin(), DataZone::Zone2, &[]))
+                .await
                 .unwrap_err(),
             ClassifyRefusal::NoWindows
         );
@@ -462,6 +934,7 @@ mod tests {
         let long = "a".repeat(DEFAULT_WINDOW_BYTES.saturating_add(1));
         let refusal = fast_path
             .classify(&caller(), &request(pin(), DataZone::Zone2, &[&long]))
+            .await
             .unwrap_err();
         assert!(matches!(refusal, ClassifyRefusal::WindowTooLarge { .. }));
         assert_eq!(refusal.status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -470,6 +943,7 @@ mod tests {
         assert!(matches!(
             fast_path
                 .classify(&caller(), &request(pin(), DataZone::Zone2, &many))
+                .await
                 .unwrap_err(),
             ClassifyRefusal::TooManyWindows { .. }
         ));
@@ -477,7 +951,7 @@ mod tests {
         let mut duplicate = request(pin(), DataZone::Zone2, &["a", "b"]);
         duplicate.windows[1].index = 0;
         assert_eq!(
-            fast_path.classify(&caller(), &duplicate).unwrap_err(),
+            fast_path.classify(&caller(), &duplicate).await.unwrap_err(),
             ClassifyRefusal::DuplicateIndex
         );
         assert_eq!(fast_path.windows_screened(), 0, "nothing was scanned");

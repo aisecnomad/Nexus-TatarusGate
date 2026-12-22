@@ -91,7 +91,7 @@ async fn run(args: Args) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run(Args::parse()).await {
+    match Box::pin(run(Args::parse())).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // The chain names the file or step that failed. It holds no secret: the loaders

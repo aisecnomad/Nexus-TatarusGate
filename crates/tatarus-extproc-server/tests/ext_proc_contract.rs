@@ -446,7 +446,13 @@ async fn a_full_duplex_streamed_body_is_refused_before_the_engine() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_outcome_whose_record_outlives_the_stream_still_reaches_the_gateway() {
-    let harness = Harness::start_with(Script::default(), |mut settings| {
+    // Give the append a longer deadline than the entire stream. Sending the
+    // response immediately leaves the full stream budget for the HTTP/2 work.
+    let script = Script {
+        wal_deadline: Some(Duration::from_secs(3)),
+        ..Script::default()
+    };
+    let harness = Harness::start_with(script, |mut settings| {
         settings.stream_lifetime = Duration::from_millis(1_500);
         settings
     })
@@ -460,19 +466,28 @@ async fn an_outcome_whose_record_outlives_the_stream_still_reaches_the_gateway()
         "precondition: the request side ended early in the stream's lifetime"
     );
 
-    // The outcome's append waits on replicas slower than the WAL client's
-    // one-second deadline, and the stream's lifetime ends while it waits.
-    harness
-        .gateway
-        .replicas
-        .set_all(Mode::Slow(Duration::from_millis(2_500)));
-    tokio::time::sleep_until(opened.checked_add(Duration::from_millis(1_200)).unwrap()).await;
+    // The intent already reached quorum. Hold the outcome until the WAL
+    // deadline and verify that the backend response was processed first.
+    harness.gateway.replicas.set_all(Mode::Silent);
+    let before = harness.gateway.replicas.appends_attempted();
     stream.send(&response_headers("200")).await;
     response_continued(stream.next().await.unwrap());
     stream.send(&response_body(BACKEND_BODY)).await;
+    assert!(
+        eventually(|| {
+            harness.gateway.seen().responses.len() == 1
+                && harness.gateway.replicas.appends_attempted() > before
+        })
+        .await,
+        "the gateway began recording an answered call"
+    );
     assert_eq!(
         stream.finish().await,
         i32::from(Code::DEADLINE_EXCEEDED.value())
+    );
+    assert!(
+        harness.gateway.seen().records.is_empty(),
+        "the outcome must still be pending at stream expiry"
     );
 
     assert!(

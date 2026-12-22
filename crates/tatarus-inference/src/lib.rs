@@ -24,7 +24,7 @@
 //! | Well-formed verdict, pin echoed | [`apply_audit_verdict`] | [`apply_content_classifier_verdict`], combined with [`InspectionAction::restrict`] |
 //! | Deadline missed, inline mode | [`handle_inline_timeout_or_shed`] | deterministic result, flagged unavailable, plus [`handle_inline_timeout_or_shed`] |
 //! | Deadline missed, hold mode | [`hold_timeout_outcome`]; the audit continues in a [`PendingAudit`] for the caller's pending ticket | — |
-//! | Transport failure, HTTP status other than 200 | [`handle_deep_path_outage`] | deterministic result, flagged unavailable, plus taint |
+//! | Transport failure, HTTP status other than 200 | [`handle_deep_path_outage`] | deterministic result, flagged unavailable, plus taint. HTTP 424 preserves a known block for the whole batch |
 //! | Body outside the fixed schema | [`AuditorResponse::parse_fail_closed`]: unsure, approval | deterministic result, flagged unavailable, plus taint |
 //! | Pin not echoed, or auditor family is the proposer's | [`handle_deep_path_outage`] | deterministic result, flagged unavailable, plus taint |
 //!
@@ -64,9 +64,9 @@ pub use auditor::{
     MAX_AUDIT_RESPONSE_BYTES, PendingAudit, hold_timeout_outcome,
 };
 pub use classifier::{
-    CLASSIFY_PATH, CLASSIFY_REQUEST_SCHEMA, ClassifierClient, ClassifierEndpoint,
-    ClassifierFailure, DEFAULT_CLASSIFIER_DEADLINE, MAX_CLASSIFY_RESPONSE_BYTES, RemoteScreen,
-    ScreenError, ScreenOutcome,
+    CLASSIFY_BLOCKED_INCOMPLETE, CLASSIFY_PATH, CLASSIFY_REQUEST_SCHEMA, ClassifierClient,
+    ClassifierEndpoint, ClassifierFailure, DEFAULT_CLASSIFIER_DEADLINE,
+    MAX_CLASSIFY_RESPONSE_BYTES, RemoteScreen, ScreenError, ScreenOutcome,
 };
 pub use pin::{MAX_MODEL_FAMILY_BYTES, MAX_MODEL_ID_BYTES, MODEL_PIN_SCHEMA, ModelPin, PinError};
 pub use transport::TransportFault;

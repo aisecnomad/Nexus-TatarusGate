@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 509 of 3,889 requirements have an entry (451 of 2,757 security-critical): 6 full and 503 partial, over 1087 named tests.
+Branch `main`. 511 of 3,889 requirements have an entry (451 of 2,757 security-critical): 6 full and 505 partial, over 1091 named tests.
 
 ## By section
 
@@ -19,7 +19,7 @@ Branch `main`. 509 of 3,889 requirements have an entry (451 of 2,757 security-cr
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 15 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 20 |
 | Enforcement modes | MODE | 182 | 0 | 28 |
-| Request lifecycle | LIFE | 236 | 0 | 47 |
+| Request lifecycle | LIFE | 236 | 0 | 48 |
 | Identity and trust | IDN | 152 | 0 | 25 |
 | Delegation | DEL | 124 | 3 | 48 |
 | Authorization and policy | POL | 142 | 0 | 53 |
@@ -34,7 +34,7 @@ Branch `main`. 509 of 3,889 requirements have an entry (451 of 2,757 security-cr
 | Key management | KEY | 146 | 0 | 14 |
 | Threat model | THR | 218 | 0 | 3 |
 | Observability and audit | OBS | 171 | 0 | 50 |
-| Deployment, availability and performance | DEP | 310 | 0 | 39 |
+| Deployment, availability and performance | DEP | 310 | 0 | 40 |
 | Operations | OPS | 122 | 0 | 14 |
 | Build and release integrity | REL | 99 | 0 | 1 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
@@ -1045,6 +1045,20 @@ Tests:
 - `tatarus-pep::steps::a_workload_without_a_token_is_refused_whatever_the_adapter_reports`
 - `tatarus-pep::steps::a_user_at_the_edge_is_refused_if_a_token_or_a_verifier_answer_is_present`
 - `tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says`
+
+### LIFE-029: Gate 3 applies per-tenant bulkheads
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** One tenant opens more calls than it may hold, each in a delegation tree of its own. Those over the limit are refused at Check with 429 and Retry-After, and an agent of a second tenant is admitted by the same gateway. A place is free again once its call is forwarded, refused or abandoned.
+
+**Does not show.** The calls that fill the bulkhead are slow because their body never arrives. A call that was sent and waits for its backend is not counted. One gateway process runs, over loopback.
+
+Tests:
+- `tatarus-extproc-server::caller_limits::a_tenant_at_its_limit_leaves_room_for_another`
+- `tatarus-extproc-server::caller_limits::one_tree_cannot_hold_the_whole_gateway`
+- `tatarus-extproc-server::caller_limits::a_call_gives_its_place_back_when_it_is_answered`
+- `tatarus-extproc-server::caller_limits::an_abandoned_call_gives_its_place_back`
 
 ### LIFE-031: Gate 3 reserves budget for the call
 
@@ -5934,6 +5948,18 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
 - `tatarus-revocation-global::audit_regressions::a_kill_issued_with_the_outbox_full_is_reported_held_and_reaches_every_cluster`
+
+### DEP-242: Each tenant has a concurrency cap, enforced in memory before any call leaves the node
+
+Partial; not security-critical; components at level primitives.
+
+**Shows.** The cap is a count in the gateway's memory. The calls over it are refused at Check: no intent is written, no credential is asked for and no slot of the route's rate is taken. A second tenant is admitted while the first is at its cap.
+
+**Does not show.** The second tenant does not send at a steady rate, and neither its latency nor its success rate is measured. Calls that wait for their backend are not counted.
+
+Tests:
+- `tatarus-extproc-server::caller_limits::a_tenant_at_its_limit_leaves_room_for_another`
+- `tatarus-extproc-server::caller_limits::one_tree_cannot_hold_the_whole_gateway`
 
 ### DEP-246: One txn may make 200 calls by default
 

@@ -243,6 +243,7 @@ impl InspectionApi {
                 CALLER_NOT_ALLOWED,
             );
         }
+        let started = Instant::now();
         let max_nodes = self
             .fast_path
             .limits()
@@ -262,7 +263,11 @@ impl InspectionApi {
                 return self.refuse(caller, None, CLASSIFY_PATH, status, code);
             }
         };
-        match self.fast_path.classify(caller, &request) {
+        match self
+            .fast_path
+            .classify_since(caller, &request, started)
+            .await
+        {
             Ok(verdicts) => json(
                 StatusCode::OK,
                 &ClassifyEnvelope {

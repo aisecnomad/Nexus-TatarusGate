@@ -1,10 +1,11 @@
 //! Gate 5 relationship and task-scope gate (`RS1`, `POL-010`, `POL-129`, `DEP-126..129`).
 //!
-//! Wires [`RelationshipAdapter`] and a [`RelationshipStorePort`] (for example
+//! Wires a [`RelationshipAdapter`] and a relationship store (for example
 //! `tatarus-relationship-openfga::OpenFgaStore`) into [`super::Deployment`],
 //! enforcing tenant/store scope binding (`RS5`) and fail-closed refusal on
 //! denial, malformed record references, missing task scope, lock poison, or
-//! store outage.
+//! store outage. Calls ask the store side by side, each through a handle of its
+//! own ([`RelationshipStoreHandles`]), up to the store's own limit.
 //!
 //! The gate answers for one tenant's store. A rule route is bound only while
 //! the signed Registry places it in that tenant: the Registry's namespace of a
@@ -19,12 +20,12 @@ use std::sync::{Mutex, MutexGuard};
 
 use tatarus_canon::{Object, Value};
 use tatarus_core::{
-    BackendName, Effect, Namespace, Reason, Refusal, RouteId, Stage, Subject, TraceId, UnixMillis,
+    BackendName, Clock, Effect, Namespace, Reason, Refusal, RouteId, Stage, Subject, TraceId,
 };
 use tatarus_registry::{Registry, RouteEntry};
 use tatarus_relationship::{
     RecordRef, Relation, RelationshipAdapter, RelationshipOutcome, RelationshipQuery,
-    RelationshipStorePort, StoreId, TaskId, TypeError,
+    RelationshipStoreHandles, SharedRelationshipAdapter, StoreId, TaskId, TypeError,
 };
 
 use super::LockPoisoned;
@@ -131,8 +132,8 @@ impl RelationshipRouteRule {
 /// Fail-closed Gate 5 relationship and task-scope enforcer attached to a
 /// [`super::Deployment`].
 pub struct RelationshipGate {
-    adapter: Mutex<RelationshipAdapter>,
-    store: Mutex<Box<dyn RelationshipStorePort + Send>>,
+    adapter: SharedRelationshipAdapter,
+    store: Box<dyn RelationshipStoreHandles>,
     tenant: Namespace,
     store_id: StoreId,
     routes: BTreeMap<RouteId, RelationshipRouteRule>,
@@ -186,7 +187,7 @@ pub(crate) struct RelationshipCheckInput<'a> {
     pub(crate) arguments: &'a Object,
     pub(crate) tool_effect: Effect,
     pub(crate) trace_id: &'a TraceId,
-    pub(crate) now: UnixMillis,
+    pub(crate) clock: &'a dyn Clock,
 }
 
 impl RelationshipGate {
@@ -198,15 +199,15 @@ impl RelationshipGate {
     #[must_use]
     pub fn new(
         adapter: RelationshipAdapter,
-        store: Box<dyn RelationshipStorePort + Send>,
+        store: Box<dyn RelationshipStoreHandles>,
         tenant: Namespace,
         store_id: StoreId,
         routes: BTreeMap<RouteId, RelationshipRouteRule>,
     ) -> Self {
         let adapter = adapter.bind_scope(tenant.clone(), store_id.clone());
         Self {
-            adapter: Mutex::new(adapter),
-            store: Mutex::new(store),
+            adapter: SharedRelationshipAdapter::new(adapter),
+            store,
             tenant,
             store_id,
             routes,
@@ -384,19 +385,8 @@ impl RelationshipGate {
             tool_effect: input.tool_effect,
         };
 
-        // Fixed lock ordering: adapter first, store second.
-        let mut adapter = self.adapter.lock().map_err(|_| {
-            Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
-                .with_trace(input.trace_id.clone())
-                .with_retry_after_secs(1)
-        })?;
-        let mut store = self.store.lock().map_err(|_| {
-            Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
-                .with_trace(input.trace_id.clone())
-                .with_retry_after_secs(1)
-        })?;
-
-        match adapter.evaluate(&query, &mut **store, input.now) {
+        let mut store = self.store.handle();
+        match self.adapter.evaluate(&query, &mut *store, input.clock) {
             RelationshipOutcome::Allowed { .. } | RelationshipOutcome::Skipped { .. } => Ok(()),
             RelationshipOutcome::Denied { reason, .. } => {
                 Err(Refusal::new(reason, Stage::Authorize).with_trace(input.trace_id.clone()))
