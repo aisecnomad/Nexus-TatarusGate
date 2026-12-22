@@ -18,12 +18,16 @@ The ledger is [issue #1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/
 
 | ID | Review | Report |
 |---|---|---|
-| `TG-AUD-n` | Pull requests #2 to #155, 7 December | Parts [1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7487868375), [2](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7487872048), [3](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7487874990) and [4](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7487878252). Part 1 lists every ID |
-| `Grok-n` | Most of the Rust crates, 7 December | [One comment](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7487571398) |
+| `TG-AUD-n` | Pull requests #2 to #155, 7 December | [Index](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7487868375), findings [1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7487872048) and [2](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7487874990), [coverage](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7487878252) |
+| `Grok-n` | Selected Rust crates and documentation, 7 December | [One comment](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7487571398) |
 | `AG-AUD-n` | Pull requests #2 to #157, 7 December | [High](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7490832529), [medium](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7490835871), [low and informational](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7490839178) |
 | `NTG-SWARM-n` | The same pull requests, 7 December. Only what the reviews above had missed or understated | [High](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7491342077), [medium and lower](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7491342626) |
 | `CC-SWARM-n` | Closed pull requests, 8 December | [Summary](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7501393548), [001–012](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7501393937), [013–029](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7501394360), [030–046](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7501394823) and [follow-up index](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7501398978) |
-| `CCA-n` | Pull requests #2 to #174 and three more, 8 December | [Method](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7503940402), [medium](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7503941355), low [1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7503942329) and [2](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7503945131), [informational](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7503946077) |
+| `CCA-n` | Pull requests #2 to #174 and three more, 8 December | [Method](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7503940402), [medium](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7503941355), low [1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7503942329) and [2](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7503945131), [informational](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7503946077) and [coverage](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7503947127) |
+
+The inspection code also cites `TG-AUD-B8-022`. This identifier first appears
+in [commit 8c16f8a6](https://github.com/aisecnomad/Nexus-TatarusGate/commit/8c16f8a6e1f914a4d92662911bb2f6cb9536525a).
+Its source remains unverified because the linked TG-AUD index does not list it.
 
 ## IDs that name a pull request
 

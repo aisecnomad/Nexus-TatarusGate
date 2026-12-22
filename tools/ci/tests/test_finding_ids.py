@@ -11,6 +11,7 @@ PAGE = ROOT / "docs" / "kernel" / "finding-ids.md"
 # The forms that finding IDs have, with N for a number. On the page an `n` stands for it.
 FORMS = (
     r"[A-Z]+-(?:AUD|SWARM)-N",
+    r"[A-Z]+-AUD-BN-N",
     r"CCA-N",
     r"Grok-N",
     r"FN-N",
@@ -51,7 +52,7 @@ class FindingIds(unittest.TestCase):
             {"XY-AUD-n", "AG-AUD-n", "Fn-n", "M-n-n", "#n-Ln", "R2-Hn", "CA-Mn"},
         )
         self.assertEqual(
-            kinds("T-013 D4-01 D5-08 G2-04 R2-M8 R3-M8"),
-            {"T-n", "D4-n", "D5-n", "G2-n", "R2-Mn", "R3-Mn"},
+            kinds("TG-AUD-B8-022 T-013 D4-01 D5-08 G2-04 R2-M8 R3-M8"),
+            {"TG-AUD-Bn-n", "T-n", "D4-n", "D5-n", "G2-n", "R2-Mn", "R3-Mn"},
         )
         self.assertEqual(kinds("SHA-256 POL-047 INV-01 X86-64 CVE-2021-42574 GPL-3"), set())
