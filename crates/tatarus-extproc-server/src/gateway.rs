@@ -15,10 +15,13 @@
 
 use std::time::Duration;
 
-use tatarus_core::{OperationId, RouteId, TrustDomain, UnixMillis};
+use tatarus_core::{OperationId, Refusal, RouteId, TrustDomain, UnixMillis};
 use tatarus_envoy::{ExchangeBinding, RouteAudiencePort, StreamSettings, TokenExchangePort};
 use tatarus_extproc::{BackendResult, OutcomeRecord, WalIntentPort};
-use tatarus_pep::{CallTag, Orphan, Port, Ports, Reservation, ResponseReply, Target};
+use tatarus_mcp::HttpReply;
+use tatarus_pep::{
+    Admitted, Call, CallTag, Orphan, Port, Ports, Reservation, ResponseReply, Target,
+};
 
 use crate::peer::PresentedPeer;
 
@@ -134,6 +137,41 @@ pub trait RequestSink {
     /// carries. A header the server does not write, `authorization` or a
     /// name or value Envoy cannot carry, stops the call unsent.
     fn upstream_headers(&mut self) -> Vec<(String, String)>;
+
+    /// What the gateway answers itself, without the Engine and without the
+    /// tool server, or `None` for a request that goes through gates 4 to 8
+    /// (ADR 0033). Called at most once, after [`request_arrived`], and only on
+    /// a stream whose settings pass the conformance audit.
+    ///
+    /// The default answers nothing, so every request takes the full path.
+    ///
+    /// [`request_arrived`]: RequestSink::request_arrived
+    fn local_answer(&mut self, _call: &Call<'_>, _admitted: &Admitted<'_>) -> Option<LocalAnswer> {
+        None
+    }
+
+    /// Called when a [`LocalAnswer::Served`] reply has passed the last
+    /// revocation check and is about to leave. An error withholds it. A
+    /// gateway that keeps receipts records the decision here, so that no
+    /// receipt claims a reply the caller never got.
+    ///
+    /// # Errors
+    /// The refusal the caller is given instead of the reply.
+    fn answer_leaving(&mut self, _call: &Call<'_>) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+/// A reply the gateway writes itself instead of forwarding the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalAnswer {
+    /// The request is answered. The server judges the call once more against
+    /// the revocation copy before the reply leaves, and its rate slot stays
+    /// taken.
+    Served(HttpReply),
+    /// The request is refused. Its rate slot is released, as for every refusal
+    /// before the Engine.
+    Refused(HttpReply),
 }
 
 /// Everything one call needs, made at its start.

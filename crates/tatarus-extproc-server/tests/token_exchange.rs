@@ -29,8 +29,8 @@ use tatarus_connector::{
 };
 
 use common::deployment::{
-    AGENT_POD, CONNECTOR_RESOURCE, READ_TOOL, ROUTE, World, agent, backend_result,
-    canonical_tools_call, domain, issuer, mcp_headers, mint_credential, pod, scope,
+    AGENT_POD, CONNECTOR_RESOURCE, READ_TOOL, ROUTE, UNHELD_SESSION, World, agent, backend_result,
+    canonical_tools_call, domain, issuer, mcp_headers, mint_credential, open_session, pod, scope,
     token_service_id, tools_call,
 };
 use common::envoy::{
@@ -394,9 +394,10 @@ async fn submit_body(
     token: &str,
     body: &[u8],
 ) -> (Stream, ProcessingResponse) {
+    let session = open_session(envoy, &world.agent_certificate, ROUTE, token).await;
     let mut headers = World::check_headers(token);
     headers.extend(
-        mcp_headers()
+        mcp_headers(&session)
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned())),
     );
@@ -536,7 +537,8 @@ fn request(body: &[u8], token: &str) -> http::Request<Full<Bytes>> {
     let mut request = http::Request::post(CONNECTOR_RESOURCE)
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {token}"));
-    for (name, value) in mcp_headers() {
+    // The connector keeps no sessions, so any identifier does.
+    for (name, value) in mcp_headers(UNHELD_SESSION) {
         request = request.header(name, value);
     }
     request

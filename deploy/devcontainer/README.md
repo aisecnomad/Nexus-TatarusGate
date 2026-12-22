@@ -54,12 +54,14 @@ complete Docker-to-stock-Envoy deployment.
    | File | Expected value |
    | --- | --- |
    | `agent.pem`, `agent.key`, `ca.pem` | Pod-bound workload certificate chain, private key and trust bundle |
-   | `token`, `session` | Certificate-bound bearer token and MCP session ID as separate files, without trailing newlines. The session ID is 1–1,024 visible ASCII bytes (0x21–0x7E) |
+   | `token` | Certificate-bound bearer token, without a trailing newline |
    | `record` | One authorised record ID of 1–64 ASCII letters, digits, dots, underscores or hyphens, without a trailing newline |
    | `audit.key`, `arguments.key` | Independent raw 32-byte local signing seed and argument HMAC key |
 
 3. Run the host relay with the actual loopback listener and pinned Envoy
    SPIFFE identity. The route is fixed to `https://records.internal/mcp`.
+   The relay opens its own MCP session with the gateway before the first
+   read, so no session ID is provisioned.
 
    ```sh
    cargo build --locked -p tatarus-extproc-server --bin tatarus-devproxy
@@ -93,7 +95,7 @@ decimal seconds on a gateway 429 or 503. It never retries a read itself.
 | --- | --- |
 | 403 | Check `request_refused` for a local refusal or `gateway_refused` for a gateway 4xx other than 429. Correct the request or permissions before retrying. |
 | 429 | `gateway_throttled` means the read was refused at a limit. Respect the delay and check capacity or budget. |
-| 503 | Check transport and dependencies for `gateway_unavailable`. Receipt failure also withholds the answer and can leave no terminal event. |
+| 503 | Check transport and dependencies for `gateway_unavailable`. Receipt failure also withholds the answer and can leave no terminal event. A gateway that no longer holds the relay's session, as after a restart, is reported the same way. The next read opens a new session. |
 | 504 | `gateway_outcome_unknown` means the gateway reported an unknown result. Reconcile the call before another attempt. |
 
 A `gateway_pending` receipt without a terminal entry for the same local

@@ -900,7 +900,6 @@ async fn check_relay(
     };
     let record = "inv-2026-001";
     private("token", token.compact_jws.as_bytes());
-    private("session", common::deployment::SESSION.as_bytes());
     private("record", record.as_bytes());
     private("arguments.key", &random_array::<32>().unwrap());
     let seed = random_array::<32>().unwrap();

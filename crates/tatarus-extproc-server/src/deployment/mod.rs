@@ -66,6 +66,7 @@ mod relationship;
 mod release;
 mod response;
 mod security;
+mod session;
 mod spool;
 mod vault;
 
@@ -164,8 +165,8 @@ pub enum DeploymentError {
     /// The Registry was signed for another trust domain than the roots.
     #[error("the Registry's trust domain is not the trust roots'")]
     TrustDomain,
-    /// The process has no randomness for the argument-zone key.
-    #[error("no randomness for the argument-zone key: {0}")]
+    /// The process has no randomness for one of its own keys.
+    #[error("no randomness for a process key: {0}")]
     Randomness(#[from] tatarus_crypto::RandomError),
     /// The vault release authority could not install its revocation check.
     #[error("the vault release authority could not be armed")]
@@ -211,6 +212,7 @@ pub(crate) struct Shared {
     limiter: Mutex<RouteLimiter>,
     zones: ArgZoneIndex,
     zone_key: HmacKey,
+    sessions: session::SessionKey,
     clock: Arc<dyn Clock>,
     runtime: Handle,
     advisor: RwLock<Option<OpaAdvisor>>,
@@ -298,6 +300,10 @@ impl Shared {
         self.span_sink.read().ok().and_then(|g| g.clone())
     }
 
+    pub(crate) fn sessions(&self) -> &session::SessionKey {
+        &self.sessions
+    }
+
     pub(crate) fn zones(&self) -> (&ArgZoneIndex, &HmacKey) {
         (&self.zones, &self.zone_key)
     }
@@ -345,6 +351,7 @@ impl<X: ExchangeSource> Deployment<X> {
         let trust_domain = trust.roots.trust_domain().clone();
         let tenant = trust_domain.as_str().to_owned();
         let zone_key = HmacKey::from_secret(&Secret::<32>::random()?);
+        let sessions = session::SessionKey::generate()?;
         let releases = exchange.release_authority();
         if let Some(authority) = &releases {
             arm_release_oracle(authority, &replica, &tenant)?;
@@ -363,6 +370,7 @@ impl<X: ExchangeSource> Deployment<X> {
                 limiter: Mutex::new(RouteLimiter::new()),
                 zones: ArgZoneIndex::new(WorkloadIsolation::SharedMutable, 0),
                 zone_key,
+                sessions,
                 clock,
                 runtime,
                 advisor: RwLock::new(None),

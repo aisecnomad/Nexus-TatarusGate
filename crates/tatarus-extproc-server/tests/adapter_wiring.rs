@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::deployment::{
-    CONNECTOR_NAME, CONNECTOR_RESOURCE, PROTOCOL, READ_TOOL, REFUND_TOOL, ROUTE, SESSION, World,
-    agent, backend_result, canonical_tools_call, mcp_headers, tools_call,
+    CONNECTOR_NAME, CONNECTOR_RESOURCE, PROTOCOL, READ_TOOL, REFUND_TOOL, ROUTE, UNHELD_SESSION,
+    World, agent, backend_result, canonical_tools_call, mcp_headers, open_session, tools_call,
 };
 use common::envoy::{
     Harness, check_request, identity_of, request_body, request_headers, response_body,
@@ -47,10 +47,10 @@ use tatarus_vault::{
     VaultError, VaultSecretRef,
 };
 
-fn request_headers_of(token: &str) -> Vec<(String, String)> {
+fn request_headers_of(token: &str, session: &str) -> Vec<(String, String)> {
     let mut headers = World::check_headers(token);
     headers.extend(
-        mcp_headers()
+        mcp_headers(session)
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned())),
     );
@@ -64,8 +64,20 @@ fn as_refs(headers: &[(String, String)]) -> Vec<(&str, &str)> {
         .collect()
 }
 
+/// Opens a session on the route and admits one request under it.
 async fn admit(envoy: &mut common::envoy::Client, world: &World, token: &str) -> String {
-    let headers = request_headers_of(token);
+    let session = open_session(envoy, &world.agent_certificate, ROUTE, token).await;
+    admit_in(envoy, world, token, &session).await
+}
+
+/// Admits one request of a client that already holds `session`.
+async fn admit_in(
+    envoy: &mut common::envoy::Client,
+    world: &World,
+    token: &str,
+    session: &str,
+) -> String {
+    let headers = request_headers_of(token, session);
     let check = envoy
         .check(&check_request(
             Some(world.agent_certificate.clone()),
@@ -959,7 +971,8 @@ async fn vault_broker_exchange_injects_short_lived_secret_outbound_only_and_fail
     let mut envoy = harness.envoy().await;
 
     // 1. Short-lived vault credential is injected ONLY on the outbound header mutation.
-    let tag = admit(&mut envoy, &world, &token).await;
+    let session = open_session(&mut envoy, &world.agent_certificate, ROUTE, &token).await;
+    let tag = admit_in(&mut envoy, &world, &token, &session).await;
     let mut stream = envoy.process().await;
     stream.send(&request_headers(&tag, "/mcp")).await;
     continued_request_headers(stream.next().await.unwrap());
@@ -982,7 +995,7 @@ async fn vault_broker_exchange_injects_short_lived_secret_outbound_only_and_fail
         set.contains(&(
             "mcp-protocol-version".to_owned(),
             PROTOCOL.as_bytes().to_vec()
-        )) && set.contains(&("mcp-session-id".to_owned(), SESSION.as_bytes().to_vec()))
+        )) && set.contains(&("mcp-session-id".to_owned(), session.into_bytes()))
     );
     assert_eq!(vault_calls.load(Ordering::SeqCst), 1);
 
@@ -1518,7 +1531,8 @@ async fn unguarded_sibling_route_on_protected_backend_fails_closed_at_runtime() 
 
     // A call on the unguarded sibling route `billing-v2` targeting the same
     // protected backend must fail closed with 403 even though OpenFGA returns Ok((true, true)).
-    let headers = request_headers_of(&token);
+    let session = open_session(&mut envoy, &world.agent_certificate, "billing-v2", &token).await;
+    let headers = request_headers_of(&token, &session);
     let check = envoy
         .check(&check_request(
             Some(world.agent_certificate.clone()),
@@ -2401,7 +2415,7 @@ async fn namespace_tenant_kill_blocks_admitted_call_and_vault_credential_release
         "external vault must never be called after namespace revocation"
     );
 
-    let headers = request_headers_of(&token);
+    let headers = request_headers_of(&token, UNHELD_SESSION);
     let denied_check = envoy
         .check(&check_request(
             Some(world.agent_certificate.clone()),
@@ -2521,4 +2535,100 @@ async fn vault_tenant_namespace_mismatch_fails_closed_on_check_registry_and_exch
         "Gate 7 vault exchange must fail closed on backend namespace != vault tenant"
     );
     assert_eq!(vault_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_tool_list_is_recorded_and_is_withheld_when_it_cannot_be() {
+    let mut world = World::new();
+    let token = world.credential();
+
+    let dir = tempfile::tempdir().unwrap();
+    let stream_id = NodeInstanceId {
+        node_id: SpiffeId::parse("spiffe://acme.internal/ns/tatarus/sa/gateway").unwrap(),
+        pod_uid: None,
+    };
+    let config = SpoolConfig::new(dir.path().join("spool-list"), stream_id.clone(), 64);
+    let sealing_key = SealingKey::new(&Secret::<32>::random().unwrap()).unwrap();
+    let signer = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let link = Box::new(MemoryLedgerLink {
+        delivered: delivered.clone(),
+        receipts: 0,
+        checkpoints: 0,
+    });
+    let spool = Spool::open(
+        config,
+        sealing_key,
+        signer,
+        world.clock.clone(),
+        link,
+        Arc::new(NoObserver),
+    )
+    .unwrap();
+    let deployment = Arc::new(
+        world
+            .build_deployment_with(
+                Some(600),
+                world.exchange.clone(),
+                world
+                    .token_service
+                    .published_working_certificates()
+                    .to_vec(),
+            )
+            .with_receipt_spool(spool.recorder(), stream_id, 1)
+            .unwrap(),
+    );
+    let harness = Harness::start_gateway(
+        deployment,
+        world.take_ca(),
+        world.clock.clone(),
+        |settings| settings,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+    let session = open_session(&mut envoy, &world.agent_certificate, ROUTE, &token).await;
+    let list = br#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#;
+
+    let tag = admit_in(&mut envoy, &world, &token, &session).await;
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.unwrap());
+    stream.send(&request_body(list)).await;
+    let (status, _) = immediate_status(&stream.next().await.unwrap());
+    assert_eq!(status, 200);
+    assert_eq!(stream.finish().await, 0);
+
+    // The handshake left no receipt; the list left one, naming no tool.
+    let report = spool.shutdown(Duration::from_secs(5));
+    assert!(report.flushed, "spool must flush cleanly: {report:?}");
+    assert_eq!(report.receipts, 1);
+    let receipts: Vec<ReceiptEnvelopePayload> = delivered
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| match entry {
+            Spooled::Receipt(receipt) => Some(
+                serde_json::from_slice(&receipt.envelope.payload).expect("valid receipt payload"),
+            ),
+            Spooled::Checkpoint(_) => None,
+        })
+        .collect();
+    let body = &receipts[0].body;
+    assert_eq!(body.decision, ReceiptDecision::Allow);
+    assert_eq!(body.backend.as_ref().unwrap().as_str(), CONNECTOR_NAME);
+    assert!(body.tool.is_none());
+    assert!(body.operation_id.is_none());
+    assert!(body.dispatch_outcome.is_none());
+
+    // The spool has stopped, so a list can no longer be recorded.
+    let tag = admit_in(&mut envoy, &world, &token, &session).await;
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.unwrap());
+    stream.send(&request_body(list)).await;
+    let (status, body) = immediate_status(&stream.next().await.unwrap());
+    assert_eq!(status, 503);
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("record_unavailable"), "{body}");
+    assert!(!body.contains(READ_TOOL), "{body}");
 }

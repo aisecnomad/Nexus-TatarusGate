@@ -362,11 +362,16 @@ EG14 was, until one of them is removed.
 
 ## tatarus-extproc-server
 
-Limits of the server that runs, beyond those EG14 shares with the library.
+The gateway answers the MCP handshake and `tools/list` itself
+([ADR 0033](../adr/0033-the-gateway-answers-discovery.md)).
 
 | # | Severity | Limit | Do now | Structural fix |
 | --- | --- | --- | --- | --- |
 | SRV-1 | Medium | The gateway reads a tool server's list as one JSON page from a `tools/list` of the 2026-07-28 revision, sent with no `initialize` and no session. A server that pages its list, needs a session first, answers in server-sent events, speaks only an earlier revision or adds a member the revision does not define is unavailable, and so is every call to it (`only_a_complete_unique_correlated_result_is_an_inventory`). | Run the tool server statelessly with JSON responses, and serve its whole list in one page. | A session-holding client for the list, with a signed page bound. |
+| SRV-2 | Low | Legacy session identifiers are checked under a key each process draws at start. A restart ends every session, and a second replica answers 404 to a session the first issued (pinned by `another_process_does_not_honour_it`). Clients must initialize again. A session cannot be ended before its 24 hours by the client; a kill, a revocation or a changed signed entry still stops what it is used for. | Run one server per Envoy, as limit EG2 already asks. | A session key shared by the replicas and held in a key service. |
+| SRV-3 | Low | The gateway opens no session with the tool server. It forwards its own identifier with a legacy call, so a tool server that requires a session it issued refuses the call. `notifications/cancelled` is accepted and not forwarded, so a call that is running is not cancelled. | Front tool servers that keep no sessions. Rely on the call timeout. | A handshake with the tool server and a mapping of session and request identifiers (ADR 0013, item 8). |
+| SRV-4 | Low | A tool list is a mask and not a grant. The Token Service may still refuse a scope the caller's tree does not hold, and the advisor and relationship checks, which judge a call, are not asked about a list. A rule that holds a call for approval does not hide the tool. The mask follows grants, pins, kills and policy (pinned by `the_list_follows_grants_kills_and_quarantine_and_takes_no_cursor`). | Treat a listed tool as discovery. The decision on a call is the control. | Narrow the list by the tree's scope. |
+| SRV-5 | Info | Each `tools/list` fetches the tool server's list, and each handshake message and list takes a rate slot. | Size rate limits for one handshake per client session and the lists a client asks for. | Cache the list for the lifetime the tool server states, keyed by the signed backend entry. |
 
 ## controller/pkg/rollout (dormant)
 

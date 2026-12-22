@@ -24,13 +24,14 @@ use tatarus_crypto::random::random_array;
 use tatarus_envoy::config::{ExtProcBodyMode, StreamSettings};
 use tatarus_envoy::{
     EnvoyImmediateResponse, ExtAuthzOutcome, ExtProcRequestOutcome, HeaderMutation,
-    InboundHeaderNames, check_ext_authz,
+    InboundHeaderNames, audit_stream_settings, check_ext_authz,
 };
 use tatarus_extproc::{RequestOutcome, SentCall, process_request};
-use tatarus_pep::{Admitted, Call, PresentedToken};
+use tatarus_mcp::HttpReply;
+use tatarus_pep::{Admitted, Call, Ports as _, PresentedToken};
 use tokio::sync::oneshot;
 
-use crate::gateway::{CallParts, Gateway, RequestSink as _};
+use crate::gateway::{CallParts, Gateway, LocalAnswer, RequestSink as _};
 use crate::peer::PresentedPeer;
 use crate::pending::{CallTag, PendingCalls, RegisterError};
 use crate::proto::{ProtocolConfiguration, body_send_mode};
@@ -80,6 +81,8 @@ pub(crate) enum StreamOutcome<G: Gateway> {
     Forward(Box<Forwarded<G>>),
     /// Answer the caller now; nothing is forwarded.
     Immediate(EnvoyImmediateResponse),
+    /// Answer the caller with a reply the gateway wrote itself.
+    Reply(HttpReply),
 }
 
 /// A call every gate passed, ready for Envoy.
@@ -101,6 +104,7 @@ impl<G: Gateway> std::fmt::Debug for StreamOutcome<G> {
                 .field("operation", forwarded.sent.operation())
                 .finish_non_exhaustive(),
             Self::Immediate(response) => f.debug_tuple("Immediate").field(response).finish(),
+            Self::Reply(reply) => f.debug_tuple("Reply").field(reply).finish(),
         }
     }
 }
@@ -452,6 +456,15 @@ fn request_path<G: Gateway>(
     request_headers.extend_from_slice(caller_mcp);
     parts.ports.request_arrived(&request_headers, &stream.body);
 
+    // The handshake and the tool list are the gateway's own to answer. A
+    // stream whose settings fail the audit is not answered here: the request
+    // path below refuses it, as it refuses every call on such a stream.
+    if audit_stream_settings(&settings).is_ok()
+        && let Some(answer) = parts.ports.local_answer(call, &admitted)
+    {
+        return answer_locally(gateway, call, admitted, &mut parts.ports, answer);
+    }
+
     match process_request(
         call,
         admitted,
@@ -553,6 +566,47 @@ fn request_path<G: Gateway>(
                 }
             };
             StreamOutcome::Immediate(response)
+        }
+    }
+}
+
+/// Ends a call the gateway answered itself. Nothing is forwarded, no intent is
+/// written and no credential is minted.
+fn answer_locally<G: Gateway>(
+    gateway: &G,
+    call: &Call<'_>,
+    admitted: Admitted<'_>,
+    ports: &mut G::Ports,
+    answer: LocalAnswer,
+) -> StreamOutcome<G> {
+    match answer {
+        LocalAnswer::Served(reply) => {
+            // Gate 6 for an answer: a kill that arrived since admission, or a
+            // revocation copy that has gone stale, stops it as it would stop a
+            // dispatch.
+            let token = admitted.token().cloned();
+            let now = ports.revocation(call, token.as_ref());
+            match admitted.answered(now) {
+                Ok(owed) => {
+                    gateway.settle(owed);
+                    match ports.answer_leaving(call) {
+                        Ok(()) => StreamOutcome::Reply(reply),
+                        Err(refusal) => {
+                            StreamOutcome::Immediate(EnvoyImmediateResponse::from_refusal(refusal))
+                        }
+                    }
+                }
+                Err(mut refused) => {
+                    if let Some(debt) = refused.take_debt() {
+                        gateway.settle(debt);
+                    }
+                    StreamOutcome::Immediate(EnvoyImmediateResponse::from_pep_refused(&refused))
+                }
+            }
+        }
+        LocalAnswer::Refused(reply) => {
+            gateway.settle(admitted.abandon());
+            StreamOutcome::Reply(reply)
         }
     }
 }

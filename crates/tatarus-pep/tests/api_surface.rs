@@ -335,6 +335,7 @@ fn the_public_functions_are_exactly_these() {
         "obligation::Orphan::trace_id",
         "obligation::abandoned",
         "pipeline::Admitted::abandon",
+        "pipeline::Admitted::answered",
         "pipeline::Admitted::engine",
         "pipeline::Admitted::freshness",
         "pipeline::Admitted::tag",

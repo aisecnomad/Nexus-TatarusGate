@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::deployment::{
-    AGENT_POD, CONNECTOR_RESOURCE, READ_TOOL, ROUTE, SESSION, World, agent, canonical_tools_call,
-    domain, pod, tools_call,
+    AGENT_POD, CONNECTOR_RESOURCE, READ_TOOL, ROUTE, World, agent, canonical_tools_call, domain,
+    pod, tools_call,
 };
 use common::envoy::{
     GENEROUS, Harness, check_request, connect, envoy, identity_of, request_body, request_headers,
@@ -38,7 +38,7 @@ use tatarus_extproc_server::proto::{Mutation, Response as FilterResponse};
 use tatarus_mcp::limits::MAX_SESSION_ID_BYTES;
 use tatarus_net::{
     IdentitySource, PeerCredPolicy, PeerIdentity, ServerLimits, ServerTls, ServerTlsPolicy,
-    UdsClient, WorkloadIdentity, empty_response, json_response, read_limited, server_config,
+    UdsClient, WorkloadIdentity, json_response, read_limited, server_config,
 };
 use tatarus_revocation_state::{receipt::verify, signing_key_from_seed};
 use tempfile::TempDir;
@@ -98,7 +98,6 @@ impl Workspace {
             workload.private_key_pem().as_bytes(),
         );
         private_file(&root.join("ca.pem"), ca.bundle_pem().as_bytes());
-        private_file(&root.join("session"), SESSION.as_bytes());
         private_file(&root.join("record"), RECORD.as_bytes());
         private_file(&root.join("arguments.key"), &random_array::<32>().unwrap());
         private_file(&root.join("audit.key"), &audit_key);
@@ -157,7 +156,10 @@ struct Gateway {
     certificate: String,
     thumbprint: Sha256Digest,
     connections: AtomicUsize,
-    expected_session: String,
+    /// The session identifier the relay was given, and the one the processor
+    /// issued. They differ only when `shown_as` is set.
+    session: std::sync::Mutex<Option<(String, String)>>,
+    shown_as: Option<String>,
 }
 
 impl Gateway {
@@ -167,35 +169,27 @@ impl Gateway {
         assert_eq!(peer.certificate_thumbprint(), &self.thumbprint);
         assert_eq!(request.uri(), CONNECTOR_RESOURCE);
         let headers = request.headers();
-        assert_eq!(
-            headers.get("mcp-session-id").unwrap(),
-            self.expected_session.as_str()
-        );
-        let fields = [
-            (":authority", "gateway"),
-            (":scheme", "https"),
-            ("x-request-id", "req-1"),
-            (
-                "content-type",
-                headers.get("content-type").unwrap().to_str().unwrap(),
-            ),
-            (
-                "authorization",
-                headers.get("authorization").unwrap().to_str().unwrap(),
-            ),
-            (
-                "mcp-session-id",
-                headers.get("mcp-session-id").unwrap().to_str().unwrap(),
-            ),
-            (
-                "mcp-protocol-version",
-                headers
-                    .get("mcp-protocol-version")
-                    .unwrap()
-                    .to_str()
-                    .unwrap(),
-            ),
+        let text = |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_owned());
+        let mut fields = vec![
+            (":authority", "gateway".to_owned()),
+            (":scheme", "https".to_owned()),
+            ("x-request-id", "req-1".to_owned()),
+            ("content-type", text("content-type").unwrap()),
+            ("authorization", text("authorization").unwrap()),
         ];
+        // Only `initialize` comes without a session and a protocol version.
+        if let Some(sent) = text("mcp-session-id") {
+            let (shown, issued) = self.session.lock().unwrap().clone().expect("a session");
+            assert_eq!(sent, shown);
+            fields.push(("mcp-session-id", issued));
+            fields.push((
+                "mcp-protocol-version",
+                text("mcp-protocol-version").unwrap(),
+            ));
+        } else {
+            assert!(text("mcp-protocol-version").is_none());
+        }
+        let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
         // Start the HTTP/2 connection when the relay actually has a request.
         // Docker startup can outlast an idle processor connection.
         let mut client = connect(self.processor, self.identity.clone(), &server_id())
@@ -215,9 +209,27 @@ impl Gateway {
         let body = read_limited(request.into_body(), 4096).await.unwrap();
         stream.send(&request_body(&body)).await;
         match stream.next().await.unwrap().response.unwrap() {
+            // The gateway's own answer: a refusal, or its side of the
+            // handshake. Envoy sends it to the client as it is.
             FilterResponse::ImmediateResponse(response) => {
-                assert_eq!(response.status.unwrap().code, 503);
-                return empty_response(StatusCode::SERVICE_UNAVAILABLE);
+                let status = u16::try_from(response.status.unwrap().code).unwrap();
+                let mut reply = Response::builder().status(status);
+                for header in response
+                    .headers
+                    .iter()
+                    .flat_map(|mutation| mutation.set_headers.iter())
+                    .filter_map(|option| option.header.as_ref())
+                {
+                    let mut value = String::from_utf8(header.bytes().to_vec()).unwrap();
+                    if header.key == "mcp-session-id" {
+                        let shown = self.shown_as.clone().unwrap_or_else(|| value.clone());
+                        *self.session.lock().unwrap() = Some((shown.clone(), value));
+                        value = shown;
+                    }
+                    reply = reply.header(header.key.as_str(), value);
+                }
+                assert_eq!(stream.finish().await, 0);
+                return reply.body(Full::new(Bytes::from(response.body))).unwrap();
             }
             FilterResponse::RequestBody(response) => {
                 let Mutation::Body(bytes) = response
@@ -287,7 +299,7 @@ async fn isolated_workbench_read_reaches_the_engine() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_honours_the_mcp_session_limit() {
-    exercise_with_session(Transport::Handler, &"s".repeat(MAX_SESSION_ID_BYTES)).await;
+    exercise_with_session(Transport::Handler, Some("s".repeat(MAX_SESSION_ID_BYTES))).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -306,16 +318,42 @@ async fn relay_distinguishes_throttling_and_unknown_outcomes() {
     let (tx, rx) = oneshot::channel::<()>();
     let (send, receive) = tokio::sync::mpsc::channel::<Response<Full<Bytes>>>(1);
     let replies = Arc::new(Mutex::new(receive));
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let opened = handshakes.clone();
     let task = tokio::spawn(tatarus_net::serve(
         listener,
         workspace.tls.clone(),
         ServerLimits::default(),
         move |request, _| {
             let replies = replies.clone();
+            let opened = opened.clone();
             async move {
+                let session = request
+                    .headers()
+                    .get("mcp-session-id")
+                    .map(|v| v.to_str().unwrap().to_owned());
                 let body = read_limited(request.into_body(), 4096).await.unwrap();
-                assert_eq!(body, canonical_tools_call(READ_TOOL, RECORD, 1));
-                replies.lock().await.recv().await.unwrap()
+                let message: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                match message["method"].as_str() {
+                    Some("initialize") => {
+                        assert!(session.is_none());
+                        let number = opened.fetch_add(1, Ordering::SeqCst) + 1;
+                        Response::builder()
+                            .header("mcp-session-id", format!("session-{number}"))
+                            .body(Full::new(Bytes::from_static(b"{}")))
+                            .unwrap()
+                    }
+                    Some("notifications/initialized") => Response::builder()
+                        .status(202)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                    _ => {
+                        let number = opened.load(Ordering::SeqCst);
+                        assert_eq!(session.unwrap(), format!("session-{number}"));
+                        assert_eq!(body, canonical_tools_call(READ_TOOL, RECORD, 1));
+                        replies.lock().await.recv().await.unwrap()
+                    }
+                }
             }
         },
         async {
@@ -331,6 +369,9 @@ async fn relay_distinguishes_throttling_and_unknown_outcomes() {
         (429, &["1", "2"], 429, None, "gateway_throttled"),
         (429, &["never"], 429, None, "gateway_throttled"),
         (401, &["1"], 403, None, "gateway_refused"),
+        // The gateway lost the session, so the next call opens another.
+        (404, &[], 503, None, "gateway_unavailable"),
+        (503, &["2"], 503, Some("2"), "gateway_unavailable"),
     ];
     for &(code, delays, expected, retry, _) in cases {
         let mut response = Response::builder()
@@ -365,6 +406,7 @@ async fn relay_distinguishes_throttling_and_unknown_outcomes() {
                 .is_empty()
         );
     }
+    assert_eq!(handshakes.load(Ordering::SeqCst), 2);
     drop(relay);
     tx.send(()).unwrap();
     task.await.unwrap();
@@ -374,7 +416,7 @@ async fn relay_distinguishes_throttling_and_unknown_outcomes() {
     let journal = root.join("receipts");
     assert_eq!(
         verify(&journal, "devproxy", &key, None).unwrap().sequence,
-        12
+        16
     );
     let log = fs::read_to_string(&journal).unwrap();
     let mut entries = log.lines().map(|line| {
@@ -447,10 +489,10 @@ impl Ingress {
 }
 
 async fn exercise(transport: Transport) {
-    exercise_with_session(transport, SESSION).await;
+    exercise_with_session(transport, None).await;
 }
 
-async fn exercise_with_session(transport: Transport, session: &str) {
+async fn exercise_with_session(transport: Transport, shown_as: Option<String>) {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut world = World::new();
     let ca = world.take_ca();
@@ -471,7 +513,8 @@ async fn exercise_with_session(transport: Transport, session: &str) {
         certificate: tatarus_extproc_server::peer::percent_encode(&workspace.certificate),
         thumbprint: workspace.thumbprint,
         connections: AtomicUsize::new(0),
-        expected_session: session.to_owned(),
+        session: std::sync::Mutex::new(None),
+        shown_as,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -528,12 +571,6 @@ async fn exercise_with_session(transport: Transport, session: &str) {
         ))
     } else {
         let opts = workspace.options(address);
-        let path = root.join("session");
-        private_file(&path, &vec![b's'; MAX_SESSION_ID_BYTES.saturating_add(1)]);
-        assert!(Relay::open(&opts).is_err());
-        private_file(&path, b"space here");
-        assert!(Relay::open(&opts).is_err());
-        private_file(&path, session.as_bytes());
         Ingress::Handler(Box::new(Relay::open(&opts).unwrap()))
     };
     let read = || call(tools_call(READ_TOOL, RECORD, 1));
@@ -562,11 +599,12 @@ async fn exercise_with_session(transport: Transport, session: &str) {
         let response = client.submit(refused).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
-    assert_eq!(gateway.connections.load(Ordering::SeqCst), 1);
+    // The handshake and the first call.
+    assert_eq!(gateway.connections.load(Ordering::SeqCst), 3);
     world.replicas.set_all(common::Mode::Refuse);
     let refused = client.submit(read()).await;
     assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(gateway.connections.load(Ordering::SeqCst), 2);
+    assert_eq!(gateway.connections.load(Ordering::SeqCst), 4);
     assert_eq!(world.exchange.asked.lock().unwrap().len(), 1);
     let records = world.replicas.sorted(&world.pki.roots);
     assert_eq!(records.intents.len(), 1);

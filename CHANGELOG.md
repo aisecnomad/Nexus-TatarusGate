@@ -8,7 +8,21 @@ until the first stable release.
 
 ## [Unreleased]
 
+### Changed
+- **Breaking:** a legacy-era `tools/call` through `tatarus-extproc-server`
+  needs an `Mcp-Session-Id` that the gateway issued at `initialize`. A request
+  with any other identifier is answered HTTP 404, and the client initializes
+  again (ADR 0033).
+- A team policy must permit `tools/list` for a tool to be listed.
+- `tatarus-devproxy` performs the handshake itself and no longer reads a
+  `session` input file.
+
 ### Added
+- `tatarus-extproc-server` answers `initialize`, `ping`, the legacy
+  notifications, `server/discover` and `tools/list`, after identity, token and
+  rate admission and the revocation check. The list shows only tools whose
+  served definition matches its signed pin and that the caller may use
+  (ADR 0033).
 - JSON Schema definitions for TaskGrant, Refusal, KillSwitchSignal,
   AgentManifest and GatewayRequest wire types (`schemas/`).
 - Community health files: CODE_OF_CONDUCT.md, GOVERNANCE.md, SUPPORT.md,
