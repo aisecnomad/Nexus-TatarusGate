@@ -3,7 +3,7 @@
 use super::{Destination, Inventory, InventoryProbe, Pilot, run_read_pilot};
 use crate::{
     AGENT_POD, GENEROUS, MintedToken, Outcome, READ_TOOL, TokenService, TokenServiceProcess, World,
-    mint_credential, pod, request, tools_call,
+    gateway_session, mint_credential, pod, request_in, tools_call,
 };
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -68,6 +68,9 @@ pub(super) async fn measure(
     let mut healthy = [0; 100];
     let mut unavailable = [0; 100];
     assert_eq!(transactions.len(), healthy.len());
+    // The gateway holds a session to its user, agent, pod and route, so one
+    // covers every transaction.
+    let session = gateway_session(client, destination, &transactions[0].compact_jws).await;
     for (index, (ok, outage)) in healthy.iter_mut().zip(&mut unavailable).enumerate() {
         let count = index.checked_add(1).unwrap();
         let id = u64::try_from(count).unwrap();
@@ -95,7 +98,7 @@ pub(super) async fn measure(
             ),
         ] {
             mode.lock().unwrap().scenario = scenario;
-            let call = request(&body, &transactions[index].compact_jws);
+            let call = request_in(&session, &body, &transactions[index].compact_jws);
             let start = Instant::now();
             let deadline = start.checked_add(GENEROUS).unwrap();
             let reply = client

@@ -587,8 +587,17 @@ async fn run_read_pilot(pilot: Pilot) {
         timing::write_report(&report);
         return;
     }
+    let session = gateway_session(&client, &destination, &minted.compact_jws).await;
     if let Pilot::Buffered(trial) = pilot {
-        let report = measure_reads(&client, &destination, &minted, &mode, &observed.reads).await;
+        let report = measure_reads(
+            &client,
+            &destination,
+            &session,
+            &minted,
+            &mode,
+            &observed.reads,
+        )
+        .await;
         drop(envoy);
         harness.stop().await;
         stop.send(()).unwrap();
@@ -613,7 +622,7 @@ async fn run_read_pilot(pilot: Pilot) {
         let denied = client
             .send(
                 &destination,
-                request(altered.as_bytes(), &minted.compact_jws),
+                request_in(&session, altered.as_bytes(), &minted.compact_jws),
                 GENEROUS,
             )
             .await
@@ -624,7 +633,11 @@ async fn run_read_pilot(pilot: Pilot) {
         // Even the exact annotation grant cannot stand in for the task grant,
         // ticket and preview. The write must stop before an intent or mint.
         let denied = client
-            .send(&destination, request(write, &minted.compact_jws), GENEROUS)
+            .send(
+                &destination,
+                request_in(&session, write, &minted.compact_jws),
+                GENEROUS,
+            )
             .await
             .unwrap();
         assert!(denied.status().is_client_error());
@@ -653,7 +666,8 @@ async fn run_read_pilot(pilot: Pilot) {
         return;
     }
     let call = || {
-        request(
+        request_in(
+            &session,
             &tools_call(READ_TOOL, "inv-2026-001", 1),
             &minted.compact_jws,
         )
@@ -758,6 +772,7 @@ async fn run_read_pilot(pilot: Pilot) {
 async fn measure_reads(
     client: &tatarus_net::Client,
     destination: &Destination,
+    session: &str,
     minted: &MintedToken,
     mode: &Mutex<InventoryProbe>,
     reads: &AtomicUsize,
@@ -774,7 +789,7 @@ async fn measure_reads(
     ] {
         mode.lock().unwrap().scenario = scenario;
         for attempt in 1..=2 {
-            let call = request(&body, &minted.compact_jws);
+            let call = request_in(session, &body, &minted.compact_jws);
             let start = tokio::time::Instant::now();
             let deadline = start.checked_add(GENEROUS).unwrap();
             let response = client
@@ -926,7 +941,10 @@ async fn check_mcp_client(
             .args(["--mode", mode])
             .kill_on_drop(true)
             .output();
-        let output = tokio::time::timeout(GENEROUS, run)
+        // A new interpreter imports the whole SDK before it sends anything,
+        // which from a cold file cache can outlast one gateway deadline. This
+        // bound only stops a hang.
+        let output = tokio::time::timeout(GENEROUS.saturating_mul(12), run)
             .await
             .expect("the MCP client did not finish")
             .unwrap();
