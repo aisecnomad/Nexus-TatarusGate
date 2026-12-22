@@ -1,6 +1,7 @@
 //! Per-tree call counters for the behaviour detector.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use tatarus_core::{BackendName, Sha256Digest, SpiffeId, ToolName, UnixMillis};
 
@@ -27,7 +28,7 @@ pub struct TreeCounters {
     /// Total calls made by this tree, including denied ones.
     pub total_calls: u64,
     /// Timestamps of recent calls, used for the sliding frequency window.
-    /// Kept sorted; entries older than the window are drained on each check.
+    /// Each check drains entries older than the longest retained window.
     pub recent_timestamps: Vec<UnixMillis>,
     /// The backend owning `last_tool`, when provided by the caller.
     pub last_backend: Option<BackendName>,
@@ -40,6 +41,8 @@ pub struct TreeCounters {
     pub in_flight: u32,
     /// Window timestamps to keep whatever the profile of one check allows.
     retain_window: usize,
+    /// Minimum duration of history when a tree can change profiles.
+    retain_window_ms: u64,
 }
 
 impl TreeCounters {
@@ -54,16 +57,17 @@ impl TreeCounters {
             call_signatures: BTreeMap::new(),
             in_flight: 0,
             retain_window: 0,
+            retain_window_ms: 0,
         }
     }
 
     /// A fresh counter set for a tree whose calls may be checked against
-    /// different profiles. `largest_window_limit` is the highest
-    /// `max_calls_per_window` among them: a check under a lower one then keeps
-    /// the history that a higher one counts.
+    /// different profiles. Keep the largest limit and the longest duration
+    /// independently, even when they come from different profiles.
     #[must_use]
-    pub fn retaining(largest_window_limit: u64) -> Self {
+    pub fn retaining(largest_window_limit: u64, longest_window_ms: u64) -> Self {
         Self {
+            retain_window_ms: longest_window_ms,
             retain_window: usize::try_from(largest_window_limit)
                 .unwrap_or(usize::MAX)
                 .saturating_add(1),
@@ -81,14 +85,17 @@ impl TreeCounters {
         self.recent_timestamps.push(now);
     }
 
-    /// How many calls fall within the last `window_ms` milliseconds.
-    #[cfg(test)]
-    pub(crate) fn calls_in_window(&mut self, now: UnixMillis, window_ms: u64) -> u64 {
-        let cutoff = now
-            .as_millis()
-            .saturating_sub(i64::try_from(window_ms).unwrap_or(i64::MAX));
-        self.recent_timestamps.retain(|ts| ts.as_millis() >= cutoff);
-        u64::try_from(self.recent_timestamps.len()).unwrap_or(u64::MAX)
+    /// Count retained attempts in this window without discarding the history
+    /// needed to check another duration.
+    #[must_use]
+    pub fn calls_in_window(&self, now: UnixMillis, window_ms: u64) -> u64 {
+        let cutoff = now.minus(Duration::from_millis(window_ms));
+        let count = self
+            .recent_timestamps
+            .iter()
+            .filter(|ts| **ts >= cutoff)
+            .count();
+        u64::try_from(count).unwrap_or(u64::MAX)
     }
 
     /// Prunes expired window entries first, records `now` while capping
@@ -101,10 +108,8 @@ impl TreeCounters {
         window_ms: u64,
         max_retained: usize,
     ) -> u64 {
-        let cutoff = now
-            .as_millis()
-            .saturating_sub(i64::try_from(window_ms).unwrap_or(i64::MAX));
-        self.recent_timestamps.retain(|ts| ts.as_millis() >= cutoff);
+        let cutoff = now.minus(Duration::from_millis(window_ms.max(self.retain_window_ms)));
+        self.recent_timestamps.retain(|ts| *ts >= cutoff);
         let cap = max_retained.max(1);
         if self.recent_timestamps.len() >= cap {
             let excess = self
@@ -114,7 +119,11 @@ impl TreeCounters {
             self.recent_timestamps.drain(..excess);
         }
         self.recent_timestamps.push(now);
-        u64::try_from(self.recent_timestamps.len()).unwrap_or(u64::MAX)
+        if window_ms < self.retain_window_ms {
+            self.calls_in_window(now, window_ms)
+        } else {
+            u64::try_from(self.recent_timestamps.len()).unwrap_or(u64::MAX)
+        }
     }
 
     /// Records a tool call and returns the consecutive-repetition count.
@@ -200,7 +209,8 @@ mod tests {
 
         // 5-second window from t=10000: only t=5000 and t=9500 are in range.
         assert_eq!(c.calls_in_window(UnixMillis(10_000), 5_000), 2);
-        assert_eq!(c.recent_timestamps.len(), 2);
+        assert_eq!(c.record_and_count_window(UnixMillis(10_000), 5_000, 64), 3);
+        assert_eq!(c.recent_timestamps.len(), 3);
     }
 
     #[test]

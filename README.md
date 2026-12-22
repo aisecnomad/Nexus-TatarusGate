@@ -43,8 +43,8 @@ flowchart LR
 | Step | What the gateway does |
 |------|-----------------------|
 | **Authenticate** | Checks the workload's SPIFFE ID and a delegation token bound to its certificate and pod |
-| **Revoke** | Checks signed revocations. Once its copy is 5 seconds old it refuses new transactions, and every call on a route whose server has a write tool. On a read-only server, transactions already running carry on |
-| **Admit** | Applies the route's rate limit and an in-flight cap |
+| **Revoke** | The standalone gateway checks signed revocations. Without a verified heartbeat, or when that heartbeat is at least five seconds old, it refuses further calls, including reads |
+| **Admit** | Applies the route's rate limit and caps concurrent requests globally, per caller namespace and per delegation tree within a namespace |
 | **Validate** | Matches the tool to its signed, pinned definition and checks the arguments against its schema (a [documented subset](docs/adr/0014-argument-schema-validation.md) of JSON Schema) |
 | **Authorize** | Evaluates Cedar, default deny, over a signed platform floor and team bundle |
 | **Bound** | Limits rate, repetition, identical calls and concurrency per delegation tree. A route may [sign its own values](docs/adr/0034-behaviour-limits-are-a-signed-route-setting.md) |
@@ -52,7 +52,7 @@ flowchart LR
 | **Dispatch** | Gets a backend credential for that one operation, which the agent never holds |
 | **Release** | Parses the answer, rebuilds it from what it parsed and records a signed outcome. A JSON-RPC error or an unreadable answer is withheld; a tool's own `isError` result reaches the caller |
 
-A step that cannot be completed refuses the call. A check after dispatch can withhold an answer and cannot undo what the backend has committed.
+The [Release 1a gateway](docs/release-contract.md#the-path) skips content inspection at gate 6. Before dispatch, an evaluation error denies the call. At gate 8, the gateway validates the MCP response and records the outcome. If the receipt write fails, the gateway can [release a valid response marked unrecorded](crates/tatarus-extproc-server/src/deployment/response.rs). Withholding a response cannot undo a committed backend action.
 
 It also answers the MCP handshake and `tools/list` for revisions `2025-06-18`, `2025-11-25` and `2026-07-28`. The list shows only tools whose served definition matches its signed pin, that the agent is granted and that policy lets it list. A listed tool can still be refused when called. Both are answered only for an agent with a grant on that server. They are counted apart from calls, at most 120 a minute for each caller and fewer on a route with a low rate ([SRV-5](docs/kernel/known-limits.md)).
 
@@ -111,7 +111,7 @@ get_record inv-2026-999: tool error
 annotate_record: refused: The call could not be authorized.
 ```
 
-[`client.py`](examples/mcp-client/client.py) is what an agent needs: a workload certificate, a delegation token bound to it, and the gateway's address and identity. The keys, policy and registry here are test fixtures, and this is not a qualified deployment.
+[`client.py`](examples/mcp-client/client.py) connects to the gateway address with a workload certificate, a delegation token bound to it and the expected SPIFFE ID. The HTTP authority is `records.internal`, the pilot's registered tool server. The keys, policy and registry here are test fixtures. This exercise does not qualify a deployment.
 
 ### 2. Revocation and audit demo (Python reference, < 2 min)
 
@@ -154,9 +154,9 @@ None of these is on the gateway's request path today.
 
 | Design element | Where it stands |
 |----------------|-----------------|
-| Content inspection of arguments and results | `tatarus-inspectd` (experimental) serves deterministic scanners, and can queue work for an auditor model you run. No model ships |
-| Taint tracking across a delegation tree | Library code; the gateway has no live source and treats taint as unknown |
-| Human approval in normal operation | Library API and verifier service exist; the standalone gateway takes an approval only in its engineering pilot |
+| Content inspection of arguments and results | Experimental `tatarus-inspectd` offers deterministic scanners, an optional upstream classifier and a queue for an operator-supplied auditor model. No model ships. Review the [local scanner results](docs/benchmark-results-local-scanners.md) separately |
+| Taint tracking across a delegation tree | The standalone gateway lacks a live source and treats unknown taint as fully tainted. Embedders can provide a [live taint source](crates/tatarus-extproc-server/src/deployment/mod.rs) |
+| Human approval in normal operation | The standalone gateway refuses high-impact calls. A trusted embedded [approval host](docs/how-to/service-approval-ceremony.md) can stage the engineering pilot's annotation operation |
 | A2A call mediation | Not built |
 | Model API mediation and egress control | The boundary sidecar and `tatarus-engined` are experimental; the `tatarus-egress` crate is in no binary |
 | Streaming answers to the caller | Not built. Each answer is buffered, checked and rebuilt |
@@ -191,7 +191,7 @@ The Token Service exchanges a token at each hop, using [RFC 8693](https://www.rf
 
 ## Build and supply-chain controls
 
-[Verified CI](.github/workflows/verified-ci.yml) enforces these workspace, dependency, and pipeline controls on every PR and push to `main` ([`Cargo.toml`](Cargo.toml), [`deny.toml`](deny.toml), [`osv-scanner.toml`](osv-scanner.toml)):
+[Verified CI](.github/workflows/verified-ci.yml) enforces these workspace, dependency, and pipeline controls on every PR and push to `main` ([`Cargo.toml`](Cargo.toml), [`deny.toml`](deny.toml)). Source provenance, the SBOM and the Scorecard have workflows of their own.
 
 | Control | Enforced rule |
 |---------|--------------|
@@ -199,7 +199,7 @@ The Token Service exchanges a token at each hop, using [RFC 8693](https://www.rf
 | **Memory & panic safety** | `forbid(unsafe_code)` plus `deny` on `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, and truncation casts |
 | **Single crypto & TLS 1.3** | `aws-lc-rs` only via `tatarus-crypto`; `ring`, `openssl`, `openssl-sys`, `native-tls` banned; TLS 1.2 not compiled in |
 | **No ambient network trust** | `reqwest`, `rustls-native-certs`, and `webpki-roots` banned; all TLS uses `tatarus-net` with explicit trust bundles |
-| **Dependency, OSV & licence audit** | `cargo-deny` + `osv-scanner` enforce RustSec/OSV advisories, permissive licence allowlist (no AGPL/SSPL/RSAL/BUSL), and crates.io-only sources |
+| **Dependency & licence audit** | `cargo-deny` checks RustSec advisories, the licence allowlist and crates.io-only sources. The separate [Scorecard](.github/workflows/scorecard.yml) workflow reports findings on `main` and weekly. Its OSV checks are advisory. |
 | **Cross-language verification & CI attestation** | Rust/Go/Python JCS differential fuzzing (`canon-difffuzz`), SHA-pinned GitHub Actions, read-only default token, [SLSA source provenance](.github/workflows/slsa-provenance.yml), [CycloneDX SBOM](.github/workflows/sbom.yml), OpenSSF Scorecard |
 
 ---

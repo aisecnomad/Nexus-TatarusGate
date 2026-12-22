@@ -311,7 +311,8 @@ mod tests {
             ..DEFAULT_PROFILE
         };
         let clock = ManualClock::new(UnixMillis(100_000));
-        let mut counters = TreeCounters::retaining(loose.max_calls_per_window);
+        let mut counters =
+            TreeCounters::retaining(loose.max_calls_per_window, loose.frequency_window_ms);
         let r = record();
         for _ in 0..100 {
             assert!(check(&loose, &mut counters, &r, &clock).is_pass());
@@ -364,7 +365,7 @@ mod tests {
             "call_signatures grew to {}",
             counters.call_signatures.len()
         );
-        // Advancing past the 1,000 ms window drains old timestamps cleanly.
+        // No calls remain in the 1,000 ms window.
         assert_eq!(counters.calls_in_window(UnixMillis(60_000), 1_000), 0);
     }
 }

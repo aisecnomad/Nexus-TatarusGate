@@ -19,7 +19,7 @@ use tatarus_core::{
 use tatarus_crypto::sha256;
 use thiserror::Error;
 
-use crate::fast_path::{FindingCategory, InspectionAction};
+use crate::fast_path::{DetectorPin, FindingCategory, InspectionAction};
 use crate::normalize::normalize_for_screening;
 use crate::streaming::DEFAULT_MAX_TOOL_CALL_BYTES;
 
@@ -780,6 +780,21 @@ pub enum ContentClassifierVerdict {
     SuspiciousRaiseTaint,
     /// Malicious: block item and raise tree taint.
     MaliciousBlock,
+}
+
+impl ContentClassifierVerdict {
+    /// Apply the detector's score thresholds while retaining any stronger
+    /// explicit verdict. Both classifier clients use this before caching.
+    #[must_use]
+    pub const fn restrict_by_score(self, pin: &DetectorPin, score_bps: u16) -> Self {
+        if pin.is_blocking(score_bps) {
+            Self::MaliciousBlock
+        } else if matches!(self, Self::Clean) && pin.is_uncertain(score_bps) {
+            Self::SuspiciousRaiseTaint
+        } else {
+            self
+        }
+    }
 }
 
 /// Maps a larger content classifier verdict to its restrict-only outcome

@@ -167,7 +167,10 @@ unless set, 4 MiB at most) is not sent, and the call is denied
 
 `consult` blocks the calling thread until the answer or the deadline
 ([OA2](../kernel/known-limits.md#tatarus-advisor-opa)). In an asynchronous
-service, call the Engine from a blocking task.
+service, call the Engine from a blocking task. Threads that share one Engine
+share it as `tatarus_engine::SharedEngine`, each with its own clone of the
+adapter. Their calls then wait for OPA side by side, and the Engine is held only
+to count them. The processing server does this.
 
 ## What each failure does
 

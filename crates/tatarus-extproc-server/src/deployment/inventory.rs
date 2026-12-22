@@ -193,17 +193,20 @@ mod tests {
     /// members the revision requires stand beside the list, and a gateway
     /// that refuses them serves nothing in front of a standard server.
     #[test]
-    fn a_list_from_the_official_sdk_server_is_an_inventory() {
+    fn a_list_from_the_official_sdk_server_is_an_inventory()
+    -> Result<(), tatarus_crypto::random::RandomError> {
+        let id = u32::from_be_bytes(random_array()?).to_string();
         let body = concat!(
-            r#"{"jsonrpc":"2.0","id":"12345","result":{"cacheScope":"private","#,
+            r#"{"jsonrpc":"2.0","id":"$id","result":{"cacheScope":"private","#,
             r#""resultType":"complete","tools":[{"description":"Read one record.","#,
             r#""inputSchema":{"type":"object","properties":{"record_id":{"type":"string"}},"#,
             r#""required":["record_id"]},"name":"get_record","outputSchema":{"#,
             r#""properties":{"result":{"type":"string"}},"required":["result"],"#,
             r#""type":"object"}}],"ttlMs":0,"_meta":{"#,
             r#""io.modelcontextprotocol/serverInfo":{"name":"probe","version":""}}}}"#
-        );
-        let tools = definitions(body.as_bytes(), "12345");
+        )
+        .replace("$id", &id);
+        let tools = definitions(body.as_bytes(), &id);
         assert_eq!(
             tools
                 .as_deref()
@@ -212,6 +215,7 @@ mod tests {
                 .and_then(Value::as_str),
             Some("get_record")
         );
+        Ok(())
     }
 
     /// `CA-M9.3`: the probe goes to the path the processing server binds

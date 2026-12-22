@@ -20,7 +20,8 @@ use tatarus_core::{
 use tatarus_crypto::random::random_array;
 use tatarus_dispatch_record::IntentFacts;
 use tatarus_engine::{
-    DispatchSeal, EngineAllowed, EngineCallRequest, NoOpAdvisor, OutageShare, derive_arg_zones,
+    DispatchSeal, EngineAllowed, EngineCallRequest, NoOpAdvisor, OutageShare, PolicyAdvisorPort,
+    derive_arg_zones,
 };
 use tatarus_envoy::{HeaderMutation, RouteAudiencePort};
 use tatarus_extproc::FactsSlot;
@@ -50,6 +51,7 @@ use tatarus_wal::statement::BundleVersions;
 use super::authority::ApprovedWrite;
 use super::response::{ContextCell, ResponseContext, RouteResponse};
 use super::session::SessionBinding;
+use super::shares::CallerShare;
 use super::spool::{ReceiptSpoolGate, SpoolReceiptContext, SpoolRecordInput};
 use super::{Shared, TrustState};
 use crate::gateway::{LocalAnswer, RequestSink};
@@ -180,6 +182,9 @@ pub struct RoutePorts {
     headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
     verified: Option<Verified>,
+    /// The call's place among those its caller may hold, from admission until
+    /// the request path ends and the ports are dropped.
+    share: Option<CallerShare>,
     /// The tool the Engine allowed, for the dispatch-time revocation and assurance checks.
     allowed_tool: Option<ToolName>,
     /// The MCP headers `forward_tools_call` wrote for the allowed call.
@@ -231,6 +236,7 @@ impl RoutePorts {
                 headers: Vec::new(),
                 body: Vec::new(),
                 verified: None,
+                share: None,
                 allowed_tool: None,
                 upstream: Vec::new(),
                 listed_under: None,
@@ -560,6 +566,9 @@ impl RoutePorts {
         ) else {
             return Err(refuse(Reason::PolicyError, Stage::Validate));
         };
+        // The credential or trust snapshot may have changed while we waited
+        // for the body. Most local answers have no later inventory check.
+        let now = self.still_current(call, &verified.claims)?;
         let backend = &resolved.backend.name;
         if !self
             .trust
@@ -576,7 +585,6 @@ impl RoutePorts {
             pod.clone(),
         );
         let rate = resolved.route.rate_per_minute;
-        let now = self.shared.now();
         self.shared
             .with_discovery(|limiter| limiter.take(caller, rate, now))
             .map_err(|_| unavailable(trace, 1))?
@@ -845,7 +853,7 @@ impl RoutePorts {
                 arguments: prepared.verified_call.call().arguments(),
                 tool_effect: prepared.tool.effect(),
                 trace_id: &call.trace_id,
-                now,
+                clock: self.shared.clock(),
             })
         {
             if let Some(spool) = &receipt_spool {
@@ -983,22 +991,19 @@ impl RoutePorts {
         advisor: Option<OpaAdvisor>,
         now: UnixMillis,
     ) -> Result<(EngineReply<EngineAllowed>, u64), Refusal> {
-        let eval_result = if let Some(mut opa) = advisor {
-            self.shared.with_engine(|engine| {
-                let version = engine.policy_store().floor_version().0;
-                (engine.evaluate_call(request, &mut opa, now), version)
-            })
-        } else {
-            self.shared.with_engine(|engine| {
-                let version = engine.policy_store().floor_version().0;
-                (
-                    engine.evaluate_call(request, &mut NoOpAdvisor, now),
-                    version,
-                )
-            })
+        // Each call has its own handle on OPA. The engine is not held while it
+        // answers, so a slow answer keeps only its own call waiting.
+        let mut opa = advisor;
+        let advisor: &mut dyn PolicyAdvisorPort = match &mut opa {
+            Some(opa) => opa,
+            None => &mut NoOpAdvisor,
         };
-        let (output, policy_bundle_version) =
-            eval_result.map_err(|_| unavailable(request.trace_id, 1))?;
+        let output = self
+            .shared
+            .engine()
+            .evaluate_call(request, advisor, self.shared.clock())
+            .map_err(|_| unavailable(request.trace_id, 1))?;
+        let policy_bundle_version = output.record.floor_version.0;
         if let Some(sink) = self.shared.span_sink()
             && let Ok((span_ctx, origin)) = tatarus_trace::SpanContext::accept(&[], &[])
         {
@@ -1467,7 +1472,34 @@ impl Ports<Vec<u8>> for RoutePorts {
         self.view(token, None)
     }
 
+    /// Gate 3. The caller must have room among the calls it may hold, and the
+    /// route must have a slot left in its rate. The caller's own limit comes
+    /// first: a route's rate is shared by everyone who may call it, and a call
+    /// that is refused here takes nothing from the others.
     fn admit(&mut self, call: &Call<'_>, _token: Option<&TokenFacts>) -> Port<AdmissionAnswer> {
+        // Gate 2 has verified a credential, and the Registry admits no agent
+        // outside a namespace. A call without either has no tenant to count
+        // it under and is refused.
+        let verified = self.verified.as_ref().ok_or(PortFailure::Malformed)?;
+        let tenant = verified
+            .agent
+            .spiffe_id
+            .namespace()
+            .ok_or(PortFailure::Malformed)?;
+        let Some(share) = self
+            .shared
+            .callers()
+            .take(tenant, verified.claims.txn.clone())
+            .map_err(|_| PortFailure::Unavailable)?
+        else {
+            tracing::debug!(
+                agent = %verified.agent.spiffe_id,
+                "the caller holds all the calls it may; refused at gate 3"
+            );
+            return Ok(AdmissionAnswer::RateLimited {
+                retry_after_secs: Some(1),
+            });
+        };
         let rate = self
             .route
             .as_ref()
@@ -1479,7 +1511,10 @@ impl Ports<Vec<u8>> for RoutePorts {
             .map_err(|_| PortFailure::Unavailable)?;
         self.call_slot = reserved.as_ref().ok().copied();
         Ok(match reserved {
-            Ok(reservation) => AdmissionAnswer::Admitted(reservation),
+            Ok(reservation) => {
+                self.share = Some(share);
+                AdmissionAnswer::Admitted(reservation)
+            }
             Err(limited) => AdmissionAnswer::RateLimited {
                 retry_after_secs: Some(limited.retry_after_secs),
             },

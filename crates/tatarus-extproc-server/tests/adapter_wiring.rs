@@ -2538,6 +2538,67 @@ async fn vault_tenant_namespace_mismatch_fails_closed_on_check_registry_and_exch
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initialize_rechecks_trust_and_token_expiry_after_check() {
+    use common::deployment::{AGENT_POD, initialize_body, pod};
+
+    for (reload, status, reason) in [(true, 503, "stale_bundle"), (false, 401, "invalid_token")] {
+        let mut world = World::new();
+        let token = world.credential_for(&pod(AGENT_POD), world.agent_thumbprint);
+        let gateway = world.deployment(Some(4));
+        let harness = Harness::start_gateway(
+            gateway.clone(),
+            world.take_ca(),
+            world.clock.clone(),
+            |settings| settings,
+        )
+        .await;
+        let mut envoy = harness.envoy().await;
+        let check = envoy
+            .check(&check_request(
+                Some(world.agent_certificate.clone()),
+                Some(ROUTE),
+                &as_refs(&World::check_headers(&token.compact_jws)),
+            ))
+            .await;
+        let tag = tag_of(&check.message.unwrap());
+        let mut stream = envoy.process().await;
+        stream.send(&request_headers(&tag, "/mcp")).await;
+        continued_request_headers(stream.next().await.unwrap());
+
+        if reload {
+            let mut file = world.registry_file(Some(4));
+            file.version = 2;
+            world.reload_registry(&gateway, &file);
+        } else {
+            world.clock.set(UnixMillis::from_secs(token.claims.exp));
+        }
+        stream.send(&request_body(&initialize_body(1))).await;
+        let Some(EnvoyResponse::ImmediateResponse(reply)) = stream.next().await.unwrap().response
+        else {
+            panic!("expected a local refusal");
+        };
+        assert_eq!(reply.status.unwrap().code, status);
+        assert!(reply.headers.unwrap().set_headers.iter().all(|option| {
+            option
+                .header
+                .as_ref()
+                .is_none_or(|header| header.key != "mcp-session-id")
+        }));
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["error"]["data"]["reason"], reason);
+        assert_eq!(body["error"]["data"]["stage"], "gate4");
+        assert_eq!(stream.finish().await, 0);
+        assert_eq!(
+            gateway.route_slots_taken(&RouteId::parse(ROUTE).unwrap()),
+            0
+        );
+        assert!(world.exchange.asked.lock().unwrap().is_empty());
+        assert_eq!(world.replicas.appends_attempted(), 0);
+        harness.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_served_tool_list_is_recorded_and_is_withheld_when_it_cannot_be() {
     let mut world = World::new();
     let token = world.credential();
