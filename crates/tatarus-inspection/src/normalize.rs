@@ -236,6 +236,15 @@ pub const fn fold_confusable(ch: char) -> Option<char> {
 /// * Bounds input at [`MAX_NORMALIZE_BYTES`] on a UTF-8 character boundary.
 #[must_use]
 pub fn normalize_for_screening(input: &str) -> NormalizedText {
+    normalize_for_screening_with_view(input).1
+}
+
+/// Runs [`detection_view`] once and derives the whitespace-collapsed,
+/// lowercased screening view from it so callers that need both the
+/// case-preserving and case-folded views avoid scanning the input twice.
+pub(crate) fn normalize_for_screening_with_view<'a>(
+    input: &'a str,
+) -> (std::borrow::Cow<'a, str>, NormalizedText) {
     let mut signals = NormalizationSignals::default();
     let bounded = if input.len() > MAX_NORMALIZE_BYTES {
         signals.truncated = true;
@@ -244,11 +253,29 @@ pub fn normalize_for_screening(input: &str) -> NormalizedText {
         input
     };
 
-    let mut out = String::with_capacity(bounded.len().min(4096));
+    let view = detection_view(bounded, &mut signals);
+    let text = fold_for_screening(&view);
+    (view, NormalizedText { text, signals })
+}
+
+/// Collapses runs of whitespace into single ASCII spaces, trims leading and
+/// trailing whitespace, and case-folds to lowercase.
+fn fold_for_screening(view: &str) -> String {
+    let mut out = String::with_capacity(view.len().min(4096));
     let mut prev_space = true;
 
-    for mapped in detection_view(bounded, &mut signals).chars() {
-        if mapped.is_whitespace() {
+    for mapped in view.chars() {
+        if mapped.is_ascii() {
+            if mapped.is_ascii_whitespace() {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                out.push(mapped.to_ascii_lowercase());
+                prev_space = false;
+            }
+        } else if mapped.is_whitespace() {
             if !prev_space {
                 out.push(' ');
                 prev_space = true;
@@ -265,7 +292,7 @@ pub fn normalize_for_screening(input: &str) -> NormalizedText {
         out.pop();
     }
 
-    NormalizedText { text: out, signals }
+    out
 }
 
 /// Returns `true` when `ch` is an ordinary non-ASCII graphic/symbol character
@@ -310,6 +337,26 @@ pub(crate) fn detection_view<'a>(
     let mut bidi_scope_empty = false;
 
     while let Some(original) = chars.next() {
+        // Fast path for ordinary ASCII characters (printable + horizontal/form
+        // whitespace, excluding CR/LF which close bidi scopes and non-whitespace
+        // controls which are stripped as invisible): none are Unicode tags,
+        // bidi controls, combining marks, NFKD decompositions, or confusables.
+        if original.is_ascii()
+            && !matches!(original, '\n' | '\r')
+            && (!original.is_ascii_control() || original.is_ascii_whitespace())
+        {
+            prev_was_implicit_bidi = false;
+            prev_was_presentation_vs = false;
+            bidi_scope_empty = false;
+            combining_run = 0;
+            prev_combining = None;
+            prev_char = Some(original);
+            prev_can_host_combining =
+                !original.is_ascii_whitespace() && !original.is_ascii_punctuation();
+            view.push(original);
+            continue;
+        }
+
         let next_char = chars.peek().copied();
 
         if matches!(original, '\n' | '\r') {
