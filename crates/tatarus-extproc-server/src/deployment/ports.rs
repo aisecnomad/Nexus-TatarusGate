@@ -32,9 +32,9 @@ use tatarus_mcp::{
     session_not_found_reply,
 };
 use tatarus_pep::{
-    AdmissionAnswer, Admitted, Allowed, Call, EchoedTag, EngineAnswer, EngineReply, Port,
-    PortFailure, Ports, Reservation, RevocationView, RouteRules, Target, TargetKind, TokenAnswer,
-    TokenFacts,
+    AdmissionAnswer, Admitted, Allowed, Call, EchoedTag, EngineAnswer, EngineReply, Freshness,
+    Port, PortFailure, Ports, Reservation, RevocationView, RouteRules, Target, TargetKind,
+    TokenAnswer, TokenFacts,
 };
 use tatarus_policy::{
     CallContext, Decision, DecisionInput, GrantContext, PolicyAction, PolicyStore, Principal, Tool,
@@ -84,6 +84,7 @@ struct Verified {
 struct PendingList {
     tools: BTreeSet<ToolName>,
     policy: Arc<PolicyStore>,
+    token: TokenFacts,
 }
 
 /// Gate 4 owns the one verified request and its exact upstream representation.
@@ -742,6 +743,10 @@ impl RoutePorts {
         self.pending_list = Some(PendingList {
             tools: visible,
             policy,
+            token: admitted
+                .token()
+                .cloned()
+                .ok_or_else(|| refuse(Reason::InvalidToken))?,
         });
         Ok(reply)
     }
@@ -1363,9 +1368,18 @@ impl RequestSink for RoutePorts {
     }
 
     fn answer_leaving(&mut self, call: &Call<'_>) -> Result<(), Refusal> {
-        let Some(list) = self.pending_list.take() else {
+        let Some(list) = &self.pending_list else {
             return Ok(());
         };
+        // Keep the list in place so selectors() includes every visible tool.
+        let result = self.release_list(call, list);
+        self.pending_list = None;
+        result
+    }
+}
+
+impl RoutePorts {
+    fn release_list(&self, call: &Call<'_>, list: &PendingList) -> Result<(), Refusal> {
         let (Some(resolved), Some(verified)) = (&self.route, &self.verified) else {
             return Err(Refusal::new(Reason::PolicyError, Stage::InspectAndRecord)
                 .with_trace(call.trace_id.clone()));
@@ -1380,8 +1394,21 @@ impl RequestSink for RoutePorts {
             return Err(Refusal::new(Reason::StaleBundle, Stage::InspectAndRecord)
                 .with_trace(call.trace_id.clone()));
         }
-        // Waiting for the engine can block. Check trust, expiry and route
-        // assurance after the wait, even when receipts are disabled.
+        // A grant debit can hold the engine lock after the PEP sampled
+        // revocation. Check the caller and all visible tools together again.
+        let refuse = |reason| {
+            Refusal::new(reason, Stage::InspectAndRecord).with_trace(call.trace_id.clone())
+        };
+        let view = self
+            .view(Some(&list.token), None)
+            .map_err(|_| refuse(Reason::StaleFreshness))?;
+        if view.listed {
+            return Err(refuse(Reason::Revoked));
+        }
+        if !matches!(view.freshness, Freshness::Fresh | Freshness::Warning) {
+            return Err(refuse(Reason::StaleFreshness));
+        }
+        // Check trust, expiry and route assurance after both waits.
         let now = self.still_current(call, &verified.claims)?;
         if resolved.backend.review_status(now).tools_hidden()
             || list

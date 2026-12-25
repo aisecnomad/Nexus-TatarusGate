@@ -1039,12 +1039,14 @@ async fn a_prepared_list_is_rechecked_before_release() {
 
     enum Change {
         ToolRevoked,
+        LateToolRevoked,
         TokenExpired,
         BundleReloaded,
         PolicyReloaded(u64),
     }
     for change in [
         Change::ToolRevoked,
+        Change::LateToolRevoked,
         Change::TokenExpired,
         Change::BundleReloaded,
         Change::PolicyReloaded(2),
@@ -1084,6 +1086,7 @@ async fn a_prepared_list_is_rechecked_before_release() {
         assert_eq!(listed_names(reply.body().unwrap()), [READ_TOOL, WRITE_TOOL]);
 
         match change {
+            Change::LateToolRevoked => {}
             Change::ToolRevoked => world.revoke(Selector {
                 tenant: common::DOMAIN.to_owned(),
                 kind: Kind::Tool,
@@ -1118,6 +1121,19 @@ async fn a_prepared_list_is_rechecked_before_release() {
                 let mut refused = admitted.answered(view).unwrap_err();
                 gateway.settle(refused.take_debt().unwrap());
                 assert_eq!(refused.refusal().reason, Reason::Revoked);
+            }
+            Change::LateToolRevoked => {
+                // The engine can be busy after the first revocation sample.
+                gateway.settle(admitted.answered(view).unwrap());
+                world.revoke(Selector {
+                    tenant: common::DOMAIN.to_owned(),
+                    kind: Kind::Tool,
+                    value: format!("{CONNECTOR_NAME}/{READ_TOOL}"),
+                });
+                assert_eq!(
+                    ports.answer_leaving(&call).unwrap_err().reason,
+                    Reason::Revoked
+                );
             }
             Change::TokenExpired => {
                 gateway.settle(admitted.answered(view).unwrap());
