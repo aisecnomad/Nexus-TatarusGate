@@ -689,6 +689,46 @@ async fn a_route_at_its_rate_refuses_the_next_call_at_check() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routes_signed_behaviour_limit_governs_the_calls_on_it() {
+    let mut world = World::new();
+    world.route_behaviour = Some(tatarus_registry::RouteBehaviour {
+        max_identical_calls: Some(1),
+        ..tatarus_registry::RouteBehaviour::default()
+    });
+    let token = world.credential();
+    let (harness, _gateway) = serve(&mut world, Some(600)).await;
+    let mut envoy = harness.envoy().await;
+    let session = session_of(&mut envoy, &world, &token).await;
+
+    // The default profile passes three identical calls. This route signs one.
+    for id in 1..=2 {
+        let (_response, tag) = admitted(&mut envoy, &world, &token, &session).await;
+        let mut stream = envoy.process().await;
+        stream.send(&request_headers(&tag, "/mcp")).await;
+        continued_request_headers(stream.next().await.expect("a headers response"));
+        stream
+            .send(&request_body(&tools_call(READ_TOOL, "inv-2026-001", id)))
+            .await;
+        let response = stream.next().await.expect("a body response");
+        if id == 1 {
+            replaced(response);
+            stream.send(&response_headers("200")).await;
+            continued_response_headers(stream.next().await.expect("a response headers response"));
+            stream.send(&response_body(&backend_result(1, false))).await;
+            released_body(stream.next().await.expect("a response body response"));
+        } else {
+            let (status, body) = immediate_status(&response);
+            assert_eq!(status, 403, "{}", String::from_utf8_lossy(&body));
+        }
+        assert_eq!(stream.finish().await, 0);
+    }
+
+    // The refused call left nothing behind: one intent, for the first call.
+    assert_eq!(world.replicas.sorted(&world.pki.roots).intents.len(), 1);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_error_result_is_released_and_recorded_rejected() {
     let released = released_tool_error(Era::Legacy).await;
     assert!(released["result"].get("resultType").is_none());

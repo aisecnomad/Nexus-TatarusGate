@@ -40,6 +40,7 @@
 //! | `state_isolation` | `shared_mutable` |
 //! | `agentic` of a backend | agentic, so calling it spends a hop |
 //! | `assurance_profile` of a route | highest, requiring independent backend commit checks for irreversible effects |
+//! | `behaviour` of a route | the behaviour detector's own thresholds |
 //! | `post_kill_execution` of a tool | unacceptable, so a write requires an ordered backend revocation check |
 //! | `revocation_check` of a backend | not ordered with its commit |
 //! | `undo_evidence` of a tool | no reviewed, release-bound proof of practical reversibility |
@@ -94,8 +95,9 @@ pub use approval::{
 };
 pub use assurance::AssuranceDeny;
 pub use backend::{
-    AssuranceProfile, BackendEntry, CommitAuthorization, CumulativeLimit, RouteEntry, SourceLabels,
-    ToolEntry, UndoEvidence,
+    AssuranceProfile, BackendEntry, CommitAuthorization, CumulativeLimit,
+    ROUTE_MAX_CALLS_PER_WINDOW, ROUTE_MAX_CONCURRENT_CALLS, ROUTE_MAX_CONSECUTIVE_SAME_TOOL,
+    ROUTE_MAX_IDENTICAL_CALLS, RouteBehaviour, RouteEntry, SourceLabels, ToolEntry, UndoEvidence,
 };
 pub use drift::{InvalidReason, ServedTool, ToolVerdict, ToolsListVerdict};
 pub use error::{EntryKind, Helper, RegistryError, TextField, ValidationError};

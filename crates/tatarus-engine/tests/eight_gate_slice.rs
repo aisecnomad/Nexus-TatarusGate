@@ -205,6 +205,7 @@ fn request<'a>(
         authority::fixture(txn, "usr_0000000000000001", &classes(), Effect::Additive);
     EngineCallRequest {
         registry,
+        route: None,
         request_payload: arguments,
         task_grant: Some(grant),
         tenant_id: "tenant-a",

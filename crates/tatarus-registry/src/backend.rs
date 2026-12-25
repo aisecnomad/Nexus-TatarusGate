@@ -554,6 +554,42 @@ pub enum AssuranceProfile {
     Highest,
 }
 
+/// The most calls in the detector's 10 second window that a route may allow.
+pub const ROUTE_MAX_CALLS_PER_WINDOW: u32 = 100;
+/// The most consecutive calls to one tool that a route may allow.
+pub const ROUTE_MAX_CONSECUTIVE_SAME_TOOL: u32 = 100;
+/// The most identical calls in one delegation tree that a route may allow.
+pub const ROUTE_MAX_IDENTICAL_CALLS: u32 = 10;
+/// The most calls in flight for one delegation tree that a route may allow.
+pub const ROUTE_MAX_CONCURRENT_CALLS: u32 = 32;
+
+/// A route's own behaviour thresholds, signed with the Registry.
+///
+/// Each member stands for one threshold of the behaviour detector, for calls
+/// that arrive on the route. An absent member keeps the value of the profile
+/// that would otherwise apply. The 10 second window and the 200 call budget of
+/// a delegation tree are not route settings.
+///
+/// A member may raise a threshold only for a call to a tool that already
+/// opted into [`ToolEntry::batched_reads`]. For every other call it can only
+/// lower one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteBehaviour {
+    /// Calls in any 10 second window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_calls_per_window: Option<u32>,
+    /// Consecutive calls to the same tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_consecutive_same_tool: Option<u32>,
+    /// Calls with the same tool and arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_identical_calls: Option<u32>,
+    /// Calls in flight at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_calls: Option<u32>,
+}
+
 /// A route of an enforcement point to a backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -574,6 +610,9 @@ pub struct RouteEntry {
     /// irreversible tool, even if the backend has all four commitments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assurance_profile: Option<AssuranceProfile>,
+    /// The route's behaviour thresholds. `None` keeps the detector's profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    behaviour: Option<RouteBehaviour>,
 }
 
 impl RouteEntry {
@@ -592,7 +631,21 @@ impl RouteEntry {
             asynchronous,
             rate_per_minute: None,
             assurance_profile: None,
+            behaviour: None,
         }
+    }
+
+    /// Records the route's behaviour thresholds.
+    #[must_use]
+    pub fn with_behaviour(mut self, behaviour: RouteBehaviour) -> Self {
+        self.behaviour = Some(behaviour);
+        self
+    }
+
+    /// The route's behaviour thresholds, when it signed any.
+    #[must_use]
+    pub const fn behaviour(&self) -> Option<RouteBehaviour> {
+        self.behaviour
     }
 
     /// Records a reviewer-approved profile. Standard still prohibits every

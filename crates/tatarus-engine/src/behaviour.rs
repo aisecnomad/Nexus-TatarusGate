@@ -18,8 +18,8 @@
 //!
 //! Eviction can also forget recent history under load. The Engine restores
 //! the count of open operations before enforcing concurrency. The 200-call tree cap
-//! is also enforced durably by the [`crate::BudgetLedger`], so an evicted tree
-//! cannot buy a fresh step budget by going quiet.
+//! is also enforced by the [`crate::BudgetLedger`], so an evicted tree cannot buy
+//! a fresh step budget by going quiet.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -29,9 +29,10 @@ use tatarus_behaviour_detector::{
     TreeCounters, Verdict, check, complete,
 };
 use tatarus_core::{
-    BackendName, Clock, Reason, Sha256Digest, SpiffeId, SpiffeIdError, ToolName, TrustDomain, Txn,
-    UnixMillis,
+    BackendName, Clock, ManualClock, Reason, Sha256Digest, SpiffeId, SpiffeIdError, ToolName,
+    TrustDomain, Txn, UnixMillis,
 };
+use tatarus_registry::{ROUTE_MAX_CALLS_PER_WINDOW, RouteBehaviour};
 
 /// The most delegation trees a [`BehaviourMonitor`] tracks at once.
 pub const MAX_TRACKED_TREES: usize = 65_536;
@@ -163,7 +164,7 @@ impl BehaviourMonitor {
         &self.profile
     }
 
-    /// The active profile applied for a call with `batched_read`.
+    /// The baseline for a call with `batched_read`, before any signed route limits.
     #[must_use]
     pub const fn active_profile(&self, batched_read: bool) -> &Profile {
         if self.use_registry_profile && batched_read {
@@ -216,21 +217,60 @@ impl BehaviourMonitor {
     /// even when the verdict is a deny: a retry storm cannot reset the detector.
     #[must_use]
     pub fn check(&mut self, tree: &Txn, record: &CallRecord, clock: &dyn Clock) -> Verdict {
-        self.check_with_open_calls_for_tenant("", tree, record, clock, 0, false)
+        let profile = self.profile.clone();
+        self.check_with_open_calls_for_tenant("", tree, record, clock.now(), 0, profile)
+            .0
+    }
+
+    /// The thresholds for one call. A route's signed values replace those of
+    /// the Registry's bounded read profile. Everywhere else, a profile the
+    /// operator gave the Engine included, they only lower a threshold. Counts
+    /// over different durations must be compared against history at check time.
+    pub(crate) fn profile_for(&self, batched_read: bool, route: Option<RouteBehaviour>) -> Profile {
+        let batch = self.use_registry_profile && batched_read;
+        let base = self.active_profile(batched_read);
+        let Some(route) = route else {
+            return base.clone();
+        };
+        let limit = |signed: Option<u32>, base: u64| match signed.map(u64::from) {
+            Some(signed) if batch => signed,
+            Some(signed) => signed.min(base),
+            None => base,
+        };
+        let (frequency_window_ms, max_calls_per_window) = match route.max_calls_per_window {
+            Some(signed) if base.frequency_window_ms != DEFAULT_PROFILE.frequency_window_ms => {
+                (DEFAULT_PROFILE.frequency_window_ms, u64::from(signed))
+            }
+            signed => (
+                base.frequency_window_ms,
+                limit(signed, base.max_calls_per_window),
+            ),
+        };
+        Profile {
+            frequency_window_ms,
+            max_calls_per_window,
+            max_consecutive_same_tool: limit(
+                route.max_consecutive_same_tool,
+                base.max_consecutive_same_tool,
+            ),
+            max_identical_calls: limit(route.max_identical_calls, base.max_identical_calls),
+            max_concurrent_calls: limit(route.max_concurrent_calls, base.max_concurrent_calls),
+            ..base.clone()
+        }
     }
 
     /// Keep the Engine's open operations independent of history eviction and
-    /// isolated per `(tenant_id, tree)`.
+    /// isolated per `(tenant_id, tree)`. Return the profile used for the verdict
+    /// so a frequency refusal carries the retry delay for the window it hit.
     pub(crate) fn check_with_open_calls_for_tenant(
         &mut self,
         tenant_id: &str,
         tree: &Txn,
         record: &CallRecord,
-        clock: &dyn Clock,
+        now: UnixMillis,
         open: u32,
-        batched_read: bool,
-    ) -> Verdict {
-        let now = clock.now();
+        mut profile: Profile,
+    ) -> (Verdict, Profile) {
         self.evict_idle(now);
         let key = (tenant_id.to_owned(), tree.clone());
         if !self.trees.contains_key(&key) {
@@ -241,11 +281,20 @@ impl BehaviourMonitor {
             }
         }
         let seq = self.allocate_seq();
+        // Calls of one tree may be checked against different limits.
+        let largest_limit = self
+            .profile
+            .max_calls_per_window
+            .max(u64::from(ROUTE_MAX_CALLS_PER_WINDOW));
+        let longest_window_ms = self
+            .profile
+            .frequency_window_ms
+            .max(DEFAULT_PROFILE.frequency_window_ms);
         let entry = self
             .trees
             .entry(key.clone())
             .or_insert_with(|| TrackedTree {
-                counters: TreeCounters::new(),
+                counters: TreeCounters::retaining(largest_limit, longest_window_ms),
                 last_seen: now,
                 seq,
             });
@@ -256,14 +305,35 @@ impl BehaviourMonitor {
         entry.last_seen = now;
         self.recency.insert(seq, key);
         entry.counters.in_flight = entry.counters.in_flight.max(open);
-        // Select per call. Reloading the Registry or switching tools must
-        // never reset a tree's history, rate window or in-flight slots.
-        let profile = if self.use_registry_profile && batched_read {
-            &BATCHED_READ_PROFILE
-        } else {
-            &self.profile
-        };
-        check(profile, &mut entry.counters, record, clock)
+        if profile.frequency_window_ms != self.profile.frequency_window_ms {
+            // Preview the longer window before recording this attempt. If it
+            // is full, report its refusal even when both are full. Otherwise
+            // the shorter window decides. The detector records the call once.
+            let (longer, shorter) =
+                if profile.frequency_window_ms > self.profile.frequency_window_ms {
+                    (&profile, &self.profile)
+                } else {
+                    (&self.profile, &profile)
+                };
+            let window = if entry
+                .counters
+                .calls_in_window(now, longer.frequency_window_ms)
+                >= longer.max_calls_per_window
+            {
+                longer
+            } else {
+                shorter
+            };
+            (profile.frequency_window_ms, profile.max_calls_per_window) =
+                (window.frequency_window_ms, window.max_calls_per_window);
+        }
+        let verdict = check(
+            &profile,
+            &mut entry.counters,
+            record,
+            &ManualClock::new(now),
+        );
+        (verdict, profile)
     }
 
     /// Records that a call of `tree` in `tenant_id` has ended.
@@ -438,7 +508,6 @@ pub fn anomaly_retry_after_secs(profile: &Profile, kind: AnomalyKind) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tatarus_core::ManualClock;
 
     fn txn(n: u32) -> Txn {
         Txn::parse(&format!("del-00000000-0000-4000-8000-0000{n:08x}")).unwrap()
@@ -522,7 +591,9 @@ mod tests {
         let call = record(&tree);
         let clock = ManualClock::new(UnixMillis(1_000_000));
         let attempt = |m: &mut BehaviourMonitor, batch| {
-            m.check_with_open_calls_for_tenant("", &tree, &call, &clock, 0, batch)
+            let profile = m.profile_for(batch, None);
+            m.check_with_open_calls_for_tenant("", &tree, &call, clock.now(), 0, profile)
+                .0
                 .is_pass()
         };
         let mut default = BehaviourMonitor::default();
@@ -541,6 +612,139 @@ mod tests {
         .unwrap();
         assert!(attempt(&mut custom, true));
         assert!(!attempt(&mut custom, true));
+    }
+
+    #[test]
+    fn a_route_loosens_only_a_batched_read_and_tightens_every_call() {
+        let route = Some(RouteBehaviour {
+            max_calls_per_window: Some(60),
+            max_consecutive_same_tool: Some(40),
+            max_identical_calls: Some(2),
+            max_concurrent_calls: None,
+        });
+        let monitor = BehaviourMonitor::default();
+        assert_eq!(monitor.profile_for(false, None), DEFAULT_PROFILE);
+        assert_eq!(monitor.profile_for(true, None), BATCHED_READ_PROFILE);
+        assert_eq!(
+            monitor.profile_for(true, route),
+            Profile {
+                max_calls_per_window: 60,
+                max_consecutive_same_tool: 40,
+                max_identical_calls: 2,
+                ..BATCHED_READ_PROFILE
+            }
+        );
+        // A call outside the signed read opt-in keeps the lower of the two.
+        assert_eq!(
+            monitor.profile_for(false, route),
+            Profile {
+                max_identical_calls: 2,
+                ..DEFAULT_PROFILE
+            }
+        );
+        // An operator's profile is a ceiling, for a batched read too.
+        let custom = BehaviourMonitor::new(Profile {
+            max_calls_per_window: 80,
+            max_consecutive_same_tool: 2,
+            ..DEFAULT_PROFILE
+        })
+        .unwrap();
+        for batch in [false, true] {
+            assert_eq!(
+                custom.profile_for(batch, route),
+                Profile {
+                    max_calls_per_window: 60,
+                    max_consecutive_same_tool: 2,
+                    max_identical_calls: 2,
+                    ..DEFAULT_PROFILE
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn signed_and_operator_frequency_windows_both_bind_the_same_attempt() {
+        let tree = txn(1);
+        let call = record(&tree);
+        // In each case the shorter window allows one attempt and the longer
+        // allows two. Switch which one belongs to the operator.
+        for (operator_ms, operator_limit, signed_limit, short_secs, long_secs) in
+            [(1_000, 1, 2, 1, 10), (30_000, 2, 1, 10, 30)]
+        {
+            let mut monitor = BehaviourMonitor::new(Profile {
+                frequency_window_ms: operator_ms,
+                max_calls_per_window: operator_limit,
+                ..DEFAULT_PROFILE
+            })
+            .unwrap();
+            let route = Some(RouteBehaviour {
+                max_calls_per_window: Some(signed_limit),
+                ..RouteBehaviour::default()
+            });
+            let mut attempt = |now, route| {
+                let profile = monitor.profile_for(true, route);
+                monitor.check_with_open_calls_for_tenant("", &tree, &call, now, 0, profile)
+            };
+            assert!(attempt(UnixMillis::EPOCH, None).0.is_pass());
+            let later = UnixMillis::from_secs(i64::from(short_secs)).plus(Duration::from_millis(2));
+            for (now, threshold, count, retry) in [
+                (UnixMillis(1), 1, 2, short_secs),
+                // The first denial is still in the longer window.
+                (later, 2, 3, long_secs),
+                // Both windows are full. The longer delay wins.
+                (later, 2, 4, long_secs),
+            ] {
+                let (verdict, profile) = attempt(now, route);
+                let Verdict::Deny(anomaly) = verdict else {
+                    panic!("the frequency limit should have refused this call");
+                };
+                assert_eq!(anomaly.kind, AnomalyKind::CallFrequencyExceeded);
+                assert_eq!((anomaly.threshold, anomaly.detail), (threshold, count));
+                assert_eq!(
+                    anomaly_retry_after_secs(&profile, anomaly.kind),
+                    Some(retry)
+                );
+            }
+            let counters = monitor.counters(&tree).unwrap();
+            assert_eq!(counters.recent_timestamps.len(), 4);
+            assert_eq!((counters.total_calls, counters.in_flight), (1, 1));
+        }
+    }
+
+    #[test]
+    fn an_unsigned_window_keeps_history_for_a_later_signed_window() {
+        let mut monitor = BehaviourMonitor::new(Profile {
+            frequency_window_ms: 1_000,
+            max_calls_per_window: 1,
+            ..DEFAULT_PROFILE
+        })
+        .unwrap();
+        let tree = txn(1);
+        let call = record(&tree);
+        for now in [UnixMillis(0), UnixMillis(2_000)] {
+            assert!(
+                monitor
+                    .check(&tree, &call, &ManualClock::new(now))
+                    .is_pass()
+            );
+        }
+        let route = RouteBehaviour {
+            max_calls_per_window: Some(2),
+            ..RouteBehaviour::default()
+        };
+        let profile = monitor.profile_for(false, Some(route));
+        let (verdict, _) = monitor.check_with_open_calls_for_tenant(
+            "",
+            &tree,
+            &call,
+            UnixMillis(10_000),
+            0,
+            profile,
+        );
+        assert!(
+            matches!(verdict, Verdict::Deny(a) if a.kind == AnomalyKind::CallFrequencyExceeded
+            && a.threshold == 2 && a.detail == 3)
+        );
     }
 
     #[test]

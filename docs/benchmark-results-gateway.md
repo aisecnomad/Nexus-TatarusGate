@@ -113,6 +113,16 @@ tree. A custom operator profile takes precedence. Profile selection shares
 the same tenant and tree counters, time window, concurrency and lifetime
 limits. Every call still passes all policy and audit checks.
 
+A route may then sign its own numbers in a `behaviour` object, within fixed
+ceilings. It raises a limit only for calls to an opted-in tool and lowers one
+for any call ([ADR 0034](adr/0034-behaviour-limits-are-a-signed-route-setting.md)):
+
+```json
+{"id": "finance-records", "namespace": "finance", "backend": "records-connector",
+ "asynchronous": false,
+ "behaviour": {"max_consecutive_same_tool": 25, "max_identical_calls": 8}}
+```
+
 The v2 runner repeats the two long workloads after loading a freshly signed
 Registry for the same tool. It checks each position, requires all reads to
 complete in the batch arms and checks that the ordinary arms still stop

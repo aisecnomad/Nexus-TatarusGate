@@ -389,6 +389,15 @@ pub enum ValidationError {
         /// The backend.
         backend: String,
     },
+    /// A route's `behaviour` sets no threshold, or one that is zero or above
+    /// its ceiling.
+    #[error("route {route}: {member} is empty or outside its bounds")]
+    InvalidRouteBehaviour {
+        /// The route.
+        route: String,
+        /// The member that broke the rule.
+        member: &'static str,
+    },
     /// A route is in another namespace than the backend it reaches.
     #[error("route {route}: it is in another namespace than backend {backend}")]
     RouteNamespaceMismatch {

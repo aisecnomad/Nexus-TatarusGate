@@ -177,6 +177,7 @@ pub(crate) fn make_request<'a>(
     let (grant, registry) = authority::fixture(txn, sub, &classes, effect);
     EngineCallRequest {
         registry,
+        route: None,
         request_payload: raw_args,
         task_grant: Some(grant),
         tenant_id: tenant,

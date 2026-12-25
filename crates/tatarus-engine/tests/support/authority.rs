@@ -9,14 +9,15 @@ use tatarus_approval::{
     GrantError, VerifiedTaskGrant, issue_workflow_grant, record_attestation_bytes,
 };
 use tatarus_core::{
-    ActionClasses, AutonomyLevel, BackendName, Effect, FieldOrigin, GrantBound, GrantClause,
-    GrantIssuer, GrantSelector, GrantSource, Namespace, PersonId, ResourceUri, ScopeName,
-    SignedTaskGrant, SpiffeId, Subject, TaskGrant, TicketId, ToolName, TrustTier, Txn, UnixMillis,
+    ActionClass, ActionClasses, AutonomyLevel, BackendName, DataZone, Effect, FieldOrigin,
+    GrantBound, GrantClause, GrantIssuer, GrantSelector, GrantSource, Namespace, PersonId,
+    ResourceUri, RouteId, ScopeName, SignedTaskGrant, SpiffeId, Subject, TaskGrant, TicketId,
+    ToolName, TrustTier, Txn, UnixMillis,
 };
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, sha256};
 use tatarus_registry::{
-    BackendEntry, Registry, RegistryFile, ToolEntry, WorkflowEntry, WorkflowInput,
-    pin::pin_tool_definition,
+    BackendEntry, Registry, RegistryFile, RouteBehaviour, RouteEntry, SourceLabels, ToolEntry,
+    WorkflowEntry, WorkflowInput, pin::pin_tool_definition,
 };
 
 pub(crate) fn audience() -> ResourceUri {
@@ -131,6 +132,59 @@ pub(crate) fn grant(
         now,
         clauses,
         |file| payments(file, tool_name, classes, effect, record_argument),
+    );
+    (grant, Arc::new(registry))
+}
+
+/// The route of a [`routed`] Registry.
+pub(crate) fn route_id() -> RouteId {
+    RouteId::parse("payments-route").unwrap()
+}
+
+/// The Registry of [`grant`] with one route to the payments backend that signs
+/// `behaviour`. With `batched`, the refund tool is instead recorded as a read
+/// that opted into the bounded read profile.
+pub(crate) fn routed(
+    txn: &Txn,
+    sub: &str,
+    now: UnixMillis,
+    behaviour: RouteBehaviour,
+    batched: bool,
+) -> (VerifiedTaskGrant, Arc<Registry>) {
+    let (classes, effect) = if batched {
+        (ActionClass::InternalRecord, Effect::ReadOnly)
+    } else {
+        (ActionClass::FinancialTransaction, Effect::Additive)
+    };
+    let classes = ActionClasses::from_recorded(Some(&[classes]));
+    let (grant, registry) = owner::owner_grant_with_registry(
+        txn,
+        &Subject::parse(sub).unwrap(),
+        &actor(),
+        now,
+        vec![clause("amount_usd", GrantBound::Unbounded)],
+        |file| {
+            let name = ToolName::parse("issue_refund").unwrap();
+            payments(file, name, &classes, effect, None);
+            if batched {
+                let tool = file.backends.last_mut().unwrap().tools.first_mut().unwrap();
+                *tool = tool
+                    .clone()
+                    .with_idempotent(true)
+                    .with_output_zone(DataZone::Zone2)
+                    .with_source_labels(SourceLabels::new(false, false))
+                    .with_batched_reads();
+            }
+            file.routes.push(
+                RouteEntry::new(
+                    route_id(),
+                    Namespace::parse("payments").unwrap(),
+                    BackendName::parse("stripe-mcp").unwrap(),
+                    false,
+                )
+                .with_behaviour(behaviour),
+            );
+        },
     );
     (grant, Arc::new(registry))
 }

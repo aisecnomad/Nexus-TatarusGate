@@ -1296,6 +1296,8 @@ impl Ports<EngineAllowed> for EvaluationPorts<'_> {
             scope: BTreeSet::from([reg_tool.scope.clone()]),
             tree_taint: self.taint_view,
             registry: Arc::clone(self.registry),
+            // The synthetic eval-mcp endpoint has no signed route in this registry.
+            route: None,
             task_grant: self.task_grant.clone(),
             request_payload: self.raw_arguments,
             mode: EnforcementMode::Gateway,

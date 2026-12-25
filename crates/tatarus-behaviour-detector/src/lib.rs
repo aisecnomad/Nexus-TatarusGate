@@ -59,12 +59,14 @@ pub fn check(
 
     // Prune and bound sliding-window timestamps up front so denied retry storms
     // still advance the frequency window without growing `recent_timestamps`
-    // without bound (capped to `max(max_calls_per_window + 1, 64)`).
+    // without bound (capped to `max(max_calls_per_window + 1, 64)`, or to the
+    // floor the counters were built with when that is higher).
     const MIN_RETAINED_WINDOW_TIMESTAMPS: usize = 64;
     let window_cap = usize::try_from(profile.max_calls_per_window)
         .unwrap_or(usize::MAX)
         .saturating_add(1)
-        .max(MIN_RETAINED_WINDOW_TIMESTAMPS);
+        .max(MIN_RETAINED_WINDOW_TIMESTAMPS)
+        .max(counters.retain_window());
     let recent = counters.record_and_count_window(now, profile.frequency_window_ms, window_cap);
     let repetitions = counters.record_tool(record.backend.as_ref(), &record.tool_name);
 
@@ -299,6 +301,35 @@ mod tests {
     }
 
     #[test]
+    fn a_stricter_check_keeps_the_history_a_looser_one_counts() {
+        let strict = DEFAULT_PROFILE;
+        let loose = Profile {
+            max_calls_per_window: 100,
+            max_consecutive_same_tool: 1_000,
+            max_identical_calls: 1_000,
+            max_concurrent_calls: 1_000,
+            ..DEFAULT_PROFILE
+        };
+        let clock = ManualClock::new(UnixMillis(100_000));
+        let mut counters =
+            TreeCounters::retaining(loose.max_calls_per_window, loose.frequency_window_ms);
+        let r = record();
+        for _ in 0..100 {
+            assert!(check(&loose, &mut counters, &r, &clock).is_pass());
+        }
+        // A denied call under the lower limit must not shorten the window.
+        assert!(!check(&strict, &mut counters, &r, &clock).is_pass());
+        assert!(matches!(
+            check(&loose, &mut counters, &r, &clock),
+            Verdict::Deny(Anomaly {
+                kind: AnomalyKind::CallFrequencyExceeded,
+                ..
+            })
+        ));
+        assert!(counters.recent_timestamps.len() <= 101);
+    }
+
+    #[test]
     fn denied_retry_storm_bounds_timestamps_and_distinct_signatures() {
         let profile = Profile {
             max_calls_per_tree: 3,
@@ -334,7 +365,7 @@ mod tests {
             "call_signatures grew to {}",
             counters.call_signatures.len()
         );
-        // Advancing past the 1,000 ms window drains old timestamps cleanly.
+        // No calls remain in the 1,000 ms window.
         assert_eq!(counters.calls_in_window(UnixMillis(60_000), 1_000), 0);
     }
 }
