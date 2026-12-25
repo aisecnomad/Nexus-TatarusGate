@@ -44,6 +44,11 @@ def tls_context(inputs: Path, gateway_id: str) -> ssl.SSLContext:
 
 
 async def run(arguments: argparse.Namespace) -> None:
+    # A TLS context has no effect on an HTTP URL. Check with the transport's
+    # parser before reading any credentials.
+    url = httpx2.URL(arguments.url)
+    if url.scheme != "https" or not url.host:
+        raise SystemExit("--url must be an absolute HTTPS URL")
     token = (arguments.inputs / "token").read_text().strip()
     async with httpx2.AsyncClient(
         verify=tls_context(arguments.inputs, arguments.gateway_id),

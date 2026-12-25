@@ -163,6 +163,13 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/mcp-client"
           "$RUNNER_TEMP/mcp-client/bin/python" -m pip install --require-hashes --only-binary=:all: \
             -r examples/mcp-client/requirements.txt
+          # No credentials exist here. The client must refuse HTTP before reading them.
+          if output=$("$RUNNER_TEMP/mcp-client/bin/python" -I -B examples/mcp-client/client.py \
+              --inputs "$RUNNER_TEMP/missing-inputs" --url http://127.0.0.1/mcp \
+              --gateway-id spiffe://example.org/gateway 2>&1); then
+            exit 1
+          fi
+          test "$output" = "--url must be an absolute HTTPS URL"
           name=live::an_unmodified_mcp_client_reads_through_stock_envoy
           TATARUS_MCP_PYTHON="$RUNNER_TEMP/mcp-client/bin/python" \
             cargo test --locked -p tatarus-extproc-server --test token_exchange -- --exact --ignored --color never --nocapture "$name" \
