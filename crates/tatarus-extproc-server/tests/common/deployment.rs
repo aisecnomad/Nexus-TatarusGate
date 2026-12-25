@@ -833,6 +833,10 @@ impl World {
     /// finance team policy that permits internal-record tools to a caller
     /// whose credential carries the agent's own scope.
     pub fn policy_store(registry: &Registry) -> PolicyStore {
+        Self::policy_store_with_team(registry, TEAM_POLICY)
+    }
+
+    pub fn policy_store_with_team(registry: &Registry, policies: &str) -> PolicyStore {
         let schema = tatarus_pap::generate_policy_schema(registry).unwrap();
         let (floor, _dead_rules) = PlatformFloor::load_tolerating_dead_rules(&BundleSource {
             annotation_semantics: ANNOTATION_SEMANTICS,
@@ -847,7 +851,7 @@ impl World {
                 annotation_semantics: ANNOTATION_SEMANTICS,
                 version: BundleVersion(1),
                 schema: &schema,
-                policies: TEAM_POLICY,
+                policies,
             },
         )
         .unwrap();

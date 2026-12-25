@@ -80,6 +80,13 @@ struct Verified {
     agent: AgentEntry,
 }
 
+/// The tools that passed policy, kept for the final revocation and assurance
+/// checks, and the policy version to record if the list leaves.
+struct PendingList {
+    tools: BTreeSet<ToolName>,
+    policy_bundle_version: u64,
+}
+
 /// Gate 4 owns the one verified request and its exact upstream representation.
 /// Policy, receipts and dispatch all read the same arguments.
 struct PreparedCall {
@@ -189,9 +196,7 @@ pub struct RoutePorts {
     allowed_tool: Option<ToolName>,
     /// The MCP headers `forward_tools_call` wrote for the allowed call.
     upstream: Vec<(String, String)>,
-    /// The policy bundle a served tool list was masked under, until the
-    /// receipt is written as the reply leaves.
-    listed_under: Option<u64>,
+    pending_list: Option<PendingList>,
     /// The slot gate 3 took of the route's call rate.
     call_slot: Option<Reservation>,
 }
@@ -239,7 +244,7 @@ impl RoutePorts {
                 share: None,
                 allowed_tool: None,
                 upstream: Vec::new(),
-                listed_under: None,
+                pending_list: None,
                 call_slot: None,
             },
             response,
@@ -337,6 +342,15 @@ impl RoutePorts {
                     Kind::Backend,
                     resolved.backend.name.as_str().to_owned(),
                 ));
+                // A kill since the first mask must stop the prepared reply.
+                // Check the tools and the caller against one replica snapshot.
+                if let Some(list) = &self.pending_list {
+                    selectors.extend(
+                        list.tools
+                            .iter()
+                            .map(|name| Selector::tool(&tenant, &resolved.backend.name, name)),
+                    );
+                }
             }
             selectors.extend(tool_selector(
                 &tenant,
@@ -704,7 +718,7 @@ impl RoutePorts {
                 let store = engine.policy_store();
                 let permitted: Vec<bool> = inputs
                     .iter()
-                    .map(|input| !matches!(evaluate(store, input), Decision::Deny(_)))
+                    .map(|input| matches!(evaluate(store, input), Decision::Allow(_)))
                     .collect();
                 (permitted, store.floor_version().0)
             })
@@ -734,7 +748,10 @@ impl RoutePorts {
                 Refusal::new(error.reason(), error.stage()).with_trace(trace.clone())
             })?;
         let reply = filtered.reply(request.id());
-        self.listed_under = Some(version);
+        self.pending_list = Some(PendingList {
+            tools: visible,
+            policy_bundle_version: version,
+        });
         Ok(reply)
     }
 
@@ -781,8 +798,8 @@ impl RoutePorts {
     }
 
     /// What policy is asked about one tool of a list: `tools/list`, with no
-    /// arguments. An approval hold is a decision about a call, so it does not
-    /// hide the tool.
+    /// arguments. A hold specific to `tools/call` leaves the tool visible.
+    /// A hold on `tools/list` itself withholds it.
     fn listing_input(
         &self,
         resolved: &Resolved,
@@ -1355,9 +1372,27 @@ impl RequestSink for RoutePorts {
     }
 
     fn answer_leaving(&mut self, call: &Call<'_>) -> Result<(), Refusal> {
-        let Some(policy_bundle_version) = self.listed_under.take() else {
+        let Some(list) = self.pending_list.take() else {
             return Ok(());
         };
+        let (Some(resolved), Some(verified)) = (&self.route, &self.verified) else {
+            return Err(Refusal::new(Reason::PolicyError, Stage::InspectAndRecord)
+                .with_trace(call.trace_id.clone()));
+        };
+        // Policy evaluation can block. Check the trust snapshot, credential and
+        // time-bound route assurance again, even when receipts are disabled.
+        let now = self.still_current(call, &verified.claims)?;
+        if resolved.backend.review_status(now).tools_hidden()
+            || list
+                .tools
+                .iter()
+                .any(|name| self.assured_route(&call.route, name, now).is_none())
+        {
+            return Err(
+                Refusal::new(Reason::ToolUnavailable, Stage::InspectAndRecord)
+                    .with_trace(call.trace_id.clone()),
+            );
+        }
         let spool = self
             .shared
             .receipt_spool()
@@ -1365,13 +1400,9 @@ impl RequestSink for RoutePorts {
         let Some(spool) = spool else {
             return Ok(());
         };
-        let (Some(resolved), Some(verified)) = (&self.route, &self.verified) else {
-            return Err(Refusal::new(Reason::PolicyError, Stage::InspectAndRecord)
-                .with_trace(call.trace_id.clone()));
-        };
         spool
             .record(&SpoolRecordInput {
-                timestamp: self.shared.now(),
+                timestamp: now,
                 trace_id: &call.trace_id,
                 txn: &verified.claims.txn,
                 sub: &verified.claims.sub,
@@ -1380,7 +1411,7 @@ impl RequestSink for RoutePorts {
                 tool: None,
                 tool_pin: None,
                 raw_arguments: b"{}",
-                policy_bundle_version,
+                policy_bundle_version: list.policy_bundle_version,
                 decision: ReceiptDecision::Allow,
                 refusal_reason: None,
                 operation_id: None,

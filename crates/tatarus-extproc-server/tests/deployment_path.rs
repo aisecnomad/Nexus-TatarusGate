@@ -987,6 +987,115 @@ async fn a_modern_client_discovers_and_lists_without_a_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_on_listing_hides_the_tool_but_a_hold_on_calling_does_not() {
+    use common::deployment::TEAM_POLICY;
+    use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
+
+    let mut world = World::new();
+    let token = world.credential();
+    let (harness, gateway) = serve(&mut world, None).await;
+    let mut envoy = harness.envoy().await;
+    let headers = modern_headers(&token, "tools/list");
+    let request = modern_request("tools/list");
+    let (_, body) = answered(&mut envoy, &world, &headers, &request).await;
+    assert_eq!(listed_names(&body), [READ_TOOL, WRITE_TOOL]);
+
+    // This credential has a service subject, so only a group can approve.
+    let holds = r#"
+        @id("hold-list") @effect("require_approval")
+        @approvers("group:finance-leads") @rota("finance-oncall")
+        forbid (principal, action == Tatarus::Action::"tools/list", resource)
+        when { resource.name == "get_record" }
+        unless { context.approved_rules.contains("finance::hold-list") };
+
+        @id("hold-call") @effect("require_approval")
+        @approvers("group:finance-leads") @rota("finance-oncall")
+        forbid (principal, action == Tatarus::Action::"tools/call", resource)
+        when { resource.name == "add_note" }
+        unless { context.approved_rules.contains("finance::hold-call") };
+    "#;
+    let policies = format!("{TEAM_POLICY}{holds}");
+    gateway.replace_engine(DecisionEngine::new(
+        World::policy_store_with_team(&gateway.trust().registry, &policies),
+        BudgetLedger::new(BudgetPolicy::default()),
+    ));
+    let (status, body) = answered(&mut envoy, &world, &headers, &request).await;
+    assert_eq!(status, 200);
+    assert_eq!(listed_names(&body), [WRITE_TOOL]);
+    assert!(world.exchange.asked.lock().unwrap().is_empty());
+    assert_eq!(world.replicas.appends_attempted(), 0);
+    harness.stop().await;
+}
+
+/// Stop the request between building a tool list and releasing it. A change
+/// during policy evaluation must withhold the answer even without a spool.
+#[tokio::test]
+async fn a_prepared_list_is_rechecked_before_release() {
+    use tatarus_core::Reason;
+    use tatarus_envoy::{ExtAuthzOutcome, InboundHeaderNames, check_ext_authz};
+    use tatarus_extproc_server::peer::read_forwarded_certificate;
+    use tatarus_extproc_server::{Gateway as _, LocalAnswer, RequestSink};
+    use tatarus_pep::{Call, Ports, PresentedToken};
+
+    for expected in [Reason::Revoked, Reason::InvalidToken, Reason::StaleBundle] {
+        let mut world = World::new();
+        let token = world.credential_for(&pod(AGENT_POD), world.agent_thumbprint);
+        let gateway = world.deployment(None);
+        let peer = read_forwarded_certificate(
+            &world.agent_certificate,
+            gateway.trust_domain(),
+            common::NOW,
+        )
+        .unwrap();
+        let route = RouteId::parse(ROUTE).unwrap();
+        let mut parts = gateway.begin(&route, Some(&peer));
+        let call = Call {
+            trace_id: tatarus_core::TraceId::parse("0af7651916cd43dd8448eb211c80319c").unwrap(),
+            route,
+            caller: Some(peer.caller()),
+            token: Some(PresentedToken::new(&token.compact_jws)),
+            target: parts.target,
+        };
+        let names = InboundHeaderNames::new([":method", ":path", "authorization"]).unwrap();
+        let ports = &mut parts.ports;
+        let ExtAuthzOutcome::Allow { admitted, .. } = check_ext_authz(&call, &names, ports) else {
+            panic!("credential should pass admission");
+        };
+        let headers = modern_headers(&token.compact_jws, "tools/list")
+            .into_iter()
+            .map(|(name, value)| (name, value.into_bytes()))
+            .collect::<Vec<_>>();
+        ports.request_arrived(&headers, &modern_request("tools/list"));
+        let Some(LocalAnswer::Served(reply)) = ports.local_answer(&call, &admitted) else {
+            panic!("expected a prepared list");
+        };
+        assert_eq!(listed_names(reply.body().unwrap()), [READ_TOOL, WRITE_TOOL]);
+
+        match expected {
+            Reason::Revoked => world.revoke(Selector {
+                tenant: common::DOMAIN.to_owned(),
+                kind: Kind::Tool,
+                value: format!("{CONNECTOR_NAME}/{READ_TOOL}"),
+            }),
+            Reason::InvalidToken => world.clock.set(UnixMillis::from_secs(token.claims.exp)),
+            Reason::StaleBundle => world.reload_registry(&gateway, &world.registry_file_at(2)),
+            _ => panic!("no prepared-list scenario for {expected:?}"),
+        }
+        let view = ports.revocation(&call, admitted.token());
+        if expected == Reason::Revoked {
+            let mut refused = admitted.answered(view).unwrap_err();
+            gateway.settle(refused.take_debt().unwrap());
+            assert_eq!(refused.refusal().reason, expected);
+        } else {
+            gateway.settle(admitted.answered(view).unwrap());
+            assert_eq!(ports.answer_leaving(&call).unwrap_err().reason, expected);
+        }
+        assert!(world.exchange.asked.lock().unwrap().is_empty());
+        assert_eq!(world.replicas.appends_attempted(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_the_gateway_does_not_hold_is_answered_not_found() {
     let mut world = World::new();
     let token = world.credential();
