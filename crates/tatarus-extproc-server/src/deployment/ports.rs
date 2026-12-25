@@ -14,8 +14,8 @@ use tatarus_advisor_opa::OpaAdvisor;
 use tatarus_audit_ledger::ReceiptDecision;
 use tatarus_canon::{Object, Value, to_canonical_bytes};
 use tatarus_core::{
-    BackendName, EnforcementMode, Namespace, OperationId, Reason, Refusal, ResourceUri, RouteId,
-    Sha256Digest, Stage, ToolName, TraceId, UnixMillis,
+    BackendName, EnforcementMode, OperationId, Reason, Refusal, ResourceUri, RouteId, Sha256Digest,
+    Stage, ToolName, TraceId, UnixMillis,
 };
 use tatarus_crypto::random::random_array;
 use tatarus_dispatch_record::IntentFacts;
@@ -37,7 +37,7 @@ use tatarus_pep::{
     TokenFacts,
 };
 use tatarus_policy::{
-    CallContext, Decision, DecisionInput, GrantContext, PolicyAction, Principal, Tool,
+    CallContext, Decision, DecisionInput, GrantContext, PolicyAction, PolicyStore, Principal, Tool,
     VerifiedApprovals, evaluate,
 };
 use tatarus_receipt_spool::Admission;
@@ -80,15 +80,10 @@ struct Verified {
     agent: AgentEntry,
 }
 
-/// The tools that passed policy, kept for the final revocation and assurance
-/// checks, and the policy version to record if the list leaves.
+/// Keep the exact policy snapshot that selected these tools until release.
 struct PendingList {
     tools: BTreeSet<ToolName>,
-    policy_bundle_version: u64,
-    /// The team bundle versions the mask was decided under, for the
-    /// caller's and the backend owner's namespaces. `None` records that
-    /// the store held no bundle for that namespace at mask time.
-    team_versions: Vec<(Namespace, Option<u64>)>,
+    policy: Arc<PolicyStore>,
 }
 
 /// Gate 4 owns the one verified request and its exact upstream representation.
@@ -709,48 +704,21 @@ impl RoutePorts {
             tracing::warn!(backend = backend.name.as_str(), "MCP inventory unavailable");
             return Err(refuse(Reason::DependencyUnavailable));
         };
+        // All tools see one immutable policy store. Hold the engine lock only
+        // long enough to take the snapshot, then evaluate outside the lock.
+        let policy = self
+            .shared
+            .with_engine(|engine| engine.policy_snapshot())
+            .map_err(|_| unavailable(trace, 1))?;
         let now = self.still_current(call, &verified.claims)?;
         let candidates = self.callable_tools(call, admitted, resolved, verified, &served, now)?;
-        let inputs: Vec<DecisionInput> = candidates
-            .iter()
-            .map(|tool| self.listing_input(resolved, verified, tool, now))
-            .collect();
-        // One lock, so the whole list is masked under one policy bundle.
-        // The floor and team versions are kept so the release check can
-        // refuse a list masked under a bundle a reload has replaced, as
-        // permit redemption does for a call.
-        let mut namespaces: Vec<Namespace> = Vec::new();
-        if let Some(namespace) = verified.agent.spiffe_id.namespace() {
-            namespaces.push(namespace.clone());
-        }
-        if !namespaces.contains(&backend.namespace) {
-            namespaces.push(backend.namespace.clone());
-        }
-        let (permitted, version, team_versions) = self
-            .shared
-            .with_engine(|engine| {
-                let store = engine.policy_store();
-                let permitted: Vec<bool> = inputs
-                    .iter()
-                    .map(|input| matches!(evaluate(store, input), Decision::Allow(_)))
-                    .collect();
-                let team_versions = namespaces
-                    .iter()
-                    .map(|namespace| {
-                        (
-                            namespace.clone(),
-                            store.team_version(namespace).map(|version| version.0),
-                        )
-                    })
-                    .collect();
-                (permitted, store.floor_version().0, team_versions)
-            })
-            .map_err(|_| unavailable(trace, 1))?;
         let visible: BTreeSet<ToolName> = candidates
             .iter()
-            .zip(&permitted)
-            .filter(|&(_, permitted)| *permitted)
-            .map(|(tool, _)| tool.name.clone())
+            .filter(|tool| {
+                let input = self.listing_input(resolved, verified, tool, now);
+                matches!(evaluate(&policy, &input), Decision::Allow(_))
+            })
+            .map(|tool| tool.name.clone())
             .collect();
         if visible.is_empty() {
             tracing::info!(
@@ -773,8 +741,7 @@ impl RoutePorts {
         let reply = filtered.reply(request.id());
         self.pending_list = Some(PendingList {
             tools: visible,
-            policy_bundle_version: version,
-            team_versions,
+            policy,
         });
         Ok(reply)
     }
@@ -1403,23 +1370,19 @@ impl RequestSink for RoutePorts {
             return Err(Refusal::new(Reason::PolicyError, Stage::InspectAndRecord)
                 .with_trace(call.trace_id.clone()));
         };
-        // Policy evaluation can block. Check the trust snapshot, credential and
-        // time-bound route assurance again, even when receipts are disabled.
-        let now = self.still_current(call, &verified.claims)?;
-        // A reload can replace the policy store after the list was masked.
-        // Withhold a list decided under a floor or team bundle the store no
-        // longer holds, mirroring permit redemption on the call path.
-        let bundle_current = self.shared.with_engine(|engine| {
-            let store = engine.policy_store();
-            store.floor_version().0 == list.policy_bundle_version
-                && list.team_versions.iter().all(|(namespace, version)| {
-                    store.team_version(namespace).map(|current| current.0) == *version
-                })
-        });
-        if !matches!(bundle_current, Ok(true)) {
+        // A host can replace the engine with different rules under the same
+        // version numbers. The retained Arc keeps the old allocation alive.
+        let current = self
+            .shared
+            .with_engine(|engine| Arc::ptr_eq(&list.policy, &engine.policy_snapshot()))
+            .map_err(|_| unavailable(&call.trace_id, 1))?;
+        if !current {
             return Err(Refusal::new(Reason::StaleBundle, Stage::InspectAndRecord)
                 .with_trace(call.trace_id.clone()));
         }
+        // Waiting for the engine can block. Check trust, expiry and route
+        // assurance after the wait, even when receipts are disabled.
+        let now = self.still_current(call, &verified.claims)?;
         if resolved.backend.review_status(now).tools_hidden()
             || list
                 .tools
@@ -1449,7 +1412,7 @@ impl RequestSink for RoutePorts {
                 tool: None,
                 tool_pin: None,
                 raw_arguments: b"{}",
-                policy_bundle_version: list.policy_bundle_version,
+                policy_bundle_version: list.policy.floor_version().0,
                 decision: ReceiptDecision::Allow,
                 refusal_reason: None,
                 operation_id: None,

@@ -1126,6 +1126,14 @@ impl DecisionEngine {
         &self.rules.policy_store
     }
 
+    /// Shares the immutable policy store for decisions made outside the engine
+    /// lock. A caller can use [`Arc::ptr_eq`] to detect a replacement even
+    /// when the new store reuses the previous bundle versions.
+    #[must_use]
+    pub fn policy_snapshot(&self) -> Arc<PolicyStore> {
+        Arc::clone(&self.rules.policy_store)
+    }
+
     /// Read-only access to the identity-keyed [`BudgetLedger`].
     #[must_use]
     pub const fn budgets(&self) -> &BudgetLedger {

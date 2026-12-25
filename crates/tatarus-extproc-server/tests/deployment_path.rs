@@ -1041,13 +1041,14 @@ async fn a_prepared_list_is_rechecked_before_release() {
         ToolRevoked,
         TokenExpired,
         BundleReloaded,
-        PolicyReloaded,
+        PolicyReloaded(u64),
     }
     for change in [
         Change::ToolRevoked,
         Change::TokenExpired,
         Change::BundleReloaded,
-        Change::PolicyReloaded,
+        Change::PolicyReloaded(2),
+        Change::PolicyReloaded(1),
     ] {
         let mut world = World::new();
         let token = world.credential_for(&pod(AGENT_POD), world.agent_thumbprint);
@@ -1090,17 +1091,22 @@ async fn a_prepared_list_is_rechecked_before_release() {
             }),
             Change::TokenExpired => world.clock.set(UnixMillis::from_secs(token.claims.exp)),
             Change::BundleReloaded => world.reload_registry(&gateway, &world.registry_file_at(2)),
-            Change::PolicyReloaded => {
-                // A policy reload replaces the bundle the list was masked
-                // under, at a new bundle version, between preparing the
-                // list and releasing it.
+            Change::PolicyReloaded(version) => {
                 use common::deployment::TEAM_POLICY;
                 use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
+
+                // An embedder can replace the store without bumping a version.
+                // Neither replacement may release the old list with get_record.
+                let hide_read = r#"
+                    @id("hide-read")
+                    forbid (principal, action == Tatarus::Action::"tools/list", resource)
+                    when { resource.name == "get_record" };
+                "#;
                 gateway.replace_engine(DecisionEngine::new(
                     World::policy_store_with_team_at_version(
                         &gateway.trust().registry,
-                        TEAM_POLICY,
-                        2,
+                        &format!("{TEAM_POLICY}{hide_read}"),
+                        version,
                     ),
                     BudgetLedger::new(BudgetPolicy::default()),
                 ));
@@ -1120,7 +1126,7 @@ async fn a_prepared_list_is_rechecked_before_release() {
                     Reason::InvalidToken
                 );
             }
-            Change::BundleReloaded | Change::PolicyReloaded => {
+            Change::BundleReloaded | Change::PolicyReloaded(_) => {
                 gateway.settle(admitted.answered(view).unwrap());
                 assert_eq!(
                     ports.answer_leaving(&call).unwrap_err().reason,
