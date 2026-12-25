@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use common::deployment::{READ_TOOL, ROUTE, StubExchange, World, mcp_headers, tools_call};
+use common::deployment::{
+    READ_TOOL, ROUTE, StubExchange, World, mcp_headers, open_session, tools_call,
+};
 use common::envoy::{Harness, check_request, request_body, request_headers, tag_of};
 use tatarus_advisor_opa::{DecisionPath, MAX_DEADLINE, OpaAdvisor, OpaConfig};
 use tatarus_core::{Namespace, RouteId, Subject};
@@ -152,14 +154,15 @@ async fn all_at_once(
     world: &World,
     tokens: Vec<String>,
 ) -> Vec<ProcessingResponse> {
-    world.renew_heartbeat();
     let start = Arc::new(Barrier::new(tokens.len()));
     let mut calls = Vec::new();
     for (n, token) in (1_u64..).zip(tokens) {
         let mut envoy = harness.envoy().await;
+        world.renew_heartbeat();
+        let session = open_session(&mut envoy, &world.agent_certificate, ROUTE, &token).await;
         let mut headers = World::check_headers(&token);
         headers.extend(
-            mcp_headers()
+            mcp_headers(&session)
                 .into_iter()
                 .map(|(name, value)| (name.to_owned(), value.to_owned())),
         );

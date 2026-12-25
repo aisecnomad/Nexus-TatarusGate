@@ -64,7 +64,9 @@ pub mod pending;
 pub mod proto;
 pub mod service;
 
-pub use gateway::{BackendResponse, CallParts, Gateway, RequestSink, ResponseHooks, RouteSettings};
+pub use gateway::{
+    BackendResponse, CallParts, Gateway, LocalAnswer, RequestSink, ResponseHooks, RouteSettings,
+};
 pub use grpc::{Code, GrpcLimits, Status};
 pub use path::StreamInput;
 pub use peer::{PeerCertificateError, PresentedPeer};

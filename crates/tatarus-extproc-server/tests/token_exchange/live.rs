@@ -349,6 +349,14 @@ async fn devcontainer_relay_through_stock_envoy_with_mint_quorum_outage() {
     run_read_pilot(Pilot::Relay).await;
 }
 
+/// The README quick start: an unmodified MCP client, in both protocol eras,
+/// through stock Envoy, this gateway, the Token Service and the tool server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TATARUS_ENVOY_BIN and TATARUS_MCP_PYTHON with examples/mcp-client installed"]
+async fn an_unmodified_mcp_client_reads_through_stock_envoy() {
+    run_read_pilot(Pilot::McpClient).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "measures the loopback read pilot with the pinned Envoy executable"]
 async fn measure_buffered_read_response_times() {
@@ -363,6 +371,7 @@ enum Pilot {
     Relay,
     Timing,
     Buffered(usize),
+    McpClient,
 }
 
 async fn run_read_pilot(pilot: Pilot) {
@@ -545,6 +554,17 @@ async fn run_read_pilot(pilot: Pilot) {
         world.replicas.verify_recovery(2).await;
         return;
     }
+    if matches!(pilot, Pilot::McpClient) {
+        check_mcp_client(dir.path(), &destination, &minted, &observed.reads).await;
+        drop(envoy);
+        harness.stop().await;
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        tokens.stop().await;
+        assert!(store.stop().await.reopen().await.journal().is_empty());
+        world.replicas.verify_recovery(2).await;
+        return;
+    }
     let client = tatarus_net::Client::new(workload);
     if let Some(transactions) = transactions {
         let report = timing::measure(
@@ -567,8 +587,17 @@ async fn run_read_pilot(pilot: Pilot) {
         timing::write_report(&report);
         return;
     }
+    let session = gateway_session(&client, &destination, &minted.compact_jws).await;
     if let Pilot::Buffered(trial) = pilot {
-        let report = measure_reads(&client, &destination, &minted, &mode, &observed.reads).await;
+        let report = measure_reads(
+            &client,
+            &destination,
+            &session,
+            &minted,
+            &mode,
+            &observed.reads,
+        )
+        .await;
         drop(envoy);
         harness.stop().await;
         stop.send(()).unwrap();
@@ -593,7 +622,7 @@ async fn run_read_pilot(pilot: Pilot) {
         let denied = client
             .send(
                 &destination,
-                request(altered.as_bytes(), &minted.compact_jws),
+                request_in(&session, altered.as_bytes(), &minted.compact_jws),
                 GENEROUS,
             )
             .await
@@ -604,7 +633,11 @@ async fn run_read_pilot(pilot: Pilot) {
         // Even the exact annotation grant cannot stand in for the task grant,
         // ticket and preview. The write must stop before an intent or mint.
         let denied = client
-            .send(&destination, request(write, &minted.compact_jws), GENEROUS)
+            .send(
+                &destination,
+                request_in(&session, write, &minted.compact_jws),
+                GENEROUS,
+            )
             .await
             .unwrap();
         assert!(denied.status().is_client_error());
@@ -633,7 +666,8 @@ async fn run_read_pilot(pilot: Pilot) {
         return;
     }
     let call = || {
-        request(
+        request_in(
+            &session,
             &tools_call(READ_TOOL, "inv-2026-001", 1),
             &minted.compact_jws,
         )
@@ -738,6 +772,7 @@ async fn run_read_pilot(pilot: Pilot) {
 async fn measure_reads(
     client: &tatarus_net::Client,
     destination: &Destination,
+    session: &str,
     minted: &MintedToken,
     mode: &Mutex<InventoryProbe>,
     reads: &AtomicUsize,
@@ -754,7 +789,7 @@ async fn measure_reads(
     ] {
         mode.lock().unwrap().scenario = scenario;
         for attempt in 1..=2 {
-            let call = request(&body, &minted.compact_jws);
+            let call = request_in(session, &body, &minted.compact_jws);
             let start = tokio::time::Instant::now();
             let deadline = start.checked_add(GENEROUS).unwrap();
             let response = client
@@ -879,6 +914,68 @@ fn exact_task_requires_all_roles_and_the_same_authenticated_actor_and_body() {
 #[path = "../../src/bin/tatarus-devproxy/relay.rs"]
 mod relay;
 
+// Drive the gateway with the official MCP client, which is not part of this
+// repository, so that what it accepts is not up to us.
+async fn check_mcp_client(
+    dir: &Path,
+    destination: &Destination,
+    token: &MintedToken,
+    reads: &AtomicUsize,
+) {
+    let python = std::env::var_os("TATARUS_MCP_PYTHON").expect("set TATARUS_MCP_PYTHON");
+    let token_file = dir.join("token");
+    fs::write(&token_file, &token.compact_jws).unwrap();
+    fs::set_permissions(token_file, fs::Permissions::from_mode(0o600)).unwrap();
+    for (mode, protocol) in [("legacy", "2025-11-25"), ("auto", "2026-07-28")] {
+        let before = reads.load(Ordering::SeqCst);
+        let run = tokio::process::Command::new(&python)
+            .args(["-I", "-B"])
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/mcp-client/client.py"
+            ))
+            .arg("--inputs")
+            .arg(dir)
+            .args(["--url", &format!("https://{}/mcp", destination.address)])
+            .args(["--gateway-id", common::envoy::envoy().as_str()])
+            .args(["--mode", mode])
+            .kill_on_drop(true)
+            .output();
+        // A new interpreter imports the whole SDK before it sends anything,
+        // which from a cold file cache can outlast one gateway deadline. This
+        // bound only stops a hang.
+        let output = tokio::time::timeout(GENEROUS.saturating_mul(12), run)
+            .await
+            .expect("the MCP client did not finish")
+            .unwrap();
+        let printed = String::from_utf8(output.stdout).unwrap();
+        #[allow(clippy::print_stdout)]
+        {
+            println!("MCP client, {mode} mode:\n{printed}");
+        }
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            printed,
+            format!(
+                "protocol: {protocol}\n\
+                 tools: annotate_record, get_record\n\
+                 get_record inv-2026-001: Invoice 2026-001\n\
+                 get_record inv-2026-999: tool error\n\
+                 annotate_record: refused: The call could not be authorized.\n"
+            )
+        );
+        assert_eq!(
+            Some(reads.load(Ordering::SeqCst)),
+            before.checked_add(2),
+            "{mode}"
+        );
+    }
+}
+
 // Run the production relay handler in front of stock Envoy. The dedicated
 // process test covers the Unix socket and peer UID check separately.
 async fn check_relay(
@@ -900,7 +997,6 @@ async fn check_relay(
     };
     let record = "inv-2026-001";
     private("token", token.compact_jws.as_bytes());
-    private("session", common::deployment::SESSION.as_bytes());
     private("record", record.as_bytes());
     private("arguments.key", &random_array::<32>().unwrap());
     let seed = random_array::<32>().unwrap();

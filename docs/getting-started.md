@@ -4,6 +4,7 @@
 
 | Goal | What you need |
 | --- | --- |
+| [Read through the gateway with an unmodified MCP client](../README.md#quick-start) | Linux x86-64, the pinned Rust toolchain, Python 3.12+ with `venv`, curl and the pinned stock Envoy binary |
 | [Run a read-only call and revoke it](#python-reference-gateway) | Unix, Python 3.12 with `venv` and SQLite, OpenSSL and access to the [pinned wheels](../reference/requirements.txt) |
 | [Exercise the Rust CLI](#rust-cli-and-local-drill) | Unix, Python 3.12+, a C compiler and [Rust 1.100.0](../rust-toolchain.toml) via rustup |
 | [Run the isolated pilot](#isolated-docker-pilot) | Linux x86-64, Docker, Python 3.12, curl and Rust build tools |

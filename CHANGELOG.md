@@ -8,27 +8,14 @@ until the first stable release.
 
 ## [Unreleased]
 
-### Added
-- The Helm chart supports automatic signing certificate refresh. Set
-  `refreshWorkingCertificates: true` to let the processor and connector follow
-  key rotations and Token Service restarts. This allows the entire connector
-  Pod, including the records backend and init containers, to reach the Token
-  Service and cluster DNS. The default remains isolated and requires manual
-  restaging after each rotation or restart. Both modes require an initial
-  certificate file for the processor.
-- JSON Schema definitions for TaskGrant, Refusal, KillSwitchSignal,
-  AgentManifest and GatewayRequest wire types (`schemas/`).
-- The gateway now limits concurrent requests per caller namespace and per
-  delegation tree within that namespace. With 256 workers the defaults are
-  64 and 16. The tenant default rounds one quarter of `--max-in-flight` up.
-  The tree default is the smaller of 16 and the tenant limit. See
-  [deployment settings](docs/deployment.md#gateway-concurrency-limits)
-  and [GW1](docs/kernel/known-limits.md#tatarus-extproc-server).
-  Embedders must set the new `DeploymentConfig.caller_limits` field.
-- Community health files: CODE_OF_CONDUCT.md, GOVERNANCE.md, SUPPORT.md,
-  pull request template, issue templates.
-
 ### Changed
+- **Breaking:** a legacy-era `tools/call` through `tatarus-extproc-server`
+  needs an `Mcp-Session-Id` that the gateway issued at `initialize`. A request
+  with any other identifier is answered HTTP 404, and the client initializes
+  again (ADR 0033).
+- A team policy must permit `tools/list` for a tool to be listed.
+- `tatarus-devproxy` performs the handshake itself and no longer reads a
+  `session` input file.
 - The processing server no longer holds the Decision Engine while it waits for
   OPA, or the relationship cache while it waits for OpenFGA. Calls wait for each
   of them side by side, up to the 32 in flight that each adapter allows. Before,
@@ -46,6 +33,37 @@ until the first stable release.
   (`RelationshipStoreHandles`). `EngineDecisionRecord` has a new field,
   `floor_version`. The `DecisionEngine` methods `new`, `with_advisor` and
   `policy_store` can no longer be called in a const context.
+
+### Added
+- The Helm chart supports automatic signing certificate refresh. Set
+  `refreshWorkingCertificates: true` to let the processor and connector follow
+  key rotations and Token Service restarts. This allows the entire connector
+  Pod, including the records backend and init containers, to reach the Token
+  Service and cluster DNS. The default remains isolated and requires manual
+  restaging after each rotation or restart. Both modes require an initial
+  certificate file for the processor.
+- `tatarus-extproc-server` answers `initialize`, `ping`, the legacy
+  notifications, `server/discover` and `tools/list`, after identity, token and
+  rate admission and the revocation check. The list shows only tools whose
+  served definition matches its signed pin and that the caller may use. They
+  are answered only for an agent with a grant on that server. They do not count
+  against the route's rate for calls and have an allowance of their own: as
+  many again and never fewer than six, with one caller held to half the rate,
+  at least three and at most 120 a minute (ADR 0033).
+- `examples/mcp-client`, the official MCP Python client with hash-pinned
+  dependencies, and a stock Envoy workflow step that runs it in both protocol
+  eras.
+- JSON Schema definitions for TaskGrant, Refusal, KillSwitchSignal,
+  AgentManifest and GatewayRequest wire types (`schemas/`).
+- The gateway now limits concurrent requests per caller namespace and per
+  delegation tree within that namespace. With 256 workers the defaults are
+  64 and 16. The tenant default rounds one quarter of `--max-in-flight` up.
+  The tree default is the smaller of 16 and the tenant limit. See
+  [deployment settings](docs/deployment.md#gateway-concurrency-limits)
+  and [GW1](docs/kernel/known-limits.md#tatarus-extproc-server).
+  Embedders must set the new `DeploymentConfig.caller_limits` field.
+- Community health files: CODE_OF_CONDUCT.md, GOVERNANCE.md, SUPPORT.md,
+  pull request template, issue templates.
 
 ### Fixed
 - The gateway now accepts complete, single-page `tools/list` responses with

@@ -40,6 +40,7 @@ use tatarus_core::{
 use crate::jsonrpc::RequestId;
 use crate::meta::Implementation;
 use crate::revision::{Era, Revision};
+use crate::session::{SESSION_HEADER, SessionId};
 use crate::wire::{int, object, put, text, uint};
 
 /// A complete answer to a client's POST: status, headers and body.
@@ -643,6 +644,58 @@ pub fn discover_reply(id: &RequestId, gateway: &Implementation) -> HttpReply {
         .with_header(CACHE_CONTROL, HeaderValue::from_static("private"))
 }
 
+/// The reply to a legacy `initialize`, which the gateway answers itself
+/// without a handshake with any tool server.
+///
+/// A requested revision that is a legacy revision this release speaks is
+/// echoed; any other request is answered with the newest legacy revision, as
+/// the lifecycle asks. The capabilities are `tools` alone, there are no
+/// `instructions`, and the server named is the gateway. `session` goes in the
+/// `Mcp-Session-Id` header, which every later request of the session carries.
+#[must_use]
+pub fn initialize_reply(
+    id: &RequestId,
+    requested: &str,
+    gateway: &Implementation,
+    session: &SessionId,
+) -> HttpReply {
+    let negotiated = match Revision::parse(requested) {
+        Some(revision) if revision.era() == Era::Legacy => revision,
+        Some(_) | None => Revision::V2025_11_25,
+    };
+    let result = object([
+        ("protocolVersion", text(negotiated.as_str())),
+        (
+            "capabilities",
+            Value::Object(object([("tools", Value::Object(Object::new()))])),
+        ),
+        ("serverInfo", gateway.to_value()),
+    ]);
+    let reply = result_reply(id, Value::Object(result));
+    match HeaderValue::from_str(session.expose()) {
+        Ok(mut value) => {
+            value.set_sensitive(true);
+            reply.with_header(SESSION_HEADER, value)
+        }
+        // A validated identifier is visible ASCII, which a header carries.
+        Err(_) => HttpReply::new(500, None),
+    }
+}
+
+/// The reply to a legacy request whose session identifier the gateway does not
+/// hold: HTTP 404, which tells the client to initialize again. The JSON-RPC
+/// code is `-32001`, which legacy MCP servers use for an expired session
+/// (architecture specification, error codes). A notification gets the status
+/// alone.
+#[must_use]
+pub fn session_not_found_reply(id: Option<&RequestId>) -> HttpReply {
+    let body = id.map(|id| error_body(id, SESSION_NOT_FOUND, "Session not found.", None));
+    HttpReply::new(404, body.as_ref())
+}
+
+/// The JSON-RPC code legacy MCP servers give an expired session.
+const SESSION_NOT_FOUND: i32 = -32001;
+
 /// A reply that carries `Cache-Control: private`.
 pub(crate) fn private(reply: HttpReply) -> HttpReply {
     reply.with_header(CACHE_CONTROL, HeaderValue::from_static("private"))
@@ -959,6 +1012,52 @@ mod tests {
         assert_eq!(reply.status(), StatusCode::ACCEPTED);
         assert_eq!(reply.body(), None);
         assert!(reply.headers().is_empty());
+    }
+
+    #[test]
+    fn initialize_echoes_a_legacy_revision_and_offers_the_newest_otherwise() {
+        let gateway = Implementation::new("tatarusgate", "1.0").unwrap();
+        let session = SessionId::parse("tgs1.session").unwrap();
+        for (requested, negotiated) in [
+            ("2025-06-18", "2025-06-18"),
+            ("2025-11-25", "2025-11-25"),
+            ("2024-11-05", "2025-11-25"),
+            ("2026-07-28", "2025-11-25"),
+            ("", "2025-11-25"),
+        ] {
+            let reply = initialize_reply(&id(), requested, &gateway, &session);
+            assert_eq!(reply.status(), 200, "{requested:?}");
+            let header = &reply.headers()[&SESSION_HEADER];
+            assert_eq!(header, "tgs1.session");
+            assert!(header.is_sensitive());
+            let value = json(&reply);
+            let result = member(&value, "result");
+            assert_eq!(
+                member(result, "protocolVersion"),
+                &text(negotiated),
+                "{requested:?}"
+            );
+            assert_eq!(
+                to_canonical_bytes(member(result, "capabilities")),
+                br#"{"tools":{}}"#
+            );
+            assert_eq!(
+                to_canonical_bytes(member(result, "serverInfo")),
+                br#"{"name":"tatarusgate","version":"1.0"}"#
+            );
+            assert!(result.get("instructions").is_none());
+        }
+    }
+
+    #[test]
+    fn an_unknown_session_is_a_404_the_client_answers_by_initializing_again() {
+        let reply = session_not_found_reply(Some(&id()));
+        assert_eq!(reply.status(), 404);
+        let value = json(&reply);
+        assert_eq!(member(member(&value, "error"), "code"), &int(-32001));
+        let notification = session_not_found_reply(None);
+        assert_eq!(notification.status(), 404);
+        assert!(notification.body().is_none());
     }
 
     #[test]

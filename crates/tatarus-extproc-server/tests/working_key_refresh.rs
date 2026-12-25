@@ -1,7 +1,7 @@
 //! Key refresh preserves the live Registry and accumulated route limits.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod common;
-use common::deployment::{ROUTE, World, mcp_headers};
+use common::deployment::{ROUTE, UNHELD_SESSION, World, mcp_headers};
 use common::envoy::{Harness, check_request, tag_of};
 use tatarus_extproc_server::proto::HttpResponse;
 
@@ -15,7 +15,7 @@ async fn refresh_keeps_registry_generation_pending_calls_and_rate_budget() {
     let mut envoy = harness.envoy().await;
     let mut headers = World::check_headers(&token);
     headers.extend(
-        mcp_headers()
+        mcp_headers(UNHELD_SESSION)
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned())),
     );

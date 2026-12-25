@@ -242,7 +242,9 @@ class HostedRehearsalWorkflows(unittest.TestCase):
     def test_build_and_rehearsal_inputs_trigger_pull_request_and_push(self):
         build_inputs = {".cargo/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates/**"}
         rehearsal_inputs = {
-            "envoy-wire-server": {"examples/envoy-baseline/main.go", "deploy/devcontainer/**"},
+            "envoy-wire-server": {
+                "examples/envoy-baseline/main.go", "examples/mcp-client/**", "deploy/devcontainer/**",
+            },
             "backend-restart": {"deploy/rehearsal/**", "examples/upstream-cluster/cluster.yaml"},
         }
         for workflow, inputs in rehearsal_inputs.items():

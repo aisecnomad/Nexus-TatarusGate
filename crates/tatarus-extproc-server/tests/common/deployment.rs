@@ -27,6 +27,7 @@ use tatarus_extproc_server::deployment::{
     CallExchange, CallerLimits, Deployment, DeploymentConfig, ExchangeSource, InventoryUnavailable,
     ToolInventory, TrustState,
 };
+use tatarus_extproc_server::proto::Response as EnvoyResponse;
 use tatarus_mcp::Implementation;
 use tatarus_pap::bundle::SignPlatformRequest;
 use tatarus_pap::{TeamBundleEntry, TeamInventory, generate_policy_schema, sign_platform_bundle};
@@ -55,7 +56,7 @@ use tatarus_trust::{
 };
 use tempfile::TempDir;
 
-use super::envoy::GENEROUS;
+use super::envoy::{Client, GENEROUS, check_request, request_body, request_headers, tag_of};
 use super::{DOMAIN, Mode, NOW, Pki, Replicas, engine, spiffe};
 
 pub const ROUTE: &str = "records-v1";
@@ -70,7 +71,9 @@ pub const READ_TOOL: &str = "get_record";
 pub const WRITE_TOOL: &str = "add_note";
 pub const REFUND_TOOL: &str = "issue_refund";
 pub const CLUSTER: &str = "cluster-a";
-pub const SESSION: &str = "sess-0001";
+/// A session identifier no gateway issued. A request that carries it is
+/// refused once it reaches the processor.
+pub const UNHELD_SESSION: &str = "sess-0001";
 pub const PROTOCOL: &str = "2025-11-25";
 const ENTRY_SEED: [u8; 32] = [21; 32];
 const FRESHNESS_SEED: [u8; 32] = [22; 32];
@@ -85,7 +88,7 @@ pub const TEAM_POLICY: &str = r#"
 @id("finance.team-permit-records")
 permit (
     principal is Tatarus::Agent,
-    action == Tatarus::Action::"tools/call",
+    action in [Tatarus::Action::"tools/call", Tatarus::Action::"tools/list"],
     resource is Tatarus::Tool
 )
 when {
@@ -153,13 +156,74 @@ pub fn backend_result(request_id: u64, is_error: bool) -> Vec<u8> {
     .into_bytes()
 }
 
-/// The MCP headers a legacy-era caller sends. They go on `Check`: Envoy
-/// strips them on `Check`'s answer, so the stream never carries them.
-pub fn mcp_headers() -> Vec<(&'static str, &'static str)> {
+/// The MCP headers a legacy-era caller sends after `initialize`. They go on
+/// `Check`: Envoy strips them on `Check`'s answer, so the stream never carries
+/// them.
+pub fn mcp_headers(session: &str) -> Vec<(&'static str, &str)> {
     vec![
         ("mcp-protocol-version", PROTOCOL),
-        ("mcp-session-id", SESSION),
+        ("mcp-session-id", session),
     ]
+}
+
+/// The `initialize` request a legacy client opens a session with.
+pub fn initialize_body(request_id: u64) -> Vec<u8> {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{request_id},"method":"initialize","params":{{"protocolVersion":"{PROTOCOL}","capabilities":{{}},"clientInfo":{{"name":"test-client","version":"1.0.0"}}}}}}"#
+    )
+    .into_bytes()
+}
+
+/// Opens a session the way a legacy client does: `initialize` through `Check`
+/// and the processor on `route`, for the identifier the gateway answers with.
+///
+/// Admission reserves a route slot until the gateway classifies the request
+/// as discovery. The initialization then uses the separate discovery rate.
+pub async fn open_session(
+    envoy: &mut Client,
+    certificate: &str,
+    route: &str,
+    token: &str,
+) -> String {
+    // As a real client sends it: no protocol version header yet.
+    let headers = World::check_headers(token);
+    let headers = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect::<Vec<_>>();
+    let check = envoy
+        .check(&check_request(
+            Some(certificate.to_owned()),
+            Some(route),
+            &headers,
+        ))
+        .await;
+    assert_eq!(check.status, 0);
+    let tag = tag_of(&check.message.expect("a CheckResponse"));
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    let _continued = stream.next().await.expect("a headers response");
+    stream.send(&request_body(&initialize_body(0))).await;
+    let answer = stream.next().await.expect("an initialize answer");
+    let Some(EnvoyResponse::ImmediateResponse(immediate)) = answer.response else {
+        panic!("initialize was not answered by the gateway: {answer:?}");
+    };
+    assert_eq!(
+        immediate.status.map_or(0, |status| status.code),
+        200,
+        "{}",
+        String::from_utf8_lossy(&immediate.body)
+    );
+    let session = immediate
+        .headers
+        .iter()
+        .flat_map(|mutation| mutation.set_headers.iter())
+        .filter_map(|option| option.header.as_ref())
+        .find(|header| header.key == "mcp-session-id")
+        .map(|header| String::from_utf8(header.bytes().to_vec()).unwrap())
+        .expect("a session identifier");
+    assert_eq!(stream.finish().await, 0);
+    session
 }
 
 /// A Token Service client that mints what the gateway asks for.

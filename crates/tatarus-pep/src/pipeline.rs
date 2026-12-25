@@ -446,6 +446,57 @@ impl<'c> Admitted<'c> {
         )
     }
 
+    /// Ends a request the enforcement point answers itself: an MCP method
+    /// that belongs to the gateway as the server its caller talks to, such
+    /// as `initialize` or `tools/list` (ADR 0013). The Engine is not asked and
+    /// nothing is forwarded.
+    ///
+    /// The revocation copy is checked again as it is now, with the ladder
+    /// [`Cleared::revocation`] applies before a dispatch, judged against the
+    /// route's target. On success the call owes only its slot, which stays
+    /// taken: the enforcement point did the work, so a caller cannot repeat
+    /// it without limit. A deployment that has already given the slot back
+    /// has to bound repetition itself. On a refusal the slot is released.
+    ///
+    /// # Errors
+    /// - A kill in the copy is `revoked`.
+    /// - A lookup that failed in any way, or a route the ladder refuses now,
+    ///   is `stale_freshness`, an outage.
+    pub fn answered(self, now: Port<RevocationView>) -> Result<Orphan, Refused> {
+        let Self {
+            call,
+            tag,
+            token: _,
+            freshness,
+            tree_live,
+            reservation,
+            obligation,
+        } = self;
+        let watch = obligation.discharge();
+        let trace_id = &call.trace_id;
+        let reason = match now {
+            Ok(view) if view.listed => Reason::Revoked,
+            Ok(view)
+                if freshness.max(view.freshness).permits_without_stale_writes(
+                    &call.target,
+                    tree_live && view.tree_predates_heartbeat,
+                ) =>
+            {
+                drop(watch);
+                return Ok(Orphan::served(tag, trace_id, reservation));
+            }
+            Ok(_) | Err(_) => Reason::StaleFreshness,
+        };
+        let debtor = Debtor {
+            tag,
+            trace_id,
+            watch,
+        };
+        Err(Refused::local(reason, Stage::Dispatch, trace_id)
+            .releasing(reservation, debtor)
+            .closing(Outcome::NotSent))
+    }
+
     /// Gates 4 to 7: the Engine's reply.
     ///
     /// The call goes on only on [`EngineAnswer::Allow`], in a reply that

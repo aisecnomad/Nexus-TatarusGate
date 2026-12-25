@@ -202,11 +202,11 @@ class CapabilityPackTests(unittest.TestCase):
             groups.setdefault(case[:2], []).append(case[2])
         self.assertEqual(
             pack.SEPARATE_HARNESS,
-            ((
-                "tatarus-extproc-server",
-                "isolated_qualification",
-                "isolated_envoy_qualification",
-            ),),
+            (
+                ("tatarus-extproc-server", "isolated_qualification", "isolated_envoy_qualification"),
+                ("tatarus-extproc-server", "token_exchange",
+                 "live::an_unmodified_mcp_client_reads_through_stock_envoy"),
+            ),
         )
         self.assertIn(
             ("tatarus-extproc-server", "token_exchange",
@@ -248,7 +248,8 @@ class CapabilityPackTests(unittest.TestCase):
                 name = re.search(r"(?m)^ +name=([\w:]+)$", step)
                 self.assertIsNotNone(name)
                 selected.append(name[1])
-        self.assertCountEqual(selected, [case[2] for case in pack.REQUIRED if case[:2] == target])
+        expected = (*pack.REQUIRED, *pack.SEPARATE_HARNESS)
+        self.assertCountEqual(selected, [case[2] for case in expected if case[:2] == target])
         self.assertEqual([case[2] for case in pack.MEASUREMENTS if case[:2] == target],
                          ["live::measure_buffered_read_response_times"])
 

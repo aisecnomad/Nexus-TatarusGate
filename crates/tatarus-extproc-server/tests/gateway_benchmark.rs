@@ -39,17 +39,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::deployment::{
-    AGENT_POD, READ_TOOL, ROUTE, StubExchange, World, backend_result, mcp_headers, pod,
+    AGENT_POD, READ_TOOL, ROUTE, StubExchange, World, backend_result, mcp_headers, open_session,
+    pod,
 };
 use common::envoy::{
-    Client, Harness, check_request, request_body, request_headers, response_body, response_headers,
-    tag_of,
+    Client, Harness, check_request, eventually, request_body, request_headers, response_body,
+    response_headers, tag_of,
 };
 use common::{Mode, engine};
 use serde_json::{Value, json};
 use tatarus_core::limits::audit::WAL_WRITE_DEADLINE;
 use tatarus_core::limits::freshness::HEARTBEAT_INTERVAL;
-use tatarus_core::{OperationId, ResourceUri, RouteId, TrustDomain, UnixMillis};
+use tatarus_core::{OperationId, Refusal, ResourceUri, RouteId, TrustDomain, UnixMillis};
 use tatarus_dispatch_record::{DispatchRecorder, RecorderConfig};
 use tatarus_envoy::{
     ExchangedCredential, RouteAudiencePort, TokenExchangePort, TokenExchangeRequest,
@@ -58,7 +59,7 @@ use tatarus_extproc::{BackendResult, OutcomeRecord};
 use tatarus_extproc_server::deployment::Deployment;
 use tatarus_extproc_server::proto::{HttpResponse, ProcessingResponse, Response as EnvoyResponse};
 use tatarus_extproc_server::{
-    BackendResponse, CallParts, Gateway, PresentedPeer, RequestSink, ResponseHooks,
+    BackendResponse, CallParts, Gateway, LocalAnswer, PresentedPeer, RequestSink, ResponseHooks,
 };
 use tatarus_pep::{
     AdmissionAnswer, Admitted, Call, CallTag, EngineReply, Orphan, Port, Ports, Reservation,
@@ -274,6 +275,14 @@ impl<P: RequestSink> RequestSink for TimedPorts<P> {
     fn upstream_headers(&mut self) -> Vec<(String, String)> {
         self.inner.upstream_headers()
     }
+
+    fn local_answer(&mut self, call: &Call<'_>, admitted: &Admitted<'_>) -> Option<LocalAnswer> {
+        self.inner.local_answer(call, admitted)
+    }
+
+    fn answer_leaving(&mut self, call: &Call<'_>) -> Result<(), Refusal> {
+        self.inner.answer_leaving(call)
+    }
 }
 
 impl<E: TokenExchangePort> TokenExchangePort for TimedExchange<E> {
@@ -428,10 +437,10 @@ fn nanos(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap()
 }
 
-fn check_headers(token: &str) -> Vec<(String, String)> {
+fn check_headers(token: &str, session: &str) -> Vec<(String, String)> {
     let mut headers = World::check_headers(token);
     headers.extend(
-        mcp_headers()
+        mcp_headers(session)
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned())),
     );
@@ -460,11 +469,12 @@ async fn drive(
     envoy: &mut Client,
     certificate: &str,
     token: &str,
+    session: &str,
     body: &[u8],
     request_id: u64,
     between: impl FnOnce(),
 ) -> Driven {
-    let headers = check_headers(token);
+    let headers = check_headers(token, session);
     let refs: Vec<(&str, &str)> = headers
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -575,7 +585,10 @@ fn deployment(world: &World) -> Arc<Deployment<StubExchange>> {
 }
 
 // Every report uses the shipped WAL deadline, including both read profiles.
-async fn serve_measurement(world: &mut World, batched: bool) -> (Harness<Measured>, Arc<Samples>) {
+/// A served gateway, what its ports took, and the session its caller opened.
+type Served = (Harness<Measured>, Arc<Samples>, String);
+
+async fn serve_measurement(world: &mut World, batched: bool) -> Served {
     let inner = deployment(world);
     serve_reads(world, inner, batched).await
 }
@@ -583,7 +596,7 @@ async fn serve_measurement(world: &mut World, batched: bool) -> (Harness<Measure
 // The non-measurement tests assert call outcomes and instrumentation. Use
 // the standard functional recorder so a busy debug runner cannot turn a
 // scheduling delay into a spurious quorum refusal.
-async fn serve_functional(world: &mut World, batched: bool) -> (Harness<Measured>, Arc<Samples>) {
+async fn serve_functional(world: &mut World, batched: bool) -> Served {
     let inner = world.deployment(None);
     serve_reads(world, inner, batched).await
 }
@@ -592,7 +605,7 @@ async fn serve_reads(
     world: &mut World,
     inner: Arc<Deployment<StubExchange>>,
     batched: bool,
-) -> (Harness<Measured>, Arc<Samples>) {
+) -> Served {
     if batched {
         let mut file = world.registry_file_at(2);
         let tool = file.backends[0]
@@ -613,7 +626,18 @@ async fn serve_reads(
             settings
         })
         .await;
-    (harness, samples)
+    let token = world.credential();
+    let session = open_session(
+        &mut harness.envoy().await,
+        &world.agent_certificate,
+        ROUTE,
+        &token,
+    )
+    .await;
+    assert!(eventually(|| harness.server.waiting() == 0).await);
+    // The handshake is not a call: what its ports took is not measured.
+    samples.clear();
+    (harness, samples, session)
 }
 
 /// How many calls a measurement makes on one credential, which is one
@@ -880,13 +904,14 @@ async fn a_timed_call_ends_as_an_untimed_one_and_every_port_is_timed_once() {
     let mut world = World::new();
     let token = world.credential();
     let certificate = world.agent_certificate.clone();
-    let (harness, samples) = serve_functional(&mut world, false).await;
+    let (harness, samples, session) = serve_functional(&mut world, false).await;
     let mut envoy = harness.envoy().await;
 
     let driven = drive(
         &mut envoy,
         &certificate,
         &token,
+        &session,
         &read_body("inv-2026-001", 1),
         1,
         || {},
@@ -917,7 +942,7 @@ async fn a_refusal_is_told_apart_by_where_it_happened() {
     let mut world = World::new();
     let token = world.credential();
     let certificate = world.agent_certificate.clone();
-    let (harness, _samples) = serve_functional(&mut world, false).await;
+    let (harness, _samples, session) = serve_functional(&mut world, false).await;
     let mut envoy = harness.envoy().await;
 
     // A token that is not one: gate 2, at Check.
@@ -925,6 +950,7 @@ async fn a_refusal_is_told_apart_by_where_it_happened() {
         &mut envoy,
         &certificate,
         "not-a-token",
+        &session,
         &read_body("inv-2026-001", 1),
         1,
         || {},
@@ -938,7 +964,16 @@ async fn a_refusal_is_told_apart_by_where_it_happened() {
 
     // An argument the tool's schema refuses: gate 4, on the request.
     let invalid = call_body(READ_TOOL, &json!({"record_id": ""}), 2);
-    let refused = drive(&mut envoy, &certificate, &token, &invalid, 2, || {}).await;
+    let refused = drive(
+        &mut envoy,
+        &certificate,
+        &token,
+        &session,
+        &invalid,
+        2,
+        || {},
+    )
+    .await;
     let Ended::RefusedAtRequest(_, reason) = &refused.ended else {
         panic!("{:?}", refused.ended);
     };
@@ -962,13 +997,13 @@ async fn check_read_limits(batched: bool, page_limit: u64, retry_limit: u64) {
     let pages = world.credential();
     let retries = world.credential();
     let certificate = world.agent_certificate.clone();
-    let (harness, _samples) = serve_functional(&mut world, batched).await;
+    let (harness, _samples, session) = serve_functional(&mut world, batched).await;
     let mut envoy = harness.envoy().await;
     for (token, cap, distinct) in [(&pages, page_limit, true), (&retries, retry_limit, false)] {
         for n in 1..=cap + 1 {
             let id = if distinct { n } else { 1 };
             let body = read_body(&format!("inv-{id}"), n);
-            let call = drive(&mut envoy, &certificate, token, &body, n, || {}).await;
+            let call = drive(&mut envoy, &certificate, token, &session, &body, n, || {}).await;
             if n <= cap {
                 assert_eq!(call.ended, Ended::Released);
             } else {
@@ -1030,7 +1065,7 @@ async fn measure_added_latency_per_gate() {
     let mut world = World::new();
     let tokens = credentials(&mut world, WARM_UP + MEASURED);
     let certificate = world.agent_certificate.clone();
-    let (harness, samples) = serve_measurement(&mut world, false).await;
+    let (harness, samples, session) = serve_measurement(&mut world, false).await;
     let mut envoy = harness.envoy().await;
 
     let mut check = Vec::with_capacity(MEASURED);
@@ -1048,6 +1083,7 @@ async fn measure_added_latency_per_gate() {
             &mut envoy,
             &certificate,
             &tokens[call / CALLS_PER_CREDENTIAL],
+            &session,
             &read_body(&record_of(call), id),
             id,
             || {},
@@ -1107,7 +1143,7 @@ async fn measure_revocation_to_refusal() {
         .map(|_| world.credential_for(&pod(AGENT_POD), thumbprint))
         .collect();
     let certificate = world.agent_certificate.clone();
-    let (harness, _samples) = serve_measurement(&mut world, false).await;
+    let (harness, _samples, session) = serve_measurement(&mut world, false).await;
     let mut envoy = harness.envoy().await;
     let world = &world;
     let revoke_tree = |txn: &str| {
@@ -1136,6 +1172,7 @@ async fn measure_revocation_to_refusal() {
             &mut envoy,
             &certificate,
             &first.compact_jws,
+            &session,
             &read_body("inv-2026-001", id),
             id,
             || {},
@@ -1156,6 +1193,7 @@ async fn measure_revocation_to_refusal() {
             &mut envoy,
             &certificate,
             &second.compact_jws,
+            &session,
             &read_body("inv-2026-001", id + 1),
             id + 1,
             || revoke_tree(&txn),
@@ -1173,6 +1211,7 @@ async fn measure_revocation_to_refusal() {
         &mut envoy,
         &certificate,
         &minted[2 * REVOCATIONS].compact_jws,
+        &session,
         &read_body("inv-2026-001", 9_999),
         9_999,
         || {},
@@ -1244,7 +1283,7 @@ async fn measure_receipt_log_failures() {
         let tokens = credentials(&mut world, 2 * CALLS_PER_FAULT);
         let token_of = |call: usize| tokens[call / CALLS_PER_CREDENTIAL].as_str();
         let certificate = world.agent_certificate.clone();
-        let (harness, _samples) = serve_measurement(&mut world, false).await;
+        let (harness, _samples, session) = serve_measurement(&mut world, false).await;
         let mut envoy = harness.envoy().await;
         let replicas = world.replicas.clone();
 
@@ -1261,6 +1300,7 @@ async fn measure_receipt_log_failures() {
                 &mut envoy,
                 &certificate,
                 token_of(call),
+                &session,
                 &read_body(&record_of(call), id),
                 id,
                 || {},
@@ -1296,7 +1336,7 @@ async fn measure_receipt_log_failures() {
             let id = u64::try_from(call).unwrap() + 1;
             replicas.set_all(Mode::Ack);
             pulse.keep(&world);
-            let headers = check_headers(token_of(call));
+            let headers = check_headers(token_of(call), &session);
             let refs: Vec<(&str, &str)> = headers
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1450,7 +1490,7 @@ async fn measure_false_denies_under_benign_traffic() {
         let tasks = BENIGN_CALLS / shape.calls_per_task;
         let tokens: Vec<String> = (0..tasks).map(|_| world.credential()).collect();
         let certificate = world.agent_certificate.clone();
-        let (harness, _samples) = serve_measurement(&mut world, shape.batched).await;
+        let (harness, _samples, session) = serve_measurement(&mut world, shape.batched).await;
         let mut envoy = harness.envoy().await;
 
         let mut rng = Lcg(20_261_219);
@@ -1480,6 +1520,7 @@ async fn measure_false_denies_under_benign_traffic() {
                     &mut envoy,
                     &certificate,
                     token,
+                    &session,
                     &read_body(&record, calls),
                     calls,
                     || {},

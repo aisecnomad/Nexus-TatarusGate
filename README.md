@@ -117,17 +117,55 @@ Major cloud platforms each ship strong single-ecosystem slices, while leaving fo
 <a id="what-runs-today"></a>
 ## Quick start
 
-### 1. Run a governed MCP call and revocation demo (Python loopback, < 2 min)
+### 1. Read through the gateway with an unmodified MCP client
 
-Requires Unix, Git, Python 3.12 with `venv` and SQLite, OpenSSL, and network access to the [pinned wheels](reference/requirements.txt).
+The official MCP Python client lists and calls tools through stock Envoy, `tatarus-extproc-server`, the Token Service and the pilot tool server, all on loopback with disposable keys. It runs once per protocol era.
+
+Requires Linux x86-64, Git, the Rust toolchain in [`rust-toolchain.toml`](rust-toolchain.toml), Python 3.12+ with `venv`, `curl`, and network access for the pinned Envoy release (about 107 MB) and the [hash-pinned client packages](examples/mcp-client/requirements.txt). The first Rust build takes several minutes.
 
 ```bash
 git clone https://github.com/aisecnomad/Nexus-TatarusGate.git
 cd Nexus-TatarusGate
+
+# Stock Envoy 1.40.2, checked against the digest the repository pins
+envoy="$PWD/target/envoy-1.40.2"
+mkdir -p target
+curl --fail --location --proto '=https' --proto-redir '=https' --output "$envoy" \
+  https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+pin=$(sed -n 's/^[[:space:]]*envoySHA[[:space:]]*=[[:space:]]*"\([0-9a-f]\{64\}\)"$/\1/p' examples/envoy-baseline/main.go)
+printf '%s  %s\n' "$pin" "$envoy" | sha256sum --check --strict && chmod 0700 "$envoy"
+
+# The official MCP client
+python3 -m venv target/mcp-client
+target/mcp-client/bin/python -m pip install --require-hashes --only-binary=:all: \
+  -r examples/mcp-client/requirements.txt
+
+TATARUS_ENVOY_BIN="$envoy" TATARUS_MCP_PYTHON="$PWD/target/mcp-client/bin/python" \
+  cargo test --locked -p tatarus-extproc-server --test token_exchange -- \
+  --exact --ignored --nocapture live::an_unmodified_mcp_client_reads_through_stock_envoy
+```
+
+For each era the client prints what it was allowed to do. The write is listed but refused, because no signed task covers it:
+
+```text
+protocol: 2025-11-25
+tools: annotate_record, get_record
+get_record inv-2026-001: Invoice 2026-001
+get_record inv-2026-999: tool error
+annotate_record: refused: The call could not be authorized.
+```
+
+[`client.py`](examples/mcp-client/client.py) is what an agent needs: a workload certificate, a delegation token bound to it, and the gateway's address and identity. The keys, policy and registry here are test fixtures, and this is not a qualified deployment.
+
+### 2. Revocation and audit demo (Python reference, < 2 min)
+
+Requires Unix, Git, Python 3.12 with `venv` and SQLite, OpenSSL, and network access to the [pinned wheels](reference/requirements.txt).
+
+```bash
 python3.12 -I reference/demo.py
 ```
 
-The disposable loopback [reference gateway](reference/README.md) creates temporary keys and a virtual environment, runs an allow + revoke + audit-verification flow, and cleans up on exit:
+The disposable loopback [reference gateway](reference/README.md) is a separate Python implementation, not the Rust binaries. It creates temporary keys and a virtual environment, runs an allow + revoke + audit-verification flow, and cleans up on exit:
 
 ```text
 PASS  catalog_lookup returned Model Context Protocol (HTTP 200).
@@ -135,7 +173,7 @@ PASS  The same transaction was refused after revocation (HTTP 401).
 PASS  Verified seven signed records and removed the demo environment.
 ```
 
-### 2. Build and test the Rust workspace, CLI, and Go verifiers
+### 3. Build and test the Rust workspace, CLI, and Go verifiers
 
 Requires Unix with Rust `1.100.0` (pinned in [`rust-toolchain.toml`](rust-toolchain.toml); MSRV `1.97.0`), Python 3.12+, and Go `1.26.12+` with `cgo` and a C compiler for the race detector.
 

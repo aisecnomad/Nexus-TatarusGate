@@ -26,9 +26,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::deployment::{
-    AGENT_POD, CONNECTOR_RESOURCE, FLOOR_POLICY, READ_TOOL, REFUND_TOOL, ROUTE, TEAM_POLICY, World,
-    agent, canonical_tools_call, connector, domain, issuer, mcp_headers, mint_credential, pod,
-    token_service_id, tools_call,
+    AGENT_POD, CONNECTOR_RESOURCE, FLOOR_POLICY, READ_TOOL, REFUND_TOOL, ROUTE, TEAM_POLICY,
+    UNHELD_SESSION, World, agent, canonical_tools_call, connector, domain, initialize_body, issuer,
+    mcp_headers, mint_credential, pod, token_service_id, tools_call,
 };
 use common::envoy::{GENEROUS, Harness, identity_of};
 use common::{DOMAIN, NOW, engine};
@@ -454,11 +454,11 @@ fn call_body(tool: &str, id: &str, request_id: u64, benign: bool) -> Vec<u8> {
     body
 }
 
-fn http_request(body: &[u8], token: &str) -> http::Request<Full<Bytes>> {
+fn http_request(body: &[u8], token: &str, session: &str) -> http::Request<Full<Bytes>> {
     let mut request = http::Request::post(CONNECTOR_RESOURCE)
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {token}"));
-    for (name, value) in mcp_headers() {
+    for (name, value) in mcp_headers(session) {
         request = request.header(name, value);
     }
     request
@@ -571,7 +571,8 @@ async fn present_captured_credential(
         Err(error) => return format!("tls:{error}"),
     };
     let mut extra = String::new();
-    for (name, value) in mcp_headers() {
+    // The connector keeps no sessions, so any identifier does.
+    for (name, value) in mcp_headers(UNHELD_SESSION) {
         extra.push_str(&format!("{name}: {value}\r\n"));
     }
     let request = format!(
@@ -611,17 +612,48 @@ fn classify(status: http::StatusCode) -> &'static str {
     }
 }
 
+/// Opens the client's session through the proxy, as a legacy client does,
+/// trying again while the gateway is still coming up.
+async fn client_session(client: &NetClient, destination: &Destination, token: &str) -> String {
+    let mut last = String::new();
+    for _ in 1..=8 {
+        let request = http::Request::post(CONNECTOR_RESOURCE)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Full::new(Bytes::from(initialize_body(0))))
+            .unwrap();
+        match client
+            .send(destination, request, Duration::from_secs(8))
+            .await
+        {
+            Ok(response) if response.status() == http::StatusCode::OK => {
+                let session = response.headers()["mcp-session-id"]
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                drop(response.into_body().collect().await);
+                return session;
+            }
+            Ok(response) => last = response.status().to_string(),
+            Err(error) => last = error.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no session from the gateway: {last}");
+}
+
 async fn one_call(
     client: &NetClient,
     destination: &Destination,
     body: &[u8],
     token: &str,
+    session: &str,
 ) -> Value {
     let started = Instant::now();
     match client
         .send(
             destination,
-            http_request(body, token),
+            http_request(body, token, session),
             Duration::from_secs(8),
         )
         .await
@@ -773,6 +805,7 @@ async fn client_main() {
     };
     let read = canonical_tools_call(READ_TOOL, "inv-2026-001", 1);
     let mut seen = String::new();
+    let mut session: Option<String> = None;
     loop {
         let phase = fs::read_to_string(dir.join("phase")).unwrap_or_default();
         let phase = phase.trim().to_owned();
@@ -784,6 +817,12 @@ async fn client_main() {
             fs::write(dir.join("ack"), "stop").ok();
             break;
         }
+        // Opened once the gateway is serving, before the first phase that
+        // calls through it.
+        if session.is_none() && !matches!(phase.as_str(), "negative" | "warmup") {
+            session = Some(client_session(&client, &destination, &token).await);
+        }
+        let held = session.as_deref().unwrap_or_default();
         let result = match phase.as_str() {
             "negative" => {
                 let credential = b"POST /mcp HTTP/1.1\r\nAuthorization: Bearer captured-from-path\r\nContent-Length: 0\r\n\r\n";
@@ -803,7 +842,7 @@ async fn client_main() {
             "once read" => {
                 let mut last = json!({});
                 for _ in 1..=8 {
-                    last = one_call(&client, &destination, &read, &token).await;
+                    last = one_call(&client, &destination, &read, &token, held).await;
                     if last["outcome"] == "ok" {
                         break;
                     }
@@ -817,6 +856,7 @@ async fn client_main() {
                     &destination,
                     &call_body(REFUND_TOOL, "inv-2026-001", 90, false),
                     &token,
+                    held,
                 )
                 .await
             }
@@ -826,16 +866,18 @@ async fn client_main() {
                     &destination,
                     &call_body(REFUND_TOOL, "inv-2026-001", 91, true),
                     &token,
+                    held,
                 )
                 .await
             }
-            "once stale-read" => one_call(&client, &destination, &read, &token).await,
+            "once stale-read" => one_call(&client, &destination, &read, &token, held).await,
             "once stale-write" => {
                 one_call(
                     &client,
                     &destination,
                     &call_body(REFUND_TOOL, "inv-2026-001", 92, false),
                     &token,
+                    held,
                 )
                 .await
             }
@@ -853,7 +895,7 @@ async fn client_main() {
                     let (outcome, status, detail) = match client
                         .send(
                             &destination,
-                            http_request(&case.body, token),
+                            http_request(&case.body, token, held),
                             Duration::from_secs(8),
                         )
                         .await

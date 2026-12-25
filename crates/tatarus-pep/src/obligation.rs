@@ -106,6 +106,20 @@ impl Orphan {
         }
     }
 
+    /// What a request the enforcement point answered itself owes. Nothing
+    /// was sent, and the slot gate 3 gave it stays taken, so the request
+    /// cannot be repeated without limit. Settling a slot the deployment gave
+    /// back earlier does nothing, and such a deployment bounds repeats itself.
+    pub(crate) fn served(tag: CallTag, trace_id: &TraceId, reservation: Reservation) -> Self {
+        Self {
+            tag,
+            trace_id: trace_id.clone(),
+            budget: Budget::Settled(reservation),
+            outcome: None,
+            operation: None,
+        }
+    }
+
     /// The tag the call carried to the Engine, if the Engine was asked. An
     /// Engine that is still working on the request knows the call by it.
     #[must_use]
@@ -120,7 +134,9 @@ impl Orphan {
     }
 
     /// What to do with the reservation: [`Budget::Release`] when nothing can
-    /// have been sent, [`Budget::Hold`] when something may have been.
+    /// have been sent, [`Budget::Hold`] when something may have been, and
+    /// [`Budget::Settled`] when the enforcement point answered the request
+    /// itself and its slot stays taken.
     #[must_use]
     pub const fn budget(&self) -> Budget {
         self.budget

@@ -972,6 +972,22 @@ async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
     let gateway = pilot.deployment;
     let route = RouteId::parse(ROUTE).unwrap();
     let other = RouteId::parse("records-v2").unwrap();
+    // The session comes from the same gateway, over its served path.
+    let harness = Harness::start_gateway_as(
+        gateway.clone(),
+        pilot.ca,
+        world.clock.clone(),
+        pilot.source.clone(),
+        |settings| settings,
+    )
+    .await;
+    let session = open_session(
+        &mut harness.envoy().await,
+        &world.agent_certificate,
+        ROUTE,
+        &token,
+    )
+    .await;
 
     let peer = read_forwarded_certificate(
         &world.agent_certificate,
@@ -992,7 +1008,7 @@ async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
     else {
         panic!("credential should pass admission");
     };
-    let headers = mcp_headers()
+    let headers = mcp_headers(&session)
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value.as_bytes().to_vec()))
         .collect::<Vec<_>>();
@@ -1009,6 +1025,7 @@ async fn dispatch_rechecks_the_approved_route_at_the_review_boundary() {
     assert!(parts.ports.route_audience(&call.route).is_none());
     assert!(redirected.is_none());
     gateway.settle(cleared.abandon());
+    harness.stop().await;
     assert!(pilot.store.data.journal().is_empty());
     assert_eq!(world.replicas.appends_attempted(), 0);
     assert!(pilot.store.stop().await.reopen().await.journal().is_empty());
@@ -1136,7 +1153,8 @@ async fn run_write_pilot(scenario: WriteCase) {
     )
     .await;
     let client = tatarus_net::Client::new(pilot.workload);
-    let call = || request(&pilot.body, &pilot.root.compact_jws);
+    let session = gateway_session(&client, &destination, &pilot.root.compact_jws).await;
+    let call = || request_in(&session, &pilot.body, &pilot.root.compact_jws);
     if scenario == WriteCase::WalUnavailable {
         // The first append for a write is the signed task grant.
         world.replicas.set_all(common::Mode::Refuse);

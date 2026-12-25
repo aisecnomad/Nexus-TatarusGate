@@ -23,7 +23,7 @@ use tatarus_core::{OperationId, Reason, Refusal, RouteId, SpiffeId, Stage};
 use tatarus_dispatch_record::OutcomeRecord;
 use tatarus_envoy::EnvoyImmediateResponse;
 use tatarus_extproc::SentCall;
-use tatarus_mcp::RequestId;
+use tatarus_mcp::{HttpReply, RequestId};
 use tatarus_net::PeerIdentity;
 use tatarus_pep::ResponseAnswer;
 use tokio::sync::{Semaphore, oneshot};
@@ -426,7 +426,12 @@ fn check_response(outcome: CheckOutcome, denials: &PendingCalls<Denied>) -> Chec
 
 /// The immediate response for a refusal, as the MCP reply writes it.
 fn immediate(response: &EnvoyImmediateResponse, id: Option<&RequestId>) -> ProcessingResponse {
-    let (status, headers, body) = tatarus_mcp::refusal_reply(id, &response.refusal).into_parts();
+    written(tatarus_mcp::refusal_reply(id, &response.refusal))
+}
+
+/// A reply the gateway wrote, sent to the caller in place of the backend's.
+fn written(reply: HttpReply) -> ProcessingResponse {
+    let (status, headers, body) = reply.into_parts();
     ProcessingResponse::of(EnvoyResponse::ImmediateResponse(ImmediateResponse {
         status: Some(HttpStatus {
             code: i32::from(status.as_u16()),
@@ -906,6 +911,7 @@ impl<G: Gateway> Stream<G> {
             Ok(StreamOutcome::Immediate(response)) => {
                 Step::Last(immediate(&response, self.request_id.as_ref()))
             }
+            Ok(StreamOutcome::Reply(reply)) => Step::Last(written(reply)),
             Err(_) => {
                 // The thread ended without an answer: it panicked, and
                 // dropped the admitted call with it.

@@ -66,6 +66,7 @@ mod relationship;
 mod release;
 mod response;
 mod security;
+mod session;
 mod shares;
 mod spool;
 mod vault;
@@ -102,6 +103,7 @@ use crate::gateway::{CallParts, Gateway, RouteSettings};
 use crate::peer::PresentedPeer;
 pub use exchange::{CallExchange, ExchangeSource, ServicePort, TokenServiceExchange};
 pub use inventory::{InventoryUnavailable, MtlsInventory, ToolInventory};
+use limiter::DiscoveryLimiter;
 pub use limiter::{Limited, RouteLimiter};
 pub use ports::RoutePorts;
 pub use relationship::{RelationshipGate, RelationshipRouteRule};
@@ -175,8 +177,8 @@ pub enum DeploymentError {
     /// The Registry was signed for another trust domain than the roots.
     #[error("the Registry's trust domain is not the trust roots'")]
     TrustDomain,
-    /// The process has no randomness for the argument-zone key.
-    #[error("no randomness for the argument-zone key: {0}")]
+    /// The process has no randomness for one of its own keys.
+    #[error("no randomness for a process key: {0}")]
     Randomness(#[from] tatarus_crypto::RandomError),
     /// The vault release authority could not install its revocation check.
     #[error("the vault release authority could not be armed")]
@@ -221,8 +223,10 @@ pub(crate) struct Shared {
     inventory: Arc<dyn ToolInventory>,
     callers: Arc<CallerShares>,
     limiter: Mutex<RouteLimiter>,
+    discovery: Mutex<DiscoveryLimiter>,
     zones: ArgZoneIndex,
     zone_key: HmacKey,
+    sessions: session::SessionKey,
     clock: Arc<dyn Clock>,
     runtime: Handle,
     advisor: RwLock<Option<OpaAdvisor>>,
@@ -283,6 +287,14 @@ impl Shared {
         Ok(f(&mut guard))
     }
 
+    pub(crate) fn with_discovery<T>(
+        &self,
+        f: impl FnOnce(&mut DiscoveryLimiter) -> T,
+    ) -> Result<T, LockPoisoned> {
+        let mut guard = self.discovery.lock().map_err(|_| LockPoisoned)?;
+        Ok(f(&mut guard))
+    }
+
     pub(crate) fn advisor(&self) -> Result<Option<OpaAdvisor>, LockPoisoned> {
         let guard = self.advisor.read().map_err(|_| LockPoisoned)?;
         Ok(guard.clone())
@@ -318,6 +330,10 @@ impl Shared {
 
     pub(crate) fn span_sink(&self) -> Option<SpanSink> {
         self.span_sink.read().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) fn sessions(&self) -> &session::SessionKey {
+        &self.sessions
     }
 
     pub(crate) fn zones(&self) -> (&ArgZoneIndex, &HmacKey) {
@@ -371,6 +387,7 @@ impl<X: ExchangeSource> Deployment<X> {
         let trust_domain = trust.roots.trust_domain().clone();
         let tenant = trust_domain.as_str().to_owned();
         let zone_key = HmacKey::from_secret(&Secret::<32>::random()?);
+        let sessions = session::SessionKey::generate()?;
         let releases = exchange.release_authority();
         if let Some(authority) = &releases {
             arm_release_oracle(authority, &replica, &tenant)?;
@@ -389,8 +406,10 @@ impl<X: ExchangeSource> Deployment<X> {
                 inventory,
                 callers,
                 limiter: Mutex::new(RouteLimiter::new()),
+                discovery: Mutex::new(DiscoveryLimiter::new()),
                 zones: ArgZoneIndex::new(WorkloadIsolation::SharedMutable, 0),
                 zone_key,
+                sessions,
                 clock,
                 runtime,
                 advisor: RwLock::new(None),

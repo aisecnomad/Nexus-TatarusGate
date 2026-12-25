@@ -637,11 +637,15 @@ async fn probe_disposable_chart_route() {
     };
     let mut minted = mint_root().await;
     let agent = client(&root, "agent");
-    let request = |payload: Vec<u8>, token: Option<&str>| {
+    // `session` is absent only on `initialize`, as a client sends it.
+    let request = |payload: Vec<u8>, token: Option<&str>, session: Option<&str>| {
         let mut request = http::Request::post(common::deployment::CONNECTOR_RESOURCE)
-            .header("content-type", "application/json")
-            .header("mcp-protocol-version", common::deployment::PROTOCOL)
-            .header("mcp-session-id", common::deployment::SESSION);
+            .header("content-type", "application/json");
+        if let Some(session) = session {
+            request = request
+                .header("mcp-protocol-version", common::deployment::PROTOCOL)
+                .header("mcp-session-id", session);
+        }
         if let Some(token) = token {
             request = request.header("authorization", format!("Bearer {token}"));
         }
@@ -651,7 +655,7 @@ async fn probe_disposable_chart_route() {
     let denied = agent
         .send(
             &gateway,
-            request(read.clone(), None),
+            request(read.clone(), None, None),
             Duration::from_secs(10),
         )
         .await
@@ -666,18 +670,34 @@ async fn probe_disposable_chart_route() {
         .unwrap();
     let mut read_attempts = 0_u32;
     let mut read_readiness_refusals = Vec::new();
+    let mut session: Option<String> = None;
     let response = loop {
-        read_attempts = read_attempts.saturating_add(1);
+        let payload = if session.is_some() {
+            read_attempts = read_attempts.saturating_add(1);
+            read.clone()
+        } else {
+            common::deployment::initialize_body(0)
+        };
         let response = agent
             .send(
                 &gateway,
-                request(read.clone(), Some(minted.access_token.as_str())),
+                request(
+                    payload,
+                    Some(minted.access_token.as_str()),
+                    session.as_deref(),
+                ),
                 Duration::from_secs(10),
             )
             .await
             .unwrap();
         if response.status() == http::StatusCode::OK {
-            break response;
+            if session.is_some() {
+                break response;
+            }
+            let issued = response.headers()["mcp-session-id"].to_str().unwrap();
+            session = Some(issued.to_owned());
+            drop(body(response).await);
+            continue;
         }
         let status = response.status();
         let refusal_body = body(response).await;
@@ -712,7 +732,11 @@ async fn probe_disposable_chart_route() {
     let denied = agent
         .send(
             &gateway,
-            request(write_request, Some(minted.access_token.as_str())),
+            request(
+                write_request,
+                Some(minted.access_token.as_str()),
+                session.as_deref(),
+            ),
             Duration::from_secs(10),
         )
         .await
@@ -726,7 +750,7 @@ async fn probe_disposable_chart_route() {
     let response = agent
         .send(
             &gateway,
-            request(read, Some(minted.access_token.as_str())),
+            request(read, Some(minted.access_token.as_str()), session.as_deref()),
             Duration::from_secs(10),
         )
         .await
