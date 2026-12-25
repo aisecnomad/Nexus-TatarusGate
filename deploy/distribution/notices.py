@@ -22,7 +22,7 @@ LEGAL = re.compile(r"^(?:licen[cs]es?|unlicense|copying|copyright|notices?|autho
 # pin the exact upstream text. Cedar's THIRD_PARTY_LICENSES.txt is a symlink in
 # upstream's root; the target is cedar-policy-cli/THIRD_PARTY_LICENSES.txt.
 SUPPLEMENTS = {
-    "cedar": ("https://github.com/cedar-policy/cedar", "5f9f92e9af79bb0314ca290a832348c30879cd86", {
+    "cedar": ("https://github.com/cedar-policy/cedar", "0fec026978317f36d5f996bbfac0cc80defe5f0b", {
         "LICENSE": "67db8588217f266eb561f75fae738656325deac9",
         "NOTICE": "9649f99ac1a9978e11d23717b2db6942ca839102",
         "THIRD_PARTY_LICENSES.txt": "b2c09e76b0f05847a786a30a3337b8fdf1d045d0",

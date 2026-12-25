@@ -142,7 +142,8 @@ pub use method::Method;
 pub use origin::{AllowedOrigins, OriginListError};
 pub use reply::{
     ApprovalLink, ApprovalLinkError, HttpReply, Pause, UrlElicitationSupport, accepted_reply,
-    discover_reply, outcome_unknown_reply, pause_reply, ping_reply, refusal_reply, result_reply,
+    discover_reply, initialize_reply, outcome_unknown_reply, pause_reply, ping_reply,
+    refusal_reply, result_reply, session_not_found_reply, tool_result_reply,
 };
 pub use request::{
     CancelledNotification, Classified, Continuation, DiscoverRequest, InitializeRequest, Request,

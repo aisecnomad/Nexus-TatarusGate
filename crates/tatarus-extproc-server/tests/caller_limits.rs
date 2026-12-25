@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use common::NOW;
 use common::deployment::{
-    OTHER_POD, READ_TOOL, ROUTE, SELF_SCOPE, StubExchange, World, backend_result, catalog_document,
-    mcp_headers, pod, root_request, scope, tools_call,
+    CONNECTOR_NAME, OTHER_POD, READ_TOOL, ROUTE, SELF_SCOPE, StubExchange, World, backend_result,
+    catalog_document, mcp_headers, open_session, pod, root_request, scope, tools_call,
 };
 use common::envoy::{
     Client, Harness, Stream, check_request, eventually, ext_authz_value, request_body,
@@ -26,7 +26,7 @@ use tatarus_core::{BackendName, Namespace, PersonId, ResourceUri, RouteId};
 use tatarus_crypto::sha256;
 use tatarus_extproc_server::deployment::{CallerLimits, Deployment};
 use tatarus_extproc_server::proto::{HttpResponse, Response as EnvoyResponse};
-use tatarus_registry::AgentEntry;
+use tatarus_registry::{AgentEntry, Grant};
 use tatarus_token_service::{RevocationSet, RootMintRequest};
 
 /// How many calls the server runs at once in these tests.
@@ -42,6 +42,19 @@ type Gateway = Deployment<StubExchange>;
 struct Caller {
     certificate: String,
     token: String,
+}
+
+struct Session {
+    caller: Caller,
+    id: String,
+}
+
+impl Caller {
+    async fn initialize(self, envoy: &mut Client, world: &World) -> Session {
+        world.renew_heartbeat();
+        let id = open_session(envoy, &self.certificate, ROUTE, &self.token).await;
+        Session { caller: self, id }
+    }
 }
 
 /// The agent every test has, in a tree of its own.
@@ -71,14 +84,15 @@ async fn serve(world: &mut World, gateway: &Arc<Gateway>, wait: Duration) -> Har
 async fn headers_only(
     envoy: &mut Client,
     world: &World,
-    caller: &Caller,
+    session: &Session,
 ) -> Result<String, (i32, Option<String>)> {
     world.renew_heartbeat();
+    let caller = &session.caller;
     let headers = World::check_headers(&caller.token);
     let headers: Vec<_> = headers
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
-        .chain(mcp_headers())
+        .chain(mcp_headers(&session.id))
         .collect();
     let answer = envoy
         .check(&check_request(
@@ -159,6 +173,8 @@ async fn one_tree_cannot_hold_the_whole_gateway() {
     let gateway = world.deployment(Some(600));
     let harness = serve(&mut world, &gateway, Duration::from_secs(60)).await;
     let mut envoy = harness.envoy().await;
+    let flood = flood.initialize(&mut envoy, &world).await;
+    let other = other.initialize(&mut envoy, &world).await;
 
     let mut held = Vec::new();
     for _ in 0..WORKERS.saturating_mul(3) {
@@ -210,12 +226,19 @@ fn with_second_tenant(world: &mut World) -> (Arc<Gateway>, Caller) {
     world.token_service = world.token_service_for(&catalog);
 
     let gateway = world.deployment(None);
-    let mut file = world.registry_file_at(2).with_agent(AgentEntry::new(
+    let mut entry = AgentEntry::new(
         name.clone(),
         id,
         resource,
         PersonId::parse("person:owner-1").unwrap(),
-    ));
+    );
+    // Initialization requires a grant on the route's backend. The test
+    // exercises admission only and never sends this tenant's call onward.
+    entry.grants.push(Grant {
+        backend: BackendName::parse(CONNECTOR_NAME).unwrap(),
+        scopes: vec![scope("records:read")],
+    });
+    let mut file = world.registry_file_at(2).with_agent(entry);
     file.edges.first_mut().unwrap().may_start.push(name.clone());
     world.reload_registry(&gateway, &file);
 
@@ -249,9 +272,15 @@ async fn a_tenant_at_its_limit_leaves_room_for_another() {
     let trees: Vec<_> = (0..WORKERS).map(|_| finance(&mut world)).collect();
     let harness = serve(&mut world, &gateway, Duration::from_secs(60)).await;
     let mut envoy = harness.envoy().await;
+    // Each initialize needs a free place, so finish them before holding any calls.
+    let mut sessions = Vec::new();
+    for tree in trees {
+        sessions.push(tree.initialize(&mut envoy, &world).await);
+    }
+    let payments = payments.initialize(&mut envoy, &world).await;
 
     let mut held = Vec::new();
-    for tree in &trees {
+    for tree in &sessions {
         let answer = headers_only(&mut envoy, &world, tree).await;
         if let Ok(tag) = answer {
             held.push(tag);
@@ -286,6 +315,7 @@ async fn a_call_gives_its_place_back_when_it_is_answered() {
     let gateway = world.deployment(None);
     let harness = serve(&mut world, &gateway, Duration::from_secs(60)).await;
     let mut envoy = harness.envoy().await;
+    let caller = caller.initialize(&mut envoy, &world).await;
 
     let mut awaiting_backend = Vec::new();
     for (tool, forwarded) in [
@@ -321,6 +351,7 @@ async fn an_abandoned_call_gives_its_place_back() {
     let gateway = world.deployment(None);
     let harness = serve(&mut world, &gateway, Duration::from_millis(50)).await;
     let mut envoy = harness.envoy().await;
+    let caller = caller.initialize(&mut envoy, &world).await;
 
     for _ in 0..3 {
         let deadline = tokio::time::Instant::now()
@@ -355,6 +386,7 @@ async fn a_call_over_the_routes_rate_keeps_no_place() {
     let gateway = world.deployment(Some(1));
     let harness = serve(&mut world, &gateway, Duration::from_secs(60)).await;
     let mut envoy = harness.envoy().await;
+    let caller = caller.initialize(&mut envoy, &world).await;
 
     let held = headers_only(&mut envoy, &world, &caller).await.unwrap();
     for _ in 0..4 {

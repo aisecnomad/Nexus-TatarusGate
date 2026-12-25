@@ -1,8 +1,9 @@
 # Scoped OSV-Scanner policy for the workspace root (`Cargo.lock`).
 # Does not propagate to subdirectories; every real vulnerability must be fixed.
-# Mirrors `deny.toml` (`SUP-1`) so OpenSSF Scorecard aligns with `cargo-deny`.
+# OSV reads the lockfile, including inactive dependencies. The build graph
+# remains subject to cargo-deny without exceptions (SUP-1).
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0543"
 ignoreUntil = 2027-06-01
-reason = "Informational unmaintained advisory on chrono 0.4.45 (no vulnerability); workspace uses time directly and chrono is pulled transitively only via cedar-policy-core/cedar-policy-formatter 4.15.0 (matches deny.toml SUP-1)."
+reason = "The unmaintained chrono 0.4.45 remains in Cargo.lock only as an inactive optional dependency of serde_with. Recheck when serde_with or cedar-policy changes (SUP-1)."

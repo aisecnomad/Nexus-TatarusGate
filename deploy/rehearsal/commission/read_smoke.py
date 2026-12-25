@@ -13,9 +13,10 @@ import time
 TOKEN_SERVICE = "spiffe://drill.example/ns/tatarus-system/sa/token-service"
 GATEWAY = "spiffe://drill.example/ns/gateway/sa/envoy"
 MAX_RESPONSE_BYTES = 262_144
+PROTOCOL = "2025-11-25"
 
 
-def request(host, port, identity, peer, path, body=None, headers=None):
+def exchange(host, port, identity, peer, path, body=None, headers=None):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(str(identity / "ca.crt"))
     context.load_cert_chain(str(identity / "tls.crt"), str(identity / "tls.key"))
@@ -37,9 +38,43 @@ def request(host, port, identity, peer, path, body=None, headers=None):
         raw = response.read(MAX_RESPONSE_BYTES + 1)
         if len(raw) > MAX_RESPONSE_BYTES:
             raise ValueError("response size limit")
-        return response.status, json.loads(raw)
+        return response.status, raw, response.headers
     finally:
         connection.close()
+
+
+def request(host, port, identity, peer, path, body=None, headers=None):
+    status, raw, _ = exchange(host, port, identity, peer, path, body, headers)
+    return status, json.loads(raw)
+
+
+def open_session(args, agent, headers):
+    """Perform the MCP handshake, as a client does, and return the session headers."""
+    target = (args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp")
+    initialize = {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "read-smoke", "version": "1"},
+        },
+    }
+    status, raw, reply = exchange(*target, initialize, headers)
+    session = reply.get("mcp-session-id")
+    if status == 200 and session:
+        session_headers = {**headers, "mcp-protocol-version": PROTOCOL, "mcp-session-id": session}
+        status, raw, _ = exchange(*target, {"jsonrpc": "2.0", "method": "notifications/initialized"}, session_headers)
+        if status == 202:
+            return session_headers
+    try:
+        refusal = json.loads(raw)
+    except ValueError:
+        refusal = {}
+    print(json.dumps({"root_status": 200, "handshake_status": status,
+                      "reason": refusal.get("reason"), "stage": refusal.get("stage")}))
+    raise SystemExit(1)
 
 
 def main():
@@ -105,11 +140,10 @@ def main():
     }
     headers = {
         "authorization": "Bearer " + response["access_token"],
-        "mcp-protocol-version": "2025-11-25",
-        "mcp-session-id": "sess-0001",
         "accept": "application/json, text/event-stream",
         "host": "records.internal",
     }
+    headers = open_session(args, agent, headers)
     status, response = request(args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp", call, headers)
     result = response.get("result", {})
     record = result.get("structuredContent") if isinstance(result, dict) else None

@@ -1,30 +1,29 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 12b78641..def03605 100644
+index a82fee47..42e72f67 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -180,2 +180,17 @@
+@@ -180,2 +180,16 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
  [[package]]
 +name = "aws-lc-fips-sys"
-+version = "0.14.4"
++version = "0.14.6"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "b744eed18cd75d814effdf2aba2880f912abe0fe1c327b361341d31aba9a7005"
++checksum = "708c33c9f830c40f2960065e1aaf8ffb6876b9a1fbf1d16fbbeb6be6aa9dcbfd"
 +dependencies = [
 + "bindgen",
 + "cc",
 + "cmake",
 + "dunce",
-+ "fs_extra",
 + "pkg-config",
 + "regex",
 +]
 +
 +[[package]]
  name = "aws-lc-rs"
-@@ -185,2 +200,3 @@ checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
+@@ -185,2 +199,3 @@ checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
  dependencies = [
 + "aws-lc-fips-sys",
   "aws-lc-sys",
-@@ -210,2 +226,21 @@
+@@ -209,2 +224,21 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
  [[package]]
 +name = "bindgen"
 +version = "0.73.2"
@@ -46,7 +45,7 @@ index 12b78641..def03605 100644
 +
 +[[package]]
  name = "bit-set"
-@@ -377,2 +412,11 @@
+@@ -366,2 +400,11 @@ dependencies = [
  [[package]]
 +name = "cexpr"
 +version = "0.6.0"
@@ -58,7 +57,7 @@ index 12b78641..def03605 100644
 +
 +[[package]]
  name = "cfg-if"
-@@ -439,2 +483,13 @@
+@@ -428,2 +471,13 @@ dependencies = [
  [[package]]
 +name = "clang-sys"
 +version = "1.9.1"
@@ -72,7 +71,7 @@ index 12b78641..def03605 100644
 +
 +[[package]]
  name = "clap"
-@@ -1781,2 +1836,12 @@
+@@ -1732,2 +1786,12 @@ dependencies = [
  [[package]]
 +name = "prettyplease"
 +version = "0.2.37"
@@ -85,7 +84,7 @@ index 12b78641..def03605 100644
 +
 +[[package]]
  name = "proc-macro2"
-@@ -1966,2 +2031,8 @@
+@@ -1917,2 +1981,8 @@ dependencies = [
  [[package]]
 +name = "rustc-hash"
 +version = "2.1.4"
@@ -95,15 +94,15 @@ index 12b78641..def03605 100644
 +[[package]]
  name = "rustc-literal-escaper"
 diff --git a/Cargo.toml b/Cargo.toml
-index 6e4ae602..bfa5df55 100644
+index edd0cd12..4bd191e7 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -52,3 +52,3 @@ thiserror = { version = "=2.0.21", default-features = false, features = ["std"]
+@@ -111,3 +111,3 @@ thiserror = { version = "=2.0.21", default-features = false, features = ["std"]
  # swaps the `aws-lc-sys` feature for `fips` on this one line.
--aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
-+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["fips"] }
+-aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys"] }
++aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["fips"] }
  # PKCS#11 client for the hardware KeyManager adapter. It loads a vendor module
-@@ -58,3 +58,3 @@ zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+@@ -117,3 +117,3 @@ zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
  # No `tls12` feature: TLS 1.2 is not compiled in.
 -rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
 +rustls = { version = "=0.23.49", default-features = false, features = ["fips", "std", "prefer-post-quantum"] }

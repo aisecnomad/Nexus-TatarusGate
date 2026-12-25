@@ -14,7 +14,10 @@ use tatarus_core::{
 use tatarus_crypto::SignatureAlgorithm;
 
 use crate::approval::{CredentialId, RotaSchedule};
-use crate::backend::{BackendEntry, ToolEntry};
+use crate::backend::{
+    BackendEntry, ROUTE_MAX_CALLS_PER_WINDOW, ROUTE_MAX_CONCURRENT_CALLS,
+    ROUTE_MAX_CONSECUTIVE_SAME_TOOL, ROUTE_MAX_IDENTICAL_CALLS, RouteBehaviour, ToolEntry,
+};
 use crate::error::{EntryKind, Helper, TextField, ValidationError};
 use crate::file::{RegistryFile, SCHEMA};
 use crate::pin::pin_and_members;
@@ -1000,6 +1003,49 @@ fn routes(file: &RegistryFile, index: &Index) -> Result<(), ValidationError> {
                 route: name.to_owned(),
                 backend: route.backend.as_str().to_owned(),
             });
+        }
+        if let Some(behaviour) = route.behaviour() {
+            behaviour_rules(name, behaviour)?;
+        }
+    }
+    Ok(())
+}
+
+/// A signed route moves a behaviour threshold within a fixed range, so no
+/// entry can switch the detector off. An empty declaration says nothing and is
+/// refused.
+fn behaviour_rules(route: &str, behaviour: RouteBehaviour) -> Result<(), ValidationError> {
+    let invalid = |member| ValidationError::InvalidRouteBehaviour {
+        route: route.to_owned(),
+        member,
+    };
+    if behaviour == RouteBehaviour::default() {
+        return Err(invalid("behaviour"));
+    }
+    for (member, value, ceiling) in [
+        (
+            "max_calls_per_window",
+            behaviour.max_calls_per_window,
+            ROUTE_MAX_CALLS_PER_WINDOW,
+        ),
+        (
+            "max_consecutive_same_tool",
+            behaviour.max_consecutive_same_tool,
+            ROUTE_MAX_CONSECUTIVE_SAME_TOOL,
+        ),
+        (
+            "max_identical_calls",
+            behaviour.max_identical_calls,
+            ROUTE_MAX_IDENTICAL_CALLS,
+        ),
+        (
+            "max_concurrent_calls",
+            behaviour.max_concurrent_calls,
+            ROUTE_MAX_CONCURRENT_CALLS,
+        ),
+    ] {
+        if value.is_some_and(|value| value == 0 || value > ceiling) {
+            return Err(invalid(member));
         }
     }
     Ok(())

@@ -54,8 +54,9 @@ pub enum Budget {
     /// counted until the Engine settles it or it expires. Never give it back
     /// early: the backend may have done the work.
     Hold(Reservation),
-    /// The Engine settled the reservation against the actual cost at gate 8.
-    /// There is nothing to do.
+    /// The Engine settled the reservation against the actual cost at gate 8,
+    /// or the enforcement point answered the request itself and the slot
+    /// stays taken. There is nothing to release.
     Settled(Reservation),
 }
 

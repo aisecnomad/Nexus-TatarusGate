@@ -36,6 +36,8 @@ Immutable once accepted. To change a decision, add a new record that supersedes 
 | [0030](0030-a-task-is-authorized-by-a-signed-grant.md) | A signed TaskGrant authorizes work within its recorded scope | Proposed (V13, issue #238) |
 | [0031](0031-payment-confirmation.md) | Require the native payment ceremony at ticket recording and mint | Proposed |
 | [0032](0032-outcome-recovery-horizon.md) | An unresolved outcome may be a day late, and a replay is the same digest | Accepted |
+| [0033](0033-the-gateway-answers-discovery.md) | The gateway answers the MCP handshake and the tool list | Proposed |
+| [0034](0034-behaviour-limits-are-a-signed-route-setting.md) | Behaviour thresholds are a signed route setting | Proposed, deviation |
 
 ## ADR-M001 — Language follows the plane
 

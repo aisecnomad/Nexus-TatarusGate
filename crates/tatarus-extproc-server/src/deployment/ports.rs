@@ -5,16 +5,17 @@
 //! another. Every answer is the dependency's own: this module looks things
 //! up, it does not decide.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 use tatarus_advisor_opa::OpaAdvisor;
 use tatarus_audit_ledger::ReceiptDecision;
-use tatarus_canon::to_canonical_bytes;
+use tatarus_canon::{Object, Value, to_canonical_bytes};
 use tatarus_core::{
-    BackendName, EnforcementMode, OperationId, Reason, Refusal, ResourceUri, RouteId, Stage,
-    ToolName, TraceId, UnixMillis,
+    BackendName, EnforcementMode, OperationId, Reason, Refusal, ResourceUri, RouteId, Sha256Digest,
+    Stage, ToolName, TraceId, UnixMillis,
 };
 use tatarus_crypto::random::random_array;
 use tatarus_dispatch_record::IntentFacts;
@@ -25,14 +26,20 @@ use tatarus_engine::{
 use tatarus_envoy::{HeaderMutation, RouteAudiencePort};
 use tatarus_extproc::FactsSlot;
 use tatarus_mcp::{
-    Era, ForwardRequest, HeaderBindings, Request, SessionId, Upstream, VerifiedToolsCall, classify,
-    forward_tools_call,
+    Era, ForwardRequest, HeaderBindings, HttpReply, InitializeRequest, Request, SessionId,
+    ToolsListRequest, Upstream, VerifiedToolsCall, accepted_reply, classify, discover_reply,
+    filter_tools_list, forward_tools_call, initialize_reply, ping_reply, refusal_reply,
+    session_not_found_reply,
 };
 use tatarus_pep::{
     AdmissionAnswer, Admitted, Allowed, Call, EchoedTag, EngineAnswer, EngineReply, Port,
-    PortFailure, Ports, RevocationView, RouteRules, Target, TargetKind, TokenAnswer, TokenFacts,
+    PortFailure, Ports, Reservation, RevocationView, RouteRules, Target, TargetKind, TokenAnswer,
+    TokenFacts,
 };
-use tatarus_policy::{PolicyAction, Principal, Tool, VerifiedApprovals};
+use tatarus_policy::{
+    CallContext, Decision, DecisionInput, GrantContext, PolicyAction, Principal, Tool,
+    VerifiedApprovals, evaluate,
+};
 use tatarus_receipt_spool::Admission;
 use tatarus_registry::{AgentEntry, BackendEntry, RouteEntry, ToolEntry};
 use tatarus_revocation_state::revocation::{Kind, Selector};
@@ -43,10 +50,11 @@ use tatarus_wal::statement::BundleVersions;
 
 use super::authority::ApprovedWrite;
 use super::response::{ContextCell, ResponseContext, RouteResponse};
+use super::session::SessionBinding;
 use super::shares::CallerShare;
 use super::spool::{ReceiptSpoolGate, SpoolReceiptContext, SpoolRecordInput};
 use super::{Shared, TrustState};
-use crate::gateway::RequestSink;
+use crate::gateway::{LocalAnswer, RequestSink};
 use crate::peer::PresentedPeer;
 
 /// Only the authenticated root session start can satisfy a session cutoff.
@@ -70,6 +78,13 @@ struct Resolved {
 struct Verified {
     claims: DelegationClaims,
     agent: AgentEntry,
+}
+
+/// The tools that passed policy, kept for the final revocation and assurance
+/// checks, and the policy version to record if the list leaves.
+struct PendingList {
+    tools: BTreeSet<ToolName>,
+    policy_bundle_version: u64,
 }
 
 /// Gate 4 owns the one verified request and its exact upstream representation.
@@ -181,6 +196,9 @@ pub struct RoutePorts {
     allowed_tool: Option<ToolName>,
     /// The MCP headers `forward_tools_call` wrote for the allowed call.
     upstream: Vec<(String, String)>,
+    pending_list: Option<PendingList>,
+    /// The slot gate 3 took of the route's call rate.
+    call_slot: Option<Reservation>,
 }
 
 impl std::fmt::Debug for RoutePorts {
@@ -226,6 +244,8 @@ impl RoutePorts {
                 share: None,
                 allowed_tool: None,
                 upstream: Vec::new(),
+                pending_list: None,
+                call_slot: None,
             },
             response,
         )
@@ -322,6 +342,15 @@ impl RoutePorts {
                     Kind::Backend,
                     resolved.backend.name.as_str().to_owned(),
                 ));
+                // A kill since the first mask must stop the prepared reply.
+                // Check the tools and the caller against one replica snapshot.
+                if let Some(list) = &self.pending_list {
+                    selectors.extend(
+                        list.tools
+                            .iter()
+                            .map(|name| Selector::tool(&tenant, &resolved.backend.name, name)),
+                    );
+                }
             }
             selectors.extend(tool_selector(
                 &tenant,
@@ -420,6 +449,11 @@ impl RoutePorts {
             .map_err(|rejected| rejected.refusal(Some(call.trace_id.clone())))?;
         let era = classified.era();
         let session: Option<SessionId> = classified.session().cloned();
+        // `local_answer` answers an unknown session with 404 before this; a
+        // caller that skipped it is still refused here.
+        if era == Era::Legacy && !self.holds_session(call, session.as_ref()) {
+            return Err(invalid(Reason::PolicyError));
+        }
         let Request::ToolsCall(tools_call) = classified.into_request() else {
             return Err(invalid(Reason::UnsupportedOperation));
         };
@@ -489,13 +523,7 @@ impl RoutePorts {
             tracing::warn!(backend = backend.name.as_str(), "MCP inventory unavailable");
             return Err(invalid(Reason::DependencyUnavailable));
         };
-        let now = self.shared.now();
-        if !Arc::ptr_eq(&self.trust, &self.shared.trust()) {
-            return Err(invalid(Reason::StaleBundle));
-        }
-        if now >= UnixMillis::from_secs(prepared.verified.claims.exp) {
-            return Err(invalid(Reason::InvalidToken));
-        }
+        let now = self.still_current(call, &prepared.verified.claims)?;
         let pins = self
             .trust
             .registry
@@ -514,6 +542,309 @@ impl RoutePorts {
             return Err(invalid(Reason::ToolUnavailable));
         }
         Ok(now)
+    }
+
+    /// The time, if the trust and the credential the call was admitted under
+    /// are still in force. Checked after every blocking dependency.
+    fn still_current(
+        &self,
+        call: &Call<'_>,
+        claims: &DelegationClaims,
+    ) -> Result<UnixMillis, Refusal> {
+        let invalid =
+            |reason| Refusal::new(reason, Stage::Validate).with_trace(call.trace_id.clone());
+        let now = self.shared.now();
+        if !Arc::ptr_eq(&self.trust, &self.shared.trust()) {
+            return Err(invalid(Reason::StaleBundle));
+        }
+        if now >= UnixMillis::from_secs(claims.exp) {
+            return Err(invalid(Reason::InvalidToken));
+        }
+        Ok(now)
+    }
+
+    /// Whether the gateway answers this caller itself: only an agent the
+    /// signed Registry grants something on the route's server, and no more
+    /// often than [`DiscoveryLimiter`] allows (ADR 0033). Such a request is
+    /// not a call: it gives back the slot gate 3 took of the route's rate,
+    /// before its body had said what it was.
+    ///
+    /// [`DiscoveryLimiter`]: super::limiter::DiscoveryLimiter
+    fn admit_discovery(&self, call: &Call<'_>) -> Result<(), Refusal> {
+        let trace = &call.trace_id;
+        let refuse = |reason, stage| Refusal::new(reason, stage).with_trace(trace.clone());
+        let (Some(resolved), Some(verified), Some(pod)) = (
+            self.resolved_route(&call.route),
+            self.verified.as_ref(),
+            self.peer.as_ref().and_then(PresentedPeer::pod_uid),
+        ) else {
+            return Err(refuse(Reason::PolicyError, Stage::Validate));
+        };
+        // The credential or trust snapshot may have changed while we waited
+        // for the body. Most local answers have no later inventory check.
+        let now = self.still_current(call, &verified.claims)?;
+        let backend = &resolved.backend.name;
+        if !self
+            .trust
+            .registry
+            .maximum_grants(&verified.agent.name)
+            .iter()
+            .any(|(granted, _)| *granted == backend)
+        {
+            return Err(refuse(Reason::PolicyDenied, Stage::Authorize));
+        }
+        let caller = (
+            call.route.clone(),
+            verified.agent.spiffe_id.clone(),
+            pod.clone(),
+        );
+        let rate = resolved.route.rate_per_minute;
+        self.shared
+            .with_discovery(|limiter| limiter.take(caller, rate, now))
+            .map_err(|_| unavailable(trace, 1))?
+            .map_err(|limited| {
+                refuse(Reason::RateLimited, Stage::Admit)
+                    .with_retry_after_secs(limited.retry_after_secs)
+            })?;
+        if let Some(slot) = self.call_slot {
+            self.shared
+                .with_limiter(|limiter| limiter.release(slot))
+                .map_err(|_| unavailable(trace, 1))?;
+        }
+        Ok(())
+    }
+
+    /// Runs `f` on what a session of this call's caller on this route is bound
+    /// to, or gives `None` when the call has no verified caller and pod.
+    fn with_session_binding<T>(
+        &self,
+        call: &Call<'_>,
+        f: impl FnOnce(&SessionBinding<'_>) -> T,
+    ) -> Option<T> {
+        let resolved = self.resolved_route(&call.route)?;
+        let verified = self.verified.as_ref()?;
+        let pod = self.peer.as_ref()?.pod_uid()?;
+        let subject = verified.claims.sub.to_string();
+        Some(f(&SessionBinding {
+            tenant: self.shared.tenant(),
+            subject: &subject,
+            actor: verified.agent.spiffe_id.as_str(),
+            pod: pod.as_str(),
+            route: call.route.as_str(),
+            entry: entry_digest(resolved)?,
+        }))
+    }
+
+    fn holds_session(&self, call: &Call<'_>, session: Option<&SessionId>) -> bool {
+        let now = self.shared.now();
+        session.is_some_and(|session| {
+            self.with_session_binding(call, |binding| {
+                self.shared.sessions().holds(session, binding, now)
+            }) == Some(true)
+        })
+    }
+
+    /// Opens a legacy session with an identifier of the gateway's own. Nothing
+    /// is asked of the tool server.
+    fn initialize(&self, call: &Call<'_>, request: &InitializeRequest) -> LocalAnswer {
+        let now = self.shared.now();
+        let issued = self
+            .with_session_binding(call, |binding| self.shared.sessions().issue(binding, now))
+            .flatten();
+        match issued {
+            Some(session) => LocalAnswer::Served(initialize_reply(
+                request.id(),
+                request.client().requested_version(),
+                &self.shared.config().implementation,
+                &session,
+            )),
+            None => LocalAnswer::Refused(refusal_reply(
+                Some(request.id()),
+                &unavailable(&call.trace_id, 1),
+            )),
+        }
+    }
+
+    /// The tools this caller may see, from the backend's live list held to the
+    /// signed pins. The list is a mask, not a grant: every call is still
+    /// decided on its own, and the Token Service may refuse a scope that the
+    /// caller's tree does not hold.
+    fn list_tools(
+        &mut self,
+        call: &Call<'_>,
+        admitted: &Admitted<'_>,
+        request: &ToolsListRequest,
+    ) -> Result<HttpReply, Refusal> {
+        let trace = &call.trace_id;
+        let refuse = |reason| Refusal::new(reason, Stage::Validate).with_trace(trace.clone());
+        // The whole list is one page: the gateway issues no cursor, so it
+        // honours none.
+        if request.cursor().is_some() {
+            return Err(refuse(Reason::InvalidArguments));
+        }
+        let (Some(resolved), Some(verified)) =
+            (self.resolved_route(&call.route), self.verified.as_ref())
+        else {
+            return Err(refuse(Reason::PolicyError));
+        };
+        let backend = &resolved.backend;
+        if backend.review_status(self.shared.now()).tools_hidden() {
+            return Err(refuse(Reason::ToolUnavailable));
+        }
+        // A served list writes a receipt, so it stops where a dispatch does:
+        // what is left of the spool is for the calls already in flight.
+        if let Some(spool) = self
+            .shared
+            .receipt_spool()
+            .map_err(|_| unavailable(trace, 1))?
+            && let Admission::Refuse { retry_after_secs } = spool.admit_for_dispatch()
+        {
+            return Err(unavailable(trace, retry_after_secs));
+        }
+        let Ok(served) = self.shared.inventory.list(backend) else {
+            tracing::warn!(backend = backend.name.as_str(), "MCP inventory unavailable");
+            return Err(refuse(Reason::DependencyUnavailable));
+        };
+        let now = self.still_current(call, &verified.claims)?;
+        let candidates = self.callable_tools(call, admitted, resolved, verified, &served, now)?;
+        let inputs: Vec<DecisionInput> = candidates
+            .iter()
+            .map(|tool| self.listing_input(resolved, verified, tool, now))
+            .collect();
+        // One lock, so the whole list is masked under one policy bundle.
+        let (permitted, version) = self
+            .shared
+            .with_engine(|engine| {
+                let store = engine.policy_store();
+                let permitted: Vec<bool> = inputs
+                    .iter()
+                    .map(|input| matches!(evaluate(store, input), Decision::Allow(_)))
+                    .collect();
+                (permitted, store.floor_version().0)
+            })
+            .map_err(|_| unavailable(trace, 1))?;
+        let visible: BTreeSet<ToolName> = candidates
+            .iter()
+            .zip(&permitted)
+            .filter(|&(_, permitted)| *permitted)
+            .map(|(tool, _)| tool.name.clone())
+            .collect();
+        if visible.is_empty() {
+            tracing::info!(
+                backend = backend.name.as_str(),
+                served = served.len(),
+                callable = candidates.len(),
+                "tools/list is empty for this caller; a tool is shown only when the Registry \
+                 pin, the agent's grant and a policy permit for tools/list all allow it"
+            );
+        }
+        let mut result = Object::new();
+        result
+            .insert("tools", Value::Array(served))
+            .map_err(|_| refuse(Reason::PolicyError))?;
+        let served = Value::Object(result);
+        let filtered =
+            filter_tools_list(&served, &visible, request.revision().era()).map_err(|error| {
+                Refusal::new(error.reason(), error.stage()).with_trace(trace.clone())
+            })?;
+        let reply = filtered.reply(request.id());
+        self.pending_list = Some(PendingList {
+            tools: visible,
+            policy_bundle_version: version,
+        });
+        Ok(reply)
+    }
+
+    /// The registered tools on `served` that a call could reach now, before
+    /// policy: pinned, granted to the agent, assured on this route and not
+    /// killed.
+    fn callable_tools<'a>(
+        &'a self,
+        call: &Call<'_>,
+        admitted: &Admitted<'_>,
+        resolved: &Resolved,
+        verified: &Verified,
+        served: &[Value],
+        now: UnixMillis,
+    ) -> Result<Vec<&'a ToolEntry>, Refusal> {
+        let registry = &self.trust.registry;
+        let backend = &resolved.backend.name;
+        let pins = registry.check_tools_list_at(backend, served, now);
+        let grants = registry.maximum_grants(&verified.agent.name);
+        let mut callable = Vec::new();
+        for entry in pins.served() {
+            let Some(tool) = entry
+                .name
+                .as_ref()
+                .filter(|_| entry.verdict.is_visible())
+                .and_then(|name| registry.tool(backend, name))
+            else {
+                continue;
+            };
+            if !grants.contains(&(backend, &tool.scope))
+                || self.assured_route(&call.route, &tool.name, now).is_none()
+            {
+                continue;
+            }
+            let revocation = self.view(admitted.token(), Some(&tool.name)).map_err(|_| {
+                Refusal::new(Reason::StaleFreshness, Stage::Validate)
+                    .with_trace(call.trace_id.clone())
+            })?;
+            if !revocation.listed {
+                callable.push(tool);
+            }
+        }
+        Ok(callable)
+    }
+
+    /// What policy is asked about one tool of a list: `tools/list`, with no
+    /// arguments. A hold specific to `tools/call` leaves the tool visible.
+    /// A hold on `tools/list` itself withholds it.
+    fn listing_input(
+        &self,
+        resolved: &Resolved,
+        verified: &Verified,
+        tool: &ToolEntry,
+        now: UnixMillis,
+    ) -> DecisionInput {
+        let backend = &resolved.backend;
+        DecisionInput {
+            dispatch: None,
+            principal: Principal {
+                id: verified.agent.spiffe_id.clone(),
+                entry: verified.agent.name.clone(),
+                trust_tier: verified.agent.trust_tier(),
+                autonomy_level: verified.agent.autonomy_level(),
+            },
+            action: PolicyAction::ToolsList,
+            resource: Tool {
+                namespace: backend.namespace.clone(),
+                backend: backend.name.clone(),
+                name: tool.name.clone(),
+                classes: tool.action_classes(),
+                effect: tool.effect(),
+                server_trust_tier: backend.trust_tier(),
+                agentic: backend.agentic(),
+            },
+            context: CallContext {
+                sub: verified.claims.sub.clone(),
+                scope: verified.claims.scope.names().cloned().collect(),
+                tree: self.shared.taint_view(
+                    verified.agent.spiffe_id.namespace(),
+                    &verified.claims.txn,
+                    now,
+                ),
+                input: serde_json::json!({}),
+                arg_zones: serde_json::json!({}),
+                task_grant: GrantContext::default(),
+                record_in_task_scope: false,
+                mode: EnforcementMode::Gateway,
+                high_assurance: false,
+                hops_left: verified.claims.hops_left,
+                key_custody: self.trust.roots.custody(),
+                approved_rules: VerifiedApprovals::none(),
+            },
+        }
     }
 
     fn check_relationship_and_spool(
@@ -637,6 +968,7 @@ impl RoutePorts {
                 now,
             ),
             registry: self.trust.registry.clone(),
+            route: Some(&prepared.resolved.route.id),
             request_payload: prepared.forward.body(),
             task_grant: self.shared.authority.grant(
                 &verified.claims,
@@ -999,6 +1331,98 @@ impl RequestSink for RoutePorts {
     fn upstream_headers(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.upstream)
     }
+
+    /// The MCP handshake and the tool list (ADR 0033). `tools/call`, and
+    /// anything the classifier refuses, take gates 4 to 8, which refuse the
+    /// latter with the same reason.
+    fn local_answer(&mut self, call: &Call<'_>, admitted: &Admitted<'_>) -> Option<LocalAnswer> {
+        let classified = classify(&self.header_map(), &self.body).ok()?;
+        let era = classified.era();
+        let session = classified.session().cloned();
+        let request = classified.into_request();
+        if !matches!(request, Request::ToolsCall(_))
+            && let Err(refusal) = self.admit_discovery(call)
+        {
+            return Some(LocalAnswer::Refused(refusal_reply(request.id(), &refusal)));
+        }
+        if let Request::Initialize(request) = &request {
+            return Some(self.initialize(call, request));
+        }
+        if era == Era::Legacy && !self.holds_session(call, session.as_ref()) {
+            return Some(LocalAnswer::Refused(session_not_found_reply(request.id())));
+        }
+        let reply = match request {
+            Request::ToolsCall(_) | Request::Initialize(_) => return None,
+            Request::Initialized | Request::Cancelled(_) => accepted_reply(),
+            Request::Ping(id) => ping_reply(&id),
+            Request::Discover(discover) => {
+                discover_reply(discover.id(), &self.shared.config().implementation)
+            }
+            Request::ToolsList(list) => match self.list_tools(call, admitted, &list) {
+                Ok(reply) => reply,
+                Err(refusal) => {
+                    return Some(LocalAnswer::Refused(refusal_reply(
+                        Some(list.id()),
+                        &refusal,
+                    )));
+                }
+            },
+        };
+        Some(LocalAnswer::Served(reply))
+    }
+
+    fn answer_leaving(&mut self, call: &Call<'_>) -> Result<(), Refusal> {
+        let Some(list) = self.pending_list.take() else {
+            return Ok(());
+        };
+        let (Some(resolved), Some(verified)) = (&self.route, &self.verified) else {
+            return Err(Refusal::new(Reason::PolicyError, Stage::InspectAndRecord)
+                .with_trace(call.trace_id.clone()));
+        };
+        // Policy evaluation can block. Check the trust snapshot, credential and
+        // time-bound route assurance again, even when receipts are disabled.
+        let now = self.still_current(call, &verified.claims)?;
+        if resolved.backend.review_status(now).tools_hidden()
+            || list
+                .tools
+                .iter()
+                .any(|name| self.assured_route(&call.route, name, now).is_none())
+        {
+            return Err(
+                Refusal::new(Reason::ToolUnavailable, Stage::InspectAndRecord)
+                    .with_trace(call.trace_id.clone()),
+            );
+        }
+        let spool = self
+            .shared
+            .receipt_spool()
+            .map_err(|_| unavailable(&call.trace_id, 1))?;
+        let Some(spool) = spool else {
+            return Ok(());
+        };
+        spool
+            .record(&SpoolRecordInput {
+                timestamp: now,
+                trace_id: &call.trace_id,
+                txn: &verified.claims.txn,
+                sub: &verified.claims.sub,
+                actor: &verified.agent.spiffe_id,
+                backend: Some(&resolved.backend.name),
+                tool: None,
+                tool_pin: None,
+                raw_arguments: b"{}",
+                policy_bundle_version: list.policy_bundle_version,
+                decision: ReceiptDecision::Allow,
+                refusal_reason: None,
+                operation_id: None,
+                dispatch_outcome: None,
+            })
+            .map_err(|fault| {
+                tracing::error!(%fault, "tool list was not recorded and is withheld");
+                Refusal::new(Reason::RecordUnavailable, Stage::InspectAndRecord)
+                    .with_trace(call.trace_id.clone())
+            })
+    }
 }
 
 /// `headers` as the server sets them on the forwarded request, or `None`
@@ -1116,6 +1540,7 @@ impl Ports<Vec<u8>> for RoutePorts {
             .shared
             .with_limiter(|limiter| limiter.reserve(&call.route, rate, now))
             .map_err(|_| PortFailure::Unavailable)?;
+        self.call_slot = reserved.as_ref().ok().copied();
         Ok(match reserved {
             Ok(reservation) => {
                 self.share = Some(share);
@@ -1160,6 +1585,14 @@ impl RouteAudiencePort for RoutePorts {
         let resolved = self.assured_route(route, self.allowed_tool.as_ref()?, self.shared.now())?;
         Some(resolved.backend.resource.clone())
     }
+}
+
+/// The signed route and backend entries a call resolved, as one digest: the
+/// version of the entry a session is bound to.
+fn entry_digest(resolved: &Resolved) -> Option<Sha256Digest> {
+    serde_json::to_vec(&(&resolved.route, &resolved.backend))
+        .ok()
+        .map(|bytes| tatarus_crypto::sha256(&bytes))
 }
 
 /// The selector a call to `tool` is checked against, once the Engine has

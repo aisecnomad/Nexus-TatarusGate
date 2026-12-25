@@ -13,13 +13,13 @@ use bytes::Bytes;
 use clap::Parser;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header::RETRY_AFTER};
 use http_body_util::Full;
-use hyper::body::Body;
+use hyper::body::{Body, Incoming};
 use serde_json::{Value, json};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{Clock, SpiffeId, SystemClock};
 use tatarus_crypto::random::random_array;
 use tatarus_extproc_server::files::read_seed;
-use tatarus_mcp::limits::MAX_SESSION_ID_BYTES;
+use tatarus_mcp::SessionId;
 use tatarus_net::{
     Address, Client, Destination, ExpectedServer, IdentityPaths, IdentitySource, WorkloadIdentity,
     empty_response, json_response, read_limited_within,
@@ -29,6 +29,7 @@ use tatarus_revocation_state::{
     receipt::{Decision, DecisionReceipt, Spool, arguments_hmac},
     signing_key_from_seed,
 };
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -36,6 +37,7 @@ const INPUT_LIMIT: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const RESOURCE: &str = "https://records.internal/mcp";
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+const PROTOCOL: &str = "2025-11-25";
 
 #[derive(Parser)]
 #[command(about, version)]
@@ -60,7 +62,8 @@ pub(super) struct Options {
 pub(super) struct Relay {
     client: Client,
     destination: Destination,
-    session: HeaderValue,
+    /// The session the gateway issued, once one has been opened.
+    session: AsyncMutex<Option<HeaderValue>>,
     authorization: HeaderValue,
     record: String,
     arguments_tag: String,
@@ -90,6 +93,28 @@ fn retry_seconds(headers: &HeaderMap) -> Option<u32> {
     text.parse().ok()
 }
 
+/// What the workspace is told when the gateway did not succeed: an empty
+/// reply that keeps a throttle apart from a final refusal and never invites a
+/// retry of a 504.
+fn local_refusal<B>(response: &Response<B>) -> Option<Response<Full<Bytes>>> {
+    let status = response.status();
+    if matches!(status, StatusCode::TOO_MANY_REQUESTS | UNAVAILABLE) {
+        let mut reply = empty_response(status);
+        if let Some(seconds) = retry_seconds(response.headers()) {
+            reply
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        return Some(reply);
+    }
+    if status == StatusCode::GATEWAY_TIMEOUT {
+        return Some(empty_response(StatusCode::GATEWAY_TIMEOUT));
+    }
+    status
+        .is_client_error()
+        .then(|| empty_response(StatusCode::FORBIDDEN))
+}
+
 impl Relay {
     pub(super) fn open(options: &Options) -> Result<Self> {
         ensure!(options.envoy.ip().is_loopback(), "Envoy must be local");
@@ -107,11 +132,6 @@ impl Relay {
         let bearer = Zeroizing::new(format!("Bearer {}", token.as_str()));
         let mut authorization = HeaderValue::from_str(&bearer)?;
         authorization.set_sensitive(true);
-        let mut session = HeaderValue::from_str(&private_value(
-            &inputs.join("session"),
-            MAX_SESSION_ID_BYTES,
-        )?)?;
-        session.set_sensitive(true);
         let record = private_value(&inputs.join("record"), 64)?;
         ensure!(
             record
@@ -134,7 +154,7 @@ impl Relay {
                 address: Address::new(&options.envoy.ip().to_string(), options.envoy.port())?,
                 expected: ExpectedServer::Exact(options.envoy_id.clone()),
             },
-            session,
+            session: AsyncMutex::new(None),
             authorization,
             record: record.to_string(),
             arguments_tag: arguments_hmac(&tag_key, &arguments),
@@ -220,39 +240,89 @@ impl Relay {
         Some((id, canonical_bytes_of(&expected).ok()?))
     }
 
-    async fn forward(&self, id: u64, call: Vec<u8>) -> Result<Response<Full<Bytes>>> {
-        let request = Request::post(RESOURCE)
+    /// Sends one message to the gateway as the workspace's identity.
+    async fn send(
+        &self,
+        message: Vec<u8>,
+        session: Option<&HeaderValue>,
+        deadline: Instant,
+    ) -> Result<Response<Incoming>> {
+        let mut request = Request::post(RESOURCE)
             .header("content-type", "application/json")
-            .header("authorization", self.authorization.clone())
-            .header("mcp-protocol-version", "2025-11-25")
-            .header("mcp-session-id", self.session.clone())
-            .body(Full::new(Bytes::from(call)))?;
+            .header("authorization", self.authorization.clone());
+        if let Some(session) = session {
+            request = request
+                .header("mcp-protocol-version", PROTOCOL)
+                .header("mcp-session-id", session.clone());
+        }
+        let request = request.body(Full::new(Bytes::from(message)))?;
+        Ok(self
+            .client
+            .send_until(&self.destination, request, deadline)
+            .await?)
+    }
+
+    /// The session calls are sent under, or the reply that says why there is
+    /// none. The gateway issues it, so one is opened on first use, and again
+    /// after the gateway stops holding it.
+    async fn session(
+        &self,
+        deadline: Instant,
+    ) -> Result<std::result::Result<HeaderValue, Response<Full<Bytes>>>> {
+        let mut held = self.session.lock().await;
+        if let Some(session) = held.as_ref() {
+            return Ok(Ok(session.clone()));
+        }
+        let initialize = canonical_bytes_of(&json!({
+            "jsonrpc":"2.0", "id":0, "method":"initialize",
+            "params":{
+                "protocolVersion":PROTOCOL, "capabilities":{},
+                "clientInfo":{"name":"tatarus-devproxy", "version":env!("CARGO_PKG_VERSION")}
+            }
+        }))?;
+        let response = self.send(initialize, None, deadline).await?;
+        if let Some(refused) = local_refusal(&response) {
+            return Ok(Err(refused));
+        }
+        ensure!(response.status() == StatusCode::OK, "gateway unavailable");
+        let issued = SessionId::from_headers(response.headers())?
+            .ok_or_else(|| anyhow::anyhow!("the gateway issued no session"))?;
+        read_limited_within(response.into_body(), INPUT_LIMIT, deadline).await?;
+        let mut session = HeaderValue::from_str(issued.expose())?;
+        session.set_sensitive(true);
+        let initialized =
+            canonical_bytes_of(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}))?;
+        let response = self.send(initialized, Some(&session), deadline).await?;
+        if let Some(refused) = local_refusal(&response) {
+            return Ok(Err(refused));
+        }
+        ensure!(
+            response.status() == StatusCode::ACCEPTED,
+            "gateway unavailable"
+        );
+        read_limited_within(response.into_body(), INPUT_LIMIT, deadline).await?;
+        *held = Some(session.clone());
+        Ok(Ok(session))
+    }
+
+    async fn forward(&self, id: u64, call: Vec<u8>) -> Result<Response<Full<Bytes>>> {
         let deadline = Instant::now()
             .checked_add(TIMEOUT)
             .ok_or_else(|| anyhow::anyhow!("gateway deadline overflow"))?;
-        let response = self
-            .client
-            .send_until(&self.destination, request, deadline)
-            .await?;
-        // Return an empty local response for every error. Keep a throttle
-        // distinct from a final refusal, and never invite a retry on 504.
-        if matches!(
-            response.status(),
-            StatusCode::TOO_MANY_REQUESTS | UNAVAILABLE
-        ) {
-            let mut reply = empty_response(response.status());
-            if let Some(seconds) = retry_seconds(response.headers()) {
-                reply
-                    .headers_mut()
-                    .insert(RETRY_AFTER, HeaderValue::from(seconds));
-            }
-            return Ok(reply);
+        let session = match self.session(deadline).await? {
+            Ok(session) => session,
+            Err(refused) => return Ok(refused),
+        };
+        let response = self.send(call, Some(&session), deadline).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            // The gateway no longer holds the session: it restarted, or the
+            // route's entry changed. Open another for the next request, and
+            // leave it to the workspace whether to make this one again.
+            self.session.lock().await.take_if(|held| *held == session);
+            return Ok(empty_response(UNAVAILABLE));
         }
-        if response.status() == StatusCode::GATEWAY_TIMEOUT {
-            return Ok(empty_response(StatusCode::GATEWAY_TIMEOUT));
-        }
-        if response.status().is_client_error() {
-            return Ok(empty_response(StatusCode::FORBIDDEN));
+        if let Some(refused) = local_refusal(&response) {
+            return Ok(refused);
         }
         ensure!(response.status() == StatusCode::OK, "gateway unavailable");
         let body = read_limited_within(response.into_body(), 1024 * 1024, deadline).await?;

@@ -70,7 +70,9 @@ Require a pass from each stock Envoy case. Check each observation separately.
 | Same team-permitted write with the signed backend commitment removed | HTTP 403. No further log append or mint. An ordinary read still succeeds. |
 | Approved additive write | One signed grant, matching intent, approval use and mint. The resource commits one note. An identical second call receives a client error and cannot add another note. |
 | Unreadable reply after a write in the gRPC suite | The gateway records `Unknown`. The resource retains its original commit. |
-| Quarantined backend or `tools/list` | HTTP 403. No intent or exchange. |
+| Quarantined backend | HTTP 403. No intent or exchange. |
+| `initialize` or `tools/list` from an admitted agent | HTTP 200 from the gateway itself. No intent or exchange. The list is empty unless policy permits `tools/list`. |
+| Legacy call with a session the gateway did not issue | HTTP 404. No intent or exchange. |
 
 The processor checks the authenticated route and exact tool against the
 signed Registry before policy and again before intent. A missing profile
@@ -115,12 +117,16 @@ outage runs](measure-route-latency.md).
 ## Connector inventory
 
 The processor makes one additional mutual TLS POST to `/mcp` per admitted
-tool call. Permit this from the gateway identity to the signed backend
+tool call, and one for each client `tools/list`. Permit this from the gateway identity to the signed backend
 address only. The backend must present the signed SPIFFE ID and serve
 a sessionless `2026-07-28` `tools/list` request without a delegated token.
-The pilot accepts a single complete JSON result containing only `tools`.
+The pilot accepts one complete JSON result containing `tools`. It may also
+include `resultType` set to `complete`, `ttlMs`, `cacheScope` and `_meta`.
+A cursor or an unknown result member invalidates the inventory.
 It never forwards caller credentials, a session or tool arguments on this
-probe. Client discovery remains disabled. Keep the connector and Envoy
+probe. A client's `tools/list` is answered by the gateway from this list and
+the signed pins ([ADR 0033](../adr/0033-the-gateway-answers-discovery.md)).
+Keep the connector and Envoy
 upstream on the same reviewed release and identity. An inventory probe
 cannot establish which process will serve the later call or constrain a
 backend that misrepresents its implementation.

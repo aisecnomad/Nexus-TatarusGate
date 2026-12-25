@@ -30,8 +30,11 @@ access and renewal of a token issued before payment protection was enabled.
   case in the compiled Rust harnesses must be classified. The registered
   external cases and release measurements in the manifest are executed here.
   `isolated_envoy_qualification` is classified and run by the isolated
-  network-namespace workflow, not by this pack. A new or missing ignored
-  case fails the run.
+  network-namespace workflow, not by this pack.
+  `live::an_unmodified_mcp_client_reads_through_stock_envoy` needs the pinned
+  client packages in [examples/mcp-client](../../examples/mcp-client/requirements.txt);
+  it is classified here and run by the stock Envoy workflow. A new or missing
+  ignored case fails the run.
 
 ## Run the external cases
 
