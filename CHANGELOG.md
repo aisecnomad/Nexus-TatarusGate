@@ -13,6 +13,12 @@ until the first stable release.
   needs an `Mcp-Session-Id` that the gateway issued at `initialize`. A request
   with any other identifier is answered HTTP 404, and the client initializes
   again (ADR 0033).
+- **Breaking Rust API change.** Embedders must set `EngineCallRequest.route`
+  to `Some(&route_id)` for the route that admitted the call. Use `None` only
+  at an enforcement point without routes. `TreeCounters` now has private
+  fields. Replace struct literals with `TreeCounters::new()` for a fixed
+  profile or `TreeCounters::retaining(largest_window_limit, longest_window_ms)`
+  when sharing counters across profiles (ADR 0034).
 - A team policy must permit `tools/list` for a tool to be listed.
 - `tatarus-devproxy` performs the handshake itself and no longer reads a
   `session` input file.
@@ -51,10 +57,11 @@ until the first stable release.
   served definition matches its signed pin, that the agent is granted and that
   policy lets it list. Listing a tool does not authorize a call. The agent
   needs a grant on the server. Discovery temporarily reserves a call slot
-  until the gateway classifies the body. It then uses its own allowance,
-  equal to the route rate or at least six requests a minute. Each caller
-  gets half that rate, bounded between three and 120 requests a minute
-  (ADR 0033).
+  until the gateway classifies the body. On a rate-limited route, discovery
+  then uses a separate allowance equal to the route rate or six requests
+  a minute, whichever is higher. Each agent pod gets half the route rate,
+  bounded between three and 120 requests a minute. Without a route rate,
+  the per-pod limit is 120 a minute on that route (ADR 0033).
 - A Registry route may sign `behaviour` thresholds. It raises one only for a
   call to a tool that opted into `batched_reads` and lowers one for any call,
   within fixed ceilings. Upgrade every service that loads the Registry before

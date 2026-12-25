@@ -36,8 +36,10 @@ flowchart LR
   agent[Agent] -->|"mTLS and delegation token"| envoy[Stock Envoy]
   envoy <-->|"ext_authz, ext_proc"| gateway[tatarus-extproc-server]
   gateway -->|signed intent and outcome| wal[(Write-ahead log)]
-  gateway -->|one-operation credential| tokens[Token Service]
-  envoy -->|allowed call| server[MCP tool server]
+  gateway -->|token exchange| tokens[Token Service]
+  tokens -->|one-operation credential| gateway
+  gateway -->|tools/list| server[MCP tool server]
+  envoy -->|allowed call| server
 ```
 
 | Step | What the gateway does |
@@ -47,14 +49,16 @@ flowchart LR
 | **Admit** | Applies the route's rate limit and caps concurrent requests globally, per caller namespace and per delegation tree within a namespace |
 | **Validate** | Matches the tool to its signed, pinned definition and checks the arguments against its schema (a [documented subset](docs/adr/0014-argument-schema-validation.md) of JSON Schema) |
 | **Authorize** | Evaluates Cedar, default deny, over a signed platform floor and team bundle |
-| **Bound** | Limits rate, repetition, identical calls and concurrency per delegation tree. A route may [sign its own values](docs/adr/0034-behaviour-limits-are-a-signed-route-setting.md) |
-| **Record** | Writes a signed intent to the write-ahead log before anything is sent |
-| **Dispatch** | Gets a backend credential for that one operation, which the agent never holds |
+| **Bound** | Limits rate, repetition, identical calls and concurrency per delegation tree. [Signed route limits](docs/adr/0034-behaviour-limits-are-a-signed-route-setting.md) can tighten any call's limits and raise them only for eligible reads with `batched_reads` enabled |
+| **Record** | Writes a signed intent to the write-ahead log before forwarding `tools/call`. The gateway has already fetched the tool definitions with `tools/list` |
+| **Dispatch** | Obtains a credential for one operation and passes it to Envoy. In the [Release 1a path](docs/release-contract.md#the-path), Envoy presents that token to the connector, which alone holds the backend credential |
 | **Release** | Parses the answer, rebuilds it from what it parsed and records a signed outcome. A JSON-RPC error or an unreadable answer is withheld; a tool's own `isError` result reaches the caller |
 
 The [Release 1a gateway](docs/release-contract.md#the-path) skips content inspection at gate 6. Before dispatch, an evaluation error denies the call. At gate 8, the gateway validates the MCP response and records the outcome. If the receipt write fails, the gateway can [release a valid response marked unrecorded](crates/tatarus-extproc-server/src/deployment/response.rs). Withholding a response cannot undo a committed backend action.
 
-It also answers the MCP handshake and `tools/list` for revisions `2025-06-18`, `2025-11-25` and `2026-07-28`. The list shows only tools whose served definition matches its signed pin, that the agent is granted and that policy lets it list. A listed tool can still be refused when called. Both are answered only for an agent with a grant on that server. They are counted apart from calls, at most 120 a minute for each caller and fewer on a route with a low rate ([SRV-5](docs/kernel/known-limits.md)).
+The gateway answers `initialize` for MCP revisions `2025-06-18` and `2025-11-25`, `server/discover` for `2026-07-28`, and `tools/list` for all three. The agent needs a grant on that server. The list shows only tools whose served definition matches its signed pin, that the agent is granted and that policy lets it list. A listed tool can still be refused when called.
+
+Discovery briefly reserves a call slot while the gateway reads the request body. A route at its call limit can therefore refuse a handshake. Once classified, discovery uses a separate allowance of at most 120 requests a minute per agent pod on each route, fewer on routes with a low rate ([SRV-5](docs/kernel/known-limits.md)).
 
 To be listed or called, a tool server has to answer a `tools/list` of the `2026-07-28` revision, sent with no session, with its whole list in one JSON page ([SRV-1](docs/kernel/known-limits.md)).
 
