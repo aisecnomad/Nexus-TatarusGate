@@ -33,9 +33,10 @@ list of tools is what a model is given to choose from.
 3. **Sessions are a MAC, not a table.** The gateway issues a legacy session
    identifier that is an HMAC, under a key drawn at process start, over the
    trust domain, the user, the agent, the pod, the route, the signed route
-   and backend entries and an expiry of 24 hours. A legacy request other
-   than `initialize` that does not present one is answered HTTP 404 with
-   −32001, and the client initializes again. The identifier is not a
+   and backend entries and an expiry of 24 hours. After `initialize`, the
+   classifier rejects missing or malformed session headers. A well-formed
+   but unrecognized or expired identifier receives HTTP 404 with −32001,
+   and the client initializes again. The identifier is not a
    credential: every request that carries it passes every gate again. It is
    bound to the pod and not to one certificate or token, so that rotating
    either does not end the session.

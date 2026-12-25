@@ -10,9 +10,9 @@ until the first stable release.
 
 ### Changed
 - **Breaking:** a legacy-era `tools/call` through `tatarus-extproc-server`
-  needs an `Mcp-Session-Id` that the gateway issued at `initialize`. A request
-  with any other identifier is answered HTTP 404, and the client initializes
-  again (ADR 0033).
+  needs an `Mcp-Session-Id` that the gateway issued at `initialize`. A
+  well-formed but unknown or expired identifier receives HTTP 404, and
+  the client initializes again (ADR 0033).
 - **Breaking Rust API change.** Embedders must set `EngineCallRequest.route`
   to `Some(&route_id)` for the route that admitted the call. Use `None` only
   at an enforcement point without routes. `TreeCounters` now has private
