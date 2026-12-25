@@ -4,7 +4,7 @@
 
 <img src="docs/images/hero-gate.jpg" alt="Nexus TatarusGate — Open-Source Security Gateway for AI Agents" width="100%"/>
 
-**Deterministic Agent Control Plane and security gateway for AI agents — outside the model loop.**
+**A deterministic security gateway for AI agent tool calls, outside the model loop.**
 
 [![Verified CI][verified-ci-badge]][verified-ci-url]
 [![SBOM][sbom-badge]][sbom-url]
@@ -13,7 +13,7 @@
 [![Dependency Review][dep-review-badge]][dep-review-url]
 [![License: MIT][license-badge]][license-url]
 
-[The Why](#the-why) · [The What](#the-what) · [Quick Start](#quick-start) · [Architecture](#architecture-at-a-glance) · [Security Model](docs/security-model.md) · [Policy Guide](docs/policy-guide.md) · [Contributing](CONTRIBUTING.md)
+[The Why](#the-why) · [The What](#the-what) · [Current gateway](#what-it-does-today) · [Quick Start](#quick-start) · [Architecture](#architecture-at-a-glance) · [Security Model](docs/security-model.md) · [Policy Guide](docs/policy-guide.md) · [Contributing](CONTRIBUTING.md)
 
 **Pre-Release 1a (in engineering).** Distributed artifacts are unsigned; **0 of 10** [release claims](docs/release-contract.md) are qualified on a deployment. [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md).
 
@@ -82,7 +82,7 @@ Current prompt-injection defenses fall into four families. Published external ev
 
 In December 2025, [Forrester formally recognized the Agent Control Plane](https://www.forrester.com/blogs/announcing-our-evaluation-of-the-agent-control-plane-market/) as an enterprise control layer that [inventories, governs, orchestrates, and assures heterogeneous AI agents](https://www.forrester.com/blogs/agent-control-planes-still-need-a-robust-standards-stack/) across five pillars: (1) Agent Inventory & Identity, (2) Policies & Guardrails, (3) Monitoring & Insights, (4) Control & Coordination, and (5) Risk, Compliance & Auditing.
 
-**TatarusGate implements the Agent Control Plane as concrete runtime middleware** sitting between agents and every external system (models, tools, MCP servers, APIs, databases, sub-agents). It decouples deterministic enforcement from non-deterministic model reasoning so agents retain utility on open-ended tasks while high-impact actions stay strictly bounded.
+The [control plane design](docs/background.md) covers models, tools, APIs, databases and other agents. The [current gateway](#what-it-does-today) enforces policy on MCP tool calls routed through Envoy. For other traffic, operators must enforce separate network and credential boundaries.
 
 #### Five core ACP principles
 
@@ -94,11 +94,11 @@ In December 2025, [Forrester formally recognized the Agent Control Plane](https:
 
 #### Five operational characteristics
 
-- **Middleware enforcement:** Intercepts every governed tool call and API request in real time before external side effects occur.
-- **Deterministic policy:** Software-enforced Cedar rules categorically block forbidden actions regardless of what a hijacked model attempts.
-- **Non-deterministic guardrails as backup:** Origin zones, spotlighting, fast-path classifiers, and cross-family deep-path auditors layer defense in depth.
-- **Verifiable observability:** Hash-chained signed decision receipts, quorum pre-dispatch Receipt WAL, and OpenTelemetry traces across LLM/MCP/A2A hops (continuous dynamic governance aligned with [NIST CAISI](https://www.nist.gov/news-events/news/2026/02/announcing-ai-agent-standards-initiative-interoperable-and-secure) and [NCCoE](https://www.nccoe.nist.gov/projects/software-and-ai-agent-identity-and-authorization) initiatives).
-- **Active intervention:** Holds high-impact calls for WebAuthn human approval, interrupts tainted trajectories mid-flight, and enforces cluster kill switches.
+- **Middleware enforcement.** The gateway checks MCP tool calls before dispatch. Cooperative middleware depends on the host invoking it.
+- **Deterministic policy.** A Cedar denial blocks the call. Optional advisors can restrict a permit.
+- **Planned content inspection.** Origin zones, spotlighting, classifiers and auditor models are outside the Release 1a request path. The gateway does not scan arguments or results for sensitive data or prompt injection.
+- **Audit evidence.** The gateway writes a signed intent before dispatch. Cross-protocol OpenTelemetry tracing is a design goal.
+- **Active intervention.** Signed revocations block subsequent calls. The standalone server accepts human approval only in the [isolated pilot](docs/how-to/service-approval-ceremony.md). Interrupting a running operation based on taint remains a design goal.
 
 #### Why a vendor-neutral control plane
 
@@ -114,20 +114,66 @@ Major cloud platforms each ship strong single-ecosystem slices, while leaving fo
 
 ---
 
-<a id="what-runs-today"></a><a id="what-it-does-today"></a>
+<a id="what-runs-today"></a>
+## What it does today
+
+Stock Envoy sends MCP calls to `tatarus-extproc-server`. It checks workload identity, delegation, revocation, the signed tool definition, argument schema and Cedar policy. [Signed route limits](docs/adr/0034-behaviour-limits-are-a-signed-route-setting.md) can tighten limits on any call and raise them only for eligible batched reads. If the signed revocation heartbeat is missing or at least five seconds old, the gateway refuses even reads.
+
+The gateway handles `initialize` for legacy clients and `server/discover` for the modern protocol. Legacy clients must initialize again after an unknown or expired session. A tool appears only when its definition matches its signed pin, the caller holds a grant, no revocation applies and policy explicitly permits `tools/list`. Listing never authorizes a call. The upstream server must answer a `2026-07-28` inventory request in a single JSON page without requiring a session.
+
+The [standalone gateway](crates/tatarus-extproc-server/src/deployment/mod.rs) treats unknown taint as fully tainted. Session keys, budgets and behaviour counts are local to one process. See [known limits](docs/kernel/known-limits.md) before deploying multiple replicas.
+
 ## Quick start
 
-### 1. Run a governed MCP call and revocation demo (Python loopback, < 2 min)
+### 1. Read through the gateway with an unmodified MCP client
 
-Requires Unix, Git, Python 3.12 with `venv` and SQLite, OpenSSL, and network access to the [pinned wheels](reference/requirements.txt).
+The official MCP Python client lists and calls tools through stock Envoy, `tatarus-extproc-server`, the Token Service and the pilot tool server, all on loopback with disposable keys. It runs once per protocol era.
+
+Requires Linux x86-64, Git, a C compiler, the Rust toolchain in [`rust-toolchain.toml`](rust-toolchain.toml), Python 3.12+ with `venv`, `curl`, and network access for the pinned Envoy release (about 107 MB) and the [hash-pinned client packages](examples/mcp-client/requirements.txt). The first Rust build takes several minutes.
 
 ```bash
 git clone https://github.com/aisecnomad/Nexus-TatarusGate.git
 cd Nexus-TatarusGate
+
+# Stock Envoy 1.40.2, checked against the digest the repository pins
+envoy="$PWD/target/envoy-1.40.2"
+mkdir -p target
+curl --fail --location --proto '=https' --proto-redir '=https' --output "$envoy" \
+  https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+pin=$(sed -n 's/^[[:space:]]*envoySHA[[:space:]]*=[[:space:]]*"\([0-9a-f]\{64\}\)"$/\1/p' examples/envoy-baseline/main.go)
+printf '%s  %s\n' "$pin" "$envoy" | sha256sum --check --strict && chmod 0700 "$envoy"
+
+# The official MCP client
+python3 -m venv target/mcp-client
+target/mcp-client/bin/python -m pip install --require-hashes --only-binary=:all: \
+  -r examples/mcp-client/requirements.txt
+
+TATARUS_ENVOY_BIN="$envoy" TATARUS_MCP_PYTHON="$PWD/target/mcp-client/bin/python" \
+  cargo test --locked -p tatarus-extproc-server --test token_exchange -- \
+  --exact --ignored --nocapture live::an_unmodified_mcp_client_reads_through_stock_envoy
+```
+
+For each era the client prints what it was allowed to do. The write is listed but refused, because no signed task covers it:
+
+```text
+protocol: 2025-11-25
+tools: annotate_record, get_record
+get_record inv-2026-001: Invoice 2026-001
+get_record inv-2026-999: tool error
+annotate_record: refused: The call could not be authorized.
+```
+
+[`client.py`](examples/mcp-client/client.py) connects to the gateway address with a workload certificate, a delegation token bound to it and the expected SPIFFE ID. The HTTP authority is `records.internal`, the pilot's registered tool server. The keys, policy and registry here are test fixtures. This exercise does not qualify a deployment.
+
+### 2. Revocation and audit demo (Python reference, < 2 min)
+
+Requires Unix, Git, Python 3.12 with `venv` and SQLite, OpenSSL, and network access to the [pinned wheels](reference/requirements.txt).
+
+```bash
 python3.12 -I reference/demo.py
 ```
 
-The disposable loopback [reference gateway](reference/README.md) creates temporary keys and a virtual environment, runs an allow + revoke + audit-verification flow, and cleans up on exit:
+The disposable loopback [reference gateway](reference/README.md) is a separate Python implementation. It creates temporary keys and a virtual environment, runs an allow + revoke + audit-verification flow, and cleans up on exit:
 
 ```text
 PASS  catalog_lookup returned Model Context Protocol (HTTP 200).
@@ -135,12 +181,12 @@ PASS  The same transaction was refused after revocation (HTTP 401).
 PASS  Verified seven signed records and removed the demo environment.
 ```
 
-### 2. Build and test the Rust workspace, CLI, and Go verifiers
+### 3. Build and test the Rust workspace, CLI, and Go verifiers
 
 Requires Unix with Rust `1.100.0` (pinned in [`rust-toolchain.toml`](rust-toolchain.toml); MSRV `1.97.0`), Python 3.12+, and Go `1.26.12+` with `cgo` and a C compiler for the race detector.
 
 ```bash
-# Build and test the locked Rust workspace (70 crates, 11 binaries)
+# Build and test the locked Rust workspace (71 crates, 11 binaries)
 cargo test --workspace --locked
 cargo build --locked -p tatarusctl
 python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl"
@@ -164,11 +210,15 @@ go -C contracts/jcs/go test -count=1 ./...
   </picture>
 </p>
 
-Every request traverses an **eight-gate lifecycle**: `Authenticate → Verify Token → Admit → Validate → Authorize → Inspect Request → Preview / Approve / Dispatch → Inspect & Record Response`. Failure or evaluation error at any gate denies the call. Post-dispatch checks can withhold a response, never undo a committed backend action.
+The **eight-gate design** starts with identity, token and admission checks. Validation and authorization precede request inspection, approval and dispatch. The last gate handles the response. The [Release 1a path](docs/release-contract.md#the-path) skips content inspection at gate 6. Before dispatch, evaluation errors deny the call.
 
-The workspace currently holds **70 Rust crates** building **11 binaries** (`51` linked into at least one binary; `19` library-only). See [Crate Status](docs/kernel/crate-status.md), [Kernel Status](docs/kernel/status.md), [Component Map](docs/traceability/coverage.md), and [Known Limits](docs/kernel/known-limits.md) to distinguish shipped binary paths from library-only code.
+After dispatch, the gateway validates the MCP response and attempts to record the outcome. If the receipt write fails, it can [release a valid response marked unrecorded](crates/tatarus-extproc-server/src/deployment/response.rs). A successful reply alone does not prove that the receipt exists. Withholding a reply cannot undo a committed backend action.
+
+The workspace has **71 Rust crates** and builds **11 binaries**. The [crate inventory](docs/kernel/crate-status.md) identifies 53 crates linked into binaries and 18 library-only crates. See the [kernel status](docs/kernel/status.md) and [component map](docs/traceability/coverage.md) for implementation details.
 
 ### Control plane layers
+
+The table maps the target architecture to source code. It includes experimental and library-only components. The [current gateway](#what-it-does-today) handles MCP calls and discovery. Model APIs, A2A mediation, AgentBOM admission and content inspection are outside that path.
 
 | Layer | Responsibility | Key crates |
 |-------|---------------|------------|
@@ -177,18 +227,18 @@ The workspace currently holds **70 Rust crates** building **11 binaries** (`51` 
 | **Data zones & taint** | [Origin-based zones](docs/spec/architecture.md#data-zones) separate pinned instructions, authorized user input, and untrusted Zone 3 data; Zone 3 taints the tree | `tatarus-inspection`, `tatarus-core`, `tatarus-memory` |
 | **Human approval** | Own-origin WebAuthn signature over canonical request digest; compare and code-entry modes; rate limits, rotas, drills | `tatarus-approval`, `tatarus-approval-verifier` |
 | **Audit & evidence** | Hash-chained signed receipts; quorum Receipt WAL; Merkle-checkpointed Audit Ledger; bounded CLI WAL reconciliation; OpenTelemetry tracing | `tatarus-audit-ledger`, `tatarus-wal`, `tatarus-wald`, `tatarus-dispatch-record`, `tatarus-receipt-spool` |
-| **Kill switch** | Authenticated push/pull streams + mint-time revocation check; 5 s stale-write cutoff; target tree, workload, user, tool, or tenant | `tatarus-revocation*`, `tatarusctl` |
+| **Kill switch** | Signed revocations and mint-time checks. The standalone gateway refuses reads and writes when its heartbeat is missing or at least five seconds old | `tatarus-revocation*`, `tatarusctl` |
 | **Supply-chain governance** | Signed CycloneDX 1.7 AgentBOM admission; JCS-pinned tool definitions; two-reviewer grants; provenance verification | `tatarus-agentbom`, `tatarus-governance`, `tatarus-registry` |
 | **Protocol mediation** | MCP (`2025-06-18`–`2026-07-28`), A2A v1.0, model provider APIs; pinned tool definitions and server instructions | `tatarus-mcp`, `tatarus-envoy`, `tatarus-extproc-server`, `tatarus-connector`, `tatarus-egress` |
 
 ### Enforcement modes
 
-One Engine evaluates the same rules across four deployment modes. High-impact remote actions must cross a **Gateway** or **Boundary sidecar**:
+The design distinguishes four enforcement modes. A remote action needs a network boundary to prevent bypass. Assurance depends on the prerequisites below. None of these modes has deployment qualification.
 
 | Mode | Bypassable by agent? | Assurance | Target use case |
 |------|---------------------|-----------|-----------------|
-| **Gateway** | No (network boundary) | Full (**Enforced**) | Production Kubernetes (stock Envoy or experimental thin `agentgateway` fork) |
-| **Boundary sidecar** | No (default-deny egress) | Full (**Enforced**) | Per-pod or VM enforcement with locked egress (experimental) |
+| **Gateway** | Yes if the agent can reach the backend directly | Requires backend isolation | Stock Envoy with the MCP processing server |
+| **Boundary sidecar** | Depends on egress controls | Experimental | Per-pod or VM enforcement with locked egress |
 | **Middleware** | Yes (in-process) | Advisory only | LangGraph, OpenAI Agents SDK integration |
 | **Tool hook** | Yes (local host) | Advisory only | Claude Code, Codex CLI, Cursor, IDE agents |
 
@@ -204,18 +254,18 @@ One Engine evaluates the same rules across four deployment modes. High-impact re
   </picture>
 </p>
 
-Every agent-to-agent or agent-to-tool hop performs [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange. Authority narrows at every hop and never widens:
+The Token Service narrows authority at each exchange. It uses [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) parameter names in an [internal JSON protocol](docs/kernel/deviations.md).
 
 - **60-second max lifetime:** Bounds the exposure window of any missed revocation.
 - **Single audience:** Valid at exactly one destination (`SPIFFE ID` or Registry entry).
 - **Key-bound (`cnf`):** Stolen tokens cannot be replayed from another workload.
-- **Hop budget:** Default 2 hops, platform ceiling 3. Agents and tool servers marked `agentic: true` in the Registry spend a hop; plain tool servers and models do not. Monotonic `untrusted_content` and `sensitive_data` taint travels with the tree.
+- **Hop budget:** Default 2 hops, platform ceiling 3. Agents and tool servers marked `agentic: true` in the Registry spend a hop; plain tool servers and models do not.
 
 ---
 
 ## Build and supply-chain controls
 
-[Verified CI](.github/workflows/verified-ci.yml) enforces these workspace, dependency, and pipeline controls on every PR and push to `main` ([`Cargo.toml`](Cargo.toml), [`deny.toml`](deny.toml), [`osv-scanner.toml`](osv-scanner.toml)):
+[Verified CI](.github/workflows/verified-ci.yml) checks the workspace on every PR and push to `main`. The [SBOM workflow](.github/workflows/sbom.yml) runs separately on both events. [SLSA source provenance](.github/workflows/slsa-provenance.yml) runs on final release tags or manual dispatch.
 
 | Control | Enforced rule |
 |---------|--------------|
@@ -223,8 +273,8 @@ Every agent-to-agent or agent-to-tool hop performs [RFC 8693](https://www.rfc-ed
 | **Memory & panic safety** | `forbid(unsafe_code)` plus `deny` on `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, and truncation casts |
 | **Single crypto & TLS 1.3** | `aws-lc-rs` only via `tatarus-crypto`; `ring`, `openssl`, `openssl-sys`, `native-tls` banned; TLS 1.2 not compiled in |
 | **No ambient network trust** | `reqwest`, `rustls-native-certs`, and `webpki-roots` banned; all TLS uses `tatarus-net` with explicit trust bundles |
-| **Dependency & licence audit** | `cargo-deny` enforces RustSec advisories, permissive licence allowlist (no AGPL/SSPL/RSAL/BUSL), and crates.io-only sources |
-| **Cross-language verification & CI attestation** | Rust/Go/Python JCS differential fuzzing (`canon-difffuzz`), SHA-pinned GitHub Actions, read-only default token, [SLSA source provenance](.github/workflows/slsa-provenance.yml), [CycloneDX SBOM](.github/workflows/sbom.yml), OpenSSF Scorecard |
+| **Dependency & licence audit** | `cargo-deny` checks RustSec advisories, the licence allowlist and crates.io-only sources. The separate [Scorecard](.github/workflows/scorecard.yml) workflow reports findings on `main` and weekly. Its OSV checks are advisory. |
+| **Cross-language verification** | Rust/Go/Python JCS differential tests, pinned actions and a read-only default token |
 
 ---
 
@@ -276,7 +326,7 @@ This table summarizes the [proposed editions](docs/background.md#proposed-editio
 ## Release 1a
 
 - [Release 1a contract](docs/release-contract.md) · [Acceptance dashboard](docs/traceability/acceptance.md) · [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md) · [Qualification guide](docs/how-to/qualify-release-1a.md) · [Candidate review](docs/how-to/review-release-candidate.md)
-- [Single-image build](docs/how-to/build-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [Debian 13 `fb040fe`](docs/engineering-results/fb040fe.md)) · [Per-service build](docs/how-to/install-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [cluster rehearsal](examples/release-1a/README.md)) · [Commissioned build](deploy/distribution/README.md) ([chart](deploy/helm/tatarusgate/README.md), [`kind` exercise](deploy/rehearsal/commission/README.md)) · [Evaluation bundle](docs/how-to/install-evaluation-bundle.md)
+- [Single-image build](docs/how-to/build-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [Debian 13 `fb040fe`](docs/engineering-results/fb040fe.md)) · [Per-service build](docs/how-to/install-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [retired cluster rehearsal](examples/release-1a/README.md)) · [Commissioned build](deploy/distribution/README.md) ([chart](deploy/helm/tatarusgate/README.md), [`kind` exercise](deploy/rehearsal/commission/README.md)) · [Evaluation bundle](docs/how-to/install-evaluation-bundle.md)
 - [Stock Envoy pilot](docs/how-to/qualify-the-read-pilot.md) · [Isolated Docker pilot](docs/getting-started.md#isolated-docker-pilot) · [Embedded approval host](docs/how-to/service-approval-ceremony.md#embed-the-trusted-processor-approval-host) · [Backend replacement rehearsal](deploy/rehearsal/README.md) · [Isolated Envoy timings](docs/traceability/envoy-isolated/README.md) · [Route latency guide](docs/how-to/measure-route-latency.md) · [Revocation collector](docs/how-to/collect-revocation-evidence.md)
 
 ---
