@@ -186,7 +186,7 @@ sequenceDiagram
     GW->>GW: Gates 1–6 (auth, token, admit, validate, Cedar, inspect)
     GW->>TS: Exchange (aud=SVID-T, actor=SVID-A)
     TS->>TS: Check revocation, spend hop if agentic, log mint
-    TS-->>GW: Scoped token (aud=SVID-T, ttl<=60s, cnf=key-bound)
+    TS-->>GW: Scoped token (aud=SVID-T, ttl ≤ 60 s, cnf=key-bound)
     GW->>T: Forward canonical request + scoped token
     T->>T: Verify aud, cnf binding, lifetime
 ```
@@ -283,7 +283,7 @@ sequenceDiagram
     H->>AV: Inspect target, args, preview, zones, taint
     H->>AV: Sign digest H via WebAuthn (FIDO2)
     AV->>TS: Submit WebAuthn assertion (+ entry code)
-    TS->>TS: Verify assertion + digest H match; release ticket
+    TS->>TS: Verify assertion + digest H match, release ticket
     TS-->>ENG: Verified approval fact (single use)
 ```
 
