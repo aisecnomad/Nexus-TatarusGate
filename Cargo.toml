@@ -128,7 +128,7 @@ hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio
 http-body-util = { version = "=0.1.5", default-features = false }
 http = { version = "=1.6.0", default-features = false, features = ["std"] }
 bytes = { version = "=1.12.2", default-features = false, features = ["std"] }
-tracing = { version = "=0.1.44", default-features = false, features = ["std", "attributes"] }
+tracing = { version = "=0.1.45", default-features = false, features = ["std", "attributes"] }
 
 # Operator CLI and local journal file handling.
 anyhow = { version = "=1.0.105", default-features = false, features = ["std"] }
