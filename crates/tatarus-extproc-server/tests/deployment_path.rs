@@ -97,11 +97,19 @@ async fn admitted(
     token: &str,
 ) -> (CheckResponse, String) {
     let headers = request_headers_of(world, token);
+    admitted_with_headers(envoy, world, &as_refs(&headers)).await
+}
+
+async fn admitted_with_headers(
+    envoy: &mut common::envoy::Client,
+    world: &World,
+    headers: &[(&str, &str)],
+) -> (CheckResponse, String) {
     let check = envoy
         .check(&check_request(
             Some(world.agent_certificate.clone()),
             Some(ROUTE),
-            &as_refs(&headers),
+            headers,
         ))
         .await;
     assert_eq!(check.status, 0);
@@ -655,31 +663,65 @@ async fn a_route_at_its_rate_refuses_the_next_call_at_check() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_error_result_is_released_and_recorded_rejected() {
+    let call = tools_call(READ_TOOL, "inv-2026-001", 1);
+    let released = released_tool_error(mcp_headers(), &call).await;
+    assert!(released["result"].get("resultType").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_modern_tool_error_without_a_result_type_is_released_as_complete() {
+    let revision = "2026-07-28";
+    let headers = vec![
+        ("mcp-protocol-version", revision),
+        ("mcp-method", "tools/call"),
+        ("mcp-name", READ_TOOL),
+    ];
+    let mut call: serde_json::Value =
+        serde_json::from_slice(&tools_call(READ_TOOL, "inv-2026-001", 1)).unwrap();
+    call["params"]["_meta"] = serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": revision,
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    let released = released_tool_error(headers, &serde_json::to_vec(&call).unwrap()).await;
+    assert_eq!(released["result"]["resultType"], "complete");
+}
+
+async fn released_tool_error(mcp: Vec<(&str, &str)>, call: &[u8]) -> serde_json::Value {
     let mut world = World::new();
     let token = world.credential();
     let (harness, _gateway) = serve(&mut world, Some(600)).await;
     let mut envoy = harness.envoy().await;
 
-    let (_response, tag) = admitted(&mut envoy, &world, &token).await;
+    let auth = World::check_headers(&token);
+    let mut headers = as_refs(&auth);
+    headers.extend(mcp);
+    let (_, tag) = admitted_with_headers(&mut envoy, &world, &headers).await;
     let mut stream = envoy.process().await;
     stream.send(&request_headers(&tag, "/mcp")).await;
     continued_request_headers(stream.next().await.expect("a headers response"));
-    stream
-        .send(&request_body(&tools_call(READ_TOOL, "inv-2026-001", 1)))
-        .await;
+    stream.send(&request_body(call)).await;
     let _forwarded = replaced(stream.next().await.expect("a body response"));
     stream.send(&response_headers("200")).await;
     continued_response_headers(stream.next().await.expect("a response headers response"));
     stream.send(&response_body(&backend_result(1, true))).await;
     let released = released_body(stream.next().await.expect("a response body response"));
     let released: serde_json::Value = serde_json::from_slice(&released).unwrap();
-    assert_eq!(released["result"]["isError"], true);
+    assert_eq!(released.get("id").unwrap(), 1);
+    assert_eq!(
+        released.pointer("/result/content/0/text").unwrap(),
+        "Invoice 2026-001"
+    );
+    assert_eq!(released.pointer("/result/isError").unwrap(), true);
     assert_eq!(stream.finish().await, 0);
 
     let sorted = world.replicas.sorted(&world.pki.roots);
     assert_eq!(sorted.outcomes.len(), 1);
-    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Rejected);
+    assert_eq!(
+        sorted.outcomes.first().unwrap().statement().outcome,
+        Outcome::Rejected
+    );
     harness.stop().await;
+    released
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

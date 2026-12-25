@@ -577,6 +577,27 @@ pub fn result_reply(id: &RequestId, result: Value) -> HttpReply {
     HttpReply::new(200, Some(&body))
 }
 
+/// The reply to a `tools/call` that the tool server answered with `result`,
+/// an object that [`classify_tool_call_result`] accepted.
+///
+/// Revision 2026-07-28 requires `resultType` on every result, and a client may
+/// reject a result without it. A tool server that leaves it out means an
+/// ordinary result, so the gateway, which is the server its client sees,
+/// writes `complete`. The legacy era has no such member, and there the result
+/// is passed as it is.
+///
+/// [`classify_tool_call_result`]: crate::classify_tool_call_result
+#[must_use]
+pub fn tool_result_reply(id: &RequestId, era: Era, mut result: Value) -> HttpReply {
+    if era == Era::Modern
+        && let Value::Object(members) = &mut result
+        && members.get("resultType").is_none()
+    {
+        put(members, "resultType", text("complete"));
+    }
+    result_reply(id, result)
+}
+
 /// The reply to a notification: HTTP 202 with no body, as the transport asks.
 #[must_use]
 pub fn accepted_reply() -> HttpReply {
@@ -966,5 +987,22 @@ mod tests {
             member(result, "capabilities"),
             &Value::Object(object([("tools", Value::Object(Object::new()))]))
         );
+    }
+
+    #[test]
+    fn a_modern_tool_result_always_says_what_type_it_is() {
+        let plain = || Value::Object(object([("content", Value::Array(Vec::new()))]));
+        let typed = json(&tool_result_reply(&id(), Era::Modern, plain()));
+        assert_eq!(
+            member(member(&typed, "result"), "resultType"),
+            &text("complete")
+        );
+        // A server that says it keeps its own word.
+        let said = Value::Object(object([("resultType", text("complete"))]));
+        let kept = json(&tool_result_reply(&id(), Era::Modern, said));
+        assert_eq!(names(member(&kept, "result")), ["resultType"]);
+        // The legacy era has no such member.
+        let legacy = json(&tool_result_reply(&id(), Era::Legacy, plain()));
+        assert_eq!(names(member(&legacy, "result")), ["content"]);
     }
 }

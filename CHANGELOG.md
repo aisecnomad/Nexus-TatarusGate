@@ -52,6 +52,9 @@ until the first stable release.
   `resultType`, `ttlMs`, `cacheScope` and `_meta` as defined by the 2026-07-28
   revision. Previously it rejected this response shape from the MCP Python SDK.
   The transport still requires [a stateless JSON response](docs/kernel/known-limits.md#tatarus-extproc-server).
+- A 2026-07-28 `tools/call` result from a tool server that leaves out
+  `resultType` now reaches the caller as `complete`. Clients of that revision
+  require the member and rejected the result without it.
 
 ## [Engineering checkpoint] - 2026-12-19
 

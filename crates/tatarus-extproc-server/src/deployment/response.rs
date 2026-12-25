@@ -6,7 +6,7 @@ use tatarus_core::{OperationId, Outcome};
 use tatarus_dispatch_record::{BackendOutcome, BackendResult};
 use tatarus_mcp::{
     Era, JsonRpcResponse, RequestId, ResponseLimits, ToolCallOutcome, classify_tool_call_result,
-    parse_response, result_reply,
+    parse_response, tool_result_reply,
 };
 use tatarus_pep::{CallTag, EchoedTag, Port, PortFailure, ResponseAnswer, ResponseReply};
 
@@ -180,7 +180,7 @@ impl ResponseHooks for RouteResponse {
         let answer = match read {
             Read::Result { value, .. } => {
                 let (_status, _headers, body) =
-                    result_reply(&context.request_id, value).into_parts();
+                    tool_result_reply(&context.request_id, context.era, value).into_parts();
                 match body {
                     Some(body) => ResponseAnswer::Release(body),
                     None => ResponseAnswer::Withhold,
