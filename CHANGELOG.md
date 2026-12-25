@@ -47,6 +47,12 @@ until the first stable release.
   `floor_version`. The `DecisionEngine` methods `new`, `with_advisor` and
   `policy_store` can no longer be called in a const context.
 
+### Fixed
+- The gateway now accepts complete, single-page `tools/list` responses with
+  `resultType`, `ttlMs`, `cacheScope` and `_meta` as defined by the 2026-07-28
+  revision. Previously it rejected this response shape from the MCP Python SDK.
+  The transport still requires [a stateless JSON response](docs/kernel/known-limits.md#tatarus-extproc-server).
+
 ## [Engineering checkpoint] - 2026-12-19
 
 Engineering checkpoint on `main`. Release 1a is not qualified: README and
