@@ -1037,7 +1037,16 @@ async fn a_prepared_list_is_rechecked_before_release() {
     use tatarus_extproc_server::{Gateway as _, LocalAnswer, RequestSink};
     use tatarus_pep::{Call, Ports, PresentedToken};
 
-    for expected in [Reason::Revoked, Reason::InvalidToken, Reason::StaleBundle] {
+    enum Change {
+        ToolRevoked,
+        TokenExpired,
+        BundleReloaded,
+    }
+    for change in [
+        Change::ToolRevoked,
+        Change::TokenExpired,
+        Change::BundleReloaded,
+    ] {
         let mut world = World::new();
         let token = world.credential_for(&pod(AGENT_POD), world.agent_thumbprint);
         let gateway = world.deployment(None);
@@ -1071,24 +1080,36 @@ async fn a_prepared_list_is_rechecked_before_release() {
         };
         assert_eq!(listed_names(reply.body().unwrap()), [READ_TOOL, WRITE_TOOL]);
 
-        match expected {
-            Reason::Revoked => world.revoke(Selector {
+        match change {
+            Change::ToolRevoked => world.revoke(Selector {
                 tenant: common::DOMAIN.to_owned(),
                 kind: Kind::Tool,
                 value: format!("{CONNECTOR_NAME}/{READ_TOOL}"),
             }),
-            Reason::InvalidToken => world.clock.set(UnixMillis::from_secs(token.claims.exp)),
-            Reason::StaleBundle => world.reload_registry(&gateway, &world.registry_file_at(2)),
-            _ => panic!("no prepared-list scenario for {expected:?}"),
+            Change::TokenExpired => world.clock.set(UnixMillis::from_secs(token.claims.exp)),
+            Change::BundleReloaded => world.reload_registry(&gateway, &world.registry_file_at(2)),
         }
         let view = ports.revocation(&call, admitted.token());
-        if expected == Reason::Revoked {
-            let mut refused = admitted.answered(view).unwrap_err();
-            gateway.settle(refused.take_debt().unwrap());
-            assert_eq!(refused.refusal().reason, expected);
-        } else {
-            gateway.settle(admitted.answered(view).unwrap());
-            assert_eq!(ports.answer_leaving(&call).unwrap_err().reason, expected);
+        match change {
+            Change::ToolRevoked => {
+                let mut refused = admitted.answered(view).unwrap_err();
+                gateway.settle(refused.take_debt().unwrap());
+                assert_eq!(refused.refusal().reason, Reason::Revoked);
+            }
+            Change::TokenExpired => {
+                gateway.settle(admitted.answered(view).unwrap());
+                assert_eq!(
+                    ports.answer_leaving(&call).unwrap_err().reason,
+                    Reason::InvalidToken
+                );
+            }
+            Change::BundleReloaded => {
+                gateway.settle(admitted.answered(view).unwrap());
+                assert_eq!(
+                    ports.answer_leaving(&call).unwrap_err().reason,
+                    Reason::StaleBundle
+                );
+            }
         }
         assert!(world.exchange.asked.lock().unwrap().is_empty());
         assert_eq!(world.replicas.appends_attempted(), 0);
