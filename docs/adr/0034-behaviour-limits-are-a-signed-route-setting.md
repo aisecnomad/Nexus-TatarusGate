@@ -50,8 +50,7 @@ reads receipts, alerts and proposes a revocation, and cannot enforce. This
 workspace enforces fixed thresholds in the Engine and has no such detector.
 Moving the check off the path would remove the only bound on a loop or a burst
 inside a tree on the standalone gateway, so it stays, restrict-only, and the
-difference is recorded as D17. Accepting that, or building the off-path
-detector and dropping the inline check, is a maintainer's decision.
+difference is recorded as D17. Accepting that, or wiring the library detector into a binary (with its thresholds and custody decided) and dropping the inline check, is a maintainer's decision.
 
 ## Consequences
 

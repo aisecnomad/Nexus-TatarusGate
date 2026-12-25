@@ -316,7 +316,10 @@ pub struct EngineCallRequest<'a> {
     pub registry: Arc<Registry>,
     /// The route the call arrived on. The Engine reads the route's signed
     /// behaviour thresholds from `registry`. `None` for an enforcement point
-    /// that has no route; a route the snapshot does not hold is refused.
+    /// that has no route; a route the snapshot does not hold is refused, and
+    /// a gateway call naming no route is refused when the snapshot holds a
+    /// route to the tool's backend, so a signed tightening cannot be dropped
+    /// by omission.
     pub route: Option<&'a RouteId>,
     /// The final transport message. It must carry exactly the validated arguments.
     pub request_payload: &'a [u8],
@@ -1419,6 +1422,18 @@ impl Rules {
         let binding = dispatch_binding(req, &canonical, registered, &self.policy_store)
             .ok_or(Reason::PolicyError)?;
         let route_behaviour = match req.route {
+            // A gateway call that names no route would silently drop a
+            // signed tightening when the snapshot routes to this backend.
+            // `None` is only for an enforcement point without routes.
+            None if req.mode == EnforcementMode::Gateway
+                && req
+                    .registry
+                    .routes()
+                    .iter()
+                    .any(|route| route.backend == req.tool.backend) =>
+            {
+                return Err(Reason::PolicyError);
+            }
             None => None,
             Some(id) => req
                 .registry

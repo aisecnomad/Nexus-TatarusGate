@@ -837,10 +837,18 @@ impl World {
     }
 
     pub fn policy_store_with_team(registry: &Registry, policies: &str) -> PolicyStore {
+        Self::policy_store_with_team_at_version(registry, policies, 1)
+    }
+
+    pub fn policy_store_with_team_at_version(
+        registry: &Registry,
+        policies: &str,
+        version: u64,
+    ) -> PolicyStore {
         let schema = tatarus_pap::generate_policy_schema(registry).unwrap();
         let (floor, _dead_rules) = PlatformFloor::load_tolerating_dead_rules(&BundleSource {
             annotation_semantics: ANNOTATION_SEMANTICS,
-            version: BundleVersion(1),
+            version: BundleVersion(version),
             schema: &schema,
             policies: FLOOR_POLICY,
         })
@@ -849,7 +857,7 @@ impl World {
             Namespace::parse("finance").unwrap(),
             &BundleSource {
                 annotation_semantics: ANNOTATION_SEMANTICS,
-                version: BundleVersion(1),
+                version: BundleVersion(version),
                 schema: &schema,
                 policies,
             },

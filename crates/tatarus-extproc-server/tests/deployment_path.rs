@@ -1041,11 +1041,13 @@ async fn a_prepared_list_is_rechecked_before_release() {
         ToolRevoked,
         TokenExpired,
         BundleReloaded,
+        PolicyReloaded,
     }
     for change in [
         Change::ToolRevoked,
         Change::TokenExpired,
         Change::BundleReloaded,
+        Change::PolicyReloaded,
     ] {
         let mut world = World::new();
         let token = world.credential_for(&pod(AGENT_POD), world.agent_thumbprint);
@@ -1088,6 +1090,21 @@ async fn a_prepared_list_is_rechecked_before_release() {
             }),
             Change::TokenExpired => world.clock.set(UnixMillis::from_secs(token.claims.exp)),
             Change::BundleReloaded => world.reload_registry(&gateway, &world.registry_file_at(2)),
+            Change::PolicyReloaded => {
+                // A policy reload replaces the bundle the list was masked
+                // under, at a new bundle version, between preparing the
+                // list and releasing it.
+                use common::deployment::TEAM_POLICY;
+                use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
+                gateway.replace_engine(DecisionEngine::new(
+                    World::policy_store_with_team_at_version(
+                        &gateway.trust().registry,
+                        TEAM_POLICY,
+                        2,
+                    ),
+                    BudgetLedger::new(BudgetPolicy::default()),
+                ));
+            }
         }
         let view = ports.revocation(&call, admitted.token());
         match change {
@@ -1103,7 +1120,7 @@ async fn a_prepared_list_is_rechecked_before_release() {
                     Reason::InvalidToken
                 );
             }
-            Change::BundleReloaded => {
+            Change::BundleReloaded | Change::PolicyReloaded => {
                 gateway.settle(admitted.answered(view).unwrap());
                 assert_eq!(
                     ports.answer_leaving(&call).unwrap_err().reason,

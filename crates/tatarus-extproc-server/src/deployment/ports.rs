@@ -14,8 +14,8 @@ use tatarus_advisor_opa::OpaAdvisor;
 use tatarus_audit_ledger::ReceiptDecision;
 use tatarus_canon::{Object, Value, to_canonical_bytes};
 use tatarus_core::{
-    BackendName, EnforcementMode, OperationId, Reason, Refusal, ResourceUri, RouteId, Sha256Digest,
-    Stage, ToolName, TraceId, UnixMillis,
+    BackendName, EnforcementMode, Namespace, OperationId, Reason, Refusal, ResourceUri, RouteId,
+    Sha256Digest, Stage, ToolName, TraceId, UnixMillis,
 };
 use tatarus_crypto::random::random_array;
 use tatarus_dispatch_record::IntentFacts;
@@ -85,6 +85,10 @@ struct Verified {
 struct PendingList {
     tools: BTreeSet<ToolName>,
     policy_bundle_version: u64,
+    /// The team bundle versions the mask was decided under, for the
+    /// caller's and the backend owner's namespaces. `None` records that
+    /// the store held no bundle for that namespace at mask time.
+    team_versions: Vec<(Namespace, Option<u64>)>,
 }
 
 /// Gate 4 owns the one verified request and its exact upstream representation.
@@ -712,7 +716,17 @@ impl RoutePorts {
             .map(|tool| self.listing_input(resolved, verified, tool, now))
             .collect();
         // One lock, so the whole list is masked under one policy bundle.
-        let (permitted, version) = self
+        // The floor and team versions are kept so the release check can
+        // refuse a list masked under a bundle a reload has replaced, as
+        // permit redemption does for a call.
+        let mut namespaces: Vec<Namespace> = Vec::new();
+        if let Some(namespace) = verified.agent.spiffe_id.namespace() {
+            namespaces.push(namespace.clone());
+        }
+        if !namespaces.contains(&backend.namespace) {
+            namespaces.push(backend.namespace.clone());
+        }
+        let (permitted, version, team_versions) = self
             .shared
             .with_engine(|engine| {
                 let store = engine.policy_store();
@@ -720,7 +734,16 @@ impl RoutePorts {
                     .iter()
                     .map(|input| matches!(evaluate(store, input), Decision::Allow(_)))
                     .collect();
-                (permitted, store.floor_version().0)
+                let team_versions = namespaces
+                    .iter()
+                    .map(|namespace| {
+                        (
+                            namespace.clone(),
+                            store.team_version(namespace).map(|version| version.0),
+                        )
+                    })
+                    .collect();
+                (permitted, store.floor_version().0, team_versions)
             })
             .map_err(|_| unavailable(trace, 1))?;
         let visible: BTreeSet<ToolName> = candidates
@@ -751,6 +774,7 @@ impl RoutePorts {
         self.pending_list = Some(PendingList {
             tools: visible,
             policy_bundle_version: version,
+            team_versions,
         });
         Ok(reply)
     }
@@ -1382,6 +1406,20 @@ impl RequestSink for RoutePorts {
         // Policy evaluation can block. Check the trust snapshot, credential and
         // time-bound route assurance again, even when receipts are disabled.
         let now = self.still_current(call, &verified.claims)?;
+        // A reload can replace the policy store after the list was masked.
+        // Withhold a list decided under a floor or team bundle the store no
+        // longer holds, mirroring permit redemption on the call path.
+        let bundle_current = self.shared.with_engine(|engine| {
+            let store = engine.policy_store();
+            store.floor_version().0 == list.policy_bundle_version
+                && list.team_versions.iter().all(|(namespace, version)| {
+                    store.team_version(namespace).map(|current| current.0) == *version
+                })
+        });
+        if !matches!(bundle_current, Ok(true)) {
+            return Err(Refusal::new(Reason::StaleBundle, Stage::InspectAndRecord)
+                .with_trace(call.trace_id.clone()));
+        }
         if resolved.backend.review_status(now).tools_hidden()
             || list
                 .tools
