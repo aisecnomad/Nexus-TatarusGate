@@ -33,6 +33,9 @@ until the first stable release.
   (`RelationshipStoreHandles`). `EngineDecisionRecord` has a new field,
   `floor_version`. The `DecisionEngine` methods `new`, `with_advisor` and
   `policy_store` can no longer be called in a const context.
+- The README describes what the binaries do today and lists the rest as
+  planned. The problem statement, control plane design, platform comparison,
+  design diagrams and proposed editions moved to `docs/background.md`.
 
 ### Added
 - The Helm chart supports automatic signing certificate refresh. Set
@@ -45,11 +48,13 @@ until the first stable release.
 - `tatarus-extproc-server` answers `initialize`, `ping`, the legacy
   notifications, `server/discover` and `tools/list`, after identity, token and
   rate admission and the revocation check. The list shows only tools whose
-  served definition matches its signed pin and that the caller may use. They
-  are answered only for an agent with a grant on that server. They do not count
-  against the route's rate for calls and have an allowance of their own: as
-  many again and never fewer than six, with one caller held to half the rate,
-  at least three and at most 120 a minute (ADR 0033).
+  served definition matches its signed pin, that the agent is granted and that
+  policy lets it list. Listing a tool does not authorize a call. The agent
+  needs a grant on the server. Discovery temporarily reserves a call slot
+  until the gateway classifies the body. It then uses its own allowance,
+  equal to the route rate or at least six requests a minute. Each caller
+  gets half that rate, bounded between three and 120 requests a minute
+  (ADR 0033).
 - A Registry route may sign `behaviour` thresholds. It raises one only for a
   call to a tool that opted into `batched_reads` and lowers one for any call,
   within fixed ceilings. Upgrade every service that loads the Registry before

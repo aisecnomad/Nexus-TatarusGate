@@ -31,10 +31,17 @@ class PublishedStatements(unittest.TestCase):
         self.assertIn("default of 2 hops", row)
         self.assertIn("ceiling of 3", row)
 
-    def test_core_includes_the_open_weight_auditor(self):
+    def test_proposed_core_edition_includes_the_open_weight_auditor(self):
         readme = read("README.md")
-        self.assertIn("| Deep-path auditor | Open-weight auditor | Customer-supplied auditor model |", readme)
-        self.assertNotIn("| Deep-path auditor model | — | Yes |", readme)
+        background = read("docs/background.md")
+        self.assertIn("[proposed editions](docs/background.md#proposed-editions)", readme)
+        self.assertIn("open-weight auditor for Core and a customer-supplied auditor model for Enterprise", readme)
+        editions = background.split("## Proposed editions", 1)[-1]
+        self.assertIn("## Proposed editions", background)
+        self.assertIn("| Deep-path auditor | Open-weight auditor | Customer-supplied auditor model |", editions)
+        for body in (readme, editions):
+            self.assertIn("Neither edition has shipped.", body)
+            self.assertNotIn("| Deep-path auditor model | — | Yes |", body)
 
     def test_state_isolation_uses_the_four_specification_names(self):
         names = ("per_txn_pod", "single_user", "per_request", "shared_mutable")
