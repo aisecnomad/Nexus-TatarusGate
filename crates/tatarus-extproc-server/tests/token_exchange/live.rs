@@ -555,7 +555,22 @@ async fn run_read_pilot(pilot: Pilot) {
         return;
     }
     if matches!(pilot, Pilot::McpClient) {
-        check_mcp_client(dir.path(), &destination, &minted, &observed.reads).await;
+        // Each SDK process can take longer to import than the gateway's
+        // five-second freshness budget. Supply the live feed the pilot
+        // assumes, including during startup, without restarting the client.
+        let mut client = Box::pin(check_mcp_client(
+            dir.path(),
+            &destination,
+            &minted,
+            &observed.reads,
+        ));
+        loop {
+            world.renew_heartbeat();
+            tokio::select! {
+                () = &mut client => break,
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
         drop(envoy);
         harness.stop().await;
         stop.send(()).unwrap();
