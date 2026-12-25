@@ -780,7 +780,7 @@ fn grant_denial_keeps_attempt_history_and_releases_the_slot_and_budget() {
 fn routed_call(
     engine: &mut DecisionEngine,
     tree: &Txn,
-    route: &RouteId,
+    route: Option<&RouteId>,
     behaviour: RouteBehaviour,
     batched: bool,
     op_n: u64,
@@ -803,7 +803,7 @@ fn routed_call(
     let (grant, registry) = authority::routed(tree, "usr_0000000000000001", T0, behaviour, batched);
     req.registry = registry;
     req.task_grant = Some(grant);
-    req.route = Some(route);
+    req.route = route;
     if batched {
         let classes = single_class(ActionClass::InternalRecord);
         req.tool.classes = classes.clone();
@@ -822,7 +822,14 @@ fn identical_calls_allowed(
     batched: bool,
 ) -> u64 {
     for n in 1..=20 {
-        let out = routed_call(engine, tree, &authority::route_id(), behaviour, batched, n);
+        let out = routed_call(
+            engine,
+            tree,
+            Some(&authority::route_id()),
+            behaviour,
+            batched,
+            n,
+        );
         if let EngineDecision::Allow(allowed) = out.decision {
             assert!(engine.close_operation(allowed.operation(), Outcome::Committed, Some(10)));
             continue;
@@ -902,10 +909,28 @@ fn a_route_the_signed_registry_does_not_hold_is_refused() {
         max_identical_calls: Some(9),
         ..RouteBehaviour::default()
     };
-    let out = routed_call(&mut engine, &txn(45), &unknown, behaviour, false, 1);
+    let out = routed_call(&mut engine, &txn(45), Some(&unknown), behaviour, false, 1);
     let EngineDecision::Deny { refusal, .. } = out.decision else {
         panic!("expected a refusal");
     };
     assert_eq!(refusal.reason, Reason::PolicyError);
     assert!(engine.behaviour().counters(&txn(45)).is_none());
+}
+
+#[test]
+fn a_gateway_call_naming_no_route_is_refused_when_the_registry_routes_to_the_backend() {
+    // Omitting the route must not drop a signed tightening: the fixture
+    // Registry holds a route to this backend, and the request is a gateway
+    // call, so `route: None` is refused before any counter is touched.
+    let mut engine = default_engine();
+    let behaviour = RouteBehaviour {
+        max_identical_calls: Some(1),
+        ..RouteBehaviour::default()
+    };
+    let out = routed_call(&mut engine, &txn(46), None, behaviour, false, 1);
+    let EngineDecision::Deny { refusal, .. } = out.decision else {
+        panic!("expected a refusal");
+    };
+    assert_eq!(refusal.reason, Reason::PolicyError);
+    assert!(engine.behaviour().counters(&txn(46)).is_none());
 }

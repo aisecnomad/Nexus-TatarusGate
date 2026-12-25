@@ -32,12 +32,12 @@ use tatarus_mcp::{
     session_not_found_reply,
 };
 use tatarus_pep::{
-    AdmissionAnswer, Admitted, Allowed, Call, EchoedTag, EngineAnswer, EngineReply, Port,
-    PortFailure, Ports, Reservation, RevocationView, RouteRules, Target, TargetKind, TokenAnswer,
-    TokenFacts,
+    AdmissionAnswer, Admitted, Allowed, Call, EchoedTag, EngineAnswer, EngineReply, Freshness,
+    Port, PortFailure, Ports, Reservation, RevocationView, RouteRules, Target, TargetKind,
+    TokenAnswer, TokenFacts,
 };
 use tatarus_policy::{
-    CallContext, Decision, DecisionInput, GrantContext, PolicyAction, Principal, Tool,
+    CallContext, Decision, DecisionInput, GrantContext, PolicyAction, PolicyStore, Principal, Tool,
     VerifiedApprovals, evaluate,
 };
 use tatarus_receipt_spool::Admission;
@@ -80,11 +80,11 @@ struct Verified {
     agent: AgentEntry,
 }
 
-/// The tools that passed policy, kept for the final revocation and assurance
-/// checks, and the policy version to record if the list leaves.
+/// Keep the exact policy snapshot that selected these tools until release.
 struct PendingList {
     tools: BTreeSet<ToolName>,
-    policy_bundle_version: u64,
+    policy: Arc<PolicyStore>,
+    token: TokenFacts,
 }
 
 /// Gate 4 owns the one verified request and its exact upstream representation.
@@ -705,29 +705,21 @@ impl RoutePorts {
             tracing::warn!(backend = backend.name.as_str(), "MCP inventory unavailable");
             return Err(refuse(Reason::DependencyUnavailable));
         };
+        // All tools see one immutable policy store. Hold the engine lock only
+        // long enough to take the snapshot, then evaluate outside the lock.
+        let policy = self
+            .shared
+            .with_engine(|engine| engine.policy_snapshot())
+            .map_err(|_| unavailable(trace, 1))?;
         let now = self.still_current(call, &verified.claims)?;
         let candidates = self.callable_tools(call, admitted, resolved, verified, &served, now)?;
-        let inputs: Vec<DecisionInput> = candidates
-            .iter()
-            .map(|tool| self.listing_input(resolved, verified, tool, now))
-            .collect();
-        // One lock, so the whole list is masked under one policy bundle.
-        let (permitted, version) = self
-            .shared
-            .with_engine(|engine| {
-                let store = engine.policy_store();
-                let permitted: Vec<bool> = inputs
-                    .iter()
-                    .map(|input| matches!(evaluate(store, input), Decision::Allow(_)))
-                    .collect();
-                (permitted, store.floor_version().0)
-            })
-            .map_err(|_| unavailable(trace, 1))?;
         let visible: BTreeSet<ToolName> = candidates
             .iter()
-            .zip(&permitted)
-            .filter(|&(_, permitted)| *permitted)
-            .map(|(tool, _)| tool.name.clone())
+            .filter(|tool| {
+                let input = self.listing_input(resolved, verified, tool, now);
+                matches!(evaluate(&policy, &input), Decision::Allow(_))
+            })
+            .map(|tool| tool.name.clone())
             .collect();
         if visible.is_empty() {
             tracing::info!(
@@ -750,7 +742,11 @@ impl RoutePorts {
         let reply = filtered.reply(request.id());
         self.pending_list = Some(PendingList {
             tools: visible,
-            policy_bundle_version: version,
+            policy,
+            token: admitted
+                .token()
+                .cloned()
+                .ok_or_else(|| refuse(Reason::InvalidToken))?,
         });
         Ok(reply)
     }
@@ -1372,15 +1368,47 @@ impl RequestSink for RoutePorts {
     }
 
     fn answer_leaving(&mut self, call: &Call<'_>) -> Result<(), Refusal> {
-        let Some(list) = self.pending_list.take() else {
+        let Some(list) = &self.pending_list else {
             return Ok(());
         };
+        // Keep the list in place so selectors() includes every visible tool.
+        let result = self.release_list(call, list);
+        self.pending_list = None;
+        result
+    }
+}
+
+impl RoutePorts {
+    fn release_list(&self, call: &Call<'_>, list: &PendingList) -> Result<(), Refusal> {
         let (Some(resolved), Some(verified)) = (&self.route, &self.verified) else {
             return Err(Refusal::new(Reason::PolicyError, Stage::InspectAndRecord)
                 .with_trace(call.trace_id.clone()));
         };
-        // Policy evaluation can block. Check the trust snapshot, credential and
-        // time-bound route assurance again, even when receipts are disabled.
+        // A host can replace the engine with different rules under the same
+        // version numbers. The retained Arc keeps the old allocation alive.
+        let current = self
+            .shared
+            .with_engine(|engine| Arc::ptr_eq(&list.policy, &engine.policy_snapshot()))
+            .map_err(|_| unavailable(&call.trace_id, 1))?;
+        if !current {
+            return Err(Refusal::new(Reason::StaleBundle, Stage::InspectAndRecord)
+                .with_trace(call.trace_id.clone()));
+        }
+        // A grant debit can hold the engine lock after the PEP sampled
+        // revocation. Check the caller and all visible tools together again.
+        let refuse = |reason| {
+            Refusal::new(reason, Stage::InspectAndRecord).with_trace(call.trace_id.clone())
+        };
+        let view = self
+            .view(Some(&list.token), None)
+            .map_err(|_| refuse(Reason::StaleFreshness))?;
+        if view.listed {
+            return Err(refuse(Reason::Revoked));
+        }
+        if !matches!(view.freshness, Freshness::Fresh | Freshness::Warning) {
+            return Err(refuse(Reason::StaleFreshness));
+        }
+        // Check trust, expiry and route assurance after both waits.
         let now = self.still_current(call, &verified.claims)?;
         if resolved.backend.review_status(now).tools_hidden()
             || list
@@ -1411,7 +1439,7 @@ impl RequestSink for RoutePorts {
                 tool: None,
                 tool_pin: None,
                 raw_arguments: b"{}",
-                policy_bundle_version: list.policy_bundle_version,
+                policy_bundle_version: list.policy.floor_version().0,
                 decision: ReceiptDecision::Allow,
                 refusal_reason: None,
                 operation_id: None,

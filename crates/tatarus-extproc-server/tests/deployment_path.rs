@@ -1039,13 +1039,18 @@ async fn a_prepared_list_is_rechecked_before_release() {
 
     enum Change {
         ToolRevoked,
+        LateToolRevoked,
         TokenExpired,
         BundleReloaded,
+        PolicyReloaded(u64),
     }
     for change in [
         Change::ToolRevoked,
+        Change::LateToolRevoked,
         Change::TokenExpired,
         Change::BundleReloaded,
+        Change::PolicyReloaded(2),
+        Change::PolicyReloaded(1),
     ] {
         let mut world = World::new();
         let token = world.credential_for(&pod(AGENT_POD), world.agent_thumbprint);
@@ -1081,6 +1086,7 @@ async fn a_prepared_list_is_rechecked_before_release() {
         assert_eq!(listed_names(reply.body().unwrap()), [READ_TOOL, WRITE_TOOL]);
 
         match change {
+            Change::LateToolRevoked => {}
             Change::ToolRevoked => world.revoke(Selector {
                 tenant: common::DOMAIN.to_owned(),
                 kind: Kind::Tool,
@@ -1088,6 +1094,26 @@ async fn a_prepared_list_is_rechecked_before_release() {
             }),
             Change::TokenExpired => world.clock.set(UnixMillis::from_secs(token.claims.exp)),
             Change::BundleReloaded => world.reload_registry(&gateway, &world.registry_file_at(2)),
+            Change::PolicyReloaded(version) => {
+                use common::deployment::TEAM_POLICY;
+                use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
+
+                // An embedder can replace the store without bumping a version.
+                // Neither replacement may release the old list with get_record.
+                let hide_read = r#"
+                    @id("hide-read")
+                    forbid (principal, action == Tatarus::Action::"tools/list", resource)
+                    when { resource.name == "get_record" };
+                "#;
+                gateway.replace_engine(DecisionEngine::new(
+                    World::policy_store_with_team_at_version(
+                        &gateway.trust().registry,
+                        &format!("{TEAM_POLICY}{hide_read}"),
+                        version,
+                    ),
+                    BudgetLedger::new(BudgetPolicy::default()),
+                ));
+            }
         }
         let view = ports.revocation(&call, admitted.token());
         match change {
@@ -1096,6 +1122,19 @@ async fn a_prepared_list_is_rechecked_before_release() {
                 gateway.settle(refused.take_debt().unwrap());
                 assert_eq!(refused.refusal().reason, Reason::Revoked);
             }
+            Change::LateToolRevoked => {
+                // The engine can be busy after the first revocation sample.
+                gateway.settle(admitted.answered(view).unwrap());
+                world.revoke(Selector {
+                    tenant: common::DOMAIN.to_owned(),
+                    kind: Kind::Tool,
+                    value: format!("{CONNECTOR_NAME}/{READ_TOOL}"),
+                });
+                assert_eq!(
+                    ports.answer_leaving(&call).unwrap_err().reason,
+                    Reason::Revoked
+                );
+            }
             Change::TokenExpired => {
                 gateway.settle(admitted.answered(view).unwrap());
                 assert_eq!(
@@ -1103,7 +1142,7 @@ async fn a_prepared_list_is_rechecked_before_release() {
                     Reason::InvalidToken
                 );
             }
-            Change::BundleReloaded => {
+            Change::BundleReloaded | Change::PolicyReloaded(_) => {
                 gateway.settle(admitted.answered(view).unwrap());
                 assert_eq!(
                     ports.answer_leaving(&call).unwrap_err().reason,

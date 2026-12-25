@@ -45,13 +45,14 @@ server offered no other setting.
 
 ## Enforcement stays inline
 
-The specification places behaviour detection off the request path: a detector
-reads receipts, alerts and proposes a revocation, and cannot enforce. This
-workspace enforces fixed thresholds in the Engine and has no such detector.
-Moving the check off the path would remove the only bound on a loop or a burst
-inside a tree on the standalone gateway, so it stays, restrict-only, and the
-difference is recorded as D17. Accepting that, or building the off-path
-detector and dropping the inline check, is a maintainer's decision.
+The specification puts behaviour detection outside the request path.
+The `tatarus-audit-ledger` library provides `detect_behaviour` to read receipts
+and spans, raise alerts and propose revocation. No binary runs that detector.
+
+The Engine enforces thresholds inline to bound loops and bursts within a
+delegation tree. It can only restrict calls. D17 records the deviation.
+Maintainers still need to decide whether to keep inline enforcement or wire
+the library detector into a binary and define its thresholds and custody.
 
 ## Consequences
 
