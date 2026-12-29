@@ -649,7 +649,7 @@ TRACEABILITY = (
         ],
         [
             "      - name: Test commissioned read diagnostics offline",
-            "        run: python -I -B -m unittest discover -s deploy/rehearsal/commission -p 'test_qualify*.py'",
+            "        run: python -I -B -m unittest discover -s deploy/rehearsal/commission -p 'test_*.py'",
         ],
     ],
 )

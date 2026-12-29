@@ -278,7 +278,7 @@ def new_cluster(private):
         checked("kind", "delete", "cluster", "--name", name, "--kubeconfig", kubeconfig, timeout=180)
 
 
-def values(service, envoy, roots, wal_access):
+def values(service, envoy, roots, wal_access, *, drill_timing=False):
     selectors = {
         "namespaceLabels": {"kubernetes.io/metadata.name": NAMESPACE},
         "podLabels": {"tatarusgate.io/commission-caller": "true"},
@@ -292,6 +292,7 @@ def values(service, envoy, roots, wal_access):
         "resource": "https://records.internal/mcp",
         "route": "records-v1",
         "revocationCluster": "local-drill",
+        "revocationDrillTiming": drill_timing,
         "refreshWorkingCertificates": True,
         "walAccess": {"version": 1, "sha256": wal_access},
         "evaluationAdapters": True,
@@ -962,6 +963,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("distribution", type=Path)
     parser.add_argument("--report", type=Path, required=True, help="new path for a sanitized read receipt")
+    parser.add_argument("--check-claim-client", action="store_true",
+                        help="check the refusal and one transaction on the disposable PR fixture")
     args = parser.parse_args()
     if args.report.exists() or args.report.is_symlink():
         raise ValueError("report path already exists")
@@ -982,7 +985,8 @@ def main():
         roots = (fixture / "trust-root-sha256.txt").read_text(encoding="utf-8").strip()
         wal_access = (fixture / "wal-access-sha256.txt").read_text(encoding="utf-8").strip()
         settings = private / "values.json"
-        settings.write_text(json.dumps(values(service, images["envoy"], roots, wal_access)), encoding="utf-8")
+        config = values(service, images["envoy"], roots, wal_access, drill_timing=args.check_claim_client)
+        settings.write_text(json.dumps(config), encoding="utf-8")
         with new_cluster(private) as (name, kubeconfig, calico_lock):
             import_images(name, archive, images)
             context = "kind-" + name
@@ -1018,6 +1022,20 @@ def main():
             receipt = commission(kube, fixture, images, calico_lock)
             receipt.update(source_commit=revision, distribution_sha256=manifest_sha,
                            chart_sha256=digest(chart), service_image=service)
+            if receipt["success"] and args.check_claim_client:
+                # Keep the original read receipt unchanged. This regression is
+                # confined to the disposable fixture and grants no claim credit.
+                import sys
+                sys.path.insert(0, str(HERE))
+                import qualify_claims
+                import qualify_kind
+
+                uids, gateway = observed_identities(kube)
+                client = qualify_kind.cluster_kube(kubeconfig, context)
+                qualify_claims.exercise_claims(client, fixture, uids, minutes=1)
+                qualify_kind.read_samples(client, fixture, uids, 0)
+                verified_pods(snapshot(kube), uids, gateway, images)
+                print("Verified annotation refusal, timed transaction acknowledgement and a fresh read.")
             with args.report.open("x", encoding="utf-8") as out:
                 json.dump(receipt, out, indent=2)
                 out.write("\n")

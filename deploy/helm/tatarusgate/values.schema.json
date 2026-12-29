@@ -42,6 +42,7 @@
     "route": {"type": "string", "minLength": 1},
     "revocationCluster": {"type": "string", "minLength": 1},
     "refreshWorkingCertificates": {"type": "boolean"},
+    "revocationDrillTiming": {"type": "boolean"},
     "identities": {
       "type": "object", "additionalProperties": false,
       "required": ["agent", "gateway", "processor", "envoyClient", "connector", "tokenService", "revocation", "wal"],
