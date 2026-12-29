@@ -575,7 +575,13 @@ impl Config {
     fn signed_inputs(
         &self,
         now: tatarus_core::UnixMillis,
+        embedded_pilot: bool,
     ) -> Result<(TrustRoots, SignedEntryCatalog)> {
+        // Refuse an embedded-only profile before opening keys or recording versions.
+        ensure!(
+            !self.test_environment_evaluation_custody || embedded_pilot,
+            "test-environment evaluation custody requires the embedded approval pilot"
+        );
         let roots = TrustRoots::load(
             &read_policy_file(&self.trust_roots, "trust roots")?,
             &self.trust_roots_sha256,
@@ -634,7 +640,7 @@ impl Config {
     /// The same as [`Config::verify`].
     pub fn check(&self) -> Result<Checked> {
         let now = SystemClock.now();
-        let (roots, catalog) = self.signed_inputs(now)?;
+        let (roots, catalog) = self.signed_inputs(now, false)?;
         self.check_versions(&roots, &catalog)?;
         Replica::new(
             &self.revocation.cluster,
@@ -663,7 +669,7 @@ impl Config {
 
     fn verify_for_start(&self, pilot: Option<&Registry>) -> Result<Verified> {
         let now = SystemClock.now();
-        let (roots, catalog) = self.signed_inputs(now)?;
+        let (roots, catalog) = self.signed_inputs(now, pilot.is_some())?;
         // Reject mismatched inputs before advancing the durable version state.
         if let Some(registry) = pilot {
             ensure!(
@@ -848,11 +854,6 @@ impl Config {
     }
 
     async fn start_inner(self, startup: Startup) -> Result<Running> {
-        ensure!(
-            !self.test_environment_evaluation_custody
-                || matches!(startup, Startup::ApprovalPilot(_)),
-            "test-environment evaluation custody requires the embedded approval pilot"
-        );
         let (checks, registry) = match startup {
             Startup::Daemon(checks) => (checks, None),
             Startup::ApprovalPilot(registry) => (None, Some(registry)),

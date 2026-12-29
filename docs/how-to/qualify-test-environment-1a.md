@@ -94,6 +94,13 @@ kind or loopback runs are rehearsals unless the checker is invoked with
    for the annotation ceremony. It grants no permission to call a tool,
    leaves the platform floor in force and requires evaluation roots.
    Never reuse these credentials, data directories or checkpoints in production.
+
+   Review and sign a separate replica access document for the write pilot.
+   The processor needs `task_grant`, `dispatch_intent` and `dispatch_outcome`.
+   The Token Service needs `mint_record` and `approval_use`. Check the audit
+   grants and the intent feed's writer grants against this document. The
+   read fixture alone does not grant permission to record a task grant.
+
    - RC-1: connector read and annotation succeed; agent and proxy
      positions, with and without a captured credential, produce no backend
      arrival.
