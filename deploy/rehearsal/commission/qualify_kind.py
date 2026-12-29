@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,9 +36,21 @@ def encode(value):
 
 
 def write_json(path, value):
-    path.write_bytes(encode(value) if not isinstance(value, (bytes, bytearray)) else value)
-    if not isinstance(value, (bytes, bytearray)):
+    if isinstance(value, (bytes, bytearray)):
+        path.write_bytes(value)
+    else:
         path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def read_bounded(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"{path.name} is not a regular file")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{path.name} exceeds {limit} bytes")
+    return data
 
 
 def sha256_bytes(data):
@@ -104,7 +117,7 @@ def copy_backend_store(cluster, destination):
     node, remote = found[0]
     destination.parent.mkdir(parents=True, exist_ok=True)
     commission.checked("docker", "cp", f"{node}:{remote}", str(destination), timeout=30)
-    return parse_store(destination.read_bytes())
+    return parse_store(read_bounded(destination, STORE_LIMIT))
 
 
 def save_inventory(kube, proofs, candidate):
@@ -452,12 +465,11 @@ def exercise(kube, cluster, fixture, images, receipt, proofs, deployment, commit
     }
     inventory = save_inventory(kube, proofs, candidate)
     report["cluster"] = inventory
-    body = None
     seed = json.loads((fixture / "records.json").read_text(encoding="utf-8"))
     body = seed[0]["body"]
     body_sha = hashlib.sha256(body.encode()).hexdigest()
     refresh_checker(kube, images["client"])
-    logical_uids, gateway = commission.observed_identities(namespaced(kube))
+    logical_uids, _ = commission.observed_identities(namespaced(kube))
 
     before = copy_backend_store(cluster, proofs / "backend-before.records.v1")
     reads = [smoke(kube, fixture, logical_uids, body_sha) for _ in range(2)]
@@ -574,7 +586,7 @@ def exercise(kube, cluster, fixture, images, receipt, proofs, deployment, commit
     )
     commission.wait_ready(namespaced(kube), [commission.stateful_pod_name("connector")])
     refresh_checker(kube, images["client"])
-    logical_uids, gateway = commission.observed_identities(namespaced(kube))
+    logical_uids, _ = commission.observed_identities(namespaced(kube))
     after_restart = copy_backend_store(cluster, proofs / "backend-after-restart.records.v1")
     report["claims"]["RC-7"] = {
         "connector_restart_returncode": restarted.returncode,
@@ -643,51 +655,46 @@ def main():
         settings["bootstrap"]["notAfter"] = int((time.time() + 4 * 3600) * 1000)
         values_path = private / "values.json"
         values_path.write_text(json.dumps(settings), encoding="utf-8")
-        with commission.new_cluster(private, keep=True) as (name, kubeconfig, calico_lock):
-            try:
-                commission.import_images(name, archive, images)
-                context = "kind-" + name
-                kube = cluster_kube(kubeconfig, context)
-                namespaced_kube = namespaced(kube)
-                commission.checked(*namespaced_kube, "create", "namespace", commission.NAMESPACE)
-                commission.checked(
-                    *namespaced_kube, "create", "-f", "-",
-                    input=json.dumps(commission.checker(images["client"])).encode(),
-                )
-                commission.checked(
-                    os.environ.get("HELM", "helm"),
-                    "install",
-                    commission.RELEASE,
-                    chart,
-                    "--kubeconfig",
-                    kubeconfig,
-                    "--kube-context",
-                    context,
-                    "--namespace",
-                    commission.NAMESPACE,
-                    "-f",
-                    values_path,
-                    "--wait=hookOnly",
-                    "--timeout=2m",
-                )
-                receipt = commission.commission(namespaced_kube, fixture, images, calico_lock)
-                receipt.update(
-                    source_commit=revision,
-                    distribution_sha256=manifest_sha,
-                    chart_sha256=commission.digest(chart),
-                    service_image=service,
-                )
-                write_json(args.output / "commissioned-read.json", receipt)
-                if not receipt["success"]:
-                    raise SystemExit("the commissioned read failed; see the sanitized receipt")
-                report = exercise(
-                    kube, name, fixture, images, receipt, proofs, deployment, revision, args.drill_minutes
-                )
-                write_json(args.output / "run-report.json", report)
-            finally:
-                commission.checked(
-                    "kind", "delete", "cluster", "--name", name, "--kubeconfig", kubeconfig, timeout=180
-                )
+        with commission.new_cluster(private) as (name, kubeconfig, calico_lock):
+            commission.import_images(name, archive, images)
+            context = "kind-" + name
+            kube = cluster_kube(kubeconfig, context)
+            namespaced_kube = namespaced(kube)
+            commission.checked(*namespaced_kube, "create", "namespace", commission.NAMESPACE)
+            commission.checked(
+                *namespaced_kube, "create", "-f", "-",
+                input=json.dumps(commission.checker(images["client"])).encode(),
+            )
+            commission.checked(
+                os.environ.get("HELM", "helm"),
+                "install",
+                commission.RELEASE,
+                chart,
+                "--kubeconfig",
+                kubeconfig,
+                "--kube-context",
+                context,
+                "--namespace",
+                commission.NAMESPACE,
+                "-f",
+                values_path,
+                "--wait=hookOnly",
+                "--timeout=2m",
+            )
+            receipt = commission.commission(namespaced_kube, fixture, images, calico_lock)
+            receipt.update(
+                source_commit=revision,
+                distribution_sha256=manifest_sha,
+                chart_sha256=commission.digest(chart),
+                service_image=service,
+            )
+            write_json(args.output / "commissioned-read.json", receipt)
+            if not receipt["success"]:
+                raise SystemExit("the commissioned read failed; see the sanitized receipt")
+            report = exercise(
+                kube, name, fixture, images, receipt, proofs, deployment, revision, args.drill_minutes
+            )
+            write_json(args.output / "run-report.json", report)
     print("Wrote the sanitized qualification report. No claim was marked shown.")
 
 

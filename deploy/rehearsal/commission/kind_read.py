@@ -237,7 +237,7 @@ def install_calico(kubeconfig, context, private):
 
 
 @contextmanager
-def new_cluster(private, keep=False):
+def new_cluster(private):
     name = "tg-read-" + secrets.token_hex(8)
     if name in output("kind", "get", "clusters").decode().split():
         raise ValueError("generated cluster name is already in use")
@@ -275,8 +275,7 @@ def new_cluster(private, keep=False):
         calico_lock = install_calico(kubeconfig, "kind-" + name, private)
         yield name, kubeconfig, calico_lock
     finally:
-        if not keep:
-            checked("kind", "delete", "cluster", "--name", name, "--kubeconfig", kubeconfig, timeout=180)
+        checked("kind", "delete", "cluster", "--name", name, "--kubeconfig", kubeconfig, timeout=180)
 
 
 def values(service, envoy, roots, wal_access):

@@ -7,9 +7,6 @@ name: Test-environment qualification
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - cursor/sign-release-artifacts-cc83
 
 permissions: {}
 
@@ -157,20 +154,30 @@ jobs:
           )
           python3 -I -B - "$RUNNER_TEMP/candidate-build/candidate/inventory.json" \
             "$second/build/candidate/inventory.json" \
-            "$RUNNER_TEMP/second-build.json" <<'PY'
+            "$RUNNER_TEMP/second-build.json" "$GITHUB_SHA" <<'PY'
           import json, sys
-          first, second, out = sys.argv[1:]
-          a = json.load(open(first, encoding="utf-8"))
-          b = json.load(open(second, encoding="utf-8"))
+          first, second, out, commit = sys.argv[1:]
+          with open(first, encoding="utf-8") as handle:
+              a = json.load(handle)
+          with open(second, encoding="utf-8") as handle:
+              b = json.load(handle)
+          match = (
+              bool(a.get("sha256"))
+              and a.get("commit") == commit
+              and b.get("commit") == commit
+              and a["sha256"] == b["sha256"]
+          )
           report = {
               "administrator": "same GitHub-hosted runner account",
-              "match": a["sha256"] == b["sha256"],
-              "first": a["sha256"],
-              "second": b["sha256"],
+              "commit": commit,
+              "match": match,
+              "first": a.get("sha256"),
+              "second": b.get("sha256"),
           }
-          open(out, "w", encoding="utf-8").write(json.dumps(report, indent=2, sort_keys=True) + "\n")
-          if not report["match"]:
-              raise SystemExit("the second clean build digests differ")
+          with open(out, "w", encoding="utf-8") as handle:
+              handle.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+          if not match:
+              raise SystemExit("the second clean build digests or commit differ")
           PY
           git worktree remove --force "$second/checkout"
       - name: Retain the digest comparison
