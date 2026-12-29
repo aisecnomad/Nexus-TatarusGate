@@ -138,6 +138,10 @@ until the first stable release.
   The audit-reader guide gives the configuration's digest form that the
   command accepts, and the WAL replica guide names the chart's
   `walAccess` values.
+- A unit test of the image scan check read the wall clock against a fixed
+  expiry date and would have failed the required `Verified CI` check for every
+  pull request from 2027-01-17. Its exception now expires relative to the
+  clock the test reads.
 
 ## [Engineering checkpoint] - 2026-12-19
 

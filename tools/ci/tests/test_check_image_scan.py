@@ -299,6 +299,21 @@ class ImageScanTests(unittest.TestCase):
             json.dumps({**self.envoy_report, "CreatedAt": live_created}),
             encoding="utf-8",
         )
+        # The exception expires by the clock that main() reads, like the other live inputs,
+        # so this case does not start to fail on a calendar date.
+        live_exceptions = unified_dir / "live-exceptions.json"
+        live_expiry = (live_now + scan.timedelta(days=30)).isoformat().replace("+00:00", "Z")
+        live_exceptions.write_text(
+            json.dumps(
+                {
+                    **self.exceptions,
+                    "exceptions": [
+                        {**entry, "expires_at": live_expiry} for entry in self.exceptions["exceptions"]
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
         out_fail = unified_dir / "summary-fail.json"
         rc_fail = scan.main(
             [
@@ -337,7 +352,7 @@ class ImageScanTests(unittest.TestCase):
                 "--envoy-manifest-digest",
                 ENVOY_AMD64_DIGEST,
                 "--exceptions",
-                str(self.root / "exceptions.json"),
+                str(live_exceptions),
                 "--output",
                 str(out_pass),
             ]
