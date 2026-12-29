@@ -77,6 +77,74 @@ const FEDERATED: &str = "SELECT tatarus_proof.consume_federated($1::bytea, $2::b
 const FEDERATED_WRITER: &str = "SELECT has_function_privilege(
     current_user, 'tatarus_proof.consume_federated(bytea,bigint)', 'EXECUTE')";
 
+/// Maximum number of cumulative clauses accepted in one atomic grant debit.
+pub const MAX_GRANT_DEBIT_CLAUSES: usize = 64;
+
+const DEBIT_GRANT: &str = "SELECT tatarus_proof.debit_grant(
+    $1::bytea,$2::bytea,$3::integer[],$4::text[]::numeric[],$5::text[]::numeric[],$6::bigint[])";
+const GRANT_WRITER: &str = "SELECT has_function_privilege(current_user,
+    'tatarus_proof.debit_grant(bytea,bytea,integer[],numeric[],numeric[],bigint[])', 'EXECUTE')
+    AND NOT has_table_privilege(current_user, 'tatarus_proof.grant_debit','DELETE,TRUNCATE,TRIGGER')
+    AND NOT has_any_column_privilege(current_user, 'tatarus_proof.grant_debit','SELECT,INSERT,UPDATE,REFERENCES')
+    AND current_setting('transaction_isolation') = 'read committed'";
+
+const ADVANCE_COUNTER: &str = "SELECT tatarus_proof.advance_authenticator_counter(
+    $1::text,$2::bytea,$3::bigint)";
+const COUNTER_WRITER: &str = "SELECT has_function_privilege(current_user,
+    'tatarus_proof.advance_authenticator_counter(text,bytea,bigint)', 'EXECUTE')
+    AND NOT has_table_privilege(current_user, 'tatarus_proof.authenticator_counter','DELETE,TRUNCATE,TRIGGER')
+    AND NOT has_any_column_privilege(current_user, 'tatarus_proof.authenticator_counter','SELECT,INSERT,UPDATE,REFERENCES')
+    AND current_setting('transaction_isolation') = 'read committed'";
+
+/// One cumulative clause debit checked and persisted atomically inside
+/// `tatarus_proof.debit_grant`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GrantDebitItem {
+    /// Zero-based index into the signed grant's clause array.
+    pub clause: u32,
+    /// Amount charged by this operation in minor units.
+    pub amount: u64,
+    /// Signed cumulative ceiling for this clause over `window_ms`.
+    pub max: u64,
+    /// Positive width of the rolling window in milliseconds.
+    pub window_ms: u64,
+}
+
+/// Why an atomic multi-host grant debit was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrantDebitError {
+    /// The operation already debited this grant.
+    Duplicate,
+    /// At least one clause would exceed its signed cumulative ceiling.
+    OverLimit,
+    /// The database writer could not establish a timely, durable decision.
+    Unavailable,
+}
+
+impl From<ReplayError> for GrantDebitError {
+    fn from(error: ReplayError) -> Self {
+        match error {
+            ReplayError::AlreadyUsed => Self::Duplicate,
+            ReplayError::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+/// Why a shared WebAuthn authenticator signature counter update was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuthenticatorCounterError {
+    /// Presented counter did not strictly advance beyond the stored nonzero value.
+    Rollback,
+    /// The database writer could not establish a timely, durable decision.
+    Unavailable,
+}
+
+impl From<ReplayError> for AuthenticatorCounterError {
+    fn from(_: ReplayError) -> Self {
+        Self::Unavailable
+    }
+}
+
 /// The session's server-side `statement_timeout`. It is only a backstop for a
 /// stuck statement (a lock wait, say) and must stay well above the client
 /// deadline, so the client always abandons first. It does not bound the
@@ -128,6 +196,8 @@ pub struct PostgresReplay {
     statement: Statement,
     federated: Option<Statement>,
     cumulative: Option<Statement>,
+    grant_debit: Option<Statement>,
+    authenticator_counter: Option<Statement>,
     source: Arc<IdentitySource>,
     identity: Arc<WorkloadIdentity>,
     peer: PeerIdentity,
@@ -266,6 +336,8 @@ impl PostgresReplay {
                 statement,
                 federated: None,
                 cumulative: None,
+                grant_debit: None,
+                authenticator_counter: None,
                 source,
                 identity,
                 peer,
@@ -373,6 +445,34 @@ impl PostgresReplay {
         Ok(self)
     }
 
+    /// Check the migration and least-privilege grant for multi-host task-grant
+    /// cumulative debits before serving traffic.
+    ///
+    /// # Errors
+    /// Refuses unavailable storage, unsupported isolation, or incorrect grants.
+    pub async fn with_grant_counter(mut self) -> Result<Self, ReplayError> {
+        let statement = self.prepare_writer(GRANT_WRITER, DEBIT_GRANT).await?;
+        if !matches!(statement.columns(), [column] if column.type_() == &Type::TEXT) {
+            return Err(ReplayError::Unavailable);
+        }
+        self.grant_debit = Some(statement);
+        Ok(self)
+    }
+
+    /// Check the migration and least-privilege grant for shared WebAuthn
+    /// authenticator signature counters before serving approvals.
+    ///
+    /// # Errors
+    /// Refuses unavailable storage, unsupported isolation, or incorrect grants.
+    pub async fn with_authenticator_counter(mut self) -> Result<Self, ReplayError> {
+        let statement = self.prepare_writer(COUNTER_WRITER, ADVANCE_COUNTER).await?;
+        if !matches!(statement.columns(), [column] if column.type_() == &Type::TEXT) {
+            return Err(ReplayError::Unavailable);
+        }
+        self.authenticator_counter = Some(statement);
+        Ok(self)
+    }
+
     async fn prepare_writer(
         &mut self,
         privileges: &str,
@@ -463,6 +563,64 @@ impl PostgresReplay {
         .and_then(replay_result)
     }
 
+    /// Atomically check and persist every cumulative clause debit for a signed
+    /// task grant under synchronous replication (`remote_apply`).
+    ///
+    /// # Errors
+    /// Distinguishes duplicate operations and exceeded ceilings from
+    /// unavailable/uncertain database commits.
+    pub async fn debit_grant(
+        &self,
+        grant: Sha256Digest,
+        operation_key: Sha256Digest,
+        charges: &[GrantDebitItem],
+        deadline: UnixMillis,
+    ) -> Result<(), GrantDebitError> {
+        let statement = self.grant_debit.as_ref().ok_or(ReplayError::Unavailable)?;
+        let (clauses, amounts, caps, windows) = encode_grant_debits(charges)?;
+        let decision: String = self
+            .reserve(
+                statement,
+                &[
+                    &grant.as_bytes().as_slice(),
+                    &operation_key.as_bytes().as_slice(),
+                    &clauses,
+                    &amounts,
+                    &caps,
+                    &windows,
+                ],
+                deadline,
+            )
+            .await?;
+        parse_grant_debit_decision(&decision)
+    }
+
+    /// Atomically verify and advance a WebAuthn authenticator signature counter
+    /// across replicas under synchronous replication (`remote_apply`).
+    ///
+    /// # Errors
+    /// Returns [`AuthenticatorCounterError::Rollback`] when a nonzero counter
+    /// fails to advance strictly, or [`AuthenticatorCounterError::Unavailable`]
+    /// on missing configuration, invalid inputs, timeout, or uncertain commit.
+    pub async fn advance_authenticator_counter(
+        &self,
+        rp_id: &str,
+        credential_id: &[u8],
+        next_count: u32,
+        deadline: UnixMillis,
+    ) -> Result<(), AuthenticatorCounterError> {
+        let statement = self
+            .authenticator_counter
+            .as_ref()
+            .ok_or(ReplayError::Unavailable)?;
+        validate_authenticator_counter_args(rp_id, credential_id)?;
+        let count = i64::from(next_count);
+        let decision: String = self
+            .reserve(statement, &[&rp_id, &credential_id, &count], deadline)
+            .await?;
+        parse_authenticator_decision(&decision)
+    }
+
     async fn reserve<T: FromSqlOwned>(
         &self,
         statement: &Statement,
@@ -495,6 +653,65 @@ impl PostgresReplay {
         timeout(POSTGRES, admission)
             .await
             .map_err(|_| ReplayError::Unavailable)?
+    }
+}
+
+type EncodedGrantDebits = (Vec<i32>, Vec<String>, Vec<String>, Vec<i64>);
+
+fn encode_grant_debits(charges: &[GrantDebitItem]) -> Result<EncodedGrantDebits, GrantDebitError> {
+    if charges.is_empty() || charges.len() > MAX_GRANT_DEBIT_CLAUSES {
+        return Err(GrantDebitError::Unavailable);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut clauses = Vec::with_capacity(charges.len());
+    let mut amounts = Vec::with_capacity(charges.len());
+    let mut caps = Vec::with_capacity(charges.len());
+    let mut windows = Vec::with_capacity(charges.len());
+    for item in charges {
+        if !seen.insert(item.clause) {
+            return Err(GrantDebitError::Unavailable);
+        }
+        let clause = i32::try_from(item.clause).map_err(|_| GrantDebitError::Unavailable)?;
+        let window = i64::try_from(item.window_ms).map_err(|_| GrantDebitError::Unavailable)?;
+        if window <= 0 {
+            return Err(GrantDebitError::Unavailable);
+        }
+        clauses.push(clause);
+        amounts.push(item.amount.to_string());
+        caps.push(item.max.to_string());
+        windows.push(window);
+    }
+    Ok((clauses, amounts, caps, windows))
+}
+
+fn parse_grant_debit_decision(decision: &str) -> Result<(), GrantDebitError> {
+    match decision {
+        "debited" => Ok(()),
+        "duplicate" => Err(GrantDebitError::Duplicate),
+        "over_limit" => Err(GrantDebitError::OverLimit),
+        _ => Err(GrantDebitError::Unavailable),
+    }
+}
+
+fn validate_authenticator_counter_args(
+    rp_id: &str,
+    credential_id: &[u8],
+) -> Result<(), AuthenticatorCounterError> {
+    if rp_id.is_empty()
+        || rp_id.len() > 253
+        || credential_id.is_empty()
+        || credential_id.len() > 1024
+    {
+        return Err(AuthenticatorCounterError::Unavailable);
+    }
+    Ok(())
+}
+
+fn parse_authenticator_decision(decision: &str) -> Result<(), AuthenticatorCounterError> {
+    match decision {
+        "advanced" => Ok(()),
+        "rollback" => Err(AuthenticatorCounterError::Rollback),
+        _ => Err(AuthenticatorCounterError::Unavailable),
     }
 }
 
@@ -693,5 +910,107 @@ mod tests {
     #[tokio::test]
     async fn commit_after_cancelled_replication_wait_is_unavailable() {
         assert_eq!(admit(true).await, Err(ReplayError::Unavailable));
+    }
+
+    #[test]
+    fn grant_debit_encoding_rejects_empty_duplicate_overflow_and_zero_window() {
+        assert_eq!(encode_grant_debits(&[]), Err(GrantDebitError::Unavailable));
+        let valid = GrantDebitItem {
+            clause: 0,
+            amount: 500,
+            max: 1_000,
+            window_ms: 60_000,
+        };
+        assert_eq!(
+            encode_grant_debits(&[valid, valid]),
+            Err(GrantDebitError::Unavailable)
+        );
+        assert_eq!(
+            encode_grant_debits(&[GrantDebitItem {
+                window_ms: 0,
+                ..valid
+            }]),
+            Err(GrantDebitError::Unavailable)
+        );
+        assert_eq!(
+            encode_grant_debits(&[GrantDebitItem {
+                clause: u32::MAX,
+                ..valid
+            }]),
+            Err(GrantDebitError::Unavailable)
+        );
+        let too_many: Vec<GrantDebitItem> = (0..=u32::try_from(MAX_GRANT_DEBIT_CLAUSES).unwrap())
+            .map(|clause| GrantDebitItem { clause, ..valid })
+            .collect();
+        assert_eq!(
+            encode_grant_debits(&too_many),
+            Err(GrantDebitError::Unavailable)
+        );
+
+        let (clauses, amounts, caps, windows) = encode_grant_debits(&[
+            valid,
+            GrantDebitItem {
+                clause: 2,
+                amount: u64::MAX,
+                max: u64::MAX,
+                window_ms: 86_400_000,
+            },
+        ])
+        .unwrap();
+        assert_eq!(clauses, vec![0, 2]);
+        assert_eq!(amounts, vec!["500", "18446744073709551615"]);
+        assert_eq!(caps, vec!["1000", "18446744073709551615"]);
+        assert_eq!(windows, vec![60_000, 86_400_000]);
+    }
+
+    #[test]
+    fn grant_and_authenticator_decisions_and_writer_checks_fail_closed() {
+        assert_eq!(parse_grant_debit_decision("debited"), Ok(()));
+        assert_eq!(
+            parse_grant_debit_decision("duplicate"),
+            Err(GrantDebitError::Duplicate)
+        );
+        assert_eq!(
+            parse_grant_debit_decision("over_limit"),
+            Err(GrantDebitError::OverLimit)
+        );
+        assert_eq!(
+            parse_grant_debit_decision("unexpected"),
+            Err(GrantDebitError::Unavailable)
+        );
+
+        assert_eq!(parse_authenticator_decision("advanced"), Ok(()));
+        assert_eq!(
+            parse_authenticator_decision("rollback"),
+            Err(AuthenticatorCounterError::Rollback)
+        );
+        assert_eq!(
+            parse_authenticator_decision(""),
+            Err(AuthenticatorCounterError::Unavailable)
+        );
+
+        assert_eq!(
+            validate_authenticator_counter_args("", b"cred"),
+            Err(AuthenticatorCounterError::Unavailable)
+        );
+        assert_eq!(
+            validate_authenticator_counter_args("approvals.example", &[]),
+            Err(AuthenticatorCounterError::Unavailable)
+        );
+        assert_eq!(
+            validate_authenticator_counter_args("approvals.example", &[0u8; 1025]),
+            Err(AuthenticatorCounterError::Unavailable)
+        );
+        assert_eq!(
+            validate_authenticator_counter_args("approvals.example", b"cred-1"),
+            Ok(())
+        );
+
+        assert!(GRANT_WRITER.contains("tatarus_proof.debit_grant"));
+        assert!(GRANT_WRITER.contains("NOT has_table_privilege"));
+        assert!(GRANT_WRITER.contains("read committed"));
+        assert!(COUNTER_WRITER.contains("tatarus_proof.advance_authenticator_counter"));
+        assert!(COUNTER_WRITER.contains("NOT has_table_privilege"));
+        assert!(COUNTER_WRITER.contains("read committed"));
     }
 }

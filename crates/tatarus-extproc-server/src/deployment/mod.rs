@@ -59,6 +59,7 @@
 
 mod authority;
 mod exchange;
+mod grant_counter;
 mod inventory;
 mod limiter;
 mod ports;
@@ -102,11 +103,12 @@ use tokio::runtime::Handle;
 use crate::gateway::{CallParts, Gateway, RouteSettings};
 use crate::peer::PresentedPeer;
 pub use exchange::{CallExchange, ExchangeSource, ServicePort, TokenServiceExchange};
+pub use grant_counter::{PostgresGrantCounter, PostgresGrantCounterConfig};
 pub use inventory::{InventoryUnavailable, MtlsInventory, ToolInventory};
 use limiter::DiscoveryLimiter;
 pub use limiter::{Limited, RouteLimiter};
 pub use ports::RoutePorts;
-pub use relationship::{RelationshipGate, RelationshipRouteRule};
+pub use relationship::{RelationshipGate, RelationshipRecordCheck, RelationshipRouteRule};
 pub use release::{GatewayReleaseAuthority, ReleaseFault, ReleaseGrant};
 pub use response::RouteResponse;
 pub use security::{SecurityAdapterError, SecurityAdapters, attach_gates};

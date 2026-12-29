@@ -2774,6 +2774,7 @@ dependencies = [
  "tatarus-pap",
  "tatarus-pep",
  "tatarus-policy",
+ "tatarus-postgres-replay",
  "tatarus-receipt-spool",
  "tatarus-registry",
  "tatarus-relationship",

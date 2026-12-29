@@ -42,25 +42,46 @@ pub(crate) struct Args {
     #[arg(long)]
     config: PathBuf,
     /// New private directory for report.json and checkpoint.json; never overwritten.
+    /// In `--auto-chain` mode, an existing private parent directory under which a
+    /// fresh timestamped scan directory is created.
     #[arg(long)]
     output: PathBuf,
     /// Explicit supervised first scan. Refused if a witness already exists.
-    #[arg(long, conflicts_with_all = ["previous_checkpoint", "expected_checkpoint"])]
+    #[arg(
+        long,
+        conflicts_with_all = ["previous_checkpoint", "expected_checkpoint", "auto_chain"]
+    )]
     initialize: bool,
     /// Previous signed checkpoint, retained outside the witness directory.
     #[arg(
         long,
-        required_unless_present = "initialize",
-        requires = "expected_checkpoint"
+        required_unless_present_any = ["initialize", "auto_chain"],
+        requires = "expected_checkpoint",
+        conflicts_with = "auto_chain"
     )]
     previous_checkpoint: Option<PathBuf>,
     /// Latest SHA-256 payload pin retained independently; never derived from the envelope.
     #[arg(
         long,
-        required_unless_present = "initialize",
-        requires = "previous_checkpoint"
+        required_unless_present_any = ["initialize", "auto_chain"],
+        requires = "previous_checkpoint",
+        conflicts_with = "auto_chain"
     )]
     expected_checkpoint: Option<String>,
+    /// Scheduled mode: read the previous signed checkpoint and independent SHA-256
+    /// pin from `--checkpoint-store` (outside `witness_dir`) and atomically advance
+    /// both stores after verifying all WAL replicas. Never auto-initializes.
+    #[arg(
+        long,
+        requires = "checkpoint_store",
+        conflicts_with_all = ["initialize", "previous_checkpoint", "expected_checkpoint"]
+    )]
+    auto_chain: bool,
+    /// Private 0700 directory outside `witness_dir` holding `latest.json` and
+    /// `latest.sha256` for scheduled reconciliation runs (or seeded during
+    /// `--initialize`).
+    #[arg(long)]
+    checkpoint_store: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -219,6 +240,99 @@ impl WitnessStore {
     }
 }
 
+/// Independent retained checkpoint store used by `--auto-chain` (and seeded by
+/// `--initialize --checkpoint-store`). Must reside in a separate `0700`
+/// directory outside `witness_dir` so neither store can silently rewrite the
+/// other's history pin.
+struct CheckpointStore {
+    dir: PathBuf,
+    _lock: File,
+    previous: Option<(PathBuf, Sha256Digest)>,
+}
+
+impl CheckpointStore {
+    fn open(dir: &Path, witness_canonical: &Path, initialize: bool) -> Result<Self> {
+        ensure!(
+            dir.is_absolute(),
+            "checkpoint store must be an absolute path"
+        );
+        private_directory(dir)?;
+        let canonical = dir.canonicalize()?;
+        ensure!(
+            !canonical.starts_with(witness_canonical) && !witness_canonical.starts_with(&canonical),
+            "checkpoint store must be separate from the independent witness directory"
+        );
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(i32::try_from(
+                rustix::fs::OFlags::NOFOLLOW.bits() | rustix::fs::OFlags::NONBLOCK.bits(),
+            )?)
+            .open(dir.join("store.lock"))?;
+        let meta = lock.metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.uid() == rustix::process::geteuid().as_raw()
+                && meta.mode() & 0o077 == 0
+                && meta.nlink() == 1,
+            "unsafe checkpoint store lock"
+        );
+        lock.try_lock()
+            .context("another scan holds the checkpoint store")?;
+        let latest_json = dir.join("latest.json");
+        let latest_pin = dir.join("latest.sha256");
+        let has_json = match fs::symlink_metadata(&latest_json) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        let has_pin = match fs::symlink_metadata(&latest_pin) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        let previous = if initialize {
+            ensure!(
+                !has_json && !has_pin,
+                "checkpoint store already contains retained checkpoints"
+            );
+            None
+        } else {
+            ensure!(
+                has_json && has_pin,
+                "checkpoint store is missing latest.json or latest.sha256; run supervised --initialize first"
+            );
+            let raw_pin = read(&latest_pin, 128)?;
+            let text = std::str::from_utf8(&raw_pin)
+                .context("checkpoint pin is not UTF-8")?
+                .trim();
+            let pin = Sha256Digest::from_hex(text)
+                .context("checkpoint pin is not a valid lowercase SHA-256 hex digest")?;
+            Some((latest_json, pin))
+        };
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            _lock: lock,
+            previous,
+        })
+    }
+
+    fn update(&self, checkpoint_bytes: &[u8], pin: Sha256Digest) -> Result<()> {
+        let pending_json = self.dir.join("latest.json.pending");
+        let pending_pin = self.dir.join("latest.sha256.pending");
+        let pin_bytes = format!("{}\n", pin.to_hex());
+        crate::write_new(&pending_json, checkpoint_bytes)?;
+        crate::write_new(&pending_pin, pin_bytes.as_bytes())?;
+        fs::rename(&pending_json, self.dir.join("latest.json"))?;
+        fs::rename(&pending_pin, self.dir.join("latest.sha256"))?;
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+}
+
 /// This evaluation-custody manager has only the dedicated checkpoint key.
 struct CheckpointKey {
     key: SigningKey,
@@ -296,28 +410,64 @@ fn receipt_ledger(
 pub(crate) async fn run(args: Args) -> Result<()> {
     let config: Config = json(&args.config, CONFIG_LIMIT)?;
     ensure!(args.output.is_absolute(), "output must be an absolute path");
-    let output_parent = args
-        .output
-        .parent()
-        .context("output needs a parent")?
-        .canonicalize()?;
     let witness_path = config.witness_dir.canonicalize()?;
-    ensure!(
-        !output_parent.starts_with(&witness_path),
-        "scan artifacts must be outside the independent witness directory"
-    );
+    let checkpoint_store = args
+        .checkpoint_store
+        .as_deref()
+        .map(|dir| CheckpointStore::open(dir, &witness_path, args.initialize))
+        .transpose()?;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let now = clock.now();
+    let run_output = if args.auto_chain {
+        private_directory(&args.output)?;
+        let out_canonical = args.output.canonicalize()?;
+        ensure!(
+            !out_canonical.starts_with(&witness_path),
+            "scan artifacts must be outside the independent witness directory"
+        );
+        if let Some(store) = &checkpoint_store {
+            let store_canonical = store.dir.canonicalize()?;
+            ensure!(
+                !out_canonical.starts_with(&store_canonical)
+                    && !store_canonical.starts_with(&out_canonical),
+                "scan artifacts must be outside the checkpoint store directory"
+            );
+        }
+        let suffix = tatarus_crypto::random::random_array::<4>()
+            .map(|b| format!("{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3]))
+            .context("unable to sample scan directory nonce")?;
+        args.output.join(format!("scan-{}-{suffix}", now.0))
+    } else {
+        let output_parent = args
+            .output
+            .parent()
+            .context("output needs a parent")?
+            .canonicalize()?;
+        ensure!(
+            !output_parent.starts_with(&witness_path),
+            "scan artifacts must be outside the independent witness directory"
+        );
+        args.output.clone()
+    };
     ensure!(
         (1..=10_000).contains(&config.max_copies) && (1..=120_000).contains(&config.deadline_ms),
         "invalid scan budget or deadline"
     );
-    let expected = args
-        .expected_checkpoint
-        .as_deref()
-        .map(Sha256Digest::from_hex)
-        .transpose()?;
+    let (previous_checkpoint_path, expected) = if args.auto_chain {
+        let (path, pin) = checkpoint_store
+            .as_ref()
+            .and_then(|s| s.previous.as_ref())
+            .context("checkpoint store has no retained prior checkpoint")?;
+        (Some(path.clone()), Some(*pin))
+    } else {
+        let pin = args
+            .expected_checkpoint
+            .as_deref()
+            .map(Sha256Digest::from_hex)
+            .transpose()?;
+        (args.previous_checkpoint.clone(), pin)
+    };
     let mut witness = WitnessStore::open(&config.witness_dir, expected, args.initialize)?;
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let now = clock.now();
     ensure!(
         witness.previous.as_ref().is_none_or(|p| now >= p.at),
         "scan clock moved backwards"
@@ -387,7 +537,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         &roots,
         now,
     )?;
-    let prior = match (&args.previous_checkpoint, expected) {
+    let prior = match (&previous_checkpoint_path, expected) {
         (Some(path), Some(pin)) => Some(ReplicaCheckpoint::verify(
             &json::<Envelope>(path, 128 * 1024)?,
             pin,
@@ -447,22 +597,24 @@ pub(crate) async fn run(args: Args) -> Result<()> {
     );
     // Artifacts become durable before any independent pin advances. An interrupted
     // generation stays available for investigation and is never silently replaced.
-    fs::DirBuilder::new().mode(0o700).create(&args.output)?;
-    private_directory(&args.output)?;
-    crate::write_new(&args.output.join("report.json"), &encoded)?;
-    if let Some(checkpoint) = checkpoint {
-        crate::write_new(
-            &args.output.join("checkpoint.json"),
-            &canonical_bytes_of(&checkpoint)?,
-        )?;
+    fs::DirBuilder::new().mode(0o700).create(&run_output)?;
+    private_directory(&run_output)?;
+    crate::write_new(&run_output.join("report.json"), &encoded)?;
+    let checkpoint_bytes = checkpoint.as_ref().map(canonical_bytes_of).transpose()?;
+    if let Some(bytes) = checkpoint_bytes.as_deref() {
+        crate::write_new(&run_output.join("checkpoint.json"), bytes)?;
     }
-    File::open(&args.output)?.sync_all()?;
-    File::open(args.output.parent().context("output needs a parent")?)?.sync_all()?;
-    if let Some(checkpoint) = next_pin {
+    File::open(&run_output)?.sync_all()?;
+    File::open(run_output.parent().context("output needs a parent")?)?.sync_all()?;
+    if let Some(pin) = next_pin {
         witness.advance(Witness {
-            checkpoint,
+            checkpoint: pin,
             at: now,
         })?;
+        if let (Some(store), Some(bytes)) = (checkpoint_store.as_ref(), checkpoint_bytes.as_deref())
+        {
+            store.update(bytes, pin)?;
+        }
     }
     ensure!(
         clean,
@@ -528,6 +680,92 @@ mod tests {
             ]))
             .is_ok()
         );
+        assert!(crate::Args::try_parse_from(base.into_iter().chain(["--auto-chain"])).is_err());
+        assert!(
+            crate::Args::try_parse_from(base.into_iter().chain([
+                "--auto-chain",
+                "--checkpoint-store",
+                "/store"
+            ]))
+            .is_ok()
+        );
+        assert!(
+            crate::Args::try_parse_from(base.into_iter().chain([
+                "--initialize",
+                "--checkpoint-store",
+                "/store"
+            ]))
+            .is_ok()
+        );
+        assert!(
+            crate::Args::try_parse_from(base.into_iter().chain([
+                "--auto-chain",
+                "--initialize",
+                "--checkpoint-store",
+                "/store"
+            ]))
+            .is_err()
+        );
+        assert!(
+            crate::Args::try_parse_from(base.into_iter().chain([
+                "--auto-chain",
+                "--checkpoint-store",
+                "/store",
+                "--previous-checkpoint",
+                "/previous",
+                "--expected-checkpoint",
+                "pin"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn checkpoint_store_enforces_isolation_never_auto_initializes_and_chains_atomically() {
+        let witness_dir = private_tempdir();
+        let store_dir = private_tempdir();
+        let witness_canon = witness_dir.path().canonicalize().unwrap();
+
+        // Store inside witness_dir is refused.
+        let nested = witness_dir.path().join("store");
+        fs::DirBuilder::new().mode(0o700).create(&nested).unwrap();
+        assert!(CheckpointStore::open(&nested, &witness_canon, true).is_err());
+
+        // Auto-chain without prior initialization is refused (never auto-initializes).
+        assert!(CheckpointStore::open(store_dir.path(), &witness_canon, false).is_err());
+
+        // Initialize seeds an empty store and atomically persists latest.json + latest.sha256.
+        let pin1 = sha256(b"checkpoint-payload-1");
+        {
+            let store = CheckpointStore::open(store_dir.path(), &witness_canon, true).unwrap();
+            assert!(store.previous.is_none());
+            store.update(br#"{"payload":"v1"}"#, pin1).unwrap();
+        }
+
+        // Re-initializing a populated store is refused.
+        assert!(CheckpointStore::open(store_dir.path(), &witness_canon, true).is_err());
+
+        // Auto-chain reads exact pin and advances atomically.
+        let pin2 = sha256(b"checkpoint-payload-2");
+        {
+            let store = CheckpointStore::open(store_dir.path(), &witness_canon, false).unwrap();
+            let (path, read_pin) = store.previous.as_ref().unwrap();
+            assert_eq!(path, &store_dir.path().join("latest.json"));
+            assert_eq!(*read_pin, pin1);
+            store.update(br#"{"payload":"v2"}"#, pin2).unwrap();
+        }
+        {
+            let store = CheckpointStore::open(store_dir.path(), &witness_canon, false).unwrap();
+            assert_eq!(store.previous.as_ref().unwrap().1, pin2);
+        }
+
+        // Corrupt pin file is refused.
+        fs::write(store_dir.path().join("latest.sha256"), b"not-a-digest\n").unwrap();
+        assert!(CheckpointStore::open(store_dir.path(), &witness_canon, false).is_err());
+
+        // Group-readable store directory is refused.
+        fs::set_permissions(store_dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(CheckpointStore::open(store_dir.path(), &witness_canon, false).is_err());
     }
 
     #[test]
@@ -756,6 +994,8 @@ mod tests {
             initialize: true,
             previous_checkpoint: None,
             expected_checkpoint: None,
+            auto_chain: false,
+            checkpoint_store: None,
         })
         .await
         .unwrap();
@@ -769,6 +1009,8 @@ mod tests {
             initialize: false,
             previous_checkpoint: Some(first.join("checkpoint.json")),
             expected_checkpoint: Some(saved.checkpoint.to_hex()),
+            auto_chain: false,
+            checkpoint_store: None,
         };
         let mut altered: Envelope = json(&first.join("checkpoint.json"), 128 * 1024).unwrap();
         altered.payload.push(0);

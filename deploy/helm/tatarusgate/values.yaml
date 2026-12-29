@@ -73,3 +73,55 @@ walAccess:
 # When empty, evaluationAdapters must be explicitly set to true for isolated evaluation.
 securityAdaptersConfig: ""
 evaluationAdapters: false
+# Optional durable task-grant cumulative counter for the processor.
+# mode: "" (unset), "dir" (single-host GrantJournal), or "postgres" (multi-host PostgresGrantCounter).
+grantCounter:
+  mode: ""
+  postgresConfig: ""
+# Opt-in external WebAuthn approval verifier workload for deployed reversible writes.
+approvalVerifier:
+  enabled: false
+  image: ""
+  spiffeId: ""
+  identitySecret: ""
+  configMap: ""
+  port: 8443
+  deskPeer: tokend
+  ingress:
+    namespaceLabels: {}
+    podLabels: {}
+# Opt-in scheduled WAL + receipt reconciliation CronJob running tatarusctl reconcile-wal --auto-chain.
+reconciler:
+  enabled: false
+  schedule: "*/15 * * * *"
+  spiffeId: ""
+  identitySecret: ""
+  configMap: ""
+  checkpointKeySecret: ""
+  witnessClaim: ""
+  checkpointStoreClaim: ""
+  outputClaim: ""
+  receiptStreamClaim: ""
+# Opt-in NetworkPolicy egress selectors for external cluster dependencies (zero ipBlock).
+externalDependencies:
+  openfga:
+    namespaceLabels: {}
+    podLabels: {}
+    port: 8080
+  postgres:
+    namespaceLabels: {}
+    podLabels: {}
+    port: 5432
+    allowProcessor: false
+  vault:
+    namespaceLabels: {}
+    podLabels: {}
+    port: 8200
+  approvalIdp:
+    namespaceLabels: {}
+    podLabels: {}
+    port: 8443
+  approvalNotifier:
+    namespaceLabels: {}
+    podLabels: {}
+    port: 8443

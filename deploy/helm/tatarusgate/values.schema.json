@@ -139,6 +139,96 @@
     },
     "client": {"$ref": "#/definitions/callerSelectors"},
     "tokenEntry": {"$ref": "#/definitions/callerSelectors"},
-    "inputRevision": {"type": "string"}
+    "inputRevision": {"type": "string"},
+    "grantCounter": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {"enum": ["", "dir", "postgres"]},
+        "postgresConfig": {"type": "string", "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]*$"}
+      }
+    },
+    "approvalVerifier": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "image": {"type": "string", "pattern": "^$|^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$"},
+        "spiffeId": {"type": "string", "pattern": "^$|^spiffe://[a-z0-9.-]+/.+$"},
+        "identitySecret": {"$ref": "#/definitions/name"},
+        "configMap": {"$ref": "#/definitions/name"},
+        "port": {"type": "integer", "minimum": 1024, "maximum": 65535},
+        "deskPeer": {"enum": ["tokend", "processor"]},
+        "ingress": {"$ref": "#/definitions/callerSelectors"}
+      }
+    },
+    "reconciler": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "schedule": {"type": "string", "minLength": 1},
+        "spiffeId": {"type": "string", "pattern": "^$|^spiffe://[a-z0-9.-]+/.+$"},
+        "identitySecret": {"$ref": "#/definitions/name"},
+        "configMap": {"$ref": "#/definitions/name"},
+        "checkpointKeySecret": {"$ref": "#/definitions/name"},
+        "witnessClaim": {"$ref": "#/definitions/name"},
+        "checkpointStoreClaim": {"$ref": "#/definitions/name"},
+        "outputClaim": {"$ref": "#/definitions/name"},
+        "receiptStreamClaim": {"$ref": "#/definitions/name"}
+      }
+    },
+    "externalDependencies": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "openfga": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespaceLabels": {"$ref": "#/definitions/labels"},
+            "podLabels": {"$ref": "#/definitions/labels"},
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+          }
+        },
+        "postgres": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespaceLabels": {"$ref": "#/definitions/labels"},
+            "podLabels": {"$ref": "#/definitions/labels"},
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+            "allowProcessor": {"type": "boolean"}
+          }
+        },
+        "vault": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespaceLabels": {"$ref": "#/definitions/labels"},
+            "podLabels": {"$ref": "#/definitions/labels"},
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+          }
+        },
+        "approvalIdp": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespaceLabels": {"$ref": "#/definitions/labels"},
+            "podLabels": {"$ref": "#/definitions/labels"},
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+          }
+        },
+        "approvalNotifier": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespaceLabels": {"$ref": "#/definitions/labels"},
+            "podLabels": {"$ref": "#/definitions/labels"},
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+          }
+        }
+      }
+    }
   }
 }

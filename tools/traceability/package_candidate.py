@@ -23,6 +23,7 @@ from tempfile import TemporaryDirectory
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import build_candidate as builder  # noqa: E402
+import cyclonedx_validate  # noqa: E402
 
 candidate = builder.candidate
 distribution = builder.sbom.distribution
@@ -348,17 +349,32 @@ def base_packages(args: argparse.Namespace, base: str) -> bytes:
 
 def image_sbom(binary_bom: Path, name: str, digest: str, base: str, packages: bytes) -> dict:
     inventory = distribution.load_object(binary_bom)
-    components = [inventory["metadata"]["component"], *inventory["components"]]
+    app_comp = dict(inventory["metadata"]["component"])
+    app_ref = app_comp.get("bom-ref") or f"app:{app_comp['name']}@{app_comp.get('version', '0.1.0')}"
+    app_comp["bom-ref"] = app_ref
+    components = [app_comp]
+    dep_refs = [app_ref]
+    for comp in inventory["components"]:
+        copy_comp = dict(comp)
+        if "bom-ref" not in copy_comp:
+            copy_comp["bom-ref"] = copy_comp.get("purl") or f"lib:{copy_comp['name']}@{copy_comp.get('version', '0')}"
+        components.append(copy_comp)
     for line in packages.decode("utf-8").splitlines():
         package, version, arch = line.split("\t")
-        components.append({"type": "library", "name": package, "version": version,
+        purl = "pkg:deb/debian/" + quote(package, safe="") + "@" + quote(version, safe="") + "?arch=" + arch
+        components.append({"bom-ref": purl, "type": "library", "name": package, "version": version,
                            "properties": [{"name": "tatarusgate:debian-architecture", "value": arch}],
-                           "purl": "pkg:deb/debian/" + quote(package, safe="") + "@" + quote(version, safe="") + "?arch=" + arch})
+                           "purl": purl})
+        dep_refs.append(purl)
+    manifest_hex = digest.removeprefix("sha256:")
+    container_ref = f"container:{name}@{manifest_hex[:12]}"
     return {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
-            "metadata": {"component": {"type": "container", "name": name,
-                          "hashes": [{"alg": "SHA-256", "content": digest.removeprefix("sha256:")}],
+            "metadata": {"component": {"bom-ref": container_ref, "type": "container", "name": name,
+                          "version": app_comp.get("version", "0.1.0"),
+                          "hashes": [{"alg": "SHA-256", "content": manifest_hex}],
                           "properties": [{"name": "tatarusgate:base-image", "value": base}]}},
-            "components": components}
+            "components": components,
+            "dependencies": [{"ref": container_ref, "dependsOn": dep_refs}]}
 
 
 def package(args: argparse.Namespace) -> dict:
@@ -729,13 +745,12 @@ def verify(root: Path) -> dict:
         verify_oci(root / "images" / (name + ".oci.tar"), expected, name, record["commit"], image_payload)
         verify_docker(root / "images" / (name + ".docker.tar.gz"), expected, name, record["commit"], epoch)
         bom = distribution.load_object(root / "images" / (name + ".cdx.json"))
-        metadata = bom.get("metadata")
-        component = metadata.get("component") if isinstance(metadata, dict) else None
-        if not isinstance(component, dict):
-            raise ValueError("invalid image SBOM metadata")
-        if (component.get("type") != "container" or component.get("name") != name
-                or component.get("hashes") != [{"alg": "SHA-256", "content": expected["manifest_digest"][7:]}]):
-            raise ValueError("image SBOM subject differs")
+        cyclonedx_validate.validate_bom(
+            bom,
+            mode="container",
+            expected_name=name,
+            expected_sha256=expected["manifest_digest"][7:],
+        )
     with (root / archive_name).open("rb") as stream:
         check_tar(stream, payload, epoch)
     check_deb(root / deb_name, payload, version, epoch)

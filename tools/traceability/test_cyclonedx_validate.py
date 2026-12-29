@@ -1,0 +1,229 @@
+"""Unit and adversarial tests for tools/traceability/cyclonedx_validate.py."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import cyclonedx_validate as validator  # noqa: E402
+
+DIGEST_A = "a" * 64
+DIGEST_B = "b" * 64
+DIGEST_C = "c" * 64
+
+
+def sample_service_bom() -> dict:
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "metadata": {
+            "component": {
+                "bom-ref": "app:tatarusctl@0.1.0",
+                "type": "application",
+                "name": "tatarusctl",
+                "version": "0.1.0",
+                "hashes": [{"alg": "SHA-256", "content": DIGEST_A}],
+            }
+        },
+        "components": [
+            {
+                "bom-ref": "pkg:cargo/serde@1.0.230",
+                "type": "library",
+                "name": "serde",
+                "version": "1.0.230",
+                "purl": "pkg:cargo/serde@1.0.230",
+                "hashes": [{"alg": "SHA-256", "content": DIGEST_B}],
+                "licenses": [{"expression": "MIT OR Apache-2.0"}],
+            },
+            {
+                "bom-ref": "workspace:tatarus-core@0.1.0",
+                "type": "library",
+                "name": "tatarus-core",
+                "version": "0.1.0",
+                "properties": [{"name": "tatarus:cargo:workspace", "value": "true"}],
+            },
+        ],
+        "dependencies": [
+            {
+                "ref": "app:tatarusctl@0.1.0",
+                "dependsOn": ["pkg:cargo/serde@1.0.230", "workspace:tatarus-core@0.1.0"],
+            }
+        ],
+        "compositions": [{"aggregate": "incomplete"}],
+    }
+
+
+def sample_container_bom() -> dict:
+    svc = sample_service_bom()
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "metadata": {
+            "component": {
+                "bom-ref": "container:tatarusctl@" + DIGEST_C[:12],
+                "type": "container",
+                "name": "tatarusctl",
+                "version": "0.1.0",
+                "hashes": [{"alg": "SHA-256", "content": DIGEST_C}],
+                "properties": [
+                    {
+                        "name": "tatarusgate:base-image",
+                        "value": "gcr.io/distroless/cc-debian13:nonroot@sha256:" + DIGEST_A,
+                    }
+                ],
+            }
+        },
+        "components": [
+            svc["metadata"]["component"],
+            *svc["components"],
+            {
+                "bom-ref": "pkg:deb/debian/libc6@2.41-12?arch=amd64",
+                "type": "library",
+                "name": "libc6",
+                "version": "2.41-12",
+                "purl": "pkg:deb/debian/libc6@2.41-12?arch=amd64",
+            },
+            {
+                "bom-ref": "pkg:deb/debian/libgcc-s1@14.2.0?arch=amd64",
+                "type": "library",
+                "name": "libgcc-s1",
+                "version": "14.2.0",
+                "purl": "pkg:deb/debian/libgcc-s1@14.2.0?arch=amd64",
+            },
+        ],
+        "dependencies": [
+            {
+                "ref": "container:tatarusctl@" + DIGEST_C[:12],
+                "dependsOn": [
+                    "app:tatarusctl@0.1.0",
+                    "pkg:deb/debian/libc6@2.41-12?arch=amd64",
+                    "pkg:deb/debian/libgcc-s1@14.2.0?arch=amd64",
+                ],
+            }
+        ],
+    }
+
+
+class CycloneDxValidateTests(unittest.TestCase):
+    def test_valid_service_and_container_boms_pass(self) -> None:
+        svc = sample_service_bom()
+        with TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "Cargo.lock"
+            lock.write_text(
+                '[[package]]\nname = "serde"\nversion = "1.0.230"\n'
+                f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{DIGEST_B}"\n',
+                encoding="utf-8",
+            )
+            res = validator.validate_bom(
+                svc,
+                mode="service",
+                expected_name="tatarusctl",
+                expected_sha256=DIGEST_A,
+                cargo_lock=lock,
+            )
+            self.assertTrue(res["valid"])
+            self.assertEqual(res["component_count"], 2)
+            self.assertTrue(res["has_dependency_graph"])
+
+        ctr = sample_container_bom()
+        res_ctr = validator.validate_bom(
+            ctr,
+            mode="container",
+            expected_name="tatarusctl",
+            expected_sha256=DIGEST_C,
+        )
+        self.assertTrue(res_ctr["valid"])
+        self.assertEqual(res_ctr["subject_type"], "container")
+
+    def test_adversarial_schema_and_completeness_mutations_are_refused(self) -> None:
+        # Dangling dependency bom-ref
+        bad_dep = sample_service_bom()
+        bad_dep["dependencies"][0]["dependsOn"].append("pkg:cargo/ghost@0.0.1")
+        with self.assertRaisesRegex(ValueError, "unknown bom-ref"):
+            validator.validate_bom(bad_dep, mode="service")
+
+        # Duplicate bom-ref
+        dup_ref = sample_service_bom()
+        dup_ref["components"][1]["bom-ref"] = dup_ref["components"][0]["bom-ref"]
+        with self.assertRaisesRegex(ValueError, "duplicate bom-ref"):
+            validator.validate_bom(dup_ref, mode="service")
+
+        # Registry crate missing license (when strict license audit is requested)
+        no_lic = sample_service_bom()
+        del no_lic["components"][0]["licenses"]
+        with self.assertRaisesRegex(ValueError, "license"):
+            validator.validate_bom(no_lic, mode="service", require_license=True)
+
+        # Registry crate missing checksum
+        no_hash = sample_service_bom()
+        del no_hash["components"][0]["hashes"]
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            validator.validate_bom(no_hash, mode="service")
+
+        # Cargo.lock checksum mismatch
+        with TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "Cargo.lock"
+            lock.write_text(
+                '[[package]]\nname = "serde"\nversion = "1.0.230"\n'
+                f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{DIGEST_C}"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Cargo.lock"):
+                validator.validate_bom(sample_service_bom(), mode="service", cargo_lock=lock)
+
+        # Container missing required Debian package
+        missing_deb = sample_container_bom()
+        missing_deb["components"] = [c for c in missing_deb["components"] if c["name"] != "libgcc-s1"]
+        del missing_deb["dependencies"]
+        with self.assertRaisesRegex(ValueError, "libgcc-s1"):
+            validator.validate_bom(missing_deb, mode="container")
+
+        # Container with unpinned base image
+        unpinned = sample_container_bom()
+        unpinned["metadata"]["component"]["properties"][0]["value"] = "gcr.io/distroless/cc-debian13:nonroot"
+        with self.assertRaisesRegex(ValueError, "digest-pinned"):
+            validator.validate_bom(unpinned, mode="container")
+
+        # Bad hash hex length and invalid PURL
+        bad_hash = sample_service_bom()
+        bad_hash["metadata"]["component"]["hashes"][0]["content"] = "deadbeef"
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            validator.validate_bom(bad_hash, mode="service")
+
+        bad_purl = deepcopy(sample_service_bom())
+        bad_purl["components"][0]["purl"] = "not-a-purl"
+        with self.assertRaisesRegex(ValueError, "purl"):
+            validator.validate_bom(bad_purl, mode="service")
+
+    def test_file_loader_rejects_symlinks_duplicate_keys_and_nan(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / "bom.cdx.json"
+            real.write_text(json.dumps(sample_service_bom()), encoding="utf-8")
+            link = root / "link.cdx.json"
+            link.symlink_to(real)
+            with self.assertRaises(OSError):
+                validator.load_sbom(link)
+
+            dup = root / "dup.cdx.json"
+            dup.write_text('{"bomFormat":"CycloneDX","bomFormat":"CycloneDX"}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                validator.load_sbom(dup)
+
+            nan_file = root / "nan.cdx.json"
+            nan_file.write_text('{"version":NaN}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "JSON"):
+                validator.load_sbom(nan_file)
+
+
+if __name__ == "__main__":
+    unittest.main()

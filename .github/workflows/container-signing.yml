@@ -1,0 +1,248 @@
+# Opt-in keyless Sigstore signing for Release 1a container OCI archives and
+# container CycloneDX SBOMs. Disabled by default unless TATARUS_CONTAINER_TAG
+# matches a protected final vMAJOR.MINOR.PATCH tag push. Never publishes images
+# or creates GitHub releases.
+name: Container keyless signing
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions: {}
+
+concurrency:
+  group: container-signing-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  container-build:
+    name: Build deterministic per-service OCI archives and container SBOMs
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected &&
+      github.repository_id == '1481738990' && github.repository_owner_id == '193167434' &&
+      github.ref_name == vars.TATARUS_CONTAINER_TAG
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify tagged commit is on main and install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --quiet origin main
+          tools/ci/release_on_main.sh "$GITHUB_SHA" true
+          rustup_home="$RUNNER_TEMP/container-rustup"
+          mkdir -m 0700 "$rustup_home"
+          RUSTUP_HOME="$rustup_home" rustup toolchain install 1.100.0 --profile minimal --no-self-update
+      - name: Build and package per-service OCI archives and CycloneDX container SBOMs
+        shell: bash
+        env:
+          INPUT_COMMIT: ${{ vars.TATARUS_INPUT_COMMIT }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -m venv "$RUNNER_TEMP/trace"
+          "$RUNNER_TEMP/trace/bin/python" -m pip install --require-hashes --only-binary=:all: \
+            -r tools/ci/requirements-traceability.txt
+          export RUSTUP_HOME="$RUNNER_TEMP/container-rustup"
+          export CARGO_HOME="$RUNNER_TEMP/cargo-cache"
+          mkdir -m 0700 "$CARGO_HOME"
+          cargo +1.100.0 fetch --locked
+          "$RUNNER_TEMP/trace/bin/python" -I -B tools/traceability/build_candidate.py \
+            --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/build"
+          "$RUNNER_TEMP/trace/bin/python" -I -B tools/traceability/package_candidate.py \
+            --candidate "$RUNNER_TEMP/build/candidate" --output "$RUNNER_TEMP/dist" --images
+          "$RUNNER_TEMP/trace/bin/python" -I -B tools/traceability/package_candidate.py \
+            --verify "$RUNNER_TEMP/dist"
+          mkdir -m 0700 "$RUNNER_TEMP/stage" "$RUNNER_TEMP/stage/images"
+          cp "$RUNNER_TEMP/dist/images/"*.oci.tar "$RUNNER_TEMP/dist/images/"*.cdx.json "$RUNNER_TEMP/stage/images/"
+          git show "${INPUT_COMMIT}:release-requests/${GITHUB_REF_NAME}/container-request.json" > "$RUNNER_TEMP/stage/container-request.json"
+          git show "${INPUT_COMMIT}:release-requests/${GITHUB_REF_NAME}/trusted_root.json" > "$RUNNER_TEMP/stage/trusted_root.json"
+      - name: Upload unsigned container archives and request for protected signing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-containers
+          path: ${{ runner.temp }}/stage
+          if-no-files-found: error
+          retention-days: 7
+
+  container-signatures:
+    name: Keyless Sigstore signing of OCI archives, manifests, and container SBOMs
+    needs: [container-build]
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected &&
+      github.repository_id == '1481738990' && github.repository_owner_id == '193167434' &&
+      github.ref_name == vars.TATARUS_CONTAINER_TAG
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: release-1a-signing
+    permissions:
+      id-token: write
+    steps:
+      # Zero repository checkout: verifies every OCI archive and SBOM digest against
+      # the protected container signing request before requesting the first signature.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-containers
+          path: ${{ runner.temp }}/stage
+      - name: Verify all container digests and produce keyless Sigstore v0.3 bundles
+        shell: bash
+        env:
+          REQUEST_SHA256: ${{ vars.TATARUS_CONTAINER_REQUEST_SHA256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --tlsv1.2 --retry 2 --max-time 120 --max-filesize 536870912 --output cosign \
+            https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          echo '318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  cosign' | sha256sum --check --strict
+          chmod 0500 cosign
+          python3 -I -S - <<'PY'
+          import hashlib, json, os, pathlib, stat, subprocess, tarfile, tempfile
+
+          def unique(pairs):
+              obj = {}
+              for k, v in pairs:
+                  if k in obj:
+                      raise SystemExit("duplicate JSON key in container signing request")
+                  obj[k] = v
+              return obj
+
+          def snapshot(src, dst, limit):
+              if src.parent.is_symlink():
+                  raise SystemExit("symlinked signing input directory")
+              fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+              try:
+                  info = os.fstat(fd)
+                  if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > limit:
+                      raise SystemExit("expected bounded regular file")
+                  h = hashlib.sha256()
+                  total = 0
+                  with os.fdopen(fd, "rb", closefd=False) as reader, dst.open("xb") as writer:
+                      while chunk := reader.read(1 << 20):
+                          total += len(chunk)
+                          if total > limit:
+                              raise SystemExit("file exceeded byte limit")
+                          h.update(chunk)
+                          writer.write(chunk)
+                  return h.hexdigest()
+              finally:
+                  os.close(fd)
+
+          root = pathlib.Path.cwd()
+          stage = root / "stage"
+          bundles = root / "bundles"
+          bundles.mkdir(mode=0o700)
+          expected_req = os.environ["REQUEST_SHA256"].strip()
+          with tempfile.TemporaryDirectory(dir=root) as tmp:
+              work = pathlib.Path(tmp)
+              req_copy = work / "container-request.json"
+              if snapshot(stage / "container-request.json", req_copy, 1 << 20) != expected_req:
+                  raise SystemExit("container-request.json SHA-256 mismatch")
+              req = json.loads(req_copy.read_text(encoding="utf-8"), object_pairs_hook=unique)
+              if req.get("schema") != "container-signing-request-v1@tatarusgate":
+                  raise SystemExit("unexpected container signing request schema")
+              services = (
+                  "tatarus-connector", "tatarus-extproc-server",
+                  "tatarus-tokend", "tatarus-wald", "tatarusctl",
+              )
+              if set(req["images"]) != set(services):
+                  raise SystemExit("container signing request service set mismatch")
+              blobs = []
+              for svc in services:
+                  spec = req["images"][svc]
+                  oci_copy = work / f"{svc}.oci.tar"
+                  if snapshot(stage / "images" / f"{svc}.oci.tar", oci_copy, 1 << 30) != spec["archive_sha256"]:
+                      raise SystemExit(f"{svc}.oci.tar digest mismatch")
+                  sbom_copy = work / f"{svc}.cdx.json"
+                  if snapshot(stage / "images" / f"{svc}.cdx.json", sbom_copy, 32 << 20) != spec["sbom_sha256"]:
+                      raise SystemExit(f"{svc}.cdx.json digest mismatch")
+                  manifest_hex = spec["manifest_digest"].removeprefix("sha256:")
+                  with tarfile.open(oci_copy, "r:") as archive:
+                      mname = f"blobs/sha256/{manifest_hex}"
+                      member = archive.getmember(mname) if mname in archive.getnames() else archive.getmember("./" + mname)
+                      mbytes = archive.extractfile(member).read()
+                  if hashlib.sha256(mbytes).hexdigest() != manifest_hex:
+                      raise SystemExit(f"{svc} manifest blob digest mismatch")
+                  manifest_copy = work / f"{svc}.oci.manifest.json"
+                  manifest_copy.write_bytes(mbytes)
+                  blobs.extend([oci_copy, manifest_copy, sbom_copy])
+              for blob in blobs:
+                  subprocess.run(
+                      [
+                          str(root / "cosign"), "sign-blob", "--yes",
+                          "--oidc-provider=github-actions",
+                          "--bundle", str(bundles / (blob.name + ".sigstore.json")),
+                          str(blob),
+                      ],
+                      check=True,
+                  )
+          PY
+      - name: Upload keyless container signature bundles
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-signatures
+          path: ${{ runner.temp }}/bundles
+          if-no-files-found: error
+          retention-days: 7
+
+  container-verification:
+    name: Verify signed container archives, manifests, and CycloneDX SBOMs
+    needs: [container-build, container-signatures]
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected &&
+      github.repository_id == '1481738990' && github.repository_owner_id == '193167434' &&
+      github.ref_name == vars.TATARUS_CONTAINER_TAG
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-containers
+          path: ${{ runner.temp }}/stage
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: container-signatures
+          path: ${{ runner.temp }}/signatures
+      - name: Verify all 15 keyless Sigstore bundles and container SBOMs offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 0700 "$RUNNER_TEMP/trust"
+          cp "$RUNNER_TEMP/stage/trusted_root.json" "$RUNNER_TEMP/trust/trusted_root.json"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --tlsv1.2 --retry 2 --max-time 120 --max-filesize 536870912 \
+            --output "$RUNNER_TEMP/trust/cosign-linux-amd64" \
+            https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          echo "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  $RUNNER_TEMP/trust/cosign-linux-amd64" \
+            | sha256sum --check --strict
+          chmod 0500 "$RUNNER_TEMP/trust/cosign-linux-amd64"
+          review_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["review_sha256"])' "$RUNNER_TEMP/stage/container-request.json")"
+          python3 -I -B tools/traceability/release_image_signing.py verify-archive \
+            --images "$RUNNER_TEMP/stage/images" \
+            --signatures "$RUNNER_TEMP/signatures" \
+            --trust "$RUNNER_TEMP/trust" \
+            --tag "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA" \
+            --review-sha256 "$review_sha" > "$RUNNER_TEMP/verified-containers.json"
+      - name: Upload verified container distribution awaiting maintainer endorsement
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: awaiting-container-distribution-review
+          path: |
+            ${{ runner.temp }}/stage/images
+            ${{ runner.temp }}/signatures
+            ${{ runner.temp }}/verified-containers.json
+          if-no-files-found: error
+          retention-days: 7

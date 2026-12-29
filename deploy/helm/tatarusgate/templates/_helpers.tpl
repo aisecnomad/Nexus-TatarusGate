@@ -65,6 +65,65 @@ relabelled, so it is the only namespace label that names one namespace. */ -}}
 {{- if or .Values.bootstrap.backend .Values.bootstrap.revocation -}}
 {{- if or (kindIs "invalid" .Values.bootstrap.notAfter) (le (int64 .Values.bootstrap.notAfter) 0) }}{{ fail "bootstrap.notAfter (positive Unix-millisecond timestamp) is required whenever bootstrap.backend or bootstrap.revocation is true" }}{{ end -}}
 {{- end -}}
+{{- $gc := .Values.grantCounter | default dict -}}
+{{- if eq ($gc.mode | default "") "postgres" -}}
+{{- $pgCfg := $gc.postgresConfig | default "" -}}
+{{- if or (empty $pgCfg) (not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]*$" $pgCfg)) }}{{ fail "grantCounter.postgresConfig must be a non-hidden regular file name when grantCounter.mode=postgres" }}{{ end -}}
+{{- end -}}
+{{- $av := .Values.approvalVerifier | default dict -}}
+{{- if $av.enabled -}}
+{{- $avImg := $av.image | default "" -}}
+{{- if or (not (regexMatch "^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$" $avImg)) (hasSuffix (repeat 64 "0") $avImg) }}{{ fail "approvalVerifier.image must be a non-zero repository@sha256 digest when approvalVerifier.enabled=true" }}{{ end -}}
+{{- $avId := $av.spiffeId | default "" -}}
+{{- if or (empty $avId) (not (hasPrefix (printf "spiffe://%s/" .Values.trustDomain) $avId)) }}{{ fail "approvalVerifier.spiffeId must be inside trustDomain when approvalVerifier.enabled=true" }}{{ end -}}
+{{- if has $avId $ids }}{{ fail "approvalVerifier.spiffeId must be distinct from all other role SPIFFE IDs" }}{{ end -}}
+{{- $ids = append $ids $avId -}}
+{{- $avSecret := $av.identitySecret | default (printf "%s-approval-verifier-identity" .Release.Name) -}}
+{{- $avCm := $av.configMap | default (printf "%s-approval-verifier-config" .Release.Name) -}}
+{{- if has $avSecret $allSecrets }}{{ fail "approvalVerifier.identitySecret must be distinct from all other Secrets" }}{{ end -}}
+{{- if has $avCm $allConfigMaps }}{{ fail "approvalVerifier.configMap must be distinct from all other ConfigMaps" }}{{ end -}}
+{{- $allSecrets = append $allSecrets $avSecret -}}
+{{- $allConfigMaps = append $allConfigMaps $avCm -}}
+{{- $avIng := $av.ingress | default dict -}}
+{{- if ne (empty ($avIng.podLabels | default dict)) (empty ($avIng.namespaceLabels | default dict)) }}{{ fail "set both approvalVerifier.ingress.namespaceLabels and podLabels" }}{{ end -}}
+{{- if and (not .Values.evaluationAdapters) (not (empty ($avIng.namespaceLabels | default dict))) -}}
+{{- $avNs := get $avIng.namespaceLabels "kubernetes.io/metadata.name" -}}
+{{- if or (not (kindIs "string" $avNs)) (empty $avNs) }}{{ fail "approvalVerifier.ingress.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" }}{{ end -}}
+{{- if eq $avNs .Release.Namespace }}{{ fail "approvalVerifier.ingress.namespaceLabels must not select the release namespace" }}{{ end -}}
+{{- end -}}
+{{- end -}}
+{{- $rec := .Values.reconciler | default dict -}}
+{{- if $rec.enabled -}}
+{{- $recId := $rec.spiffeId | default "" -}}
+{{- if or (empty $recId) (not (hasPrefix (printf "spiffe://%s/" .Values.trustDomain) $recId)) }}{{ fail "reconciler.spiffeId must be inside trustDomain when reconciler.enabled=true" }}{{ end -}}
+{{- if has $recId $ids }}{{ fail "reconciler.spiffeId must be distinct from all other role SPIFFE IDs" }}{{ end -}}
+{{- $ids = append $ids $recId -}}
+{{- $recSecret := $rec.identitySecret | default (printf "%s-reconciler-identity" .Release.Name) -}}
+{{- $recKeySecret := $rec.checkpointKeySecret | default (printf "%s-reconciler-checkpoint-key" .Release.Name) -}}
+{{- $recCm := $rec.configMap | default (printf "%s-reconciler-config" .Release.Name) -}}
+{{- if or (has $recSecret $allSecrets) (has $recKeySecret $allSecrets) (eq $recSecret $recKeySecret) }}{{ fail "reconciler Secrets must be distinct from each other and all other Secrets" }}{{ end -}}
+{{- if has $recCm $allConfigMaps }}{{ fail "reconciler.configMap must be distinct from all other ConfigMaps" }}{{ end -}}
+{{- $allSecrets = concat $allSecrets (list $recSecret $recKeySecret) -}}
+{{- $allConfigMaps = append $allConfigMaps $recCm -}}
+{{- range $claimKey, $claimVal := dict "witnessClaim" ($rec.witnessClaim | default "") "checkpointStoreClaim" ($rec.checkpointStoreClaim | default "") "outputClaim" ($rec.outputClaim | default "") "receiptStreamClaim" ($rec.receiptStreamClaim | default "") -}}
+{{- if empty $claimVal }}{{ fail (printf "reconciler.%s is required when reconciler.enabled=true" $claimKey) }}{{ end -}}
+{{- $owner := get $claimOwners $claimVal -}}
+{{- if $owner }}{{ fail (printf "reconciler.%s cannot adopt PVC %s generated for %s" $claimKey $claimVal $owner) }}{{ end -}}
+{{- if has $claimVal $allClaims }}{{ fail (printf "reconciler.%s must be distinct from all other PVCs" $claimKey) }}{{ end -}}
+{{- $allClaims = append $allClaims $claimVal -}}
+{{- end -}}
+{{- end -}}
+{{- $ext := .Values.externalDependencies | default dict -}}
+{{- range $depName, $dep := $ext -}}
+{{- $nsLabels := $dep.namespaceLabels | default dict -}}
+{{- $podLabels := $dep.podLabels | default dict -}}
+{{- if ne (empty $nsLabels) (empty $podLabels) }}{{ fail (printf "set both externalDependencies.%s.namespaceLabels and podLabels" $depName) }}{{ end -}}
+{{- if and (not $.Values.evaluationAdapters) (not (empty $nsLabels)) -}}
+{{- $depNs := get $nsLabels "kubernetes.io/metadata.name" -}}
+{{- if or (not (kindIs "string" $depNs)) (empty $depNs) }}{{ fail (printf "externalDependencies.%s.namespaceLabels must set kubernetes.io/metadata.name unless evaluationAdapters=true" $depName) }}{{ end -}}
+{{- if eq $depNs $.Release.Namespace }}{{ fail (printf "externalDependencies.%s.namespaceLabels must not select the release namespace" $depName) }}{{ end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "tg.lockdown" -}}
@@ -118,6 +177,12 @@ capabilities: {drop: ["ALL"]}
 {{- $args = concat $args (list "--security-adapters" (printf "%s/%s" $c $v.securityAdaptersConfig)) -}}
 {{- else -}}
 {{- $args = concat $args (list "--evaluation-adapters") -}}
+{{- end -}}
+{{- $gc := $v.grantCounter | default dict -}}
+{{- if eq ($gc.mode | default "") "dir" -}}
+{{- $args = concat $args (list "--grant-counter-dir" "/var/lib/tatarus/private/grant-counters") -}}
+{{- else if eq ($gc.mode | default "") "postgres" -}}
+{{- $args = concat $args (list "--grant-counter-postgres" (printf "%s/%s" $c $gc.postgresConfig)) -}}
 {{- end -}}
 {{- range $n, $id := $v.identities.wal }}{{ $args = concat $args (list "--wal-replica" (printf "%s-wal-%d:8443=%s" $p $n $id)) }}{{ end -}}
 {{ toJson $args }}

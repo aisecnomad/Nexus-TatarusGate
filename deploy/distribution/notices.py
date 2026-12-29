@@ -216,26 +216,36 @@ def main():
         write_atomic(args.inventory, json.dumps(inventory, indent=2, sort_keys=True) + "\n")
     if args.cyclonedx:
         from urllib.parse import quote
+        subject_ref = "app:tatarusgate-services@0.1.0-pre.1a.1"
+        components = []
+        for p in packages:
+            purl = f"pkg:cargo/{quote(p['name'], safe='')}@{quote(p['version'], safe='')}"
+            entry = {
+                "bom-ref": purl,
+                "type": "library",
+                "name": p["name"],
+                "version": p["version"],
+                "purl": purl,
+                "hashes": [{"alg": "SHA-256", "content": p["archive_sha256"]}],
+            }
+            if p.get("license"):
+                entry["licenses"] = [{"expression": p["license"]}]
+            components.append(entry)
         bom = {
             "bomFormat": "CycloneDX",
             "specVersion": "1.6",
             "version": 1,
             "metadata": {
                 "component": {
+                    "bom-ref": subject_ref,
                     "type": "application",
                     "name": "tatarusgate-services",
                     "version": "0.1.0-pre.1a.1",
                 }
             },
-            "components": [
-                {
-                    "type": "library",
-                    "name": p["name"],
-                    "version": p["version"],
-                    "purl": f"pkg:cargo/{quote(p['name'], safe='')}@{quote(p['version'], safe='')}",
-                    "hashes": [{"alg": "SHA-256", "content": p["archive_sha256"]}],
-                }
-                for p in packages
+            "components": components,
+            "dependencies": [
+                {"ref": subject_ref, "dependsOn": [c["bom-ref"] for c in components]}
             ],
         }
         write_atomic(args.cyclonedx, json.dumps(bom, indent=2, sort_keys=True) + "\n")

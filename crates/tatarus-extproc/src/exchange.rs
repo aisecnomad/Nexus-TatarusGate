@@ -53,6 +53,19 @@ pub trait ExchangeRoutes {
         None
     }
 
+    /// Opt-in scope resolver for additional Registry-assured reversible
+    /// [`tatarus_core::Effect::Additive`] tools that carry verified human
+    /// approval and request-bound agent proof. Defaults to `None` so no
+    /// generic write route is admitted without explicit deployment wiring.
+    fn reversible_write_scope(
+        &self,
+        _backend: &BackendName,
+        _tool: &ToolName,
+        _request: &TokenExchangeRequest<'_>,
+    ) -> Option<ScopeName> {
+        None
+    }
+
     /// The one scope that covers `tool` at `backend` now, or `None` when the tool is not
     /// registered, is not in force (its backend is quarantined), or is in no scope.
     fn scope_of(&self, backend: &BackendName, tool: &ToolName) -> Option<ScopeName>;
@@ -476,7 +489,11 @@ impl<R: ExchangeRoutes> TokenServicePort<R> {
                 .routes
                 .annotation_scope(&backend, &facts.tool, request)
                 .filter(|scope| scope.as_str() == "records:write"),
-            tatarus_core::Effect::Additive | tatarus_core::Effect::Destructive => None,
+            tatarus_core::Effect::Additive => {
+                self.routes
+                    .reversible_write_scope(&backend, &facts.tool, request)
+            }
+            tatarus_core::Effect::Destructive => None,
         }
         .ok_or(ExchangeFailure::NotExchangeable)?;
         let proof = facts

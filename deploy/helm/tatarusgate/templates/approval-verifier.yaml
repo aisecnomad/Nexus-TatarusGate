@@ -1,0 +1,164 @@
+{{- $root := . -}}
+{{- $av := $root.Values.approvalVerifier | default dict -}}
+{{- if $av.enabled -}}
+{{- $name := printf "%s-approval-verifier" $root.Release.Name -}}
+{{- $ctx := dict "root" $root "component" "approval-verifier" -}}
+{{- $port := int ($av.port | default 8443) -}}
+{{- $deskPeer := $av.deskPeer | default "tokend" -}}
+{{- $deskPort := ternary 9443 8443 (eq $deskPeer "processor") -}}
+{{- $ing := $av.ingress | default dict -}}
+{{- $hasExternalIngress := and ($ing.namespaceLabels | default dict) ($ing.podLabels | default dict) -}}
+{{- $ext := $root.Values.externalDependencies | default dict -}}
+{{- $extEgress := list -}}
+{{- range $key := list "approvalIdp" "approvalNotifier" -}}
+{{- $dep := get $ext $key | default dict -}}
+{{- if and ($dep.namespaceLabels | default dict) ($dep.podLabels | default dict) }}{{- $extEgress = append $extEgress $dep -}}{{- end -}}
+{{- end -}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels: {{ include "tg.labels" $ctx | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{ include "tg.labels" $ctx | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector: {{ include "tg.labels" $ctx | nindent 4 }}
+  ports:
+    - {name: tls, port: {{ $port }}, targetPort: tls, protocol: TCP}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels: {{ include "tg.labels" $ctx | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels: {{ include "tg.labels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ include "tg.labels" $ctx | nindent 8 }}
+      annotations:
+        tatarusgate.io/input-revision: {{ $root.Values.inputRevision | quote }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10016
+        runAsGroup: 10016
+        fsGroup: 10016
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: stage-approval-verifier
+          image: {{ $root.Values.images.services | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          securityContext:
+            runAsUser: 10016
+            {{- include "tg.lockdown" $ctx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
+          command: ["/usr/local/bin/tatarusctl"]
+          args:
+            - stage-runtime
+            - --copy-dir
+            - /source/identity:/work/identity
+            - --copy-dir
+            - /source/config:/work/config
+          volumeMounts:
+            - {name: runtime-private, mountPath: /work}
+            - {name: identity-source, mountPath: /source/identity, readOnly: true}
+            - {name: config-source, mountPath: /source/config, readOnly: true}
+      containers:
+        - name: approval-verifier
+          image: {{ $av.image | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          command: ["/usr/local/bin/tatarus-approval-verifier"]
+          args:
+            - serve
+            - --listen
+            - {{ printf "0.0.0.0:%d" $port | quote }}
+            - --certificate-chain
+            - /run/tatarus/identity/tls.crt
+            - --private-key
+            - /run/tatarus/identity/tls.key
+            - --trust-bundle
+            - /run/tatarus/identity/ca.crt
+            - --desk-address
+            - {{ printf "%s-%s:%d" $root.Release.Name $deskPeer $deskPort | quote }}
+            - --desk-spiffe-id
+            - {{ ternary $root.Values.identities.processor $root.Values.identities.tokenService (eq $deskPeer "processor") | quote }}
+          ports: [{name: tls, containerPort: {{ $port }}, protocol: TCP}]
+          readinessProbe: {tcpSocket: {port: tls}, periodSeconds: 5}
+          securityContext:
+            runAsUser: 10016
+            {{- include "tg.lockdown" $ctx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
+          volumeMounts:
+            - {name: runtime-private, mountPath: /run/tatarus, readOnly: true}
+      volumes:
+        - name: identity-source
+          secret:
+            secretName: {{ $av.identitySecret | default (printf "%s-identity" $name) | quote }}
+            defaultMode: 0400
+        - name: config-source
+          configMap:
+            name: {{ $av.configMap | default (printf "%s-config" $name) | quote }}
+            defaultMode: 0400
+        - name: runtime-private
+          emptyDir: {medium: Memory, sizeLimit: 4Mi}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-traffic
+spec:
+  podSelector:
+    matchLabels: {{ include "tg.labels" $ctx | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:{{ if not $hasExternalIngress }} []{{ end }}
+    {{- if $hasExternalIngress }}
+    - from:
+        - namespaceSelector:
+            matchLabels: {{ $ing.namespaceLabels | toJson }}
+          podSelector:
+            matchLabels: {{ $ing.podLabels | toJson }}
+      ports: [{protocol: TCP, port: {{ $port }}}]
+    {{- end }}
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tatarusgate
+              app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+              app.kubernetes.io/component: {{ $deskPeer }}
+      ports: [{protocol: TCP, port: {{ $deskPort }}}]
+    {{- range $dep := $extEgress }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {{ $dep.namespaceLabels | toJson }}
+          podSelector:
+            matchLabels: {{ $dep.podLabels | toJson }}
+      ports: [{protocol: TCP, port: {{ int $dep.port }}}]
+    {{- end }}
+{{- end }}
