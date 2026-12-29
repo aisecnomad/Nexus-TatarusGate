@@ -77,11 +77,12 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use tatarus_core::{Clock, ResourceUri, Sha256Digest, SpiffeId, SystemClock, TrustDomain};
 use tatarus_dispatch_record::{DEFAULT_MAX_CALL_WINDOW, DispatchRecorder, RecorderConfig};
-use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine};
+use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine, GrantJournal};
 use tatarus_extproc_server::approval_host::annotation::AnnotationAdmission;
 use tatarus_extproc_server::deployment::{
-    CallerLimits, Deployment, DeploymentConfig, MtlsInventory, SecurityAdapters,
-    TokenServiceExchange, WorkingKeyPolicy, attach_gates,
+    CallerLimits, Deployment, DeploymentConfig, MtlsInventory, PostgresGrantCounter,
+    PostgresGrantCounterConfig, RelationshipRecordCheck, SecurityAdapters, TokenServiceExchange,
+    WorkingKeyPolicy, attach_gates,
 };
 use tatarus_extproc_server::feed::{FeedEvent, follow};
 use tatarus_extproc_server::files::{
@@ -155,6 +156,16 @@ struct ServeArgs {
         "envoy_client_certificate_chain", "envoy_client_private_key", "security_adapters"],
         conflicts_with = "evaluation_adapters")]
     engineering_approval_pilot: Option<PathBuf>,
+    /// Pre-provisioned private directory for single-host durable task-grant
+    /// cumulative counters (`GrantJournal`). Mutually exclusive with
+    /// `--grant-counter-postgres`.
+    #[arg(long, conflicts_with = "grant_counter_postgres")]
+    grant_counter_dir: Option<PathBuf>,
+    /// Private JSON configuration for a multi-host transactional PostgreSQL
+    /// task-grant counter (`tatarus_proof.debit_grant`). Mutually exclusive
+    /// with `--grant-counter-dir`.
+    #[arg(long, conflicts_with = "grant_counter_dir")]
+    grant_counter_postgres: Option<PathBuf>,
     /// Test-environment only (ADR 0035). Permit the approval pilot to listen
     /// on a Pod address while the embedded Token Service stays on loopback.
     #[arg(long, requires = "engineering_approval_pilot")]
@@ -690,6 +701,23 @@ async fn run(args: ServeArgs) -> Result<()> {
         }
         exchange = exchange.with_annotation(task);
     }
+    if let Some(dir) = args.grant_counter_dir.as_ref() {
+        engine = engine.with_grant_counter(Arc::new(GrantJournal::new(dir)));
+    } else if let Some(pg_path) = args.grant_counter_postgres.as_ref() {
+        let pg_config = PostgresGrantCounterConfig::load(pg_path)
+            .map_err(|err| anyhow::anyhow!("{err}"))
+            .context("--grant-counter-postgres")?;
+        let pg_counter = PostgresGrantCounter::connect(
+            &pg_config,
+            identity.clone(),
+            tokio::runtime::Handle::current(),
+            clock.clone(),
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))
+        .context("--grant-counter-postgres")?;
+        engine = engine.with_grant_counter(Arc::new(pg_counter));
+    }
     let inventory = Arc::new(inventory);
     let mut parts = RuntimeParts {
         node,
@@ -732,6 +760,9 @@ async fn run(args: ServeArgs) -> Result<()> {
         let (exchange, advisor, relationship, spool, stream) = adapters
             .wrap_exchange(exchange, parts.clock.clone())
             .context("--security-adapters")?;
+        if admission.is_none() {
+            engine = engine.with_record_check(Arc::new(RelationshipRecordCheck::new()));
+        }
         let deployment = Deployment::new(
             config,
             loaded.trust,

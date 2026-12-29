@@ -28,7 +28,9 @@ use tatarus_exchange_proof::{
     AsyncReplayStore, ExchangeRequest, ProofError, ReplayError, sign, verify_and_consume_async,
 };
 use tatarus_net::{IdentitySource, WorkloadIdentity};
-use tatarus_postgres_replay::PostgresReplay;
+use tatarus_postgres_replay::{
+    AuthenticatorCounterError, GrantDebitError, GrantDebitItem, PostgresReplay,
+};
 
 const IMAGE: &str = "docker.io/library/postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9";
 const SCHEMA: &str = include_str!("../../tatarus-exchange-proof/sql/replay.sql");
@@ -65,10 +67,10 @@ impl Database {
         fs::write(&key, server.private_key_pem()).unwrap();
         fs::set_permissions(key, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(data.join("writer-ca.crt"), writer_ca.bundle_pem()).unwrap();
-        fs::write(data.join("pg_hba.conf"), "local all postgres trust\nlocal replication postgres trust\nhostssl postgres proof_writer,elevated 127.0.0.1/32 cert map=writers\nhost all all all reject\n").unwrap();
+        fs::write(data.join("pg_hba.conf"), "local all postgres trust\nlocal replication postgres trust\nhostssl postgres proof_writer,grant_writer,counter_writer,elevated 127.0.0.1/32 cert map=writers\nhost all all all reject\n").unwrap();
         // The test writer issuer signs only this writer. The database server
         // and the proof-producing agent use a different CA with the same CN.
-        fs::write(data.join("pg_ident.conf"), "writers \"TatarusGate development workload certificate\" proof_writer\nwriters \"TatarusGate development workload certificate\" elevated\n").unwrap();
+        fs::write(data.join("pg_ident.conf"), "writers \"TatarusGate development workload certificate\" proof_writer\nwriters \"TatarusGate development workload certificate\" grant_writer\nwriters \"TatarusGate development workload certificate\" counter_writer\nwriters \"TatarusGate development workload certificate\" elevated\n").unwrap();
         let mut config = fs::OpenOptions::new()
             .append(true)
             .open(data.join("postgresql.conf"))
@@ -79,9 +81,18 @@ impl Database {
         db.sql(include_str!(
             "../../tatarus-exchange-proof/sql/federation.sql"
         ));
+        db.sql(include_str!(
+            "../../tatarus-exchange-proof/sql/grant_counter.sql"
+        ));
+        db.sql(include_str!(
+            "../../tatarus-exchange-proof/sql/authenticator_counter.sql"
+        ));
         db.sql(
             "CREATE ROLE proof_writer LOGIN; CREATE ROLE elevated LOGIN SUPERUSER;
-               GRANT USAGE ON SCHEMA tatarus_proof TO proof_writer;
+               CREATE ROLE grant_writer LOGIN; CREATE ROLE counter_writer LOGIN;
+               GRANT USAGE ON SCHEMA tatarus_proof TO proof_writer, grant_writer, counter_writer;
+               GRANT EXECUTE ON FUNCTION tatarus_proof.debit_grant(bytea,bytea,integer[],numeric[],numeric[],bigint[]) TO grant_writer;
+               GRANT EXECUTE ON FUNCTION tatarus_proof.advance_authenticator_counter(text,bytea,bigint) TO counter_writer;
                GRANT EXECUTE ON FUNCTION tatarus_proof.consume(text,uuid,bigint) TO proof_writer;",
         );
         for (name, port) in REPLICAS {
@@ -425,6 +436,97 @@ async fn assert_federated_replay(
     }
 }
 
+async fn exercise_separate_counters(
+    source: &Arc<IdentitySource>,
+    server: &SpiffeId,
+    addr: SocketAddr,
+    expires: UnixMillis,
+) {
+    // A slow or ambiguous commit can only be retried with fresh test data.
+    let until = Instant::now().checked_add(SETTLE).unwrap();
+    loop {
+        assert!(
+            Instant::now() < until,
+            "dedicated counter writers did not settle"
+        );
+        let Ok(grants) = PostgresReplay::connect_grant_counter(
+            source.clone(),
+            server.clone(),
+            addr,
+            "postgres",
+            "grant_writer",
+        )
+        .await
+        else {
+            continue;
+        };
+        let Ok(auth) = PostgresReplay::connect_authenticator_counter(
+            source.clone(),
+            server.clone(),
+            addr,
+            "postgres",
+            "counter_writer",
+        )
+        .await
+        else {
+            continue;
+        };
+        let key = Sha256Digest::from_bytes(tatarus_crypto::random::random_array().unwrap());
+        let op = Sha256Digest::from_bytes([1; 32]);
+        let other = Sha256Digest::from_bytes([2; 32]);
+        let debit = GrantDebitItem {
+            clause: 1,
+            amount: 7,
+            max: 10,
+            window_ms: 60_000,
+        };
+        let exceeds = GrantDebitItem {
+            clause: 2,
+            amount: 11,
+            ..debit
+        };
+        let denied = grants
+            .debit_grant(key, op, &[debit, exceeds], expires)
+            .await;
+        if denied == Err(GrantDebitError::Unavailable) {
+            continue;
+        }
+        assert_eq!(denied, Err(GrantDebitError::OverLimit));
+        // The rejected two-clause charge must not leave any part committed.
+        let allowed = grants.debit_grant(key, op, &[debit], expires).await;
+        if allowed == Err(GrantDebitError::Unavailable) {
+            continue;
+        }
+        assert_eq!(allowed, Ok(()));
+        let duplicate = grants.debit_grant(key, op, &[debit], expires).await;
+        if duplicate == Err(GrantDebitError::Unavailable) {
+            continue;
+        }
+        assert_eq!(duplicate, Err(GrantDebitError::Duplicate));
+        let denied = grants.debit_grant(key, other, &[debit], expires).await;
+        if denied == Err(GrantDebitError::Unavailable) {
+            continue;
+        }
+        assert_eq!(denied, Err(GrantDebitError::OverLimit));
+
+        let advance = auth
+            .advance_authenticator_counter("example.org", key.as_bytes(), 1, expires)
+            .await;
+        if advance == Err(AuthenticatorCounterError::Unavailable) {
+            continue;
+        }
+        assert_eq!(advance, Ok(()));
+        let replay = auth
+            .advance_authenticator_counter("example.org", key.as_bytes(), 1, expires)
+            .await;
+        if replay == Err(AuthenticatorCounterError::Unavailable) {
+            continue;
+        }
+        assert_eq!(replay, Err(AuthenticatorCounterError::Rollback));
+        break;
+    }
+}
+
 async fn exercise() {
     let now = SystemClock.now();
     let clock = Arc::new(ManualClock::new(now));
@@ -450,6 +552,8 @@ async fn exercise() {
             "proof_writer",
         ),
         (source.clone(), server.clone(), "elevated"),
+        (source.clone(), server.clone(), "grant_writer"),
+        (source.clone(), server.clone(), "counter_writer"),
     ] {
         assert!(
             PostgresReplay::connect(id, expected, addr, "postgres", user)
@@ -457,6 +561,32 @@ async fn exercise() {
                 .is_err()
         );
     }
+    // Reject an otherwise valid writer that can exercise both authorities.
+    db.sql("GRANT EXECUTE ON FUNCTION tatarus_proof.advance_authenticator_counter(text,bytea,bigint) TO grant_writer");
+    assert!(
+        PostgresReplay::connect_grant_counter(
+            source.clone(),
+            server.clone(),
+            addr,
+            "postgres",
+            "grant_writer",
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        PostgresReplay::connect_authenticator_counter(
+            source.clone(),
+            server.clone(),
+            addr,
+            "postgres",
+            "grant_writer",
+        )
+        .await
+        .is_err()
+    );
+    db.sql("REVOKE EXECUTE ON FUNCTION tatarus_proof.advance_authenticator_counter(text,bytea,bigint) FROM grant_writer");
+    exercise_separate_counters(&source, &server, addr, now.plus(ttl)).await;
     let target = ResourceUri::parse("https://backend.replay.test/fixture").unwrap();
     let request = ExchangeRequest::new(
         &target,

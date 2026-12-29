@@ -62,6 +62,7 @@ prost.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tatarus-postgres-replay = { path = "../tatarus-postgres-replay", version = "0.1.0" }
 tatarus-tokend = { path = "../tatarus-tokend", version = "0.1.0" }
 tatarus-relationship-openfga = { path = "../tatarus-relationship-openfga", version = "0.1.0" }
 tatarus-vault-hashicorp = { path = "../tatarus-vault-hashicorp", version = "0.1.0" }

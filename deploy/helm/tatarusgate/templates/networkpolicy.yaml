@@ -16,12 +16,29 @@ spec:
 {{- /* Opting in allows the whole connector Pod to reach tokend and cluster DNS. */ -}}
 {{- if $root.Values.refreshWorkingCertificates }}{{ $_ := set $edges "connector" (list "tokend") }}{{ end -}}
 {{- $callers := dict "gateway" .Values.client "tokend" .Values.tokenEntry -}}
+{{- $ext := .Values.externalDependencies | default dict -}}
+{{- $rec := .Values.reconciler | default dict -}}
 {{- range $component, $destinations := $edges }}
 {{- $caller := get $callers $component | default dict }}
 {{- $componentPort := get $ports $component }}
 {{- $hasInternalIngress := false }}
 {{- range $source, $targets := $edges }}{{- if has $component $targets }}{{- $hasInternalIngress = true }}{{- end }}{{- end }}
+{{- $extraInternalSources := list -}}
+{{- if and $rec.enabled (eq $component "wal") }}{{- $extraInternalSources = append $extraInternalSources "reconciler" -}}{{- $hasInternalIngress = true -}}{{- end -}}
+{{- $extEgress := list -}}
+{{- if eq $component "processor" -}}
+{{- $fga := $ext.openfga | default dict -}}
+{{- if and ($fga.namespaceLabels | default dict) ($fga.podLabels | default dict) }}{{- $extEgress = append $extEgress $fga -}}{{- end -}}
+{{- $vlt := $ext.vault | default dict -}}
+{{- if and ($vlt.namespaceLabels | default dict) ($vlt.podLabels | default dict) }}{{- $extEgress = append $extEgress $vlt -}}{{- end -}}
+{{- $pg := $ext.postgres | default dict -}}
+{{- if and $pg.allowProcessor ($pg.namespaceLabels | default dict) ($pg.podLabels | default dict) }}{{- $extEgress = append $extEgress $pg -}}{{- end -}}
+{{- else if eq $component "tokend" -}}
+{{- $pg := $ext.postgres | default dict -}}
+{{- if and ($pg.namespaceLabels | default dict) ($pg.podLabels | default dict) }}{{- $extEgress = append $extEgress $pg -}}{{- end -}}
+{{- end -}}
 {{- $hasExternalIngress := and $caller.namespaceLabels $caller.podLabels }}
+{{- $hasAnyEgress := or (not (empty $destinations)) (not (empty $extEgress)) }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -51,8 +68,17 @@ spec:
       ports: [{protocol: TCP, port: {{ $componentPort }}}]
     {{- end }}
     {{- end }}
-  egress:{{ if empty $destinations }} []{{ end }}
-    {{- if $destinations }}
+    {{- range $extraSrc := $extraInternalSources }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tatarusgate
+              app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+              app.kubernetes.io/component: {{ $extraSrc }}
+      ports: [{protocol: TCP, port: {{ $componentPort }}}]
+    {{- end }}
+  egress:{{ if not $hasAnyEgress }} []{{ end }}
+    {{- if $hasAnyEgress }}
     - to:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
           podSelector: {matchLabels: {k8s-app: kube-dns}}
@@ -66,5 +92,13 @@ spec:
               app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
               app.kubernetes.io/component: {{ . }}
       ports: [{protocol: TCP, port: {{ get $ports . }}}]
+    {{- end }}
+    {{- range $dep := $extEgress }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {{ $dep.namespaceLabels | toJson }}
+          podSelector:
+            matchLabels: {{ $dep.podLabels | toJson }}
+      ports: [{protocol: TCP, port: {{ int $dep.port }}}]
     {{- end }}
 {{- end }}

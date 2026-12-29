@@ -197,6 +197,11 @@ spec:
             - 0700:/var/lib/tatarus/private
             {{- end }}
             {{- if $processor }}
+            {{- $grantCounter := $root.Values.grantCounter | default dict }}
+            {{- if eq ($grantCounter.mode | default "") "dir" }}
+            - --mkdir
+            - 0700:/var/lib/tatarus/private/grant-counters
+            {{- end }}
             - --copy-dir
             - /source/envoy-client:/work/envoy-client
             {{- end }}

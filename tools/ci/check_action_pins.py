@@ -112,6 +112,7 @@ ALLOWED_WRITE_SCOPES: dict[tuple[str, str], set[str]] = {
     # The generic builder declares an optional upload job (disabled here).
     ("slsa-provenance.yml", "service-provenance"): {"id-token", "contents"},
     ("slsa-provenance.yml", "service-signatures"): {"id-token"},
+    ("container-signing.yml", "container-signatures"): {"id-token"},
     # The same builder and signer for the engineering build of main.
     ("pre-release-1a-signatures.yml", "provenance"): {"id-token", "contents"},
     ("pre-release-1a-signatures.yml", "signature"): {"id-token"},

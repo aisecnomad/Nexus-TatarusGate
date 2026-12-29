@@ -135,6 +135,7 @@ struct PolicyInput<'a> {
     advisor: Option<OpaAdvisor>,
     approval: Option<ApprovedWrite>,
     receipt_spool: Option<Arc<ReceiptSpoolGate>>,
+    verified_record: Option<super::relationship::VerifiedRecordAccess>,
     now: UnixMillis,
 }
 
@@ -848,7 +849,13 @@ impl RoutePorts {
         call: &Call<'_>,
         prepared: &PreparedCall,
         now: UnixMillis,
-    ) -> Result<Option<Arc<ReceiptSpoolGate>>, Refusal> {
+    ) -> Result<
+        (
+            Option<Arc<ReceiptSpoolGate>>,
+            Option<super::relationship::VerifiedRecordAccess>,
+        ),
+        Refusal,
+    > {
         let receipt_spool = self
             .shared
             .receipt_spool()
@@ -857,42 +864,48 @@ impl RoutePorts {
             .shared
             .relationship()
             .map_err(|_| unavailable(&call.trace_id, 1))?;
-        if let Some(gate) = relationship
-            && let Err(refusal) = gate.check(&super::relationship::RelationshipCheckInput {
+        let verified_record = if let Some(gate) = relationship {
+            match gate.check(&super::relationship::RelationshipCheckInput {
                 route: &call.route,
                 backend: &prepared.resolved.backend.name,
                 subject: &prepared.verified.claims.sub,
                 task_id_raw: prepared.verified.claims.txn.as_str(),
                 arguments: prepared.verified_call.call().arguments(),
+                tool_name: &prepared.tool.name,
                 tool_effect: prepared.tool.effect(),
                 trace_id: &call.trace_id,
                 clock: self.shared.clock(),
-            })
-        {
-            if let Some(spool) = &receipt_spool {
-                let policy_bundle_version = self
-                    .shared
-                    .with_engine(|engine| engine.policy_store().floor_version().0)
-                    .unwrap_or(0);
-                let record = prepared.decision_record(
-                    &call.trace_id,
-                    now,
-                    policy_bundle_version,
-                    ReceiptDecision::Deny,
-                    Some(refusal.reason),
-                );
-                if let Err(fault) = spool.record(&record) {
-                    tracing::error!(%fault, "relationship denial was not recorded");
+            }) {
+                Ok(proof) => proof,
+                Err(refusal) => {
+                    if let Some(spool) = &receipt_spool {
+                        let policy_bundle_version = self
+                            .shared
+                            .with_engine(|engine| engine.policy_store().floor_version().0)
+                            .unwrap_or(0);
+                        let record = prepared.decision_record(
+                            &call.trace_id,
+                            now,
+                            policy_bundle_version,
+                            ReceiptDecision::Deny,
+                            Some(refusal.reason),
+                        );
+                        if let Err(fault) = spool.record(&record) {
+                            tracing::error!(%fault, "relationship denial was not recorded");
+                        }
+                    }
+                    return Err(refusal);
                 }
             }
-            return Err(refusal);
-        }
+        } else {
+            None
+        };
         if let Some(spool) = &receipt_spool
             && let Admission::Refuse { retry_after_secs } = spool.admit_for_dispatch()
         {
             return Err(unavailable(&call.trace_id, retry_after_secs));
         }
-        Ok(receipt_spool)
+        Ok((receipt_spool, verified_record))
     }
 
     fn policy_input<'a>(
@@ -915,7 +928,8 @@ impl RoutePorts {
         let backend = &prepared.resolved.backend;
         let target = Self::tool_target(tool, &backend.resource);
         let now = self.check_inventory(call, prepared)?;
-        let receipt_spool = self.check_relationship_and_spool(call, prepared, now)?;
+        let (receipt_spool, verified_record) =
+            self.check_relationship_and_spool(call, prepared, now)?;
         let advisor = self
             .shared
             .advisor()
@@ -993,6 +1007,7 @@ impl RoutePorts {
             advisor,
             approval,
             receipt_spool,
+            verified_record,
             now,
         })
     }
@@ -1002,6 +1017,7 @@ impl RoutePorts {
         admitted: &Admitted<'_>,
         request: &EngineCallRequest<'_>,
         advisor: Option<OpaAdvisor>,
+        verified_record: Option<super::relationship::VerifiedRecordAccess>,
         now: UnixMillis,
     ) -> Result<(EngineReply<EngineAllowed>, u64), Refusal> {
         // Each call has its own handle on OPA. The engine is not held while it
@@ -1011,11 +1027,13 @@ impl RoutePorts {
             Some(opa) => opa,
             None => &mut NoOpAdvisor,
         };
+        let record_proof = super::relationship::ScopedRecordProof::install(verified_record);
         let output = self
             .shared
             .engine()
             .evaluate_call(request, advisor, self.shared.clock())
             .map_err(|_| unavailable(request.trace_id, 1))?;
+        drop(record_proof);
         let policy_bundle_version = output.record.floor_version.0;
         if let Some(sink) = self.shared.span_sink()
             && let Ok((span_ctx, origin)) = tatarus_trace::SpanContext::accept(&[], &[])
@@ -1238,9 +1256,10 @@ impl RoutePorts {
             advisor,
             approval,
             receipt_spool,
+            verified_record,
             now,
         } = self.policy_input(call, &prepared)?;
-        let (reply, version) = self.decide(admitted, &request, advisor, now)?;
+        let (reply, version) = self.decide(admitted, &request, advisor, verified_record, now)?;
         let spool = receipt_spool.as_deref();
         let allowed = match reply.answer {
             EngineAnswer::Allow(allowed) => allowed,

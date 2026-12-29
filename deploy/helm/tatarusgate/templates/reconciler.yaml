@@ -1,0 +1,156 @@
+{{- $root := . -}}
+{{- $rec := $root.Values.reconciler | default dict -}}
+{{- if $rec.enabled -}}
+{{- $name := printf "%s-reconciler" $root.Release.Name -}}
+{{- $ctx := dict "root" $root "component" "reconciler" -}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels: {{ include "tg.labels" $ctx | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  labels: {{ include "tg.labels" $ctx | nindent 4 }}
+spec:
+  schedule: {{ $rec.schedule | default "*/15 * * * *" | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels: {{ include "tg.labels" $ctx | nindent 8 }}
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels: {{ include "tg.labels" $ctx | nindent 12 }}
+          annotations:
+            tatarusgate.io/input-revision: {{ $root.Values.inputRevision | quote }}
+        spec:
+          serviceAccountName: {{ $name }}
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          hostNetwork: false
+          hostPID: false
+          hostIPC: false
+          restartPolicy: Never
+          nodeSelector:
+            kubernetes.io/os: linux
+            kubernetes.io/arch: amd64
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10017
+            runAsGroup: 10017
+            fsGroup: 10017
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile: {type: RuntimeDefault}
+          initContainers:
+            - name: stage-reconciler
+              image: {{ $root.Values.images.services | quote }}
+              imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+              securityContext:
+                runAsUser: 10017
+                {{- include "tg.lockdown" $ctx | nindent 16 }}
+              resources: {{ $root.Values.resources | toJson }}
+              command: ["/usr/local/bin/tatarusctl"]
+              args:
+                - stage-runtime
+                # fsGroup grants access to the volume roots. Only owner-private
+                # subdirectories are used for audit state and retained scans.
+                - --mkdir
+                - 0700:/state/witness/private
+                - --mkdir
+                - 0700:/state/checkpoints/private
+                - --mkdir
+                - 0700:/state/output/private
+                - --copy-dir
+                - /source/identity:/work/identity
+                - --copy-dir
+                - /source/checkpoint-key:/work/checkpoint-key
+                - --copy-dir
+                - /source/config:/work/config
+              volumeMounts:
+                - {name: runtime-private, mountPath: /work}
+                - {name: witness-state, mountPath: /state/witness}
+                - {name: checkpoint-store, mountPath: /state/checkpoints}
+                - {name: scan-output, mountPath: /state/output}
+                - {name: identity-source, mountPath: /source/identity, readOnly: true}
+                - {name: checkpoint-key-source, mountPath: /source/checkpoint-key, readOnly: true}
+                - {name: config-source, mountPath: /source/config, readOnly: true}
+          containers:
+            - name: reconciler
+              image: {{ $root.Values.images.services | quote }}
+              imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+              command: ["/usr/local/bin/tatarusctl"]
+              args:
+                - reconcile-wal
+                - --config
+                - /run/tatarus/config/reconciler.json
+                - --expected-identity
+                - {{ $rec.spiffeId | quote }}
+                - --output
+                - /var/lib/tatarus/output
+                - --auto-chain
+                - --checkpoint-store
+                - /var/lib/tatarus/checkpoints
+              securityContext:
+                runAsUser: 10017
+                {{- include "tg.lockdown" $ctx | nindent 16 }}
+              resources: {{ $root.Values.resources | toJson }}
+              volumeMounts:
+                - {name: runtime-private, mountPath: /run/tatarus, readOnly: true}
+                - {name: witness-state, mountPath: /var/lib/tatarus/witness, subPath: private}
+                - {name: checkpoint-store, mountPath: /var/lib/tatarus/checkpoints, subPath: private}
+                - {name: scan-output, mountPath: /var/lib/tatarus/output, subPath: private}
+                - {name: receipt-stream, mountPath: /var/lib/tatarus/receipts, readOnly: true}
+          volumes:
+            - name: identity-source
+              secret:
+                secretName: {{ $rec.identitySecret | default (printf "%s-identity" $name) | quote }}
+                defaultMode: 0400
+            - name: checkpoint-key-source
+              secret:
+                secretName: {{ $rec.checkpointKeySecret | default (printf "%s-checkpoint-key" $name) | quote }}
+                defaultMode: 0400
+            - name: config-source
+              configMap:
+                name: {{ $rec.configMap | default (printf "%s-config" $name) | quote }}
+                defaultMode: 0400
+            - name: runtime-private
+              emptyDir: {medium: Memory, sizeLimit: 4Mi}
+            - name: witness-state
+              persistentVolumeClaim: {claimName: {{ $rec.witnessClaim | quote }}}
+            - name: checkpoint-store
+              persistentVolumeClaim: {claimName: {{ $rec.checkpointStoreClaim | quote }}}
+            - name: scan-output
+              persistentVolumeClaim: {claimName: {{ $rec.outputClaim | quote }}}
+            - name: receipt-stream
+              persistentVolumeClaim: {claimName: {{ $rec.receiptStreamClaim | quote }}, readOnly: true}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-traffic
+spec:
+  podSelector:
+    matchLabels: {{ include "tg.labels" $ctx | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tatarusgate
+              app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+              app.kubernetes.io/component: wal
+      ports: [{protocol: TCP, port: 8443}]
+{{- end }}

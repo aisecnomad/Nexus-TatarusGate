@@ -17,6 +17,7 @@ for folder in (HERE, HERE.parent / "ci"):
 import release_distribution as distribution  # noqa: E402
 import release_candidate as candidate  # noqa: E402
 import acceptance  # noqa: E402
+import cyclonedx_validate  # noqa: E402
 import release_rebuild as rebuild  # noqa: E402
 import release_gate as gate  # noqa: E402
 
@@ -83,11 +84,14 @@ def component(package: dict, kinds: set[str], locked: dict, workspace: set[str])
         checksum = locked[key].get("checksum")
         if not isinstance(checksum, str) or not gate.SHA256_RE.fullmatch(checksum):
             raise ValueError("missing crate archive checksum")
+        purl = f"pkg:cargo/{name}@{version}"
+        result["bom-ref"] = purl
         result["hashes"] = [{"alg": "SHA-256", "content": checksum}]
-        result["purl"] = f"pkg:cargo/{name}@{version}"
+        result["purl"] = purl
     elif source is not None:
         raise ValueError("unsupported package source")
     else:
+        result["bom-ref"] = f"workspace:{name}@{version}"
         result["properties"].append({"name": "tatarus:cargo:workspace", "value": "true"})
     # Cargo license declarations need separate SPDX and policy review.
     license_text = package.get("license")
@@ -96,6 +100,7 @@ def component(package: dict, kinds: set[str], locked: dict, workspace: set[str])
             raise ValueError("invalid Cargo package license")
         if license_text:
             result["properties"].append({"name": "tatarus:cargo:license", "value": license_text})
+    cyclonedx_validate.add_cargo_license(result, license_text, package.get("license_file"))
     return result
 
 
@@ -121,18 +126,29 @@ def inventory(metadata: dict, messages: Path, executable: Path, lock: dict, comm
         raise ValueError("missing direct dependencies")
     subject = component(root, units[primary], locked, workspace)
     subject["type"] = "application"
+    subject["bom-ref"] = f"app:{subject['name']}@{subject['version']}"
     subject["hashes"] = [{"alg": "SHA-256", "content": candidate.digest(executable, 1 << 30)}]
-    parts = [component(packages[p], kinds, locked, workspace)
-             for p, kinds in units.items() if p != primary]
-    return {
+    parts = sorted(
+        (component(packages[p], kinds, locked, workspace) for p, kinds in units.items() if p != primary),
+        key=lambda p: (p["name"], p["version"], p.get("purl", "")),
+    )
+    bom = {
         "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
         "metadata": {"component": subject, "properties": [
             {"name": "tatarus:commit", "value": commit},
             {"name": "tatarus:scope", "value": "Cargo compiler artifacts including build dependencies"},
         ]},
-        "components": sorted(parts, key=lambda p: (p["name"], p["version"], p.get("purl", ""))),
+        "components": parts,
+        "dependencies": [{
+            "ref": subject["bom-ref"],
+            "dependsOn": [part["bom-ref"] for part in parts],
+        }],
         "compositions": [{"aggregate": "incomplete"}],
     }
+    cyclonedx_validate.validate_bom(
+        bom, mode="service", expected_name=executable.name, expected_sha256=subject["hashes"][0]["content"],
+    )
+    return bom
 
 
 def prepare(args: argparse.Namespace) -> bytes:
@@ -156,7 +172,8 @@ def prepare(args: argparse.Namespace) -> bytes:
             raise ValueError("inventory exceeds distribution limit")
         staged = Path(tmp) / "sbom"
         staged.write_bytes(output)
-        distribution.check_sbom(staged, args.service, bom["metadata"]["component"]["hashes"][0]["content"])
+        expected_sha = bom["metadata"]["component"]["hashes"][0]["content"]
+        distribution.check_sbom(staged, args.service, expected_sha)
         return output
 
 

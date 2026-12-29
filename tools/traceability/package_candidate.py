@@ -17,12 +17,14 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import zlib
 from urllib.parse import quote
 from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import build_candidate as builder  # noqa: E402
+import cyclonedx_validate  # noqa: E402
 
 candidate = builder.candidate
 distribution = builder.sbom.distribution
@@ -247,7 +249,22 @@ def docker_archive(saved: Path, target: Path, epoch: int) -> None:
     target.write_bytes(compressed(tar_bytes(files, epoch)))
 
 
-def docker_to_oci(saved: Path, target: Path, epoch: int) -> str:
+def docker_layer(data: bytes, expected: str, limit: int = 2 << 30) -> bytes:
+    """Docker saves either raw tar or gzip layers. A diff ID always names the uncompressed tar."""
+    if data.startswith(b"\x1f\x8b"):
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+                data = stream.read(limit + 1)
+        except (OSError, EOFError, zlib.error) as error:
+            raise ValueError("invalid compressed Docker layer") from error
+    if not 0 < len(data) <= limit:
+        raise ValueError("Docker layer exceeds limit or is empty")
+    if "sha256:" + sha(data) != expected:
+        raise ValueError("image layer hash mismatch")
+    return data
+
+
+def docker_to_oci(saved: Path, target: Path, epoch: int, *, tested_id: str | None = None) -> str:
     """Convert Docker's archive to content-addressed OCI without extracting files."""
     blobs: dict[str, tuple[bytes, int]] = {}
     with tarfile.open(saved, "r") as archive:
@@ -283,11 +300,42 @@ def docker_to_oci(saved: Path, target: Path, epoch: int) -> str:
         diff_ids = config["rootfs"].get("diff_ids")
         if not isinstance(diff_ids, list) or len(diff_ids) != len(manifests[0]["Layers"]):
             raise ValueError("image layer count differs")
-        for path, expected in zip(manifests[0]["Layers"], diff_ids, strict=True):
+        config_digest = "sha256:" + sha(saved_config)
+        # With the containerd image store the inspected ID can name the original
+        # manifest rather than the config. Verify that graph before re-encoding it.
+        source_layers = None
+        if tested_id is not None and tested_id != config_digest:
+            if not isinstance(tested_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", tested_id):
+                raise ValueError("invalid tested image ID")
+            index = json_object(read("index.json"))
+            descriptors = index.get("manifests")
+            if (index.get("schemaVersion") != 2 or not isinstance(descriptors, list)
+                    or len(descriptors) != 1 or not isinstance(descriptors[0], dict)):
+                raise ValueError("expected one saved image manifest")
+            ref = descriptors[0]
+            media = ref.get("mediaType")
+            raw = read("blobs/sha256/" + tested_id[7:])
+            source = json_object(raw)
+            if (media not in ("application/vnd.oci.image.manifest.v1+json",
+                              "application/vnd.docker.distribution.manifest.v2+json")
+                    or ref.get("digest") != tested_id or ref.get("size") != len(raw)
+                    or "sha256:" + sha(raw) != tested_id or source.get("schemaVersion") != 2
+                    or source.get("mediaType", media) != media or not isinstance(source.get("config"), dict)
+                    or source["config"].get("digest") != config_digest
+                    or source["config"].get("size") != len(saved_config)):
+                raise ValueError("saved Docker manifest differs from tested image")
+            source_layers = source.get("layers")
+            if not isinstance(source_layers, list) or len(source_layers) != len(diff_ids):
+                raise ValueError("saved Docker layer count differs")
+        for i, (path, expected) in enumerate(zip(manifests[0]["Layers"], diff_ids, strict=True)):
             data = read(path)
-            if "sha256:" + sha(data) != expected:
-                raise ValueError("image layer hash mismatch")
-            layers.append(blob(compressed(data), "application/vnd.oci.image.layer.v1.tar+gzip"))
+            if source_layers is not None:
+                ref = source_layers[i]
+                if (not isinstance(ref, dict) or ref.get("size") != len(data)
+                        or ref.get("digest") != "sha256:" + sha(data)):
+                    raise ValueError("Docker layer differs from tested manifest")
+            layer = docker_layer(data, expected)
+            layers.append(blob(compressed(layer), "application/vnd.oci.image.layer.v1.tar+gzip"))
         manifest = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
                     "config": blob(saved_config, "application/vnd.oci.image.config.v1+json"),
                     "layers": layers}
@@ -348,17 +396,44 @@ def base_packages(args: argparse.Namespace, base: str) -> bytes:
 
 def image_sbom(binary_bom: Path, name: str, digest: str, base: str, packages: bytes) -> dict:
     inventory = distribution.load_object(binary_bom)
-    components = [inventory["metadata"]["component"], *inventory["components"]]
+    app_comp = dict(inventory["metadata"]["component"])
+    app_ref = app_comp.get("bom-ref") or f"app:{app_comp['name']}@{app_comp.get('version', '0.1.0')}"
+    app_comp["bom-ref"] = app_ref
+    components = [app_comp]
+    dep_refs = [app_ref]
+    for comp in inventory["components"]:
+        copy_comp = dict(comp)
+        if "bom-ref" not in copy_comp:
+            copy_comp["bom-ref"] = copy_comp.get("purl") or f"lib:{copy_comp['name']}@{copy_comp.get('version', '0')}"
+        components.append(copy_comp)
     for line in packages.decode("utf-8").splitlines():
         package, version, arch = line.split("\t")
-        components.append({"type": "library", "name": package, "version": version,
+        purl = "pkg:deb/debian/" + quote(package, safe="") + "@" + quote(version, safe="") + "?arch=" + arch
+        components.append({"bom-ref": purl, "type": "library", "name": package, "version": version,
                            "properties": [{"name": "tatarusgate:debian-architecture", "value": arch}],
-                           "purl": "pkg:deb/debian/" + quote(package, safe="") + "@" + quote(version, safe="") + "?arch=" + arch})
+                           "purl": purl})
+        dep_refs.append(purl)
+    manifest_hex = digest.removeprefix("sha256:")
+    container_ref = f"container:{name}@{manifest_hex[:12]}"
     return {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
-            "metadata": {"component": {"type": "container", "name": name,
-                          "hashes": [{"alg": "SHA-256", "content": digest.removeprefix("sha256:")}],
+            "metadata": {"component": {"bom-ref": container_ref, "type": "container", "name": name,
+                          "version": app_comp.get("version", "0.1.0"),
+                          "hashes": [{"alg": "SHA-256", "content": manifest_hex}],
                           "properties": [{"name": "tatarusgate:base-image", "value": base}]}},
-            "components": components}
+            "components": components,
+            "dependencies": [{"ref": container_ref, "dependsOn": dep_refs}, *inventory.get("dependencies", [])]}
+
+
+def check_image_inventory(bom: dict, service_bom: dict, base: str) -> None:
+    """Bind the embedded application and its dependency graph to the reviewed inventory."""
+    props = bom["metadata"]["component"]["properties"]
+    if [entry["value"] for entry in props if entry["name"] == "tatarusgate:base-image"] != [base]:
+        raise ValueError("container base image differs from the pinned runtime")
+    service = [service_bom["metadata"]["component"], *service_bom["components"]]
+    if (bom["components"][:len(service)] != service
+            or any(not c.get("purl", "").startswith("pkg:deb/debian/") for c in bom["components"][len(service):])
+            or bom["dependencies"][1:] != service_bom.get("dependencies")):
+        raise ValueError("container inventory differs from the reviewed service inventory")
 
 
 def package(args: argparse.Namespace) -> dict:
@@ -401,6 +476,9 @@ def package(args: argparse.Namespace) -> dict:
         images = {}
         if args.images:
             docker(args, "pull", "--platform", "linux/amd64", base)
+            base_layers = json.loads(docker(args, "image", "inspect", base))[0]["RootFS"]["Layers"]
+            if not isinstance(base_layers, list) or not base_layers:
+                raise ValueError("pinned runtime has no image layers")
             packages = base_packages(args, base)
             (result / "images").mkdir()
         for name in candidate.BINARIES:
@@ -416,6 +494,8 @@ def package(args: argparse.Namespace) -> dict:
             (context / "Dockerfile").write_text(dockerfile)
             if not args.images:
                 continue
+            for path in (context, *context.rglob("*")):
+                os.utime(path, (epoch, epoch), follow_symlinks=False)
             tag = "tatarusgate-engineering/" + name + ":" + commit[:12]
             docker(args, "buildx", "build", "--load", "--platform", "linux/amd64", "--provenance=false",
                    "--sbom=false", "--network=none", "--build-arg", "SOURCE_DATE_EPOCH=" + str(epoch),
@@ -430,16 +510,20 @@ def package(args: argparse.Namespace) -> dict:
             saved = stage / (name + ".docker.tar")
             docker(args, "save", tag, output=saved)
             archive = result / "images" / (name + ".oci.tar")
-            digest = docker_to_oci(saved, archive, epoch)
+            digest = docker_to_oci(saved, archive, epoch, tested_id=inspection["Id"])
             docker_path = result / "images" / (name + ".docker.tar.gz")
             docker_archive(saved, docker_path, epoch)
             saved.unlink()
-            images[name] = {"manifest_digest": digest, "image_config_digest": inspection["Id"],
-                            "smoke": "help-exited-zero-nonroot-readonly-network-none"}
             image_payload = {"usr/local/bin/" + name: ((context / "binary").read_bytes(), 0o555)}
             image_payload.update({"usr/share/tatarusgate/" + entry: (metadata[entry], 0o444)
                                   for entry in ("build.json", "inventory.json", "runtime.lock.json", "LICENSE", name + ".cdx.json")})
-            verify_oci(archive, images[name], name, commit, image_payload)
+            info = inspect_oci(archive, name, commit, image_payload)
+            if info["manifest_digest"] != digest:
+                raise ValueError("OCI manifest differs after export")
+            if info["diff_ids"][:len(base_layers)] != base_layers or len(info["diff_ids"]) <= len(base_layers):
+                raise ValueError("OCI image layers differ from the pinned runtime")
+            images[name] = {"manifest_digest": digest, "image_config_digest": info["image_config_digest"],
+                            "smoke": "help-exited-zero-nonroot-readonly-network-none"}
             verify_docker(docker_path, images[name], name, commit, epoch)
             bom = image_sbom(source / "attachments" / (name + ".cdx.json"), name, digest, base, packages)
             (result / "images" / (name + ".cdx.json")).write_bytes(candidate.encode(bom))
@@ -502,7 +586,12 @@ def check_deb(path: Path, payload: dict[str, tuple[bytes, int]], version: str, e
     check_tar(io.BytesIO(members["data.tar.gz"]), files, epoch, parents=True)
 
 
-def check_image_layer(data: bytes, expected: dict[str, tuple[bytes, int]], seen: set[str]) -> None:
+RUNTIME_LIBRARIES = ("libc.so.6", "libgcc_s.so.1")
+RUNTIME_PATHS = {f"{prefix}/x86_64-linux-gnu/{lib}" for prefix in ("lib", "usr/lib") for lib in RUNTIME_LIBRARIES}
+
+
+def check_image_layer(data: bytes, expected: dict[str, tuple[bytes, int]], seen: set[str],
+                      positions: dict[str, int] | None = None, layer: int = 0, app: str | None = None) -> None:
     """Track the packaged paths through the OCI filesystem overlay."""
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
         for entry in members(archive, 65536):
@@ -510,11 +599,29 @@ def check_image_layer(data: bytes, expected: dict[str, tuple[bytes, int]], seen:
             if Path(path).is_absolute() or ".." in Path(path).parts:
                 raise ValueError("unsafe OCI layer path")
             parent, name = str(Path(path).parent), Path(path).name
-            if name == ".wh..wh..opq":
-                seen.difference_update(item for item in list(seen) if parent == "." or item.startswith(parent + "/"))
-            elif name.startswith(".wh."):
-                removed = str(Path(parent) / name[4:])
-                seen.difference_update(item for item in list(seen) if item == removed or item.startswith(removed + "/"))
+            if name.startswith(".wh."):
+                opaque = name == ".wh..wh..opq"
+                removed = parent if opaque else str(Path(parent) / name[4:])
+                tracked = seen | (positions or {}).keys()
+                for item in tracked:
+                    if removed == "." or (not opaque and item == removed) or item.startswith(removed + "/"):
+                        seen.discard(item)
+                        if positions is not None:
+                            positions.pop(item, None)
+            if positions is not None:
+                if not entry.isdir() or not entry.mode & 1:
+                    for item in list(positions):
+                        if item.startswith(path + "/"):
+                            del positions[item]
+                if path in RUNTIME_PATHS or path == app:
+                    positions.pop(path, None)
+                    if entry.isfile() and entry.size > 0:
+                        if path in RUNTIME_PATHS:
+                            with archive.extractfile(entry) as stream:
+                                header = stream.read(20)
+                            if (header[:6] != b"\x7fELF\x02\x01" or header[16:20] != b"\x03\x00\x3e\x00"):
+                                raise ValueError("expected an amd64 runtime library")
+                        positions[path] = layer
             for target in expected:
                 if (path == "." or target.startswith(path + "/")) and (not entry.isdir() or not entry.mode & 1):
                     raise ValueError("OCI package parent is not traversable")
@@ -565,26 +672,36 @@ def verify_docker(path: Path, expected: dict, service: str, commit: str, epoch: 
         if not isinstance(diff_ids, list) or len(diff_ids) != len(manifest["Layers"]):
             raise ValueError("Docker import layer count differs")
         for name, digest in zip(manifest["Layers"], diff_ids, strict=True):
-            if "sha256:" + sha(read(name)) != digest:
-                raise ValueError("Docker and OCI layers differ")
+            docker_layer(read(name), digest)
 
 
 def verify_oci(path: Path, expected: dict, service: str, commit: str,
                payload: dict[str, tuple[bytes, int]] | None = None) -> None:
     """Check the complete OCI descriptor graph without trusting archive paths."""
-    with tarfile.open(path, "r") as archive:
+    info = inspect_oci(path, service, commit, payload)
+    if any(info[key] != expected[key] for key in ("manifest_digest", "image_config_digest")):
+        raise ValueError("OCI descriptor differs from approved inventory")
+
+
+def inspect_oci(path: Path, service: str, commit: str,
+                payload: dict[str, tuple[bytes, int]] | None = None) -> dict:
+    """Return validated manifest bytes for signing, using the same checks as packaging."""
+    with tarfile.open(path, "r:") as archive:
         entries = members(archive)
         table = {entry.name: entry for entry in entries}
         if len(table) != len(entries):
             raise ValueError("duplicate OCI archive member")
-        if any(not entry.isfile() or entry.size > 2 << 30 for entry in table.values()):
+        if any(Path(name).is_absolute() or ".." in Path(name).parts for name in table):
+            raise ValueError("unsafe path in OCI archive")
+        if any(not entry.isfile() or entry.sparse is not None or not 0 < entry.size <= 2 << 30
+               for entry in table.values()):
             raise ValueError("invalid OCI archive member")
         visited = {"index.json", "oci-layout"}
 
-        def read(name: str) -> bytes:
+        def read(name: str, limit: int = 1 << 20) -> bytes:
             entry = table.get(name)
-            if entry is None:
-                raise ValueError("missing OCI member")
+            if entry is None or entry.size > limit:
+                raise ValueError("missing or oversized OCI member")
             stream = archive.extractfile(entry)
             if stream is None:
                 raise ValueError("invalid OCI member stream")
@@ -594,11 +711,12 @@ def verify_oci(path: Path, expected: dict, service: str, commit: str,
             if not isinstance(descriptor, dict):
                 raise ValueError("invalid OCI descriptor")
             digest = descriptor.get("digest", "")
-            if (descriptor.get("mediaType") != media or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
-                    or not isinstance(descriptor.get("size"), int)):
+            if (descriptor.get("mediaType") != media or not isinstance(digest, str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                    or type(descriptor.get("size")) is not int or "urls" in descriptor or "data" in descriptor):
                 raise ValueError("invalid OCI descriptor")
             name = "blobs/sha256/" + digest[7:]
-            data = read(name)
+            data = read(name, 2 << 30 if media.endswith("+gzip") else 1 << 20)
             if len(data) != descriptor["size"] or "sha256:" + sha(data) != digest:
                 raise ValueError("OCI descriptor hash mismatch")
             visited.add(name)
@@ -609,21 +727,23 @@ def verify_oci(path: Path, expected: dict, service: str, commit: str,
         index = json_object(read("index.json"))
         if (index.get("schemaVersion") != 2 or not isinstance(index.get("manifests"), list)
                 or len(index["manifests"]) != 1 or not isinstance(index["manifests"][0], dict)
-                or index["manifests"][0].get("digest") != expected["manifest_digest"]
+                or index.get("mediaType") != "application/vnd.oci.image.index.v1+json"
                 or index["manifests"][0].get("platform") != {"architecture": "amd64", "os": "linux"}):
             raise ValueError("unexpected OCI index")
-        manifest = json_object(blob(index["manifests"][0], "application/vnd.oci.image.manifest.v1+json"))
+        manifest_bytes = blob(index["manifests"][0], "application/vnd.oci.image.manifest.v1+json")
+        manifest = json_object(manifest_bytes)
         if (manifest.get("schemaVersion") != 2 or not isinstance(manifest.get("layers"), list)
+                or manifest.get("mediaType") != "application/vnd.oci.image.manifest.v1+json"
                 or not 1 <= len(manifest["layers"]) <= 128):
             raise ValueError("unexpected OCI manifest")
-        config = json_object(blob(manifest["config"], "application/vnd.oci.image.config.v1+json"))
+        config = json_object(blob(manifest.get("config"), "application/vnd.oci.image.config.v1+json"))
         if (not isinstance(config.get("config"), dict) or not isinstance(config["config"].get("Labels"), dict)
-                or manifest["config"]["digest"] != expected["image_config_digest"]
                 or config.get("architecture") != "amd64" or config.get("os") != "linux"
                 or config["config"].get("User") != "65532:65532"
                 or config["config"].get("Entrypoint") != ["/usr/local/bin/" + service]
                 or config["config"].get("Cmd") not in (None, [])
-                or config["config"]["Labels"].get("org.opencontainers.image.revision") != commit):
+                or config["config"]["Labels"].get("org.opencontainers.image.revision") != commit
+                or config["config"]["Labels"].get("org.opencontainers.image.base.name") != runtime_policy()["image"]):
             raise ValueError("unexpected OCI runtime configuration")
         if not isinstance(config.get("rootfs"), dict):
             raise ValueError("invalid image root filesystem metadata")
@@ -631,7 +751,8 @@ def verify_oci(path: Path, expected: dict, service: str, commit: str,
         if not isinstance(diff_ids, list) or len(diff_ids) != len(manifest["layers"]):
             raise ValueError("OCI layer count differs")
         seen = set()
-        for descriptor, expected_diff in zip(manifest["layers"], diff_ids, strict=True):
+        positions = {}
+        for number, (descriptor, expected_diff) in enumerate(zip(manifest["layers"], diff_ids, strict=True)):
             layer = blob(descriptor, "application/vnd.oci.image.layer.v1.tar+gzip")
             digest, length = hashlib.sha256(), 0
             with gzip.GzipFile(fileobj=io.BytesIO(layer)) as stream:
@@ -642,12 +763,19 @@ def verify_oci(path: Path, expected: dict, service: str, commit: str,
                         raise ValueError("OCI layer exceeds limit")
             if "sha256:" + digest.hexdigest() != expected_diff:
                 raise ValueError("OCI uncompressed layer differs")
-            if payload is not None:
-                check_image_layer(layer, payload, seen)
+            check_image_layer(layer, payload or {}, seen, positions, number, "usr/local/bin/" + service)
+        app_layer = positions.get("usr/local/bin/" + service, -1)
+        present = {Path(path).name for path, number in positions.items()
+                   if path in RUNTIME_PATHS and number < app_layer}
+        if present != set(RUNTIME_LIBRARIES):
+            raise ValueError("OCI image lacks the required runtime libraries below the service layer")
         if payload is not None and seen != set(payload):
             raise ValueError("OCI image lacks candidate files")
         if set(table) != visited:
             raise ValueError("unexpected OCI members")
+        return {"manifest_digest": index["manifests"][0]["digest"],
+                "image_config_digest": manifest["config"]["digest"], "manifest_bytes": manifest_bytes,
+                "diff_ids": diff_ids}
 
 
 def verify(root: Path) -> dict:
@@ -729,13 +857,13 @@ def verify(root: Path) -> dict:
         verify_oci(root / "images" / (name + ".oci.tar"), expected, name, record["commit"], image_payload)
         verify_docker(root / "images" / (name + ".docker.tar.gz"), expected, name, record["commit"], epoch)
         bom = distribution.load_object(root / "images" / (name + ".cdx.json"))
-        metadata = bom.get("metadata")
-        component = metadata.get("component") if isinstance(metadata, dict) else None
-        if not isinstance(component, dict):
-            raise ValueError("invalid image SBOM metadata")
-        if (component.get("type") != "container" or component.get("name") != name
-                or component.get("hashes") != [{"alg": "SHA-256", "content": expected["manifest_digest"][7:]}]):
-            raise ValueError("image SBOM subject differs")
+        cyclonedx_validate.validate_bom(
+            bom,
+            mode="container",
+            expected_name=name,
+            expected_sha256=expected["manifest_digest"][7:],
+        )
+        check_image_inventory(bom, json_object(bom_bytes), record["runtime"]["image"])
     with (root / archive_name).open("rb") as stream:
         check_tar(stream, payload, epoch)
     check_deb(root / deb_name, payload, version, epoch)

@@ -16,6 +16,12 @@ from unittest.mock import patch
 import package_candidate as packaging
 
 
+def runtime_layer():
+    header = b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\x3e\x00"
+    return packaging.tar_bytes({"usr/lib/x86_64-linux-gnu/" + name: (header + name.encode(), 0o755)
+                                for name in packaging.RUNTIME_LIBRARIES}, 1700000000)
+
+
 class Packaging(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -276,18 +282,80 @@ class Packaging(unittest.TestCase):
             self.assertNotIn("RUN ", text)
             self.assertEqual((context / "binary").read_bytes(), (self.source / "binaries" / name).read_bytes())
 
-    def docker_archive(self, corrupt=False):
-        layer = packaging.tar_bytes({"usr/bin/example": (b"executable", 0o555)}, 1700000000)
+    def docker_archive(self, corrupt=False, zipped=False, base=True, with_runtime=True):
+        layer = packaging.tar_bytes({"usr/local/bin/tatarusctl": (b"executable", 0o555)}, 1700000000)
+        files = {"runtime.tar": runtime_layer()} if with_runtime else {}
+        files["layer.tar"] = layer
+        labels = {"org.opencontainers.image.revision": "a" * 40}
+        if base:
+            labels["org.opencontainers.image.base.name"] = packaging.runtime_policy()["image"]
         config = {"architecture": "amd64", "os": "linux", "rootfs": {
-                  "type": "layers", "diff_ids": ["sha256:" + packaging.sha(layer)]},
-                  "config": {"User": "65532:65532", "Entrypoint": ["/usr/local/bin/tatarusctl"],
-                             "Labels": {"org.opencontainers.image.revision": "a" * 40}}}
-        manifest = [{"Config": "config.json", "Layers": ["layer.tar"], "RepoTags": ["test:latest"]}]
+                  "type": "layers", "diff_ids": ["sha256:" + packaging.sha(raw) for raw in files.values()]},
+                  "config": {"User": "65532:65532", "Entrypoint": ["/usr/local/bin/tatarusctl"], "Labels": labels}}
+        manifest = [{"Config": "config.json", "Layers": list(files),
+                     "RepoTags": ["tatarusgate-engineering/tatarusctl:" + "a" * 12]}]
+        if corrupt:
+            files["layer.tar"] += b"corruption"
         saved = self.root / "saved.tar"
-        saved.write_bytes(packaging.tar_bytes({"config.json": (json.dumps(config).encode(), 0o644),
-                          "manifest.json": (json.dumps(manifest).encode(), 0o644),
-                          "layer.tar": (layer + b"corruption" if corrupt else layer, 0o644)}, 1700000000))
+        entries = {name: (gzip.compress(data, mtime=1234) if zipped else data, 0o644)
+                   for name, data in files.items()}
+        entries.update({"config.json": (json.dumps(config).encode(), 0o644),
+                        "manifest.json": (json.dumps(manifest).encode(), 0o644)})
+        saved.write_bytes(packaging.tar_bytes(entries, 1700000000))
         return saved, layer
+
+    def test_gzip_and_plain_saves_produce_same_oci_and_both_verify(self):
+        results = []
+        for zipped in (False, True):
+            saved, layer = self.docker_archive(zipped=zipped)
+            archive = self.root / "docker.tar.gz"
+            target = self.root / "image.oci.tar"
+            packaging.docker_archive(saved, archive, 1700000000)
+            packaging.docker_to_oci(saved, target, 1700000000)
+            info = packaging.inspect_oci(target, "tatarusctl", "a" * 40)
+            packaging.verify_docker(archive, info, "tatarusctl", "a" * 40, 1700000000)
+            results.append(target.read_bytes())
+        self.assertEqual(*results)
+        for data in (gzip.compress(layer)[:-3], gzip.compress(b"other"), gzip.compress(layer)):
+            with self.assertRaises(ValueError):
+                packaging.docker_layer(data, "sha256:" + packaging.sha(layer), limit=100)
+
+    def test_inspected_id_must_name_the_config_or_verified_source_manifest(self):
+        saved, _ = self.docker_archive(zipped=True)
+        with tarfile.open(saved) as tar:
+            files = {m.name: (tar.extractfile(m).read(), 0o644) for m in tar}
+
+        def descriptor(data):
+            return {"digest": "sha256:" + packaging.sha(data), "size": len(data)}
+
+        config = descriptor(files["config.json"][0])
+        media = "application/vnd.docker.distribution.manifest.v2+json"
+        source = {"schemaVersion": 2, "mediaType": media, "config": config,
+                  "layers": [descriptor(files[name][0]) for name in ("runtime.tar", "layer.tar")]}
+        raw = json.dumps(source).encode()
+        ref = {**descriptor(raw), "mediaType": media}
+        files["index.json"] = (json.dumps({"schemaVersion": 2, "manifests": [ref]}).encode(), 0o644)
+        files["blobs/sha256/" + ref["digest"][7:]] = (raw, 0o644)
+        saved.write_bytes(packaging.tar_bytes(files, 1700000000))
+        target = self.root / "out.tar"
+        for tested in (config["digest"], ref["digest"]):
+            packaging.docker_to_oci(saved, target, 1700000000, tested_id=tested)
+            result = packaging.inspect_oci(target, "tatarusctl", "a" * 40)
+            self.assertEqual(result["image_config_digest"], config["digest"])
+        with self.assertRaises(ValueError):
+            packaging.docker_to_oci(saved, target, 1700000000, tested_id="sha256:" + "f" * 64)
+        files["config.json"] = (files["config.json"][0] + b" ", 0o644)
+        saved.write_bytes(packaging.tar_bytes(files, 1700000000))
+        with self.assertRaisesRegex(ValueError, "differs from tested"):
+            packaging.docker_to_oci(saved, target, 1700000000, tested_id=ref["digest"])
+
+    def test_base_label_and_runtime_must_be_present(self):
+        for options, reason in (({"base": False}, "runtime configuration"), ({"with_runtime": False}, "runtime libraries")):
+            saved, _ = self.docker_archive(**options)
+            target = self.root / "image.oci.tar"
+            packaging.docker_to_oci(saved, target, 1700000000)
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, reason):
+                packaging.inspect_oci(target, "tatarusctl", "a" * 40)
 
     def test_oci_export_cryptographically_binds_config_and_layers(self):
         saved, layer = self.docker_archive()
@@ -300,7 +368,7 @@ class Packaging(unittest.TestCase):
             data = archive.extractfile("blobs/sha256/" + digest.split(":")[1]).read()
             self.assertEqual("sha256:" + packaging.sha(data), digest)
             manifest = json.loads(data)
-            layer_descriptor = manifest["layers"][0]
+            layer_descriptor = manifest["layers"][-1]
             payload = archive.extractfile("blobs/sha256/" + layer_descriptor["digest"].split(":")[1]).read()
             self.assertEqual(packaging.sha(payload), layer_descriptor["digest"].split(":")[1])
             self.assertEqual(gzip.decompress(payload), layer)
@@ -331,7 +399,7 @@ class Packaging(unittest.TestCase):
         self.assertEqual(first.read_bytes(), second.read_bytes())
         with tarfile.open(first) as archive:
             self.assertEqual(archive.extractfile("layer.tar").read(), layer)
-            self.assertEqual(set(archive.getnames()), {"manifest.json", "config.json", "layer.tar"})
+            self.assertEqual(set(archive.getnames()), {"manifest.json", "config.json", "layer.tar", "runtime.tar"})
 
     def test_oci_file_hash_and_parent_permissions_are_checked(self):
         payload = {"usr/share/tatarusgate/build.json": (b"metadata", 0o444)}

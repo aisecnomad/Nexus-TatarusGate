@@ -65,13 +65,18 @@ def prepare(args: argparse.Namespace) -> bytes:
 
 def check_run(tag: str, commit: str) -> None:
     lock = gate.read_lock(rebuild.HERE / "release.lock")
+    check_protected_push(lock, tag, commit, lock["RELEASE_ENTRY_POINT"])
+
+
+def check_protected_push(lock: dict, tag: str, commit: str, workflow: str) -> None:
+    """Each caller supplies its fixed entry point, never a workflow selected by the CLI."""
     repo, ref = lock["RELEASE_SOURCE_REPOSITORY"], "refs/tags/" + tag
     expected = {
         "GITHUB_REPOSITORY": repo, "GITHUB_REPOSITORY_ID": lock["RELEASE_SOURCE_REPOSITORY_ID"],
         "GITHUB_REPOSITORY_OWNER_ID": lock["RELEASE_SOURCE_OWNER_ID"],
         "GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": tag, "GITHUB_REF_PROTECTED": "true", "GITHUB_REF": ref,
         "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": commit, "GITHUB_WORKFLOW_SHA": commit,
-        "GITHUB_WORKFLOW_REF": f"{repo}/{lock['RELEASE_ENTRY_POINT']}@{ref}",
+        "GITHUB_WORKFLOW_REF": f"{repo}/{workflow}@{ref}",
     }
     if not gate.TAG_RE.fullmatch(tag) or not gate.SHA1_RE.fullmatch(commit) or any(
             os.environ.get(key) != value for key, value in expected.items()):
@@ -80,25 +85,29 @@ def check_run(tag: str, commit: str) -> None:
 
 def read_inputs(oid: str, tag: str, target: Path) -> None:
     """Read only plain, size-bounded blobs from a reviewed later main commit."""
+    read_approved_tree(oid, tag, target, "release-requests", PUBLIC_INPUTS)
+
+
+def read_approved_tree(oid: str, tag: str, target: Path, folder: str, limits: dict[str, int]) -> None:
     if not gate.SHA1_RE.fullmatch(oid) or not gate.TAG_RE.fullmatch(tag):
         raise ValueError("expected an immutable input commit and final tag")
     if rebuild.run("request object", "git", "cat-file", "-t", oid) != b"commit\n":
         raise ValueError("expected an input commit")
     rebuild.run("request ancestry", "git", "merge-base", "--is-ancestor", oid,
                 rebuild.exact_ref("refs/remotes/origin/main"))
-    tree = f"{oid}:release-requests/{tag}"
+    tree = f"{oid}:{folder}/{tag}"
     for entry in rebuild.run("request directory", "git", "ls-tree", "-lz", tree).split(b"\0")[:-1]:
         meta, name = entry.decode("ascii").split("\t", 1)
         mode, kind, blob, size = meta.split()
-        if (mode != "100644" or kind != "blob" or name not in PUBLIC_INPUTS
-                or not 0 < int(size) <= PUBLIC_INPUTS[name]):
+        if (mode != "100644" or kind != "blob" or name not in limits
+                or not 0 < int(size) <= limits[name]):
             raise ValueError("unexpected public signing input")
         data = rebuild.run("request file", "git", "cat-file", "blob", blob)
         if len(data) != int(size):
             raise ValueError("signing input size changed")
         with (target / name).open("xb") as file:
             file.write(data)
-    exact(target, set(PUBLIC_INPUTS))
+    exact(target, set(limits))
 
 
 def verify_request(directory: Path, build: dict, expected: str) -> bytes:
@@ -116,6 +125,11 @@ def verify_request(directory: Path, build: dict, expected: str) -> bytes:
 def authorize(args: argparse.Namespace) -> bytes:
     """Return one single-subject SLSA matrix entry per verified executable."""
     check_run(args.tag, args.commit)
+    return authorize_services(args)
+
+
+def authorize_services(args: argparse.Namespace) -> bytes:
+    """Verify the independent builder and both service approvals after checking the workflow."""
     args.output.mkdir(mode=0o700)
     with TemporaryDirectory(dir=args.output) as tmp:
         private = Path(tmp)

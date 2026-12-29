@@ -126,7 +126,7 @@ def collect(package, locks):
         require({"LICENSE", "aws-lc/LICENSE", "aws-lc/third_party/fiat/LICENSE"} <= documents.keys(),
                 "embedded AWS-LC or Fiat Cryptography notices are missing")
     return {"name": name, "version": version, "archive_sha256": locked,
-            "license": manifest.get("license") or explicit, "authors": manifest.get("authors", []),
+            "license": manifest.get("license"), "license_file": explicit, "authors": manifest.get("authors", []),
             "repository": manifest.get("repository")}, documents
 
 
@@ -178,7 +178,8 @@ def main():
     for package in sorted(dependency_set(root), key=lambda p: (p["name"], p["version"])):
         record, documents = collect(package, locks)
         record["documents"] = {}
-        output.extend((f'{record["name"]} {record["version"]} — {record["license"]}',
+        license_display = record["license"] or record["license_file"]
+        output.extend((f'{record["name"]} {record["version"]} — {license_display}',
                        f'Cargo archive SHA-256 {record["archive_sha256"]}'))
         if record["authors"]:
             output.append("Authors: " + ", ".join(record["authors"]))
@@ -216,26 +217,37 @@ def main():
         write_atomic(args.inventory, json.dumps(inventory, indent=2, sort_keys=True) + "\n")
     if args.cyclonedx:
         from urllib.parse import quote
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "traceability"))
+        from cyclonedx_validate import add_cargo_license
+        subject_ref = "app:tatarusgate-services@0.1.0-pre.1a.1"
+        components = []
+        for p in packages:
+            purl = f"pkg:cargo/{quote(p['name'], safe='')}@{quote(p['version'], safe='')}"
+            entry = {
+                "bom-ref": purl,
+                "type": "library",
+                "name": p["name"],
+                "version": p["version"],
+                "purl": purl,
+                "hashes": [{"alg": "SHA-256", "content": p["archive_sha256"]}],
+            }
+            add_cargo_license(entry, p["license"], p["license_file"])
+            components.append(entry)
         bom = {
             "bomFormat": "CycloneDX",
             "specVersion": "1.6",
             "version": 1,
             "metadata": {
                 "component": {
+                    "bom-ref": subject_ref,
                     "type": "application",
                     "name": "tatarusgate-services",
                     "version": "0.1.0-pre.1a.1",
                 }
             },
-            "components": [
-                {
-                    "type": "library",
-                    "name": p["name"],
-                    "version": p["version"],
-                    "purl": f"pkg:cargo/{quote(p['name'], safe='')}@{quote(p['version'], safe='')}",
-                    "hashes": [{"alg": "SHA-256", "content": p["archive_sha256"]}],
-                }
-                for p in packages
+            "components": components,
+            "dependencies": [
+                {"ref": subject_ref, "dependsOn": [c["bom-ref"] for c in components]}
             ],
         }
         write_atomic(args.cyclonedx, json.dumps(bom, indent=2, sort_keys=True) + "\n")

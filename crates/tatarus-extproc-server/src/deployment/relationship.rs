@@ -185,6 +185,7 @@ pub(crate) struct RelationshipCheckInput<'a> {
     pub(crate) subject: &'a Subject,
     pub(crate) task_id_raw: &'a str,
     pub(crate) arguments: &'a Object,
+    pub(crate) tool_name: &'a tatarus_core::ToolName,
     pub(crate) tool_effect: Effect,
     pub(crate) trace_id: &'a TraceId,
     pub(crate) clock: &'a dyn Clock,
@@ -316,14 +317,18 @@ impl RelationshipGate {
 
     /// Evaluates the configured Gate 5 relationship check for `input.route`, if any.
     ///
-    /// Returns `Ok(())` when the route has no rule and targets an unprotected
-    /// backend, when the call has no record on an optional-record route
-    /// (`LIFE-051`), or when OpenFGA confirms both user relationship and
-    /// task-scope membership (`POL-129`). Returns `Err(Refusal)` on denial
-    /// (`403 PolicyDenied`)—including any unguarded route targeting a protected
-    /// backend (`N6`) and any rule route a bound Registry placed outside the
-    /// gate's tenant—or outage/poisoned lock (`503 DependencyUnavailable`).
-    pub(crate) fn check(&self, input: &RelationshipCheckInput<'_>) -> Result<(), Refusal> {
+    /// Returns `Ok(Some(proof))` only when OpenFGA affirmatively verified both
+    /// user relationship and task-scope membership (`POL-129`) for an explicit
+    /// record argument. Returns `Ok(None)` when the route has no rule and targets
+    /// an unprotected backend or when an optional record argument was omitted
+    /// (`LIFE-051`). Returns `Err(Refusal)` on denial (`403 PolicyDenied`)—including
+    /// any unguarded route targeting a protected backend (`N6`) and any rule route
+    /// a bound Registry placed outside the gate's tenant—or outage/poisoned lock
+    /// (`503 DependencyUnavailable`).
+    pub(crate) fn check(
+        &self,
+        input: &RelationshipCheckInput<'_>,
+    ) -> Result<Option<VerifiedRecordAccess>, Refusal> {
         let rule = {
             let bindings = self.bindings.lock().map_err(|_| {
                 Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
@@ -340,10 +345,10 @@ impl RelationshipGate {
                     return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize)
                         .with_trace(input.trace_id.clone()));
                 }
-                None => return Ok(()),
+                None => return Ok(None),
             }
         };
-        let record = match input.arguments.get(&rule.record_arg) {
+        let (record, record_raw) = match input.arguments.get(&rule.record_arg) {
             Some(Value::String(raw)) => {
                 // Reject embedded colons so a caller cannot override `record_type`.
                 if raw.contains(':') {
@@ -355,7 +360,7 @@ impl RelationshipGate {
                         Refusal::new(Reason::PolicyDenied, Stage::Authorize)
                             .with_trace(input.trace_id.clone())
                     })?;
-                Some(parsed)
+                (Some(parsed), Some(raw.clone()))
             }
             Some(_) => {
                 // Present but non-string argument must fail closed rather than bypass Gate 5.
@@ -366,7 +371,7 @@ impl RelationshipGate {
                 return Err(Refusal::new(Reason::PolicyDenied, Stage::Authorize)
                     .with_trace(input.trace_id.clone()));
             }
-            None => None,
+            None => (None, None),
         };
 
         let task_id = TaskId::parse(input.task_id_raw).map_err(|_| {
@@ -387,7 +392,14 @@ impl RelationshipGate {
 
         let mut store = self.store.handle();
         match self.adapter.evaluate(&query, &mut *store, input.clock) {
-            RelationshipOutcome::Allowed { .. } | RelationshipOutcome::Skipped { .. } => Ok(()),
+            RelationshipOutcome::Allowed { .. } => Ok(record_raw.map(|raw| VerifiedRecordAccess {
+                tenant: self.tenant.clone(),
+                backend: input.backend.clone(),
+                subject: input.subject.clone(),
+                tool: input.tool_name.clone(),
+                record_raw: raw,
+            })),
+            RelationshipOutcome::Skipped { .. } => Ok(None),
             RelationshipOutcome::Denied { reason, .. } => {
                 Err(Refusal::new(reason, Stage::Authorize).with_trace(input.trace_id.clone()))
             }
@@ -397,5 +409,193 @@ impl RelationshipGate {
                     .with_retry_after_secs(outage.retry_after_secs))
             }
         }
+    }
+}
+
+/// Unforgeable witness produced exclusively when Gate 5 ([`RelationshipGate::check`])
+/// receives an affirmative OpenFGA `Allowed` decision for a concrete record argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedRecordAccess {
+    tenant: Namespace,
+    backend: BackendName,
+    subject: Subject,
+    tool: tatarus_core::ToolName,
+    record_raw: String,
+}
+
+std::thread_local! {
+    static ACTIVE_RECORD_PROOF: std::cell::RefCell<Option<VerifiedRecordAccess>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard binding one Gate 5 [`VerifiedRecordAccess`] to the immediately
+/// following synchronous [`tatarus_engine::DecisionEngine::evaluate_call`] on
+/// the same thread, clearing it unconditionally on drop.
+pub(crate) struct ScopedRecordProof {
+    previous: Option<VerifiedRecordAccess>,
+    // Drop must restore the same thread-local slot that install replaced.
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl ScopedRecordProof {
+    pub(crate) fn install(proof: Option<VerifiedRecordAccess>) -> Self {
+        let previous =
+            ACTIVE_RECORD_PROOF.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), proof));
+        Self {
+            previous,
+            _thread_bound: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ScopedRecordProof {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        ACTIVE_RECORD_PROOF.with(|slot| {
+            *slot.borrow_mut() = previous;
+        });
+    }
+}
+
+/// [`tatarus_engine::RecordCheck`] implementation that bridges Gate 5's
+/// verified OpenFGA `(subject, relation, record)` and `(task_id, contains, record)`
+/// decision into Cedar's `record_in_task_scope` fact without duplicating store
+/// round-trips or accepting caller-supplied scope booleans.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RelationshipRecordCheck;
+
+impl RelationshipRecordCheck {
+    /// Creates a [`RelationshipRecordCheck`] that fails closed unless Gate 5
+    /// installed an exact matching `VerifiedRecordAccess` on this call stack.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl tatarus_engine::RecordCheck for RelationshipRecordCheck {
+    fn related(
+        &self,
+        sub: &Subject,
+        tool: &tatarus_policy::Tool,
+        record: &Value,
+        _now: tatarus_core::UnixMillis,
+    ) -> bool {
+        let Value::String(raw) = record else {
+            return false;
+        };
+        ACTIVE_RECORD_PROOF.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let matches = guard.as_ref().is_some_and(|proof| {
+                proof.tenant == tool.namespace
+                    && proof.backend == tool.backend
+                    && proof.tool == tool.name
+                    && proof.subject == *sub
+                    && proof.record_raw == *raw
+            });
+            if matches {
+                // Consume on use so one Gate 5 proof cannot cover a second check.
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tatarus_core::{ActionClasses, TrustTier, UnixMillis};
+    use tatarus_engine::RecordCheck;
+    use tatarus_policy::Tool;
+
+    fn sample_tool() -> Tool {
+        Tool {
+            namespace: Namespace::parse("records").unwrap(),
+            backend: BackendName::parse("records").unwrap(),
+            name: tatarus_core::ToolName::parse("annotate_record").unwrap(),
+            classes: ActionClasses::most_dangerous(),
+            effect: Effect::Additive,
+            server_trust_tier: TrustTier::new(1).unwrap(),
+            agentic: false,
+        }
+    }
+
+    #[test]
+    fn record_check_fails_closed_without_gate5_proof() {
+        let check = RelationshipRecordCheck::new();
+        let sub = Subject::parse("spiffe://tatarus.example/ns/users/sa/alice").unwrap();
+        let tool = sample_tool();
+        assert!(!check.related(
+            &sub,
+            &tool,
+            &Value::String("inv-1".to_owned()),
+            UnixMillis(1_000)
+        ));
+    }
+
+    #[test]
+    fn record_check_matches_exact_scoped_proof_once_and_clears_on_drop() {
+        let check = RelationshipRecordCheck::new();
+        let sub = Subject::parse("spiffe://tatarus.example/ns/users/sa/alice").unwrap();
+        let other_sub = Subject::parse("spiffe://tatarus.example/ns/users/sa/bob").unwrap();
+        let tool = sample_tool();
+        let proof = VerifiedRecordAccess {
+            tenant: tool.namespace.clone(),
+            backend: tool.backend.clone(),
+            subject: sub.clone(),
+            tool: tool.name.clone(),
+            record_raw: "inv-1".to_owned(),
+        };
+
+        {
+            let _guard = ScopedRecordProof::install(Some(proof.clone()));
+            let mut other_tool = sample_tool();
+            other_tool.name = tatarus_core::ToolName::parse("different_tool").unwrap();
+            assert!(!check.related(
+                &sub,
+                &other_tool,
+                &Value::String("inv-1".to_owned()),
+                UnixMillis(1_000)
+            ));
+            assert!(!check.related(
+                &other_sub,
+                &tool,
+                &Value::String("inv-1".to_owned()),
+                UnixMillis(1_000)
+            ));
+            assert!(!check.related(
+                &sub,
+                &tool,
+                &Value::String("inv-2".to_owned()),
+                UnixMillis(1_000)
+            ));
+            assert!(check.related(
+                &sub,
+                &tool,
+                &Value::String("inv-1".to_owned()),
+                UnixMillis(1_000)
+            ));
+            // Single-use: a second query on the same call fails closed.
+            assert!(!check.related(
+                &sub,
+                &tool,
+                &Value::String("inv-1".to_owned()),
+                UnixMillis(1_000)
+            ));
+        }
+
+        // Unconsumed proof is cleared unconditionally on Drop.
+        {
+            let _guard = ScopedRecordProof::install(Some(proof));
+        }
+        assert!(!check.related(
+            &sub,
+            &tool,
+            &Value::String("inv-1".to_owned()),
+            UnixMillis(1_000)
+        ));
     }
 }

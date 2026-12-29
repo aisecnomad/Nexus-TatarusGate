@@ -23,7 +23,7 @@ use tatarus_registry::Registry;
 use tatarus_relationship::{
     MAX_CACHE_ENTRIES, MAX_CACHE_TTL, Relation, RelationshipAdapter, StoreId,
 };
-use tatarus_relationship_openfga::{Mapping, ModelId, OpenFgaConfig, OpenFgaStore};
+use tatarus_relationship_openfga::{BearerToken, Mapping, ModelId, OpenFgaConfig, OpenFgaStore};
 use tatarus_vault::{CredentialKind, ExternalVaultKind, RouteKind, VaultBroker, VaultSecretRef};
 use tatarus_vault_hashicorp::{CertLogin, HashiCorpConfig, HashiCorpVault, SecretSpec};
 
@@ -90,6 +90,8 @@ struct RelationshipFile {
     store_id: String,
     model_id: String,
     tenant: String,
+    #[serde(default)]
+    bearer_token: Option<PathBuf>,
     routes: Vec<RelationshipRouteFile>,
 }
 
@@ -255,31 +257,37 @@ impl SecurityAdapters {
                 "the relationship gate names no route".to_owned(),
             ));
         }
-        let store = OpenFgaStore::start(
-            OpenFgaConfig {
-                server: Destination {
-                    address: Address::new(&file.relationship.host, file.relationship.port)
-                        .map_err(|error| {
-                            SecurityAdapterError::Refused(format!("relationship address: {error}"))
-                        })?,
-                    expected: ExpectedServer::Exact(
-                        SpiffeId::parse(&file.relationship.server_spiffe_id).map_err(|error| {
-                            SecurityAdapterError::Refused(format!("relationship server: {error}"))
-                        })?,
-                    ),
-                },
-                store_id: StoreId::parse(&file.relationship.store_id).map_err(|error| {
-                    SecurityAdapterError::Refused(format!("relationship store: {error}"))
-                })?,
-                model_id: ModelId::parse(&file.relationship.model_id).map_err(|error| {
-                    SecurityAdapterError::Refused(format!("relationship model: {error}"))
-                })?,
-                mapping: Mapping::standard().map_err(|error| {
-                    SecurityAdapterError::Refused(format!("relationship mapping: {error}"))
-                })?,
+        let fga_config = OpenFgaConfig {
+            server: Destination {
+                address: Address::new(&file.relationship.host, file.relationship.port).map_err(
+                    |error| SecurityAdapterError::Refused(format!("relationship address: {error}")),
+                )?,
+                expected: ExpectedServer::Exact(
+                    SpiffeId::parse(&file.relationship.server_spiffe_id).map_err(|error| {
+                        SecurityAdapterError::Refused(format!("relationship server: {error}"))
+                    })?,
+                ),
             },
-            Client::new(Arc::clone(&identity)),
-        )
+            store_id: StoreId::parse(&file.relationship.store_id).map_err(|error| {
+                SecurityAdapterError::Refused(format!("relationship store: {error}"))
+            })?,
+            model_id: ModelId::parse(&file.relationship.model_id).map_err(|error| {
+                SecurityAdapterError::Refused(format!("relationship model: {error}"))
+            })?,
+            mapping: Mapping::standard().map_err(|error| {
+                SecurityAdapterError::Refused(format!("relationship mapping: {error}"))
+            })?,
+        };
+        let fga_client = Client::new(Arc::clone(&identity));
+        let store = match file.relationship.bearer_token.as_deref() {
+            Some(token_path) => {
+                let token = BearerToken::from_private_file(token_path).map_err(|error| {
+                    SecurityAdapterError::Refused(format!("OpenFGA bearer token: {error}"))
+                })?;
+                OpenFgaStore::start_authenticated(fga_config, fga_client, token)
+            }
+            None => OpenFgaStore::start(fga_config, fga_client),
+        }
         .map_err(|error| SecurityAdapterError::Refused(format!("OpenFGA: {error}")))?;
         let relationship = Arc::new(RelationshipGate::new(
             RelationshipAdapter::new(MAX_CACHE_TTL, MAX_CACHE_ENTRIES),

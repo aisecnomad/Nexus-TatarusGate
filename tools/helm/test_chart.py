@@ -666,6 +666,214 @@ class CompositeChartTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 render(bad, success=False)
 
+    def test_local_grant_counter_gets_a_private_persistent_directory(self) -> None:
+        docs = render({"grantCounter": {"mode": "dir"}})
+        processor = next(doc for doc in docs if doc["kind"] == "StatefulSet"
+                         and doc["metadata"]["name"] == "r1a-processor")
+        pod = processor["spec"]["template"]["spec"]
+        args = pod["containers"][0]["args"]
+        directory = args[args.index("--grant-counter-dir") + 1]
+        self.assertEqual(directory, "/var/lib/tatarus/private/grant-counters")
+        init = pod["initContainers"][0]
+        self.assertIn("0700:" + directory, init["args"])
+        self.assertIn({"name": "state", "mountPath": "/var/lib/tatarus"}, init["volumeMounts"])
+
+    def test_opt_in_write_path_reconciler_and_external_dependencies_preserve_lockdown(self) -> None:
+        digest = "ghcr.io/aisecnomad/tatarus-approval-verifier@sha256:" + "a" * 64
+        overrides = {
+            "evaluationAdapters": False,
+            "securityAdaptersConfig": "security-adapters.json",
+            "grantCounter": {"mode": "postgres", "postgresConfig": "grant-counter-pg.json"},
+            "approvalVerifier": {
+                "enabled": True,
+                "image": digest,
+                "spiffeId": "spiffe://tatarus.example/ns/approvals/sa/verifier",
+                "origin": "https://approve.example.org",
+                "deskService": "tickets",
+                "deskSpiffeId": "spiffe://tatarus.example/ns/desk/sa/tickets",
+                "ingress": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "approval-ui"},
+                    "podLabels": {"app.kubernetes.io/name": "approval-ingress"},
+                },
+            },
+            "reconciler": {
+                "enabled": True,
+                "schedule": "*/10 * * * *",
+                "spiffeId": "spiffe://tatarus.example/ns/audit/sa/reconciler",
+                "witnessClaim": "reconciler-witness",
+                "checkpointStoreClaim": "reconciler-checkpoints",
+                "outputClaim": "reconciler-output",
+                "receiptStreamClaim": "reconciler-receipts",
+            },
+            "externalDependencies": {
+                "approvalDesk": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "desk"},
+                    "podLabels": {"app": "tickets"},
+                    "port": 9443,
+                },
+                "openfga": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "openfga-ns"},
+                    "podLabels": {"app.kubernetes.io/name": "openfga"},
+                    "port": 8080,
+                },
+                "postgres": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "postgres-ns"},
+                    "podLabels": {"app.kubernetes.io/name": "postgres"},
+                    "port": 5432,
+                    "allowProcessor": True,
+                },
+                "vault": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "vault-ns"},
+                    "podLabels": {"app.kubernetes.io/name": "vault"},
+                    "port": 8200,
+                },
+            },
+        }
+        docs = render(overrides)
+        by_kind: dict[tuple[str, str], dict] = {
+            (doc["kind"], doc["metadata"]["name"]): doc for doc in docs
+        }
+        # Processor receives --grant-counter-postgres flag.
+        processor = by_kind[("StatefulSet", "r1a-processor")]
+        proc_args = processor["spec"]["template"]["spec"]["containers"][0]["args"]
+        self.assertIn("--grant-counter-postgres", proc_args)
+        self.assertIn("/run/tatarus/config/grant-counter-pg.json", proc_args)
+
+        # Approval verifier StatefulSet + Service + NetworkPolicy rendered with full lockdown.
+        av = by_kind[("StatefulSet", "r1a-approval-verifier")]
+        av_pod = av["spec"]["template"]["spec"]
+        self.assertFalse(av_pod["automountServiceAccountToken"])
+        self.assertFalse(av_pod["enableServiceLinks"])
+        self.assertEqual(av_pod["securityContext"]["runAsUser"], 10016)
+        self.assertIn(("Service", "r1a-approval-verifier"), by_kind)
+        self.assertIn(("NetworkPolicy", "r1a-approval-verifier-traffic"), by_kind)
+
+        args = av_pod["containers"][0]["args"]
+        for option, value in {
+            "--origin": "https://approve.example.org",
+            "--origin-certificate-chain": "/run/tatarus/origin/tls.crt",
+            "--origin-private-key": "/run/tatarus/origin/tls.key",
+            "--expected-identity": overrides["approvalVerifier"]["spiffeId"],
+            "--trust-domain": "tatarus.example",
+            "--desk-address": "tickets.desk.svc:9443",
+            "--desk-spiffe-id": overrides["approvalVerifier"]["deskSpiffeId"],
+        }.items():
+            self.assertEqual(args[args.index(option) + 1], value)
+        self.assertIn("/source/origin:/work/origin", av_pod["initContainers"][0]["args"])
+        secrets = {v["secret"]["secretName"] for v in av_pod["volumes"] if "secret" in v}
+        self.assertEqual(secrets, {"r1a-approval-verifier-identity", "r1a-approval-verifier-origin"})
+        egress = by_kind[("NetworkPolicy", "r1a-approval-verifier-traffic")]["spec"]["egress"]
+        self.assertEqual(len(egress), 2)
+        self.assertEqual(egress[1]["to"][0]["podSelector"]["matchLabels"], {"app": "tickets"})
+        self.assertEqual(egress[1]["ports"], [{"protocol": "TCP", "port": 9443}])
+
+        # Reconciler CronJob runs distroless tatarusctl reconcile-wal --auto-chain with UID 10017.
+        cron = by_kind[("CronJob", "r1a-reconciler")]
+        self.assertEqual(cron["spec"]["concurrencyPolicy"], "Forbid")
+        rec_pod = cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        self.assertFalse(rec_pod["automountServiceAccountToken"])
+        self.assertEqual(rec_pod["securityContext"]["runAsUser"], 10017)
+        rec_args = rec_pod["containers"][0]["args"]
+        self.assertIn("reconcile-wal", rec_args)
+        self.assertEqual(rec_args[rec_args.index("--expected-identity") + 1],
+                         overrides["reconciler"]["spiffeId"])
+        self.assertIn("--auto-chain", rec_args)
+        self.assertIn("--checkpoint-store", rec_args)
+        init = rec_pod["initContainers"][0]
+        for volume, directory in (("witness-state", "witness"), ("checkpoint-store", "checkpoints"),
+                                  ("scan-output", "output")):
+            self.assertIn("0700:/state/" + directory + "/private", init["args"])
+            self.assertIn({"name": volume, "mountPath": "/state/" + directory}, init["volumeMounts"])
+            self.assertIn(
+                {"name": volume, "mountPath": "/var/lib/tatarus/" + directory, "subPath": "private"},
+                rec_pod["containers"][0]["volumeMounts"],
+            )
+
+        # Every NetworkPolicy preserves policyTypes=[Ingress,Egress] and zero ipBlock.
+        for doc in docs:
+            if doc["kind"] == "NetworkPolicy":
+                self.assertEqual(doc["spec"]["policyTypes"], ["Ingress", "Egress"])
+                self.assertNotIn("ipBlock", str(doc["spec"]))
+
+        # WAL NetworkPolicy admits reconciler ingress; tokend has no Desk API.
+        wal_np = by_kind[("NetworkPolicy", "r1a-wal-traffic")]
+        wal_sources = [
+            peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"]
+            for rule in wal_np["spec"]["ingress"]
+            for peer in rule["from"]
+            if "podSelector" in peer
+        ]
+        self.assertIn("reconciler", wal_sources)
+        tokend_np = by_kind[("NetworkPolicy", "r1a-tokend-traffic")]
+        tokend_sources = [
+            peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"]
+            for rule in tokend_np["spec"]["ingress"]
+            for peer in rule["from"]
+            if "podSelector" in peer
+        ]
+        self.assertNotIn("approval-verifier", tokend_sources)
+
+        # Adversarial negative cases must fail closed.
+        bad_opt_ins = [
+            *[{**overrides, "approvalVerifier": {**overrides["approvalVerifier"], field: value}}
+              for field, value in (
+                  ("origin", ""), ("origin", "https://bad.example/path"),
+                  ("originSecret", "r1a-approval-verifier-identity"),
+                  ("deskSpiffeId", overrides["approvalVerifier"]["spiffeId"]), ("deskService", ""),
+              )],
+            {"approvalVerifier": overrides["approvalVerifier"]},
+            {"grantCounter": {"mode": "postgres", "postgresConfig": ""}},
+            {"grantCounter": {"mode": "postgres", "postgresConfig": "../bad.json"}},
+            {
+                "approvalVerifier": {
+                    "enabled": True,
+                    "image": "ghcr.io/aisecnomad/tatarus-approval-verifier:latest",
+                    "spiffeId": "spiffe://tatarus.example/ns/approvals/sa/verifier",
+                }
+            },
+            {
+                "approvalVerifier": {
+                    "enabled": True,
+                    "image": digest,
+                    "spiffeId": "spiffe://tatarus.example/ns/gateway/sa/processor",
+                }
+            },
+            {
+                "reconciler": {
+                    "enabled": True,
+                    "spiffeId": "spiffe://tatarus.example/ns/audit/sa/reconciler",
+                    "witnessClaim": "state-r1a-wal-0-0",
+                    "checkpointStoreClaim": "c2",
+                    "outputClaim": "c3",
+                    "receiptStreamClaim": "c4",
+                }
+            },
+            {
+                "reconciler": {
+                    "enabled": True,
+                    "spiffeId": "spiffe://tatarus.example/ns/audit/sa/reconciler",
+                    "witnessClaim": "shared-claim",
+                    "checkpointStoreClaim": "shared-claim",
+                    "outputClaim": "c3",
+                    "receiptStreamClaim": "c4",
+                }
+            },
+            {
+                "evaluationAdapters": False,
+                "securityAdaptersConfig": "security-adapters.json",
+                "externalDependencies": {
+                    "openfga": {
+                        "namespaceLabels": {"role": "openfga"},
+                        "podLabels": {"app": "openfga"},
+                        "port": 8080,
+                    }
+                },
+            },
+        ]
+        for bad in bad_opt_ins:
+            with self.subTest(bad=bad):
+                render(bad, success=False)
+
 
 def main(argv: list[str] | None = None) -> int:
     global HELM
