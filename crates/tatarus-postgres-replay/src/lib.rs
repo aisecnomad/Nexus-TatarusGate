@@ -182,6 +182,12 @@ const WRITER: &str = "SELECT ssl AND version = 'TLSv1.3' AND client_dn IS NOT NU
     AND current_setting('synchronous_commit') = 'remote_apply'
     AND has_schema_privilege(current_user, 'tatarus_proof', 'USAGE')
     AND has_function_privilege(current_user, 'tatarus_proof.consume(text,uuid,bigint)', 'EXECUTE') = $1::bool
+    AND COALESCE(has_function_privilege(current_user,
+        to_regprocedure('tatarus_proof.debit_grant(bytea,bytea,integer[],numeric[],numeric[],bigint[])'),
+        'EXECUTE'), false) = $2::bool
+    AND COALESCE(has_function_privilege(current_user,
+        to_regprocedure('tatarus_proof.advance_authenticator_counter(text,bytea,bigint)'),
+        'EXECUTE'), false) = $3::bool
     AND NOT has_function_privilege(current_user, 'tatarus_proof.collect(bigint)', 'EXECUTE')
     AND NOT has_schema_privilege(current_user, 'tatarus_proof', 'CREATE')
     AND NOT has_table_privilege(current_user, 'tatarus_proof.nonce', 'DELETE,TRUNCATE,TRIGGER')
@@ -395,7 +401,14 @@ impl PostgresReplay {
             let session = Session::open(&config, encrypted).await?;
             let allowed: bool = session
                 .client
-                .query_one(WRITER, &[&matches!(purpose, WriterPurpose::Replay)])
+                .query_one(
+                    WRITER,
+                    &[
+                        &matches!(purpose, WriterPurpose::Replay),
+                        &matches!(purpose, WriterPurpose::GrantCounter),
+                        &matches!(purpose, WriterPurpose::AuthenticatorCounter),
+                    ],
+                )
                 .await
                 .and_then(|row| row.try_get(0))
                 .map_err(|_| ReplayError::Unavailable)?;

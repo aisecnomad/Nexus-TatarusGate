@@ -561,6 +561,31 @@ async fn exercise() {
                 .is_err()
         );
     }
+    // Reject an otherwise valid writer that can exercise both authorities.
+    db.sql("GRANT EXECUTE ON FUNCTION tatarus_proof.advance_authenticator_counter(text,bytea,bigint) TO grant_writer");
+    assert!(
+        PostgresReplay::connect_grant_counter(
+            source.clone(),
+            server.clone(),
+            addr,
+            "postgres",
+            "grant_writer",
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        PostgresReplay::connect_authenticator_counter(
+            source.clone(),
+            server.clone(),
+            addr,
+            "postgres",
+            "grant_writer",
+        )
+        .await
+        .is_err()
+    );
+    db.sql("REVOKE EXECUTE ON FUNCTION tatarus_proof.advance_authenticator_counter(text,bytea,bigint) FROM grant_writer");
     exercise_separate_counters(&source, &server, addr, now.plus(ttl)).await;
     let target = ResourceUri::parse("https://backend.replay.test/fixture").unwrap();
     let request = ExchangeRequest::new(
