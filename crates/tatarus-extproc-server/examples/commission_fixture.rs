@@ -89,6 +89,10 @@ fn token_service_id() -> SpiffeId {
 fn edge() -> SpiffeId {
     spiffe("tatarus-system", "gateway-edge")
 }
+/// The audit reader. It reads the receipt log and holds no write grant.
+fn auditor() -> SpiffeId {
+    spiffe("audit", "wal-reader")
+}
 fn domain() -> TrustDomain {
     TrustDomain::parse(DOMAIN).unwrap()
 }
@@ -404,13 +408,16 @@ fn signed_access(fixture: &Fixture, cluster: &str, mode: FixtureMode) -> Result<
     if mode == FixtureMode::OfflineWrite {
         engine_writes.push(StatementKind::TaskGrant);
     }
-    let access = WalAccess::new()
+    let mut access = WalAccess::new()
         .allow_writer(engine(), engine_writes)
         .allow_writer(
             token_service_id(),
             [StatementKind::MintRecord, StatementKind::ApprovalUse],
         )
         .allow_reader(token_service_id());
+    if mode == FixtureMode::Read {
+        access = access.allow_reader(auditor());
+    }
     Ok(sign_access_document(
         1,
         cluster,
@@ -665,6 +672,28 @@ fn generate_read_fixture() -> Result<()> {
             })
         })
         .collect();
+    // The audit reader lists the records of all three replicas with
+    // `tatarusctl export-wal`. Its Pod stages these files and its identity
+    // under the paths the configuration names.
+    store("auditor", "access.json", &data);
+    store("auditor", "trust-roots.json", &fixture.roots_bytes);
+    let export_config = json!({
+        "identity":{
+            "certificate_chain":"/run/tatarus/identity/tls.crt",
+            "private_key":"/run/tatarus/identity/tls.key",
+            "trust_bundle":"/run/tatarus/identity/ca.crt",
+            "spiffe_id":auditor()
+        },
+        "trust_roots":"/run/tatarus/config/trust-roots.json", "trust_roots_sha256":pin,
+        "access":"/run/tatarus/config/access.json", "deployment":cluster,
+        "replicas":peers, "state_dir":"/var/lib/tatarus/private",
+        "max_copies":1000, "deadline_ms":20000
+    });
+    store(
+        "auditor",
+        "export.json",
+        &canonical_bytes_of(&export_config).unwrap(),
+    );
     let token_config = json!({
         "bind":"0.0.0.0:8443", "identity":identity,
         "trust_roots":"/run/tatarus/config/trust-roots.json", "trust_roots_sha256":pin,
@@ -765,6 +794,7 @@ fn issue_workload_identities() -> Result<()> {
         ("reader-0", "smoke-client", spiffe("rehearsal", "reader-0")),
         ("agent", "smoke-client", agent()),
         ("edge", "smoke-client", edge()),
+        ("auditor", "auditor", auditor()),
     ];
     for (name, pod) in [
         ("wal-0", "wal-0-0"),
@@ -780,7 +810,7 @@ fn issue_workload_identities() -> Result<()> {
     ensure!(
         pods.keys().cloned().collect::<BTreeSet<_>>() == expected
             && pods.values().collect::<BTreeSet<_>>().len() == expected.len(),
-        "supply the nine distinct observed workload and smoke-client Pod UIDs"
+        "supply the ten distinct observed workload, smoke-client and auditor Pod UIDs"
     );
     let output = directory.join("identities");
     fs::DirBuilder::new()

@@ -52,7 +52,8 @@ install uses an explicit claim. A prior install's PVC can outlive the release. *
 {{- $ids := concat (list .Values.identities.agent .Values.identities.gateway .Values.identities.processor .Values.identities.envoyClient .Values.identities.connector .Values.identities.tokenService .Values.identities.revocation) .Values.identities.wal -}}
 {{- if or (ne (len .Values.identities.wal) 3) (ne (len (uniq $ids)) 10) }}{{ fail "set distinct SPIFFE IDs for all roles, including the envoy client and three WAL replicas" }}{{ end -}}
 {{- range $ids }}{{ if not (hasPrefix (printf "spiffe://%s/" $.Values.trustDomain) .) }}{{ fail "identity is outside trustDomain" }}{{ end }}{{ end -}}
-{{- range $name, $selector := dict "client" .Values.client "tokenEntry" .Values.tokenEntry -}}
+{{- $walReader := .Values.walReader | default dict -}}
+{{- range $name, $selector := dict "client" .Values.client "tokenEntry" .Values.tokenEntry "walReader" $walReader -}}
 {{- if ne (empty $selector.podLabels) (empty $selector.namespaceLabels) }}{{ fail (printf "set both %s namespaceLabels and podLabels to admit callers" $name) }}{{ end -}}
 {{- if and (not $.Values.evaluationAdapters) (not (empty $selector.namespaceLabels)) -}}
 {{- /* Only kubernetes.io/metadata.name is set by the API server and cannot be
@@ -63,6 +64,13 @@ relabelled, so it is the only namespace label that names one namespace. */ -}}
 {{- end -}}
 {{- end -}}
 {{- if and (not .Values.evaluationAdapters) (not (empty .Values.client.namespaceLabels)) (not (empty .Values.tokenEntry.namespaceLabels)) (eq (get .Values.client.namespaceLabels "kubernetes.io/metadata.name") (get .Values.tokenEntry.namespaceLabels "kubernetes.io/metadata.name")) }}{{ fail "client and tokenEntry must select distinct namespaces" }}{{ end -}}
+{{- /* Whoever creates Pods in a namespace chooses their labels, so a WAL reader
+needs a namespace that admits no gateway client and no edge initiator. */ -}}
+{{- if and (not .Values.evaluationAdapters) (not (empty $walReader.namespaceLabels)) -}}
+{{- range $name, $selector := dict "client" .Values.client "tokenEntry" .Values.tokenEntry -}}
+{{- if eq (get $walReader.namespaceLabels "kubernetes.io/metadata.name") (get $selector.namespaceLabels "kubernetes.io/metadata.name") }}{{ fail (printf "walReader and %s must select distinct namespaces" $name) }}{{ end -}}
+{{- end -}}
+{{- end -}}
 {{- if or .Values.bootstrap.backend .Values.bootstrap.revocation -}}
 {{- if or (kindIs "invalid" .Values.bootstrap.notAfter) (le (int64 .Values.bootstrap.notAfter) 0) }}{{ fail "bootstrap.notAfter (positive Unix-millisecond timestamp) is required whenever bootstrap.backend or bootstrap.revocation is true" }}{{ end -}}
 {{- end -}}

@@ -15,7 +15,9 @@ spec:
 {{- $edges := dict "gateway" (list "processor" "connector") "processor" (list "connector" "tokend" "revocation" "wal") "tokend" (list "revocation" "wal") "connector" list "revocation" list "wal" list -}}
 {{- /* Opting in allows the whole connector Pod to reach tokend and cluster DNS. */ -}}
 {{- if $root.Values.refreshWorkingCertificates }}{{ $_ := set $edges "connector" (list "tokend") }}{{ end -}}
-{{- $callers := dict "gateway" .Values.client "tokend" .Values.tokenEntry -}}
+{{- /* The walReader selector opens TCP 8443 on the WAL replicas and nothing else.
+tg.validate holds it to the rules for client and tokenEntry. */ -}}
+{{- $callers := dict "gateway" .Values.client "tokend" .Values.tokenEntry "wal" (.Values.walReader | default dict) -}}
 {{- $ext := .Values.externalDependencies | default dict -}}
 {{- $rec := .Values.reconciler | default dict -}}
 {{- range $component, $destinations := $edges }}

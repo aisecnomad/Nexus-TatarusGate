@@ -34,6 +34,11 @@ class KindDiagnostics(unittest.TestCase):
             "success": True,
             "read": self.read,
             "pods": self.uids,
+            "audit_export": {
+                "refusal": None, "exit_code": 0, "replicas": 3,
+                "records": dict(commission.READ_RECORDS), "unverified": 0,
+                "read_operation_found": True, "records_sha256": "private-digest",
+            },
             "network_isolation": {
                 "caller_to_gateway_8443_allowed": True,
                 "caller_to_connector_8443_denied": True,
@@ -110,10 +115,15 @@ class KindDiagnostics(unittest.TestCase):
         self.assertEqual(len(report["read_samples"]), 1)
         self.assertEqual(self.smoke.call_args.args[2], self.uids)
         self.assertEqual(self.verify.call_count, 2)
+        receipt = json.loads((self.out / "commissioned-read.json").read_text())
+        self.assertIs(receipt["audit_export_confirmed"], True)
+        self.assertNotIn("audit_export", receipt)
         self.assertEqual(self.start.call_args.args[1:], (commission.GATEWAY_PROBE, "gateway", "image"))
         self.assertFalse(self.start.call_args.kwargs)
         self.delete.assert_called_once()
-        self.assertEqual(self.checked.call_count, 3)  # namespace, original checker, chart
+        self.assertEqual(self.checked.call_count, 4)  # namespace, original checker, auditor, chart
+        created = [json.loads(call.kwargs["input"]) for call in self.checked.call_args_list[1:3]]
+        self.assertEqual([pod["metadata"]["name"] for pod in created], [commission.CHECKER, commission.AUDITOR])
         self.assertFalse(self.cluster.call_args.kwargs)
         self.assertFalse(self.inventory.call_args.args[1].exists())
 
@@ -152,6 +162,21 @@ class KindDiagnostics(unittest.TestCase):
         self.read["record_id_matched"] = False
         with self.assertRaisesRegex(SystemExit, "read diagnostic failed"):
             self.run_cli()
+        self.inventory.assert_not_called()
+
+    def test_unconfirmed_audit_export_blocks_exercise(self):
+        refused = {**self.receipt["audit_export"], "refusal": "a replica reports damage"}
+        for export in (None, refused, {**self.receipt["audit_export"], "unverified": 1}):
+            with self.subTest(export=export):
+                self.receipt["audit_export"] = export
+                self.mock(commission, "output", side_effect=[b"a" * 40, b""])
+                self.out = self.root / ("public-" + str(len(list(self.root.iterdir()))))
+                with self.assertRaisesRegex(SystemExit, "read diagnostic failed"):
+                    self.run_cli()
+                receipt = json.loads((self.out / "commissioned-read.json").read_text())
+                self.assertIs(receipt["success"], False)
+                self.assertIs(receipt["audit_export_confirmed"], False)
+                self.assertFalse((self.out / "run-report.json").exists())
         self.inventory.assert_not_called()
 
     def test_bad_sample_blocks_success_report(self):

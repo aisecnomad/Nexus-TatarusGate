@@ -140,6 +140,7 @@
     },
     "client": {"$ref": "#/definitions/callerSelectors"},
     "tokenEntry": {"$ref": "#/definitions/callerSelectors"},
+    "walReader": {"$ref": "#/definitions/callerSelectors"},
     "inputRevision": {"type": "string"},
     "grantCounter": {
       "type": "object",

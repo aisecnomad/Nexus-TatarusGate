@@ -89,6 +89,16 @@ until the first stable release.
   replicas that hold each record. It is not a history check and updates no
   acceptance record. See
   [List the verified records](docs/how-to/reconcile-replicas.md#list-the-verified-records).
+- The Helm chart can admit enrolled WAL readers. Set both
+  `walReader.namespaceLabels` and `walReader.podLabels` to open TCP 8443 on
+  the three WAL replicas to the selected Pods and on no other workload. The
+  default, and a release whose values predate the setting, open no path.
+- The commissioned three-node rehearsal enrols an audit reader. It checks
+  that the reader reaches the three WAL replicas and no other service, and
+  that its listing holds the records of the sample read. The receipt of the
+  test-environment diagnostics, `commissioned-read.json`, carries the result as
+  `audit_export_confirmed`. The run remains a rehearsal and authorizes no
+  release.
 
 ### Fixed
 - The gateway now accepts complete, single-page `tools/list` responses with

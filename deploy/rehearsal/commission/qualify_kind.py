@@ -202,15 +202,18 @@ def read_receipt(receipt, revision, manifest_sha, chart_sha):
             "connector_to_every_other_service_denied",
         )
     }
+    # One truth value stands for the audit reader's listing. Its counts and digest stay local.
+    audited = commission.export_confirms_read(receipt.get("audit_export"))
     return {
         "scope": "diagnostic",
         "profile": PROFILE,
         "source_commit": revision,
         "distribution_sha256": manifest_sha,
         "chart_sha256": chart_sha,
-        "success": receipt.get("success") is True and read_succeeded(read) and all(isolation.values()),
+        "success": receipt.get("success") is True and read_succeeded(read) and all(isolation.values()) and audited,
         "read": read,
         "network_isolation": isolation,
+        "audit_export_confirmed": audited,
         "release_authorized": False,
     }
 
@@ -351,6 +354,10 @@ def run(distribution, output, minutes=0, *, extra_checks=None, drill_timing=Fals
                 "python3", "-I", "-B", "-c", "import time; time.sleep(10800)"
             ]
             commission.checked(*ns, "create", "-f", "-", input=json.dumps(checker).encode())
+            # The audit reader exists before identities are issued too. It lists the
+            # commissioned read's records once, and no diagnostic read after that.
+            auditor = commission.auditor(service, images["client"])
+            commission.checked(*ns, "create", "-f", "-", input=json.dumps(auditor).encode())
             commission.checked(
                 os.environ.get("HELM", "helm"), "install", commission.RELEASE, chart,
                 "--kubeconfig", kubeconfig, "--kube-context", context,
