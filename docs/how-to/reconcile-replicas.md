@@ -91,7 +91,10 @@ finding even when `checkpoint.json` exists.
 Schedule scans with an operator-owned supervisor, serialize access to
 the witness, alert on every nonzero exit and retain each generation in an
 independent evidence store. Choose a cadence and capacity from the actual
-log volume. Before you withdraw a writer's grant or retire a root, arrange the
+log volume. Every scan reads the whole log, and a log of more than 10,000
+copies cannot be scanned with this command
+([QL-17](../kernel/known-limits.md#release-artifacts-and-qualification)).
+Before you withdraw a writer's grant or retire a root, arrange the
 reviewed archive and migration described below. There is no historical
 clock override, automatic re-baseline or automatic repair of missing
 records.

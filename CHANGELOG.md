@@ -102,6 +102,9 @@ until the first stable release.
 - `tatarusctl policy verify` prints `floor_sha256` for a platform bundle, the
   SHA-256 of the Cedar floor that the bundle holds. An operator can compare the
   installed floor with the reviewed source without unpacking the signed payload.
+- Known limits QL-5 to QL-17 record what the Release 1a qualification path
+  still lacks, each checked against the code
+  ([register](docs/kernel/known-limits.md#release-artifacts-and-qualification)).
 
 ### Fixed
 - The gateway now accepts complete, single-page `tools/list` responses with
