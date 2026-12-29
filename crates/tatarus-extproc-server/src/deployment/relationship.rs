@@ -466,7 +466,7 @@ pub struct RelationshipRecordCheck;
 
 impl RelationshipRecordCheck {
     /// Creates a [`RelationshipRecordCheck`] that fails closed unless Gate 5
-    /// installed an exact matching [`VerifiedRecordAccess`] on this call stack.
+    /// installed an exact matching `VerifiedRecordAccess` on this call stack.
     #[must_use]
     pub const fn new() -> Self {
         Self
