@@ -115,6 +115,7 @@ ALLOWED_WRITE_SCOPES: dict[tuple[str, str], set[str]] = {
     # The same builder and signer for the engineering build of main.
     ("pre-release-1a-signatures.yml", "provenance"): {"id-token", "contents"},
     ("pre-release-1a-signatures.yml", "signature"): {"id-token"},
+    ("test-environment-prerelease-signatures.yml", "signature"): {"id-token"},
     ("scorecard.yml", "analysis"): {"id-token", "security-events"},
     ("pr-labeler.yml", "labeler"): {"pull-requests"},
 }

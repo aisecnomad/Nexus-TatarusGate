@@ -1,0 +1,108 @@
+# Signs a test-environment prerelease. The checksum list names the engineering
+# distribution files, including binaries, OCI archives, the Helm chart, inventories
+# and SHA256SUMS. The signed statement names the test-environment profile and
+# refuses production release verification. Live signing stays off until a
+# dispatch sets authorize_signing to true.
+name: Test-environment prerelease signatures
+
+on:
+  workflow_dispatch:
+    inputs:
+      authorize_signing:
+        description: Set true only when the owner intends a real test-environment signature
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: test-environment-prerelease-signatures-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  distribution:
+    name: Build the engineering distribution
+    if: >-
+      inputs.authorize_signing &&
+      github.repository_id == '1481738990' && github.repository_owner_id == '193167434' &&
+      github.ref != 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: $/.github/workflows/engineering-distribution.yml
+
+  subjects:
+    name: List the distribution and the profile statement
+    needs: distribution
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      subjects: ${{ steps.list.outputs.subjects }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pre-release-1a-${{ github.sha }}
+          path: ${{ runner.temp }}/downloads/pre-release-1a-${{ github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: commissioned-engineering-${{ github.sha }}
+          path: ${{ runner.temp }}/downloads/commissioned-engineering-${{ github.sha }}
+      - name: Stage the checksum list and the labelled statement
+        id: list
+        run: |
+          set -euo pipefail
+          python3 -I -B tools/ci/signed_distribution.py stage --downloads "$RUNNER_TEMP/downloads" \
+            --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" --run "$GITHUB_RUN_ID" \
+            --output "$RUNNER_TEMP/SHA256SUMS"
+          python3 -I -B tools/ci/test_environment_signing.py statement \
+            --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/test-environment-signing.json"
+          python3 -I -B tools/ci/test_environment_signing.py check \
+            --commit "$GITHUB_SHA" --branch "$GITHUB_REF_NAME" \
+            --statement "$RUNNER_TEMP/test-environment-signing.json"
+          tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/subjects.tar" SHA256SUMS test-environment-signing.json
+          printf 'subjects=%s\n' "$(base64 --wrap=0 "$RUNNER_TEMP/subjects.tar")" >> "$GITHUB_OUTPUT"
+
+  signature:
+    name: Sign the test-environment subjects
+    needs: subjects
+    if: inputs.authorize_signing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      # No checkout. This job signs only the staged checksum list and statement.
+      - name: Sign with a pinned cosign
+        env:
+          SUBJECTS: ${{ needs.subjects.outputs.subjects }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --tlsv1.2 --retry 2 --max-time 120 --max-filesize 536870912 --output cosign \
+            https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          echo '318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  cosign' | sha256sum --check --strict
+          chmod 0500 cosign
+          mkdir signed
+          printf '%s' "$SUBJECTS" | base64 --decode | tar -C signed -xf -
+          test -s signed/SHA256SUMS
+          test -s signed/test-environment-signing.json
+          ./cosign sign-blob --yes --oidc-provider=github-actions \
+            --bundle signed/SHA256SUMS.sigstore.json signed/SHA256SUMS
+          ./cosign sign-blob --yes --oidc-provider=github-actions \
+            --bundle signed/test-environment-signing.json.sigstore.json \
+            signed/test-environment-signing.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-environment-prerelease-signature
+          path: ${{ runner.temp }}/signed
+          if-no-files-found: error
+          retention-days: 7
