@@ -748,6 +748,26 @@ class CompositeChartTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 render(bad, success=False)
 
+    def test_revocation_timing_only_changes_the_evaluation_authority_command(self) -> None:
+        expected = copy.deepcopy(self.documents)
+        authority = next(doc for doc in by_kind(expected, "StatefulSet")
+                         if doc["metadata"]["name"] == "r1a-revocation")
+        container = authority["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(container["command"], ["/usr/local/bin/tatarusctl"])
+        self.assertEqual(container["args"][0], "serve")
+        self.assertNotIn("--drill-timing", container["args"])
+        container["args"].append("--drill-timing")
+        self.assertEqual(render({"revocationDrillTiming": True}), expected)
+
+    def test_timing_requires_explicit_evaluation_and_cannot_enable_writes(self) -> None:
+        armed = {"evaluationAdapters": False, "securityAdaptersConfig": "security-adapters.json"}
+        render(armed)
+        render({**armed, "revocationDrillTiming": True}, success=False)
+        render({"revocationDrillTiming": "false"}, success=False)
+        for values in ({}, armed):
+            with self.subTest(values=values):
+                render({**values, "testEnvironmentWrite": {"enabled": True}}, success=False)
+
     def test_local_grant_counter_gets_a_private_persistent_directory(self) -> None:
         docs = render({"grantCounter": {"mode": "dir"}})
         processor = next(doc for doc in docs if doc["kind"] == "StatefulSet"

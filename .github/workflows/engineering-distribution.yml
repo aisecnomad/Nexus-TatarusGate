@@ -11,6 +11,9 @@ name: Pre-Release 1a engineering distribution
 on:
   workflow_call:
     inputs:
+      claim_diagnostics:
+        type: boolean
+        default: false
       read_diagnostics:
         type: boolean
         default: false
@@ -340,8 +343,12 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_INCREMENTAL: '0'
         run: |
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            args+=(--check-claim-client)
+          fi
           python3 -I -B deploy/rehearsal/commission/kind_read.py "$RUNNER_TEMP/engineering-distribution" \
-            --report "$RUNNER_TEMP/commissioned-read.json"
+            --report "$RUNNER_TEMP/commissioned-read.json" "${args[@]}"
       - name: Bind the read receipt to the retained archive
         env:
           ARCHIVE_SHA256: ${{ steps.bundle.outputs.sha256 }}
@@ -391,4 +398,41 @@ jobs:
             ${{ runner.temp }}/qualification/commissioned-read.json
             ${{ runner.temp }}/qualification/run-report.json
           if-no-files-found: warn
+          retention-days: 14
+
+      - name: Exercise the test-environment claims with the scanned distribution
+        if: inputs.claim_diagnostics
+        timeout-minutes: 110
+        env:
+          HELM: ${{ runner.temp }}/helm/helm
+          CARGO_TARGET_DIR: ${{ runner.temp }}/commission-cargo-target
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          READ_DIAGNOSTICS: ${{ inputs.read_diagnostics }}
+        run: |
+          # This workflow can also be called directly. Check the caller before using this diagnostic.
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true ]]
+          [[ "$GITHUB_REPOSITORY" == aisecnomad/Nexus-TatarusGate ]]
+          [[ "$GITHUB_REPOSITORY_ID" == 1481738990 && "$GITHUB_REPOSITORY_OWNER_ID" == 193167434 ]]
+          [[ "$GITHUB_ACTOR_ID" == "$GITHUB_REPOSITORY_OWNER_ID" && "$GITHUB_TRIGGERING_ACTOR" == "$GITHUB_REPOSITORY_OWNER" ]]
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/test-environment-claims.yml@refs/heads/main" ]]
+          [[ "$READ_DIAGNOSTICS" == false ]]
+          python3 -I -B deploy/rehearsal/commission/qualify_claims.py \
+            "$RUNNER_TEMP/engineering-distribution" \
+            --output "$RUNNER_TEMP/qualification" --drill-minutes 60
+          [[ ! -L "$RUNNER_TEMP/qualification" ]]
+          for report in commissioned-read.json run-report.json; do
+            file="$RUNNER_TEMP/qualification/$report"
+            [[ -f "$file" && -s "$file" && ! -L "$file" ]]
+          done
+      - name: Retain only public claim diagnostics
+        if: ${{ success() && inputs.claim_diagnostics }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-environment-claims-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/qualification/commissioned-read.json
+            ${{ runner.temp }}/qualification/run-report.json
+          if-no-files-found: error
           retention-days: 14

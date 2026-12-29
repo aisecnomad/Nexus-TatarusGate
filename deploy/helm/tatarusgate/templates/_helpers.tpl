@@ -18,6 +18,7 @@ tatarusgate.io/replica: {{ .ordinal | quote }}
 {{- if or (hasSuffix (repeat 64 "0") .Values.images.services) (eq .Values.trustRootsSha256 (repeat 64 "0")) (eq .Values.walAccess.sha256 (repeat 64 "0")) }}{{ fail "set the actual images.services digest, independently pinned trustRootsSha256, and walAccess.sha256; use ci/render-values.yaml only for offline rendering" }}{{ end -}}
 {{- if and (ne .Values.securityAdaptersConfig "") .Values.evaluationAdapters }}{{ fail "securityAdaptersConfig cannot be combined with evaluationAdapters=true" }}{{ end -}}
 {{- if and (eq .Values.securityAdaptersConfig "") (not .Values.evaluationAdapters) }}{{ fail "set securityAdaptersConfig to arm the security adapters, or explicitly set evaluationAdapters=true for isolated evaluation" }}{{ end -}}
+{{- if and .Values.revocationDrillTiming (ne .Values.evaluationAdapters true) }}{{ fail "revocationDrillTiming requires evaluationAdapters=true for an isolated exercise" }}{{ end -}}
 {{- if and (ne .Values.securityAdaptersConfig "") (not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]*$" .Values.securityAdaptersConfig)) }}{{ fail "securityAdaptersConfig must be a non-hidden regular file name without path separators" }}{{ end -}}
 {{- $processor := get .Values.identitySecrets "processor" | default (printf "%s-processor-identity" .Release.Name) -}}
 {{- $gateway := get .Values.identitySecrets "gateway" | default (printf "%s-gateway-identity" .Release.Name) -}}
@@ -215,7 +216,11 @@ capabilities: {drop: ["ALL"]}
 {{- end -}}
 {{ toJson $args }}
 {{- else if eq .component "revocation" -}}
-{{ toJson (list "serve" "--dir" "/var/lib/tatarus/private/operator" "--journal" "/var/lib/tatarus/private/journal" "--cluster" $v.revocationCluster "--key" (printf "%s/entry.key" $i) "--freshness-key" (printf "%s/freshness.key" $i) "--network-config" (printf "%s/network.json" $c)) }}
+{{- $args := list "serve" "--dir" "/var/lib/tatarus/private/operator" "--journal" "/var/lib/tatarus/private/journal" "--cluster" $v.revocationCluster "--key" (printf "%s/entry.key" $i) "--freshness-key" (printf "%s/freshness.key" $i) "--network-config" (printf "%s/network.json" $c) -}}
+{{- if eq $v.revocationDrillTiming true -}}
+{{- $args = append $args "--drill-timing" -}}
+{{- end -}}
+{{ toJson $args }}
 {{- else -}}
 {{ toJson (list "serve" "--config" (printf "%s/%s.json" $c .component)) }}
 {{- end -}}
