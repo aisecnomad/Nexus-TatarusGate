@@ -12,6 +12,7 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 for folder in (ROOT / "tools" / "qualification", ROOT / "tools" / "traceability", ROOT / "tools" / "ci"):
@@ -125,6 +126,25 @@ class ClusterQualifyTests(unittest.TestCase):
             self.assertEqual(res["cluster"]["log_replica_nodes"], 3)
             self.assertTrue((proofs / "cluster").is_file())
 
+    def test_preflight_rejects_wrong_namespace_and_symlink_without_chmod(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deployment = root / "deployment"
+            deployment.write_bytes(b"manifest")
+            target = root / "target"
+            target.mkdir(mode=0o755)
+            mode = target.stat().st_mode
+            linked = root / "link"
+            linked.symlink_to(target)
+            kwargs = dict(commit=self.commit, deployment=deployment, environment="production",
+                          nodes_bytes=_make_nodes(), pods_bytes=_make_pods())
+            with self.assertRaisesRegex(ValueError, "namespace"):
+                cq.preflight_cluster(**kwargs, proofs=root / "proofs", namespace="wrong")
+            with self.assertRaisesRegex(ValueError, "private"):
+                cq.preflight_cluster(**kwargs, proofs=linked, namespace="tatarusgate")
+            self.assertEqual(target.stat().st_mode, mode)
+            self.assertFalse(list(target.iterdir()))
+
     def test_stage_capture_validates_rc1_and_rc2_through_qualify_1a(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -174,6 +194,16 @@ class ClusterQualifyTests(unittest.TestCase):
             )
             self.assertIsNotNone(res1["index_sha256"])
             self.assertFalse(res1["release_authorized"])
+
+            # Reject reruns before publishing and never replace existing evidence.
+            prior = (proofs / "RC-1.capture").read_bytes()
+            for replacement in (bad_rc1, {**good_rc1, "workload": {"attempts": 6, "accepted": 0}}):
+                with self.assertRaises(ValueError):
+                    cq.stage_claim_capture(
+                        claim="RC-1", commit=self.commit, deployment=manifest, environment="staging-3node",
+                        proofs=proofs, observations=replacement,
+                    )
+                self.assertEqual((proofs / "RC-1.capture").read_bytes(), prior)
 
             # RC-2 binds exact release-1a.cedar SHA-256 at HEAD.
             floor_sha = qualify_1a.floor_sha256_for_commit(self.commit, repo=ROOT)
@@ -300,6 +330,82 @@ class ClusterQualifyTests(unittest.TestCase):
             )
             self.assertTrue(out["recorded"])
 
+    def test_rc10_records_only_reviewed_bytes_with_the_pinned_collector(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = b"reviewed synthetic case"
+            case_hash = hashlib.sha256(payload).hexdigest()
+            schedule = [(n, 0, case_hash) for n in range(1, 101)]
+            workload = "".join(f"{n} {offset} {pin}\n" for n, offset, pin in schedule)
+            limits = {
+                "min_paired_successes": 100, "max_baseline_errors": 0, "max_gateway_errors": 0,
+                "max_gateway_p99_ns": 10**9, "max_p99_difference_ns": 10**9,
+                "max_paired_delta_p99_ns": 10**9,
+            }
+            plan = {
+                "schema": "tatarus.route-plan.v2", "scope": "measured", "attempts": 100,
+                "candidate": {"commit": self.commit, "deployment_sha256": "a" * 64, "environment": "prod"},
+                "baseline_sha256": "b" * 64, "workload_sha256": hashlib.sha256(workload.encode()).hexdigest(),
+                "collector_sha256": hashlib.sha256(Path(cq.__file__).read_bytes()).hexdigest(),
+                "concurrency": 2, "warmup_ms": 0, "window_ms": 1, "dependencies": ["wal"],
+                "budgets": {"normal": limits, "wal": limits}, "request_mix": "read",
+                "rig": "cpu", "versions": {"service": "1"}, "bundles": {"c" * 64: 1}, "caches_warm": True,
+            }
+            plan_path = root / "RC-10.plan"
+            trace = root / "run.trace"
+            plan_pin = cq.route_capture.save(plan_path, plan)
+            calls = []
+
+            def invoke(index, data):
+                calls.append((index, data))
+                return "ok"
+
+            args = dict(plan_path=plan_path, plan_sha256=plan_pin, arm="gateway", condition="normal",
+                        case_payloads={case_hash: payload}, schedule=schedule, invoke=invoke,
+                        output_trace=trace, deployment_sha256="a" * 64, run_id="run")
+            for patch_args in ({"case_payloads": {case_hash: b"substituted"}}, {"plan_sha256": "f" * 64},
+                               {"schedule": [(1, 1, case_hash), *schedule[1:]]}):
+                with self.assertRaises(ValueError):
+                    cq.run_paired_latency_arm(**{**args, **patch_args})
+            self.assertEqual(calls, [])
+            report = cq.run_paired_latency_arm(**args)
+            self.assertEqual(sorted(calls), [(n, payload) for n in range(1, 101)])
+            self.assertEqual(report["trace_sha256"], hashlib.sha256(trace.read_bytes()).hexdigest())
+            self.assertEqual(len(json.loads(trace.read_bytes())["samples"]), 100)
+            self.assertNotIn(payload, trace.read_bytes())
+            with self.assertRaises(ValueError):
+                cq.run_paired_latency_arm(**args)
+
+    def test_stateless_case_mirrors_headers_and_checks_exact_json_rpc_result(self):
+        client = object.__new__(cq.McpHttpsClient)
+        client.protocol_version = "2026-07-28"
+        meta = {"io.modelcontextprotocol/protocolVersion": client.protocol_version,
+                "io.modelcontextprotocol/clientCapabilities": {}}
+        case = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": "get_record", "_meta": meta}}).encode()
+        result = {"content": [], "resultType": "complete"}
+        good = {"jsonrpc": "2.0", "id": 1, "result": result}
+        with patch.object(client, "_post", return_value=(200, {}, json.dumps(good).encode())) as send:
+            self.assertEqual(client.invoke_case(1, case), "ok")
+            send.assert_called_once_with(case, {"MCP-Method": "tools/call", "MCP-Name": "get_record"})
+            for change in ({"id": True}, {"id": 2}, {"jsonrpc": "1.0"}, {"error": {"code": -32080}},
+                           {"result": {**result, "isError": True}}, {"result": {"content": []}}):
+                send.return_value = 200, {}, json.dumps({**good, **change}).encode()
+                self.assertEqual(client.invoke_case(1, case), "error")
+
+    def test_failed_notification_does_not_publish_a_session(self):
+        client = object.__new__(cq.McpHttpsClient)
+        client.protocol_version = "2025-11-25"
+        client.session = threading.local()
+        reply = {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": client.protocol_version}}
+        init = (200, {"mcp-session-id": "session-1"}, json.dumps(reply).encode())
+        with patch.object(client, "_post", side_effect=[init, (500, {}, b""), init, (202, {}, b"")]):
+            with self.assertRaises(ValueError):
+                client.ensure_session()
+            self.assertFalse(hasattr(client.session, "sid"))
+            client.ensure_session()
+            self.assertEqual(client.session.sid, "session-1")
+
     def test_mcp_session_client_handles_2025_11_25_handshake_and_denials(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -334,6 +440,14 @@ class ClusterQualifyTests(unittest.TestCase):
             seen_methods: list[str] = []
 
             class Handler(BaseHTTPRequestHandler):
+                def handle(self):
+                    try:
+                        super().handle()
+                    except (BrokenPipeError, ConnectionResetError):
+                        # The negative leaf-pin check closes TLS before sending HTTP.
+                        if getattr(self, "requestline", ""):
+                            raise
+
                 def log_message(self, format, *args):  # noqa: A002
                     return
 
@@ -343,7 +457,8 @@ class ClusterQualifyTests(unittest.TestCase):
                     method = req.get("method")
                     seen_methods.append(method)
                     if method == "initialize":
-                        body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {}}).encode()
+                        body = json.dumps({"jsonrpc": "2.0", "id": req["id"],
+                                           "result": {"protocolVersion": "2025-11-25"}}).encode()
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("mcp-session-id", "sess-test-1")
@@ -359,7 +474,7 @@ class ClusterQualifyTests(unittest.TestCase):
                             body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32080}}).encode()
                         else:
                             body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"content": []}}).encode()
-                        self.send_response(200)
+                        self.send_response(403 if tool == "denied_tool" else 200)
                         self.send_header("Content-Type", "application/json")
                         self.end_headers()
                         self.wfile.write(body)
@@ -368,6 +483,8 @@ class ClusterQualifyTests(unittest.TestCase):
             sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             sctx.minimum_version = ssl.TLSVersion.TLSv1_3
             sctx.load_cert_chain(certfile=str(cert), keyfile=str(key))
+            sctx.load_verify_locations(cafile=str(cert))
+            sctx.verify_mode = ssl.CERT_REQUIRED
             server.socket = sctx.wrap_socket(server.socket, server_side=True)
             port = server.server_address[1]
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -375,7 +492,7 @@ class ClusterQualifyTests(unittest.TestCase):
             try:
                 client = cq.McpHttpsClient(
                     endpoint=f"https://127.0.0.1:{port}/mcp",
-                    ca_file=cert,
+                    ca_file=cert, cert_file=cert, key_file=key,
                     server_leaf_sha256=leaf_pin,
                     protocol_version="2025-11-25",
                 )
@@ -388,11 +505,12 @@ class ClusterQualifyTests(unittest.TestCase):
                 # Wrong leaf pin fails closed as error.
                 bad_pin_client = cq.McpHttpsClient(
                     endpoint=f"https://127.0.0.1:{port}/mcp",
-                    ca_file=cert,
+                    ca_file=cert, cert_file=cert, key_file=key,
                     server_leaf_sha256="0" * 64,
-                    protocol_version="2026-07-28",
+                    protocol_version="2025-11-25",
                 )
                 self.assertEqual(bad_pin_client.invoke_case(1, ok_body), "error")
+                self.assertEqual(len(seen_methods), 4)
             finally:
                 server.shutdown()
                 server.server_close()

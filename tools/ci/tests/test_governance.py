@@ -643,6 +643,10 @@ TRACEABILITY = (
             "        run: python tools/traceability/coverage.py --check",
         ],
         ["      - name: The tools' own tests", "        run: python -m unittest discover -s tools/traceability"],
+        [
+            "      - name: Run cluster qualification collector fixtures",
+            "        run: python -I -B -m unittest discover -s tools/qualification/tests -p 'test_cluster_qualify.py'",
+        ],
     ],
 )
 

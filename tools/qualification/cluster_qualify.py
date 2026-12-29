@@ -19,10 +19,12 @@ import json
 import os
 from pathlib import Path
 import ssl
+import stat
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile
+import threading
 import time
-from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[2]
 for folder in (ROOT / "tools" / "traceability", ROOT / "tools" / "ci"):
@@ -30,6 +32,7 @@ for folder in (ROOT / "tools" / "traceability", ROOT / "tools" / "ci"):
         sys.path.insert(0, str(folder))
 
 import cluster_record  # noqa: E402
+import collect_route_latency as collector  # noqa: E402
 import qualify_1a  # noqa: E402
 import revocation_capture  # noqa: E402
 import route_capture  # noqa: E402
@@ -47,30 +50,34 @@ def _canonical_bytes(obj: object) -> bytes:
     ).encode("utf-8")
 
 
+def _private_directory(path: Path) -> None:
+    revocation_capture.private_location(path)
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+            "use a private, owned directory outside the checkout")
+
+
 def _write_private(path: Path, data: bytes) -> str:
-    """Atomically write a private 0600 regular file without following symlinks."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    fd = os.open(tmp, flags, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            fd = -1
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-        if tmp.exists():
-            tmp.unlink()
-    return hashlib.sha256(data).hexdigest()
+    """Publish complete evidence without ever replacing another observation."""
+    require(len(data) <= MAX_REPORT_BYTES, "evidence exceeds 32 MiB")
+    digest = hashlib.sha256(data).hexdigest()
+    with NamedTemporaryFile(dir=path.parent) as pending:
+        pending.write(data)
+        pending.flush()
+        os.fsync(pending.fileno())
+        try:
+            os.link(pending.name, path)
+        except FileExistsError:
+            # An unchanged capture can subsequently be indexed. A different
+            # observation, symlink or unsafe existing file is never accepted.
+            require(collector.bounded_file(path, MAX_REPORT_BYTES, private=True) == data,
+                    "evidence already exists with different contents")
+    return digest
 
 
 def _candidate(commit: str, deployment: Path, environment: str) -> dict[str, str]:
     require(hex_value(commit, 40), "commit must be a 40-char lowercase Git SHA")
-    require(bool(environment.strip()), "environment must be non-empty")
+    require(qualify_1a.acceptance.required_text(environment), "invalid environment")
     _, dep_sha = qualify_1a.read(deployment)
     return {
         "commit": commit,
@@ -102,8 +109,7 @@ def _run_kubectl(
         timeout=timeout,
     )
     if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise ValueError(f"kubectl {' '.join(args[:2])} failed: {err or proc.returncode}")
+        raise ValueError(f"kubectl {' '.join(args[:2])} failed with exit code {proc.returncode}")
     return proc.stdout
 
 
@@ -129,14 +135,17 @@ def preflight_cluster(
     )
     require(len(raw_nodes) <= MAX_REPORT_BYTES, "cluster.nodes exceeds 32 MiB")
     require(len(raw_pods) <= MAX_REPORT_BYTES, "cluster.pods exceeds 32 MiB")
-    nodes_doc = json.loads(raw_nodes.decode("utf-8"), object_pairs_hook=cluster_record.members)
-    pods_doc = json.loads(raw_pods.decode("utf-8"), object_pairs_hook=cluster_record.members)
+    nodes_doc = _json(raw_nodes)
+    pods_doc = _json(raw_pods)
 
     # Fails closed on <3 nodes, kind://, shared bootID/machineID/systemUUID, or co-located WAL pods.
     summary = cluster_record.check(nodes_doc, pods_doc)
 
-    proofs.mkdir(parents=True, exist_ok=True)
-    os.chmod(proofs, 0o700)
+    require(namespace and all(pod["metadata"]["namespace"] == namespace for pod in pods_doc["items"]),
+            "inventory is not from the requested namespace")
+    revocation_capture.private_location(proofs)
+    proofs.mkdir(mode=0o700, exist_ok=True)
+    _private_directory(proofs)
     nodes_sha = _write_private(proofs / "cluster.nodes", raw_nodes)
     pods_sha = _write_private(proofs / "cluster.pods", raw_pods)
     record = {
@@ -170,8 +179,9 @@ def stage_claim_capture(
     write_index: bool = False,
 ) -> dict:
     """Validate live observations against qualify_1a.py and write PROOFS/RC-N.capture (+ optional index)."""
-    require(claim in VALID_CLAIMS and claim != "RC-10", "use probe-rc10 for RC-10 captures")
+    require(claim in VALID_CLAIMS and claim != "RC-10", "use route_capture.py for RC-10 captures")
     cand = _candidate(commit, deployment, environment)
+    _private_directory(proofs)
     # Require an accepted cluster record first.
     cluster_info = cluster_record.inspect(proofs, cand, qualify_1a.document)
 
@@ -183,17 +193,10 @@ def stage_claim_capture(
         "observations": observations,
     }
     capture_bytes = _canonical_bytes(capture_obj)
-    capture_path = proofs / f"{claim}.capture"
-    capture_sha = _write_private(capture_path, capture_bytes)
-
-    # Validate immediately using qualify_1a's exact checker; remove capture on refusal.
-    try:
-        measured = qualify_1a.observations(claim, observations, cand, proofs, False)
-    except Exception:
-        if capture_path.exists():
-            capture_path.unlink()
-        raise
-
+    capture_sha = hashlib.sha256(capture_bytes).hexdigest()
+    # Validate both inputs before publishing either file. A rejected rerun
+    # must leave previously accepted evidence intact.
+    measured = qualify_1a.observations(claim, observations, cand, proofs, False)
     index_sha = None
     if write_index:
         require(bool(evidence_url and conditions), "write_index requires --evidence-url and --conditions")
@@ -209,14 +212,12 @@ def stage_claim_capture(
             },
             "capture_sha256": capture_sha,
         }
-        index_path = proofs / claim
-        index_sha = _write_private(index_path, _canonical_bytes(index_obj))
-        try:
-            qualify_1a.collect(proofs, cand, selected=(claim,))
-        except Exception:
-            if index_path.exists():
-                index_path.unlink()
-            raise
+        matrix = {"candidate": cand, "results": {claim: index_obj["result"]}}
+        require(qualify_1a.acceptance.verify_results(matrix, {claim}) == {claim}, "invalid deployed pass")
+    _write_private(proofs / f"{claim}.capture", capture_bytes)
+    if write_index:
+        index_sha = _write_private(proofs / claim, _canonical_bytes(index_obj))
+        qualify_1a.collect(proofs, cand, selected=(claim,))
 
     return {
         "claim": claim,
@@ -274,15 +275,26 @@ def record_rc6_minute(
             "gateways": gateways,
         },
     }
-    minute_file = store.parent / f".minute-{commit_ms}-{os.getpid()}.json"
-    _write_private(minute_file, _canonical_bytes(minute_doc))
-    try:
-        rc = revocation_capture.main([str(store), "record", str(minute_file)])
-        require(rc == 0, "revocation_capture refused drill minute")
-    finally:
-        if minute_file.exists():
-            minute_file.unlink()
-    return {"recorded": True, "commit_ms": commit_ms, "roster": roster, "release_authorized": False}
+    _private_directory(store)
+    with NamedTemporaryFile(dir=store) as minute:
+        minute.write(_canonical_bytes(minute_doc))
+        minute.flush()
+        args = argparse.Namespace(store=store, action="record", input=Path(minute.name))
+        result = revocation_capture.run(args)
+    return {**result, "recorded": True, "commit_ms": commit_ms, "release_authorized": False}
+
+
+def _json(raw: bytes):
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=qualify_1a.acceptance.unique,
+                      parse_constant=qualify_1a._reject_constant)
+
+
+def _rpc_reply(raw: bytes, request_id):
+    reply = _json(raw)
+    require(isinstance(reply, dict) and reply.get("jsonrpc") == "2.0"
+            and type(reply.get("id")) is type(request_id) and reply.get("id") == request_id
+            and ("result" in reply) != ("error" in reply), "invalid or unrelated RPC reply")
+    return reply
 
 
 class McpHttpsClient:
@@ -293,66 +305,80 @@ class McpHttpsClient:
         *,
         endpoint: str,
         ca_file: Path,
-        cert_file: Path | None = None,
-        key_file: Path | None = None,
-        server_leaf_sha256: str | None = None,
+        cert_file: Path,
+        key_file: Path,
+        server_leaf_sha256: str,
         protocol_version: str = "2025-11-25",
         authorization: str | None = None,
         timeout_s: float = 5.0,
     ) -> None:
-        parsed = urlparse(endpoint)
-        require(parsed.scheme == "https" and bool(parsed.hostname), "endpoint must be an https:// URL")
+        self.host, self.port, self.path = collector.endpoint(endpoint)
         require(protocol_version in ("2025-11-25", "2026-07-28"), "unsupported MCP protocol version")
-        if server_leaf_sha256 is not None:
-            require(hex_value(server_leaf_sha256, 64), "server_leaf_sha256 must be 64 lowercase hex chars")
-        self.host = parsed.hostname
-        self.port = parsed.port or 443
-        self.path = parsed.path or "/mcp"
+        require(hex_value(server_leaf_sha256, 64), "expected the reviewed TLS server leaf digest")
+        require(type(timeout_s) in (int, float) and 0 < timeout_s <= 10, "invalid call timeout")
+        collector.bounded_file(key_file, collector.MAX_BODY, private=True)
+        if authorization is not None:
+            require(0 < len(authorization) <= 16_384 and all(33 <= ord(c) <= 126 for c in authorization),
+                    "invalid bearer token")
         self.server_leaf_sha256 = server_leaf_sha256
         self.protocol_version = protocol_version
         self.authorization = authorization
         self.timeout_s = timeout_s
-        self.session_id: str | None = None
-
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-        ctx.load_verify_locations(cafile=str(ca_file))
-        if cert_file is not None and key_file is not None:
-            ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
-        ctx.check_hostname = server_leaf_sha256 is None
-        self.ctx = ctx
+        # Each concurrent caller owns its own initialized MCP session.
+        self.session = threading.local()
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        self.ctx.set_alpn_protocols(["http/1.1"])
+        self.ctx.load_verify_locations(cafile=str(ca_file))
+        self.ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+        # URI-only SVIDs use the CA chain plus an independently reviewed leaf pin.
+        self.ctx.check_hostname = False
 
     def _post(self, body: bytes, extra_headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
         conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout_s, context=self.ctx)
+        deadline = time.monotonic() + self.timeout_s
         try:
             conn.connect()
-            if self.server_leaf_sha256 is not None:
-                der = conn.sock.getpeercert(binary_form=True)
-                require(der is not None, "peer presented no TLS leaf certificate")
-                actual = hashlib.sha256(der).hexdigest()
-                require(actual == self.server_leaf_sha256, "TLS server leaf SHA-256 mismatch")
+            tls = conn.sock
+            der = tls.getpeercert(binary_form=True)
+            require(der and hashlib.sha256(der).hexdigest() == self.server_leaf_sha256,
+                    "TLS server leaf SHA-256 mismatch")
             headers = {
                 "Content-Type": "application/json",
-                "Accept": "application/json",
-                "MCP-Protocol-Version": self.protocol_version,
+                "Accept": "application/json, text/event-stream",
+                "Connection": "close",
             }
             if self.authorization:
                 headers["Authorization"] = f"Bearer {self.authorization}"
-            if self.session_id:
-                headers["mcp-session-id"] = self.session_id
-            if extra_headers:
+            if extra_headers is not None:
+                headers["MCP-Protocol-Version"] = self.protocol_version
                 headers.update(extra_headers)
+            tls.settimeout(max(0.000001, deadline - time.monotonic()))
             conn.request("POST", self.path, body=body, headers=headers)
             resp = conn.getresponse()
-            raw = resp.read(1 << 20)
-            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-            return resp.status, resp_headers, raw
+            raw = bytearray()
+            while not resp.isclosed():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                tls.settimeout(max(0.000001, deadline - time.monotonic()))
+                chunk = resp.read1(65_536)
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                require(len(raw) <= collector.MAX_RESPONSE, "oversized MCP response")
+            require(resp.length in (None, 0), "truncated MCP response")
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            require(len(resp.headers.get_all("mcp-session-id", [])) <= 1, "ambiguous session")
+            if raw:
+                require(resp.headers.get_content_type() == "application/json", "expected JSON")
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, bytes(raw)
         finally:
             conn.close()
 
     def ensure_session(self) -> None:
         """Perform MCP 2025-11-25 initialize + notifications/initialized handshake when needed."""
-        if self.protocol_version != "2025-11-25" or self.session_id is not None:
+        if self.protocol_version != "2025-11-25" or hasattr(self.session, "sid"):
             return
         init_req = json.dumps(
             {
@@ -366,43 +392,63 @@ class McpHttpsClient:
                 },
             }
         ).encode("utf-8")
-        status, headers, _ = self._post(init_req)
-        require(status == 200, f"MCP initialize returned HTTP {status}")
+        status, headers, body = self._post(init_req)
+        result = _rpc_reply(body, 1).get("result")
+        require(status == 200 and isinstance(result, dict)
+                and result.get("protocolVersion") == self.protocol_version, "MCP initialization failed")
         sid = headers.get("mcp-session-id")
-        require(bool(sid), "MCP initialize response omitted mcp-session-id")
-        self.session_id = sid
+        require(sid and len(sid) <= 1024 and all(33 <= ord(c) <= 126 for c in sid),
+                "invalid session identifier")
         notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8")
-        n_status, _, _ = self._post(notif)
-        require(n_status in (200, 202, 204), f"MCP notifications/initialized returned HTTP {n_status}")
+        n_status, _, raw = self._post(notif, {"mcp-session-id": sid})
+        require(n_status == 202 and not raw, "MCP initialization notification failed")
+        self.session.sid = sid
 
     def invoke_case(self, attempt: int, case_bytes: bytes) -> str:
-        """Execute one scheduled MCP tools/call case and classify as ok|denied|error|timeout."""
+        """Send the exact reviewed case and require its own successful MCP tool reply."""
         try:
-            self.ensure_session()
-            status, _, raw = self._post(case_bytes)
+            require(len(case_bytes) <= collector.MAX_BODY, "oversized request")
+            request = _json(case_bytes)
+            require(isinstance(request, dict) and request.get("jsonrpc") == "2.0"
+                    and request.get("method") == "tools/call" and type(request.get("id")) in (str, int)
+                    and isinstance(request.get("params"), dict), "invalid tools/call case")
+            params = request["params"]
+            name = params.get("name")
+            require(isinstance(name, str) and name and all(33 <= ord(c) <= 126 for c in name),
+                    "invalid tool name")
+            modern = self.protocol_version == "2026-07-28"
+            if modern:
+                meta = params.get("_meta")
+                require(isinstance(meta, dict)
+                        and meta.get("io.modelcontextprotocol/protocolVersion") == self.protocol_version
+                        and isinstance(meta.get("io.modelcontextprotocol/clientCapabilities"), dict),
+                        "missing stateless MCP metadata")
+                headers = {"MCP-Method": "tools/call", "MCP-Name": name}
+            else:
+                self.ensure_session()
+                headers = {"mcp-session-id": self.session.sid}
+            status, _, raw = self._post(case_bytes, headers)
+            if status in (401, 403):
+                return "denied"
+            if status != 200:
+                return "error"
+            payload = _rpc_reply(raw, request["id"])
+            result = payload.get("result")
+            if (isinstance(result, dict) and result.get("isError", False) is False
+                    and isinstance(result.get("content"), list)
+                    and (not modern or result.get("resultType") == "complete")):
+                return "ok"
+            return "error"
         except TimeoutError:
             return "timeout"
-        except (OSError, http.client.HTTPException, ValueError):
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
             return "error"
-        if status in (401, 403):
-            return "denied"
-        if status != 200:
-            return "error"
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            return "error"
-        if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
-            code = payload["error"].get("code")
-            return "denied" if code == -32080 else "error"
-        if isinstance(payload, dict) and isinstance(payload.get("result"), dict):
-            return "ok"
-        return "error"
 
 
 def run_paired_latency_arm(
     *,
     plan_path: Path,
+    plan_sha256: str,
     arm: str,
     condition: str,
     case_payloads: dict[str, bytes],
@@ -411,35 +457,31 @@ def run_paired_latency_arm(
     output_trace: Path,
     deployment_sha256: str,
     run_id: str,
-    concurrency: int = 1,
 ) -> dict:
-    """Run one matched baseline or gateway latency arm via route_capture.record_arm()."""
-    require(arm in ("baseline", "gateway"), "arm must be baseline or gateway")
-    plan_doc, plan_sha = qualify_1a.document(plan_path)
-    require(plan_doc.get("schema") == "tatarus.route-plan.v2", "plan must use tatarus.route-plan.v2")
-    require(len(schedule) == plan_doc["attempts"], "schedule length must equal plan attempts")
-    expected_workload = hashlib.sha256(
-        "".join(f"{i} {off} {chash}\n" for i, off, chash in schedule).encode("ascii")
-    ).hexdigest()
-    require(expected_workload == plan_doc["workload_sha256"], "schedule disagrees with plan workload_sha256")
-
-    def _call(attempt: int, case_hash: str) -> str:
+    """Offer only reviewed cases. The plan sets concurrency and the operator witnesses each run."""
+    plan, pin = qualify_1a.document(plan_path, plan_sha256)
+    route_latency.validate_plan(plan)
+    require(hex_value(plan_sha256, 64) and plan["schema"] == route_latency.BUDGETED_PLAN
+            and plan["scope"] == "measured", "expected a pinned, measured budgeted plan")
+    require(plan["attempts"] <= collector.MAX_ATTEMPTS and plan["concurrency"] <= collector.MAX_CONCURRENCY
+            and plan["window_ms"] <= 60_000, "collection exceeds bounded load limits")
+    require(output_trace.name == f"{run_id}.trace", "trace filename must match run ID")
+    _private_directory(output_trace.parent)
+    require(len(schedule) == plan["attempts"], "schedule length must equal plan attempts")
+    reviewed = []
+    for expected, (index, offset, case_hash) in enumerate(schedule, 1):
+        require(type(index) is int and index == expected and hex_value(case_hash, 64),
+                "invalid attempt or case pin")
         payload = case_payloads.get(case_hash)
-        require(payload is not None, f"missing payload for case {case_hash}")
-        return invoke(attempt, payload)
-
-    trace = route_capture.record_arm(
-        plan_sha256=plan_sha,
-        arm=arm,
-        condition=condition,
-        deployment_sha256=deployment_sha256,
-        run_id=run_id,
-        schedule=schedule,
-        invoke=_call,
-        concurrency=concurrency,
+        require(isinstance(payload, bytes) and 0 < len(payload) <= collector.MAX_BODY
+                and hashlib.sha256(payload).hexdigest() == case_hash, "case digest mismatch")
+        reviewed.append((offset, payload))
+    trace_sha = route_capture.record_arm(
+        plan_path, pin, arm=arm, condition=condition, deployment_sha256=deployment_sha256,
+        collector_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        run_id=run_id, schedule=reviewed, invoke=invoke, directory=output_trace.parent,
     )
-    trace_sha = _write_private(output_trace, _canonical_bytes(trace))
-    return {"trace_sha256": trace_sha, "samples": len(trace["samples"]), "release_authorized": False}
+    return {"trace_sha256": trace_sha, "samples": len(reviewed), "release_authorized": False}
 
 
 def verify_proofs(
@@ -453,6 +495,7 @@ def verify_proofs(
 ) -> dict:
     """Invoke qualify_1a.py offline over staged PROOFS without authorizing release."""
     cand = _candidate(commit, deployment, environment)
+    _private_directory(proofs)
     selected = (claim,) if claim is not None else qualify_1a.acceptance.RELEASE_1A
     return qualify_1a.collect(
         proofs,
@@ -539,7 +582,7 @@ def main(argv: list[str] | None = None) -> int:
                 claim=args.claim,
                 include_series=args.include_series,
             )
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError, subprocess.SubprocessError) as error:
         print(f"qualification refused: {error}", file=sys.stderr)
         return 1
     print(json.dumps(out, sort_keys=True))
