@@ -196,7 +196,7 @@ go -C controller test -race -count=1 ./...
 go -C contracts/jcs/go test -count=1 ./...
 ```
 
-`tatarusctl` commands available today include key/journal init & repair, revocation `serve`/`kill`/`watch`/`revocation-checkpoint`, [`reconcile-wal`](docs/how-to/reconcile-replicas.md), `receipt-append`/`receipt-verify`, and `policy verify` / `rollback-propose` / `rollback-cosign` / `rollback` ([Getting Started](docs/getting-started.md#local-cli-commands)).
+`tatarusctl` commands available today include key/journal init & repair, revocation `serve`/`kill`/`watch`/`revocation-checkpoint`, [`reconcile-wal`](docs/how-to/reconcile-replicas.md), [`export-wal`](docs/how-to/reconcile-replicas.md#list-the-verified-records), `receipt-append`/`receipt-verify`, and `policy verify` / `rollback-propose` / `rollback-cosign` / `rollback` ([Getting Started](docs/getting-started.md#local-cli-commands)).
 
 ---
 

@@ -1696,6 +1696,14 @@ async fn replica_union_verifies_each_copy_and_keeps_a_lone_intent() {
     assert_eq!(result.heads()[&replica_id(2)].last_position, 2);
     assert_eq!(result.records().intents.len(), 2);
     assert!(result.unverified().is_empty());
+    // Both intents verify. Which replicas hold each one tells them apart.
+    let every: BTreeSet<_> = (0..3).map(replica_id).collect();
+    assert_eq!(result.holders(&shared.digest()), Some(&every));
+    assert_eq!(
+        result.holders(&lone.digest()),
+        Some(&BTreeSet::from([replica_id(2)]))
+    );
+    assert_eq!(result.holders(&cluster.intent(3).digest()), None);
     let findings = result.reconcile(&tatarus_wal::ReceiptSummary::default(), NOW.plus(HOUR));
     assert_eq!(
         findings
@@ -1713,6 +1721,7 @@ async fn replica_union_verifies_each_copy_and_keeps_a_lone_intent() {
         .unwrap();
     assert!(denied.records().intents.is_empty());
     assert_eq!(denied.unverified().len(), 2);
+    assert_eq!(denied.holders(&shared.digest()), None, "nothing verified");
     assert!(
         denied
             .unverified()

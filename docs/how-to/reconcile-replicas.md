@@ -99,13 +99,169 @@ and the controlled missing/altered-record cases. It is not itself a
 [observation procedure](qualify-release-1a.md) to bind independently
 checked counts and record sets to the candidate and deployment.
 
+## List the verified records
+
+`tatarusctl export-wal` reads every replica and lists the records that
+verify. Use it to collect observations for an independent reviewer who
+must state which operation IDs, request digests and audiences the receipt
+log holds. The command signs nothing. It takes no checkpoint key, no
+witness and no receipt stream, so it also runs under trust roots that
+declare hardware custody. It sends a replica nothing but reads, and it
+retries nothing.
+
+Run it as a dedicated account. Give that account an SVID that the signed
+access document enrols as a reader and as nothing else. The strict JSON
+configuration has the following fields. Unknown fields, duplicate JSON
+keys, missing inputs and changed signed membership fail.
+
+| Field | Required value |
+| --- | --- |
+| `identity` | `certificate_chain`, `private_key`, `trust_bundle` file paths and the enrolled reader's `spiffe_id`. |
+| `trust_roots`, `trust_roots_sha256` | Trusted root document path and its independently obtained SHA-256 digest, written as 64 lowercase hex characters with no prefix. |
+| `access`, `deployment` | Signed WAL access document and the exact deployment it authorizes. |
+| `replicas` | Array of `host`, `port` and `identity` objects containing every replica in the signed membership, exactly once. A quorum subset is insufficient. |
+| `state_dir` | Pre-created owner-only directory, mode `0700`, kept between runs and used by one run at a time. It holds the access-document version guard, so a later run refuses an older access document. Protect it from deletion, rollback and substitution. Do not share the auditor's witness directory. |
+| `max_copies` | Between 1 and 10,000, counting all replica copies, including duplicates. Exceeding the bound fails the read. |
+| `deadline_ms` | One network read deadline between 1 and 120,000 ms. Missing replicas cannot be silently omitted. |
+| `test_environment_evaluation_custody` | Optional. Defaults to `false`. Only a reader of the [test-environment approval pilot](qualify-test-environment-1a.md) uses `true`. Roots that declare hardware custody refuse it. Give that deployment its own `state_dir` and check the `profile` of the listing. |
+
+The configuration, the root document and the access document must be
+owned by the reader's account and protected from group or other writes.
+The private key must be accessible to its owner alone. No field and no
+option names a verification time: the command uses the current clock.
+
+Set `CONFIG` to that configuration and `OUT` to a new absolute directory
+outside `state_dir`. Choose a parent directory that only the reader's
+account can change.
+
+```sh
+tatarusctl export-wal --config "$CONFIG" --output "$OUT"
+```
+
+The command checks the pinned roots, the custody profile, the signed
+access document, the configured membership, the deployment and version of
+the access document, and the reader's identity and grant, in that order. It then reads every
+replica over mutual TLS and verifies each copy as the auditor does. It
+refuses when a replica does not answer. It refuses when a replica applies
+another access document than the one given: the replica has not reloaded,
+the reader's copy is old, or the replica serves another deployment. Every
+head of a written listing therefore carries the version and the signed
+payload digest of the access document the reader was given. Each of these
+refusals leaves `OUT` uncreated. An access document accepted before the
+refusal stays recorded in `state_dir`.
+
+The command creates `OUT` with mode `0700` and writes one file,
+`records.json`, with mode `0600`. The file is canonical JSON with these
+members.
+
+| Member | Content |
+| --- | --- |
+| `schema` | `tatarusgate/wal-export/v1`. |
+| `at` | Time of the read in Unix milliseconds, from the reader's clock. The access document was in force at this time. A record dated more than 60 seconds after it does not verify. The certificate chain of a record is checked at the time the record states. |
+| `deployment` | The configured deployment, which the signed access document names. |
+| `trust_roots_sha256`, `custody` | The digest of the root document the reader pinned and the custody it declares, `hardware` or `evaluation`. An entry under `verified` verified under these roots and no others. Compare the digest with the one the ceremony recorded. |
+| `profile` | `production` or `test-environment`: the custody profile the reader chose. Under `production`, a high-impact record signed for the test-environment profile is listed as unverified. Under `test-environment`, a high-impact record signed for the strict profile is. Other records carry no profile mark, so a clean listing does not show which profile their writer used. |
+| `heads` | For each replica, its `last_position`, `dropped_bytes_at_open` and `conflicts_refused`, and the `access_version` and `access_digest` of the access document it applies. |
+| `verified` | One entry for each distinct record that verified: `kind`, `digest`, `writer`, `replicas` and `statement`. |
+| `unverified` | One entry for each record with a copy that did not verify, or that verified under a workload the access document does not grant to write it: `digest`, `kind`, `claimed_operation_id` where the copy names one, and `error`. |
+
+In a `verified` entry, `kind` is `task_grant`, `dispatch_intent`,
+`dispatch_outcome`, `mint_record`, `approval_use` or
+`revocation_accepted`. Entries are ordered by kind in that order and then
+by `digest`. `digest` is the SHA-256 of the record's signed envelope in
+canonical form. `writer` names the `workload` the record verified under,
+with the `pod_uid` its node certificate names or, where it names none,
+the `key_id` of the signing key. `replicas` names the replicas whose copy
+verified, in order of their SPIFFE IDs. `statement` is the signed statement
+under its own member names. A member the statement does not carry is
+absent. A dispatch intent gives `operation_id`, `request_digest` and
+`target`. A mint record gives `audience`, and `operation_id` and
+`request_digest` where the mint carries them.
+
+A task grant is the exception. Its `grant` member holds clauses with
+argument values and the issuer's signed proof, and the listing leaves it
+in the log. The entry gives `operation_id`, `node`, `time` and
+`grant_subject_digest`, the digest an intent cites as
+`task_grant_digest`.
+
+The listing holds no private key, no token and no grant content. A
+`key_id` and a `jti` are identifiers. It does name workloads, pods, user
+handles and approvers. A `request_digest` is a plain SHA-256 of the request
+the gateway forwarded, and an `idempotency_key_digest` is one of the key.
+Whoever has the listing can test a guess of a short value against them.
+Retain the listing as audit evidence and protect it as you protect the log.
+The reader's identity can fetch what the listing leaves out, the argument
+values of task grants included. Where an auditor must not see those, hand
+over the file and not the identity.
+
+`backend_reference` is text that a backend chose, at most 256 printable
+ASCII characters. Nothing in an `unverified` entry is trusted, and its
+`error` is the reader's own short text. Treat every string in the file
+as data. One digest can appear under both `verified` and `unverified`
+when replicas hold copies of one record with different certificate
+chains.
+
+The command exits with zero when it wrote the file, every copy verified
+and no replica reports dropped bytes or refused conflicts. When a copy
+did not verify or a replica reports such damage, it still writes and
+synchronizes `records.json`, then exits nonzero and names the file.
+Inspect `unverified` and `heads`. Every refusal before the write exits
+nonzero and leaves `OUT` uncreated. The command has no paging. A log of
+more than `max_copies` copies is such a refusal, and so is a listing
+larger than 16 MiB. The most `max_copies` can be is 10,000, which three
+replicas that hold the same log reach at 3,334 records. For a larger log,
+embed the reader as described below. Every attempt uses a new output directory.
+Retain the directory of an interrupted write and do not reuse it.
+
+The listing does not show the following.
+
+* It is not a history check. It cannot tell that a replica dropped or
+  replaced records since an earlier read. `reconcile-wal` checks that
+  against its signed checkpoint and independent witness.
+* It does not show that a write reached its quorum. A write that was
+  interrupted or refused can leave a record on fewer replicas than the write
+  quorum, and the record is then listed like any other. Read `replicas`
+  before you count a record as durable. More copies than the quorum do not
+  show when each one arrived.
+* A dispatch intent does not show that the call was sent. A mint record does
+  not show that a caller received the token.
+* It compares no record with another. Two different intents for one
+  operation, or a mint for an operation without an intent, are listed and
+  the command still exits with zero. `conflicts_refused` counts only what one
+  replica refused. `reconcile-wal` reports both cases.
+* It does not show that a record was written for `deployment`. No record
+  names its deployment. A log carried over from another deployment under the
+  same roots and writer identities is listed under this name.
+* It reads no receipts and compares nothing with them.
+* It does not show that a writer's key was still in force at `at`. The log
+  outlives the certificates of its writers, so the reader checks each
+  chain at the time its record states. A record that verifies today fails
+  later if its writer's grant is withdrawn or the pinned roots no longer
+  hold the root above its chain.
+* It does not show that nothing else was ever written.
+* The file is not signed. Take it from the account that ran the command,
+  over a channel that protects it, or run the command again.
+* It is not the signed [evidence pack](../compliance.md#evidence-pack).
+  `tatarusctl evidence export` is a planned subcommand, and this command
+  does not stand in for it.
+
+The listing is collected evidence. It is not itself an observation file
+and does not update acceptance. Use the
+[observation procedure](qualify-release-1a.md) to bind independently
+checked record sets to the candidate and deployment. The command's
+source and tests are in
+[`tatarusctl::export`](../../crates/tatarusctl/src/export.rs).
+
 ## Embed the auditor
 
 Build `tatarus_wal::UnionReader::new(replication, &roots, &grants, max_copies)`.
 Use an authenticated `MtlsTransport`, a trusted certificate verification time and
 one absolute Tokio deadline. Size `max_copies` for the sum of log lengths, including
 duplicates. Bound memory using the auditor's available memory and the maximum record
-size. A scan retains distinct statements in memory until reconciliation completes.
+size. A scan retains distinct statements in memory until reconciliation completes. A reader
+of the [test-environment approval pilot](qualify-test-environment-1a.md) adds
+`.with_profile(WalProfile::for_deployment(&roots, true)?)`. Without it the records of
+an approved annotation do not verify.
 
 ## Read and check continuity
 

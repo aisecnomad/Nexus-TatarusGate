@@ -10,8 +10,8 @@ mod checkpoint;
 use checkpoint::Prefix;
 pub use checkpoint::ReplicaCheckpoint;
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tatarus_core::{Sha256Digest, SpiffeId, UnixMillis};
 use tatarus_trust::TrustRoots;
@@ -62,6 +62,8 @@ pub struct ReplicaUnion {
     heads: BTreeMap<SpiffeId, HealthReport>,
     /// Distinct statements whose signatures, chains and writer grants passed.
     records: VerifiedRecords,
+    /// The replicas whose copy of a record in `records` verified, by the record's digest.
+    holders: BTreeMap<Sha256Digest, BTreeSet<SpiffeId>>,
     /// Invalid copies and ungranted writes. Never join these to an operation.
     unverified: Vec<UnverifiedRecord>,
 }
@@ -77,6 +79,13 @@ impl ReplicaUnion {
     #[must_use]
     pub fn records(&self) -> &VerifiedRecords {
         &self.records
+    }
+
+    /// The replicas whose copy of a record in [`Self::records`] verified. A write that was
+    /// interrupted or refused can leave a record on fewer replicas than the write quorum.
+    #[must_use]
+    pub fn holders(&self, digest: &Sha256Digest) -> Option<&BTreeSet<SpiffeId>> {
+        self.holders.get(digest)
     }
 
     /// Rejected evidence kept separate from verified statements.
@@ -189,6 +198,7 @@ impl<'a> UnionReader<'a> {
         }
         let mut prefixes = BTreeMap::new();
         let mut verified: BTreeMap<Sha256Digest, VerifiedRecord> = BTreeMap::new();
+        let mut holders: BTreeMap<Sha256Digest, BTreeSet<SpiffeId>> = BTreeMap::new();
         let mut invalid = BTreeMap::new();
         for replica in self.replication.replicas() {
             let inconsistent = || UnionError::Inconsistent(replica.identity.clone());
@@ -225,15 +235,19 @@ impl<'a> UnionReader<'a> {
                     let record = wire.into_stored().map_err(|_| inconsistent())?.record;
                     let chain = record.chain().ok_or_else(inconsistent)?;
                     match record.verify_historical_for(chain, self.roots, as_of, self.profile) {
-                        Ok(copy) => match verified.entry(copy.digest()) {
-                            Entry::Vacant(slot) => {
-                                slot.insert(copy);
+                        Ok(copy) => {
+                            let holding = holders.entry(copy.digest()).or_default();
+                            holding.insert(replica.identity.clone());
+                            match verified.entry(copy.digest()) {
+                                Entry::Vacant(slot) => {
+                                    slot.insert(copy);
+                                }
+                                Entry::Occupied(slot) if slot.get().writer() != copy.writer() => {
+                                    return Err(inconsistent());
+                                }
+                                Entry::Occupied(_) => {}
                             }
-                            Entry::Occupied(slot) if slot.get().writer() != copy.writer() => {
-                                return Err(inconsistent());
-                            }
-                            Entry::Occupied(_) => {}
-                        },
+                        }
                         Err(error) => {
                             invalid
                                 .entry(record.digest())
@@ -247,12 +261,17 @@ impl<'a> UnionReader<'a> {
         }
         let (records, mut unverified) =
             VerifiedRecords::from_verified(verified.into_values(), self.grants);
+        // A write without a grant is no verified record, whoever holds a copy.
+        for ungranted in &unverified {
+            holders.remove(&ungranted.digest());
+        }
         unverified.extend(invalid.into_values());
         check_time(deadline)?;
         Ok(ReplicaUnion {
             prefixes,
             heads,
             records,
+            holders,
             unverified,
         })
     }

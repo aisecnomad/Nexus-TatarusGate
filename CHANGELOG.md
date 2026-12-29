@@ -80,6 +80,15 @@ until the first stable release.
   Embedders must set the new `DeploymentConfig.caller_limits` field.
 - Community health files: CODE_OF_CONDUCT.md, GOVERNANCE.md, SUPPORT.md,
   pull request template, issue templates.
+- `tatarusctl export-wal` reads every Receipt WAL replica as an enrolled
+  reader and writes the records that verify to `records.json`. It signs
+  nothing and holds no checkpoint key, so it also runs under trust roots that
+  declare hardware custody. It reads under the strict custody profile unless
+  its configuration sets `test_environment_evaluation_custody`. The listing
+  names the profile, the digest and custody of the pinned trust roots, and the
+  replicas that hold each record. It is not a history check and updates no
+  acceptance record. See
+  [List the verified records](docs/how-to/reconcile-replicas.md#list-the-verified-records).
 
 ### Fixed
 - The gateway now accepts complete, single-page `tools/list` responses with

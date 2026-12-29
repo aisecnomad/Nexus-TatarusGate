@@ -32,7 +32,7 @@ use tatarus_wal::{
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-const CONFIG_LIMIT: usize = 64 * 1024;
+pub(crate) const CONFIG_LIMIT: usize = 64 * 1024;
 const STREAM_LIMIT: usize = 16 * 1024 * 1024;
 const REPORT_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -87,19 +87,19 @@ pub(crate) struct Args {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Identity {
-    certificate_chain: PathBuf,
-    private_key: PathBuf,
-    trust_bundle: PathBuf,
-    spiffe_id: SpiffeId,
+pub(crate) struct Identity {
+    pub(crate) certificate_chain: PathBuf,
+    pub(crate) private_key: PathBuf,
+    pub(crate) trust_bundle: PathBuf,
+    pub(crate) spiffe_id: SpiffeId,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Peer {
-    host: String,
-    port: u16,
-    identity: SpiffeId,
+pub(crate) struct Peer {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) identity: SpiffeId,
 }
 
 #[derive(Deserialize)]
@@ -147,7 +147,7 @@ struct WitnessStore {
     previous: Option<Witness>,
 }
 
-fn private_directory(path: &Path) -> Result<()> {
+pub(crate) fn private_directory(path: &Path) -> Result<()> {
     let path: PathBuf = path.components().collect();
     let meta = fs::symlink_metadata(&path)?;
     ensure!(
@@ -159,7 +159,7 @@ fn private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
+pub(crate) fn read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     let file = local_file::open_trusted_read(path)?;
     let mut bytes = Vec::new();
     file.take(u64::try_from(maximum)?.saturating_add(1))
@@ -168,7 +168,7 @@ fn read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn json<T: serde::de::DeserializeOwned>(path: &Path, maximum: usize) -> Result<T> {
+pub(crate) fn json<T: serde::de::DeserializeOwned>(path: &Path, maximum: usize) -> Result<T> {
     Ok(parse_as(
         &read(path, maximum)?,
         &Limits::new(maximum, 32, 1_000_000),
