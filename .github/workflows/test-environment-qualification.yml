@@ -1,0 +1,75 @@
+# Test-environment qualification attempt for Pre-Release 1a (ADR 0035).
+# This workflow deploys the real chart on a three-node kind cluster and
+# records the commissioned read. It does not sign, publish, or mark any
+# claim Shown on the path. A passing read is not a 10 of 10 result.
+name: Test-environment qualification
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - cursor/sign-release-artifacts-cc83
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  commissioned-read:
+    name: Commission the chart on three kind nodes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install hash-locked build tooling
+        run: |
+          python3 -m venv "$RUNNER_TEMP/distribution-python"
+          "$RUNNER_TEMP/distribution-python/bin/python" -m pip install \
+            --disable-pip-version-check --require-hashes --only-binary=:all: \
+            -r tools/ci/requirements-distribution.txt
+          printf '%s\n' "$RUNNER_TEMP/distribution-python/bin" >> "$GITHUB_PATH"
+      - name: Build the unsigned engineering distribution
+        run: bash deploy/distribution/build.sh "$RUNNER_TEMP/engineering-distribution"
+      - name: Install pinned kind, kubectl and Helm
+        run: |
+          set -euo pipefail
+          clients=$(mktemp -d "$RUNNER_TEMP/chart-tools.XXXXXXXX")
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 90 \
+            --output "$clients/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 90 \
+            --output "$clients/kubectl" https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl
+          printf '%s  %s\n' aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "$clients/kind" \
+            6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f "$clients/kubectl" | sha256sum --check --strict
+          chmod 0500 "$clients/kind" "$clients/kubectl"
+          bash tools/helm/fetch_helm.sh "$RUNNER_TEMP/helm"
+          printf '%s\n' "$clients" >> "$GITHUB_PATH"
+      - name: Commission the chart and record one ordinary read
+        env:
+          HELM: ${{ runner.temp }}/helm/helm
+          CARGO_TARGET_DIR: ${{ runner.temp }}/commission-cargo-target
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          python3 -I -B deploy/rehearsal/commission/kind_read.py \
+            "$RUNNER_TEMP/engineering-distribution" \
+            --report "$RUNNER_TEMP/commissioned-read.json"
+      - name: Retain the sanitized commissioned-read receipt
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-environment-commissioned-read-${{ github.sha }}
+          path: ${{ runner.temp }}/commissioned-read.json
+          if-no-files-found: ignore
+          retention-days: 14
