@@ -34,7 +34,7 @@ use tatarus_trust::NodeChain;
 use tokio::sync::OnceCell;
 
 use crate::framed::{FramedLog, FramedLogOptions, LogError, OpenReport};
-use crate::record::{VerifiedRecord, WalRecord, Writer};
+use crate::record::{VerifiedRecord, WalProfile, WalRecord, Writer};
 use crate::statement::{Resolution, Statement, StatementKey, StatementKind};
 
 /// The largest entry the store writes, in bytes: an envelope of at most
@@ -61,6 +61,9 @@ pub enum StoreError {
     /// The log refused or failed.
     #[error(transparent)]
     Log(#[from] LogError),
+    /// The signed record and the selected log use different custody profiles.
+    #[error("WAL custody profile mismatch")]
+    ProfileMismatch,
     /// The record has no certificate chain, so a reader could not attribute
     /// it later.
     #[error("the record carries no certificate chain")]
@@ -114,6 +117,7 @@ impl StoreError {
     #[must_use]
     pub fn reason(&self) -> Reason {
         match self {
+            Self::ProfileMismatch => Reason::EvaluationKeyCustody,
             Self::Log(LogError::Busy) => Reason::Overloaded,
             Self::Log(LogError::RecordTooLarge { .. }) | Self::TooLarge => Reason::TooLarge,
             Self::NoChain | Self::ChainOfAnotherWriter => Reason::MalformedRequest,
@@ -285,6 +289,7 @@ impl Index {
 /// indexes.
 #[derive(Clone)]
 pub struct WalStore {
+    pub(crate) profile: WalProfile,
     log: FramedLog,
     index: Arc<Mutex<Index>>,
     conflicts_refused: Arc<AtomicU64>,
@@ -362,6 +367,19 @@ impl WalStore {
         dir: &Path,
         options: FramedLogOptions,
     ) -> Result<(Self, StoreOpenReport), StoreError> {
+        Self::open_for(dir, options, WalProfile::PRODUCTION)
+    }
+
+    /// Open a replica under its configured custody policy.
+    ///
+    /// # Errors
+    /// In addition to [`Self::open`] errors, refuses to reopen a log containing
+    /// high-impact records signed under a different profile.
+    pub fn open_for(
+        dir: &Path,
+        options: FramedLogOptions,
+        profile: WalProfile,
+    ) -> Result<(Self, StoreOpenReport), StoreError> {
         let mut index = Index::default();
         let mut repeated = 0_u64;
         let mut conflicting = 0_u64;
@@ -371,6 +389,9 @@ impl WalStore {
                 return;
             }
             let entry = decode_entry(position, bytes).and_then(|(record, statement)| {
+                if !record.matches_profile(&statement, profile) {
+                    return Err(StoreError::ProfileMismatch);
+                }
                 // The entry was verified before it was written, so its
                 // certificate is read back and not judged again. One that
                 // cannot be read is damage, like a statement that cannot.
@@ -412,6 +433,7 @@ impl WalStore {
         Ok((
             Self {
                 log,
+                profile,
                 index: Arc::new(Mutex::new(index)),
                 conflicts_refused: Arc::new(AtomicU64::new(0)),
             },
@@ -457,6 +479,12 @@ impl WalStore {
         // it must name the writer the record was verified for: a record can
         // be verified under one key while it carries the chain of another
         // ([`WalRecord::verify`]).
+        if !record
+            .record()
+            .matches_profile(record.statement(), self.profile)
+        {
+            return Err(StoreError::ProfileMismatch);
+        }
         let chain = record.record().chain().ok_or(StoreError::NoChain)?;
         if record.record().stored_writer().as_ref() != Some(record.writer()) {
             return Err(StoreError::ChainOfAnotherWriter);

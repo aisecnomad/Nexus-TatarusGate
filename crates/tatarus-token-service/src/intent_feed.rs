@@ -30,11 +30,11 @@
 
 use tatarus_core::{OperationId, UnixMillis};
 use tatarus_trust::TrustRoots;
-use tatarus_wal::WalAccess;
 use tatarus_wal::reconcile::VerifiedRecords;
 use tatarus_wal::record::WalRecord;
 use tatarus_wal::statement::DispatchIntent;
 use tatarus_wal::wire::ReadResponse;
+use tatarus_wal::{WalAccess, WalProfile};
 
 use crate::service::{IntentRegistration, MintError, OutcomeRegistration, TokenService};
 
@@ -124,6 +124,7 @@ pub struct FeedReport {
 /// configuration, once.
 #[derive(Debug, Clone)]
 pub struct IntentFeed {
+    profile: WalProfile,
     roots: TrustRoots,
     grants: WalAccess,
     cursor: u64,
@@ -139,7 +140,15 @@ impl IntentFeed {
             grants,
             cursor: 0,
             page_records: DEFAULT_PAGE_RECORDS,
+            profile: WalProfile::PRODUCTION,
         }
+    }
+
+    /// Require the configured WAL custody profile on this feed alone.
+    #[must_use]
+    pub fn with_profile(mut self, profile: WalProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     /// The same feed, reading from the record after `position`: for a host that persisted
@@ -215,8 +224,9 @@ impl IntentFeed {
             ..FeedReport::default()
         };
         for wire in page.records {
-            let verified = WalRecord::from_envelope(wire.envelope)
-                .and_then(|record| record.verify_with_chain(&wire.node_chain, &self.roots, now));
+            let verified = WalRecord::from_envelope(wire.envelope).and_then(|record| {
+                record.verify_with_chain_for(&wire.node_chain, &self.roots, now, self.profile)
+            });
             let Ok(verified) = verified else {
                 report.records_unverified = report.records_unverified.saturating_add(1);
                 self.cursor = wire.position;

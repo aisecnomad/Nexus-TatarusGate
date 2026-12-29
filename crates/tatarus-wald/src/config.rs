@@ -457,7 +457,8 @@ impl Config {
     /// another deployment, is outside its validity window, does not name this replica,
     /// or is older than one it accepted.
     pub fn check(&self) -> Result<Checked> {
-        let (_, access) = self.signed_inputs(SystemClock.now())?;
+        let (roots, access) = self.signed_inputs(SystemClock.now())?;
+        tatarus_wal::WalProfile::for_deployment(&roots, self.test_environment_evaluation_custody)?;
         let replica = self.identity.expected_id()?;
         let observed = VersionGuard::observe(&self.version_state())
             .context("read the durable version state")?;
@@ -494,11 +495,15 @@ impl Config {
     /// As [`Config::check`], and: the workload identity cannot be loaded, the version state or
     /// the log is held by another process or cannot be read, or the address cannot be bound.
     pub async fn start(self) -> Result<Running> {
-        if self.test_environment_evaluation_custody {
-            tatarus_wal::allow_test_environment_evaluation_custody();
-        }
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let (roots, access) = self.signed_inputs(clock.now())?;
+        let wal_profile = tatarus_wal::WalProfile::for_deployment(
+            &roots,
+            self.test_environment_evaluation_custody,
+        )?;
+        if wal_profile.is_test_environment() {
+            tracing::warn!("WAL replica uses test-environment custody for approved annotations");
+        }
         let identity = self.identity.load().await?;
         let replica = identity.current().spiffe_id().clone();
         let observed = VersionGuard::observe(&self.version_state())
@@ -511,11 +516,12 @@ impl Config {
         let versions =
             VersionGuard::open(&self.version_state()).context("open the durable version state")?;
         let log_dir = self.log_dir.clone();
-        let (store, opened) =
-            tokio::task::spawn_blocking(move || WalStore::open(&log_dir, default_log_options()))
-                .await
-                .context("open the log")?
-                .context("open the log")?;
+        let (store, opened) = tokio::task::spawn_blocking(move || {
+            WalStore::open_for(&log_dir, default_log_options(), wal_profile)
+        })
+        .await
+        .context("open the log")?
+        .context("open the log")?;
 
         let tls = server_config(
             identity,

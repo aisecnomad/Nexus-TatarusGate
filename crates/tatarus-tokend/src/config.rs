@@ -53,6 +53,7 @@ use tatarus_token_service::{SignedEntryCatalog, TokenService};
 use tatarus_trust::{NodeChain, Role, TrustRoots, VersionGuard};
 use tatarus_wal::{
     MtlsTransport, NodeSigner, ReplicaSpec, Replication, StatementKind, WalAccess, WalClient,
+    WalProfile,
 };
 use tokio::net::TcpListener;
 
@@ -580,6 +581,7 @@ impl Config {
             &self.trust_roots_sha256,
         )
         .context("load the pinned trust roots")?;
+        WalProfile::for_deployment(&roots, self.test_environment_evaluation_custody)?;
         let catalog = SignedEntryCatalog::load_from_bytes(
             &read_policy_file(&self.entry_catalog, "entry catalog")?,
             &roots,
@@ -770,6 +772,12 @@ impl Config {
         self.start_inner(Startup::Daemon(Some(checks))).await
     }
 
+    /// Whether the embedded pilot requires the processor's test-only custody opt-in.
+    #[must_use]
+    pub const fn test_environment_evaluation_custody(&self) -> bool {
+        self.test_environment_evaluation_custody
+    }
+
     /// Require the embedded Token Service to use the processor's issuer
     /// and exact trust-root bytes. This check reads no files and takes no
     /// version lock. Startup still verifies the pinned file and its signers.
@@ -840,9 +848,11 @@ impl Config {
     }
 
     async fn start_inner(self, startup: Startup) -> Result<Running> {
-        if self.test_environment_evaluation_custody {
-            tatarus_wal::allow_test_environment_evaluation_custody();
-        }
+        ensure!(
+            !self.test_environment_evaluation_custody
+                || matches!(startup, Startup::ApprovalPilot(_)),
+            "test-environment evaluation custody requires the embedded approval pilot"
+        );
         let (checks, registry) = match startup {
             Startup::Daemon(checks) => (checks, None),
             Startup::ApprovalPilot(registry) => (None, Some(registry)),
@@ -881,7 +891,9 @@ impl Config {
             )?;
         tracing::info!(records = restored, "pod bindings restored");
 
-        let node = Arc::new(verified.node);
+        let wal_profile =
+            WalProfile::for_deployment(&verified.roots, self.test_environment_evaluation_custody)?;
+        let node = Arc::new(verified.node.with_profile(wal_profile));
         let client = Client::new(identity.clone());
         let transport = Arc::new(MtlsTransport::new(client.clone()));
         let wal = self.receipt_wal.client(transport.clone())?;
@@ -964,7 +976,13 @@ impl Config {
         });
         let pump = match &self.intent_feed {
             None => None,
-            Some(feed) => Some(feed.pump(&verified.roots, transport, endpoint.clone(), clock)?),
+            Some(feed) => Some(feed.pump(
+                &verified.roots,
+                transport,
+                endpoint.clone(),
+                clock,
+                wal_profile,
+            )?),
         };
         Ok(Running {
             listener,
@@ -1022,6 +1040,7 @@ impl FeedFiles {
         transport: Arc<MtlsTransport>,
         endpoint: Arc<TokenEndpoint>,
         clock: Arc<dyn Clock>,
+        profile: WalProfile,
     ) -> Result<IntentPump> {
         let mut grants = WalAccess::new();
         for grant in &self.grants {
@@ -1030,7 +1049,7 @@ impl FeedFiles {
         Ok(IntentPump::new(
             transport,
             self.replica.replica()?,
-            tatarus_token_service::IntentFeed::new(roots.clone(), grants),
+            tatarus_token_service::IntentFeed::new(roots.clone(), grants).with_profile(profile),
             endpoint,
             clock,
             Duration::from_millis(self.poll_ms.unwrap_or(DEFAULT_FEED_POLL_MS)),

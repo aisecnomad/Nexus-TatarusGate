@@ -222,7 +222,11 @@ impl WalRecord {
     /// payload that is too large, a number of signatures other than one, or
     /// an envelope that cannot be written as canonical JSON.
     pub fn from_envelope(envelope: Envelope) -> Result<Self, RecordError> {
-        let kind = StatementKind::from_payload_type(&envelope.payload_type)
+        let payload_type = envelope
+            .payload_type
+            .strip_suffix(TEST_PROFILE)
+            .unwrap_or(&envelope.payload_type);
+        let kind = StatementKind::from_payload_type(payload_type)
             .ok_or(RecordError::UnknownPayloadType)?;
         if envelope.payload.len() > MAX_PAYLOAD_BYTES {
             return Err(RecordError::PayloadTooLarge);
@@ -270,8 +274,24 @@ impl WalRecord {
     /// signing fails, or when the result is refused by
     /// [`WalRecord::from_envelope`].
     pub fn sign(statement: &Statement, signer: &dyn Signer) -> Result<Self, RecordError> {
+        Self::sign_for(statement, signer, WalProfile::PRODUCTION)
+    }
+
+    fn sign_for(
+        statement: &Statement,
+        signer: &dyn Signer,
+        profile: WalProfile,
+    ) -> Result<Self, RecordError> {
         let payload = statement.canonical_payload()?;
-        let envelope = dsse::sign(statement.kind().payload_type(), &payload, &[signer])
+        let normal = statement.kind().payload_type();
+        let test_type;
+        let payload_type = if profile.marks(statement) {
+            test_type = format!("{normal}{TEST_PROFILE}");
+            &test_type
+        } else {
+            normal
+        };
+        let envelope = dsse::sign(payload_type, &payload, &[signer])
             .map_err(|_: DsseError| RecordError::Encode)?;
         Self::from_envelope(envelope)
     }
@@ -368,6 +388,18 @@ impl WalRecord {
     /// # Errors
     /// Returns [`RecordError`] naming the first check that failed.
     pub fn verify(&self, key: &CertifiedKey) -> Result<VerifiedRecord, RecordError> {
+        self.verify_for(key, WalProfile::PRODUCTION)
+    }
+
+    pub(crate) fn matches_profile(&self, statement: &Statement, profile: WalProfile) -> bool {
+        self.envelope.payload_type.ends_with(TEST_PROFILE) == profile.marks(statement)
+    }
+
+    pub(crate) fn verify_for(
+        &self,
+        key: &CertifiedKey,
+        profile: WalProfile,
+    ) -> Result<VerifiedRecord, RecordError> {
         if key.class() != WorkingKeyClass::NodeAudit {
             return Err(RecordError::WrongKeyClass);
         }
@@ -382,11 +414,18 @@ impl WalRecord {
         let resolve = |id: &KeyId| (*id == key_id).then(|| public.clone());
         let verified = dsse::verify(&self.envelope, &resolve, MAX_PAYLOAD_BYTES)
             .map_err(|_| RecordError::BadSignature)?;
-        if !verified.is_signed_by(&key_id) || verified.payload_type() != self.kind.payload_type() {
+        let signed_type = verified.payload_type();
+        let payload_type = signed_type
+            .strip_suffix(TEST_PROFILE)
+            .unwrap_or(signed_type);
+        if !verified.is_signed_by(&key_id) || payload_type != self.kind.payload_type() {
             return Err(RecordError::BadSignature);
         }
         let statement = Statement::parse(self.kind, verified.payload())?;
-        check_attributable(&statement, key)?;
+        if !self.matches_profile(&statement, profile) {
+            return Err(RecordError::EvaluationCustody);
+        }
+        check_attributable(&statement, key, profile)?;
         Ok(VerifiedRecord {
             record: self.clone(),
             statement,
@@ -413,8 +452,22 @@ impl WalRecord {
         roots: &TrustRoots,
         as_of: UnixMillis,
     ) -> Result<VerifiedRecord, RecordError> {
+        self.verify_with_chain_for(chain, roots, as_of, WalProfile::PRODUCTION)
+    }
+
+    /// As [`Self::verify_with_chain`], using an independently configured reader profile.
+    ///
+    /// # Errors
+    /// Also rejects a mismatch between the signed record and the local profile.
+    pub fn verify_with_chain_for(
+        &self,
+        chain: &NodeChain,
+        roots: &TrustRoots,
+        as_of: UnixMillis,
+        profile: WalProfile,
+    ) -> Result<VerifiedRecord, RecordError> {
         let key = verify_node_chain(chain, roots, as_of)?;
-        let mut verified = self.verify(&key)?;
+        let mut verified = self.verify_for(&key, profile)?;
         if verified.record.chain.as_deref() != Some(chain) {
             verified.record.chain = Some(Arc::new(chain.clone()));
         }
@@ -441,6 +494,16 @@ impl WalRecord {
         roots: &TrustRoots,
         as_of: UnixMillis,
     ) -> Result<VerifiedRecord, RecordError> {
+        self.verify_historical_for(chain, roots, as_of, WalProfile::PRODUCTION)
+    }
+
+    pub(crate) fn verify_historical_for(
+        &self,
+        chain: &NodeChain,
+        roots: &TrustRoots,
+        as_of: UnixMillis,
+        profile: WalProfile,
+    ) -> Result<VerifiedRecord, RecordError> {
         let pre = Statement::parse(self.kind, &self.envelope.payload)?;
         let statement_time = pre.time();
         if statement_time > as_of.plus(std::time::Duration::from_secs(60)) {
@@ -449,7 +512,7 @@ impl WalRecord {
             ));
         }
         let key = verify_node_chain(chain, roots, statement_time)?;
-        let mut verified = self.verify(&key)?;
+        let mut verified = self.verify_for(&key, profile)?;
         if verified.statement.time() != statement_time {
             return Err(RecordError::BadSignature);
         }
@@ -460,26 +523,85 @@ impl WalRecord {
     }
 }
 
-/// ADR 0035 test-environment profile only. Production processes never set this.
-static TEST_ENVIRONMENT_EVALUATION_CUSTODY: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// Custody policy for one writer, replica, or reader. Ordinary constructors always
+/// use production rules. Only evaluation deployments may opt in to ADR 0035.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalProfile(bool);
 
-/// Allow high-impact statements under evaluation custody in this process.
-///
-/// Production qualification still refuses that custody. Call this only from
-/// an explicitly opted-in test-environment process.
-pub fn allow_test_environment_evaluation_custody() {
-    TEST_ENVIRONMENT_EVALUATION_CUSTODY.store(true, std::sync::atomic::Ordering::SeqCst);
+impl WalProfile {
+    /// Strict default. Evaluation keys cannot sign high-impact records.
+    pub const PRODUCTION: Self = Self(false);
+
+    /// Select the local profile using the deployment's pinned trust roots.
+    ///
+    /// # Errors
+    /// Refuses the test exception on a hardware-custody deployment.
+    pub fn for_deployment(roots: &TrustRoots, test_environment: bool) -> Result<Self, RecordError> {
+        if test_environment && roots.custody() != KeyCustody::Evaluation {
+            return Err(RecordError::EvaluationCustody);
+        }
+        Ok(Self(test_environment))
+    }
+
+    /// Whether this instance uses the isolated annotation rehearsal.
+    #[must_use]
+    pub const fn is_test_environment(self) -> bool {
+        self.0
+    }
+
+    fn marks(self, statement: &Statement) -> bool {
+        self.0 && statement.is_high_impact()
+    }
 }
 
-fn high_impact_custody_permitted(custody: tatarus_core::KeyCustody) -> bool {
-    custody.permits_high_impact()
-        || TEST_ENVIRONMENT_EVALUATION_CUSTODY.load(std::sync::atomic::Ordering::SeqCst)
+// DSSE signs the payload type. An evaluation write cannot be re-labelled
+// for a strict reader, even if the signing key is subsequently recertified.
+const TEST_PROFILE: &str = ";profile=test-environment";
+
+// Only an exact annotation grant and its approval-bound operation use this
+// exception. The processor checks the three signatures, agent proof and
+// ceremony. The token service and auditor join the records by operation.
+fn annotation_record(statement: &Statement) -> bool {
+    use tatarus_core::{GrantBound, GrantSelector};
+    match statement {
+        Statement::Intent(intent) => {
+            intent.high_impact
+                && intent.tool.as_str() == "annotate_record"
+                && intent.approval_h.is_some()
+                && intent.task_grant_digest.is_some()
+                && intent.idempotency_key_digest.is_some()
+        }
+        Statement::TaskGrant(record) => {
+            let clauses = &record.grant.subject.clauses;
+            let Some(first) = clauses.first() else {
+                return false;
+            };
+            let mut names = std::collections::BTreeSet::new();
+            matches!(&first.selector, GrantSelector::Tool { tool, .. } if tool.as_str() == "annotate_record")
+                && clauses.iter().all(|clause| {
+                    clause.selector == first.selector
+                        && matches!(clause.bound, GrantBound::Equals(_))
+                        && names.insert(&clause.argument)
+                })
+        }
+        Statement::Mint(mint) => {
+            mint.kind == crate::statement::MintKind::Exchange
+                && mint.operation_id.is_some()
+                && mint.request_digest.is_some()
+                && mint.approval_h.is_some()
+        }
+        Statement::ApprovalUse(_) => true,
+        Statement::Outcome(_) | Statement::RevocationAccepted(_) => false,
+    }
 }
 
 /// The rules about a statement and the key that signs it, shared by the
 /// writer, which applies them before it signs, and the verifier.
-fn check_attributable(statement: &Statement, key: &CertifiedKey) -> Result<(), RecordError> {
+fn check_attributable(
+    statement: &Statement,
+    key: &CertifiedKey,
+    profile: WalProfile,
+) -> Result<(), RecordError> {
     if let Some(node) = statement.node()
         && node != key.subject()
     {
@@ -488,8 +610,15 @@ fn check_attributable(statement: &Statement, key: &CertifiedKey) -> Result<(), R
     if !key.is_valid_at(statement.time()) {
         return Err(RecordError::OutsideKeyWindow);
     }
-    if statement.is_high_impact() && !high_impact_custody_permitted(key.custody()) {
-        return Err(RecordError::EvaluationCustody);
+    if statement.is_high_impact() {
+        let permitted = if profile.is_test_environment() {
+            key.custody() == KeyCustody::Evaluation && annotation_record(statement)
+        } else {
+            key.custody().permits_high_impact()
+        };
+        if !permitted {
+            return Err(RecordError::EvaluationCustody);
+        }
     }
     Ok(())
 }
@@ -622,6 +751,7 @@ impl SignerError {
 /// it. A writer signs through this and not with the bare key, so that it
 /// never signs what a replica would refuse.
 pub struct NodeSigner {
+    profile: WalProfile,
     signer: Arc<dyn Signer>,
     certified: CertifiedKey,
     writer: Writer,
@@ -673,7 +803,15 @@ impl NodeSigner {
             certified,
             writer,
             chain: Arc::new(chain),
+            profile: WalProfile::PRODUCTION,
         })
+    }
+
+    /// Scope the custody policy to this signer. Other signers retain their own policy.
+    #[must_use]
+    pub fn with_profile(mut self, profile: WalProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     /// The workload the key is certified for.
@@ -716,20 +854,20 @@ impl NodeSigner {
     /// # Errors
     /// Returns [`SignerError`] when the key is not in force at the clock's
     /// time, when the statement names another writer than this node, when
-    /// the statement is high-impact and the key's custody is evaluation, or
-    /// when signing fails.
+    /// the statement falls outside this signer's custody profile, or when
+    /// signing fails.
     pub fn sign(&self, statement: &Statement, clock: &dyn Clock) -> Result<WalRecord, SignerError> {
         if !self.certified.is_valid_at(clock.now()) {
             return Err(SignerError::KeyNotInForce);
         }
-        match check_attributable(statement, &self.certified) {
+        match check_attributable(statement, &self.certified, self.profile) {
             Ok(()) => {}
             Err(RecordError::NodeMismatch) => return Err(SignerError::NodeMismatch),
             Err(RecordError::EvaluationCustody) => return Err(SignerError::EvaluationCustody),
             Err(RecordError::OutsideKeyWindow) => return Err(SignerError::KeyNotInForce),
             Err(other) => return Err(SignerError::Record(other)),
         }
-        let record = WalRecord::sign(statement, self.signer.as_ref())?;
+        let record = WalRecord::sign_for(statement, self.signer.as_ref(), self.profile)?;
         Ok(record.with_chain(self.chain.clone()))
     }
 }

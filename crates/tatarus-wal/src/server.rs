@@ -28,8 +28,8 @@
 //!    one);
 //! 4. the signature verifies under that key, the payload is a canonical
 //!    statement of the kind the payload type names, the statement names the
-//!    caller as its writer where it names one, and a high-impact statement
-//!    is not signed under evaluation custody;
+//!    caller as its writer where it names one, and high-impact statements
+//!    satisfy the local custody profile (strict production by default);
 //! 5. the caller may write this statement: a person's decision on an
 //!    unknown outcome is an outcome that only a resolver may write, and a
 //!    resolver writes nothing else ([`crate::access`]);
@@ -340,7 +340,10 @@ async fn append(
         return refuse(Reason::Unauthenticated, Stage::Authenticate);
     }
 
-    let verified = match record.with_chain(Arc::new(parsed.node_chain)).verify(&key) {
+    let verified = match record
+        .with_chain(Arc::new(parsed.node_chain))
+        .verify_for(&key, state.store.profile)
+    {
         Ok(verified) => verified,
         Err(error) => {
             tracing::debug!(%error, "refused a statement that did not verify");
@@ -399,7 +402,8 @@ async fn append(
                 StoreError::OtherWriter { kind } => {
                     tracing::warn!(%kind, digest = %verified.digest().to_hex(), "refused a statement for an operation that another instance dispatched");
                 }
-                StoreError::Log(_)
+                StoreError::ProfileMismatch
+                | StoreError::Log(_)
                 | StoreError::NoChain
                 | StoreError::ChainOfAnotherWriter
                 | StoreError::TooLarge

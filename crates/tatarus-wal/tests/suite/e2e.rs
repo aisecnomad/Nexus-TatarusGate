@@ -30,7 +30,8 @@ use tatarus_wal::store::default_log_options;
 use tatarus_wal::wire::{AppendRequest, HEALTH_PATH, HealthReport, RECORDS_PATH};
 use tatarus_wal::{
     MtlsTransport, NodeSigner, ReplicaConfig, ReplicaSpec, Replication, Statement, StatementKind,
-    Transport, TransportError, WalAccess, WalClient, WalError, WalRecord, WalStore, serve,
+    Transport, TransportError, WalAccess, WalClient, WalError, WalProfile, WalRecord, WalStore,
+    serve,
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -117,6 +118,7 @@ struct Replica {
     dir: TempDir,
     source: Arc<IdentitySource>,
     config: ReplicaConfig,
+    profile: WalProfile,
     running: Option<Running>,
 }
 
@@ -148,6 +150,7 @@ impl Replica {
             id,
             dir: TempDir::new().unwrap(),
             config,
+            profile: WalProfile::PRODUCTION,
             running: None,
         };
         replica.run();
@@ -160,8 +163,12 @@ impl Replica {
     }
 
     fn run(&mut self) {
-        let (store, opened) =
-            WalStore::open(&self.dir.path().join("wal"), default_log_options()).unwrap();
+        let (store, opened) = WalStore::open_for(
+            &self.dir.path().join("wal"),
+            default_log_options(),
+            self.profile,
+        )
+        .unwrap();
         let policy = ServerTlsPolicy {
             allowed_trust_domains: std::iter::once(trust_domain()).collect(),
             require_pod_uid: false,
@@ -1086,6 +1093,140 @@ async fn an_acknowledgement_that_names_another_replica_is_not_counted() {
 }
 
 // ---- Custody, time and contradiction ---------------------------------------------------------
+
+#[tokio::test]
+async fn test_environment_annotation_is_isolated_across_replicas_restarts_and_auditors() {
+    use crate::common::{approval_use, approved_mint, digest, key_id, op};
+    use tatarus_core::{
+        GrantBound, GrantClause, GrantIssuer, GrantProof, GrantSelector, PersonId, SignedTaskGrant,
+        TaskGrant, TicketId, ToolName,
+    };
+    use tatarus_wal::statement::GrantRecord;
+
+    let grants = default_access().allow_writer(engine(), [StatementKind::TaskGrant]);
+    let mut cluster = Cluster::with(3, Pki::new(KeyCustody::Evaluation), grants.clone()).await;
+    let profile = WalProfile::for_deployment(&cluster.pki.roots, true).unwrap();
+    let processor = cluster.pki.signer(&cluster.engine).with_profile(profile);
+    let issuer = cluster.pki.signer(&cluster.tokens).with_profile(profile);
+    let mut intent = high_impact_intent(&engine(), 7, NOW);
+    intent.tool = ToolName::parse("annotate_record").unwrap();
+    let grant = GrantRecord {
+        operation_id: op(7),
+        node: engine(),
+        time: NOW,
+        grant: SignedTaskGrant {
+            subject: TaskGrant {
+                txn: intent.txn.clone(),
+                sub: intent.sub.clone(),
+                actor: intent.actor.clone(),
+                registry_digest: digest(7),
+                issuer: GrantIssuer::Owner(PersonId::parse("person:alice").unwrap()),
+                issued_at: NOW,
+                expires_at: NOW.plus(HOUR),
+                nonce: TicketId::from_random([0x22; 16]),
+                clauses: vec![GrantClause {
+                    selector: GrantSelector::Tool {
+                        backend: intent.backend.clone(),
+                        tool: intent.tool.clone(),
+                    },
+                    argument: "record_id".to_owned(),
+                    bound: GrantBound::Equals(r#""record-1""#.to_owned()),
+                }],
+            },
+            proof: GrantProof::Owner {
+                challenge_id: [0x33; 32],
+                credential_id: "cred-1".to_owned(),
+                authenticator_data: vec![1; 37],
+                client_data_json: b"{}".to_vec(),
+                signature: vec![2; 64],
+            },
+        },
+    };
+    intent.task_grant_digest = grant.subject_digest();
+    let intent = Statement::Intent(intent);
+    let signed = processor.sign(&intent, clock().as_ref()).unwrap();
+    let writer = cluster.transport(&engine(), None);
+    let auditor = cluster.transport(&auditor(), None);
+    let issuer_transport = cluster.transport(&token_service(), None);
+    let records = [
+        (
+            &writer,
+            processor
+                .sign(&Statement::TaskGrant(Box::new(grant)), clock().as_ref())
+                .unwrap(),
+        ),
+        (&writer, signed.clone()),
+        (
+            &issuer_transport,
+            issuer
+                .sign(
+                    &Statement::Mint(approved_mint(&token_service(), 1, 7, NOW)),
+                    clock().as_ref(),
+                )
+                .unwrap(),
+        ),
+        (
+            &issuer_transport,
+            issuer
+                .sign(
+                    &Statement::ApprovalUse(approval_use(7, NOW, key_id())),
+                    clock().as_ref(),
+                )
+                .unwrap(),
+        ),
+        (
+            &writer,
+            processor
+                .sign(
+                    &Statement::Outcome(outcome(
+                        &engine(),
+                        7,
+                        NOW,
+                        tatarus_core::Outcome::Committed,
+                    )),
+                    clock().as_ref(),
+                )
+                .unwrap(),
+        ),
+    ];
+    for replica in &mut cluster.replicas {
+        let spec = replica.spec();
+        assert_eq!(
+            refused(writer.append(&spec, &signed, soon()).await),
+            Reason::EvaluationKeyCustody
+        );
+        replica.stop().await;
+        replica.profile = profile;
+        replica.restart().await;
+        for (sender, record) in &records {
+            sender.append(&spec, record, soon()).await.unwrap();
+        }
+        replica.stop().await;
+        assert!(matches!(
+            WalStore::open(&replica.dir.path().join("wal"), default_log_options()),
+            Err(tatarus_wal::StoreError::ProfileMismatch)
+        ));
+        replica.restart().await;
+    }
+    let strict = union_reader(&cluster, &grants)
+        .read(&auditor, NOW, soon())
+        .await
+        .unwrap();
+    assert_eq!(strict.unverified().len(), 4);
+    assert!(strict.records().intents.is_empty());
+    let scan = union_reader(&cluster, &grants)
+        .with_profile(profile)
+        .read(&auditor, NOW, soon())
+        .await
+        .unwrap();
+    assert!(scan.unverified().is_empty());
+    assert_eq!(scan.records().intents.len(), 1);
+    assert_eq!(scan.records().task_grants.len(), 1);
+    assert_eq!(scan.records().approval_uses.len(), 1);
+    assert_eq!(scan.records().mints.len(), 1);
+    let receipts = tatarus_wal::ReceiptSummary::new([op(7)]);
+    assert_eq!(scan.reconcile(&receipts, NOW.plus(HOUR)), Vec::new());
+}
 
 #[tokio::test]
 async fn a_key_under_evaluation_custody_cannot_write_a_high_impact_statement() {

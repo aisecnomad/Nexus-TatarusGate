@@ -830,10 +830,10 @@ impl Statement {
         }
     }
 
-    /// Whether the statement records a high-impact action, which may not be
-    /// decided or signed under evaluation custody.
+    /// Whether the statement requires high-impact custody checks.
     ///
-    /// An intent says so itself. An approval use is for a high-impact
+    /// An approval on an intent cannot be downgraded by clearing the
+    /// high-impact flag. An approval use is for a high-impact
     /// action by definition. A mint is high-impact when it carries an
     /// approval: a high-impact call is approved before it is minted for, and
     /// a mint for a call that needed no approval is not decided on the
@@ -842,7 +842,7 @@ impl Statement {
     #[must_use]
     pub fn is_high_impact(&self) -> bool {
         match self {
-            Self::Intent(s) => s.high_impact,
+            Self::Intent(s) => s.high_impact || s.approval_h.is_some(),
             Self::TaskGrant(_) | Self::ApprovalUse(_) => true,
             Self::Mint(s) => s.approval_h.is_some(),
             Self::Outcome(_) | Self::RevocationAccepted(_) => false,

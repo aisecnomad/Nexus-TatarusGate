@@ -75,6 +75,7 @@ impl Pilot {
         issuer: &ResourceUri,
         roots: Sha256Digest,
         registry: Registry,
+        wal_profile: tatarus_wal::WalProfile,
     ) -> Result<Self> {
         Supervisor::check_directory(&directory)?;
         let adapters = parse_as(
@@ -85,6 +86,10 @@ impl Pilot {
         let counters = DurableCounters::open(&directory.join("counters"))?;
         let config = Config::load(&directory.join("tokend.json"))?;
         config.check_approval_authorities(issuer, roots)?;
+        ensure!(
+            config.test_environment_evaluation_custody() == wal_profile.is_test_environment(),
+            "pilot requires matching processor and Token Service custody profiles"
+        );
         let (running, endpoint) = Box::pin(config.start_approval_pilot(bind, registry)).await?;
         let (shutdown, stop) = oneshot::channel();
         // Dropping the sender on *any* startup error stops the service too.

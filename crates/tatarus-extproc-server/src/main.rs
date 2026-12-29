@@ -161,7 +161,7 @@ struct ServeArgs {
     test_environment_approval_listen: bool,
     /// Test-environment only (ADR 0035). Accept evaluation custody for the
     /// approved write. Production still refuses that custody.
-    #[arg(long)]
+    #[arg(long, requires = "engineering_approval_pilot")]
     test_environment_evaluation_custody: bool,
     /// The address to accept Envoy on.
     #[arg(long, default_value = "0.0.0.0:9443")]
@@ -424,7 +424,6 @@ async fn run(args: ServeArgs) -> Result<()> {
     let replication = replication(&args.wal_replicas, args.wal_quorum)?;
     let journal_dir = args.state_dir.join("dispatch-outcomes");
     if args.test_environment_evaluation_custody {
-        tatarus_wal::allow_test_environment_evaluation_custody();
         eprintln!(
             "tatarus-extproc-server: test-environment evaluation custody is enabled; \
              production qualification still refuses this custody"
@@ -502,6 +501,10 @@ async fn run(args: ServeArgs) -> Result<()> {
     // The signed state, every check of which runs before anything is served.
     let (inputs, mut loaded) =
         Inputs::open(paths, trust_domain.clone(), clock.now()).context("signed state")?;
+    let wal_profile = tatarus_wal::WalProfile::for_deployment(
+        &loaded.trust.roots,
+        args.test_environment_evaluation_custody,
+    )?;
     let mut pilot = if let Some((directory, bind)) = pilot_bind {
         let snapshot = inputs.reload_trust_staged(clock.now())?.registry;
         ensure!(
@@ -520,6 +523,7 @@ async fn run(args: ServeArgs) -> Result<()> {
                 &config.issuer,
                 roots,
                 registry,
+                wal_profile,
             ))
             .await?,
         )
@@ -564,6 +568,7 @@ async fn run(args: ServeArgs) -> Result<()> {
         clock.now(),
     )
     .context("node audit key")?;
+    let signer = signer.with_profile(wal_profile);
     check_node_identity(&signer, &identity.current()).context("node audit key")?;
     let node = signer.subject().clone();
     // Validate local outcome storage before starting background network tasks.
