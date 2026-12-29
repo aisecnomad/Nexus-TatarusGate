@@ -78,6 +78,8 @@ tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s -
   deploy/rehearsal/commission/README.md deploy/rehearsal/commission/read_smoke.py \
   deploy/rehearsal/commission/kind_read.py deploy/rehearsal/commission/qualify_kind.py \
   deploy/rehearsal/commission/qualify_claims.py deploy/rehearsal/commission/claim_revocation.py \
+  deploy/rehearsal/commission/claim_captures.py deploy/rehearsal/commission/claim_journal.py \
+  deploy/rehearsal/commission/claim_collect.py deploy/rehearsal/commission/claim_write.py \
   deploy/rehearsal/commission/calico.lock.json | gzip -n > engineering-fixture-source.tar.gz
 tar -tzf engineering-fixture-source.tar.gz
 ```

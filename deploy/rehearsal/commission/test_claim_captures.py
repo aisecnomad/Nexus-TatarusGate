@@ -34,6 +34,19 @@ class JournalExport(unittest.TestCase):
         self.assertNotIn("private-note", exported)
         self.assertEqual(parsed["operations"][0]["record"], "sample-1")
 
+    def test_copy_backend_store_requires_commissioned_cluster_name(self):
+        with TemporaryDirectory() as tmp:
+            for bad in (None, "", "kind", "other-cluster", "tg-read-../bad"):
+                with self.subTest(cluster=bad), self.assertRaisesRegex(ValueError, "cluster name"):
+                    claim_journal.copy_backend_store(bad, Path(tmp) / "out")
+
+    def test_fixture_archive_packages_all_commission_claim_modules(self):
+        repo = Path(__file__).resolve().parents[3]
+        build_sh = (repo / "deploy/distribution/build.sh").read_text(encoding="utf-8")
+        for name in ("qualify_kind.py", "qualify_claims.py", "claim_revocation.py",
+                     "claim_captures.py", "claim_journal.py", "claim_collect.py", "claim_write.py"):
+            self.assertIn(f"deploy/rehearsal/commission/{name}", build_sh)
+
 
 class CaptureStaging(unittest.TestCase):
     def test_incomplete_rc1_observations_are_refused(self):

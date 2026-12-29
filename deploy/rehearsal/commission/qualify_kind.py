@@ -326,8 +326,8 @@ def run(distribution, output, minutes=0, *, extra_checks=None):
             distribution.resolve(), revision, stage=private
         )
         manifest = distribution.resolve() / "SHA256SUMS"
-        if manifest.is_file():
-            (private / "deployment.manifest").write_bytes(manifest.read_bytes())
+        if manifest.is_file() and not manifest.is_symlink():
+            (private / "deployment.manifest").write_bytes(read_bounded(manifest, 1 << 20))
         images = {
             "services": service,
             "envoy": commission.public_image(commission.ENVOY),
@@ -366,13 +366,14 @@ def run(distribution, output, minutes=0, *, extra_checks=None):
             if not receipt["success"]:
                 raise SystemExit("the commissioned read diagnostic failed")
             report = exercise(kube, fixture, images, receipt, private, values_path, minutes, extra_checks=extra_checks)
-            proofs = private / "proofs"
-            if proofs.is_dir():
-                target = output / "proofs"
-                target.mkdir(mode=0o700)
-                for path in sorted(proofs.iterdir()):
-                    if path.is_file() and not path.is_symlink():
-                        (target / path.name).write_bytes(path.read_bytes())
+        # Export proofs and the final report only after cluster cleanup completes.
+        proofs = private / "proofs"
+        if proofs.is_dir() and not proofs.is_symlink():
+            target = output / "proofs"
+            target.mkdir(mode=0o700)
+            for path in sorted(proofs.iterdir()):
+                if path.is_file() and not path.is_symlink():
+                    (target / path.name).write_bytes(read_bounded(path, 32 << 20))
     # A failed diagnostic or cleanup never leaves a successful run report.
     write_json(output / "run-report.json", report)
 

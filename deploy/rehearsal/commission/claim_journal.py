@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 
-from qualify_kind import commission
+from qualify_kind import commission, read_bounded
 
 STORE_LIMIT = 16 * 1024 * 1024
+CLUSTER_RE = re.compile(r"tg-read-[0-9a-f]{16}\Z")
 
 
 def parse_store(raw):
@@ -41,10 +43,9 @@ def parse_store(raw):
 
 
 def copy_backend_store(cluster, destination):
-    command = ["kind", "get", "nodes"]
-    if cluster:
-        command.extend(["--name", cluster])
-    nodes = commission.output(*command).decode().split()
+    if not isinstance(cluster, str) or not CLUSTER_RE.fullmatch(cluster):
+        raise ValueError("expected a commissioned kind cluster name")
+    nodes = commission.output("kind", "get", "nodes", "--name", cluster).decode().split()
     found = []
     for node in nodes:
         listing = subprocess.run(
@@ -58,4 +59,4 @@ def copy_backend_store(cluster, destination):
         raise RuntimeError("expected one backend snapshot")
     node, remote = found[0]
     commission.checked("docker", "cp", f"{node}:{remote}", str(destination), stdout=subprocess.DEVNULL, timeout=30)
-    return parse_store(Path(destination).read_bytes())
+    return parse_store(read_bounded(Path(destination), STORE_LIMIT))

@@ -52,9 +52,15 @@ def exercise_claims(kube, fixture, uids, *, minutes, cluster=None, private=None,
         "checker": {},
         "captures": [],
     }
-    private = Path(fixture).parent
-    report["journal"] = None
-    if (private / "deployment.manifest").is_file():
+    fixture_path = Path(fixture)
+    if private is None:
+        private = fixture_path.parent if fixture_path.name == "fixture" else fixture_path
+    else:
+        private = Path(private)
+    if cluster is None and isinstance(kube, list) and len(kube) >= 5 and isinstance(kube[4], str) and kube[4].startswith("kind-"):
+        cluster = kube[4].removeprefix("kind-")
+    manifest = private / "deployment.manifest"
+    if manifest.is_file() and not manifest.is_symlink() and cluster:
         try:
             snapshot = claim_journal.copy_backend_store(cluster, private / "backend.records.v1")
             report["journal"] = {
@@ -83,10 +89,7 @@ def exercise_claims(kube, fixture, uids, *, minutes, cluster=None, private=None,
                 report["rc6_timing"] = "present"
                 report["rc6_timing_samples"] = len(timings)
 
-    if not annotation_refused and report.get("journal") and report["journal"]["after"] > report["journal"]["before"]:
-        report["annotation_journaled"] = True
-    else:
-        report["annotation_journaled"] = False
+    report["annotation_journaled"] = False
 
     proofs = private / "proofs"
     proofs.mkdir(mode=0o700, exist_ok=True)
@@ -95,8 +98,8 @@ def exercise_claims(kube, fixture, uids, *, minutes, cluster=None, private=None,
     ).decode().strip()
     candidate = {
         "commit": revision,
-        "deployment_sha256": diagnostic.sha256_bytes((private / "deployment.manifest").read_bytes())
-        if (private / "deployment.manifest").is_file() else "0" * 64,
+        "deployment_sha256": diagnostic.sha256_bytes(diagnostic.read_bounded(manifest, 1 << 20))
+        if manifest.is_file() and not manifest.is_symlink() else "0" * 64,
         "environment": ENVIRONMENT,
     }
     report["checker"] = run_checker(proofs, candidate, private)
