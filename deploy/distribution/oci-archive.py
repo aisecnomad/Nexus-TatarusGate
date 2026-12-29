@@ -49,8 +49,10 @@ def write_layout(source, destination, tag, image_id):
         index = document(exported, "index.json")
         require(index["schemaVersion"] == 2 and len(index["manifests"]) == 1, "expected one image")
         descriptor = index["manifests"][0]
-        require(descriptor["mediaType"] == "application/vnd.oci.image.manifest.v1+json",
-                "expected an OCI image manifest")
+        require(descriptor["mediaType"] in (
+            "application/vnd.oci.image.manifest.v1+json",
+            "application/vnd.docker.distribution.manifest.v2+json",
+        ), "expected an OCI or Docker image manifest")
         manifest_blob = verify_blob(exported, descriptor)
         manifest = document(exported, manifest_blob.name)
         require(image_id in (descriptor["digest"], manifest["config"]["digest"]),
