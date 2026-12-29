@@ -67,8 +67,8 @@ class CalledWorkflowInputs(unittest.TestCase):
                         with self.subTest(workflow=path.name, job=job, input=name):
                             self.assertRegex(values[name], rf"\A(?:{A_NUMBER.pattern})\Z")
                         read.add((path.name, name))
-        # The two calls that carry a number today, so that a call this reader misses fails.
-        carried = {("test-environment-qualification.yml", "sample_minutes"), ("verified-ci.yml", "seconds")}
+        # Read diagnostics now carry a bounded string, covered by test_qualification_workflow.
+        carried = {("verified-ci.yml", "seconds")}
         self.assertLessEqual(
             carried, read,
             "a call listed here carries no number now: where the called workflow changed the "

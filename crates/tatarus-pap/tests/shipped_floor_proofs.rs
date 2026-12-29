@@ -258,6 +258,59 @@ fn a_recorded_call_between_two_teams_reveals_a_weakened_floor() {
 }
 
 #[test]
+fn one_hold_cannot_cover_two_independent_approval_rules() {
+    let keyring = make_keyring();
+    let backend = make_payments_backend(true);
+    let schema = generate_policy_schema_from_backends(&[&backend]).unwrap();
+    let hold = |name: &str| {
+        format!(
+            r#"@id("{name}")
+        @effect("require_approval")
+        @approvers("group:finance-leads")
+        @rota("finance-oncall")
+        forbid (principal, action, resource)
+        when {{ principal.namespace == "finance" }}
+        unless {{ context.approved_rules.contains("platform::{name}") }};"#
+        )
+    };
+    let retained = hold("first");
+    let previous = format!("{retained}\n{}", hold("second"));
+    let removed = RuleId::parse("platform::second").unwrap();
+    let publish = |floor: &str, corpus: &[DecisionInput], exceptions: &[RuleId]| {
+        prove_platform_bundle(&PlatformProofInput {
+            trust_domain: &keyring.trust_domain,
+            version: BundleVersion(2),
+            schema: &schema,
+            floor_cedar: floor,
+            teams: &[],
+            previous_floor: Some((&previous, &schema)),
+            floor_exceptions: exceptions,
+            distinct_signer_count: 2,
+            inventory: &TeamInventory::default(),
+            recorded_corpus: corpus,
+        })
+    };
+    let corpus = [recorded_payment()];
+    for (input, check) in [
+        (corpus.as_slice(), FloorCheck::RecordedInput),
+        (&[] as &[DecisionInput], FloorCheck::Subsumption),
+    ] {
+        let Err(ProofError::FloorMonotonicityViolation(found)) = publish(&retained, input, &[])
+        else {
+            panic!("one remaining hold must not cover both approvals");
+        };
+        assert_eq!(found.weakened_rule, removed);
+        assert_eq!(found.found_by, check);
+    }
+    publish(&retained, &corpus, &[removed]).expect("two signers explicitly excepted the rule");
+    let qualified = previous.replace(r#"@id("first")"#, r#"@id("platform::first")"#);
+    publish(&qualified, &corpus, &[]).expect("different spelling of the same qualified rule");
+    let deny = r#"@id("stop") forbid (principal, action, resource)
+        when { principal.namespace == "finance" };"#;
+    publish(deny, &corpus, &[]).expect("an unconditional refusal of these calls covers both holds");
+}
+
+#[test]
 fn a_recorded_input_that_the_previous_floor_never_judged_is_refused() {
     let mut foreign = recorded_payment();
     foreign.principal.id =
@@ -271,8 +324,49 @@ fn a_recorded_input_that_the_previous_floor_never_judged_is_refused() {
     for unjudged in [foreign, without_namespace, other_schema] {
         let err = publish(RELEASE_1A_FLOOR, &[recorded_payment(), unjudged]).unwrap_err();
         assert!(
-            matches!(err, ProofError::RecordedInputNotJudged { index: 1, .. }),
+            matches!(
+                err,
+                ProofError::RecordedInputNotJudged {
+                    floor: "previous",
+                    index: 1,
+                    ..
+                }
+            ),
             "{err:?}"
         );
     }
+}
+
+#[test]
+fn a_candidate_schema_rejection_is_not_evidence_of_a_floor_decision() {
+    let keyring = make_keyring();
+    let backend = make_payments_backend(true);
+    let previous_schema = generate_policy_schema_from_backends(&[&backend]).unwrap();
+    // The base schema has no payment arguments. The same floor loads, but
+    // the candidate engine refuses the input before consulting its rules.
+    let candidate_schema = tatarus_policy::base_schema().unwrap();
+    let err = prove_platform_bundle(&PlatformProofInput {
+        trust_domain: &keyring.trust_domain,
+        version: BundleVersion(2),
+        schema: &candidate_schema,
+        floor_cedar: RELEASE_1A_FLOOR,
+        teams: &[],
+        previous_floor: Some((RELEASE_1A_FLOOR, &previous_schema)),
+        floor_exceptions: &[],
+        distinct_signer_count: 2,
+        inventory: &TeamInventory::default(),
+        recorded_corpus: &[recorded_payment()],
+    })
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ProofError::RecordedInputNotJudged {
+                floor: "candidate",
+                index: 0,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }

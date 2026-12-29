@@ -1,9 +1,18 @@
 # Reconcile the Receipt WAL replicas
 
 Use the same trusted replica membership, trust roots and writer grants as the deployment.
-Give the audit workload a reader SVID. The synchronous writer still needs a durable
-quorum. Reconciliation needs every replica because an interrupted write can leave its
-only copy outside that quorum.
+Give the audit workload a dedicated reader SVID. Both commands refuse a reader
+that is also a writer, resolver or replica in the signed access document.
+The synchronous writer needs a durable quorum. Reconciliation needs every
+replica because an interrupted write can leave its only copy outside that quorum.
+
+Both commands check the access version and signed payload digest on every
+replica before fetching records. Each nonempty replica is checked again after
+its final page, within the original deadline. A mismatch, a shrinking log
+during the read or a digest at two positions on one replica stops the scan.
+Copies of a digest on different replicas are verified separately. The scan
+covers each replica through its own initial head, so concurrent appends are
+left for the next scan.
 
 ## Run the packaged auditor
 
@@ -51,7 +60,10 @@ finding.
 
 For the first scan only, establish the baseline under independent
 supervision. Set `CONFIG` to that protected configuration and `OUT` to a
-new absolute directory outside the witness directory.
+new absolute directory outside the witness directory. Its parent must
+belong to the audit account or root, with group and other writes disabled.
+Both commands keep that checked parent open throughout the scan and create
+the new directory and its files relative to open directory descriptors.
 
 ```sh
 tatarusctl reconcile-wal --config "$CONFIG" --output "$OUT" --initialize
@@ -87,6 +99,14 @@ WAL prefix **can** advance the checkpoint while reconciliation findings
 remain unresolved: a signed checkpoint attests the observed history, not
 a clean business outcome. Preserve the report and investigate every
 finding even when `checkpoint.json` exists.
+
+The report is limited to 16 MiB. Before reconciling, the command checks
+whether reused tickets, competing grants or receipt mismatches could
+expand into more digest references than that limit permits. It budgets
+each matching operation or token identifier as a possible receipt
+mismatch. An over-budget scan stops before signing or advancing the
+checkpoint. Investigate the repeated identifiers and retain the source
+records for an independently reviewed scan.
 
 Schedule scans with an operator-owned supervisor, serialize access to
 the witness, alert on every nonzero exit and retain each generation in an
@@ -137,8 +157,8 @@ The private key must be accessible to its owner alone. No field and no
 option names a verification time: the command uses the current clock.
 
 Set `CONFIG` to that configuration and `OUT` to a new absolute directory
-outside `state_dir`. Choose a parent directory that only the reader's
-account can change.
+outside `state_dir`. Its parent must belong to the reader's account or root,
+with group and other writes disabled.
 
 ```sh
 tatarusctl export-wal --config "$CONFIG" --output "$OUT"
@@ -260,11 +280,15 @@ source and tests are in
 
 ## Embed the auditor
 
-Build `tatarus_wal::UnionReader::new(replication, &roots, &grants, max_copies)`.
+Save `(version, digest) = (access.version(), *access.digest())` from the
+verified signed access document before accepting it for the deployment.
+Build `tatarus_wal::UnionReader::new(replication, &roots, &grants, max_copies)`
+with `.require_access_document(version, digest)` to enforce the same checks.
 Use an authenticated `MtlsTransport`, the current time of a trusted clock and
 one absolute Tokio deadline. Size `max_copies` for the sum of log lengths, including
 duplicates. Bound memory using the auditor's available memory and the maximum record
-size: the reader refuses a copy larger than 64 KiB, the most a replica stores.
+size. The reader refuses a copy larger than 64 KiB, the most a replica stores,
+and a page containing more than 1 MiB of stored entries.
 A scan retains distinct statements in memory until reconciliation completes. A reader
 of the [test-environment approval pilot](qualify-test-environment-1a.md) adds
 `.with_profile(WalProfile::for_deployment(&roots, true)?)`. Without it the records of

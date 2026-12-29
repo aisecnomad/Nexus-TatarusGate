@@ -77,7 +77,7 @@ python3 -I -B read_smoke.py --secrets "$IDENTITIES" --token-host "$FIXTURE_RELEA
 
 An authorized edge can mint a short-lived root for the actual agent SVID and Pod UID. The agent presents it for `get_record` on a seeded record through the gateway. A successful application check compares the returned record ID with the seed. Keep bearer tokens in memory. Record concrete response statuses, replica acknowledgements, identities and content digests separately from the generated inputs. Independent custody, production operator approval and release qualification require their own evidence.
 
-The audit reader lists the receipt log after the read. Set the chart's `walReader` selectors to the namespace and the label of the auditor Pod. In that Pod, copy `identities/auditor` to `/run/tatarus/identity` and `inputs/configs/auditor` to `/run/tatarus/config`, and create the directory `/var/lib/tatarus/private`. The account that runs the command owns the copies and the directory, and no other account can read the key or enter the directory. The [auditor](kind_read.py) Pod makes them with `tatarusctl stage-runtime`. Then run the export once. Its output is a new directory whose parent exists and lies outside the state directory.
+The audit reader lists the receipt log after the read. Give it a dedicated identity that has only the reader grant. Set the chart's `walReader` selectors to the namespace and the label of the auditor Pod. The rehearsal restricts auditor egress to cluster DNS and the release's WAL replicas. Check its image and mounts before issuing credentials. In that Pod, copy `identities/auditor` to `/run/tatarus/identity` and `inputs/configs/auditor` to `/run/tatarus/config`, and create the directory `/var/lib/tatarus/private`. The account that runs the command owns the copies and the directory, and no other account can read the key or enter the directory. The [auditor](kind_read.py) Pod makes them with `tatarusctl stage-runtime`. Then run the export once. Use a new output directory outside the state directory. Create its parent first, owned by the operator and protected from other writers.
 
 ```bash
 tatarusctl export-wal --config /run/tatarus/config/export.json --output /export/private/wal
@@ -108,8 +108,10 @@ reuses the engineering build and scans. It deploys the same scanned distribution
 to a fresh cluster and runs [authenticated read diagnostics](qualify_kind.py).
 Choose 0 to 60 additional minutes of read observations. The original client
 Pod keeps the identity issued to it at commissioning. The audit reader runs
-once, after the commissioned read, and the diagnostic receipt keeps one truth
-value for its listing, `audit_export_confirmed`.
+once, after the commissioned read. The rehearsal compares the listing with the
+authenticated transaction in memory. Only the resulting boolean
+`audit_export_confirmed` goes into the diagnostic receipt. On failure the
+runner reports a fixed message and keeps raw Pod logs out of the build log.
 
 Only the commissioned receipt and diagnostic report belong in the diagnostics
 artifact. Raw inventories stay in the temporary working directory. The separate

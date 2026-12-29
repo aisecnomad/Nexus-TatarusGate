@@ -857,6 +857,30 @@ fn main() -> Result<()> {
 }
 
 #[test]
+fn audit_reader_has_only_the_read_rehearsal_grant() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    fs::create_dir_all(directory.path().join("inputs/secrets"))?;
+    let fixture = Fixture::new(directory.path());
+    let replica = spiffe("tatarus-system", "wal-0");
+    for (mode, deployment) in [
+        (FixtureMode::Read, "local-drill"),
+        (FixtureMode::OfflineWrite, "offline-test-write"),
+    ] {
+        let signed = signed_access(&fixture, deployment, mode)?;
+        let access = tatarus_wal::SignedAccess::load(&signed, &fixture.roots, now())?;
+        assert!(!access.replicas().contains(&auditor()));
+        let guard = VersionGuard::open(&directory.path().join("versions"))?;
+        let grants = access.accept_for(deployment, &replica, &guard)?;
+        assert_eq!(grants.may_read(&auditor()), mode == FixtureMode::Read);
+        assert!(!grants.is_writer(&auditor()));
+        assert!(!grants.may_read(&agent()));
+        assert!(!grants.may_read(&engine()));
+        assert!(grants.may_read(&token_service_id()));
+    }
+    Ok(())
+}
+
+#[test]
 fn offline_material_has_private_keys_and_no_deployable_inputs() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let output = directory.path();

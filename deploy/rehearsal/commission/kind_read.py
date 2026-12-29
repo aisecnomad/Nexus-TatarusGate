@@ -63,6 +63,7 @@ STATEMENT_KINDS = (
     "revocation_accepted",
 )
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+TRANSACTION = re.compile(r"del-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 READ_REASONS = (
     "stale_freshness",
@@ -417,6 +418,43 @@ def checker(image):
     }
 
 
+def auditor_policy():
+    """The one-shot audit Pod may contact cluster DNS and this release's WAL only."""
+    return {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": AUDITOR},
+        "spec": {
+            "podSelector": {"matchLabels": dict(AUDITOR_LABELS)},
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [],
+            "egress": [
+                {
+                    "to": [{
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                        "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+                    }],
+                    "ports": [{"protocol": protocol, "port": 53} for protocol in ("UDP", "TCP")],
+                },
+                {
+                    "to": [{"podSelector": {"matchLabels": {
+                        "app.kubernetes.io/name": "tatarusgate",
+                        "app.kubernetes.io/instance": RELEASE,
+                        "app.kubernetes.io/component": "wal",
+                    }}}],
+                    "ports": [{"protocol": "TCP", "port": 8443}],
+                },
+            ],
+        },
+    }
+
+
+def create_auditor(kube, service, client):
+    # The Helm release's egress rules select only its own workloads.
+    for resource in (auditor_policy(), auditor(service, client)):
+        checked(*kube, "create", "-f", "-", input=json.dumps(resource).encode())
+
+
 def auditor(service, client):
     """Pod that lists the receipt log once, as the enrolled audit reader, when the harness releases it.
 
@@ -717,16 +755,11 @@ def ended(status):
     return None if report is None else report.get("exitCode")
 
 
-def verified_auditor(pod, uid, images, stage):
-    """Check the auditor Pod at one stage of its run and return its entry of the receipt.
-
-    The Pod is never Ready as the service Pods are: it waits in an init container, and
-    its export container ends. "waiting" is before the release and "exported" after a
-    clean export. "failed" checks the Pod, its account and its images and no state.
-    """
+def check_auditor_spec(pod, uid, images):
+    """Check the applied Pod before creating its Secret and at each observation."""
     spec = pod["spec"]
     account = spec.get("securityContext") or {}
-    declared = [*(spec.get("initContainers") or []), *spec["containers"]]
+    planned = auditor(images["services"], images["client"])["spec"]
     # The labels the chart's policies and the callers' selectors read. A label the
     # platform adds under another prefix opens no path.
     selected = {
@@ -735,32 +768,38 @@ def verified_auditor(pod, uid, images, stage):
         if key.startswith(("tatarusgate.io/", "app.kubernetes.io/"))
     }
     if (
-        pod["metadata"]["uid"] != uid
+        pod["metadata"]["uid"] != uid or pod["metadata"]["name"] != AUDITOR
         # The label is the Pod's network path. It carries this one and no caller's.
         or selected != AUDITOR_LABELS
         or spec.get("automountServiceAccountToken") is not False
         or spec.get("restartPolicy") != "Never"
-        or account.get("runAsUser") != 65532
-        or account.get("runAsGroup") != 65532
-        or any(
-            key in (container.get("securityContext") or {})
-            for container in declared
-            for key in ("runAsUser", "runAsGroup", "privileged")
-        )
+        or spec.get("enableServiceLinks") is not False
+        or any(account.get(key) != value for key, value in planned["securityContext"].items())
+        or account.get("supplementalGroups") or account.get("sysctls")
         or any(spec.get(key) for key in ("hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace"))
-        or any("hostPath" in volume for volume in spec.get("volumes") or [])
+        or spec.get("volumes") != planned["volumes"]
+        or spec.get("ephemeralContainers")
     ):
         raise RuntimeError("auditor Pod identity or account changed")
-    # Each container runs the command this file gives it, and no container was added.
-    planned = auditor(images["services"], images["client"])["spec"]
-    if spec.get("ephemeralContainers") or [
-        (container["name"], container["image"], container.get("command"), container.get("args"))
-        for container in declared
-    ] != [
-        (container["name"], container["image"], container["command"], None)
-        for container in (*planned["initContainers"], *planned["containers"])
-    ]:
-        raise RuntimeError("unexpected containers: " + AUDITOR)
+    # Compare security-sensitive fields, allowing Kubernetes to default resources,
+    # termination message paths and other unrelated fields.
+    for group in ("initContainers", "containers"):
+        declared = spec.get(group) or []
+        if len(declared) != len(planned[group]):
+            raise RuntimeError("unexpected containers: " + AUDITOR)
+        for container, expected in zip(declared, planned[group]):
+            if (any(container.get(key) != expected[key] for key in (
+                    "name", "image", "imagePullPolicy", "command", "volumeMounts", "securityContext"))
+                    or any(container.get(key) for key in (
+                        "args", "env", "envFrom", "volumeDevices", "lifecycle", "restartPolicy",
+                        "startupProbe", "readinessProbe", "livenessProbe"))):
+                raise RuntimeError("unexpected containers: " + AUDITOR)
+
+
+def verified_auditor(pod, uid, images, stage):
+    """Verify the waiting init container or the completed export, preserving failure diagnostics."""
+    check_auditor_spec(pod, uid, images)
+    spec = pod["spec"]
     expected = {
         "waiting": ("Pending", {"wait": "running", "stage": "waiting", "export": "waiting", "reader": "waiting"}),
         "exported": ("Running", {"wait": "ended", "stage": "ended", "export": "ended", "reader": "running"}),
@@ -1147,7 +1186,7 @@ def counted(listing):
     }
 
 
-def audit_export(raw, exit_code, access_sha256, roots_sha256):
+def audit_export(raw, exit_code, access_sha256, roots_sha256, transaction):
     """Check the audit reader's listing of one governed read and return what the receipt keeps.
 
     The expectations follow the code that writes the records. The processor writes one
@@ -1240,6 +1279,8 @@ def audit_export(raw, exit_code, access_sha256, roots_sha256):
         raise ExportRefused("the dispatch intent is not for the tool of the read")
     if call.get("actor") != AGENT_IDENTITY:
         raise ExportRefused("the dispatch intent does not name the agent of the read as its actor")
+    if not isinstance(transaction, str) or not TRANSACTION.fullmatch(transaction) or call.get("txn") != transaction:
+        raise ExportRefused("the dispatch intent does not match the authenticated read transaction")
     if intent["writer"]["workload"] != PROCESSOR_IDENTITY or call.get("node") != PROCESSOR_IDENTITY:
         raise ExportRefused("the dispatch intent was not written by the processor")
 
@@ -1297,14 +1338,18 @@ def export_confirms_read(observation):
     """Whether the receipt's audit_export object says that the listing holds the read's records."""
     return (
         isinstance(observation, dict)
+        and set(observation) == {"refusal", "exit_code", "replicas", "records", "unverified",
+                                 "read_operation_found", "records_sha256"}
         and observation.get("refusal") is None
         and type(observation.get("exit_code")) is int
         and observation["exit_code"] == 0
-        and observation.get("replicas") == len(WALS)
+        and type(observation["replicas"]) is int and observation["replicas"] == len(WALS)
         and observation.get("records") == READ_RECORDS
-        and observation.get("unverified") == 0
+        and all(type(value) is int for value in observation["records"].values())
+        and type(observation["unverified"]) is int and observation["unverified"] == 0
         and observation.get("read_operation_found") is True
         and isinstance(observation.get("records_sha256"), str)
+        and HEX64.fullmatch(observation["records_sha256"]) is not None
     )
 
 
@@ -1407,7 +1452,7 @@ def read_export(kube):
     return raw
 
 
-def observe_export(kube, access_sha256, roots_sha256):
+def observe_export(kube, access_sha256, roots_sha256, transaction):
     """Release the auditor after the read and return what the receipt keeps of its listing.
 
     The listing stays in memory. A refusal is recorded and not raised, so that the receipt
@@ -1429,7 +1474,7 @@ def observe_export(kube, access_sha256, roots_sha256):
         observation["exit_code"] = export_exit_code(kube)
         raw = read_export(kube)
         observation["records_sha256"] = hashlib.sha256(raw).hexdigest()
-        observation.update(audit_export(raw, observation["exit_code"], access_sha256, roots_sha256))
+        observation.update(audit_export(raw, observation["exit_code"], access_sha256, roots_sha256, transaction))
     except ExportRefused as refusal:
         observation["refusal"] = str(refusal)
         observation["read_operation_found"] = refusal.read_found
@@ -1481,6 +1526,7 @@ def import_images(name, archive, images):
 
 def commission(kube, fixture, images, calico_lock):
     logical_uids, gateway_pod_name = observed_identities(kube)
+    check_auditor_spec(snapshot(kube)[AUDITOR], logical_uids[AUDITOR], images)
     (fixture / "pod-uids.json").write_text(json.dumps(logical_uids), encoding="utf-8")
     fixtures("issue", fixture, images["services"], images["client"])
     certificates = fixture / "identities"
@@ -1489,7 +1535,9 @@ def commission(kube, fixture, images, calico_lock):
     config = fixture / "inputs/configs"
     secret = fixture / "inputs/secrets"
     # The auditor's Secret holds its SVID alone. The fixture gives it no other key.
-    for role in (*ROLES, "envoy-client", "auditor"):
+    create_files(kube, "secret", "auditor-identity",
+                 {name: certificates / "auditor" / name for name in ("ca.crt", "tls.crt", "tls.key")})
+    for role in (*ROLES, "envoy-client"):
         material = files(certificates / role)
         if (secret / role).is_dir():
             material.update(files(secret / role))
@@ -1508,7 +1556,9 @@ def commission(kube, fixture, images, calico_lock):
     body = secrets.token_hex(32)
     seed.write_text(json.dumps([{"id": "sample-1", "body": body, "notes": []}]), encoding="utf-8")
     create_files(kube, "configmap", "backend-seed", {"records.json": seed})
-    for role in ("tokend", "revocation", *WALS, "auditor"):
+    create_files(kube, "configmap", "auditor-config",
+                 {name: config / "auditor" / name for name in ("access.json", "trust-roots.json", "export.json")})
+    for role in ("tokend", "revocation", *WALS):
         create_files(kube, "configmap", role + "-config", files(config / role))
     wait_ready(kube, [CHECKER, *(stateful_pod_name(role) for role in ("tokend", "revocation", *WALS))])
     script = (HERE / "read_smoke.py").read_bytes()
@@ -1529,7 +1579,8 @@ def commission(kube, fixture, images, calico_lock):
     ]
 
     def call(*flags):
-        result = subprocess.run([*command, *flags], input=script, stdout=subprocess.PIPE, timeout=45, check=False)
+        result = subprocess.run([*command, *flags], input=script, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=45, check=False)
         return result.returncode, result.stdout
 
     rc, contents = call("--keys")
@@ -1592,11 +1643,15 @@ def commission(kube, fixture, images, calico_lock):
         "sample-1",
         "--record-body-sha256",
         hashlib.sha256(body.encode()).hexdigest(),
+        "--report-transaction",
     )
-    response = json.loads(contents)
+    # Match the WAL export to this read, keeping the transaction in memory only.
+    response = strict_json(contents) if not rc else {}
     report["read"] = read_observation(response)
+    transaction = response.get("txn")
     read_succeeded = (
         not rc
+        and isinstance(transaction, str) and TRANSACTION.fullmatch(transaction) is not None
         and report["read"]["gateway_status"] == 200
         and report["read"]["root_status"] == 200
         and report["read"]["record_id_matched"] is True
@@ -1609,6 +1664,7 @@ def commission(kube, fixture, images, calico_lock):
             kube,
             (fixture / "wal-access-sha256.txt").read_text(encoding="utf-8").strip(),
             report["trust_roots_sha256"],
+            transaction,
         )
         if read_succeeded
         else None
@@ -1616,22 +1672,9 @@ def commission(kube, fixture, images, calico_lock):
     report["success"] = read_succeeded and export_confirms_read(report["audit_export"])
     if not report["success"]:
         import sys
-        scrub = re.compile(r"(Bearer\s+\S+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|[0-9a-f]{40,})")
-        for label, pod_name in (
-            ("gateway", gateway_pod_name),
-            ("processor", stateful_pod_name("processor")),
-            ("connector", stateful_pod_name("connector")),
-            ("auditor", AUDITOR),
-        ):
-            logs = subprocess.run(
-                [*kube, "logs", pod_name, "--all-containers=true", "--tail=40"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=15,
-                check=False,
-            )
-            text = scrub.sub("<redacted>", logs.stdout.decode("utf-8", errors="replace"))
-            print(f"--- sanitized {label} diagnostics ---\n{text[:4096]}", file=sys.stderr)
+        # Pod logs may contain credentials or record fields in arbitrary formats.
+        print("Audit export did not confirm the read." if read_succeeded else "Authenticated read failed.",
+              file=sys.stderr)
     final_pods = snapshot(kube)
     if report["audit_export"] is None:
         auditor_stage = "waiting"
@@ -1692,7 +1735,7 @@ def main():
             checked(*kube, "create", "-f", "-", input=json.dumps(checker(images["client"])).encode())
             # Created before the chart, as the smoke client is, so that its UID exists
             # when identities are issued. It starts once its Secret and ConfigMap exist.
-            checked(*kube, "create", "-f", "-", input=json.dumps(auditor(service, images["client"])).encode())
+            create_auditor(kube, service, images["client"])
             checked(
                 os.environ.get("HELM", "helm"),
                 "install",

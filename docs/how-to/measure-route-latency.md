@@ -236,13 +236,13 @@ body unchanged over mutually authenticated HTTPS with TLS 1.3 or newer. Each att
 new HTTP/1.1 connection. Its timing includes executor queueing, connection
 setup, TLS and the complete response; DNS resolves before sampling and is
 excluded. This is the workload profile to record in the plan, not a claim
-about a persistent HTTP/2 client. The gateway refuses these requests
-today: they lack the `Mcp-Method` and `Mcp-Name` headers that this protocol
-revision needs.
+about a persistent HTTP/2 client. Before timing begins the collector derives
+the mirrored headers from each reviewed request.
 
 The collector permits at most 10,000 attempts, 32 concurrent calls, a
 60-second offered window and a warm-up setting of at most 10 seconds per
-invocation. The [size limit of the plan](#prepare-the-plan) can be lower.
+invocation. Each case is at most 1 MiB and all distinct case bodies together
+may use up to 64 MiB. The [size limit of the plan](#prepare-the-plan) can be lower.
 A call already in flight can extend the warm-up. A call
 deadline is between 1 and 10,000 ms. The scheduled work drains after the
 offered window; queueing and timeouts remain in the observations. If the

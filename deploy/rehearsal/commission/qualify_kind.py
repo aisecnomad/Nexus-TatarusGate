@@ -200,6 +200,8 @@ def read_receipt(receipt, revision, manifest_sha, chart_sha):
             "caller_to_connector_8443_denied",
             "gateway_to_connector_8443_allowed",
             "connector_to_every_other_service_denied",
+            "auditor_to_all_wal_8443_allowed",
+            "auditor_to_every_other_service_denied",
         )
     }
     # One truth value stands for the audit reader's listing. Its counts and digest stay local.
@@ -356,8 +358,7 @@ def run(distribution, output, minutes=0, *, extra_checks=None, drill_timing=Fals
             commission.checked(*ns, "create", "-f", "-", input=json.dumps(checker).encode())
             # The audit reader exists before identities are issued too. It lists the
             # commissioned read's records once, and no diagnostic read after that.
-            auditor = commission.auditor(service, images["client"])
-            commission.checked(*ns, "create", "-f", "-", input=json.dumps(auditor).encode())
+            commission.create_auditor(ns, service, images["client"])
             commission.checked(
                 os.environ.get("HELM", "helm"), "install", commission.RELEASE, chart,
                 "--kubeconfig", kubeconfig, "--kube-context", context,

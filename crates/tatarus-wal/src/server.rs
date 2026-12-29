@@ -125,7 +125,7 @@ pub struct ReplicaConfig {
 }
 
 /// The grants and document stamp a running replica applies.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedAccess {
     /// Who may write and read.
     pub grants: WalAccess,
@@ -182,15 +182,20 @@ struct State {
     publication: Arc<RwLock<PublishedAccess>>,
     dropped_bytes_at_open: u64,
     /// The pages each reader may still ask for. Only an enrolled reader gets an entry.
-    unread: Mutex<BTreeMap<SpiffeId, Arc<Semaphore>>>,
+    unread: Mutex<ReaderPages>,
 }
 
-impl State {
+#[derive(Default)]
+struct ReaderPages(BTreeMap<SpiffeId, Arc<Semaphore>>);
+
+impl ReaderPages {
     /// One of the reader's unread pages, or `None` when it holds them all.
-    fn unread_page(&self, reader: &SpiffeId) -> Option<OwnedSemaphorePermit> {
-        self.unread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn take(&mut self, reader: &SpiffeId) -> Option<OwnedSemaphorePermit> {
+        // Access reloads can rotate the entire membership. Only readers still
+        // holding pages need a slot, even if their grant has since been removed.
+        self.0
+            .retain(|_, pages| pages.available_permits() < MAX_UNREAD_PAGES);
+        self.0
             .entry(reader.clone())
             .or_insert_with(|| Arc::new(Semaphore::new(MAX_UNREAD_PAGES)))
             .clone()
@@ -284,28 +289,22 @@ async fn handle(
                 tracing::debug!("refused a read from a workload that is not a reader");
                 return refuse(Reason::RouteForbidden, Stage::Admit);
             }
-            read(state, &request, caller).await
+            read(state, &request, caller, &published).await
         }
         (&Method::GET, HEALTH_PATH) => {
             if !access.may_see_health(caller) {
                 return refuse(Reason::RouteForbidden, Stage::Admit);
             }
-            health(state)
+            health(state, &published)
         }
         _ => refuse(Reason::UnsupportedOperation, Stage::Validate),
     }
 }
 
-fn health(state: &State) -> Response<Full<Bytes>> {
+fn health(state: &State, published: &PublishedAccess) -> Response<Full<Bytes>> {
     if state.store.is_poisoned() {
         // A replica that cannot write is down: a load balancer and a
         // monitor must see that, and the quorum client counts it as such.
-        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
-    }
-    let Ok(published) = published(state) else {
-        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
-    };
-    if !published.current(state.config.clock.now()) {
         return refuse(Reason::RecordUnavailable, Stage::Dispatch);
     }
     ok_response(&HealthReport {
@@ -499,11 +498,17 @@ async fn read(
     state: &State,
     request: &Request<Incoming>,
     reader: &SpiffeId,
+    admitted: &PublishedAccess,
 ) -> Response<Full<Bytes>> {
     let Some((after, limit)) = parse_read_query(request.uri().query()) else {
         return refuse(Reason::MalformedRequest, Stage::Validate);
     };
-    let Some(unread) = state.unread_page(reader) else {
+    let Some(unread) = state
+        .unread
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take(reader)
+    else {
         tracing::debug!("refused a read from a reader that holds its share of unread pages");
         return refuse(Reason::Overloaded, Stage::Admit);
     };
@@ -531,6 +536,13 @@ async fn read(
     let Ok(body) = canonical_bytes_of(&answer) else {
         return refuse(Reason::RecordUnavailable, Stage::Dispatch);
     };
+    // Loading and encoding a page can outlive a grant or cross a reload.
+    // Never send a page under a different policy than the one admitting it.
+    if !published(state)
+        .is_ok_and(|current| &current == admitted && current.current(state.config.clock.now()))
+    {
+        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
+    }
     let page = UnreadPage {
         body,
         _unread: unread,
@@ -572,6 +584,25 @@ fn parse_read_query(query: Option<&str>) -> Option<(u64, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_limits_do_not_retain_a_history_of_retired_readers() {
+        let mut readers = ReaderPages::default();
+        let first = SpiffeId::parse("spiffe://wal.test/ns/audit/sa/first").unwrap();
+        let held: Vec<_> = (0..MAX_UNREAD_PAGES)
+            .map(|_| readers.take(&first).unwrap())
+            .collect();
+        for n in 0..100 {
+            let other =
+                SpiffeId::parse(&format!("spiffe://wal.test/ns/audit/sa/reader-{n}")).unwrap();
+            drop(readers.take(&other).unwrap());
+            assert_eq!(readers.0.len(), 2);
+        }
+        assert!(readers.take(&first).is_none());
+        drop(held);
+        assert!(readers.take(&first).is_some());
+        assert_eq!(readers.0.len(), 1);
+    }
 
     #[test]
     fn a_query_with_both_numbers_is_read() {

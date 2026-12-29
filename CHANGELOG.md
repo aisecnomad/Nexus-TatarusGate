@@ -122,9 +122,9 @@ until the first stable release.
   samples, a case that does not name a tool by a name the gateway accepts, or
   does not declare MCP revision 2026-07-28 and its client capabilities.
 - The manual [read diagnostics](.github/workflows/test-environment-qualification.yml)
-  of the test environment start. GitHub hands a number typed into a manual run
-  to the workflow as a string, which the called workflow refused, so each run
-  ended before its first job.
+  of the test environment pass the requested window as a string through both
+  workflows. The build accepts only one or two decimal digits from 0 to 60.
+  The workflow tests also check numeric inputs in other reusable workflows.
 - The reader behind `tatarusctl reconcile-wal` and `tatarusctl export-wal`
   refuses a Receipt WAL copy larger than 64 KiB, the most a replica stores.
   Before, a compromised replica could pad the certificate chain of each
@@ -141,7 +141,8 @@ until the first stable release.
   call between real teams for want of a team bundle and read neither floor, so
   the corpus could not reveal a weakened rule. The refusal now names the check
   that found the rule: `probe`, `recorded_input` or `subsumption`. A recorded
-  call that the previous floor cannot judge refuses the publication. For
+  call that either floor cannot judge prevents publication. Each approval
+  must cover its own rule ID unless a denial or an authorized exception applies. For
   embedders of `tatarus-pap`, `FloorCounterexample` has a new field, `found_by`,
   and `ProofError` a new variant, `RecordedInputNotJudged`.
 - The Release 1a guides. The observation checker runs at the root of a clone

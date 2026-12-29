@@ -37,13 +37,15 @@ class KindDiagnostics(unittest.TestCase):
             "audit_export": {
                 "refusal": None, "exit_code": 0, "replicas": 3,
                 "records": dict(commission.READ_RECORDS), "unverified": 0,
-                "read_operation_found": True, "records_sha256": "private-digest",
+                "read_operation_found": True, "records_sha256": "d" * 64,
             },
             "network_isolation": {
                 "caller_to_gateway_8443_allowed": True,
                 "caller_to_connector_8443_denied": True,
                 "gateway_to_connector_8443_allowed": True,
                 "connector_to_every_other_service_denied": True,
+                "auditor_to_all_wal_8443_allowed": True,
+                "auditor_to_every_other_service_denied": True,
                 "probes": "private-data",
             },
         }
@@ -121,9 +123,12 @@ class KindDiagnostics(unittest.TestCase):
         self.assertEqual(self.start.call_args.args[1:], (commission.GATEWAY_PROBE, "gateway", "image"))
         self.assertFalse(self.start.call_args.kwargs)
         self.delete.assert_called_once()
-        self.assertEqual(self.checked.call_count, 4)  # namespace, original checker, auditor, chart
-        created = [json.loads(call.kwargs["input"]) for call in self.checked.call_args_list[1:3]]
-        self.assertEqual([pod["metadata"]["name"] for pod in created], [commission.CHECKER, commission.AUDITOR])
+        self.assertNotIn("d" * 64, json.dumps(receipt))
+        self.assertEqual(self.checked.call_count, 5)  # namespace, checker, auditor policy, auditor, chart
+        created = [json.loads(call.kwargs["input"]) for call in self.checked.call_args_list[1:4]]
+        self.assertEqual(created[1], commission.auditor_policy())
+        self.assertEqual([created[0]["metadata"]["name"], created[2]["metadata"]["name"]],
+                         [commission.CHECKER, commission.AUDITOR])
         self.assertFalse(self.cluster.call_args.kwargs)
         self.assertFalse(self.inventory.call_args.args[1].exists())
 
@@ -177,6 +182,12 @@ class KindDiagnostics(unittest.TestCase):
                 self.assertIs(receipt["success"], False)
                 self.assertIs(receipt["audit_export_confirmed"], False)
                 self.assertFalse((self.out / "run-report.json").exists())
+        self.inventory.assert_not_called()
+
+    def test_an_unconfirmed_auditor_path_blocks_exercise(self):
+        del self.receipt["network_isolation"]["auditor_to_every_other_service_denied"]
+        with self.assertRaisesRegex(SystemExit, "read diagnostic failed"):
+            self.run_cli()
         self.inventory.assert_not_called()
 
     def test_bad_sample_blocks_success_report(self):

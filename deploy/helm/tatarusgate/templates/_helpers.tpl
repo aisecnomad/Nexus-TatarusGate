@@ -103,12 +103,12 @@ needs a namespace that admits no gateway client and no edge initiator. */ -}}
 {{- if not .Values.evaluationAdapters -}}
 {{- /* Pod labels are mutable and NetworkPolicy rules are additive. A Desk
 caller namespace must not also be allowed to reach the token listener. */ -}}
-{{- $reserved := list .Release.Namespace (get .Values.tokenEntry.namespaceLabels "kubernetes.io/metadata.name") -}}
+{{- $reserved := list .Release.Namespace (get .Values.tokenEntry.namespaceLabels "kubernetes.io/metadata.name") (get ($walReader.namespaceLabels | default dict) "kubernetes.io/metadata.name") -}}
 {{- range $role, $labels := dict "intakeCallers" $tdIntakeNs "ceremonyCallers" $tdCeremonyNs -}}
 {{- if $labels -}}
 {{- $ns := get $labels "kubernetes.io/metadata.name" -}}
 {{- if or (not (kindIs "string" $ns)) (empty $ns) }}{{ fail (printf "tokend.approvalDesk.%s.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" $role) }}{{ end -}}
-{{- if has $ns $reserved }}{{ fail "tokend.approvalDesk intakeCallers, ceremonyCallers, tokenEntry and the release must have distinct namespaces" }}{{ end -}}
+{{- if has $ns $reserved }}{{ fail "tokend.approvalDesk intakeCallers, ceremonyCallers, tokenEntry, walReader and the release must have distinct namespaces" }}{{ end -}}
 {{- $reserved = append $reserved $ns -}}
 {{- end -}}
 {{- end -}}
@@ -144,6 +144,7 @@ caller namespace must not also be allowed to reach the token listener. */ -}}
 {{- $avNs := get $avIng.namespaceLabels "kubernetes.io/metadata.name" -}}
 {{- if or (not (kindIs "string" $avNs)) (empty $avNs) }}{{ fail "approvalVerifier.ingress.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" }}{{ end -}}
 {{- if eq $avNs .Release.Namespace }}{{ fail "approvalVerifier.ingress.namespaceLabels must not select the release namespace" }}{{ end -}}
+{{- if eq $avNs (get ($walReader.namespaceLabels | default dict) "kubernetes.io/metadata.name") }}{{ fail "walReader and approvalVerifier.ingress must select distinct namespaces" }}{{ end -}}
 {{- end -}}
 {{- end -}}
 {{- $rec := .Values.reconciler | default dict -}}

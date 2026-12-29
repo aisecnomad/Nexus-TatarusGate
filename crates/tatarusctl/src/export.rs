@@ -51,10 +51,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
-use std::fs::{self, File};
+use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,7 +76,7 @@ use tatarus_wal::{
 };
 use tokio::time::Instant;
 
-use crate::reconcile::{CONFIG_LIMIT, Identity, Peer, json, private_directory, read};
+use crate::reconcile::{AuditOutput, CONFIG_LIMIT, Identity, Peer, json, private_directory, read};
 
 /// The most bytes `records.json` may have: the bound of the reconciliation report.
 const EXPORT_LIMIT: usize = 16 * 1024 * 1024;
@@ -359,6 +358,25 @@ fn rank(kind: StatementKind) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// Refuse oversized listings before canonicalization allocates a full JSON tree.
+/// These statements use only strings, flags and integers. Their compact JSON
+/// length is independent of member order. The final bytes are checked as well.
+struct ByteBudget(usize);
+
+impl std::io::Write for ByteBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("export exceeds its byte limit"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The canonical JSON of the listing: verified records by kind and then by digest.
 fn encode(
     at: UnixMillis,
@@ -366,6 +384,7 @@ fn encode(
     (trust_roots_sha256, custody): (Sha256Digest, KeyCustody),
     profile: WalProfile,
     union: &ReplicaUnion,
+    limit: usize,
 ) -> Result<Vec<u8>> {
     let VerifiedRecords {
         task_grants,
@@ -405,7 +424,7 @@ fn encode(
     unverified.sort_by(|a, b| {
         (rank(a.kind), a.digest, &a.error).cmp(&(rank(b.kind), b.digest, &b.error))
     });
-    Ok(canonical_bytes_of(&Export {
+    let listing = Export {
         schema: SCHEMA,
         at,
         deployment,
@@ -419,7 +438,10 @@ fn encode(
         heads: union.heads(),
         verified,
         unverified,
-    })?)
+    };
+    serde_json::to_writer(ByteBudget(limit), &listing)
+        .context("the export exceeds its byte limit")?;
+    Ok(canonical_bytes_of(&listing)?)
 }
 
 pub(crate) async fn run(args: Args) -> Result<()> {
@@ -453,6 +475,7 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
         !output_parent.starts_with(&state_path),
         "the export must be outside the state directory"
     );
+    let run_output = AuditOutput::new(&output, &output_parent)?;
     ensure!(
         (1..=10_000).contains(&config.max_copies) && (1..=120_000).contains(&config.deadline_ms),
         "invalid scan budget or deadline"
@@ -519,53 +542,31 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
     .context("cannot use the reader's identity")?;
     ensure!(
         identity.current().spiffe_id() == &config.identity.spiffe_id
-            && grants.may_read(&config.identity.spiffe_id),
+            && grants.may_read(&config.identity.spiffe_id)
+            && !grants.is_writer(&config.identity.spiffe_id)
+            && !membership.contains(&config.identity.spiffe_id),
         "export identity is not the enrolled reader"
     );
     let transport = MtlsTransport::new(Client::new(identity));
-    let reader =
-        UnionReader::new(replication, &roots, &grants, config.max_copies).with_profile(profile);
+    let reader = UnionReader::new(replication, &roots, &grants, config.max_copies)
+        .with_profile(profile)
+        .require_access_document(applied.0, applied.1);
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(config.deadline_ms))
         .context("deadline overflow")?;
-    let union = reader
-        .read(&transport, now, deadline)
-        .await
-        .context("cannot read the replicas")?;
-    // A replica that applies another access document is not one this document speaks for.
-    // It has not reloaded yet, or the copy given here is old, or it serves another
-    // deployment under the same identities.
-    if let Some((replica, head)) = union
-        .heads()
-        .iter()
-        .find(|(_, head)| (head.access_version, head.access_digest) != applied)
-    {
-        bail!(
-            "replica {replica} applies another access document (version {}) than the one \
-             given (version {})",
-            head.access_version,
-            applied.0
-        );
-    }
+    let union = reader.read(&transport, now, deadline).await?;
     let healthy = union
         .heads()
         .values()
         .all(|head| head.dropped_bytes_at_open == 0 && head.conflicts_refused == 0);
     let anchor = (config.trust_roots_sha256, roots.custody());
-    let encoded = encode(now, &config.deployment, anchor, profile, &union)?;
+    let encoded = encode(now, &config.deployment, anchor, profile, &union, limit)?;
     ensure!(encoded.len() <= limit, "the export exceeds its byte limit");
     // The listing is durable before the command says anything about it. A directory left
     // by an interrupted write is never reused.
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&output)
-        .context("cannot create the output directory")?;
-    private_directory(&output).context("cannot use the output directory")?;
-    crate::write_new(&output.join(RECORDS_FILE), &encoded).context("cannot write records.json")?;
-    let synchronize = |directory: &Path| File::open(directory)?.sync_all();
-    synchronize(&output).context("cannot synchronize the output directory")?;
-    synchronize(output.parent().context("output needs a parent")?)
-        .context("cannot synchronize the parent of the output")?;
+    run_output
+        .write_new(&[(RECORDS_FILE, &encoded)])
+        .context("cannot write records.json")?;
     ensure!(
         healthy && union.unverified().is_empty(),
         "records did not verify or a replica reports damage; inspect records.json \
@@ -577,7 +578,8 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+    use std::path::Path;
     use std::sync::RwLock;
 
     use clap::Parser;
@@ -2018,6 +2020,34 @@ mod tests {
             "{error}"
         );
         rig.export(&rig.config, "good").await.unwrap();
+        rig.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_audit_reader_cannot_be_a_writer_resolver_or_replica() {
+        let rig = Rig::start(KeyCustody::Evaluation, &grants()).await;
+        let replica = &rig.replicas[0].identity;
+        for (name, version, access) in [
+            (
+                "writer-reader",
+                2,
+                grants().allow_writer(reader(), [StatementKind::MintRecord]),
+            ),
+            ("resolver-reader", 3, grants().allow_resolver(reader())),
+            ("replica-reader", 4, grants().allow_reader(replica.clone())),
+        ] {
+            let mut config = rig.config.clone();
+            if name == "replica-reader" {
+                config["identity"] = rig.identity_files("replica", replica);
+            }
+            let path = rig.access_file_with(&format!("{name}.json"), version, DEPLOYMENT, &access);
+            config["access"] = json!(path);
+            let error = rig.refused(&config, name).await;
+            assert!(
+                error.to_string().contains("not the enrolled reader"),
+                "{name}: {error:#}"
+            );
+        }
         rig.stop().await;
     }
 

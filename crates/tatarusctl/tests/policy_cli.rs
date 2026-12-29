@@ -197,6 +197,7 @@ fn tatarusctl_policy_rollback_resigns_v4_as_v6_and_verify_blocks_downgrade() {
         .output()
         .unwrap();
     assert!(!out_v4_downgrade.status.success());
+    assert!(out_v4_downgrade.stdout.is_empty());
 
     // 3. `tatarusctl policy rollback` re-signs v4 on top of v5 as v6 (`POL-139`, `MODE-158`)!
     let out_rb = Command::new(bin)
@@ -230,6 +231,7 @@ fn tatarusctl_policy_rollback_resigns_v4_as_v6_and_verify_blocks_downgrade() {
     let rb_json: serde_json::Value = serde_json::from_slice(&out_rb.stdout).unwrap();
     assert_eq!(rb_json["version"], 6);
     assert_eq!(rb_json["is_rollback"], true);
+    assert!(rb_json.get("floor_sha256").is_none());
 
     // 4. Engine `VersionGuard` accepts v6 cleanly!
     let out_v6 = Command::new(bin)
@@ -258,6 +260,7 @@ fn tatarusctl_policy_rollback_resigns_v4_as_v6_and_verify_blocks_downgrade() {
     let v6_json: serde_json::Value = serde_json::from_slice(&out_v6.stdout).unwrap();
     assert_eq!(v6_json["version"], 6);
     assert_eq!(v6_json["is_rollback"], true);
+    assert_eq!(v6_json["floor_sha256"], sha256(b"").to_hex());
 
     // 5. The same rollback by two people who each hold only their own key: one proposes, the
     //    other builds it again from their own copies and co-signs.

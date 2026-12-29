@@ -274,6 +274,8 @@ fn files_that_are_not_usable_identity_material_are_refused() {
         IdentityPart::TrustBundle,
     ] {
         let files = Files::with(&issued, pki.ca.bundle_pem());
+        let source = files.source(&pki);
+        let initial = source.current();
         let path = match part {
             IdentityPart::CertificateChain => &files.paths.certificate_chain,
             IdentityPart::PrivateKey => &files.paths.private_key,
@@ -283,14 +285,23 @@ fn files_that_are_not_usable_identity_material_are_refused() {
         mknodat(CWD, path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
         let (done, loaded) = std::sync::mpsc::channel();
         let paths = files.paths.clone();
-        std::thread::spawn(move || done.send(WorkloadIdentity::from_files(&paths).err()));
-        let error = loaded
+        let reloader = source.clone();
+        std::thread::spawn(move || {
+            done.send([
+                WorkloadIdentity::from_files(&paths).err(),
+                reloader.reload().err(),
+            ])
+        });
+        let errors = loaded
             .recv_timeout(PATIENCE)
             .unwrap_or_else(|_| panic!("a pipe at the {part} made the load wait"));
-        assert!(
-            matches!(&error, Some(IdentityError::NotAFile { part: p, .. }) if *p == part),
-            "{part}: {error:?}"
-        );
+        for error in errors {
+            assert!(
+                matches!(&error, Some(IdentityError::NotAFile { part: p, .. }) if *p == part),
+                "{part}: {error:?}"
+            );
+        }
+        assert!(std::sync::Arc::ptr_eq(&initial, &source.current()));
     }
 
     // Empty or not PEM at all.

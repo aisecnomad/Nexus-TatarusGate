@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -90,6 +91,13 @@ class InputsTests(unittest.TestCase):
         schedule = self.root / "schedule.json"
         return schedule, write_json(schedule, {"schema": "tatarus.route-schedule.v1", "samples": rows})
 
+    def test_case_budget_counts_distinct_bodies_only(self):
+        schedule = self.schedule_of(BODY)
+        with patch.object(collector, "MAX_CASE_BYTES", len(BODY)):
+            collector.load_schedule(*schedule, self.plan, self.root)
+            with self.assertRaisesRegex(ValueError, "combined request cases"):
+                collector.load_schedule(*self.schedule_of(case("another_tool_name")), self.plan, self.root)
+
     def test_case_that_a_gateway_would_refuse_unread_is_refused_before_collection(self):
         # The gateway compares the revision header with the body and requires the
         # client capabilities; a case without them can only ever record a refusal.
@@ -97,6 +105,8 @@ class InputsTests(unittest.TestCase):
         accepted = self.schedule_of(BODY)
         collector.load_schedule(*accepted, self.plan, self.root)
         for label, body in (
+            ("non-UTF-8 JSON", BODY.decode().encode("utf-16")),
+            ("non-finite number", case(arguments={"units": float("nan")})),
             ("no metadata", b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_record"}}'),
             ("metadata is not an object", case(_meta="2026-07-28")),
             ("another revision", case(_meta={**meta, collector.META_REVISION: "2025-11-25"})),
@@ -167,6 +177,7 @@ class InputsTests(unittest.TestCase):
         self.assertEqual(collector.endpoint("https://localhost:9443/mcp"), ("localhost", 9443, "/mcp"))
         for url in ("http://localhost/mcp", "https://user:secret@localhost/mcp",
                     "https://localhost/mcp?token=secret", "https://localhost/mcp#x",
+                    "https://@localhost/mcp", "https://localhost:0/mcp", "https://localhost:/mcp",
                     "https://localhost", "https://localhost/mcp\nInjected: yes"):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 collector.endpoint(url)
@@ -397,6 +408,7 @@ class HttpsTests(unittest.TestCase):
         for authority in ("", " ", "records.internal ", "records.internal\r\nInjected: yes",
                           "records.internal:", "records.internal:0", "records.internal:65536",
                           "records.internal:8443:1", "user@records.internal", "records.internal/mcp",
+                          "records..internal", "a.-bad", "bad-.internal", "r" * 64 + ".internal",
                           "-records.internal", "r" * 254, "caf\u00e9.internal", b"records.internal", 7):
             with self.subTest(authority=authority), self.assertRaises(ValueError):
                 self.caller(url, authority=authority)

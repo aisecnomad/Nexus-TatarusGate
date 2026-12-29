@@ -37,6 +37,7 @@ from route_latency import compare, fields, summarize, validate_plan
 MAX_ATTEMPTS = 10_000
 MAX_CONCURRENCY = 32
 MAX_BODY = 1024 * 1024
+MAX_CASE_BYTES = 64 * MAX_BODY
 MAX_RESPONSE = 2 * 1024 * 1024
 ARM_SCHEMA = "tatarus.route-arm.v1"
 # The one MCP revision this collector speaks. A case declares the same revision
@@ -51,7 +52,8 @@ BASE64_OPEN, BASE64_CLOSE = "=?base64?", "?="
 TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 # A DNS name or an IPv4 address with an optional port. Nothing a header line
 # could be split on is accepted.
-AUTHORITY = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::([1-9][0-9]{0,4}))?")
+LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+AUTHORITY = re.compile(rf"(?=[^:]{{1,253}}(?::|$)){LABEL}(?:\.{LABEL})*(?::([1-9][0-9]{{0,4}}))?")
 
 
 def sha(data):
@@ -86,6 +88,14 @@ def mirrored(text):
                                 + BASE64_CLOSE)
     require(len(value) <= MAX_HEADER_VALUE, "mirrored header value exceeds the header limit")
     return value
+
+
+def invalid_number(_):
+    raise ValueError("non-finite JSON number")
+
+
+def wire_json(data):
+    return json.loads(data.decode("utf-8"), object_pairs_hook=object_members, parse_constant=invalid_number)
 
 
 def wire_headers(request):
@@ -135,6 +145,7 @@ def load_schedule(path, pin, plan, case_dir):
     # Reuse the comparator's strict attempt/order/window/workload validation.
     samples = []
     cases = {}
+    remaining = MAX_CASE_BYTES
     for row in rows:
         fields(row, {"attempt", "offset_ns", "case_sha256"})
         pin = row["case_sha256"]
@@ -142,10 +153,12 @@ def load_schedule(path, pin, plan, case_dir):
         samples.append({**row, "elapsed_ns": 1, "outcome": "ok"})
         if pin not in cases:
             body = bounded_file(case_dir / (pin + ".json"), MAX_BODY)
+            remaining -= len(body)
+            require(remaining >= 0, "combined request cases exceed the collector budget")
             require(sha(body) == pin, "request case digest mismatch")
             # The case is a complete synthetic MCP tools/call request. The exact
             # bytes, including its RPC ID, are sent unchanged.
-            request = json.loads(body, object_pairs_hook=object_members)
+            request = wire_json(body)
             require(isinstance(request, dict) and request.get("jsonrpc") == "2.0"
                     and request.get("method") == "tools/call"
                     and type(request.get("id")) in (str, int),
@@ -159,8 +172,9 @@ def load_schedule(path, pin, plan, case_dir):
 
 def endpoint(value):
     parsed = urlsplit(value)
-    require(parsed.scheme == "https" and parsed.hostname and not parsed.username
-            and not parsed.password and not parsed.query and not parsed.fragment,
+    require(parsed.scheme == "https" and parsed.hostname and parsed.username is None
+            and parsed.password is None and parsed.port != 0 and not parsed.netloc.endswith(":")
+            and not parsed.query and not parsed.fragment,
             "endpoint must be an HTTPS URL without credentials, query or fragment")
     require(parsed.path.startswith("/") and not any(ord(c) < 33 for c in value),
             "endpoint must have an explicit path and no whitespace")
@@ -225,7 +239,7 @@ class HttpsCaller:
     def prepare(self, body):
         """Derive and keep the complete header set of one case, outside any timed call."""
         headers = {**self.headers,
-                   **wire_headers(json.loads(body, object_pairs_hook=object_members))}
+                   **wire_headers(wire_json(body))}
         self._mirrors[body] = headers
         return headers
 
@@ -273,8 +287,8 @@ class HttpsCaller:
             if time.monotonic() >= deadline:
                 return "timeout"
             if 200 <= response.status < 300:
-                answer = json.loads(b"".join(chunks), object_pairs_hook=object_members)
-                request = json.loads(body, object_pairs_hook=object_members)
+                answer = wire_json(b"".join(chunks))
+                request = wire_json(body)
                 if (isinstance(answer, dict) and answer.get("jsonrpc") == "2.0"
                         and type(answer.get("id")) is type(request["id"])
                         and answer.get("id") == request["id"] and "error" not in answer

@@ -70,6 +70,8 @@ walReader:
   podLabels: {app.kubernetes.io/name: receipt-reader}
 ```
 
+Outside isolated evaluation, keep `walReader` separate from `approvalVerifier.ingress` too. The chart rejects a shared namespace even when the Pod labels differ. The chart controls ingress to the WAL replicas. Restrict the audit Pod's own egress to the three replicas and the DNS resolver in its namespace's NetworkPolicy. The disposable commissioning rehearsal installs that policy before creating its audit Pod.
+
 An older release has no `walReader` value. The chart reads a missing value as the two empty maps, so an upgrade with `--reuse-values` keeps the path closed.
 
 ## Install, verify and recover
@@ -170,7 +172,7 @@ Set `tokend.approvalDesk.enabled` to true and configure the [Token Service](../.
 - For a shared counter, configure `externalDependencies.postgres` with both selectors and the PostgreSQL port. Keep processor access off unless its grant writer also needs this database.
 - Configure `tokend.approvalDesk.intakeCallers` with both `namespaceLabels` and `podLabels`. The separate `allowProcessorIntake` switch grants network access only. Leave it off unless the processor needs that access.
 - For the chart's browser verifier, set `approvalVerifier.useTokendDesk` to true and leave the separate Desk service, identity and external selectors empty. For an external verifier, set both selectors in `tokend.approvalDesk.ceremonyCallers`.
-- In production, select each external caller namespace by `kubernetes.io/metadata.name`. Keep intake, ceremony, token entry and the release in distinct namespaces. Match the caller identities to their mTLS roles. Keep each ticket on one Token Service instance through redemption.
+- In production, select each external caller namespace by `kubernetes.io/metadata.name`. Keep intake, ceremony, token entry, WAL readers and the release in distinct namespaces. Match the caller identities to their mTLS roles. Keep each ticket on one Token Service instance through redemption.
 
 ### Task-grant counter
 

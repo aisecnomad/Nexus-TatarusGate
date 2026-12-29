@@ -271,10 +271,12 @@ pub enum ProofError {
         .0.probe_description
     )]
     FloorMonotonicityViolation(Box<FloorCounterexample>),
-    /// Proof 2 (`POL-062`): The previous floor never judged an input of the recorded corpus, so
-    /// replaying it shows nothing about the candidate.
-    #[error("the previous floor cannot judge recorded input {index}: {detail:?}")]
+    /// Proof 2 (`POL-062`): Both floors must judge each recorded input before their
+    /// decisions can be compared.
+    #[error("the {floor} floor cannot judge recorded input {index}: {detail:?}")]
     RecordedInputNotJudged {
+        /// Which floor could not judge the input, previous or candidate.
+        floor: &'static str,
         /// Position of the input in the corpus, from zero.
         index: usize,
         /// Why the engine denied it before it read a policy.
@@ -546,7 +548,7 @@ pub struct PlatformProofInput<'a> {
     /// Optional recorded [`DecisionInput`] corpus evaluated alongside the synthetic probe set
     /// when there is a previous floor. The candidate floor must decide each input at least as
     /// strictly as the previous one, whatever the bundles of the input's teams say. An input
-    /// that the previous floor cannot judge refuses the bundle.
+    /// that either floor cannot judge refuses the bundle.
     pub recorded_corpus: &'a [DecisionInput],
 }
 
@@ -2299,18 +2301,22 @@ pub(crate) fn prove_floor_monotonicity(
 
     for (recorded_index, probe) in probes.chain(recorded) {
         let old_dec = evaluate(&prev_store, probe);
-        // An input that no policy judged is not evidence. Passing over it would let a corpus
-        // of another trust domain or of another schema count as replayed.
-        if let Some(index) = recorded_index
-            && explain(&old_dec).passes.is_empty()
-            && let Decision::Deny(denial) = &old_dec
-        {
-            return Err(ProofError::RecordedInputNotJudged {
-                index,
-                detail: denial.detail().clone(),
-            });
-        }
         let new_dec = evaluate(&cand_store, probe);
+        // An incompatible schema or trust domain can deny a call before a
+        // single policy runs. Only compare actual judgments on recorded inputs.
+        if let Some(index) = recorded_index {
+            for (floor, decision) in [("previous", &old_dec), ("candidate", &new_dec)] {
+                if let Decision::Deny(denial) = decision
+                    && explain(decision).passes.is_empty()
+                {
+                    return Err(ProofError::RecordedInputNotJudged {
+                        floor,
+                        index,
+                        detail: denial.detail().clone(),
+                    });
+                }
+            }
+        }
         if let Some(weakened_rule) = floor_decision_weakened(&old_dec, &new_dec) {
             return Err(ProofError::FloorMonotonicityViolation(Box::new(
                 FloorCounterexample {
@@ -2375,12 +2381,13 @@ pub(crate) fn prove_floor_monotonicity(
         let old_json = old_policy
             .to_json()
             .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
-        let covered = cand_rules.iter().any(|(_, cand_policy, cand_json)| {
+        let covered = cand_rules.iter().any(|(cand_id, cand_policy, cand_json)| {
             floor_rule_at_least_as_strong(
                 cand_policy,
                 cand_json,
                 old_policy,
                 &old_json,
+                cand_id == &old_id,
                 prev_schema,
             )
         }) || kept_as_it_was(
@@ -2442,7 +2449,7 @@ pub(crate) fn compute_weakened_or_removed_floor_rules(
 
     let prev_warnings = validator_warnings(prev_floor_cedar, prev_schema);
     let cand_warnings = validator_warnings(candidate_floor_cedar, candidate_schema);
-    let mut cand_rules: Vec<(&Policy, Value)> = Vec::new();
+    let mut cand_rules: Vec<(RuleId, &Policy, Value)> = Vec::new();
     let mut warned_rules: Vec<(RuleId, Value)> = Vec::new();
     for cp in cand_set.policies() {
         let raw_id = cp
@@ -2456,7 +2463,7 @@ pub(crate) fn compute_weakened_or_removed_floor_rules(
         if cand_warnings.contains_key(&rid) {
             warned_rules.push((rid, json_ast));
         } else {
-            cand_rules.push((cp, json_ast));
+            cand_rules.push((rid, cp, json_ast));
         }
     }
 
@@ -2470,8 +2477,15 @@ pub(crate) fn compute_weakened_or_removed_floor_rules(
         let old_json = pp
             .to_json()
             .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
-        let covered = cand_rules.iter().any(|(cand_policy, cand_json)| {
-            floor_rule_at_least_as_strong(cand_policy, cand_json, pp, &old_json, prev_schema)
+        let covered = cand_rules.iter().any(|(cand_id, cand_policy, cand_json)| {
+            floor_rule_at_least_as_strong(
+                cand_policy,
+                cand_json,
+                pp,
+                &old_json,
+                cand_id == &rid,
+                prev_schema,
+            )
         }) || kept_as_it_was(
             &rid,
             &old_json,
@@ -2603,7 +2617,8 @@ fn floor_decision_weakened(old_dec: &Decision, new_dec: &Decision) -> Option<Rul
 }
 
 fn hold_at_least_as_strong(new_h: &Hold, old_h: &Hold) -> bool {
-    new_h.approver_count() >= old_h.approver_count()
+    new_h.rule() == old_h.rule()
+        && new_h.approver_count() >= old_h.approver_count()
         && new_h.code_mode() >= old_h.code_mode()
         && new_h.approvers() == old_h.approvers()
 }
@@ -2613,6 +2628,7 @@ fn floor_rule_at_least_as_strong(
     cand_json: &Value,
     old: &Policy,
     old_json: &Value,
+    same_rule: bool,
     schema: &PolicySchema,
 ) -> bool {
     let cand_is_hold = cand.annotation("effect") == Some("require_approval");
@@ -2620,6 +2636,11 @@ fn floor_rule_at_least_as_strong(
     match (old_is_hold, cand_is_hold) {
         (false, true) => return false, // Plain forbid downgraded to require_approval!
         (true, true) => {
+            // Approval facts name a qualified rule. Stripping the approval
+            // clause below must not let one hold stand in for several.
+            if !same_rule {
+                return false;
+            }
             let cand_count = cand.annotation("approver_count").unwrap_or("1");
             let old_count = old.annotation("approver_count").unwrap_or("1");
             if cand_count < old_count {
@@ -3502,6 +3523,28 @@ fn scalar_value(expr: Option<&Value>) -> Option<&Value> {
 
 fn scalar_string(expr: Option<&Value>) -> Option<&str> {
     scalar_value(expr)?.as_str()
+}
+
+#[cfg(test)]
+mod floor_rollback_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_names_the_lost_approval_even_when_the_other_hold_is_unchanged()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = tatarus_policy::base_schema()?;
+        let target = r#"@id("first")
+            @effect("require_approval")
+            @approvers("self")
+            forbid (principal, action, resource)
+            when { resource.agentic }
+            unless { context.approved_rules.contains("platform::first") };"#;
+        let current = format!("{target}\n{}", target.replace("first", "second"));
+        let exceptions =
+            compute_weakened_or_removed_floor_rules(&current, &schema, target, &schema)?;
+        assert_eq!(exceptions, [RuleId::parse("platform::second")?]);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

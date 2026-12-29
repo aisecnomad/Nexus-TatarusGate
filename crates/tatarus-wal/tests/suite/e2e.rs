@@ -216,21 +216,36 @@ impl Replica {
     /// Answers as this stopped replica, under its identity and at its address, but with
     /// `record` as the whole log. A replica that is compromised can do this.
     async fn impersonate(&mut self, record: WireRecord) {
+        self.impersonate_page(vec![record], false).await;
+    }
+
+    /// Answer from a single supplied page, optionally changing the access
+    /// stamp as soon as a reader has requested that page.
+    async fn impersonate_page(&mut self, records: Vec<WireRecord>, rotate: bool) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         assert!(self.running.is_none(), "the replica is stopped");
         self.offline.shutdown().await;
-        let health = canonical_bytes_of(&HealthReport {
+        let last_position = records.last().unwrap().position;
+        let report = HealthReport {
             replica: self.id.clone(),
-            last_position: record.position,
+            last_position,
             dropped_bytes_at_open: 0,
             conflicts_refused: 0,
             access_version: self.config.access_version,
             access_digest: self.config.access_digest,
+        };
+        let health = canonical_bytes_of(&report).unwrap();
+        let rotated = canonical_bytes_of(&HealthReport {
+            access_version: 2,
+            ..report
         })
         .unwrap();
+        let read = Arc::new(AtomicBool::new(false));
         let page = canonical_bytes_of(&ReadResponse {
-            next_after: record.position,
-            last_position: record.position,
-            records: vec![record],
+            next_after: last_position,
+            last_position,
+            records,
         })
         .unwrap();
         let policy = ServerTlsPolicy {
@@ -245,8 +260,13 @@ impl Replica {
             self.config.limits,
             move |request, _peer| {
                 let body = if request.uri().path() == HEALTH_PATH {
-                    health.clone()
+                    if rotate && read.load(Ordering::SeqCst) {
+                        rotated.clone()
+                    } else {
+                        health.clone()
+                    }
                 } else {
+                    read.store(true, Ordering::SeqCst);
                     page.clone()
                 };
                 async move { tatarus_net::json_response(StatusCode::OK, body) }
@@ -1913,6 +1933,85 @@ async fn replica_union_refuses_a_copy_larger_than_any_a_replica_stores() {
         matches!(
             &refusal,
             Err(tatarus_wal::UnionError::Inconsistent(id)) if *id == cluster.replicas[0].id
+        ),
+        "{refusal:?}"
+    );
+}
+
+#[tokio::test]
+async fn pinned_union_refuses_repeated_positions_oversized_pages_and_changed_access() {
+    use tatarus_wal::{UnionError, UnionReader};
+
+    let mut cluster = Cluster::new(1).await;
+    let record = cluster.intent(1);
+    let wire = WireRecord {
+        position: 1,
+        envelope: record.envelope().clone(),
+        node_chain: record.chain().unwrap().as_ref().clone(),
+    };
+    let access = default_access();
+    let roots = cluster.pki.roots.clone();
+    let transport = cluster.transport(&auditor(), None);
+    let reader = UnionReader::new(
+        Replication::single(cluster.replicas[0].spec()),
+        &roots,
+        &access,
+        20,
+    )
+    .require_access_document(1, Sha256Digest::from_bytes([9; 32]));
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0]
+        .impersonate_page(
+            vec![
+                wire.clone(),
+                WireRecord {
+                    position: 2,
+                    ..wire.clone()
+                },
+            ],
+            false,
+        )
+        .await;
+    let refusal = reader.read(&transport, NOW, soon()).await;
+    assert!(
+        matches!(refusal, Err(UnionError::Inconsistent(_))),
+        "{refusal:?}"
+    );
+
+    // Each entry fits on its own, and the HTTP response is within its limit.
+    // Their aggregate exceeds the byte budget a replica uses to build a page.
+    let page: Vec<_> = (1..=20u8)
+        .map(|n| {
+            let record = cluster.intent(n);
+            let wire = WireRecord {
+                position: u64::from(n),
+                envelope: record.envelope().clone(),
+                node_chain: padded_chain(&record, 42_000),
+            };
+            assert!(canonical_bytes_of(&wire).unwrap().len() <= MAX_ENTRY_BYTES);
+            wire
+        })
+        .collect();
+    assert!(canonical_bytes_of(&page).unwrap().len() > tatarus_wal::store::MAX_PAGE_BYTES);
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0].impersonate_page(page, false).await;
+    let refusal = reader.read(&transport, NOW, soon()).await;
+    assert!(
+        matches!(refusal, Err(UnionError::Inconsistent(_))),
+        "{refusal:?}"
+    );
+
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0].impersonate_page(vec![wire], true).await;
+    let refusal = reader.read(&transport, NOW, soon()).await;
+    assert!(
+        matches!(
+            refusal,
+            Err(UnionError::Access {
+                actual: 2,
+                expected: 1,
+                ..
+            })
         ),
         "{refusal:?}"
     );

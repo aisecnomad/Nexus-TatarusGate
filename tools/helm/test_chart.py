@@ -167,12 +167,13 @@ def permits(
 # 64 hexadecimal digits do.
 ACCESS_DIGEST = "ac" * 32
 ROOTS_DIGEST = "70" * 32
+TRANSACTION = "del-6c3e8b30-72f9-4e20-9d3c-8f4a2b6c0001"
 
 
 def read_listing() -> dict:
     """A listing as `tatarusctl export-wal` writes it after the rehearsal's one governed read."""
     operation = "op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a0001"
-    tree = "del-6c3e8b30-72f9-4e20-9d3c-8f4a2b6c0001"
+    tree = TRANSACTION
     subject = "spiffe://drill.example/ns/finance/sa/scheduler"
     request = "01" * 32
     replicas = sorted(kind_read.WAL_IDENTITIES)
@@ -785,6 +786,26 @@ class CompositeChartTests(unittest.TestCase):
         self.assertEqual(values["identities"]["wal"], list(kind_read.WAL_IDENTITIES))
         self.assertEqual(values["revocationCluster"], kind_read.WAL_DEPLOYMENT)
 
+    def test_the_audit_pod_has_only_wal_and_cluster_dns_egress(self) -> None:
+        policy = kind_read.auditor_policy()
+        policy["metadata"]["namespace"] = kind_read.NAMESPACE
+        namespace = (kind_read.NAMESPACE, {"kubernetes.io/metadata.name": kind_read.NAMESPACE})
+        auditor = (*namespace, kind_read.auditor("service", "client")["metadata"]["labels"])
+        dns = ("kube-system", {"kubernetes.io/metadata.name": "kube-system"}, {"k8s-app": "kube-dns"})
+        self.assertTrue(permits([policy], auditor, dns, 53))
+        self.assertFalse(permits([policy], auditor, dns, 443))
+        self.assertEqual(policy["spec"]["ingress"], [])
+        wal = self.pod("wal")[2]
+        self.assertTrue(permits([policy], auditor, (*namespace, wal), 8443))
+        self.assertFalse(permits([policy], auditor, (*namespace, wal), 8444))
+        for target in ((*namespace, {}), (*namespace, self.pod("processor")[2]),
+                       (*namespace, {**wal, "app.kubernetes.io/instance": "other"}),
+                       ("other", {}, wal), ("other", {}, {"k8s-app": "kube-dns"})):
+            with self.subTest(target=target):
+                self.assertFalse(permits([policy], auditor, target, 8443))
+                self.assertFalse(permits([policy], auditor, target, 53))
+                self.assertFalse(permits([policy], target, auditor, 8443))
+
     def test_the_rehearsal_auditor_pod_is_hardened_as_the_smoke_client_is(self) -> None:
         services = "registry.invalid/services@sha256:" + "1" * 64
         client = "registry.invalid/python@sha256:" + "2" * 64
@@ -928,7 +949,7 @@ class CompositeChartTests(unittest.TestCase):
     def test_the_rehearsal_accepts_the_listing_of_one_governed_read(self) -> None:
         raw = canonical(read_listing())
         self.assertEqual(
-            kind_read.audit_export(raw, 0, ACCESS_DIGEST, ROOTS_DIGEST),
+            kind_read.audit_export(raw, 0, ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION),
             {
                 "exit_code": 0,
                 "replicas": 3,
@@ -942,9 +963,13 @@ class CompositeChartTests(unittest.TestCase):
         bound = read_listing()
         for record in bound["verified"][:2]:
             record["writer"] = {"workload": kind_read.PROCESSOR_IDENTITY, "pod_uid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c01"}
-        self.assertEqual(kind_read.audit_export(canonical(bound), 0, ACCESS_DIGEST, ROOTS_DIGEST)["records"]["mint_record"], 2)
+        self.assertEqual(kind_read.audit_export(canonical(bound), 0, ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION)["records"]["mint_record"], 2)
 
     def test_the_rehearsal_refuses_a_listing_that_one_governed_read_does_not_leave(self) -> None:
+        for transaction in (TRANSACTION[:-1] + "2", None, "", "private"):
+            with self.subTest(transaction=transaction):
+                with self.assertRaisesRegex(kind_read.ExportRefused, "authenticated read transaction"):
+                    kind_read.audit_export(canonical(read_listing()), 0, ACCESS_DIGEST, ROOTS_DIGEST, transaction)
         def unverified(listing: dict) -> None:
             listing["unverified"].append(
                 {
@@ -1121,7 +1146,7 @@ class CompositeChartTests(unittest.TestCase):
                 listing = read_listing()
                 mutate(listing)
                 with self.assertRaisesRegex(kind_read.ExportRefused, reason):
-                    kind_read.audit_export(canonical(listing), 0, ACCESS_DIGEST, ROOTS_DIGEST)
+                    kind_read.audit_export(canonical(listing), 0, ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION)
 
         raw = canonical(read_listing())
         large = read_listing()
@@ -1143,18 +1168,18 @@ class CompositeChartTests(unittest.TestCase):
         for name, (bytes_, reason) in written.items():
             with self.subTest(name):
                 with self.assertRaisesRegex(kind_read.ExportRefused, reason):
-                    kind_read.audit_export(bytes_, 0, ACCESS_DIGEST, ROOTS_DIGEST)
+                    kind_read.audit_export(bytes_, 0, ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION)
 
         # A good listing does not excuse an export that failed, or one whose exit code is unknown.
         for code in (1, 2, -9, None, True, "0"):
             with self.subTest(exit_code=code):
                 with self.assertRaisesRegex(kind_read.ExportRefused, "did not exit with code 0"):
-                    kind_read.audit_export(raw, code, ACCESS_DIGEST, ROOTS_DIGEST)
+                    kind_read.audit_export(raw, code, ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION)
         # No refusal repeats a value of the listing: the reason is one of this harness's own sentences.
         marked = read_listing()
         marked["verified"][0]["statement"]["tool"] = "tool-chosen-by-the-listing"
         with self.assertRaises(kind_read.ExportRefused) as refused:
-            kind_read.audit_export(canonical(marked), 0, ACCESS_DIGEST, ROOTS_DIGEST)
+            kind_read.audit_export(canonical(marked), 0, ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION)
         self.assertNotIn("chosen", str(refused.exception))
         self.assertIsNone(refused.exception.__cause__)
 
@@ -1179,7 +1204,7 @@ class CompositeChartTests(unittest.TestCase):
                 export_exit_code=step("exit code", code),
                 read_export=step("read", listing),
             ):
-                return kind_read.observe_export([], ACCESS_DIGEST, ROOTS_DIGEST)
+                return kind_read.observe_export([], ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION)
 
         observation = observe(0, raw)
         self.assertEqual(order, ["release", "exit code", "read"])
@@ -1274,6 +1299,8 @@ class CompositeChartTests(unittest.TestCase):
         for change in (
             {"refusal": "x"}, {"exit_code": 1}, {"exit_code": None}, {"exit_code": False}, {"replicas": 2},
             {"unverified": 1}, {"read_operation_found": False}, {"records_sha256": None},
+            {"unverified": False}, {"replicas": 3.0}, {"records_sha256": "a" * 63}, {"private": "record"},
+            {"records": {"dispatch_intent": True, "dispatch_outcome": 1, "mint_record": 2}},
             {"records": {"dispatch_intent": 1, "dispatch_outcome": 1, "mint_record": 1}},
             {"records": {"dispatch_intent": 1, "dispatch_outcome": 1, "mint_record": 2, "approval_use": 1}},
         ):
@@ -1432,6 +1459,24 @@ class CompositeChartTests(unittest.TestCase):
             ),
             "a privileged container": (
                 waiting, "waiting", lambda p: p["spec"]["containers"][1]["securityContext"].update(privileged=True),
+            ),
+            "the reader can mount the key": (
+                waiting, "waiting", lambda p: p["spec"]["containers"][1]["volumeMounts"].append(
+                    {"name": "identity-source", "mountPath": "/identities", "readOnly": True}),
+            ),
+            "the reader can overwrite the listing": (
+                exported, "exported", lambda p: p["spec"]["containers"][1]["volumeMounts"][0].pop("readOnly"),
+            ),
+            "the gate can read a Secret": (
+                waiting, "waiting", lambda p: p["spec"]["initContainers"][0].update(
+                    envFrom=[{"secretRef": {"name": "other-identity"}}]),
+            ),
+            "another Secret is projected": (
+                waiting, "waiting", lambda p: p["spec"]["volumes"][1]["secret"].update(secretName="other"),
+            ),
+            "an extra command before startup": (
+                waiting, "waiting", lambda p: p["spec"]["containers"][0].update(
+                    lifecycle={"postStart": {"exec": {"command": ["other"]}}}),
             ),
             "the callers' label": (
                 waiting, "waiting",
@@ -1626,6 +1671,22 @@ class CompositeChartTests(unittest.TestCase):
                 kind_read.await_auditor([])
             self.assertLessEqual(clock[0], 242.0)
 
+    def test_a_mutated_auditor_blocks_credential_issuance(self) -> None:
+        images = {"services": "service", "client": "python"}
+        pod = auditor_pod(images, "waiting")
+        pod["spec"]["containers"][1]["volumeMounts"].append(
+            {"name": "identity-source", "mountPath": "/source", "readOnly": True})
+        uids = {kind_read.AUDITOR: pod["metadata"]["uid"]}
+        with tempfile.TemporaryDirectory() as root, mock.patch.multiple(
+            kind_read, observed_identities=lambda _: (uids, "envoy"),
+            snapshot=lambda _: {kind_read.AUDITOR: pod},
+            fixtures=mock.DEFAULT, create_files=mock.DEFAULT,
+        ) as patched:
+            with self.assertRaisesRegex(RuntimeError, "unexpected containers"):
+                kind_read.commission([], Path(root), images, {})
+            patched["fixtures"].assert_not_called()
+            patched["create_files"].assert_not_called()
+
     def test_the_rehearsal_exports_only_after_a_read_that_succeeded(self) -> None:
         images = {
             "services": "registry.invalid/services@sha256:" + "1" * 64,
@@ -1640,24 +1701,26 @@ class CompositeChartTests(unittest.TestCase):
             **good, "refusal": "the listing holds a record that did not verify", "exit_code": 1,
             "unverified": 1, "read_operation_found": False,
         }
-        read = {"root_status": 200, "gateway_status": 200, "record_id_matched": True, "record_content_matched": True}
+        read = {"root_status": 200, "gateway_status": 200, "record_id_matched": True, "record_content_matched": True,
+                "txn": TRANSACTION}
 
         def commission(read_code: int, read_reply: dict, observation: dict | None):
             events, stages = [], []
 
             def run(command, **_kwargs):
-                if "logs" in command:
-                    events.append("logs " + command[command.index("logs") + 1])
-                    return mock.Mock(returncode=0, stdout=b"Bearer abc.def eyJhbGciOiJ.eyJzdWIiOiJ.c2ln " + b"5a" * 32)
+                self.assertNotIn("logs", command)
+                self.assertEqual(_kwargs["stderr"], subprocess.DEVNULL)
                 if "--keys" in command:
                     return mock.Mock(returncode=0, stdout=b'[{"certificate": 1}]')
                 if "--health" in command:
                     reply = {"catalog_version": 1, "revocation_current": True, "working_key_valid_secs": 7200}
                     return mock.Mock(returncode=0, stdout=json.dumps(reply).encode())
                 events.append("read")
+                self.assertIn("--report-transaction", command)
                 return mock.Mock(returncode=read_code, stdout=json.dumps(read_reply).encode())
 
-            def observe(_kube, access, roots):
+            def observe(_kube, access, roots, transaction):
+                self.assertEqual(transaction, TRANSACTION)
                 events.append(f"export {access} {roots}")
                 return observation
 
@@ -1681,6 +1744,8 @@ class CompositeChartTests(unittest.TestCase):
                 (fixture / "trust-root-sha256.txt").write_text(ROOTS_DIGEST + "\n")
                 (fixture / "wal-access-sha256.txt").write_text(ACCESS_DIGEST + "\n")
                 uids = {name: name for name in ("r1a-smoke-client", "r1a-auditor")}
+                auditor = kind_read.auditor(images["services"], images["client"])
+                auditor["metadata"]["uid"] = uids[kind_read.AUDITOR]
                 with (
                     mock.patch.multiple(
                         kind_read,
@@ -1689,7 +1754,7 @@ class CompositeChartTests(unittest.TestCase):
                         create_files=mock.DEFAULT,
                         wait_ready=mock.DEFAULT,
                         await_auditor=lambda _kube: events.append("auditor waits"),
-                        snapshot=lambda _kube: {},
+                        snapshot=lambda _kube: {kind_read.AUDITOR: auditor},
                         verified_pods=inventory,
                         verify_network_isolation=isolation,
                         service_ports=mock.DEFAULT,
@@ -1700,6 +1765,11 @@ class CompositeChartTests(unittest.TestCase):
                 ):
                     report = kind_read.commission(["kubectl"], fixture, images, {})
                 created = [call.args[1:3] for call in patched["create_files"].call_args_list]
+                for call in patched["create_files"].call_args_list:
+                    if call.args[2] == "auditor-identity":
+                        self.assertEqual(set(call.args[3]), {"ca.crt", "tls.crt", "tls.key"})
+                    if call.args[2] == "auditor-config":
+                        self.assertEqual(set(call.args[3]), {"access.json", "trust-roots.json", "export.json"})
             return report, events, stages, created, shown.getvalue()
 
         export = f"export {ACCESS_DIGEST} {ROOTS_DIGEST}"
@@ -1709,6 +1779,7 @@ class CompositeChartTests(unittest.TestCase):
         self.assertIs(report["success"], True)
         self.assertIs(report["release_authorized"], False)
         self.assertEqual(report["audit_export"], good)
+        self.assertNotIn(TRANSACTION, json.dumps(report))
         self.assertEqual(report["pods"]["auditor"], {"stage": "exported"})
         self.assertIn("audit reader", report["scope"])
         self.assertIn("evaluation custody", report["scope"])
@@ -1718,7 +1789,8 @@ class CompositeChartTests(unittest.TestCase):
         self.assertIn(("configmap", "auditor-config"), created)
 
         # A read that failed leaves the auditor waiting: no export runs, and nothing reports success.
-        for code, reply in ((1, read), (0, {**read, "gateway_status": 403}), (0, {**read, "record_content_matched": False})):
+        for code, reply in ((1, read), (0, {**read, "gateway_status": 403}), (0, {**read, "txn": "other"}),
+                            (0, {**read, "txn": None}), (0, {**read, "record_content_matched": False})):
             with self.subTest(code=code, reply=reply):
                 report, events, stages, _, shown = commission(code, reply, good)
                 self.assertEqual(events[:3], ["auditor waits", "isolation", "read"])
@@ -1728,7 +1800,7 @@ class CompositeChartTests(unittest.TestCase):
                 self.assertIsNone(report["audit_export"])
                 self.assertIs(report["release_authorized"], False)
 
-        # A refused export fails the rehearsal, and the diagnostics show the auditor's log, scrubbed.
+        # A refused export fails the rehearsal without passing through Pod logs.
         for observation in (refused, {**good, "exit_code": 1}, {}):
             with self.subTest(observation=observation):
                 report, events, stages, _, shown = commission(0, read, observation)
@@ -1736,12 +1808,10 @@ class CompositeChartTests(unittest.TestCase):
                 self.assertIs(report["release_authorized"], False)
                 self.assertEqual(report["audit_export"], observation)
                 self.assertEqual(events[3], export)
-                self.assertEqual(events[4:], ["logs envoy", "logs r1a-processor-0", "logs r1a-connector-0", "logs r1a-auditor"])
+                self.assertEqual(events[4:], [])
                 # The final inventory no longer expects a clean export of the auditor Pod.
                 self.assertEqual(stages, ["waiting", "failed"])
-                self.assertIn("--- sanitized auditor diagnostics ---", shown)
-                for secret in ("abc.def", "eyJhbGciOiJ", "5a" * 32):
-                    self.assertNotIn(secret, shown)
+                self.assertEqual(shown, "Audit export did not confirm the read.\n")
 
     def test_wal_admits_only_the_processor_and_token_service_by_default(self) -> None:
         policy, = (p for p in self.policies if p["metadata"]["name"] == "r1a-wal-traffic")
@@ -2343,6 +2413,10 @@ class CompositeChartTests(unittest.TestCase):
 
         # Adversarial negative cases must fail closed.
         bad_opt_ins = [
+            {**overrides, "walReader": {
+                "namespaceLabels": {"kubernetes.io/metadata.name": "approval-ui"},
+                "podLabels": {"app": "auditor"},
+            }},
             *[{**overrides, "approvalVerifier": {**overrides["approvalVerifier"], field: value}}
               for field, value in (
                   ("origin", ""), ("origin", "https://bad.example/path"),
@@ -2586,10 +2660,11 @@ class CompositeChartTests(unittest.TestCase):
         self.assertTrue(permits(restricted, edge, self.pod("tokend"), 8443))
         self.assertFalse(permits(restricted, edge, self.pod("tokend"), 9444))
         for namespace in ("intake-ns", "ceremony-ns"):
-            with self.subTest(namespace=namespace):
-                render(deep_merge(ext_ceremony_cfg, {
-                    "tokenEntry": {**entry, "namespaceLabels": {"kubernetes.io/metadata.name": namespace}},
-                }), success=False)
+            for access in ("tokenEntry", "walReader"):
+                with self.subTest(namespace=namespace, access=access):
+                    render(deep_merge(ext_ceremony_cfg, {
+                        access: {**entry, "namespaceLabels": {"kubernetes.io/metadata.name": namespace}},
+                    }), success=False)
         for role in ("intakeCallers", "ceremonyCallers", "notifier"):
             for labels in ({"tier": "trusted"}, {"kubernetes.io/metadata.name": "tatarus-system"}):
                 with self.subTest(role=role, labels=labels):
