@@ -151,21 +151,21 @@ impl Registry {
         Ok(registry)
     }
 
-    /// Loads and verifies a signed Registry against a read-only
-    /// [`ObservedVersions`] snapshot without acquiring the version-guard lock
-    /// or mutating durable version state. Intended for preflight checks
-    /// (`check-config`) that may run beside a live service.
+    /// Verify a signed Registry and report whether it has an active approver.
+    /// This preflight may run beside a live service. Its read-only
+    /// [`ObservedVersions`] snapshot can become stale, so it never returns a
+    /// Registry that could be installed without rechecking under the guard.
     ///
     /// # Errors
     /// Returns [`RegistryError`] for any signature, canonicality, schema, or
     /// rollback check failure.
     #[cfg(unix)]
-    pub fn load_observed(
+    pub fn check_observed_approvers(
         envelope_bytes: &[u8],
         roots: &TrustRoots,
         observed: &ObservedVersions,
         as_of: UnixMillis,
-    ) -> Result<Self, RegistryError> {
+    ) -> Result<bool, RegistryError> {
         let registry = Self::parse_and_verify(envelope_bytes, roots, as_of)?;
         observed.would_accept(
             VERSION_KIND,
@@ -173,7 +173,7 @@ impl Registry {
             registry.file.version,
             &registry.digest,
         )?;
-        Ok(registry)
+        Ok(registry.has_active_approver())
     }
 
     #[cfg(unix)]
@@ -346,6 +346,12 @@ impl Registry {
     #[must_use]
     pub fn approvers(&self) -> &[ApproverEntry] {
         &self.file.approvers
+    }
+
+    /// Whether any approver in this snapshot is not revoked.
+    #[must_use]
+    pub fn has_active_approver(&self) -> bool {
+        self.approvers().iter().any(|approver| !approver.revoked)
     }
 
     /// Every group, in the file's order.

@@ -288,6 +288,7 @@ spec:
             - {name: tls, containerPort: {{ $role.port }}, protocol: TCP}
             {{- if $tokendDesk }}
             - {name: desk, containerPort: {{ $tokendDeskPort }}, protocol: TCP}
+          startupProbe: {tcpSocket: {port: desk}, periodSeconds: 5, failureThreshold: 36}
             {{- end }}
           readinessProbe: {tcpSocket: {port: tls}, periodSeconds: 5}
           securityContext: {{ include "tg.lockdown" $ctx | nindent 12 }}

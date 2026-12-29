@@ -3,8 +3,8 @@
 //!
 //! When configured in `tokend.json`, the Token Service itself hosts the mTLS
 //! [`DeskApi`] on a dedicated listener separate from `/v1/token/exchange`,
-//! serves the stateless `tatarus-approval-verifier` signing page over mutual
-//! TLS, enforces WebAuthn `signCount` monotonicity through either a dedicated
+//! handles requests from the separate `tatarus-approval-verifier` signing
+//! page, enforces WebAuthn `signCount` monotonicity through either a dedicated
 //! PostgreSQL counter writer or explicit single-replica memory, and transfers
 //! each fully approved [`tatarus_approval::Ticket`] strictly in-process into
 //! [`TokenEndpoint::hold_approval_ticket`]. Approved tickets never cross a
@@ -13,6 +13,7 @@
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -161,6 +162,10 @@ impl ApprovalHandoff for EndpointApprovalHandoff {
 }
 
 impl ApprovalDeskFiles {
+    pub(crate) fn port(&self) -> u16 {
+        self.bind.port()
+    }
+
     /// Static structural validation executed during `Config::load`.
     pub(crate) fn validate(
         &self,
@@ -172,8 +177,8 @@ impl ApprovalDeskFiles {
             "approval_desk.bind must not be a multicast address"
         );
         ensure!(
-            self.bind != token_bind || (self.bind.port() == 0 && token_bind.port() == 0),
-            "approval_desk.bind must differ from the token service bind address"
+            self.bind.port() == 0 || self.bind.port() != token_bind.port(),
+            "approval_desk.bind port must differ from the token service port"
         );
         let _ = rp_for(&self.origin, self.rp_id.as_deref())?;
         let (intake, ceremony) = parse_caller_sets(&self.intake_callers, &self.ceremony_callers)?;
@@ -185,8 +190,14 @@ impl ApprovalDeskFiles {
             .context("invalid approval_desk.notifier address")?;
         ensure!(
             self.notifier.path.starts_with('/')
-                && !self.notifier.path.contains(char::is_whitespace),
-            "approval_desk.notifier.path must be an absolute HTTP path without whitespace"
+                && !self.notifier.path.starts_with("//")
+                && !self.notifier.path.contains(char::is_whitespace)
+                && self
+                    .notifier
+                    .path
+                    .parse::<http::Uri>()
+                    .is_ok_and(|uri| uri.path() == self.notifier.path),
+            "approval_desk.notifier.path must be an absolute HTTP path without query or fragment"
         );
         let timeout_ms = self
             .notifier
@@ -220,7 +231,7 @@ impl ApprovalDeskFiles {
                     .context("approval_desk.authenticator_counter.postgres")?;
                 if let Some(replay) = replay_db {
                     ensure!(
-                        !replay.shares_writer_with(pg.address, &pg.database, &pg.writer),
+                        !replay.shares_writer_with(&pg.writer),
                         "approval_desk.authenticator_counter.postgres.writer must be distinct from replay.postgres.writer"
                     );
                 }
@@ -247,9 +258,9 @@ impl ApprovalDeskFiles {
         )?;
         let _ = read_code_master(&self.code_master_secret)?;
         let bytes = read_registry_bytes(&self.registry)?;
-        let registry = Registry::load_observed(&bytes, roots, observed, now)
+        let active = Registry::check_observed_approvers(&bytes, roots, observed, now)
             .context("verify approval_desk.registry")?;
-        ensure_has_active_approver(&registry)?;
+        ensure!(active, "approval_desk.registry has no active approver");
         Ok(())
     }
 
@@ -276,7 +287,10 @@ impl ApprovalDeskFiles {
         let bytes = read_registry_bytes(&self.registry)?;
         let token_registry = Registry::load_staged(&bytes, roots, guard, now)
             .context("verify approval_desk.registry")?;
-        ensure_has_active_approver(&token_registry)?;
+        ensure!(
+            token_registry.has_active_approver(),
+            "approval_desk.registry has no active approver"
+        );
         // Parse the exact same in-memory verified bytes for the desk so both
         // TokenService redemption and LocalDesk ceremony share one snapshot.
         let desk_registry = Registry::load_staged(&bytes, roots, guard, now)
@@ -454,17 +468,6 @@ fn verify_identities(
     Ok(())
 }
 
-fn ensure_has_active_approver(registry: &Registry) -> Result<()> {
-    ensure!(
-        registry
-            .approvers()
-            .iter()
-            .any(|approver| !approver.revoked),
-        "approval_desk.registry has no active approver"
-    );
-    Ok(())
-}
-
 fn read_registry_bytes(path: &Path) -> Result<Vec<u8>> {
     let limit = u64::try_from(MAX_ENVELOPE_BYTES)?;
     let mut bytes = Vec::new();
@@ -481,10 +484,20 @@ fn read_registry_bytes(path: &Path) -> Result<Vec<u8>> {
 }
 
 fn read_code_master(path: &Path) -> Result<Secret<32>> {
-    let mut bytes = Zeroizing::new(Vec::new());
-    local_file::open_private_read(path)
-        .context("open approval_desk.code_master_secret")?
-        .take(MAX_SECRET_BYTES.saturating_add(1))
+    let file =
+        local_file::open_private_read(path).context("open approval_desk.code_master_secret")?;
+    ensure!(
+        matches!(
+            file.metadata()?.permissions().mode() & 0o7777,
+            0o400 | 0o600
+        ),
+        "approval_desk.code_master_secret must have mode 0400 or 0600"
+    );
+    // Reserve before the first read so growing the buffer cannot free
+    // unzeroized copies of the secret.
+    let limit = MAX_SECRET_BYTES.saturating_add(1);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(usize::try_from(limit)?));
+    file.take(limit)
         .read_to_end(&mut bytes)
         .context("read approval_desk.code_master_secret")?;
     ensure!(
@@ -492,13 +505,14 @@ fn read_code_master(path: &Path) -> Result<Secret<32>> {
         "approval_desk.code_master_secret is too large"
     );
     if bytes.len() == 32 {
-        let mut raw = Zeroizing::new([0u8; 32]);
-        raw.copy_from_slice(&bytes);
-        return Ok(Secret::new(&raw));
+        return Secret::from_slice(&bytes).context("approval_desk.code_master_secret");
     }
     let text = std::str::from_utf8(&bytes)
-        .context("approval_desk.code_master_secret must be 32 raw bytes or 64 hex characters")?
-        .trim();
+        .context("approval_desk.code_master_secret must be 32 raw bytes or 64 hex characters")?;
+    let text = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
     let Some(raw) = decode_hex_32(text) else {
         bail!("approval_desk.code_master_secret must be 32 raw bytes or 64 hex characters");
     };

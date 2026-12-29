@@ -29,6 +29,7 @@
 
 use std::io::Read;
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -484,21 +485,28 @@ impl Running {
     /// the replacement of the working key and any hosted Approval Desk beside it. The tasks
     /// stop with it.
     pub async fn run(self, shutdown: impl std::future::Future<Output = ()>) {
-        let follower = tokio::spawn(self.follower.run());
-        let rotation = tokio::spawn(crate::server::rotate_working_keys(self.endpoint.clone()));
-        let pump = self.pump.map(|pump| tokio::spawn(pump.run()));
+        // Dropping this future must also stop the workers holding the endpoint,
+        // its signing keys and the durable version guard.
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(self.follower.run());
+        workers.spawn(crate::server::rotate_working_keys(self.endpoint.clone()));
+        if let Some(pump) = self.pump {
+            workers.spawn(pump.run());
+        }
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-        let desk = self.approval_desk.map(|desk| {
-            tokio::spawn(async move {
+        let desk = async move {
+            if let Some(desk) = self.approval_desk {
                 let report = desk
                     .run(async move {
+                        // Closing the channel (e.g. session worker failure)
+                        // is also a request to stop taking approvals.
                         drop(stop_rx.wait_for(|stopped| *stopped).await);
                     })
                     .await;
                 tracing::info!(?report, "approval desk stopped");
-            })
-        });
-        let report = crate::server::serve(
+            }
+        };
+        let token = crate::server::serve(
             self.listener,
             self.tls,
             self.limits,
@@ -507,23 +515,31 @@ impl Running {
                 shutdown.await;
                 stop_tx.send_replace(true);
             },
-        )
-        .await;
-        if let Some(desk) = desk
-            && let Err(error) = desk.await
-        {
-            tracing::warn!(%error, "approval desk task failed");
-        }
+        );
+        let (report, ()) = tokio::join!(Box::pin(token), Box::pin(desk));
         tracing::info!(?report, "token service stopped");
-        follower.abort();
-        rotation.abort();
-        if let Some(pump) = pump {
-            pump.abort();
-        }
+        workers.shutdown().await;
     }
 }
 
 impl Config {
+    /// Check listener assignments against the deployment's independent network policy.
+    /// An absent Desk port requires that the Desk is disabled.
+    ///
+    /// # Errors
+    /// The configured listeners differ from the deployment's expected ports.
+    pub fn check_listener_ports(&self, token: NonZeroU16, desk: Option<NonZeroU16>) -> Result<()> {
+        ensure!(
+            self.bind.port() == token.get(),
+            "configured token listener does not match --expected-token-port"
+        );
+        ensure!(
+            self.approval_desk.as_ref().map(ApprovalDeskFiles::port) == desk.map(NonZeroU16::get),
+            "configured approval_desk listener does not match --expected-desk-port"
+        );
+        Ok(())
+    }
+
     /// Reads the configuration at `path`.
     ///
     /// # Errors
@@ -691,7 +707,15 @@ impl Config {
         Ok(observed)
     }
 
-    fn check_approval_desk_feed(&self, roots: &TrustRoots) -> Result<()> {
+    fn check_approval_desk_feed(
+        &self,
+        roots: &TrustRoots,
+        catalog: &SignedEntryCatalog,
+    ) -> Result<()> {
+        ensure!(
+            !catalog.forwarding_gateways().is_empty(),
+            "approval_desk needs a forwarding gateway in the signed catalog"
+        );
         let feed = self
             .intent_feed
             .as_ref()
@@ -730,7 +754,7 @@ impl Config {
         self.open_keys()?;
         let node = self.node_signer(&roots, now)?;
         if let Some(desk) = &self.approval_desk {
-            self.check_approval_desk_feed(&roots)?;
+            self.check_approval_desk_feed(&roots, &catalog)?;
             desk.check_preflight(&roots, &observed, node.subject(), now)?;
         }
         Ok(Checked {
@@ -773,10 +797,7 @@ impl Config {
                 "approval pilot Registry reviewers must be trusted by the Token Service"
             );
             ensure!(
-                registry
-                    .approvers()
-                    .iter()
-                    .any(|approver| !approver.revoked),
+                registry.has_active_approver(),
                 "approval pilot Registry has no active approver"
             );
             let feed = self
@@ -797,7 +818,7 @@ impl Config {
                 "approval pilot needs a forwarding gateway in the signed catalog"
             );
         } else if self.approval_desk.is_some() {
-            self.check_approval_desk_feed(&roots)?;
+            self.check_approval_desk_feed(&roots, &catalog)?;
         }
         let versions = VersionGuard::open(&self.state_dir.join(VERSION_STATE))
             .context("open the durable version state")?;

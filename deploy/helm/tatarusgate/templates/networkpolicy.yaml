@@ -21,8 +21,7 @@ spec:
 {{- $td := (.Values.tokend | default dict).approvalDesk | default dict -}}
 {{- $tdEnabled := $td.enabled | default false -}}
 {{- $tdPort := int ($td.port | default 8444) -}}
-{{- $allowProcIntake := true -}}
-{{- if hasKey $td "allowProcessorIntake" }}{{- $allowProcIntake = $td.allowProcessorIntake -}}{{- end -}}
+{{- $allowProcIntake := $td.allowProcessorIntake | default false -}}
 {{- $tdIntake := $td.intakeCallers | default dict -}}
 {{- $hasTdIntakeCallers := and $tdEnabled (not (empty ($tdIntake.namespaceLabels | default dict))) (not (empty ($tdIntake.podLabels | default dict))) -}}
 {{- $tdCeremony := $td.ceremonyCallers | default dict -}}

@@ -260,8 +260,11 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
     timing = [arg for arg in args if arg.partition("=")[0] == "--drill-timing"]
     if timing != (["--drill-timing"] if container == "revocation" and deployment.drill_timing else []):
         refusals.append("revocation drill timing differs from the manifest")
+    options = deployment.options.get(container, ())
+    if "--expected-desk-port" in flags and not any(opt[0] == "--expected-desk-port" for opt in options):
+        refusals.append(f"{name}/{container} declares an approval Desk outside the manifest")
     refusals += [f"{name} is not started with the manifest's {option[0]}"
-                 for option in deployment.options.get(container, ()) if not given(args, option)]
+                 for option in options if not given(args, option)]
     return refusals
 
 

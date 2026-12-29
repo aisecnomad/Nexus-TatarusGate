@@ -26,7 +26,7 @@
 //! requires the browser's confirmation on every assertion or takes none.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use http::StatusCode;
@@ -46,10 +46,11 @@ use tatarus_core::{
     TaintFlags, TicketId, ToolName, Txn, UnixMillis, UserHandle,
 };
 use tatarus_crypto::{Secret, b64url_decode_strict, b64url_encode};
-use tatarus_registry::{CredentialId, Registry};
+use tatarus_registry::{Credential, CredentialId, Registry};
 
 use crate::counter::{AuthenticatorCounterStore, CounterError};
 use crate::desk::{BoxFuture, DeskError, TicketDesk};
+use crate::desk_api::ApprovalHandoff;
 use crate::notify::Notice;
 use crate::wire::{
     ApprovalWire, ApproversWire, ArgumentWire, AssertionOutcome, AssertionSubmission,
@@ -79,6 +80,20 @@ impl Signed {
             Self::Denial(verified) => verified.sign_count(),
         }
     }
+
+    fn issued_at(
+        &self,
+        ticket: &Ticket,
+        rule: &RuleId,
+        now: UnixMillis,
+    ) -> Result<UnixMillis, ApprovalError> {
+        match self {
+            Self::Approval(proof) => ticket.challenge_issued_at(proof.challenge_id(), rule, now),
+            Self::Denial(proof) => {
+                ticket.denial_challenge_issued_at(proof.challenge_id(), rule, now)
+            }
+        }
+    }
 }
 
 /// The path on the origin where the instrument icon of the browser's payment
@@ -98,6 +113,7 @@ pub struct DeskLimits {
     /// How many tickets are held at once. A ticket in a terminal state is
     /// dropped to make room; a pending one is kept, so a caller that registers
     /// tickets nobody decides fills the desk and intake then refuses.
+    /// IDs transferred to the Token Service occupy a slot until expiry.
     pub max_tickets: usize,
     /// How many assertions may be refused on one ticket before it is voided.
     /// A wrong entry code is counted by the ticket itself
@@ -174,8 +190,21 @@ struct Inner {
     registry: Registry,
     tickets: BTreeMap<TicketId, Held>,
     reserved: BTreeSet<TicketId>,
+    // A transferred ID cannot be reused before expiry. Only an acknowledged
+    // handoff has an approved status visible to the intake caller.
+    handed_off: BTreeMap<TicketId, (UnixMillis, Option<TicketStatus>)>,
     // A counter belongs to a credential across every ticket on this desk.
     sign_counts: BTreeMap<CredentialId, u32>,
+}
+
+impl Inner {
+    fn full(&self, max_tickets: usize) -> bool {
+        self.tickets
+            .len()
+            .saturating_add(self.reserved.len())
+            .saturating_add(self.handed_off.len())
+            >= max_tickets
+    }
 }
 
 struct Reservation<'a> {
@@ -228,6 +257,7 @@ pub struct LocalDesk {
     code_master: Secret<32>,
     limits: DeskLimits,
     counters: Option<Arc<dyn AuthenticatorCounterStore>>,
+    handoff: OnceLock<Arc<dyn ApprovalHandoff>>,
 }
 
 impl std::fmt::Debug for LocalDesk {
@@ -236,6 +266,7 @@ impl std::fmt::Debug for LocalDesk {
             .field("rp_id", &self.rp.rp_id())
             .field("limits", &self.limits)
             .field("shared_counters", &self.counters.is_some())
+            .field("handoff", &self.handoff.get().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -256,6 +287,7 @@ impl LocalDesk {
                 registry,
                 tickets: BTreeMap::new(),
                 reserved: BTreeSet::new(),
+                handed_off: BTreeMap::new(),
                 sign_counts: BTreeMap::new(),
             }),
             rp,
@@ -263,6 +295,7 @@ impl LocalDesk {
             code_master,
             limits,
             counters: None,
+            handoff: OnceLock::new(),
         }
     }
 
@@ -289,10 +322,8 @@ impl LocalDesk {
         &self.limits
     }
 
-    /// Current time according to this desk's clock.
-    #[must_use]
-    pub(crate) fn now(&self) -> UnixMillis {
-        self.clock.now()
+    pub(crate) fn attach_handoff(&self, handoff: Arc<dyn ApprovalHandoff>) -> bool {
+        self.handoff.set(handoff).is_ok()
     }
 
     /// Replaces the Registry. An assertion on a ticket already held is checked
@@ -332,8 +363,17 @@ impl LocalDesk {
     #[must_use]
     pub fn status(&self, ticket: &TicketId) -> Option<TicketStatus> {
         let inner = self.lock();
-        let held = inner.tickets.get(ticket)?;
         let now = self.clock.now();
+        if let Some((expires, status)) = inner.handed_off.get(ticket) {
+            return status.as_ref().filter(|_| now < *expires).cloned();
+        }
+        inner
+            .tickets
+            .get(ticket)
+            .map(|held| Self::ticket_status(held, now))
+    }
+
+    fn ticket_status(held: &Held, now: UnixMillis) -> TicketStatus {
         let mut approvals = Vec::new();
         for (rule, by_person) in held.ticket.approvals_by_rule() {
             for approval in by_person.values() {
@@ -346,14 +386,14 @@ impl LocalDesk {
                 });
             }
         }
-        Some(TicketStatus {
+        TicketStatus {
             ticket_id: held.ticket.ticket_id().as_str().to_owned(),
             state: state_wire(&held.ticket, now),
             h: held.ticket.h().to_prefixed(),
             approvals,
             wrong_code_attempts: held.ticket.wrong_code_attempts(),
             spc_used: held.ticket.payment().is_some(),
-        })
+        }
     }
 
     /// Registers a ticket and renders the notice for its approvers.
@@ -444,10 +484,18 @@ impl LocalDesk {
                 "RP ID must equal the origin host",
             )));
         }
-        if inner.tickets.contains_key(&ticket_id) || inner.reserved.contains(&ticket_id) {
+        if inner.tickets.contains_key(&ticket_id)
+            || inner.reserved.contains(&ticket_id)
+            || inner
+                .handed_off
+                .get(&ticket_id)
+                .is_some_and(|(expires, _)| now < *expires)
+        {
             return Err(IntakeError::Duplicate);
         }
-        if inner.tickets.len().saturating_add(inner.reserved.len()) >= self.limits.max_tickets {
+        inner.handed_off.remove(&ticket_id);
+        if inner.full(self.limits.max_tickets) {
+            inner.handed_off.retain(|_, (expires, _)| now < *expires);
             let terminal: Vec<TicketId> = inner
                 .tickets
                 .iter()
@@ -457,7 +505,7 @@ impl LocalDesk {
             for id in terminal {
                 inner.tickets.remove(&id);
             }
-            if inner.tickets.len().saturating_add(inner.reserved.len()) >= self.limits.max_tickets {
+            if inner.full(self.limits.max_tickets) {
                 return Err(IntakeError::Full);
             }
         }
@@ -779,13 +827,9 @@ impl LocalDesk {
             }
         };
         let now = self.clock.now();
-        let issued = match &verified {
-            Signed::Approval(_) => held.ticket.challenge_issued_at(challenge_id, &rule, now),
-            Signed::Denial(_) => held
-                .ticket
-                .denial_challenge_issued_at(challenge_id, &rule, now),
-        }
-        .map_err(DeskError::Ticket)?;
+        let issued = verified
+            .issued_at(&held.ticket, &rule, now)
+            .map_err(DeskError::Ticket)?;
         // The signing page expires at its exclusive deadline. Both decisions
         // require the original challenge, a notified approver and a live rota.
         if now >= issued.plus(CHALLENGE_TTL) || credential.enrolled_at > issued {
@@ -808,16 +852,27 @@ impl LocalDesk {
         Ok(PreparedSubmission {
             rule,
             issued,
-            credential_id: credential.credential_id.clone(),
+            credential: credential.clone(),
             verified,
             spc_used,
             entry_code: submission.entry_code,
         })
     }
 
-    fn record_counter_rollback(&self, ticket: &TicketId) -> DeskError {
+    fn record_counter_rollback(
+        &self,
+        ticket: &TicketId,
+        prepared: &PreparedSubmission,
+    ) -> DeskError {
         let mut inner = self.lock();
-        if let Some(held) = inner.tickets.get_mut(ticket) {
+        // The original ticket can disappear during the counter call. Never
+        // spend the refusal budget of a replacement with the same public ID.
+        if let Some(held) = inner.tickets.get_mut(ticket)
+            && prepared
+                .verified
+                .issued_at(&held.ticket, &prepared.rule, self.clock.now())
+                .is_ok()
+        {
             refuse(
                 held,
                 self.limits.max_refused_assertions,
@@ -845,19 +900,22 @@ impl LocalDesk {
             return Err(DeskError::Exhausted);
         }
         let now = self.clock.now();
-        if now >= prepared.issued.plus(CHALLENGE_TTL) {
+        if now >= prepared.issued.plus(CHALLENGE_TTL)
+            || prepared
+                .verified
+                .issued_at(&held.ticket, &prepared.rule, now)
+                .is_err()
+        {
             return Err(DeskError::Ticket(ApprovalError::ChallengeInvalid));
         }
         // Re-check current Registry standing and eligibility after any async
         // counter round-trip so a SIGHUP Registry reload cannot be bypassed.
         let Some((approver, credential)) =
-            registry.approver_by_credential_id(&prepared.credential_id)
+            registry.approver_by_credential_id(&prepared.credential.credential_id)
         else {
             return Err(DeskError::Assertion(AssertionError::UnknownCredential));
         };
-        if approver.person != *prepared.verified.person()
-            || credential.enrolled_at > prepared.issued
-        {
+        if approver.person != *prepared.verified.person() || credential != &prepared.credential {
             return Err(DeskError::Ticket(ApprovalError::ChallengeInvalid));
         }
         if !held
@@ -875,10 +933,22 @@ impl LocalDesk {
             )));
         }
 
-        let entry = sign_counts.entry(prepared.credential_id).or_insert(0);
-        *entry = (*entry).max(prepared.verified.sign_count());
+        // Concurrent requests can verify against the same prior count and
+        // finish out of order, including when the desk has no shared store.
+        let entry = sign_counts
+            .entry(prepared.credential.credential_id)
+            .or_insert(0);
+        let next = prepared.verified.sign_count();
+        if *entry != 0 && next <= *entry {
+            return Err(refuse(
+                held,
+                self.limits.max_refused_assertions,
+                AssertionError::ClonedAuthenticator,
+            ));
+        }
+        *entry = next;
 
-        match prepared.verified {
+        let outcome = match prepared.verified {
             Signed::Approval(verified) => {
                 let key = EntryCodeKey::derive(
                     &self.code_master,
@@ -903,32 +973,58 @@ impl LocalDesk {
                     }
                     TicketProgress::AllRulesApproved => (OutcomeKind::Approved, 0),
                 };
-                Ok(AssertionOutcome {
+                AssertionOutcome {
                     outcome,
                     unsatisfied_rules,
                     fast_decision: held.ticket.fast_decision_flagged(),
                     spc_used: prepared.spc_used,
-                })
+                }
             }
             Signed::Denial(verified) => {
                 held.ticket
                     .deny_signed(&verified, registry, &held.exclusions, now)
                     .map_err(DeskError::Ticket)?;
-                Ok(AssertionOutcome {
+                AssertionOutcome {
                     outcome: OutcomeKind::Denied,
                     unsatisfied_rules: held.ticket.holds().len(),
                     fast_decision: held.ticket.fast_decision_flagged(),
                     spc_used: prepared.spc_used,
-                })
+                }
             }
+        };
+        if outcome.outcome == OutcomeKind::Approved
+            && let Some(handoff) = self.handoff.get()
+        {
+            // Move the exact ticket while still holding the decision lock.
+            // Keep its ID reserved until the callback returns, but release
+            // the lock before entering the Token Service.
+            let approved = tickets.remove(ticket).ok_or(DeskError::Unavailable)?;
+            let expires = approved.ticket.subject().expires_at;
+            let status = Self::ticket_status(&approved, now);
+            inner.reserved.insert(ticket.clone());
+            let mut reservation = Reservation {
+                desk: self,
+                id: ticket.clone(),
+                active: true,
+            };
+            drop(inner);
+            let result = handoff.accept(approved.ticket);
+            let mut inner = self.lock();
+            inner.reserved.remove(ticket);
+            reservation.active = false;
+            inner
+                .handed_off
+                .insert(ticket.clone(), (expires, result.is_ok().then_some(status)));
+            result.map_err(|_| DeskError::Unavailable)?;
         }
+        Ok(outcome)
     }
 }
 
 struct PreparedSubmission {
     rule: RuleId,
     issued: UnixMillis,
-    credential_id: CredentialId,
+    credential: Credential,
     verified: Signed,
     spc_used: bool,
     entry_code: Option<String>,
@@ -963,14 +1059,14 @@ impl TicketDesk for LocalDesk {
                 match counters
                     .advance(
                         self.rp.rp_id(),
-                        &prepared.credential_id,
+                        &prepared.credential.credential_id,
                         prepared.verified.sign_count(),
                     )
                     .await
                 {
                     Ok(()) => {}
                     Err(CounterError::Rollback) => {
-                        return Err(self.record_counter_rollback(&ticket));
+                        return Err(self.record_counter_rollback(&ticket, &prepared));
                     }
                     Err(CounterError::Unavailable) => {
                         return Err(DeskError::Unavailable);

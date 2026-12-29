@@ -678,6 +678,7 @@ class CompositeChartTests(unittest.TestCase):
             "configMaps": {role: f"{role}-config-v2" for role in roles - {"gateway"}},
             "backendCredentialSecret": "backend-credential-v2", "backendSeedConfigMap": "backend-seed-v2",
             "tokenKeyStoreSecret": "token-keys-v2", "envoyClientSecret": "envoy-client-v2", "inputRevision": "2",
+            "tokend.approvalDesk.codeMasterSecret": "approval-code-master-v2",
             "approvalVerifier.identitySecret": "verifier-identity-v2", "approvalVerifier.originSecret": "origin-v2",
             "reconciler.identitySecret": "reconciler-identity-v2", "reconciler.configMap": "reconciler-config-v2",
             "reconciler.checkpointKeySecret": "checkpoint-key-v2",
@@ -999,6 +1000,17 @@ class CompositeChartTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 render(bad, success=False)
 
+    def test_tokend_requires_the_desk_to_be_disabled_by_default(self) -> None:
+        pod = next(workload["spec"]["template"]["spec"] for workload in self.statefulsets
+                   if workload["metadata"]["name"] == "r1a-tokend")
+        token = pod["containers"][0]
+        self.assertEqual(token["args"], ["serve", "--config", "/run/tatarus/config/tokend.json",
+                                          "--expected-token-port", "8443"])
+        self.assertEqual(token["ports"], [{"name": "tls", "containerPort": 8443, "protocol": "TCP"}])
+        self.assertEqual(token["readinessProbe"]["tcpSocket"]["port"], "tls")
+        self.assertNotIn("startupProbe", token)
+        self.assertNotIn("approval-code-master", json.dumps(pod))
+
     def test_tokend_hosted_approval_desk_and_verifier_opt_in_boundaries(self) -> None:
         digest = "ghcr.io/aisecnomad/tatarus-approval-verifier@sha256:" + "b" * 64
         base = {
@@ -1058,6 +1070,11 @@ class CompositeChartTests(unittest.TestCase):
             stage_init["volumeMounts"],
         )
         tokend_container = tokend_pod["containers"][0]
+        self.assertEqual(tokend_container["args"][-4:], ["--expected-token-port", "8443",
+                                                          "--expected-desk-port", "8444"])
+        self.assertEqual(tokend_container["startupProbe"]["tcpSocket"]["port"], "desk")
+        self.assertEqual(tokend_container["readinessProbe"]["tcpSocket"]["port"], "tls")
+        self.assertNotIn("approval-code-master-source", json.dumps(tokend_container))
         self.assertEqual(
             {(p["name"], p["containerPort"]) for p in tokend_container["ports"]},
             {("tls", 8443), ("desk", 8444)},
@@ -1088,7 +1105,7 @@ class CompositeChartTests(unittest.TestCase):
         self.assertTrue(permits(policies, intake_caller, self.pod("tokend"), 8444))
         self.assertFalse(permits(policies, intake_caller, self.pod("tokend"), 8443))
         self.assertTrue(permits(policies, self.pod("processor"), self.pod("tokend"), 8443))
-        self.assertTrue(permits(policies, self.pod("processor"), self.pod("tokend"), 8444))
+        self.assertFalse(permits(policies, self.pod("processor"), self.pod("tokend"), 8444))
         self.assertTrue(permits(policies, self.pod("tokend"), notifier, 8443))
         for denied_src in ("gateway", "connector", "revocation", "wal"):
             self.assertFalse(
@@ -1101,6 +1118,12 @@ class CompositeChartTests(unittest.TestCase):
             )
         self.assertFalse(permits(policies, self.pod("approval-verifier"), notifier, 8443))
         self.assertFalse(permits(policies, self.pod("processor"), notifier, 8443))
+        self.assertFalse(permits(policies, self.pod("tokend"), notifier, 9443))
+
+        explicit = deep_merge(base, {"tokend": {"approvalDesk": {"allowProcessorIntake": True}}})
+        opt_in = by_kind(render(explicit), "NetworkPolicy")
+        self.assertTrue(permits(opt_in, self.pod("processor"), self.pod("tokend"), 8444))
+        self.assertFalse(permits(opt_in, self.pod("approval-verifier"), self.pod("tokend"), 8443))
 
         for policy in policies:
             self.assertEqual(set(policy["spec"]["policyTypes"]), {"Ingress", "Egress"})
@@ -1143,6 +1166,8 @@ class CompositeChartTests(unittest.TestCase):
             if v["name"] == "approval-code-master-source"
         )
         self.assertEqual(ext_vol["secret"]["secretName"], "custom-approval-code-master")
+        ext_args = ext_tokend["spec"]["template"]["spec"]["containers"][0]["args"]
+        self.assertEqual(ext_args[-2:], ["--expected-desk-port", "9444"])
         ceremony_caller = ("ceremony-ns", {"kubernetes.io/metadata.name": "ceremony-ns"}, {"app": "external-verifier"})
         self.assertTrue(permits(ext_policies, self.pod("processor"), self.pod("tokend"), 8443))
         self.assertFalse(permits(ext_policies, self.pod("processor"), self.pod("tokend"), 9444))
@@ -1150,6 +1175,27 @@ class CompositeChartTests(unittest.TestCase):
         self.assertFalse(permits(ext_policies, intake_caller, self.pod("tokend"), 8443))
         self.assertTrue(permits(ext_policies, ceremony_caller, self.pod("tokend"), 9444))
         self.assertFalse(permits(ext_policies, ceremony_caller, self.pod("tokend"), 8443))
+
+        # Pod labels can overlap within a namespace, even with different selectors.
+        entry = {"namespaceLabels": {"kubernetes.io/metadata.name": "token-entry"},
+                 "podLabels": {"role": "edge"}}
+        restricted = by_kind(render(deep_merge(ext_ceremony_cfg, {"tokenEntry": entry})), "NetworkPolicy")
+        edge = ("token-entry", entry["namespaceLabels"], {"role": "edge", "app": "external-verifier"})
+        self.assertTrue(permits(restricted, edge, self.pod("tokend"), 8443))
+        self.assertFalse(permits(restricted, edge, self.pod("tokend"), 9444))
+        for namespace in ("intake-ns", "ceremony-ns"):
+            with self.subTest(namespace=namespace):
+                render(deep_merge(ext_ceremony_cfg, {
+                    "tokenEntry": {**entry, "namespaceLabels": {"kubernetes.io/metadata.name": namespace}},
+                }), success=False)
+        for role in ("intakeCallers", "ceremonyCallers", "notifier"):
+            for labels in ({"tier": "trusted"}, {"kubernetes.io/metadata.name": "tatarus-system"}):
+                with self.subTest(role=role, labels=labels):
+                    changed = copy.deepcopy(ext_ceremony_cfg)
+                    controls = (changed["externalDependencies"] if role == "notifier"
+                                else changed["tokend"]["approvalDesk"])
+                    controls[role]["namespaceLabels"] = labels
+                    render(changed, success=False)
 
         # Adversarial misconfigurations must fail closed.
         missing_notifier = copy.deepcopy(base)
@@ -1167,6 +1213,9 @@ class CompositeChartTests(unittest.TestCase):
         bad_desk = [
             deep_merge(base, {"tokend": {"approvalDesk": {"port": 8443}}}),
             deep_merge(base, {"tokend": {"approvalDesk": {"codeMasterSecret": "r1a-tokend-keystore"}}}),
+            deep_merge(base, {"approvalVerifier": {"identitySecret": "r1a-tokend-approval-code-master"}}),
+            deep_merge(base, {"approvalVerifier": {"originSecret": "r1a-tokend-approval-code-master"}}),
+            deep_merge(base, {"externalDependencies": {"notifier": {"port": None}}}),
             missing_notifier,
             missing_intake,
             {

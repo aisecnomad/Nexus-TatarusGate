@@ -11,8 +11,10 @@
 //!    atomic in-process handoff to `TokenEndpoint::hold_approval_ticket` (zero
 //!    wire export of approved tickets), `signCount` rollback refusal, and
 //!    coordinated graceful shutdown of both listeners.
-//! 3. Full deployed write-ceremony redemption against a `KeyCustody::Hardware`
-//!    Receipt WAL node signer and live mTLS `WalStore`: intake → `WebhookNotifier`
+//! 3. In-process redemption against a live mTLS `WalStore`. A test-only
+//!    software signer reports `KeyCustody::Hardware` to exercise the custody
+//!    decision. This test provides no evidence of HSM operation or deployed
+//!    hardware custody. It exercises intake → `WebhookNotifier`
 //!    → `RemoteDesk` WebAuthn ceremony → atomic in-process ticket handoff →
 //!    WAL `DispatchIntent` via `IntentPump` → forwarding gateway `POST /v1/token/exchange`
 //!    with `ForwardedProof` → `200 OK` approval-bound JWT carrying `approval == H`
@@ -122,6 +124,7 @@ fn name(text: &str) -> BackendName {
     BackendName::parse(text).unwrap()
 }
 
+/// Integration-test stand-in for the custody decision. All keys remain software backed.
 struct HardwareManager<'a>(&'a SoftwareKeyStore);
 
 impl KeyManager for HardwareManager<'_> {
@@ -396,7 +399,7 @@ impl Fixture {
         };
         fs::create_dir(fixture.path("state")).unwrap();
         fixture.write("trust-roots.json", &fixture.roots_bytes);
-        fixture.write_catalog(1);
+        fixture.write_catalog(&fixture.catalog_doc(1));
         fixture.write("node.key", &fixture.node_key.to_pkcs8().unwrap());
         fixture.write(
             "node-chain.json",
@@ -476,16 +479,9 @@ impl Fixture {
         }
     }
 
-    fn write_catalog(&self, version: u64) {
+    fn write_catalog(&self, doc: &MinimalEntryCatalogDoc) {
         let signers: [&dyn tatarus_crypto::Signer; 2] = [&self.reviewers[0], &self.reviewers[1]];
-        let bytes = sign_minimal_entry_catalog(
-            &self.catalog_doc(version),
-            &self.roots,
-            &signers,
-            2,
-            self.now,
-        )
-        .unwrap();
+        let bytes = sign_minimal_entry_catalog(doc, &self.roots, &signers, 2, self.now).unwrap();
         self.write("entry-catalog.json", &bytes);
     }
 
@@ -1014,6 +1010,70 @@ async fn start_live_revocation(
     (addr, entry_pub, freshness_pub, updates_tx, stop_tx)
 }
 
+#[test]
+fn cli_pins_both_listener_roles_before_startup() {
+    let fixture = Fixture::new(KeyCustody::Evaluation, SystemClock.now());
+    fixture.write("entry.pub", &[7; 32]);
+    fixture.write("freshness.pub", &[8; 32]);
+    let mut config = fixture.config_json(
+        7000,
+        7100,
+        7200,
+        &fixture.path("entry.pub"),
+        &fixture.path("freshness.pub"),
+    );
+    config["bind"] = json!("0.0.0.0:8443");
+    config["approval_desk"]["bind"] = json!("0.0.0.0:8444");
+    let run = |command: &str, args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_tatarus-tokend"))
+            .arg(command)
+            .arg("--config")
+            .arg(fixture.path("tokend.json"))
+            .args(args)
+            .env("TOKIO_WORKER_THREADS", "1")
+            .output()
+            .unwrap()
+    };
+    let enabled = [
+        "--expected-token-port",
+        "8443",
+        "--expected-desk-port",
+        "8444",
+    ];
+    let disabled = ["--expected-token-port", "8443"];
+    fixture.load_config(&config).unwrap();
+    assert!(run("check-config", &enabled).status.success());
+    assert!(!run("check-config", &disabled).status.success());
+    assert!(
+        !run("check-config", &["--expected-desk-port", "8444"])
+            .status
+            .success()
+    );
+    assert!(
+        !run("check-config", &["--expected-token-port", "0"])
+            .status
+            .success()
+    );
+    config["approval_desk"]["bind"] = json!("0.0.0.0:9444");
+    fixture.load_config(&config).unwrap();
+    assert!(!run("check-config", &enabled).status.success());
+    config["bind"] = json!("0.0.0.0:8444");
+    config["approval_desk"]["bind"] = json!("0.0.0.0:8443");
+    // If the expected ports are ignored, fail opening the key store before serving.
+    config["key_store"] = json!(fixture.path("missing"));
+    fixture.load_config(&config).unwrap();
+    let swapped = run("serve", &enabled);
+    assert!(!swapped.status.success());
+    assert!(String::from_utf8_lossy(&swapped.stderr).contains("--expected-token-port"));
+    config["key_store"] = json!(fixture.path("km"));
+    config["bind"] = json!("0.0.0.0:8443");
+    config["approval_desk"] = Value::Null;
+    fixture.load_config(&config).unwrap();
+    assert!(!run("check-config", &enabled).status.success());
+    assert!(run("check-config", &disabled).status.success());
+    assert!(fixture.state_files().is_empty());
+}
+
 #[tokio::test]
 async fn hosted_approval_desk_config_validation_and_preflight_refusals() {
     let fixture = Fixture::new(KeyCustody::Evaluation, SystemClock.now());
@@ -1031,6 +1091,8 @@ async fn hosted_approval_desk_config_validation_and_preflight_refusals() {
     let mut same_bind = base.clone();
     same_bind["bind"] = json!("127.0.0.1:8443");
     same_bind["approval_desk"]["bind"] = json!("127.0.0.1:8443");
+    assert!(refused(fixture.load_config(&same_bind)).contains("must differ"));
+    same_bind["approval_desk"]["bind"] = json!("127.0.0.2:8443");
     assert!(refused(fixture.load_config(&same_bind)).contains("must differ"));
 
     let mut no_replay = base.clone();
@@ -1058,6 +1120,16 @@ async fn hosted_approval_desk_config_validation_and_preflight_refusals() {
         refused(fixture.load_config(&notifier_collision))
             .contains("notifier.identity must be distinct")
     );
+    for path in [
+        "//host/path",
+        "/path#fragment",
+        "/path?query",
+        "/path\u{7f}",
+    ] {
+        let mut invalid = base.clone();
+        invalid["approval_desk"]["notifier"]["path"] = json!(path);
+        assert!(refused(fixture.load_config(&invalid)).contains("notifier.path"));
+    }
 
     let mut pg_replay_mem_counter = base.clone();
     pg_replay_mem_counter["replay"] = json!({
@@ -1084,6 +1156,13 @@ async fn hosted_approval_desk_config_validation_and_preflight_refusals() {
     });
     assert!(
         refused(fixture.load_config(&pg_shared_writer))
+            .contains("must be distinct from replay.postgres.writer")
+    );
+    let mut aliased = pg_shared_writer.clone();
+    aliased["replay"]["postgres"]["database"] = json!("other_database");
+    aliased["replay"]["postgres"]["address"] = json!("127.0.0.2:5432");
+    assert!(
+        refused(fixture.load_config(&aliased))
             .contains("must be distinct from replay.postgres.writer")
     );
 
@@ -1119,6 +1198,12 @@ async fn hosted_approval_desk_config_validation_and_preflight_refusals() {
         refused(fixture.load_config(&bad_feed_grant).unwrap().check())
             .contains("dispatch_intent writer")
     );
+    let mut missing_gateway = fixture.catalog_doc(1);
+    missing_gateway.forwarding_gateways.clear();
+    fixture.write_catalog(&missing_gateway);
+    assert!(refused(fixture.load_config(&base).unwrap().check()).contains("forwarding gateway"));
+    assert!(refused(fixture.load_config(&base).unwrap().verify()).contains("forwarding gateway"));
+    fixture.write_catalog(&fixture.catalog_doc(1));
 
     let mut revoked_registry = base.clone();
     fixture.write_registry("registry-revoked.json", 1, true);
@@ -1128,18 +1213,19 @@ async fn hosted_approval_desk_config_validation_and_preflight_refusals() {
             .contains("no active approver")
     );
 
-    // World-readable code_master_secret is refused.
-    fs::set_permissions(
-        fixture.path("code-master.key"),
-        fs::Permissions::from_mode(0o644),
-    )
-    .unwrap();
+    for mode in [0o644, 0o700] {
+        fs::set_permissions(
+            fixture.path("code-master.key"),
+            fs::Permissions::from_mode(mode),
+        )
+        .unwrap();
+        assert!(fixture.load_config(&base).unwrap().check().is_err());
+    }
+    let hex = "5a".repeat(32);
+    fixture.write("code-master.key", format!(" {hex}").as_bytes());
     assert!(fixture.load_config(&base).unwrap().check().is_err());
-    fs::set_permissions(
-        fixture.path("code-master.key"),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
+    fixture.write("code-master.key", format!("{hex}\n").as_bytes());
+    fixture.load_config(&base).unwrap().check().unwrap();
 
     // 4. Mutual exclusion with start_approval_pilot leaves state_dir untouched.
     let mut pilot_clash = base.clone();
@@ -1164,10 +1250,46 @@ async fn hosted_approval_desk_config_validation_and_preflight_refusals() {
 
     // 5. verify() commits Registry v2; rolling back to v1 is refused by both check() and verify().
     fixture.write_registry("registry.json", 2, false);
-    drop(fixture.load_config(&base).unwrap().verify().unwrap());
+    let live = fixture.load_config(&base).unwrap().verify().unwrap();
+    fixture.load_config(&base).unwrap().check().unwrap();
     fixture.write_registry("registry.json", 1, false);
     assert!(fixture.load_config(&base).unwrap().check().is_err());
+    drop(live);
     assert!(fixture.load_config(&base).unwrap().verify().is_err());
+}
+
+#[tokio::test]
+async fn cancelling_hosted_desk_releases_the_version_guard() {
+    let fixture = Fixture::new(KeyCustody::Evaluation, SystemClock.now());
+    fixture.write("entry.pub", &[7; 32]);
+    fixture.write("freshness.pub", &[8; 32]);
+    let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = sink.local_addr().unwrap().port();
+    let config = fixture.config_json(
+        port,
+        port,
+        port,
+        &fixture.path("entry.pub"),
+        &fixture.path("freshness.pub"),
+    );
+    let running = fixture.load_config(&config).unwrap().start().await.unwrap();
+    let (started, ready) = oneshot::channel();
+    let task = tokio::spawn(running.run(async move {
+        started.send(()).unwrap();
+        std::future::pending::<()>().await;
+    }));
+    ready.await.unwrap();
+    let state = fixture.path("state/token-service-versions.json");
+    assert!(tatarus_trust::VersionGuard::open(&state).is_err());
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tatarus_trust::VersionGuard::open(&state).is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelled service retained its version lock");
 }
 
 #[tokio::test]
@@ -1506,7 +1628,7 @@ async fn hosted_desk_in_process_handoff_redeems_at_exchange_and_writes_durable_a
     let (notifier_addr, notices, notifier_stop) =
         start_webhook_notifier(&fixture, clock_dyn.clone()).await;
 
-    // Build TokenEndpoint + DeskApi wired atomically in-process with Hardware WAL custody.
+    // Exercise the in-process custody decision using only the software test double above.
     let km = SoftwareKeyStore::open(&fixture.path("km")).unwrap();
     let catalog = tatarus_token_service::SignedEntryCatalog::load_from_bytes(
         &fs::read(fixture.path("entry-catalog.json")).unwrap(),

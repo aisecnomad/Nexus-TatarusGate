@@ -41,6 +41,7 @@ class Identity(unittest.TestCase):
             "kubernetes_version": "v1.37.0", "chart_sha256": "9" * 64,
             "image_inventory_sha256": hashlib.sha256(images).hexdigest(),
             "values": {
+                "tokend": values()["tokend"],
                 "images": values()["images"], "trustRootsSha256": ROOTS,
                 "walAccess": {"version": 3, "sha256": ACCESS}, "securityAdaptersConfig": "",
                 "evaluationAdapters": True, "storage": {"size": "1Gi"},
@@ -69,10 +70,35 @@ class Identity(unittest.TestCase):
         }
         nodes = inventory(("west", "north", "south"))[0]
         self.assertEqual(manifest.describe(encoded(distribution()), renewed, nodes, "gateway", "gateway"), describe())
-        for part, name in (item.split(".") for item in manifest.RENEWED if "." in item):
-            with self.subTest(part=part, name=name):
-                self.assertEqual(describe(**{part: {"enabled": True, name: "one"}}),
-                                 describe(**{part: {"enabled": True, name: "two"}}))
+        for path in manifest.RENEWED:
+            with self.subTest(path=path):
+                self.assertEqual(describe(**at(path, "one")), describe(**at(path, "two")))
+        key = "tokend.approvalDesk.codeMasterSecret"
+        self.assertNotEqual(describe(**{key: "one"}), describe(**{key: "two"}))
+        self.assertNotEqual(describe(labels=at(key, "one")), describe(labels=at(key, "two")))
+
+    def test_token_and_approval_listeners_must_match_the_deployment(self):
+        images = encoded(distribution())
+        off = manifest.check(describe(), images)
+        on = manifest.check(describe(tokend={"approvalDesk": {"enabled": True, "port": 9000}}), images)
+        args = ["serve", "--expected-token-port", "8443"]
+        desk = ["--expected-desk-port", "9000"]
+
+        def refused(deployment, command):
+            image = {"command": ["/usr/local/bin/tatarus-tokend"], "args": command}
+            return cluster.check_command("tokend", "tokend", image, deployment, "production")
+
+        self.assertEqual(refused(off, args), [])
+        self.assertEqual(refused(on, args + desk), [])
+        for altered in (args + desk, args + ["--expected-desk-port=9000"], args[:-1] + ["9000"], ["serve"]):
+            self.assertTrue(refused(off, altered))
+        for altered in (args, args + desk + desk, args + desk + ["--expected-desk-port=9001"],
+                        args + desk[:-1] + ["9001"], args + desk + ["--expected-token-port=9000"]):
+            self.assertTrue(refused(on, altered))
+        for desk in ({}, {"enabled": "false", "port": 8444},
+                     *({"enabled": True, "port": port} for port in (8443, 1023, 65536, 1.5, "9000", True))):
+            with self.subTest(desk=desk), self.assertRaises(ValueError):
+                manifest.check(describe(tokend={"approvalDesk": desk}), images)
 
     def test_any_other_change_gives_another_manifest(self):
         seen = {describe()}

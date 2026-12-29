@@ -56,13 +56,10 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) fn shares_writer_with(
-        &self,
-        address: SocketAddr,
-        database: &str,
-        writer: &str,
-    ) -> bool {
-        self.address == address && self.database == database && self.writer == writer
+    pub(crate) fn shares_writer_with(&self, writer: &str) -> bool {
+        // PostgreSQL roles are cluster-wide. Other databases and alternate
+        // addresses may still reach the same cluster.
+        self.writer == writer
     }
 
     async fn connect(

@@ -133,27 +133,38 @@ For an isolated revocation exercise, set `revocationDrillTiming: true` alongside
 
 ## Optional parts that need services of your own
 
-The approval verifier, the task-grant counter and the scheduled reconciliation are off by default. Even with all three, this chart cannot approve or carry out a write: `tatarus-tokend` and the processor have no network address where the verifier could deliver a ticket. A rendered Service or a successful TCP connection shows no human approval.
+The approval verifier, hosted Desk, task-grant counter and scheduled reconciliation are off by default. A successful chart render or TCP probe does not establish approval or a successful write. The processor still needs a trusted intake client, and approval-bound minting requires hardware custody for the receipt WAL.
 
 Keep the verifier and the reconciliation off in a deployment that you [qualify](../../../docs/how-to/qualify-release-1a.md#the-cluster-record). The checker refuses every Pod in the release namespace that the image inventory of the build does not list, including the finished Pod of a job.
 
 ### Approval verifier
 
-`approvalVerifier.enabled: true` installs the browser front end. Run a separately reviewed mTLS ticket service for it, such as the verifier's `desk` subcommand, and use an image built from this revision.
+`approvalVerifier.enabled: true` installs the browser front end. Use a reviewed image from this revision. Choose either a separate mTLS Desk or the hosted Desk described below.
 
 - Set `approvalVerifier.origin` to the browser's HTTPS relying-party origin and provide its `tls.crt` and `tls.key` in `originSecret`.
 - Keep the workload certificate, key and CA in a separate `identitySecret`. Set `approvalVerifier.spiffeId` to exactly that identity and authorize it at the Desk for the ceremony role only. Take in tickets under another identity.
-- Set `approvalVerifier.deskService` to the Service name of the Desk and `deskSpiffeId` to its expected SPIFFE ID.
-- Under `externalDependencies.approvalDesk`, select the Desk's namespace by `kubernetes.io/metadata.name` and its Pods by `podLabels`. Its Service and its target use the same TCP `port`.
+- For a separate Desk, set `approvalVerifier.deskService` to the Service name of the Desk and `deskSpiffeId` to its expected SPIFFE ID.
+- For that separate service, under `externalDependencies.approvalDesk`, select the Desk's namespace by `kubernetes.io/metadata.name` and its Pods by `podLabels`. Its Service and its target use the same TCP `port`.
 - Set both `approvalVerifier.ingress` selectors for the browser proxy.
 
 To rotate one of its Secrets, put the new material in a new Secret and name it in `identitySecret` or `originSecret`, which restarts only the verifier. The readiness probe checks the listener only.
+
+### Hosted approval Desk
+
+Set `tokend.approvalDesk.enabled` to true and configure the [Token Service](../../../docs/how-to/run-the-token-service.md#hosted-approval-desk-opt-in) with the same listener ports. The chart pins token traffic to 8443 and the Desk to `tokend.approvalDesk.port` (default 8444). Use a separate port from 1024 through 65535. The startup probe checks only the TCP listener.
+
+- Provision a distinct Secret named by `tokend.approvalDesk.codeMasterSecret` (default `<release>-tokend-approval-code-master`). The chart stages its `code-master.key` at `/run/tatarus/approval/code-master.key`. Supply 32 random bytes or 64 hex characters.
+- Set the namespace and Pod selectors and port in `externalDependencies.notifier`. Pin the independent notifier identity in the service configuration.
+- For a shared counter, configure `externalDependencies.postgres` with both selectors and the PostgreSQL port. Keep processor access off unless its grant writer also needs this database.
+- Configure `tokend.approvalDesk.intakeCallers` with both `namespaceLabels` and `podLabels`. The separate `allowProcessorIntake` switch grants network access only. Leave it off unless the processor needs that access.
+- For the chart's browser verifier, set `approvalVerifier.useTokendDesk` to true and leave the separate Desk service, identity and external selectors empty. For an external verifier, set both selectors in `tokend.approvalDesk.ceremonyCallers`.
+- In production, select each external caller namespace by `kubernetes.io/metadata.name`. Keep intake, ceremony, token entry and the release in distinct namespaces. Match the caller identities to their mTLS roles. Keep each ticket on one Token Service instance through redemption.
 
 ### Task-grant counter
 
 `grantCounter.mode` chooses where the processor counts what a task grant has used up: `dir` in a private directory on its own volume, for a single writer, or `postgres` in a database that several processors share. The chart installs no signed annotation task and no annotation authority. The processor accepts only a task grant that fixes every argument to one value, so no call reaches the counter today and neither mode is evidence that a limit was enforced.
 
-For `postgres`, first apply [`replay.sql`](../../../crates/tatarus-exchange-proof/sql/replay.sql) and then [`grant_counter.sql`](../../../crates/tatarus-exchange-proof/sql/grant_counter.sql) as the migration owner ([token proof replay](../../../docs/how-to/token-proof-replay.md)). Give the processor its own role with nothing but schema usage and execute on `debit_grant`. No service calls the counter of [`authenticator_counter.sql`](../../../crates/tatarus-exchange-proof/sql/authenticator_counter.sql) yet. If you install it, give it another role. A failed or uncertain transaction refuses the operation. The next request may reconnect, without replaying the transaction.
+For `postgres`, first apply [`replay.sql`](../../../crates/tatarus-exchange-proof/sql/replay.sql) and then [`grant_counter.sql`](../../../crates/tatarus-exchange-proof/sql/grant_counter.sql) as the migration owner ([token proof replay](../../../docs/how-to/token-proof-replay.md)). Give the processor its own role with nothing but schema usage and execute on `debit_grant`. For WebAuthn, give the [authenticator counter](../../../docs/how-to/service-approval-ceremony.md) its own writer role distinct from both the replay and grant writers. A failed or uncertain transaction refuses the operation. The next request may reconnect, without replaying the transaction.
 
 ### Scheduled reconciliation
 

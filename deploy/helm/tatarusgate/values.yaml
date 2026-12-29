@@ -103,7 +103,8 @@ tokend:
     enabled: false
     port: 8444
     codeMasterSecret: ""
-    allowProcessorIntake: true
+    # External intake callers do not grant the processor Pod access to the Desk.
+    allowProcessorIntake: false
     intakeCallers:
       namespaceLabels: {}
       podLabels: {}

@@ -290,9 +290,23 @@ serializing approved tickets over the network (`APR-007`, `APR-009`, `APR-011`,
 }
 ```
 
-Startup and `check-config` enforce the following invariants fail-closed:
+Run preflight against the same listener ports as the deployment.
 
-- `approval_desk.bind` must differ from the token listener `bind` (for example
+```sh
+tatarus-tokend check-config --config /etc/tatarus/tokend.json \
+  --expected-token-port 8443 --expected-desk-port 8444
+```
+
+Pass the same flags to `serve`. With only `--expected-token-port 8443`, the
+service refuses a configured Desk. The chart pins both roles when enabled.
+Preflight reads the observed Registry version without advancing it. It does
+not exercise the notifier, database or live network policy.
+
+The following constraints apply at startup and during operation.
+
+- The signed catalog must authorize a forwarding gateway. Use a separate
+  notifier identity and a single absolute HTTP path without query or fragment.
+- `approval_desk.bind` must use a different port from the token listener (for example
   port `8444` vs `8443`) so NetworkPolicies isolate `approval-verifier` and
   external intake callers from `/v1/token/exchange`.
 - `replay` must be configured explicitly (`"single_replica_memory"` or
@@ -302,7 +316,7 @@ Startup and `check-config` enforce the following invariants fail-closed:
   disjoint, inside the pinned trust domain, and distinct from both
   `notifier.identity` and the Token Service's own SPIFFE ID.
 - `code_master_secret` must be owner-only (`0600` or `0400`) containing 32 raw
-  bytes or 64 hex characters; `registry` must verify under the pinned
+  bytes or 64 hex characters. The `registry` must verify under the pinned
   `trust_roots`, obey monotonic version checks in `state_dir`, and contain at
   least one active approver.
 - Whenever `replay.postgres` is configured, `authenticator_counter` must also
@@ -313,7 +327,10 @@ Startup and `check-config` enforce the following invariants fail-closed:
 - When all required rules on a ticket are approved, the desk hands the opaque
   `Ticket` directly in-process into `TokenEndpoint::hold_approval_ticket` for
   single-use redemption at `/v1/token/exchange`. Approved tickets are never
-  serialized over the wire.
+  serialized over the wire. Keep each ceremony and exchange on the same
+  instance. A restart loses held tickets even with a durable counter.
+  Follow the [counter migration guidance](service-approval-ceremony.md#standalone-verifier-service-and-token-servicehosted-desk)
+  before upgrading an existing pilot.
 - **Receipt WAL hardware-custody boundary:** `tatarus-tokend` still loads
   `receipt_wal.node_key` from a file (`KeyCustody::Evaluation`), and high-impact
   WAL records (`ApprovalUse` and approval-bound `Mint`) continue to refuse
@@ -321,7 +338,8 @@ Startup and `check-config` enforce the following invariants fail-closed:
   node signing is provisioned ([TD4](../kernel/known-limits.md#tatarus-tokend),
   [ADR 0035](../adr/0035-pre-release-1a-test-environment-qualification.md)).
 
-Run the loopback mTLS hosted-desk and approval-bound exchange tests with:
+The positive exchange test uses a software stand-in for hardware custody.
+Run the loopback mTLS and exchange tests locally.
 
 ```sh
 cargo test --locked -p tatarus-tokend --test deployed_write_ceremony

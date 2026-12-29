@@ -23,11 +23,11 @@ use http::header::CONTENT_TYPE;
 use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use tatarus_approval::{AssertionError, RelyingParty, Ticket};
-use tatarus_approval_verifier::wire::{AssertionSubmission, Decision};
+use tatarus_approval_verifier::wire::{AssertionSubmission, Decision, TicketIntake};
 use tatarus_approval_verifier::{
     ApprovalHandoff, AuthenticatorCounterStore, BoxFuture, CounterError, DeskApi, DeskError,
-    DeskLimits, HandoffRefused, LocalDesk, Notice, Notifier, NotifyError, OutcomeKind, RemoteDesk,
-    StateWire, TicketDesk, TicketStatus,
+    DeskLimits, HandoffRefused, IntakeError, LocalDesk, Notice, Notifier, NotifyError, OutcomeKind,
+    RemoteDesk, StateWire, TicketDesk, TicketStatus,
 };
 use tatarus_core::{ManualClock, RuleId, TicketId, TrustDomain};
 use tatarus_crypto::Secret;
@@ -74,6 +74,7 @@ impl AuthenticatorCounterStore for SharedCounterFixture {
 struct BarrierCounter {
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+    first_result: Result<(), CounterError>,
 }
 
 impl AuthenticatorCounterStore for BarrierCounter {
@@ -81,12 +82,15 @@ impl AuthenticatorCounterStore for BarrierCounter {
         &'a self,
         _rp_id: &'a str,
         _credential_id: &'a CredentialId,
-        _next_count: u32,
+        next_count: u32,
     ) -> BoxFuture<'a, Result<(), CounterError>> {
         Box::pin(async move {
+            if next_count != 1 {
+                return Ok(());
+            }
             self.entered.notify_one();
             self.release.notified().await;
-            Ok(())
+            self.first_result
         })
     }
 }
@@ -414,6 +418,7 @@ async fn registry_revocation_during_counter_roundtrip_blocks_approval() {
     let barrier = Arc::new(BarrierCounter {
         entered: Arc::clone(&entered),
         release: Arc::clone(&release),
+        first_result: Ok(()),
     });
     let desk = Arc::new(new_desk(&world, &clock, DeskLimits::default(), barrier));
     let (receipt, _) = desk
@@ -470,6 +475,159 @@ async fn registry_revocation_during_counter_roundtrip_blocks_approval() {
         "revoked approver must not be admitted after counter await"
     );
     assert_eq!(desk.status(&tid).unwrap().state, StateWire::Pending);
+}
+
+fn single_approval(world: &TestWorld, id: &str) -> TicketIntake {
+    world.intake(
+        id,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    )
+}
+
+#[tokio::test]
+async fn a_late_counter_response_cannot_approve_after_a_higher_count_or_void_a_replacement() {
+    let world = TestWorld::new();
+    let tid = TicketId::parse(TICKET_ID).unwrap();
+    for first_result in [Ok(()), Err(CounterError::Rollback)] {
+        let clock = Arc::new(ManualClock::new(T0));
+        let counter = Arc::new(BarrierCounter {
+            entered: Arc::default(),
+            release: Arc::default(),
+            first_result,
+        });
+        let desk = new_desk(
+            &world,
+            &clock,
+            DeskLimits {
+                max_refused_assertions: 1,
+                ..DeskLimits::default()
+            },
+            counter.clone(),
+        );
+        let (first, _) = desk.intake(single_approval(&world, TICKET_ID)).unwrap();
+        let slow = submit_once(
+            &desk,
+            &clock,
+            &world,
+            &tid,
+            "person:alice",
+            Some(&first.notice.code),
+            1,
+        );
+        tokio::pin!(slow);
+        tokio::select! {
+            () = counter.entered.notified() => {},
+            result = &mut slow => panic!("counter request already finished: {result:?}"),
+        }
+        if first_result.is_ok() {
+            let other = "apr-0195f1e4-c000-7000-8000-000000000002";
+            let (second, _) = desk.intake(single_approval(&world, other)).unwrap();
+            let result = submit_once(
+                &desk,
+                &clock,
+                &world,
+                &TicketId::parse(other).unwrap(),
+                "person:alice",
+                Some(&second.notice.code),
+                2,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.outcome, OutcomeKind::Approved);
+        } else {
+            assert!(desk.take(&tid).is_some());
+            desk.intake(single_approval(&world, TICKET_ID)).unwrap();
+        }
+        counter.release.notify_one();
+        if first_result.is_ok() {
+            assert!(matches!(slow.await, Err(DeskError::Exhausted)));
+            assert_eq!(desk.status(&tid).unwrap().state, StateWire::Void);
+        } else {
+            assert!(matches!(
+                slow.await,
+                Err(DeskError::Assertion(AssertionError::ClonedAuthenticator))
+            ));
+            assert_eq!(desk.status(&tid).unwrap().state, StateWire::Pending);
+        }
+    }
+}
+
+struct InspectHandoff {
+    desk: std::sync::Weak<LocalDesk>,
+    intake: TicketIntake,
+}
+
+impl ApprovalHandoff for InspectHandoff {
+    fn accept(&self, ticket: Ticket) -> Result<(), HandoffRefused> {
+        let desk = self.desk.upgrade().unwrap();
+        // The desk must be unlocked, the ticket inaccessible and its ID
+        // reserved throughout the callback. No approval is visible yet.
+        assert!(desk.status(ticket.ticket_id()).is_none());
+        assert!(desk.take(ticket.ticket_id()).is_none());
+        assert!(matches!(
+            desk.intake(self.intake.clone()),
+            Err(IntakeError::Duplicate)
+        ));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn handoff_reserves_the_id_until_expiry_even_under_capacity_pressure() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = Arc::new(new_desk(
+        &world,
+        &clock,
+        DeskLimits {
+            max_tickets: 1,
+            ..DeskLimits::default()
+        },
+        Arc::new(SharedCounterFixture::default()),
+    ));
+    let api = DeskApi::new(
+        desk.clone(),
+        Arc::new(OkNotifier),
+        BTreeSet::new(),
+        BTreeSet::new(),
+    );
+    let intake = single_approval(&world, TICKET_ID);
+    let tid = TicketId::parse(TICKET_ID).unwrap();
+    assert!(api.attach_handoff(Arc::new(InspectHandoff {
+        desk: Arc::downgrade(&desk),
+        intake: intake.clone(),
+    })));
+    let (receipt, _) = desk.intake(intake.clone()).unwrap();
+    submit_once(
+        &desk,
+        &clock,
+        &world,
+        &tid,
+        "person:alice",
+        Some(&receipt.notice.code),
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(desk.held(), 0);
+    assert!(matches!(
+        desk.intake(intake.clone()),
+        Err(IntakeError::Duplicate)
+    ));
+    let mut other = single_approval(&world, "apr-0195f1e4-c000-7000-8000-000000000002");
+    assert!(matches!(desk.intake(other.clone()), Err(IntakeError::Full)));
+    assert_eq!(desk.status(&tid).unwrap().state, StateWire::Approved);
+    clock.set(intake.subject.expires_at);
+    assert!(desk.status(&tid).is_none());
+    other.created_at = intake.subject.expires_at;
+    other.subject.expires_at = other.created_at.plus(tatarus_approval::SINGLE_APPROVER_TTL);
+    desk.intake(other).unwrap();
 }
 
 async fn start_api_server(
@@ -711,6 +869,11 @@ async fn desk_api_handoff_moves_approved_ticket_and_fails_closed_on_refusal() {
     assert!(matches!(
         err,
         Err(DeskError::Remote { status: 503, .. }) | Err(DeskError::Unavailable)
+    ));
+    assert!(desk_fail.status(&tid2_parsed).is_none());
+    assert!(matches!(
+        desk_fail.intake(single_approval(&world, tid2)),
+        Err(IntakeError::Duplicate)
     ));
     stop2.send(()).unwrap();
     task2.await.unwrap();

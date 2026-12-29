@@ -255,7 +255,10 @@ and point it at `tatarus-tokend`'s opt-in `approval_desk` listener (`APR-007`,
    `--desk-spiffe-id` set to the Token Service SPIFFE ID. In the composite
    Helm chart (`deploy/helm/tatarusgate`), enable `tokend.approvalDesk.enabled: true`,
    `approvalVerifier.enabled: true`, `approvalVerifier.useTokendDesk: true`,
-   and `externalDependencies.notifier`. NetworkPolicies then permit the
+   and configure `externalDependencies.notifier` and
+   `tokend.approvalDesk.intakeCallers` as described in the
+   [chart guide](../../deploy/helm/tatarusgate/README.md#hosted-approval-desk).
+   NetworkPolicies then permit the
    verifier pod to reach only the desk port and never the token port (`8443`).
 3. Enforce shared monotonic WebAuthn `signCount` checks across restarts and
    replicas (`APR-023`) by installing
@@ -265,6 +268,7 @@ and point it at `tatarus-tokend`'s opt-in `approval_desk` listener (`APR-007`,
    to a dedicated PostgreSQL writer role distinct from `replay.postgres.writer`:
 
    ```sql
+   GRANT USAGE ON SCHEMA tatarus_proof TO authenticator_counter_writer;
    GRANT EXECUTE ON FUNCTION tatarus_proof.advance_authenticator_counter(
        text, bytea, bigint
    ) TO authenticator_counter_writer;
@@ -277,14 +281,21 @@ and point it at `tatarus-tokend`'s opt-in `approval_desk` listener (`APR-007`,
    must be owner-only (`0600` or `0400`) and contain `address`, `identity`,
    `database` and `writer`.
 
-Exercise the shared counter and Token Service–hosted desk paths locally with:
+   The database key uses the raw credential ID (16 through 1023 bytes) scoped
+   to its relying party. If a pilot stored base64url text as bytes, stop all
+   writers and reconcile the old keys against the enrolled credentials before
+   switching over. Preserve the highest committed count for each credential.
+   Keep the service closed on ambiguity. Mixing encodings would create
+   separate counters for the same credential.
+
+Run the shared counter and hosted Desk tests locally.
 
 ```sh
 cargo test --locked -p tatarus-approval-verifier --test shared_counter
 cargo test --locked -p tatarus-tokend --test deployed_write_ceremony
 ```
 
+The positive exchange test uses a software stand-in for hardware custody.
 Standing up external IdP session binding, an independent notification channel,
 PostgreSQL synchronous replication, and hardware-custody Receipt WAL node
 signing (`KeyCustody::Hardware`) remain deployment qualification prerequisites.
-

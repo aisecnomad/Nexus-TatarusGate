@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use tatarus_core::limits::deadline::POSTGRES;
 use tatarus_core::{Clock, SpiffeId};
+use tatarus_crypto::b64url_decode_strict;
 use tatarus_net::IdentitySource;
 use tatarus_postgres_replay::{AuthenticatorCounterError, PostgresReplay};
 use tatarus_registry::CredentialId;
@@ -218,6 +219,12 @@ fn map_error(error: AuthenticatorCounterError) -> CounterError {
     }
 }
 
+fn counter_key(credential_id: &CredentialId) -> Result<Vec<u8>, CounterError> {
+    // Match the bytea key used by WebAuthn clients. A 1023-byte credential
+    // becomes 1364 characters in the Registry's base64url transport form.
+    b64url_decode_strict(credential_id.as_str()).map_err(|_| CounterError::Unavailable)
+}
+
 impl AuthenticatorCounterStore for PostgresAuthenticatorCounter {
     fn advance<'a>(
         &'a self,
@@ -225,16 +232,15 @@ impl AuthenticatorCounterStore for PostgresAuthenticatorCounter {
         credential_id: &'a CredentialId,
         next_count: u32,
     ) -> BoxFuture<'a, Result<(), CounterError>> {
-        let rp_id = rp_id.to_owned();
-        let cred_bytes = credential_id.as_str().as_bytes().to_vec();
         Box::pin(async move {
+            let cred_bytes = counter_key(credential_id)?;
             let deadline = self.clock.now().plus(ADVANCE_EXPIRY_WINDOW);
             advance_once(
                 &self.slot,
                 Box::pin(self.config.open(&self.source)),
                 async |store| {
                     store
-                        .advance_authenticator_counter(&rp_id, &cred_bytes, next_count, deadline)
+                        .advance_authenticator_counter(rp_id, &cred_bytes, next_count, deadline)
                         .await
                         .map_err(map_error)
                 },
@@ -248,6 +254,15 @@ impl AuthenticatorCounterStore for PostgresAuthenticatorCounter {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn postgres_keys_use_the_raw_webauthn_credential_at_both_length_limits() {
+        for length in [16, 1023] {
+            let raw = vec![0xff; length];
+            let id = CredentialId::parse(&tatarus_crypto::b64url_encode(&raw)).unwrap();
+            assert_eq!(counter_key(&id).unwrap(), raw);
+        }
+    }
 
     #[tokio::test]
     async fn unavailable_advance_is_never_retried_and_next_request_reauthenticates() {

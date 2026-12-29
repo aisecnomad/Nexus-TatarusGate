@@ -39,6 +39,17 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
     steps:
+      - name: Validate the read window before building
+        if: inputs.read_diagnostics
+        env:
+          SAMPLE_MINUTES: ${{ inputs.sample_minutes }}
+          CLAIM_DIAGNOSTICS: ${{ inputs.claim_diagnostics }}
+        run: |
+          set -euo pipefail
+          if [[ "$CLAIM_DIAGNOSTICS" != false || ! "$SAMPLE_MINUTES" =~ ^([0-5]?[0-9]|60)$ ]]; then
+            echo "Choose read diagnostics alone and supply 0 to 60 minutes in one or two digits." >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -390,22 +401,23 @@ jobs:
           SAMPLE_MINUTES: ${{ inputs.sample_minutes }}
         run: |
           set -euo pipefail
-          if [[ ! "$SAMPLE_MINUTES" =~ ^[0-9]+$ ]] || (( 10#$SAMPLE_MINUTES > 60 )); then
-            echo "sample_minutes must be an integer between 0 and 60" >&2
-            exit 1
-          fi
           python3 -I -B deploy/rehearsal/commission/qualify_kind.py \
             "$RUNNER_TEMP/engineering-distribution" \
-            --output "$RUNNER_TEMP/qualification" --sample-minutes "$((10#$SAMPLE_MINUTES))"
+            --output "$RUNNER_TEMP/qualification" --sample-minutes "$SAMPLE_MINUTES"
+          [[ ! -L "$RUNNER_TEMP/qualification" ]]
+          for report in commissioned-read.json run-report.json; do
+            file="$RUNNER_TEMP/qualification/$report"
+            [[ -f "$file" && -s "$file" && ! -L "$file" ]]
+          done
       - name: Retain only public read diagnostics
-        if: ${{ !cancelled() && inputs.read_diagnostics }}
+        if: ${{ success() && inputs.read_diagnostics }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-environment-read-diagnostics-${{ github.sha }}
           path: |
             ${{ runner.temp }}/qualification/commissioned-read.json
             ${{ runner.temp }}/qualification/run-report.json
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
 
       - name: Exercise the test-environment claims with the scanned distribution

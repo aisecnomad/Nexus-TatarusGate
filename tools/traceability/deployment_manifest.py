@@ -39,9 +39,12 @@ FIELDS = {"schema", "release", "namespace", "kubernetes_version", "chart_sha256"
 RENEWED = frozenset({
     "identitySecrets", "configMaps", "backendCredentialSecret", "backendSeedConfigMap",
     "tokenKeyStoreSecret", "envoyClientSecret", "inputRevision",
+    "tokend.approvalDesk.codeMasterSecret",
     "approvalVerifier.identitySecret", "approvalVerifier.originSecret",
     "reconciler.identitySecret", "reconciler.configMap", "reconciler.checkpointKeySecret",
 })
+RENEWED_PATHS = frozenset(tuple(key.split(".")) for key in RENEWED)
+RENEWED_PREFIXES = frozenset(path[:i] for path in RENEWED_PATHS for i in range(1, len(path)))
 # Optional parts of the chart whose containers the image inventory does not list.
 KEPT_OFF = ("approvalVerifier", "reconciler")
 
@@ -72,15 +75,17 @@ def encode(record: dict) -> bytes:
             + "\n").encode("ascii")
 
 
-def lasting(values, parent=""):
-    """Drop what a renewal replaces, and nulls: Helm prints or omits a null for the same setting."""
+def lasting(values, parent=()):
+    """Drop renewed references and nulls, which Helm may print or omit."""
     if not isinstance(values, dict):
         return values
-    # Compare the whole path, because the last name alone can also be a Pod label. No renewed name
-    # has more than one dot, so no longer path is built: it would cost memory for every level.
-    return {name: lasting(value, f"{name}." if parent == "" else None)
-            for name, value in values.items()
-            if value is not None and (parent is None or parent + name not in RENEWED)}
+    # Track only prefixes of known paths. A dotted label is a single key.
+    result = {}
+    for name, value in values.items():
+        path = parent + (name,) if parent is not None else None
+        if value is not None and path not in RENEWED_PATHS:
+            result[name] = lasting(value, path if path in RENEWED_PREFIXES else None)
+    return result
 
 
 def read_images(inventory: bytes) -> tuple[str, str, dict, dict]:
@@ -146,6 +151,8 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
         roots, access = values["trustRootsSha256"], values["walAccess"]
         version, pin = access["version"], access["sha256"]
         adapters, evaluation = values["securityAdaptersConfig"], values["evaluationAdapters"]
+        desk = values["tokend"]["approvalDesk"]
+        enabled, port = desk["enabled"], desk["port"]
         timing = values.get("revocationDrillTiming", False)
         switched_on = [part for part in KEPT_OFF if values.get(part, {}).get("enabled")]
     except (KeyError, TypeError, AttributeError) as error:
@@ -161,6 +168,8 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             "the values must either arm the security adapters or state evaluation mode")
     require(isinstance(timing, bool) and (not timing or evaluation),
             "revocation drill timing requires an isolated evaluation deployment")
+    require(isinstance(enabled, bool) and type(port) is int and 1024 <= port <= 65535 and port != 8443,
+            "the approval Desk needs a boolean switch and a valid port distinct from the token port")
     # What tg.roleArgs in the chart makes of these values.
     trusted = ["--trust-roots-sha256", roots]
     options = {
@@ -169,7 +178,10 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             ["--security-adapters", "/run/tatarus/config/" + adapters] if adapters else ["--evaluation-adapters"],
         ],
         "connector": [trusted],
+        "tokend": [["--expected-token-port", "8443"]],
     }
+    if enabled:
+        options["tokend"].append(["--expected-desk-port", str(port)])
     return Deployment(
         sha256=hashlib.sha256(manifest).hexdigest(), commit=commit, release=record["release"],
         namespace=record["namespace"], kubernetes_version=record["kubernetes_version"],

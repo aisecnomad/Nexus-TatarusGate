@@ -16,6 +16,7 @@
     reason = "the CLI emits command results on stdout and start-up failures on stderr"
 )]
 
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -35,18 +36,33 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     /// Serve the token endpoints until terminated.
-    Serve {
-        /// The configuration file.
-        #[arg(long)]
-        config: PathBuf,
-    },
+    Serve(ConfigArgs),
     /// Verify the files and open the key manager without updating version state.
     /// PKCS#11 login may contact a remote token.
-    CheckConfig {
-        /// The configuration file.
-        #[arg(long)]
-        config: PathBuf,
-    },
+    CheckConfig(ConfigArgs),
+}
+
+#[derive(clap::Args)]
+struct ConfigArgs {
+    /// The configuration file.
+    #[arg(long)]
+    config: PathBuf,
+    /// Require this token listener port and a disabled Desk unless --expected-desk-port is supplied.
+    #[arg(long)]
+    expected_token_port: Option<NonZeroU16>,
+    /// Require a hosted Approval Desk on this separate port.
+    #[arg(long, requires = "expected_token_port")]
+    expected_desk_port: Option<NonZeroU16>,
+}
+
+impl ConfigArgs {
+    fn load(self) -> Result<Config> {
+        let config = Config::load(&self.config)?;
+        if let Some(port) = self.expected_token_port {
+            config.check_listener_ports(port, self.expected_desk_port)?;
+        }
+        Ok(config)
+    }
 }
 
 async fn terminated() {
@@ -67,8 +83,8 @@ async fn terminated() {
 
 async fn run(args: Args) -> Result<()> {
     match args.command {
-        Command::CheckConfig { config } => {
-            let checked = Config::load(&config)?.check()?;
+        Command::CheckConfig(args) => {
+            let checked = args.load()?.check()?;
             println!(
                 "ok: entry catalog version {}, receipt WAL node {}",
                 checked.catalog_version(),
@@ -76,9 +92,9 @@ async fn run(args: Args) -> Result<()> {
             );
             Ok(())
         }
-        Command::Serve { config } => {
+        Command::Serve(args) => {
             StderrLog::install().context("install the logger")?;
-            let running = Config::load(&config)?.start().await?;
+            let running = args.load()?.start().await?;
             let addr = running
                 .local_addr()
                 .map_or_else(|_| "unknown".to_owned(), |addr| addr.to_string());

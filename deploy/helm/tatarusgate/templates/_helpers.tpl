@@ -80,9 +80,8 @@ relabelled, so it is the only namespace label that names one namespace. */ -}}
 {{- if has $tdSecret $allSecrets }}{{ fail "tokend.approvalDesk.codeMasterSecret must be distinct from all other Secrets" }}{{ end -}}
 {{- $allSecrets = append $allSecrets $tdSecret -}}
 {{- $notifier := (.Values.externalDependencies | default dict).notifier | default dict -}}
-{{- if or (empty ($notifier.namespaceLabels | default dict)) (empty ($notifier.podLabels | default dict)) }}{{ fail "tokend.approvalDesk requires externalDependencies.notifier namespaceLabels and podLabels" }}{{ end -}}
-{{- $allowProcIntake := true -}}
-{{- if hasKey $td "allowProcessorIntake" }}{{- $allowProcIntake = $td.allowProcessorIntake -}}{{- end -}}
+{{- if or (empty $notifier.namespaceLabels) (empty $notifier.podLabels) (empty $notifier.port) }}{{ fail "tokend.approvalDesk requires externalDependencies.notifier namespaceLabels, podLabels and port" }}{{ end -}}
+{{- $allowProcIntake := $td.allowProcessorIntake | default false -}}
 {{- $tdIntake := $td.intakeCallers | default dict -}}
 {{- $tdIntakeNs := $tdIntake.namespaceLabels | default dict -}}
 {{- $tdIntakePods := $tdIntake.podLabels | default dict -}}
@@ -93,17 +92,19 @@ relabelled, so it is the only namespace label that names one namespace. */ -}}
 {{- $tdCeremonyPods := $tdCeremony.podLabels | default dict -}}
 {{- if ne (empty $tdCeremonyNs) (empty $tdCeremonyPods) }}{{ fail "set both tokend.approvalDesk.ceremonyCallers.namespaceLabels and podLabels" }}{{ end -}}
 {{- if and (not (and ($av.enabled | default false) ($av.useTokendDesk | default false))) (empty $tdCeremonyNs) }}{{ fail "tokend.approvalDesk requires approvalVerifier.useTokendDesk=true (with approvalVerifier.enabled=true) or non-empty ceremonyCallers" }}{{ end -}}
-{{- if and (not .Values.evaluationAdapters) (not (empty $tdIntakeNs)) -}}
-{{- $tdInNs := get $tdIntakeNs "kubernetes.io/metadata.name" -}}
-{{- if or (not (kindIs "string" $tdInNs)) (empty $tdInNs) }}{{ fail "tokend.approvalDesk.intakeCallers.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" }}{{ end -}}
-{{- if eq $tdInNs .Release.Namespace }}{{ fail "tokend.approvalDesk.intakeCallers.namespaceLabels must not select the release namespace" }}{{ end -}}
+{{- if not .Values.evaluationAdapters -}}
+{{- /* Pod labels are mutable and NetworkPolicy rules are additive. A Desk
+caller namespace must not also be allowed to reach the token listener. */ -}}
+{{- $reserved := list .Release.Namespace (get .Values.tokenEntry.namespaceLabels "kubernetes.io/metadata.name") -}}
+{{- range $role, $labels := dict "intakeCallers" $tdIntakeNs "ceremonyCallers" $tdCeremonyNs -}}
+{{- if $labels -}}
+{{- $ns := get $labels "kubernetes.io/metadata.name" -}}
+{{- if or (not (kindIs "string" $ns)) (empty $ns) }}{{ fail (printf "tokend.approvalDesk.%s.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" $role) }}{{ end -}}
+{{- if has $ns $reserved }}{{ fail "tokend.approvalDesk intakeCallers, ceremonyCallers, tokenEntry and the release must have distinct namespaces" }}{{ end -}}
+{{- $reserved = append $reserved $ns -}}
 {{- end -}}
-{{- if and (not .Values.evaluationAdapters) (not (empty $tdCeremonyNs)) -}}
-{{- $tdCerNs := get $tdCeremonyNs "kubernetes.io/metadata.name" -}}
-{{- if or (not (kindIs "string" $tdCerNs)) (empty $tdCerNs) }}{{ fail "tokend.approvalDesk.ceremonyCallers.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" }}{{ end -}}
-{{- if eq $tdCerNs .Release.Namespace }}{{ fail "tokend.approvalDesk.ceremonyCallers.namespaceLabels must not select the release namespace" }}{{ end -}}
 {{- end -}}
-{{- if and (not .Values.evaluationAdapters) (not (empty $tdIntakeNs)) (not (empty $tdCeremonyNs)) (eq (get $tdIntakeNs "kubernetes.io/metadata.name") (get $tdCeremonyNs "kubernetes.io/metadata.name")) }}{{ fail "tokend.approvalDesk.intakeCallers and ceremonyCallers must select distinct namespaces" }}{{ end -}}
+{{- end -}}
 {{- end -}}
 {{- if $av.enabled -}}
 {{- $avImg := $av.image | default "" -}}
@@ -251,6 +252,13 @@ capabilities: {drop: ["ALL"]}
     "--backend-uid" "10013" -}}
 {{- if $v.refreshWorkingCertificates -}}
 {{- $args = concat $args (list "--token-service-address" (printf "%s-tokend:8443" $p)) -}}
+{{- end -}}
+{{ toJson $args }}
+{{- else if eq .component "tokend" -}}
+{{- $td := ($v.tokend | default dict).approvalDesk | default dict -}}
+{{- $args := list "serve" "--config" (printf "%s/tokend.json" $c) "--expected-token-port" "8443" -}}
+{{- if $td.enabled -}}
+{{- $args = concat $args (list "--expected-desk-port" (toString (int ($td.port | default 8444)))) -}}
 {{- end -}}
 {{ toJson $args }}
 {{- else if eq .component "revocation" -}}
