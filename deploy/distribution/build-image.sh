@@ -53,8 +53,19 @@ fi
 
 docker buildx build --platform linux/amd64 --network none --provenance=false --no-cache --load \
     --build-arg "SOURCE_COMMIT=$SOURCE_COMMIT" --build-arg "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" \
-    --build-arg "VERSION=$version" --iidfile "$stage/image-id" "$context"
+    --build-arg "VERSION=$version" --iidfile "$stage/image-id" \
+    --metadata-file "$stage/image-metadata.json" "$context"
 image_id=$(cat "$stage/image-id")
+# Buildx 0.30 with --provenance=false writes the config digest to --iidfile.
+# The loaded image is addressed by the manifest digest in the metadata file.
+if ! docker image inspect "$image_id" >/dev/null 2>&1; then
+    image_id=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' \
+        "$stage/image-metadata.json")
+fi
+[[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || {
+    echo "image build did not produce an inspectable digest" >&2
+    exit 1
+}
 
 docker image inspect "$image_id" | jq -e --arg base "$base_image" '
     length == 1 and .[0].Os == "linux" and .[0].Architecture == "amd64"

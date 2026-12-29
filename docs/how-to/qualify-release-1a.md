@@ -10,7 +10,10 @@ private evidence in Git. Retain failed runs as well as the selected run.
 The [engineering installation guide](install-pre-release-1a.md) maps each
 claim to its required observation and describes the artifact, configuration
 and state boundaries to retain. Installing its chart or passing its build
-checks does not create a deployment result.
+checks does not create a deployment result. The
+[test-environment sequence](qualify-test-environment-1a.md) is the named
+profile for a single-host kind cluster. Its count is separate from
+production.
 
 A newly provisioned isolated test cluster can be the named environment if
 its nodes are separate machines. Record what was actually installed there and
