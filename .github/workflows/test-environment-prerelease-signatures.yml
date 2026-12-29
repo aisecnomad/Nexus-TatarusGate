@@ -1,0 +1,170 @@
+# Origin only. The owner selects a protected test branch at a reviewed main commit.
+# This workflow grants no qualification, publication or production signing authority.
+name: Test-environment prerelease signatures
+
+on:
+  workflow_dispatch:
+    inputs:
+      authorize_signing:
+        description: Sign an unqualified test build at the selected commit
+        type: boolean
+        default: false
+      expected_commit:
+        description: Reviewed full commit SHA from main
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: test-environment-prerelease-signatures-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  distribution:
+    name: Build the engineering distribution
+    if: >-
+      inputs.authorize_signing && github.event_name == 'workflow_dispatch' &&
+      github.repository_id == '1481738990' && github.repository_owner_id == '193167434' &&
+      github.actor_id == '193167434' && github.triggering_actor == github.repository_owner &&
+      github.run_attempt == '1' && github.ref_type == 'branch' && github.ref_protected &&
+      startsWith(github.ref, 'refs/heads/test-environment/') && inputs.expected_commit == github.sha
+    permissions:
+      contents: read
+    uses: $/.github/workflows/engineering-distribution.yml
+
+  subjects:
+    name: List the distribution and the profile statement
+    needs: distribution
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      checksums: ${{ steps.list.outputs.checksums }}
+      statement: ${{ steps.list.outputs.statement }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require the exact reviewed commit on main and the test namespace
+        env:
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          test "$EXPECTED_COMMIT" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$GITHUB_REF" == refs/heads/test-environment/* ]]
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pre-release-1a-${{ github.sha }}
+          path: ${{ runner.temp }}/downloads/pre-release-1a-${{ github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: commissioned-engineering-${{ github.sha }}
+          path: ${{ runner.temp }}/downloads/commissioned-engineering-${{ github.sha }}
+      - name: Stage the checksum list and the labelled statement
+        id: list
+        run: |
+          set -euo pipefail
+          python3 -I -B tools/ci/signed_distribution.py stage --downloads "$RUNNER_TEMP/downloads" \
+            --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" --run "$GITHUB_RUN_ID" \
+            --output "$RUNNER_TEMP/SHA256SUMS"
+          python3 -I -B tools/ci/test_environment_signing.py statement \
+            --commit "$GITHUB_SHA" --ref "$GITHUB_REF" --run "$GITHUB_RUN_ID" \
+            --sums "$RUNNER_TEMP/SHA256SUMS" --output "$RUNNER_TEMP/test-environment-signing.json"
+          # Keep each base64 value under the runner's per-variable limit.
+          test "$(wc -c < "$RUNNER_TEMP/SHA256SUMS")" -le 90000
+          test "$(wc -c < "$RUNNER_TEMP/test-environment-signing.json")" -le 4096
+          printf 'checksums=%s\n' "$(base64 --wrap=0 "$RUNNER_TEMP/SHA256SUMS")" >> "$GITHUB_OUTPUT"
+          printf 'statement=%s\n' "$(base64 --wrap=0 "$RUNNER_TEMP/test-environment-signing.json")" >> "$GITHUB_OUTPUT"
+
+  signature:
+    name: Sign the test-environment subjects
+    needs: subjects
+    if: >-
+      inputs.authorize_signing && github.event_name == 'workflow_dispatch' &&
+      github.repository_id == '1481738990' && github.repository_owner_id == '193167434' &&
+      github.actor_id == '193167434' && github.triggering_actor == github.repository_owner &&
+      github.run_attempt == '1' && github.ref_type == 'branch' && github.ref_protected &&
+      startsWith(github.ref, 'refs/heads/test-environment/') && inputs.expected_commit == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      # No checkout. This job signs only the staged checksum list and statement.
+      - name: Sign with a pinned cosign
+        env:
+          CHECKSUMS: ${{ needs.subjects.outputs.checksums }}
+          STATEMENT: ${{ needs.subjects.outputs.statement }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/test-environment/* ]]
+          umask 077
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --tlsv1.2 --retry 2 --max-time 120 --max-filesize 536870912 --output cosign \
+            https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          echo '318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  cosign' | sha256sum --check --strict
+          chmod 0500 cosign
+          mkdir signed
+          printf '%s' "$CHECKSUMS" | base64 --decode > signed/SHA256SUMS
+          printf '%s' "$STATEMENT" | base64 --decode > signed/test-environment-signing.json
+          test -s signed/SHA256SUMS
+          test -s signed/test-environment-signing.json
+          ./cosign sign-blob --yes --oidc-provider=github-actions \
+            --bundle signed/SHA256SUMS.sigstore.json signed/SHA256SUMS
+          ./cosign sign-blob --yes --oidc-provider=github-actions \
+            --bundle signed/test-environment-signing.json.sigstore.json \
+            signed/test-environment-signing.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unverified-test-environment-signature
+          path: ${{ runner.temp }}/signed
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    name: Verify both signatures and all distribution files
+    needs: signature
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pre-release-1a-${{ github.sha }}
+          path: ${{ runner.temp }}/downloads/pre-release-1a-${{ github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: commissioned-engineering-${{ github.sha }}
+          path: ${{ runner.temp }}/downloads/commissioned-engineering-${{ github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unverified-test-environment-signature
+          path: ${{ runner.temp }}/signatures
+      - name: Install the pinned cosign and verify origin
+        run: |
+          set -euo pipefail
+          tools/ci/fetch_cosign.sh "$RUNNER_TEMP/bin"
+          python3 -I -B tools/ci/test_environment_signing.py verify \
+            --commit "$GITHUB_SHA" --ref "$GITHUB_REF" --run "$GITHUB_RUN_ID" \
+            --downloads "$RUNNER_TEMP/downloads" --signatures "$RUNNER_TEMP/signatures" \
+            --cosign "$RUNNER_TEMP/bin/cosign"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-environment-prerelease-signature
+          path: ${{ runner.temp }}/signatures
+          if-no-files-found: error
+          retention-days: 7
