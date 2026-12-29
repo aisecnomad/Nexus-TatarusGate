@@ -31,7 +31,7 @@ use tatarus_token::OperationEnvelope;
 
 /// How many approval tickets the service holds at once. A ticket in a terminal state
 /// (redeemed, denied, expired, void) is dropped to make room when the limit is reached.
-/// Service-owned ceremonies also drop tickets whose lifetime has elapsed. The desk
+/// Service-owned ceremonies and timed handoffs also drop tickets whose lifetime has elapsed. The desk
 /// refuses new tickets if pending and approved tickets still occupy every slot.
 /// A refusal to hold is a refusal of that ticket only; nothing else stops.
 pub const MAX_TICKETS_HELD: usize = 65_536;
@@ -173,12 +173,31 @@ impl ApprovalDesk {
     /// # Errors
     /// [`ApprovalRefusal::DuplicateTicket`] when a ticket with its identifier is held, and
     /// [`ApprovalRefusal::TooManyTickets`] when [`MAX_TICKETS_HELD`] tickets that may still be
-    /// redeemed are held. Tickets in a terminal state are dropped only to make room.
-    pub(crate) fn hold(&mut self, ticket: Ticket) -> Result<(), ApprovalRefusal> {
+    /// redeemed are held. A timed handoff also refuses an already expired ticket.
+    pub(crate) fn hold(
+        &mut self,
+        ticket: Ticket,
+        now: Option<UnixMillis>,
+    ) -> Result<(), ApprovalRefusal> {
         if self.origin.is_some() {
             return Err(ApprovalRefusal::CeremonyMode);
         }
-        self.reserve(ticket.ticket_id(), None)?;
+        if let Some(now) = now {
+            if ticket.subject().expires_at <= now {
+                return Err(ApprovalRefusal::Ticket(ApprovalError::Expired));
+            }
+            // A ticket that was never redeemed can remain Approved past expiry.
+            // Reclaim its ID without scanning the entire desk on every handoff.
+            let id = ticket.ticket_id();
+            if self
+                .tickets
+                .get(id)
+                .is_some_and(|old| old.subject().expires_at <= now)
+            {
+                self.tickets.remove(id);
+            }
+        }
+        self.reserve(ticket.ticket_id(), now)?;
         self.tickets.insert(ticket.ticket_id().clone(), ticket);
         Ok(())
     }

@@ -22,6 +22,7 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Body;
 use serde::de::DeserializeOwned;
+use tatarus_approval::Ticket;
 use tatarus_core::{RuleId, SpiffeId, TicketId};
 use tatarus_net::{PeerIdentity, json_response, read_limited, strip_untrusted_headers};
 
@@ -37,6 +38,23 @@ use crate::wire::{
 const MAX_INTAKE_BYTES: usize = 256 * 1024;
 /// The largest ceremony document.
 const MAX_CEREMONY_BYTES: usize = 32 * 1024;
+
+/// Failure to hand an approved [`Ticket`] off to the embedding Token Service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("approved ticket handoff refused")]
+pub struct HandoffRefused;
+
+/// In-process recipient for a fully approved [`Ticket`] hosted inside the
+/// Token Service (`APR-007`, `APR-009`). Approved tickets never cross a network
+/// serialization boundary.
+pub trait ApprovalHandoff: Send + Sync {
+    /// Transfers ownership of an approved [`Ticket`] to the Token Service for
+    /// redemption at `/v1/token/exchange`.
+    ///
+    /// # Errors
+    /// Returns [`HandoffRefused`] when the Token Service cannot hold the ticket.
+    fn accept(&self, ticket: Ticket) -> Result<(), HandoffRefused>;
+}
 
 /// The desk's API.
 pub struct DeskApi {
@@ -90,6 +108,13 @@ impl DeskApi {
     /// returns `false`.
     pub fn attach_enrolment(&self, enrolment: Arc<EnrolmentApi>) -> bool {
         self.enrolment.set(enrolment).is_ok()
+    }
+
+    /// Attaches an in-process [`ApprovalHandoff`] that receives each approved
+    /// [`Ticket`] as soon as all rules are satisfied. Attach once at start-up;
+    /// a second call changes nothing and returns `false`.
+    pub fn attach_handoff(&self, handoff: Arc<dyn ApprovalHandoff>) -> bool {
+        self.desk.attach_handoff(handoff)
     }
 
     /// The enrolment API attached to this one, when there is one.

@@ -4,8 +4,19 @@
 {{- $name := printf "%s-approval-verifier" $root.Release.Name -}}
 {{- $ctx := dict "root" $root "component" "approval-verifier" -}}
 {{- $port := int ($av.port | default 8443) -}}
-{{- $desk := $root.Values.externalDependencies.approvalDesk -}}
-{{- $namespace := get $desk.namespaceLabels "kubernetes.io/metadata.name" -}}
+{{- $useTokendDesk := $av.useTokendDesk | default false -}}
+{{- $tokendDeskPort := int ((($root.Values.tokend | default dict).approvalDesk | default dict).port | default 8444) -}}
+{{- $desk := $root.Values.externalDependencies.approvalDesk | default dict -}}
+{{- $deskAddress := "" -}}
+{{- $deskSpiffeId := "" -}}
+{{- if $useTokendDesk -}}
+{{- $deskAddress = printf "%s-tokend:%d" $root.Release.Name $tokendDeskPort -}}
+{{- $deskSpiffeId = $root.Values.identities.tokenService -}}
+{{- else -}}
+{{- $namespace := get ($desk.namespaceLabels | default dict) "kubernetes.io/metadata.name" -}}
+{{- $deskAddress = printf "%s.%s.svc:%d" $av.deskService $namespace (int $desk.port) -}}
+{{- $deskSpiffeId = $av.deskSpiffeId -}}
+{{- end -}}
 {{- $ing := $av.ingress | default dict -}}
 {{- $hasExternalIngress := and ($ing.namespaceLabels | default dict) ($ing.podLabels | default dict) -}}
 ---
@@ -105,9 +116,9 @@ spec:
             - --origin-private-key
             - /run/tatarus/origin/tls.key
             - --desk-address
-            - {{ printf "%s.%s.svc:%d" $av.deskService $namespace (int $desk.port) | quote }}
+            - {{ $deskAddress | quote }}
             - --desk-spiffe-id
-            - {{ $av.deskSpiffeId | quote }}
+            - {{ $deskSpiffeId | quote }}
           ports: [{name: tls, containerPort: {{ $port }}, protocol: TCP}]
           readinessProbe: {tcpSocket: {port: tls}, periodSeconds: 5}
           securityContext:
@@ -153,10 +164,20 @@ spec:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
           podSelector: {matchLabels: {k8s-app: kube-dns}}
       ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    {{- if $useTokendDesk }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tatarusgate
+              app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+              app.kubernetes.io/component: tokend
+      ports: [{protocol: TCP, port: {{ $tokendDeskPort }}}]
+    {{- else }}
     - to:
         - namespaceSelector:
             matchLabels: {{ $desk.namespaceLabels | toJson }}
           podSelector:
             matchLabels: {{ $desk.podLabels | toJson }}
       ports: [{protocol: TCP, port: {{ int $desk.port }}}]
+    {{- end }}
 {{- end }}

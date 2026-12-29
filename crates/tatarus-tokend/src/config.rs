@@ -29,6 +29,7 @@
 
 use std::io::Read;
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +59,7 @@ use tatarus_wal::{
 use tokio::net::TcpListener;
 
 use crate::admission::{AdmissionLimits, Allowance};
+use crate::approval_desk::{ApprovalDeskFiles, ApprovalDeskServer, StagedApprovalDesk};
 use crate::bindings::{POD_BINDINGS_DIR, PodBindingJournal};
 use crate::feed::{IntentPump, RevocationFollower};
 use crate::mintlog::WalMintLog;
@@ -374,6 +376,10 @@ pub struct Config {
     /// ADR 0035 test-environment profile only. Production refuses this.
     #[serde(default)]
     test_environment_evaluation_custody: bool,
+    /// Opt-in Token Service–hosted Approval Desk (`APR-007`). When absent, the
+    /// process serves only the token endpoints and opens no desk listener.
+    #[serde(default)]
+    approval_desk: Option<ApprovalDeskFiles>,
 }
 
 /// What `check-config` found: the checks `serve` makes, and what it would run on.
@@ -405,6 +411,7 @@ pub struct Verified {
     keys: Arc<dyn KeyManager>,
     node: NodeSigner,
     replica: Replica,
+    approval_desk: Option<Box<StagedApprovalDesk>>,
 }
 
 impl std::fmt::Debug for Verified {
@@ -445,6 +452,7 @@ pub struct Running {
     endpoint: Arc<TokenEndpoint>,
     follower: RevocationFollower,
     pump: Option<IntentPump>,
+    approval_desk: Option<ApprovalDeskServer>,
 }
 
 impl std::fmt::Debug for Running {
@@ -462,30 +470,76 @@ impl Running {
         self.listener.local_addr()
     }
 
-    /// Serves until `shutdown` resolves, and runs the revocation follower, the intent pump and
-    /// the replacement of the working key beside it. The tasks stop with it.
+    /// The address the hosted Approval Desk listens on, when `approval_desk` is configured.
+    ///
+    /// # Errors
+    /// The listener's own error.
+    pub fn approval_desk_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+        self.approval_desk
+            .as_ref()
+            .map(ApprovalDeskServer::local_addr)
+            .transpose()
+    }
+
+    /// Serves until `shutdown` resolves, and runs the revocation follower, the intent pump,
+    /// the replacement of the working key and any hosted Approval Desk beside it. The tasks
+    /// stop with it.
     pub async fn run(self, shutdown: impl std::future::Future<Output = ()>) {
-        let follower = tokio::spawn(self.follower.run());
-        let rotation = tokio::spawn(crate::server::rotate_working_keys(self.endpoint.clone()));
-        let pump = self.pump.map(|pump| tokio::spawn(pump.run()));
-        let report = crate::server::serve(
+        // Dropping this future must also stop the workers holding the endpoint,
+        // its signing keys and the durable version guard.
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(self.follower.run());
+        workers.spawn(crate::server::rotate_working_keys(self.endpoint.clone()));
+        if let Some(pump) = self.pump {
+            workers.spawn(pump.run());
+        }
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let desk = async move {
+            if let Some(desk) = self.approval_desk {
+                let report = desk
+                    .run(async move {
+                        // Closing the channel (e.g. session worker failure)
+                        // is also a request to stop taking approvals.
+                        drop(stop_rx.wait_for(|stopped| *stopped).await);
+                    })
+                    .await;
+                tracing::info!(?report, "approval desk stopped");
+            }
+        };
+        let token = crate::server::serve(
             self.listener,
             self.tls,
             self.limits,
             self.endpoint,
-            shutdown,
-        )
-        .await;
+            async move {
+                shutdown.await;
+                stop_tx.send_replace(true);
+            },
+        );
+        let (report, ()) = tokio::join!(Box::pin(token), Box::pin(desk));
         tracing::info!(?report, "token service stopped");
-        follower.abort();
-        rotation.abort();
-        if let Some(pump) = pump {
-            pump.abort();
-        }
+        workers.shutdown().await;
     }
 }
 
 impl Config {
+    /// Check listener assignments against the deployment's independent network policy.
+    /// An absent Desk port requires that the Desk is disabled.
+    ///
+    /// # Errors
+    /// The configured listeners differ from the deployment's expected ports.
+    pub fn check_listener_ports(&self, token: NonZeroU16, desk: Option<NonZeroU16>) -> Result<()> {
+        ensure!(
+            self.bind.port() == token.get(),
+            "configured token listener does not match --expected-token-port"
+        );
+        ensure!(
+            self.approval_desk.as_ref().map(ApprovalDeskFiles::port) == desk.map(NonZeroU16::get),
+            "configured approval_desk listener does not match --expected-desk-port"
+        );
+        Ok(())
+    }
+
     /// Reads the configuration at `path`.
     ///
     /// # Errors
@@ -524,9 +578,13 @@ impl Config {
         );
         self.identity.validate()?;
         self.admission.limits()?;
-        if let ReplayMode::Postgres(db) = &self.replay {
-            db.validate()?;
-        }
+        let replay_db = match &self.replay {
+            ReplayMode::Postgres(db) => {
+                db.validate()?;
+                Some(db)
+            }
+            ReplayMode::None | ReplayMode::SingleReplicaMemory => None,
+        };
         ensure!(
             !self.receipt_wal.replicas.is_empty(),
             "receipt_wal needs at least one replica"
@@ -543,6 +601,25 @@ impl Config {
             ensure!(
                 feed.poll_ms.unwrap_or(DEFAULT_FEED_POLL_MS) >= MIN_FEED_POLL_MS,
                 "intent_feed.poll_ms must be at least {MIN_FEED_POLL_MS}"
+            );
+        }
+        if let Some(desk) = &self.approval_desk {
+            desk.validate(self.bind, replay_db)?;
+            ensure!(
+                !matches!(self.replay, ReplayMode::None),
+                "approval_desk requires an explicit replay store (replay.postgres or single_replica_memory)"
+            );
+            let feed = self
+                .intent_feed
+                .as_ref()
+                .context("approval_desk requires intent_feed")?;
+            ensure!(
+                self.receipt_wal.replicas.iter().any(|peer| {
+                    peer.host == feed.replica.host
+                        && peer.port == feed.replica.port
+                        && peer.identity == feed.replica.identity
+                }),
+                "approval_desk intent_feed must read a configured Receipt WAL replica"
             );
         }
         match (&self.key_store, &self.pkcs11) {
@@ -609,7 +686,11 @@ impl Config {
         Ok((roots, catalog))
     }
 
-    fn check_versions(&self, roots: &TrustRoots, catalog: &SignedEntryCatalog) -> Result<()> {
+    fn check_versions(
+        &self,
+        roots: &TrustRoots,
+        catalog: &SignedEntryCatalog,
+    ) -> Result<tatarus_trust::ObservedVersions> {
         let observed = VersionGuard::observe(&self.state_dir.join(VERSION_STATE))
             .context("read the durable version state")?;
         Replica::check_stream(&self.revocation.cluster, &observed)?;
@@ -623,6 +704,29 @@ impl Config {
             .context(
                 "the entry catalog is older than one this node accepted, or conflicts with it",
             )?;
+        Ok(observed)
+    }
+
+    fn check_approval_desk_feed(
+        &self,
+        roots: &TrustRoots,
+        catalog: &SignedEntryCatalog,
+    ) -> Result<()> {
+        ensure!(
+            !catalog.forwarding_gateways().is_empty(),
+            "approval_desk needs a forwarding gateway in the signed catalog"
+        );
+        let feed = self
+            .intent_feed
+            .as_ref()
+            .context("approval_desk requires intent_feed")?;
+        ensure!(
+            feed.grants.iter().any(|grant| {
+                grant.kinds.contains(&StatementKind::DispatchIntent)
+                    && grant.workload.trust_domain() == roots.trust_domain().as_str()
+            }),
+            "approval_desk needs a dispatch_intent writer in the trust domain"
+        );
         Ok(())
     }
 
@@ -641,7 +745,7 @@ impl Config {
     pub fn check(&self) -> Result<Checked> {
         let now = SystemClock.now();
         let (roots, catalog) = self.signed_inputs(now, false)?;
-        self.check_versions(&roots, &catalog)?;
+        let observed = self.check_versions(&roots, &catalog)?;
         Replica::new(
             &self.revocation.cluster,
             read_public_key(&self.revocation.entry_key)?,
@@ -649,6 +753,10 @@ impl Config {
         )?;
         self.open_keys()?;
         let node = self.node_signer(&roots, now)?;
+        if let Some(desk) = &self.approval_desk {
+            self.check_approval_desk_feed(&roots, &catalog)?;
+            desk.check_preflight(&roots, &observed, node.subject(), now)?;
+        }
         Ok(Checked {
             catalog_version: catalog.version(),
             node_subject: node.subject().clone(),
@@ -673,6 +781,10 @@ impl Config {
         // Reject mismatched inputs before advancing the durable version state.
         if let Some(registry) = pilot {
             ensure!(
+                self.approval_desk.is_none(),
+                "approval pilot cannot be combined with approval_desk"
+            );
+            ensure!(
                 registry.trust_domain() == roots.trust_domain()
                     && registry.signers().iter().all(|signed| {
                         roots
@@ -685,10 +797,7 @@ impl Config {
                 "approval pilot Registry reviewers must be trusted by the Token Service"
             );
             ensure!(
-                registry
-                    .approvers()
-                    .iter()
-                    .any(|approver| !approver.revoked),
+                registry.has_active_approver(),
                 "approval pilot Registry has no active approver"
             );
             let feed = self
@@ -708,14 +817,25 @@ impl Config {
                 !catalog.forwarding_gateways().is_empty(),
                 "approval pilot needs a forwarding gateway in the signed catalog"
             );
+        } else if self.approval_desk.is_some() {
+            self.check_approval_desk_feed(&roots, &catalog)?;
         }
         let versions = VersionGuard::open(&self.state_dir.join(VERSION_STATE))
             .context("open the durable version state")?;
         // Check both records under the guard's lock before either can advance.
         // An older deployment may have a catalog but no stream binding yet.
-        self.check_versions(&roots, &catalog)?;
+        let _ = self.check_versions(&roots, &catalog)?;
         let keys = self.open_keys()?;
         let node = self.node_signer(&roots, now)?;
+        let approval_desk = match &self.approval_desk {
+            Some(desk) => Some(Box::new(desk.stage(
+                &roots,
+                &versions,
+                node.subject(),
+                now,
+            )?)),
+            None => None,
+        };
         let versions = Arc::new(versions);
         let replica = Replica::retained(
             &self.revocation.cluster,
@@ -734,12 +854,19 @@ impl Config {
             .context(
                 "the entry catalog is older than one this node accepted, or conflicts with it",
             )?;
+        if let Some(staged) = &approval_desk {
+            staged
+                .token_registry
+                .commit(&versions)
+                .context("record the approval desk Registry version")?;
+        }
         Ok(Verified {
             roots: Arc::new(roots),
             catalog,
             keys,
             node,
             replica,
+            approval_desk,
         })
     }
 
@@ -766,7 +893,7 @@ impl Config {
     /// Anything in [`Config::verify`], the identity cannot be loaded, the node key or issuer
     /// key is not for this service's identity, or a socket cannot be bound.
     pub async fn start(self) -> Result<Running> {
-        self.start_inner(Startup::Daemon(None)).await
+        Box::pin(self.start_inner(Startup::Daemon(None))).await
     }
 
     /// Starts with the host's trusted session adapters and policies. User roots
@@ -775,7 +902,7 @@ impl Config {
     /// # Errors
     /// The same errors as [`Self::start`].
     pub async fn start_with_session_checks(self, checks: SessionChecks) -> Result<Running> {
-        self.start_inner(Startup::Daemon(Some(checks))).await
+        Box::pin(self.start_inner(Startup::Daemon(Some(checks)))).await
     }
 
     /// Whether the embedded pilot requires the processor's test-only custody opt-in.
@@ -827,6 +954,10 @@ impl Config {
     ) -> Result<(Running, Arc<TokenEndpoint>)> {
         self.validate()?;
         ensure!(
+            self.approval_desk.is_none(),
+            "approval pilot cannot be combined with approval_desk"
+        );
+        ensure!(
             self.bind == expected_bind && self.bind.ip().is_loopback() && self.bind.port() != 0,
             "approval pilot requires the exact configured loopback bind with a nonzero port"
         );
@@ -846,9 +977,8 @@ impl Config {
             }),
             "approval pilot intent_feed must read a configured Receipt WAL replica"
         );
-        let running = self
-            .start_inner(Startup::ApprovalPilot(Box::new(registry)))
-            .await?;
+        let running =
+            Box::pin(self.start_inner(Startup::ApprovalPilot(Box::new(registry)))).await?;
         let endpoint = Arc::clone(&running.endpoint);
         Ok((running, endpoint))
     }
@@ -867,6 +997,13 @@ impl Config {
         );
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let keys = Arc::clone(&verified.keys);
+        let (desk_registry, prepared_desk) = match verified.approval_desk {
+            Some(staged) => {
+                let (reg, prepared) = (*staged).into_parts();
+                (Some(reg), Some(prepared))
+            }
+            None => (None, None),
+        };
 
         let issuer_algorithm = SignatureAlgorithm::Es256;
         let mut service = TokenService::new(
@@ -882,6 +1019,8 @@ impl Config {
         )?;
         if let Some(registry) = registry {
             service.set_approver_registry(*registry);
+        } else if let Some(registry) = desk_registry {
+            service.set_approver_registry(registry);
         }
         // Before anything is served: a pod that held one tree's or one user's state before
         // the restart is still held for it. A journal that cannot be read stops the start.
@@ -960,7 +1099,7 @@ impl Config {
             log,
             key_manager: keys,
             clock: clock.clone(),
-            identity,
+            identity: identity.clone(),
             replay,
             request_timeout: timeout,
             admission: self.admission.limits()?,
@@ -975,6 +1114,19 @@ impl Config {
             Some(writer) => endpoint.with_writer(writer),
             None => endpoint,
         });
+        let approval_desk = match prepared_desk {
+            None => None,
+            Some(prepared) => Some(
+                Box::pin(prepared.bind_and_wire(
+                    &verified.roots,
+                    identity,
+                    clock.clone(),
+                    endpoint.clone(),
+                    listener.local_addr()?,
+                ))
+                .await?,
+            ),
+        };
         let pump = match &self.intent_feed {
             None => None,
             Some(feed) => Some(feed.pump(
@@ -992,6 +1144,7 @@ impl Config {
             endpoint,
             follower,
             pump,
+            approval_desk,
         })
     }
 }

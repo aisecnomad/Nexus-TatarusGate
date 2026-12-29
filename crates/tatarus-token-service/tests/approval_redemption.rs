@@ -831,6 +831,59 @@ fn an_approval_for_another_call_is_refused_before_the_ticket_is_touched() {
 }
 
 #[test]
+fn timed_handoff_reclaims_an_abandoned_approval_only_at_expiry() {
+    let mut world = Approved::new();
+    let ttl = Duration::from_secs(8);
+    let expires_at = T0.plus(ttl);
+    let spec = TicketSpec {
+        async_ttl: Some(ttl),
+        ..Approved::ticket_spec(
+            ApprovalSubject {
+                expires_at,
+                ..world.subject()
+            },
+            0x42,
+        )
+    };
+    let short_ticket = || {
+        world.approve(
+            Ticket::register(
+                spec.clone(),
+                &world.registry_for_approving(),
+                &ExclusionContext::default(),
+            )
+            .unwrap(),
+        )
+    };
+    let abandoned = short_ticket();
+    let stale = short_ticket();
+    let before = T0.plus(Duration::from_secs(7));
+    world
+        .svc
+        .hold_approval_ticket_at(abandoned, before)
+        .unwrap();
+    let duplicate = world.approved_ticket(world.subject(), 0x42);
+    assert_eq!(
+        world.svc.hold_approval_ticket_at(duplicate, before).err(),
+        Some(refused(ApprovalRefusal::DuplicateTicket))
+    );
+    assert_eq!(
+        world.svc.hold_approval_ticket_at(stale, expires_at).err(),
+        Some(refused(ApprovalRefusal::Ticket(ApprovalError::Expired)))
+    );
+    // No mint or other state transition has marked the abandoned ticket expired.
+    let replacement = world.approved_ticket(world.subject(), 0x42);
+    let h = *replacement.h();
+    world
+        .svc
+        .hold_approval_ticket_at(replacement, expires_at)
+        .unwrap();
+    assert_eq!(world.svc.store_size().approval_tickets, 1);
+    world.write_intent(1, Some(h));
+    assert_eq!(world.exchange(1, None).unwrap().approval_use.unwrap().h, h);
+}
+
+#[test]
 fn a_ticket_that_is_not_approved_or_a_service_with_no_registry_redeems_nothing() {
     let mut world = Approved::new();
     let subject = world.subject();
@@ -1428,7 +1481,10 @@ fn a_verified_subject_is_held_to_the_body_pin_registry_policy_and_precondition()
     // cannot move the approval to a new operation.
     let second = world.approved_ticket(subject.clone(), 0x48);
     let id = second.ticket_id().clone();
-    world.svc.hold_approval_ticket(second).unwrap();
+    world
+        .svc
+        .hold_approval_ticket_at(second, T0.plus(Duration::from_secs(10)))
+        .unwrap();
     world.write_intent(7, Some(h));
     assert_eq!(
         world.exchange(7, Some(evidence_for(&id, subject))).err(),

@@ -236,3 +236,66 @@ The [adapter tests](../../crates/tatarus-extproc-server/tests/approval_adapters.
 use actual loopback mutual TLS to exercise these boundaries. Deploying
 the trusted peer services, authenticating their real provider/delivery
 backends and qualifying their independence remain operator responsibilities.
+
+## Standalone verifier service and Token Service–hosted desk
+
+For deployed Kubernetes or multi-process topologies, run the browser signing
+origin (`tatarus-approval-verifier serve`) separately from the Token Service
+and point it at `tatarus-tokend`'s opt-in `approval_desk` listener (`APR-007`,
+`APR-009`, `APR-011`, `APR-012`, `APR-015`):
+
+1. Configure `approval_desk` in `tokend.json` on a dedicated mTLS listener
+   distinct from `/v1/token/exchange` (see [Run the Token Service](run-the-token-service.md#hosted-approval-desk-opt-in)).
+   The desk authenticates intake and ceremony callers by disjoint SPIFFE IDs,
+   delivers independent notices through a pinned mTLS notifier, and hands each
+   approved ticket directly into `TokenEndpoint::hold_approval_ticket` inside
+   the Token Service process so approved tickets never cross the network.
+2. Start `tatarus-approval-verifier serve` with `--desk-address` targeting the
+   Token Service's desk port (for example `<release>-tokend:8444`) and
+   `--desk-spiffe-id` set to the Token Service SPIFFE ID. In the composite
+   Helm chart (`deploy/helm/tatarusgate`), enable `tokend.approvalDesk.enabled: true`,
+   `approvalVerifier.enabled: true`, `approvalVerifier.useTokendDesk: true`,
+   and configure `externalDependencies.notifier` and
+   `tokend.approvalDesk.intakeCallers` as described in the
+   [chart guide](../../deploy/helm/tatarusgate/README.md#hosted-approval-desk).
+   NetworkPolicies then permit the
+   verifier pod to reach only the desk port and never the token port (`8443`).
+3. Enforce shared monotonic WebAuthn `signCount` checks across restarts and
+   replicas (`APR-023`) by installing
+   [authenticator_counter.sql](../../crates/tatarus-exchange-proof/sql/authenticator_counter.sql)
+   after `replay.sql` under the migration owner and granting `EXECUTE` on
+   `tatarus_proof.advance_authenticator_counter(text, bytea, bigint)` solely
+   to a dedicated PostgreSQL writer role distinct from `replay.postgres.writer`:
+
+   ```sql
+   GRANT USAGE ON SCHEMA tatarus_proof TO authenticator_counter_writer;
+   GRANT EXECUTE ON FUNCTION tatarus_proof.advance_authenticator_counter(
+       text, bytea, bigint
+   ) TO authenticator_counter_writer;
+   ```
+
+   Pass that role through `approval_desk.authenticator_counter.postgres` in
+   `tokend.json` (mandatory whenever `replay.postgres` is configured), or
+   through `--authenticator-counter-postgres <path>` when running
+   `tatarus-approval-verifier` with a local desk (`--registry`). The JSON file
+   must be owner-only (`0600` or `0400`) and contain `address`, `identity`,
+   `database` and `writer`.
+
+   The database key uses the raw credential ID (16 through 1023 bytes) scoped
+   to its relying party. If a pilot stored base64url text as bytes, stop all
+   writers and reconcile the old keys against the enrolled credentials before
+   switching over. Preserve the highest committed count for each credential.
+   Keep the service closed on ambiguity. Mixing encodings would create
+   separate counters for the same credential.
+
+Run the shared counter and hosted Desk tests locally.
+
+```sh
+cargo test --locked -p tatarus-approval-verifier --test shared_counter
+cargo test --locked -p tatarus-tokend --test deployed_write_ceremony
+```
+
+The positive exchange test uses a software stand-in for hardware custody.
+Standing up external IdP session binding, an independent notification channel,
+PostgreSQL synchronous replication, and hardware-custody Receipt WAL node
+signing (`KeyCustody::Hardware`) remain deployment qualification prerequisites.

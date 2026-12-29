@@ -134,6 +134,7 @@ def values(*, armed=False):
     """What `helm get values --all -o json` prints, as far as the checks read it."""
     return {"images": {"services": SERVICES, "envoy": ENVOY}, "trustRootsSha256": ROOTS,
             "walAccess": {"version": 3, "sha256": ACCESS}, "securityAdaptersConfig": ADAPTERS if armed else "",
+            "tokend": {"approvalDesk": {"enabled": False, "port": 8444}},
             "evaluationAdapters": not armed, "storage": {"size": "1Gi"}, "inputRevision": "1",
             "identitySecrets": {"processor": "processor-1"}, "configMaps": {"processor": "processor-1"},
             "bootstrap": {"backend": False, "revocation": False, "notAfter": None}}
@@ -154,6 +155,8 @@ def pod(workload, on, *, armed=False):
         container["command"] = ["/usr/local/bin/" + binaries.get(name, "tatarusctl")]
         container["args"] = (["stage-runtime"] if name.startswith("stage-") else
                              {"gateway": ["-c", "/etc/tatarus/envoy.yaml"], "backend": ["backend"]}.get(name, ["serve"]))
+        if name == "tokend":
+            container["args"] += ["--expected-token-port", "8443"]
         if container["name"] in ("processor", "connector"):
             container["args"] += ["--trust-roots-sha256", ROOTS]
         if container["name"] == "processor":

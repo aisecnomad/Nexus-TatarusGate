@@ -724,14 +724,35 @@ impl TokenService {
 
     /// Holds an approval ticket for redemption at the mint of the approved call's token
     /// (`ADR 0012`). This compatibility path for pre-collected tickets is disabled
-    /// by [`Self::with_approval_origin`].
+    /// by [`Self::with_approval_origin`]. Hosts with a trusted clock should use
+    /// [`Self::hold_approval_ticket_at`] to reclaim expired, unredeemed tickets.
     ///
     /// # Errors
     /// [`MintError::Approval`] with [`ApprovalRefusal::CeremonyMode`],
     /// [`ApprovalRefusal::DuplicateTicket`] or
     /// [`ApprovalRefusal::TooManyTickets`].
     pub fn hold_approval_ticket(&mut self, ticket: Ticket) -> Result<(), MintError> {
-        self.approvals.hold(ticket).map_err(MintError::Approval)
+        self.approvals
+            .hold(ticket, None)
+            .map_err(MintError::Approval)
+    }
+
+    /// Holds a ticket using the service host's current time to enforce expiry
+    /// and recover capacity from abandoned tickets. Read `now` from the trusted
+    /// clock while holding the service lock, never from an incoming request.
+    /// Redemption still verifies approval, standing and single-use status.
+    ///
+    /// # Errors
+    /// The same as [`Self::hold_approval_ticket`], plus an approval refusal if
+    /// the incoming ticket has reached its exclusive expiry.
+    pub fn hold_approval_ticket_at(
+        &mut self,
+        ticket: Ticket,
+        now: UnixMillis,
+    ) -> Result<(), MintError> {
+        self.approvals
+            .hold(ticket, Some(now))
+            .map_err(MintError::Approval)
     }
 
     /// Checks `pod_uid` against the state isolation `agent_spiffe` declares, changing nothing.
