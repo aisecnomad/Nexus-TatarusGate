@@ -21,11 +21,14 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
+sys.path[:0] = [str(HERE), str(HERE.parent / "ci"), str(HERE.parents[1] / "deploy" / "distribution")]
 import cluster_record  # noqa: E402
+import manifest as build_record  # noqa: E402
+import qualification_profile as profile  # noqa: E402
 from reference_rig import hex_value, positive_integer, require  # noqa: E402
 
 SCHEMA = "tatarus.deployment-manifest.v1"
@@ -60,6 +63,8 @@ class Deployment:
     adapters: bool
     # The digest of each program inside the services image.
     programs: dict[str, str]
+    # Whether the revocation authority emits the isolated exercise's timing records.
+    drill_timing: bool
 
 
 def encode(record: dict) -> bytes:
@@ -87,15 +92,28 @@ def read_images(inventory: bytes) -> tuple[str, str, dict, dict]:
         containers = {workload: {name: cluster_record.image_digest(image) for name, image in images.items()}
                       for workload, images in record["containers"].items()}
         programs = record["programs"]
+        binaries = {path[4:]: entry["sha256"] for path, entry in record["files"].items()
+                    if path.startswith("bin/")}
+        services = cluster_record.image_digest(record["oci_image"])
+        index = cluster_record.image_digest(record["envoy_index"])
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError("the image inventory is not the distribution.json of a build") from error
     require(len(commits) == 1 and all(hex_value(commit, 40) for commit in commits),
             "the image inventory does not name one source commit")
-    require(hex_value(chart, 64) and isinstance(programs, dict) and programs
+    require(hex_value(chart, 64) and isinstance(programs, dict) and programs.keys() == set(build_record.SERVICES)
             and all(hex_value(digest, 64) for digest in programs.values()),
             "the image inventory has no digest for the chart or a program")
+    require(programs == binaries, "the programs in the image inventory differ from the build's binaries")
     require(containers and all(images and None not in images.values() for images in containers.values()),
             "the image inventory lists a container without an image digest")
+    # Both the manifest and the Pod inventory could omit the same workload. Check
+    # against the build recipe, independently of anything the collector supplied.
+    envoy = containers.get("gateway", {}).get("gateway")
+    require(services and envoy and services != envoy and containers == build_record.containers(services, envoy),
+            "the image inventory does not list the chart's exact containers and image roles")
+    require(index and index not in (services, envoy)
+            and record["envoy_index"].partition("@")[0] == record["containers"]["gateway"]["gateway"].partition("@")[0],
+            "the image inventory needs distinct Envoy index and platform image digests from the same repository")
     return commits.pop(), chart, containers, programs
 
 
@@ -124,20 +142,25 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
     values = record["values"]
     require(lasting(values) == values, "the values hold a null or a name that a renewal replaces")
     try:
-        images = {cluster_record.image_digest(image) for image in values["images"].values()}
+        images = {role: cluster_record.image_digest(image) for role, image in values["images"].items()}
         roots, access = values["trustRootsSha256"], values["walAccess"]
         version, pin = access["version"], access["sha256"]
         adapters, evaluation = values["securityAdaptersConfig"], values["evaluationAdapters"]
+        timing = values.get("revocationDrillTiming", False)
         switched_on = [part for part in KEPT_OFF if values.get(part, {}).get("enabled")]
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError("the values are incomplete; save them with helm get values --all") from error
     require(not switched_on, f"a qualified deployment keeps {' and '.join(switched_on)} off")
-    require(images == {image for entries in containers.values() for image in entries.values()},
+    require(images == {"services": containers["processor"]["processor"], "envoy": containers["gateway"]["gateway"]},
             "the values name other images than the image inventory")
-    require(hex_value(roots, 64) and hex_value(pin, 64) and positive_integer(version),
+    require(hex_value(roots, 64) and hex_value(pin, 64) and positive_integer(version)
+            and "0" * 64 not in (roots, pin),
             "the values pin no trust roots or no WAL access document")
-    require(isinstance(adapters, str) and evaluation is (not adapters),
+    require(isinstance(adapters, str) and evaluation is (not adapters)
+            and (not adapters or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", adapters)),
             "the values must either arm the security adapters or state evaluation mode")
+    require(isinstance(timing, bool) and (not timing or evaluation),
+            "revocation drill timing requires an isolated evaluation deployment")
     # What tg.roleArgs in the chart makes of these values.
     trusted = ["--trust-roots-sha256", roots]
     options = {
@@ -150,7 +173,7 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
     return Deployment(
         sha256=hashlib.sha256(manifest).hexdigest(), commit=commit, release=record["release"],
         namespace=record["namespace"], kubernetes_version=record["kubernetes_version"],
-        containers=containers, options=options, adapters=bool(adapters), programs=programs,
+        containers=containers, options=options, adapters=bool(adapters), programs=programs, drill_timing=timing,
     )
 
 
@@ -171,6 +194,8 @@ def main(argv=None) -> int:
     parser.add_argument("--pods", type=Path, required=True, help="kubectl get pods --namespace NAMESPACE -o json")
     parser.add_argument("--release", required=True)
     parser.add_argument("--namespace", required=True)
+    parser.add_argument("--profile", choices=profile.PROFILES, default=profile.PRODUCTION,
+                        help="only test-environment permits the co-hosted approval pilot and evaluation custody")
     args = parser.parse_args(argv)
     try:
         inventory = cluster_record.read(args.image_inventory)
@@ -178,7 +203,7 @@ def main(argv=None) -> int:
                                for path in (args.values, args.nodes, args.pods))
         manifest = describe(inventory, values, nodes, args.release, args.namespace)
         # Do not describe a cluster that runs something else.
-        refusals, _ = cluster_record.check_deployment(nodes, pods, check(manifest, inventory))
+        refusals, _ = cluster_record.check_deployment(nodes, pods, check(manifest, inventory), args.profile)
         require(not refusals, "; ".join(refusals))
     except (ValueError, OSError, RecursionError) as error:
         message = str(error) if isinstance(error, ValueError) else "missing or unreadable input"

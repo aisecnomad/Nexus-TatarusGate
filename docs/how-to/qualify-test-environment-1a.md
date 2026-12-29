@@ -61,11 +61,11 @@ kind or loopback runs are rehearsals unless the checker is invoked with
    Pod can still refuse mints with `stale_freshness`.
 
    Run every client in a namespace other than the release's, and name that
-   namespace in the chart's `client` and `tokenEntry` selectors. Keep the
-   chart's own `images.envoy`. The kind runner of the fixture does neither, so
-   the observation checker refuses its cluster: it accepts no Pod in the
-   release's namespace that is not part of the chart, and no image that `IMAGES`
-   does not list.
+   namespace in the chart's `client` and `tokenEntry` selectors. Apply
+   `$DIST/image-values.yaml` to select the service and Envoy Linux amd64
+   manifests named by `IMAGES`. The diagnostic fixture keeps its own checker
+   Pod in the release namespace. Its inventory therefore cannot serve as
+   qualification evidence.
 
 4. Save the cluster inventory and check it under the test-environment
    profile.
@@ -79,7 +79,8 @@ kind or loopback runs are rehearsals unless the checker is invoked with
    ```
 
    Then write the [deployment manifest](qualify-release-1a.md#the-deployment-manifest)
-   from the same inventory and `IMAGES`, and save it as `DEPLOYMENT`. Every
+   from the same inventory and `IMAGES`. Pass `--profile test-environment`
+   to `deployment_manifest.py` and save the result as `DEPLOYMENT`. Every
    container has to run the image that `IMAGES` lists for it, as in production.
 
 5. Save the [cluster record and captures](qualify-release-1a.md#files-in-proofs)

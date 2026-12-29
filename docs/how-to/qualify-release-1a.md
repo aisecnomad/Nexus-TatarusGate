@@ -128,33 +128,36 @@ it every claim, in the cases below. The command above checks the first four of
 them. The command that writes the [deployment manifest](#the-deployment-manifest)
 checks the others.
 
-* the cluster has fewer than three nodes, or a node is not Ready;
-* a node was created by kind (`providerID` starting `kind://`);
+* the cluster has fewer than three nodes, or a node is not Ready
+* a node was created by kind (`providerID` starting `kind://`)
 * two nodes report the same `bootID`, `machineID` or `systemUUID`, or a node
   reports none. Containers on one host read the same kernel boot ID whatever
-  their names, so this also refuses other tools that run nodes as containers;
+  their names, so this also refuses other tools that run nodes as containers
 * the namespace does not hold exactly three Running Pods labelled
   `app.kubernetes.io/component=wal`, as the
   [chart](../../deploy/helm/tatarusgate/README.md) labels its log replicas,
-  each on a different listed node;
+  each on a different listed node
 * a container of the release runs another image than the image inventory lists
   for it, its Pod names the image by a tag alone, or its node reports no image
-  digest. Init containers and sidecars count;
+  digest. Init containers and sidecars count
 * a workload or a container of the release is missing, or the namespace holds a
   Pod or a container that the inventory does not list. Such a Pod could mount
-  the release's Secrets, so run callers and measuring tools in other namespaces;
-* a workload of the release has a second Pod, as it does during a rollout, or its
-  Pod is not Running on a listed node;
+  the release's Secrets, so run callers and measuring tools in other namespaces
+* a workload has a second Pod during rollout, fails to finish staging or has
+  a container that is not ready and running on a listed node
+* the container role or command differs from the chart, or a production
+  processor uses a test-only approval or custody option
 * a node runs another Kubernetes version than the manifest names, or the Pods are
-  in another namespace;
+  in another namespace
 * the processor or the connector is not started with the trust roots, the WAL
   access document or the adapter setting of the manifest.
 
 The [test-environment profile](../adr/0035-pre-release-1a-test-environment-qualification.md)
 accepts a three-node kind cluster, whose nodes share one machine. Every case about
 readiness, the log replicas, the containers and the manifest applies to it
-unchanged. Pass `--profile test-environment`. That profile cannot satisfy a
-production review.
+unchanged. Only the test environment permits the approval pilot and its
+evaluation custody flags. Pass `--profile test-environment`. That profile
+cannot satisfy a production review.
 
 A refusal gives every reason at once. It names workloads and containers of the
 chart, and no node or Pod. On success the output of `check_observations` includes
@@ -162,12 +165,16 @@ the record digest and the image digest of every container under `cluster`, and
 the [candidate preflight](review-release-candidate.md) signs the record digest as
 `cluster_sha256`.
 
-A deployment that sets `securityAdaptersConfig` is refused for now. Its processor
+RC-9 requires armed security adapters. The checker refuses receipt claims for
+evaluation deployments. A manifest that selects an adapter configuration
+does not establish that the required peers are present. The processor
 reaches OPA and the receipt ledger over Unix sockets in its own Pod. The chart has
 no container for either, and one that an overlay adds is in no image inventory.
 RC-9 needs the receipts of such a deployment, so it cannot pass yet
 ([QL-4](../kernel/known-limits.md#release-artifacts-and-qualification)).
 
+When installing the distribution, pass its `image-values.yaml` to Helm to pin
+the exact Envoy Linux amd64 manifest selected from the stock image index.
 The running image is the one that the kubelet reports as `imageID`. The node has
 to report the digest that the Pod names. A runtime that reports another digest for
 the same image, such as the platform manifest of a multi-platform index, or none
@@ -205,7 +212,7 @@ inventories of the cluster record and write the manifest.
 IMAGES=/absolute/engineering-distribution/distribution.json
 helm get values "$RELEASE" --namespace "$NAMESPACE" --all -o json > "$OUT/values.json"
 python3 -I "$POLICY/tools/traceability/deployment_manifest.py" \
-  --image-inventory "$IMAGES" --values "$OUT/values.json" \
+  --profile production --image-inventory "$IMAGES" --values "$OUT/values.json" \
   --nodes "$PROOFS/cluster.nodes" --pods "$PROOFS/cluster.pods" \
   --release "$RELEASE" --namespace "$NAMESPACE" > "$DEPLOYMENT"
 ```

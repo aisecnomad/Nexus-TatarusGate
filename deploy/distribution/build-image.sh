@@ -35,11 +35,6 @@ install -d -m 0755 -- "$rootfs/usr/local/bin" "$rootfs/usr/share/doc/tatarusgate
 programs=(tatarus-connector tatarus-extproc-server tatarus-tokend tatarus-wald tatarusctl)
 for program in "${programs[@]}"; do
     install -m 0555 -- "$bin/$program" "$rootfs/usr/local/bin/$program"
-    deps=$(ldd "$rootfs/usr/local/bin/$program" 2>&1) || case "$deps" in
-        *"not a dynamic executable"*|*"statically linked"*) ;;
-        *) echo "$deps" >&2; exit 1 ;;
-    esac
-    case "$deps" in *"not found"*) echo "$deps" >&2; exit 1 ;; esac
 done
 # The release path signs the programs of a candidate build. Put no others in the
 # image: each staged copy has to match that build's inventory.
@@ -54,6 +49,14 @@ if ! (cd "$rootfs/usr/local/bin" && sha256sum --check --strict --quiet "$stage/p
     echo "a program differs from the candidate inventory" >&2
     exit 1
 fi
+# Only inspect dynamically linked programs after validating their bytes.
+for program in "${programs[@]}"; do
+    deps=$(ldd "$rootfs/usr/local/bin/$program" 2>&1) || case "$deps" in
+        *"not a dynamic executable"*|*"statically linked"*) ;;
+        *) echo "$deps" >&2; exit 1 ;;
+    esac
+    case "$deps" in *"not found"*) echo "$deps" >&2; exit 1 ;; esac
+done
 install -m 0444 -- "$bin/THIRD-PARTY-NOTICES.txt" "$repo/LICENSE" "$rootfs/usr/share/doc/tatarusgate/"
 install -m 0444 -- "$bin/cargo.cdx.json" "$rootfs/usr/share/tatarusgate/cargo.cdx.json"
 install -m 0444 -- "$repo/crates/tatarus-policy/floor/release-1a.cedar" "$rootfs/usr/share/tatarusgate/policy/"

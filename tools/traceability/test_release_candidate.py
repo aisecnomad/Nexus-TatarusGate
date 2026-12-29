@@ -40,7 +40,7 @@ class Review(unittest.TestCase):
         commit = self.git("rev-parse", "HEAD")
         self.git("update-ref", "refs/remotes/origin/main", commit)
         self.git("tag", "-a", "v1.2.3", "-m", "candidate")
-        deployment = deploy(self.root, commit)
+        deployment = deploy(self.root, commit, armed=True)
         self.manifest = self.root / "deployment"
         self.args = argparse.Namespace(
             action="inventory", binaries=self.binaries, commit=commit, tag="v1.2.3",
@@ -68,7 +68,7 @@ class Review(unittest.TestCase):
         self.enterContext(patch.object(acceptance, "load", return_value=self.observations))
         self.enterContext(patch("qualification_profile.PRODUCTION_DRILL_DAYS", 1))
         self.enterContext(patch("qualification_profile.PRODUCTION_DRILL_MINUTES", 2))
-        stage(self.root, self.observations)
+        stage(self.root, self.observations, armed=True)
 
     def git(self, *args):
         return subprocess.run(
@@ -157,7 +157,7 @@ class Review(unittest.TestCase):
             claim = gate["id"]
             path = self.root / (claim + ".capture")
             if claim == "RC-10":
-                capture = route(self.root, identity, qualification)
+                capture = route(self.root, identity, qualification, armed=True)
             else:
                 capture = read(path) | {"profile": qualification}
                 if claim == "RC-6":
@@ -326,14 +326,15 @@ class Review(unittest.TestCase):
         other = b"another build"
         images = distribution(self.args.commit)
         images["programs"]["tatarus-wald"] = hashlib.sha256(other).hexdigest()
+        images["files"]["bin/tatarus-wald"] = {"bytes": len(other), "sha256": images["programs"]["tatarus-wald"]}
         write(self.root / "images", images)
         self.manifest.write_bytes(deployment_manifest.describe(
-            self.args.image_inventory.read_bytes(), values(), inventory()[0], "gateway", "gateway"))
+            self.args.image_inventory.read_bytes(), values(armed=True), inventory()[0], "gateway", "gateway"))
         identity = self.observations["candidate"]
         identity["deployment_sha256"] = hashlib.sha256(self.manifest.read_bytes()).hexdigest()
         for row in self.observations["gates"][:-1]:
             row["result"]["candidate"] = dict(identity)
-        stage(self.root, self.observations)
+        stage(self.root, self.observations, armed=True)
         with self.assertRaisesRegex(ValueError, "deployed image holds other programs"):
             candidate.check(self.args)
         # Putting that program among the reviewed binaries does not make it the signed one.
@@ -355,7 +356,7 @@ class Review(unittest.TestCase):
             candidate.check(self.args)
         self.args.environment = "lab"
         self.manifest.write_bytes(deployment_manifest.describe(
-            self.args.image_inventory.read_bytes(), values(), inventory()[0], "gateway", "other"))
+            self.args.image_inventory.read_bytes(), values(armed=True), inventory()[0], "gateway", "other"))
         with self.assertRaisesRegex(ValueError, "deployment candidate"):
             candidate.check(self.args)
         self.manifest.write_bytes(b"manifest 2")

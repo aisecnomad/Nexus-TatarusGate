@@ -25,7 +25,8 @@ and said nothing about the images they ran.
    image. `distribution.json` records their digests and the image of every
    container that a qualified deployment runs. That leaves out the approval
    verifier and the scheduled reconciliation, which such a deployment keeps
-   off.
+   off. The inventory retains the stock Envoy index and selects its
+   Linux amd64 manifest for the chart, the scan and the cluster comparison.
 2. **Both CI jobs use the same files.** The distribution job retains the
    programs in the artifact that the daily workflow signs. The rehearsal job
    waits for it and packages those files.

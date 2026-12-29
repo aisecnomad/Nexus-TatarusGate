@@ -280,6 +280,9 @@ jobs:
           envoy_amd64_digest=$(docker buildx imagetools inspect --raw "$envoy_ref" \
             | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else error("expected unique linux/amd64 Envoy manifest") end')
           envoy_amd64_ref="${envoy_repo}@${envoy_amd64_digest}"
+          jq -e --arg index "$envoy_ref" --arg child "$envoy_amd64_ref" \
+            '.envoy_index == $index and .containers.gateway.gateway == $child' \
+            "$RUNNER_TEMP/engineering-distribution/distribution.json" > /dev/null
           docker pull --platform linux/amd64 "$envoy_amd64_ref"
           envoy_config_digest=$(docker image inspect --format '{{.Id}}' "$envoy_amd64_ref")
           (

@@ -152,9 +152,12 @@ The Helm rehearsal remains read-only.
 - `claim_collect` checks the structure of individual observation records.
   The collector must independently establish which attempts were refused.
   Missing responses and transport errors are inconclusive.
-- `claim_captures.stage_claim(proofs, candidate, claim, source, source_sha256)`
+- `claim_captures.stage_claim(proofs, candidate, claim, source, source_sha256, deployment=manifest_path, image_inventory=inventory_path)`
   checks a separately collected measurement against its reviewed digest,
-  candidate and test-environment inventory. Use a private directory outside
+  candidate, deployment manifest and test-environment cluster. Supply the
+  verified build’s `distribution.json` as the image inventory. The temporary
+  read diagnostic has an extra checker Pod and only checks topology, so its
+  inventory cannot qualify a release. Use a private directory outside
   the checkout with the pinned cluster files and any required day file or
   route plan. Staging creates one new capture and returns its digest. It
   never writes a pass index. The complete review still needs independent

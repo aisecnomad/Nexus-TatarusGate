@@ -101,6 +101,7 @@ def node(name, **changes):
 
 SERVICES = "registry.invalid/tatarusgate@sha256:" + "5" * 64
 ENVOY = "registry.invalid/envoy@sha256:" + "6" * 64
+ENVOY_INDEX = "registry.invalid/envoy@sha256:" + "a" * 64
 ROOTS, ACCESS = "7" * 64, "8" * 64
 ADAPTERS = "security-adapters.json"
 IMAGES = {
@@ -121,9 +122,12 @@ def program(name):
 def distribution(commit="b" * 40):
     """What the checks read of the distribution.json that a build writes."""
     programs = ("tatarus-connector", "tatarus-extproc-server", "tatarus-tokend", "tatarus-wald", "tatarusctl")
+    digests = {name: hashlib.sha256(program(name)).hexdigest() for name in programs}
     return {"version": "1", "binary_source_commit": commit, "packaging_source_commit": commit,
-            "files": {"tatarusgate-1.tgz": {"bytes": 1, "sha256": "9" * 64}}, "containers": IMAGES,
-            "programs": {name: hashlib.sha256(program(name)).hexdigest() for name in programs}}
+            "files": {"tatarusgate-1.tgz": {"bytes": 1, "sha256": "9" * 64},
+                      **{f"bin/{name}": {"bytes": len(program(name)), "sha256": digest}
+                         for name, digest in digests.items()}},
+            "containers": IMAGES, "oci_image": SERVICES, "envoy_index": ENVOY_INDEX, "programs": digests}
 
 
 def values(*, armed=False):
@@ -143,17 +147,24 @@ def pod(workload, on, *, armed=False):
     if replica:
         labels["tatarusgate.io/replica"] = replica
     listed = [{"name": name, "image": image} for name, image in IMAGES.get(workload, {}).items()]
+    binaries = {"gateway": "envoy", "processor": "tatarus-extproc-server", "connector": "tatarus-connector",
+                "backend": "tatarus-connector", "tokend": "tatarus-tokend", "wal": "tatarus-wald"}
     for container in listed:
+        name = container["name"]
+        container["command"] = ["/usr/local/bin/" + binaries.get(name, "tatarusctl")]
+        container["args"] = (["stage-runtime"] if name.startswith("stage-") else
+                             {"gateway": ["-c", "/etc/tatarus/envoy.yaml"], "backend": ["backend"]}.get(name, ["serve"]))
         if container["name"] in ("processor", "connector"):
-            container["args"] = ["serve", "--trust-roots-sha256", ROOTS]
+            container["args"] += ["--trust-roots-sha256", ROOTS]
         if container["name"] == "processor":
             container["args"] += ["--wal-access-version", "3", "--wal-access-sha256", ACCESS, *(
                 ["--security-adapters", "/run/tatarus/config/" + ADAPTERS] if armed else ["--evaluation-adapters"])]
     staged = [container for container in listed if container["name"].startswith("stage-")]
     served = [container for container in listed if container not in staged]
     # A node reports the image it runs beside the image that was asked for.
-    running = [[{"name": container["name"], "imageID": container["image"]} for container in group]
-               for group in (staged, served)]
+    running = [[{"name": container["name"], "imageID": container["image"], "state": state, "ready": True}
+                for container in group]
+               for group, state in ((staged, {"terminated": {"exitCode": 0}}), (served, {"running": {}}))]
     return {"apiVersion": "v1", "kind": "Pod",
             "metadata": {"name": f"gateway-{workload}-0", "namespace": "gateway", "labels": labels},
             "spec": {"nodeName": on, "initContainers": staged, "containers": served},
@@ -275,13 +286,16 @@ class Review(unittest.TestCase):
         self.enterContext(patch.object(review.profile, "PRODUCTION_DRILL_DAYS", 1))
         self.enterContext(patch.object(review.profile, "PRODUCTION_DRILL_MINUTES", 2))
         self.enterContext(patch.object(review, "floor_sha256_for_commit", return_value=review.read(review.FLOOR)[1]))
-        self.deployment = deploy(self.root)
+        self.deployment = deploy(self.root, armed=True)
         self.identity = {"commit": "b" * 40, "environment": "lab", "deployment_sha256": self.deployment.sha256}
         self.gates = [{"id": key, "result": {
             "candidate": self.identity, "outcome": "pass", "level": "deployed",
             "conditions": "observed", "evidence": "https://example.org/" + key,
         }} for key in acceptance.RELEASE_1A]
-        stage(self.root, {"candidate": self.identity, "gates": self.gates})
+        self.stage()
+
+    def stage(self):
+        stage(self.root, {"candidate": self.identity, "gates": self.gates}, armed=self.deployment.adapters)
 
     def check(self):
         return review.collect(self.root, self.identity, self.deployment, self.gates, series=True)
@@ -340,7 +354,7 @@ class Review(unittest.TestCase):
             ("RC-10", lambda x: x["runs"]["normal"]["gateway"]["samples"][0].update(outcome="error")),
         ):
             with self.subTest(key=key):
-                stage(self.root, {"candidate": self.identity, "gates": self.gates})
+                self.stage()
                 self.change(key, edit)
                 with self.assertRaisesRegex(ValueError, key):
                     self.check()
@@ -414,14 +428,34 @@ class Review(unittest.TestCase):
 
         self.change("RC-10", change)
 
-    def arm(self):
-        """Stage the same deployment with the security adapters in place of evaluation mode."""
-        self.deployment = deploy(self.root, armed=True)
+    def set_adapters(self, *, armed):
+        self.deployment = deploy(self.root, armed=armed)
         self.identity["deployment_sha256"] = self.deployment.sha256
-        stage(self.root, {"candidate": self.identity, "gates": self.gates}, armed=True)
+        self.stage()
+
+    def test_unarmed_receipts_cannot_pass_a_bundle_or_individual_review(self):
+        self.set_adapters(armed=False)
+        with self.assertRaisesRegex(ValueError, "RC-9 requires armed security adapters"):
+            self.check()
+        # Keep the receipt capture, profile and cluster pins internally consistent.
+        # The deployment itself cannot have produced these receipts.
+        for profile in ("production", "test-environment"):
+            cluster = self.root / "cluster"
+            write(cluster, read(cluster) | {"profile": profile})
+            capture, index = self.root / "RC-9.capture", self.root / "RC-9"
+            pin = write(capture, read(capture) | {"profile": profile})
+            write(index, read(index) | {"capture_sha256": pin})
+            review.inspect(self.root, "RC-9", self.identity, qualification=profile)
+            args = ["--deployment", str(self.root / "deployment"), "--image-inventory", str(self.root / "images"),
+                    "--environment", "lab", "--commit", self.identity["commit"], "--proofs", str(self.root),
+                    "--profile", profile, "--claim", "RC-9"]
+            with self.subTest(profile=profile), contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(review.main(args), 1)
+                self.assertIn("RC-9 requires armed security adapters", err.getvalue())
+                self.assertEqual(out.getvalue(), "")
 
     def test_a_route_that_serves_a_call_without_what_it_needs_is_refused(self):
-        self.arm()
         self.check()
         for name in ("processor", "tokend", "wal-quorum", "revocation", "connector", "backend", "opa", "openfga"):
             # One served call of a hundred stays within every budget of the plan.
@@ -443,7 +477,7 @@ class Review(unittest.TestCase):
 
         for name in ("wal-0", "wal-1", "wal-2"):
             with self.subTest(name=name):
-                stage(self.root, {"candidate": self.identity, "gates": self.gates})
+                self.stage()
                 self.change_route(stop(name))
                 with self.assertRaisesRegex(ValueError, f"^RC-10 shows too few calls served without {name}$"):
                     self.check()
@@ -474,21 +508,22 @@ class Review(unittest.TestCase):
         def refused(edit):
             self.change_route(edit)
             with self.assertRaisesRegex(ValueError, "exactly the dependencies of the deployed route"):
-                self.check()
+                review.collect(self.root, self.identity, self.deployment, selected=("RC-10",))
 
+        self.set_adapters(armed=False)
+        review.collect(self.root, self.identity, self.deployment, selected=("RC-10",))
         names = read(self.root / "RC-10.plan")["dependencies"]
         for edit in (only("tokend"), rename("tokend", "mint"), add("opa"),
                      *(only(*(other for other in names if other != name)) for name in names)):
-            stage(self.root, {"candidate": self.identity, "gates": self.gates})
+            self.stage()
             refused(edit)
-        self.arm()
+        self.set_adapters(armed=True)
         for name in ("opa", "openfga", "vault", "receipt-ledger"):
-            stage(self.root, {"candidate": self.identity, "gates": self.gates}, armed=True)
+            self.stage()
             names = read(self.root / "RC-10.plan")["dependencies"]
             refused(only(*(other for other in names if other != name)))
 
     def test_a_vault_or_ledger_outage_needs_a_figure_and_no_particular_outcome(self):
-        self.arm()
         self.check()
 
         def stop(plan, runs):

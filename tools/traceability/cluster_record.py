@@ -38,6 +38,19 @@ SCHEMA = "tatarus.cluster-record.v1"
 REPLICA_LABEL = ("app.kubernetes.io/component", "wal")
 REPLICAS = 3
 IMAGE = re.compile(r"[^\s@]+@(sha256:[0-9a-f]{64})")
+# A shared services image alone does not identify the program. These are the
+# commands and first arguments in the chart's workloads.yaml and tg.roleArgs.
+COMMANDS = {
+    "gateway": ("envoy", "-c"),
+    "processor": ("tatarus-extproc-server", "serve"),
+    "connector": ("tatarus-connector", "serve"),
+    "backend": ("tatarus-connector", "backend"),
+    "tokend": ("tatarus-tokend", "serve"),
+    "revocation": ("tatarusctl", "serve"),
+    "wal": ("tatarus-wald", "serve"),
+}
+PILOT = "--engineering-approval-pilot"
+TEST_OPTIONS = {PILOT, "--test-environment-approval-listen", "--test-environment-evaluation-custody"}
 # The standalone node check can omit Pods. Every supplied document, including
 # JSON null, must go through the Pod inventory validator.
 _PODS_OMITTED = object()
@@ -178,12 +191,28 @@ def workload(pod: dict, release: str) -> str | None:
 
 def named(parent: dict, key: str) -> dict[str, dict]:
     """Return the containers, or the container statuses, that a Pod lists under one key."""
-    items = parent.get(key) or []
+    items = parent.get(key)
+    if items is None:
+        items = []
     require(isinstance(items, list) and all(isinstance(item, dict) and text(item.get("name")) for item in items),
             "malformed containers in the inventory")
     result = {item["name"]: item for item in items}
     require(len(result) == len(items), "duplicate container name in the inventory")
     return result
+
+
+def active(kind: str, container: dict, status: dict) -> bool:
+    """A Running Pod can still contain failed, unready or restarting containers."""
+    state = status.get("state")
+    if not isinstance(state, dict):
+        return False
+    if container["name"].startswith("stage-"):
+        terminated = state.get("terminated")
+        return (kind == "initContainer" and container.get("restartPolicy") is None
+                and state.keys() == {"terminated"} and isinstance(terminated, dict)
+                and type(terminated.get("exitCode")) is int and terminated["exitCode"] == 0)
+    return (kind == "container" and status.get("ready") is True
+            and state.keys() == {"running"} and isinstance(state["running"], dict))
 
 
 def containers(pod: dict) -> dict[str, dict]:
@@ -195,19 +224,48 @@ def containers(pod: dict) -> dict[str, dict]:
         require(reported.keys() <= declared.keys() and not declared.keys() & found.keys(),
                 "a Pod's containers and their statuses disagree")
         for name, container in declared.items():
+            status = reported.get(name, {})
             found[name] = {"names": image_digest(container.get("image")),
-                           "runs": image_digest(reported.get(name, {}).get("imageID")),
+                           "runs": image_digest(status.get("imageID")),
+                           "active": active(kind, container, status),
+                           "command": container.get("command"),
                            "args": container.get("args")}
     return found
 
 
-def given(args, option: list[str]) -> bool:
+def given(args: list[str], option: list[str]) -> bool:
     """Whether a program is started with this option, once and with this value."""
-    return (isinstance(args, list) and args.count(option[0]) == 1
-            and args[args.index(option[0]):][:len(option)] == option)
+    names = {option[0]}
+    if option[0] in ("--security-adapters", "--evaluation-adapters"):
+        names = {"--security-adapters", "--evaluation-adapters"}
+    positions = [i for i, arg in enumerate(args) if arg.partition("=")[0] in names]
+    return len(positions) == 1 and args[positions[0]:positions[0] + len(option)] == option
 
 
-def check_workload(name: str, running: dict[str, dict], deployment) -> list[str]:
+def check_command(name: str, container: str, image: dict, deployment, qualification: str) -> list[str]:
+    """Check the program, its mode and the options pinned by this deployment."""
+    refusals = []
+    binary, first = ("tatarusctl", "stage-runtime") if container.startswith("stage-") else COMMANDS[container]
+    args = image["args"]
+    # The chart passes literal arguments. Kubelet expands $(VAR) before
+    # exec, so an inventory containing it cannot identify the options.
+    if not isinstance(args, list) or not all(isinstance(arg, str) and "$(" not in arg for arg in args):
+        args = []
+    if image["command"] != [f"/usr/local/bin/{binary}"] or args[:1] != [first]:
+        refusals.append(f"{name}/{container} is not started with the chart's command")
+    flags = {arg.partition("=")[0] for arg in args}
+    if flags & TEST_OPTIONS and not (qualification == profile.TEST_ENVIRONMENT
+                                     and container == "processor" and deployment.adapters and PILOT in flags):
+        refusals.append(f"{name}/{container} uses approval pilot options outside an armed test environment")
+    timing = [arg for arg in args if arg.partition("=")[0] == "--drill-timing"]
+    if timing != (["--drill-timing"] if container == "revocation" and deployment.drill_timing else []):
+        refusals.append("revocation drill timing differs from the manifest")
+    refusals += [f"{name} is not started with the manifest's {option[0]}"
+                 for option in deployment.options.get(container, ()) if not given(args, option)]
+    return refusals
+
+
+def check_workload(name: str, running: dict[str, dict], deployment, qualification: str) -> list[str]:
     """Return the reasons one Pod is refused. They name only what the chart itself names."""
     refusals = []
     images = deployment.containers[name]
@@ -221,18 +279,20 @@ def check_workload(name: str, running: dict[str, dict], deployment) -> list[str]
             refusals.append(f"{name}/{container} is not identified by an image digest")
         elif not image["names"] == image["runs"] == digest:
             refusals.append(f"{name}/{container} runs another image than the inventory lists")
-    # The chart names the container of a program after its workload.
-    args = running.get(name, {}).get("args")
-    refusals += [f"{name} is not started with the manifest's {option[0]}"
-                 for option in deployment.options.get(name, ()) if not given(args, option)]
+        elif not image["active"]:
+            expected = "a completed init container" if container.startswith("stage-") else "a ready running container"
+            refusals.append(f"{name}/{container} is not {expected}")
+        else:
+            refusals += check_command(name, container, image, deployment, qualification)
     return refusals
 
 
-def check_deployment(nodes, pods, deployment) -> tuple[list[str], dict]:
+def check_deployment(nodes, pods, deployment, qualification: str = profile.PRODUCTION) -> tuple[list[str], dict]:
     """Return the reasons this cluster is not the deployment, and the image every container runs.
 
     `deployment` is what deployment_manifest.load returns.
     """
+    qualification = profile.require_profile(qualification)
     refusals = []
     if other := sum(version != deployment.kubernetes_version for version in kubelet_versions(nodes)):
         refusals.append(f"{other} node(s) run another Kubernetes version than the manifest names")
@@ -247,14 +307,16 @@ def check_deployment(nodes, pods, deployment) -> tuple[list[str], dict]:
             continue
         found[name] = containers(pod)
         # A node still reports the images of a Pod that stopped.
-        if pod["status"].get("phase") != "Running" or pod["spec"].get("nodeName") not in machines:
+        if (pod["status"].get("phase") != "Running" or pod["spec"].get("nodeName") not in machines
+                or pod["metadata"].get("deletionTimestamp") is not None):
             refusals.append(f"{name} is not Running on a listed node")
     if elsewhere:
         refusals.append(f"{elsewhere} Pod(s) are not in the namespace the manifest names")
     if extra:
         refusals.append(f"{extra} Pod(s) are more than the one Pod of each workload in the image inventory")
     for name in deployment.containers:
-        refusals += check_workload(name, found[name], deployment) if name in found else [f"{name} has no Pod"]
+        refusals += (check_workload(name, found[name], deployment, qualification)
+                     if name in found else [f"{name} has no Pod"])
     return refusals, {name: {container: image["runs"] for container, image in running.items()}
                       for name, running in found.items()}
 
@@ -268,7 +330,7 @@ def check(nodes, pods=_PODS_OMITTED, qualification: str = profile.PRODUCTION, de
         refusals += check_replicas(pods, names)
         summary["log_replica_nodes"] = REPLICAS
     if deployment is not None:
-        reasons, summary["containers"] = check_deployment(nodes, pods, deployment)
+        reasons, summary["containers"] = check_deployment(nodes, pods, deployment, qualification)
         refusals += reasons
     require(not refusals, "; ".join(refusals))
     return summary

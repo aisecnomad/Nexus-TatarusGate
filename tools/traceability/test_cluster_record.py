@@ -17,10 +17,10 @@ import release_drills
 from test_qualify_1a import deploy, inventory, pod, read, stage, stage_cluster, write
 
 
-def kind_cluster(name="tatarus-review"):
+def kind_cluster(name="tatarus-review", *, armed=False):
     """What one control plane and two workers made by kind report: one kernel, one board."""
     names = (f"{name}-control-plane", f"{name}-worker", f"{name}-worker2")
-    nodes, pods = inventory(names)
+    nodes, pods = inventory(names, armed=armed)
     for item in nodes["items"]:
         item["spec"]["providerID"] = f"kind://docker/{name}/{item['metadata']['name']}"
         item["status"]["nodeInfo"].update(bootID="7f1d0c53-6c0b-4f0e-9d53-0a3c1f1f0d11",
@@ -290,9 +290,79 @@ class Containers(unittest.TestCase):
         # inventory escapes the checks of the machines and the Kubernetes version.
         for change in (lambda p: p["status"].update(phase="Failed"), lambda p: p["status"].update(phase="Pending"),
                        lambda p: p["status"].pop("phase"), lambda p: p["spec"].update(nodeName="elsewhere"),
-                       lambda p: p["spec"].update(nodeName=["north"]), lambda p: p["spec"].pop("nodeName")):
+                       lambda p: p["spec"].update(nodeName=["north"]), lambda p: p["spec"].pop("nodeName"),
+                       lambda p: p["metadata"].update(deletionTimestamp="2026-01-01T00:00:00Z")):
             self.assertEqual(self.refused(lambda pods: change(pods["gateway"])),
                              "gateway is not Running on a listed node")
+
+    def test_running_phase_alone_is_insufficient_for_a_deployment(self):
+        for status in ({"ready": False}, {"ready": 1}, {"state": {"waiting": {"reason": "CrashLoopBackOff"}}},
+                       {"state": {"terminated": {"exitCode": 0}}}, {"state": {"running": None}},
+                       {"state": {"running": {}, "waiting": {}}}, {"state": None}):
+            with self.subTest(status=status):
+                self.assertIn("connector/backend is not a ready running container",
+                              self.refused(lambda p: p["connector"]["status"]["containerStatuses"][1].update(status)))
+        for state in ({"terminated": {"exitCode": 1}}, {"terminated": {"exitCode": False}},
+                      {"running": {}}, {"terminated": {}}, {}):
+            with self.subTest(state=state):
+                self.assertIn("wal-0/stage-inputs is not a completed init",
+                              self.refused(lambda p: p["wal-0"]["status"]["initContainerStatuses"][0].update(state=state)))
+        nodes, pods = inventory()
+        pods["items"][0]["status"].pop("containerStatuses")
+        self.assertEqual(cluster.check(nodes, pods)["log_replica_nodes"], 3)
+        with self.assertRaisesRegex(ValueError, "wal-0/wal is not identified"):
+            cluster.check(nodes, pods, deployment=self.deployment)
+
+    def test_stagers_and_services_cannot_change_container_kinds(self):
+        for kind in ("initContainer", "ephemeralContainer"):
+            def move_backend(pods):
+                item = pods["connector"]
+                item["spec"].setdefault(kind + "s", []).append(item["spec"]["containers"].pop())
+                item["status"].setdefault(kind + "Statuses", []).append(item["status"]["containerStatuses"].pop())
+            with self.subTest(kind=kind):
+                self.assertIn("connector/backend is not a ready running container", self.refused(move_backend))
+        self.assertIn("connector/stage-inputs is not a completed init", self.refused(
+            lambda p: p["connector"]["spec"]["initContainers"][0].update(restartPolicy="Always")))
+
+    def test_a_shared_image_does_not_authorize_another_command(self):
+        for group, index, change in (
+            ("containers", 0, {"command": ["/usr/local/bin/tatarusctl"]}),
+            ("containers", 1, {"args": ["serve"]}),
+            ("initContainers", 0, {"args": ["kill"]}),
+            ("initContainers", 1, {"command": None}),
+            ("containers", 1, {"args": ["backend", 7]}),
+            ("containers", 1, {"args": ["backend", "$(HIDDEN)"]}),
+        ):
+            with self.subTest(change=change):
+                reason = self.refused(lambda p: p["connector"]["spec"][group][index].update(change))
+                self.assertIn("is not started with the chart's command", reason)
+
+    def test_options_cannot_be_repeated_or_contradict_the_manifest(self):
+        for extra, reason in (("--trust-roots-sha256=other", "--trust-roots-sha256"),
+                              ("--security-adapters=other", "--evaluation-adapters")):
+            self.assertIn("manifest's " + reason,
+                          self.refused(lambda p: p["processor"]["spec"]["containers"][0]["args"].append(extra)))
+        self.assertIn("revocation drill timing differs", self.refused(
+            lambda p: p["revocation"]["spec"]["containers"][0]["args"].append("--drill-timing")))
+
+    def test_approval_pilot_and_evaluation_custody_are_only_for_an_armed_test_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            armed = deploy(Path(directory), armed=True)
+        pilot = ["--engineering-approval-pilot", "/private/pilot"]
+        custody = ["--test-environment-evaluation-custody", "--test-environment-approval-listen"]
+        for options in (pilot, ["--engineering-approval-pilot=/private/pilot"], pilot + custody):
+            with self.subTest(options=options):
+                nodes, pods = inventory(armed=True)
+                pods["items"][3]["spec"]["containers"][0]["args"] += options
+                with self.assertRaisesRegex(ValueError, "outside an armed test environment") as caught:
+                    cluster.check(nodes, pods, "production", armed)
+                self.assertNotIn("/private", str(caught.exception))
+                cluster.check(nodes, pods, "test-environment", armed)
+        for options in (pilot, custody):
+            nodes, pods = inventory()
+            pods["items"][3]["spec"]["containers"][0]["args"] += options
+            with self.assertRaisesRegex(ValueError, "outside an armed test environment"):
+                cluster.check(nodes, pods, "test-environment", self.deployment)
 
     def test_the_pods_run_with_the_values_of_the_manifest(self):
         reason = " is not started with the manifest's "
@@ -354,13 +424,13 @@ class Qualifier(unittest.TestCase):
         self.enterContext(patch.object(release_drills.profile, "PRODUCTION_DRILL_MINUTES", 2))
         self.enterContext(patch.object(review, "floor_sha256_for_commit",
                                        return_value=review.read(review.FLOOR)[1]))
-        self.deployment = deploy(self.root)
+        self.deployment = deploy(self.root, armed=True)
         self.identity = {"commit": "b" * 40, "environment": "lab", "deployment_sha256": self.deployment.sha256}
         self.gates = [{"id": key, "result": {
             "candidate": self.identity, "outcome": "pass", "level": "deployed",
             "conditions": "observed", "evidence": "https://example.org/" + key,
         }} for key in acceptance.RELEASE_1A]
-        stage(self.root, {"candidate": self.identity, "gates": self.gates})
+        stage(self.root, {"candidate": self.identity, "gates": self.gates}, armed=True)
 
     def run_cli(self, *extra):
         args = ["--deployment", self.root / "deployment", "--image-inventory", self.root / "images",
@@ -373,7 +443,7 @@ class Qualifier(unittest.TestCase):
 
     def test_passing_observations_from_a_kind_cluster_do_not_qualify_any_claim(self):
         self.assertEqual(self.run_cli()[0], 0)
-        stage_cluster(self.root, self.identity, *kind_cluster())
+        stage_cluster(self.root, self.identity, *kind_cluster(armed=True))
         for extra in ((), ("--claim", "RC-7"), ("--claim", "RC-2"), ("--include-series",)):
             status, out, err = self.run_cli(*extra)
             self.assertEqual((status, out), (1, ""))
@@ -384,7 +454,7 @@ class Qualifier(unittest.TestCase):
             review.collect(self.root, self.identity, self.deployment, self.gates)
 
     def test_no_claim_qualifies_on_images_the_signed_inventory_does_not_list(self):
-        nodes, pods = inventory()
+        nodes, pods = inventory(armed=True)
         pods["items"][3]["status"]["containerStatuses"][0]["imageID"] = Containers.OTHER
         stage_cluster(self.root, self.identity, nodes, pods)
         for extra in ((), ("--claim", "RC-7")):
@@ -394,7 +464,7 @@ class Qualifier(unittest.TestCase):
                                   "processor/processor runs another image than the inventory lists\n")
 
     def test_a_test_environment_runs_the_images_of_its_build_as_well(self):
-        nodes, pods = kind_cluster()
+        nodes, pods = kind_cluster(armed=True)
         pods["items"][3]["status"]["containerStatuses"][0]["imageID"] = Containers.OTHER
         stage_cluster(self.root, self.identity, nodes, pods)
         write(self.root / "cluster", read(self.root / "cluster") | {"profile": "test-environment"})

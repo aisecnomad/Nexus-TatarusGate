@@ -233,6 +233,12 @@ def reconciliation(data):
     return ids
 
 
+def require_receipt_adapters(claim, deployment):
+    """Only the processor with armed security adapters can emit the receipts RC-9 joins."""
+    if claim == "RC-9":
+        require(deployment.adapters is True, "RC-9 requires armed security adapters for receipts")
+
+
 def outages(runs, adapters):
     """A gateway that fails open is faster, so no latency budget notices it. Count what it served."""
     needs = (*ROUTE_NEEDS, *(ADAPTERS_NEED if adapters else ()))
@@ -337,6 +343,7 @@ def collect(proofs, candidate, deployment, claims=None, *, series=False, selecte
         raise ValueError(f"cluster inventory refused: {error}") from error
     results, pins, computed = {}, {}, {}
     for claim in selected:
+        require_receipt_adapters(claim, deployment)
         try:
             results[claim], pins[claim], computed[claim] = inspect(
                 proofs, claim, candidate, expected.get(claim), series, qualification)

@@ -1,5 +1,6 @@
 """The unified image holds the programs of the per-service candidate and no others."""
 
+import argparse
 import hashlib
 import io
 import json
@@ -11,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_governance import job_parts  # noqa: E402
@@ -18,8 +20,13 @@ from test_release_on_main import code_lines  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 RECIPE = ROOT / "deploy/distribution"
+sys.path.insert(0, str(ROOT))
+from deploy.rehearsal.commission import kind_read  # noqa: E402
+from tools.ci import check_image_scan  # noqa: E402
+
 sys.path.insert(0, str(ROOT / "tools/traceability"))
 import deployment_manifest  # noqa: E402
+import build_candidate  # noqa: E402
 
 COMMIT = "a" * 40
 VERSION = "0.1.0-pre.1a.1"
@@ -55,11 +62,16 @@ class ProgramSource(unittest.TestCase):
         (self.candidate / "binaries").mkdir(parents=True)
         for name in PROGRAMS:
             (self.candidate / "binaries" / name).write_text(name)
-        (self.candidate / "inventory.json").write_text("inventory")
+        args = argparse.Namespace(commit=self.commit, tag=None)
+        inventory = build_candidate.unsigned_inventory(args, self.candidate / "binaries")
+        self.encoded = build_candidate.candidate.encode(inventory)
+        (self.candidate / "inventory.json").write_bytes(self.encoded)
         for name in ("cargo", "helm", "python3"):
             executable(self.root / "tools" / name, f'printf "{name} %s\\n" "$*" >> "$ROOT/calls"\n')
         # The last argument of build_candidate.py is its output directory.
         with (self.root / "tools/python3").open("a") as stream:
+            stream.write('case "$3" in deploy/distribution/stage_candidate.py) '
+                         'exec "$PYTHON" -I -B "$STAGER" "$4" "$5" "$6" ;; esac\n')
             stream.write('case "$*" in *build_candidate.py*) ;; *) exit 0 ;; esac\n'
                          'for output; do :; done\nmkdir -p "$output/captures"\n'
                          'echo "error: the compiler said why" > "$output/captures/service.messages.jsonl.stderr"\n'
@@ -71,7 +83,8 @@ class ProgramSource(unittest.TestCase):
         result = subprocess.run(
             ["bash", self.source / "deploy/distribution/build.sh", self.root / "out", *candidate],
             capture_output=True, text=True,
-            env=os.environ | {"PATH": f"{self.root}/tools:{os.environ['PATH']}", "ROOT": str(self.root)})
+            env=os.environ | {"PATH": f"{self.root}/tools:{os.environ['PATH']}", "ROOT": str(self.root),
+                              "PYTHON": sys.executable, "STAGER": str(RECIPE / "stage_candidate.py")})
         self.assertNotEqual(result.returncode, 0)
         self.messages = result.stderr
         calls = self.root / "calls"
@@ -85,7 +98,35 @@ class ProgramSource(unittest.TestCase):
                 self.assertEqual([call for call in calls if call.startswith("cargo")], ["cargo fetch --locked"])
                 self.assertEqual(sum(call.startswith(recipe) for call in calls), 0 if given else 1)
                 self.assertEqual({path.name: path.read_text() for path in (self.root / "input").iterdir()},
-                                 {**{name: name for name in PROGRAMS}, "inventory.json": "inventory"})
+                                 {**{name: name for name in PROGRAMS}, "inventory.json": self.encoded.decode()})
+
+    def test_irregular_or_unverified_inputs_fail_before_any_packaging(self):
+        path = self.candidate / "binaries" / PROGRAMS[0]
+        saved = path.read_bytes()
+        for malformed in ("wrong-bytes", "symlink", "duplicate", "extra", "fifo"):
+            with self.subTest(malformed=malformed):
+                if malformed == "wrong-bytes":
+                    path.write_bytes(b"different")
+                elif malformed == "symlink":
+                    replacement = self.root / "other"
+                    replacement.write_bytes(saved)
+                    path.unlink()
+                    path.symlink_to(replacement)
+                elif malformed == "duplicate":
+                    (self.candidate / "inventory.json").write_bytes(b'{"commit":"other",' + self.encoded[1:])
+                elif malformed == "extra":
+                    (path.parent / "extra").write_bytes(saved)
+                else:
+                    path.unlink()
+                    os.mkfifo(path)
+                calls = self.build(self.candidate)
+                self.assertIn("could not stage candidate", self.messages)
+                self.assertFalse(any("build-packages.py" in call for call in calls))
+                self.assertFalse((self.root / "input").exists())
+                path.unlink()
+                path.write_bytes(saved)
+                (self.candidate / "inventory.json").write_bytes(self.encoded)
+                (path.parent / "extra").unlink(missing_ok=True)
 
     def test_a_named_candidate_that_is_absent_is_not_replaced_by_a_build(self):
         for given in ("", self.root / "absent"):
@@ -174,6 +215,18 @@ class BuildRecord(unittest.TestCase):
             self.add(archive, f"{name}/build-info.json", json.dumps(native).encode())
         self.layers = [{"usr/bin/base": b"base"}, {f"usr/local/bin/{name}": data for name, data in self.programs.items()}]
         self.image()
+        self.index_path = self.root / "envoy-index.json"
+        self.amd64 = {"platform": {"os": "linux", "architecture": "amd64"},
+                      "digest": ENVOY.split("@")[1], "size": 100,
+                      "mediaType": "application/vnd.oci.image.manifest.v1+json"}
+        self.arm64 = {**self.amd64, "platform": {"os": "linux", "architecture": "arm64"},
+                      "digest": "sha256:" + "a" * 64}
+        self.index([self.arm64, self.amd64])
+
+    def index(self, children, media_type="application/vnd.oci.image.index.v1+json"):
+        raw = json.dumps({"schemaVersion": 2, "mediaType": media_type, "manifests": children}).encode()
+        self.index_path.write_bytes(raw)
+        self.envoy_index = "docker.io/envoyproxy/envoy@sha256:" + sha256(raw)
 
     def write(self, name, value):
         (self.root / name).write_text(json.dumps(value))
@@ -216,17 +269,24 @@ class BuildRecord(unittest.TestCase):
         (self.root / f"{name}.digest").write_text(manifest["digest"] + "\n")
         return manifest["digest"]
 
-    def record(self, envoy=ENVOY):
+    def record(self, envoy=None):
         (self.root / "distribution.json").unlink(missing_ok=True)
         result = subprocess.run(
             [sys.executable, "-I", RECIPE / "manifest.py", self.root, "--binary-source", COMMIT,
-             "--packaging-source", COMMIT, "--envoy-image", envoy], capture_output=True, text=True)
+             "--packaging-source", COMMIT, "--envoy-image", self.envoy_index if envoy is None else envoy,
+             "--envoy-index", self.index_path], capture_output=True, text=True)
         self.assertEqual(result.returncode == 0, (self.root / "distribution.json").exists())
         return result.stderr
 
     def test_the_cluster_check_reads_the_programs_and_every_container(self):
         services = self.image()
         self.assertEqual(self.record(), "")
+        inventory = json.loads((self.root / "distribution.json").read_bytes())
+        self.assertEqual(inventory["envoy_index"], self.envoy_index)
+        self.assertEqual(inventory["containers"]["gateway"]["gateway"], ENVOY)
+        values = (self.root / "image-values.yaml").read_bytes()
+        self.assertEqual(values.decode(), f"images:\n  services: {inventory['oci_image']}\n  envoy: {ENVOY}\n")
+        self.assertEqual(inventory["files"]["image-values.yaml"]["sha256"], sha256(values))
         commit, chart, containers, programs = deployment_manifest.read_images(
             (self.root / "distribution.json").read_bytes())
         self.assertEqual((commit, chart), (COMMIT, sha256((self.root / f"tatarusgate-{VERSION}.tgz").read_bytes())))
@@ -264,6 +324,44 @@ class BuildRecord(unittest.TestCase):
             with self.subTest(envoy=envoy):
                 self.assertIn("name the Envoy image by digest", self.record(envoy))
 
+    def test_the_index_bytes_must_match_the_packaged_chart_pin(self):
+        self.index_path.write_bytes(self.index_path.read_bytes() + b"\n")
+        self.assertEqual(self.record(), "")
+        self.index_path.write_bytes(self.index_path.read_bytes() + b" ")
+        self.assertIn("Envoy image index does not match", self.record())
+
+    def test_the_scanner_and_kind_rehearsal_agree_with_the_inventory(self):
+        self.assertEqual(check_image_scan.read_envoy_pin(ROOT / "deploy/helm/tatarusgate/values.yaml"),
+                         kind_read.ENVOY)
+        self.assertEqual(self.record(), "")
+        inventory = json.loads((self.root / "distribution.json").read_bytes())
+        with patch.object(kind_read, "output", return_value=self.index_path.read_bytes()):
+            self.assertEqual(kind_read.public_image(self.envoy_index), inventory["containers"]["gateway"]["gateway"])
+
+    def test_ambiguous_index_documents_are_rejected_even_when_pinned(self):
+        raw = b'{"manifests":[],' + self.index_path.read_bytes()[1:]
+        self.index_path.write_bytes(raw)
+        self.assertIn("duplicate key", self.record("docker.io/envoyproxy/envoy@sha256:" + sha256(raw)))
+
+    def test_the_envoy_pin_selects_exactly_one_linux_amd64_manifest(self):
+        for children in ([self.arm64], [self.amd64, self.amd64],
+                         [{**self.amd64, "platform": {"os": "windows", "architecture": "amd64"}}]):
+            with self.subTest(children=children):
+                self.index(children)
+                self.assertIn("expected exactly one linux/amd64 Envoy manifest", self.record())
+        for change in ({"digest": "sha256:" + "e" * 63}, {"digest": None},
+                       {"mediaType": "application/vnd.oci.image.index.v1+json"}):
+            with self.subTest(change=change):
+                self.index([{**self.amd64, **change}])
+                self.assertIn("invalid linux/amd64 Envoy manifest", self.record())
+
+    def test_docker_manifest_lists_also_select_the_linux_amd64_child(self):
+        self.index([{**self.amd64, "mediaType": "application/vnd.docker.distribution.manifest.v2+json"}],
+                   media_type="application/vnd.docker.distribution.manifest.list.v2+json")
+        self.assertEqual(self.record(), "")
+        self.assertEqual(json.loads((self.root / "distribution.json").read_bytes())["containers"]["gateway"]["gateway"],
+                         ENVOY)
+
 
 class Workflow(unittest.TestCase):
     """The rehearsal runs the programs that the first job built, checked and retained."""
@@ -284,6 +382,15 @@ class Workflow(unittest.TestCase):
                       "\n".join(steps[download + 1]))
         for step in steps:
             self.assertNotRegex("\n".join(step), r"cargo (\S+ )?build|build_candidate\.py")
+
+    def test_the_scan_checks_both_envoy_pins_before_pulling(self):
+        code = code_lines((ROOT / ".github/workflows/engineering-distribution.yml").read_text(encoding="utf-8"))
+        _, steps = job_parts(code, "commissioned-rehearsal")
+        scan = next("\n".join(step) for step in steps if "docker pull --platform linux/amd64" in "\n".join(step))
+        guard = scan[scan.index('jq -e --arg index "$envoy_ref"'):scan.index("docker pull --platform linux/amd64")]
+        self.assertIn(' --arg child "$envoy_amd64_ref"', guard)
+        self.assertIn(".envoy_index == $index and .containers.gateway.gateway == $child", guard)
+        self.assertIn('"$RUNNER_TEMP/engineering-distribution/distribution.json"', guard)
 
 
 if __name__ == "__main__":

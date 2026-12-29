@@ -45,12 +45,7 @@ if [[ -z $candidate ]]; then
     rm -rf -- "$stage"/candidate-build/target-*
     candidate="$stage/candidate-build/candidate"
 fi
-mkdir -p "$stage/input" "$stage/out/bin"
-for service in tatarus-connector tatarus-extproc-server tatarus-tokend tatarus-wald tatarusctl; do
-    install -m 0755 "$candidate/binaries/$service" "$stage/out/bin/$service"
-    ln "$stage/out/bin/$service" "$stage/input/$service"
-done
-install -m 0644 "$candidate/inventory.json" "$stage/input/inventory.json"
+python3 -I -B deploy/distribution/stage_candidate.py "$candidate" "$stage" "$SOURCE_COMMIT"
 python3 -I deploy/distribution/notices.py --output "$stage/input/THIRD-PARTY-NOTICES.txt" \
     --inventory "$stage/out/cargo-inventory.json" \
     --cyclonedx "$stage/input/cargo.cdx.json"
@@ -71,9 +66,15 @@ tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EP
 chart=deploy/helm/tatarusgate
 HELM="$helm" bash deploy/helm/tatarusgate/ci/render-check.sh
 "$helm" package "$chart" --destination "$stage/out"
+envoy_index=$("$helm" show values "$stage"/out/tatarusgate-*.tgz --jsonpath '{.images.envoy}')
+if [[ ! $envoy_index =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$ ]]; then
+    echo "The packaged chart must name the Envoy image by digest." >&2
+    exit 1
+fi
+docker buildx imagetools inspect --raw "$envoy_index" > "$stage/envoy-index.json"
 python3 -I deploy/distribution/manifest.py "$stage/out" --binary-source "$SOURCE_COMMIT" \
     --packaging-source "$SOURCE_COMMIT" \
-    --envoy-image "$("$helm" show values "$stage"/out/tatarusgate-*.tgz --jsonpath '{.images.envoy}')"
+    --envoy-image "$envoy_index" --envoy-index "$stage/envoy-index.json"
 (cd "$stage/out" && sha256sum --check --strict SHA256SUMS)
 check_source
 mv -nT -- "$stage/out" "$out"

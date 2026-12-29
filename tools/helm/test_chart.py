@@ -626,12 +626,19 @@ class CompositeChartTests(unittest.TestCase):
 
     def deployed(self, overrides: dict) -> tuple[bytes, list[str], list[dict]]:
         """Return the deployment manifest of a render, why its Pods are refused, and the render."""
+        # image-values.yaml installs the selected platform manifest, distinct
+        # from the image index in the packaged chart.
+        defaults = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+        index = defaults["images"]["envoy"]
+        child = index.partition("@")[0] + "@sha256:" + "e" * 64
+        overrides = deep_merge({"images": {"envoy": child}}, overrides)
         documents = render(overrides)
-        values = deep_merge(yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8")),
-                            deep_merge(yaml.safe_load(FIXTURE.read_text(encoding="utf-8")), overrides))
+        values = deep_merge(defaults, deep_merge(yaml.safe_load(FIXTURE.read_text(encoding="utf-8")), overrides))
         inventory = json.dumps({
             "version": build_record.VERSION, "binary_source_commit": "a" * 40, "packaging_source_commit": "a" * 40,
-            "files": {f"tatarusgate-{build_record.VERSION}.tgz": {"sha256": "c" * 64}},
+            "files": {f"tatarusgate-{build_record.VERSION}.tgz": {"sha256": "c" * 64},
+                      **{f"bin/{name}": {"sha256": "d" * 64} for name in build_record.SERVICES}},
+            "oci_image": values["images"]["services"], "envoy_index": index,
             "programs": {name: "d" * 64 for name in build_record.SERVICES},
             "containers": build_record.containers(values["images"]["services"], values["images"]["envoy"]),
         }).encode()
@@ -641,9 +648,11 @@ class CompositeChartTests(unittest.TestCase):
         for workload in by_kind(documents, "Deployment") + by_kind(documents, "StatefulSet"):
             template = workload["spec"]["template"]
             # Every Pod runs on the one node, which reports the image that the chart names.
-            status = {kind + "Statuses": [{"name": container["name"], "imageID": container["image"]}
+            status = {kind + "Statuses": [{"name": container["name"], "imageID": container["image"],
+                                           "state": state, "ready": True}
                                           for container in template["spec"][kind + "s"]]
-                      for kind in ("initContainer", "container")}
+                      for kind, state in (("initContainer", {"terminated": {"exitCode": 0}}),
+                                          ("container", {"running": {}}))}
             pods.append({"kind": "Pod", "spec": {**template["spec"], "nodeName": "node"},
                          "status": {**status, "phase": "Running"}, "metadata": {
                 **template["metadata"], "name": workload["metadata"]["name"] + "-0", "namespace": "tatarus-system"}})
@@ -655,12 +664,12 @@ class CompositeChartTests(unittest.TestCase):
     def test_the_build_record_lists_every_container_of_the_chart(self) -> None:
         manifests = set()
         for overrides in ({}, {"securityAdaptersConfig": "security-adapters.json", "evaluationAdapters": False},
-                          {"refreshWorkingCertificates": True}):
+                          {"refreshWorkingCertificates": True}, {"revocationDrillTiming": True}):
             with self.subTest(overrides=overrides):
                 written, refusals, _ = self.deployed(overrides)
                 self.assertEqual(refusals, [])
                 manifests.add(written)
-        self.assertEqual(len(manifests), 3)
+        self.assertEqual(len(manifests), 4)
 
     def test_a_renewal_keeps_the_deployment_manifest(self) -> None:
         roles = build_record.containers("", "").keys()

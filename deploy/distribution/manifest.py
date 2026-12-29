@@ -14,6 +14,51 @@ BUNDLE = f"nexus-tatarusgate-{VERSION}-linux-amd64"
 IMAGE = f"tatarusgate-{VERSION}-linux-amd64.oci"
 
 
+def envoy_manifest(reference, path):
+    """Verify the packaged chart's index and pin the one manifest that runs on linux/amd64."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}", reference):
+        raise ValueError("name the Envoy image by digest")
+    repo, digest = reference.split("@sha256:")
+    with path.open("rb") as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("Envoy image index exceeds 1 MiB")
+    # Accept a newline added by the CLI only if the exact index bytes match the pin.
+    if hashlib.sha256(raw).hexdigest() != digest and raw.endswith(b"\n"):
+        raw = raw[:-1]
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("Envoy image index does not match the packaged chart")
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate key in the Envoy image index")
+        return obj
+
+    index = json.loads(raw, object_pairs_hook=unique)
+    if (not isinstance(index, dict) or index.get("schemaVersion") != 2
+            or index.get("mediaType") not in ("application/vnd.oci.image.index.v1+json",
+                                              "application/vnd.docker.distribution.manifest.list.v2+json")
+            or not isinstance(index.get("manifests"), list)):
+        raise ValueError("expected an Envoy image index")
+    children = []
+    for item in index["manifests"]:
+        if not isinstance(item, dict) or not isinstance(item.get("platform", {}), dict):
+            raise ValueError("invalid Envoy platform descriptor")
+        platform = item.get("platform", {})
+        if (platform.get("os"), platform.get("architecture")) == ("linux", "amd64"):
+            children.append(item)
+    if len(children) != 1:
+        raise ValueError("expected exactly one linux/amd64 Envoy manifest")
+    child = children[0]
+    if (child.get("mediaType") not in ("application/vnd.oci.image.manifest.v1+json",
+                                       "application/vnd.docker.distribution.manifest.v2+json")
+            or not isinstance(child.get("digest"), str)
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}", child["digest"])):
+        raise ValueError("invalid linux/amd64 Envoy manifest")
+    return f"{repo}@{child['digest']}"
+
+
 def containers(services, envoy):
     """The containers of deploy/helm/tatarusgate that a qualified deployment runs, with their images.
 
@@ -75,12 +120,15 @@ def main():
     parser.add_argument("--binary-source", required=True)
     parser.add_argument("--packaging-source", required=True)
     parser.add_argument("--envoy-image", required=True, help="images.envoy of the packaged chart")
+    parser.add_argument("--envoy-index", type=Path, required=True, help="raw bytes of that image index")
     args = parser.parse_args()
     for revision in (args.binary_source, args.packaging_source):
         if not re.fullmatch("[a-f0-9]{40}", revision):
             parser.error("source revisions must be full Git commit IDs")
-    if not re.fullmatch(r"[^\s@]+@sha256:[a-f0-9]{64}", args.envoy_image):
-        parser.error("name the Envoy image by digest")
+    try:
+        envoy = envoy_manifest(args.envoy_image, args.envoy_index)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     root = args.directory.resolve()
     tar = f"{BUNDLE}.tar.gz"
     names = [tar, "nexus-tatarusgate_0.1.0~pre.1a.1_amd64.deb", f"tatarusgate-{VERSION}.tgz",
@@ -116,14 +164,14 @@ def main():
         if programs(archive, image_manifest["layers"]) != build["sha256"]:
             raise ValueError("the image does not hold exactly the programs of this build")
     image = f"ghcr.io/aisecnomad/tatarusgate@{digest}"
-    (root / "image-values.yaml").write_text(f"images:\n  services: {image}\n")
+    (root / "image-values.yaml").write_text(f"images:\n  services: {image}\n  envoy: {envoy}\n")
     files["image-values.yaml"] = artifact(root / "image-values.yaml")
     manifest = {
         "version": VERSION, "scope": "engineering", "release_authorized": False,
         "platform": "linux/amd64", "target": build["target"], "debian_depends": build["debian_depends"],
         "binary_source_commit": args.binary_source, "packaging_source_commit": args.packaging_source,
         "oci_image": image, "image_config_digest": config_digest, "programs": build["sha256"],
-        "containers": containers(image, args.envoy_image),
+        "envoy_index": args.envoy_image, "containers": containers(image, envoy),
         "base_image": labels.get("org.opencontainers.image.base.name", ""),
         "floor_sha256": build["asset_sha256"]["share/tatarusgate/policy/release-1a.cedar"],
         "files": files,

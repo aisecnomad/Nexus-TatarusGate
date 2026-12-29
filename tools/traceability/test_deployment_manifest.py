@@ -12,7 +12,7 @@ import unittest
 
 import cluster_record as cluster
 import deployment_manifest as manifest
-from test_qualify_1a import ACCESS, ROOTS, SERVICES, distribution, inventory, values, write
+from test_qualify_1a import ACCESS, ENVOY, ENVOY_INDEX, ROOTS, SERVICES, distribution, inventory, values, write
 
 
 def encoded(record):
@@ -140,11 +140,23 @@ class Check(unittest.TestCase):
         self.assertEqual(self.refused(manifest.encode(record)),
                          "the manifest names another chart than the image inventory")
         for images in ({"services": SERVICES}, {"services": SERVICES, "envoy": SERVICES},
+                       {"services": ENVOY, "envoy": SERVICES}, values()["images"] | {"extra": SERVICES},
+                       values()["images"] | {"envoy": ENVOY_INDEX},
                        values()["images"] | {"envoy": "registry.invalid/envoy:v1"},
                        values()["images"] | {"extra": "registry.invalid/extra@sha256:" + "1" * 64}):
             with self.subTest(images=images):
                 self.assertEqual(self.refused(describe(images=images)),
                                  "the values name other images than the image inventory")
+
+    def test_a_mirror_can_serve_the_same_platform_images_by_digest(self):
+        mirrored = {name: image.replace("registry.invalid", "mirror.invalid") for name, image in values()["images"].items()}
+        deployment = manifest.check(describe(images=mirrored), encoded(distribution()))
+        nodes, pods = inventory()
+        for pod in pods["items"]:
+            for kind in ("container", "initContainer"):
+                for container in pod["spec"][kind + "s"]:
+                    container["image"] = container["image"].replace("registry.invalid", "mirror.invalid")
+        cluster.check(nodes, pods, deployment=deployment)
 
     def test_the_image_inventory_covers_one_commit_the_chart_and_every_container(self):
         def changed(edit):
@@ -161,11 +173,26 @@ class Check(unittest.TestCase):
             self.assertEqual(changed(edit), "the image inventory does not name one source commit")
         for edit in (lambda d: d["files"]["tatarusgate-1.tgz"].update(sha256="x"),
                      lambda d: d["programs"].update(tatarusctl="x"), lambda d: d["programs"].clear(),
+                     lambda d: d["programs"].pop("tatarus-wald"),
+                     lambda d: d["programs"].update(debugger="a" * 64),
                      lambda d: d.update(programs=["tatarusctl"])):
             self.assertEqual(changed(edit), "the image inventory has no digest for the chart or a program")
+        for edit in (lambda d: d["files"].pop("bin/tatarus-wald"),
+                     lambda d: d["files"]["bin/tatarusctl"].update(sha256="a" * 64)):
+            self.assertEqual(changed(edit), "the programs in the image inventory differ from the build's binaries")
         for edit in (lambda d: d["containers"]["wal-1"].update(wal="registry.invalid/tatarusgate:0.1"),
                      lambda d: d["containers"]["wal-1"].clear(), lambda d: d["containers"].clear()):
             self.assertEqual(changed(edit), "the image inventory lists a container without an image digest")
+        for edit in (lambda d: d["containers"].pop("processor"), lambda d: d["containers"]["connector"].pop("backend"),
+                     lambda d: d["containers"]["processor"].update(debugger=SERVICES),
+                     lambda d: d["containers"]["gateway"].update(gateway=SERVICES),
+                     lambda d: d["containers"]["connector"].update(connector=ENVOY),
+                     lambda d: d.update(oci_image=ENVOY)):
+            self.assertEqual(changed(edit),
+                             "the image inventory does not list the chart's exact containers and image roles")
+        for index in (ENVOY, SERVICES, ENVOY_INDEX[:-1], ENVOY_INDEX.replace("/envoy", "/other"), None):
+            self.assertIn("distinct Envoy index and platform image digests",
+                          changed(lambda d: d.update(envoy_index=index)))
         for edit in (lambda d: d.pop("programs"), lambda d: d.pop("containers"), lambda d: d["files"].clear(),
                      lambda d: d.update(containers=[]), lambda d: d.update(containers={"wal-0": SERVICES}),
                      lambda d: d.update(binary_source_commit=[])):
@@ -174,6 +201,7 @@ class Check(unittest.TestCase):
     def test_the_values_pin_the_signed_inputs_and_choose_one_adapter_mode(self):
         pins = "the values pin no trust roots or no WAL access document"
         for change in ({"trustRootsSha256": "0" * 63}, {"walAccess": {"version": 0, "sha256": ACCESS}},
+                       {"trustRootsSha256": "0" * 64}, {"walAccess": {"version": 3, "sha256": "0" * 64}},
                        {"walAccess": {"version": "3", "sha256": ACCESS}},
                        {"walAccess": {"version": True, "sha256": ACCESS}},
                        {"walAccess": {"version": 3, "sha256": "A" * 64}}):
@@ -181,6 +209,7 @@ class Check(unittest.TestCase):
                 self.assertEqual(self.refused(describe(**change)), pins)
         modes = "the values must either arm the security adapters or state evaluation mode"
         for change in ({"evaluationAdapters": False}, {"securityAdaptersConfig": "a.json"},
+                       {"securityAdaptersConfig": "../other", "evaluationAdapters": False},
                        {"evaluationAdapters": 1}, {"securityAdaptersConfig": []}):
             with self.subTest(change=change):
                 self.assertEqual(self.refused(describe(**change)), modes)
@@ -197,6 +226,21 @@ class Check(unittest.TestCase):
         # Without --all, Helm prints null for a release that was installed with the defaults.
         self.assertEqual(self.refused(manifest.describe(images, None, inventory()[0], "gateway", "gateway")), partial)
 
+    def test_drill_timing_requires_an_explicit_evaluation_setting_and_the_corresponding_flag(self):
+        for changes in ({"revocationDrillTiming": 1}, {"revocationDrillTiming": "false"},
+                        {"revocationDrillTiming": True, "evaluationAdapters": False, "securityAdaptersConfig": "a"}):
+            self.assertIn("drill timing requires", self.refused(describe(**changes)))
+        deployment = manifest.check(describe(revocationDrillTiming=True), encoded(distribution()))
+        nodes, pods = inventory()
+        args = pods["items"][-1]["spec"]["containers"][0]["args"]
+        with self.assertRaisesRegex(ValueError, "revocation drill timing differs"):
+            cluster.check(nodes, pods, deployment=deployment)
+        args.append("--drill-timing")
+        cluster.check(nodes, pods, deployment=deployment)
+        args.append("--drill-timing")
+        with self.assertRaisesRegex(ValueError, "revocation drill timing differs"):
+            cluster.check(nodes, pods, deployment=deployment)
+
 
 class CommandLine(unittest.TestCase):
     def setUp(self):
@@ -204,14 +248,14 @@ class CommandLine(unittest.TestCase):
         nodes, pods = inventory()
         self.inputs = {"images": distribution(), "values": values(), "nodes": nodes, "pods": pods}
 
-    def run_cli(self):
+    def run_cli(self, *extra):
         for name, record in self.inputs.items():
             write(self.root / name, record)
         options = {"image-inventory": "images", "values": "values", "nodes": "nodes", "pods": "pods"}
         args = [item for option, name in options.items() for item in ("--" + option, str(self.root / name))]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            status = manifest.main([*args, "--release", "gateway", "--namespace", "gateway"])
+            status = manifest.main([*args, "--release", "gateway", "--namespace", "gateway", *extra])
         return status, out.getvalue(), err.getvalue()
 
     def test_it_writes_the_manifest_of_a_cluster_that_runs_it(self):
@@ -227,6 +271,14 @@ class CommandLine(unittest.TestCase):
         self.inputs["pods"]["items"].pop()
         self.assertEqual(self.run_cli(), (1, "", "Deployment manifest refused: processor is not started with the "
                                                  "manifest's --wal-access-version; revocation has no Pod\n"))
+
+    def test_the_writer_requires_a_test_profile_to_describe_the_pilot(self):
+        self.inputs.update(values=values(armed=True), pods=inventory(armed=True)[1])
+        processor = self.inputs["pods"]["items"][3]["spec"]["containers"][0]
+        processor["args"] += ["--engineering-approval-pilot", "/private/pilot", "--test-environment-evaluation-custody"]
+        self.assertEqual(self.run_cli()[0], 1)
+        self.assertEqual(self.run_cli("--profile", "production")[0], 1)
+        self.assertEqual(self.run_cli("--profile", "test-environment")[0], 0)
 
     def test_an_unreadable_input_is_refused(self):
         self.run_cli()
