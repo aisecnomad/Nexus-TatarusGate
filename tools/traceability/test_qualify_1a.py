@@ -5,6 +5,8 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -56,6 +58,7 @@ def route(root, candidate):
               "max_baseline_errors": 0, "max_gateway_errors": 0}
     plan = {
         "schema": "tatarus.route-plan.v2", "scope": "measured", "candidate": candidate,
+        "profile": "production",
         "baseline_sha256": "c" * 64, "rig": "lab", "versions": {"proxy": "envoy"},
         "bundles": {"d" * 64: 4}, "collector_sha256": "e" * 64, "request_mix": "read-write",
         "workload_sha256": hashlib.sha256(schedule.encode()).hexdigest(), "caches_warm": True,
@@ -164,8 +167,6 @@ def stage(root, dashboard):
 
 class CommitFloorBinding(unittest.TestCase):
     def test_floor_sha256_for_commit_reads_candidate_git_blob_not_working_tree(self):
-        import subprocess
-
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             git = lambda *a: subprocess.run(
@@ -271,6 +272,32 @@ class Review(unittest.TestCase):
                 self.change(key, edit)
                 with self.assertRaisesRegex(ValueError, key):
                     self.check()
+
+    def test_route_plan_binds_the_profile_before_sampling(self):
+        path = self.root / "RC-10.plan"
+        plan = read(path)
+        for selected, other in (("production", "test-environment"), ("test-environment", "production")):
+            with self.subTest(profile=selected):
+                pin = write(path, plan | {"profile": selected})
+                self.change("RC-10", lambda capture: capture.update(plan_sha256=pin))
+                review.inspect(self.root, "RC-10", self.identity, qualification=selected)
+                with self.assertRaisesRegex(ValueError, "profile"):
+                    review.inspect(self.root, "RC-10", self.identity, qualification=other)
+                # Replacing the plan alone cannot move the original capture to another profile.
+                write(path, plan | {"profile": other})
+                with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                    review.inspect(self.root, "RC-10", self.identity, qualification=other)
+
+    def test_route_plan_requires_a_known_profile_even_with_fresh_hashes(self):
+        path = self.root / "RC-10.plan"
+        plan = read(path)
+        del plan["profile"]
+        for patch in ({}, {"profile": None}, {"profile": "unknown"}):
+            with self.subTest(change=patch):
+                pin = write(path, plan | patch)
+                self.change("RC-10", lambda capture: capture.update(plan_sha256=pin))
+                with self.assertRaisesRegex(ValueError, "profile"):
+                    review.inspect(self.root, "RC-10", self.identity, qualification="production")
 
     def test_route_requires_successes_on_the_same_attempts_and_honours_outage_budgets(self):
         def mint_outage(capture):
@@ -461,7 +488,57 @@ class Review(unittest.TestCase):
                 self.check()
 
 
+class TestEnvironmentSeries(unittest.TestCase):
+    def setUp(self):
+        self.manifest = {"start_ms": 60_000, "days": ["7" * 64], "boundary": boundary(),
+                         "deadline_ns": 200, "profile": "test-environment"}
+        self.data = day({}, self.manifest["start_ms"], 60)
+
+    def evaluate(self):
+        return release_drills.evaluate(self.manifest, {}, lambda i, pin: self.data,
+                                       qualification="test-environment")
+
+    def test_each_gateway_must_meet_the_bound_on_its_own_sixty_samples(self):
+        sample = self.data["drills"][17]["gateways"]["east"]
+        sample.update(last_dispatch_ns=999_999_999, first_deny_ns=1_000_000_001)
+        result = self.evaluate()
+        self.assertEqual(result["drills"], 60)
+        self.assertEqual(result["connected_pairs"], 120)
+        self.assertIs(result["supports_thirty_day_claim"], False)
+        self.assertEqual(result["last_dispatch_by_gateway"]["east"]["p99_ns"], 999_999_999)
+        self.assertEqual(result["last_dispatch_by_gateway"]["west"]["p99_ns"], 81)
+        # Pooling 120 pairs would hide this single dispatch at the limit.
+        sample["last_dispatch_ns"] = 1_000_000_000
+        with self.assertRaisesRegex(ValueError, "p99 misses one second"):
+            self.evaluate()
+
+    def test_changed_roster_or_disconnected_sample_cannot_fill_the_window(self):
+        row = self.data["drills"][0]
+        row["gateways"]["west"] = boundary()["stale"]
+        with self.assertRaisesRegex(ValueError, "connected sample per gateway"):
+            self.evaluate()
+        self.data["rosters"]["partial"] = ["west"]
+        row["roster"] = "partial"
+        row["gateways"] = {"west": row["gateways"]["east"]}
+        with self.assertRaisesRegex(ValueError, "connected sample per gateway"):
+            self.evaluate()
+
+    def test_requires_consecutive_utc_minutes_and_both_boundary_checks(self):
+        self.manifest["start_ms"] -= 1
+        with self.assertRaisesRegex(ValueError, "UTC minute"):
+            self.evaluate()
+        self.manifest["start_ms"] += 1
+        for state in ("stale", "unverified"):
+            self.manifest["boundary"] = boundary()
+            self.manifest["boundary"][state]["writes"] = 1
+            with self.subTest(state=state), self.assertRaisesRegex(ValueError, "admitted new work"):
+                self.evaluate()
+
+
 class Series(unittest.TestCase):
+    def test_drills_import_without_the_qualifiers_search_path(self):
+        subprocess.run([sys.executable, "-I", "-B", release_drills.__file__], check=True)
+
     def test_all_thirty_days_include_outliers_and_separate_stale_population(self):
         pins = [f"{d:064x}" for d in range(30)]
         manifest = {"start_ms": 1000, "days": pins, "boundary": boundary(), "deadline_ns": 200,

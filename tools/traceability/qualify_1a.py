@@ -261,6 +261,8 @@ def observations(claim, data, candidate, proofs, series, qualification):
                 and plan.get("scope") == "measured", "route plan is not for this deployment")
         require(plan.get("schema") == route_latency.BUDGETED_PLAN,
                 "qualification requires a budgeted route plan")
+        require(profile.require_profile(plan.get("profile")) == qualification,
+                "route plan profile differs from the review")
         report = route_latency.compare(plan, data, pin)
         require(all(not run["budget_failures"] for run in report["runs"].values()),
                 "route observations exceed the reviewed budgets")

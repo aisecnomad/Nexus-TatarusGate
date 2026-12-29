@@ -167,6 +167,7 @@ class RouteCapture(unittest.TestCase):
                   "max_paired_delta_p99_ns": 0, "min_paired_successes": 100,
                   "max_baseline_errors": 0, "max_gateway_errors": 0}
         self.plan.update(scope="measured", schema="tatarus.route-plan.v2", attempts=len(self.schedule),
+                         profile="production",
                          workload_sha256=digest(workload.encode()),
                          budgets={"normal": limits, "inventory": limits})
         self.plan_path.write_bytes(json.dumps(self.plan).encode())
