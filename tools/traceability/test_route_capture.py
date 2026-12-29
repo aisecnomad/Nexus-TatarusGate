@@ -145,7 +145,8 @@ class RouteCapture(unittest.TestCase):
         self.assertEqual((arm["denied"], arm["timeouts"], arm["errors"]), (1, 1, 1))
         self.assertFalse(report["release_authorized"])
         with self.assertRaisesRegex(ValueError, "not for this deployment"):
-            qualify_1a.observations("RC-10", capture, self.plan["candidate"], self.root, False)
+            qualify_1a.observations("RC-10", capture, self.plan["candidate"], self.root, False,
+                                    "production")
 
     def test_unbudgeted_measurement_is_comparable_but_cannot_qualify(self):
         self.plan["scope"] = "measured"
@@ -154,7 +155,8 @@ class RouteCapture(unittest.TestCase):
         capture, report = route.assemble(self.plan, self.pin, self.windows(), self.root)
         self.assertEqual(report["runs"]["normal"]["paired_successes"], 1)
         with self.assertRaisesRegex(ValueError, "budgeted route plan"):
-            qualify_1a.observations("RC-10", capture, self.plan["candidate"], self.root, False)
+            qualify_1a.observations("RC-10", capture, self.plan["candidate"], self.root, False,
+                                    "production")
 
     def test_temporary_measured_schema_round_trips_through_qualifier(self):
         # Exercise only the parser handoff. These synthetic bytes never leave the test.
@@ -172,7 +174,7 @@ class RouteCapture(unittest.TestCase):
         timeline = [(t, t + 1000, "ok") for t, _ in self.schedule]
         capture, report = route.assemble(self.plan, self.pin, self.windows(timeline), self.root)
         self.assertEqual(qualify_1a.observations("RC-10", capture, self.plan["candidate"],
-                                               self.root, False), report["runs"])
+                                               self.root, False, "production"), report["runs"])
 
     def test_inventory_missing_mixed_or_incomplete_windows(self):
         windows = self.windows()

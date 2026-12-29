@@ -25,7 +25,21 @@ from reference_rig import MAX_REPORT_BYTES, require  # noqa: E402
 from route_latency import count, fields, identifier  # noqa: E402
 
 MINUTE = drills.MINUTE_MS
-WINDOW = drills.DAYS * drills.MINUTES * MINUTE
+
+
+def window_days():
+    return drills.profile.PRODUCTION_DRILL_DAYS
+
+
+def window_minutes():
+    return drills.profile.PRODUCTION_DRILL_MINUTES
+
+
+def window_ms():
+    return window_days() * window_minutes() * MINUTE
+
+
+WINDOW = 30 * 24 * 60 * MINUTE
 
 
 def encode(value):
@@ -162,7 +176,7 @@ def import_day(db, path, expected_pin, candidate, deadline, now):
     require(expected_pin is not None, "missing archive digest")
     data, pin = review.read(path, expected_pin)
     require(data.endswith(b"\n"), "archive requires LF after every receipt")
-    require(data.count(b"\n") <= drills.MINUTES, "archive exceeds one day")
+    require(data.count(b"\n") <= window_minutes(), "archive exceeds one day")
     first = expected = None
     imported = matched = failures = 0
     try:
@@ -211,7 +225,7 @@ def coverage(db, end):
 def day(db, candidate, deadline, start):
     data = {"schema": "tatarus.drill-day.v1", "scope": "measured", "candidate": candidate,
             "rosters": {}, "drills": []}
-    end = start + drills.MINUTES * MINUTE
+    end = start + window_minutes() * MINUTE
     size = 0
     rows = db.execute("SELECT receipt, source_sha256 FROM minutes WHERE slot >= ? AND slot < ? "
                       "ORDER BY slot", (start, end))
@@ -246,15 +260,15 @@ def export(db, candidate, deadline, window, boundary, output):
     with TemporaryDirectory(dir=output.parent) as work:
         root = Path(work)
         pins = []
-        for index in range(drills.DAYS):
-            offset = start + index * drills.MINUTES * MINUTE
+        for index in range(window_days()):
+            offset = start + index * window_minutes() * MINUTE
             pins.append(stage(root / f"RC-6.{index:02d}", day(db, candidate, deadline, offset)))
         manifest = {"start_ms": start, "deadline_ns": deadline, "days": pins,
-                    "boundary": source["boundary"]}
+                    "boundary": source["boundary"], "profile": "production"}
         # Use the actual release evaluator, including every gateway, boundary and p99 check.
-        results = review.observations("RC-6", manifest, candidate, root, False)
+        results = review.observations("RC-6", manifest, candidate, root, False, "production")
         capture = {"schema": "tatarus.capture.v1", "candidate": candidate, "scope": "measured",
-                   "claim": "RC-6", "observations": manifest}
+                   "profile": "production", "claim": "RC-6", "observations": manifest}
         pin = stage(root / "RC-6.capture", capture)
         output.mkdir(mode=0o700)
         # Publish the capture last. Never write a passing acceptance index.

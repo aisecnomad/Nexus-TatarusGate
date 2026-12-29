@@ -370,6 +370,9 @@ pub struct Config {
     /// How fast each kind of caller may ask for mints.
     #[serde(default)]
     admission: AdmissionFiles,
+    /// ADR 0035 test-environment profile only. Production refuses this.
+    #[serde(default)]
+    test_environment_evaluation_custody: bool,
 }
 
 /// What `check-config` found: the checks `serve` makes, and what it would run on.
@@ -837,6 +840,9 @@ impl Config {
     }
 
     async fn start_inner(self, startup: Startup) -> Result<Running> {
+        if self.test_environment_evaluation_custody {
+            tatarus_wal::allow_test_environment_evaluation_custody();
+        }
         let (checks, registry) = match startup {
             Startup::Daemon(checks) => (checks, None),
             Startup::ApprovalPilot(registry) => (None, Some(registry)),

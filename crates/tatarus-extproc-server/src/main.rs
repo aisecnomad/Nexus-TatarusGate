@@ -154,6 +154,14 @@ struct ServeArgs {
         "envoy_client_certificate_chain", "envoy_client_private_key", "security_adapters"],
         conflicts_with = "evaluation_adapters")]
     engineering_approval_pilot: Option<PathBuf>,
+    /// Test-environment only (ADR 0035). Permit the approval pilot to listen
+    /// on a Pod address while the embedded Token Service stays on loopback.
+    #[arg(long, requires = "engineering_approval_pilot")]
+    test_environment_approval_listen: bool,
+    /// Test-environment only (ADR 0035). Accept evaluation custody for the
+    /// approved write. Production still refuses that custody.
+    #[arg(long)]
+    test_environment_evaluation_custody: bool,
     /// The address to accept Envoy on.
     #[arg(long, default_value = "0.0.0.0:9443")]
     listen: SocketAddr,
@@ -414,11 +422,22 @@ async fn run(args: ServeArgs) -> Result<()> {
         SpiffeId::parse(&args.revocation_authority_id).context("--revocation-authority-id")?;
     let replication = replication(&args.wal_replicas, args.wal_quorum)?;
     let journal_dir = args.state_dir.join("dispatch-outcomes");
+    if args.test_environment_evaluation_custody {
+        tatarus_wal::allow_test_environment_evaluation_custody();
+        eprintln!(
+            "tatarus-extproc-server: test-environment evaluation custody is enabled; \
+             production qualification still refuses this custody"
+        );
+    }
     let pilot_bind = args
         .engineering_approval_pilot
         .map(|directory| {
-            pilot::check_binds(args.listen, &args.token_service_address)
-                .map(|bind| (directory, bind))
+            pilot::check_binds_for(
+                args.listen,
+                &args.token_service_address,
+                args.test_environment_approval_listen,
+            )
+            .map(|bind| (directory, bind))
         })
         .transpose()?;
     let roots = Sha256Digest::from_hex(&args.trust_roots_sha256).context("--trust-roots-sha256")?;

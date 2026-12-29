@@ -460,6 +460,23 @@ impl WalRecord {
     }
 }
 
+/// ADR 0035 test-environment profile only. Production processes never set this.
+static TEST_ENVIRONMENT_EVALUATION_CUSTODY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Allow high-impact statements under evaluation custody in this process.
+///
+/// Production qualification still refuses that custody. Call this only from
+/// an explicitly opted-in test-environment process.
+pub fn allow_test_environment_evaluation_custody() {
+    TEST_ENVIRONMENT_EVALUATION_CUSTODY.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn high_impact_custody_permitted(custody: tatarus_core::KeyCustody) -> bool {
+    custody.permits_high_impact()
+        || TEST_ENVIRONMENT_EVALUATION_CUSTODY.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// The rules about a statement and the key that signs it, shared by the
 /// writer, which applies them before it signs, and the verifier.
 fn check_attributable(statement: &Statement, key: &CertifiedKey) -> Result<(), RecordError> {
@@ -471,7 +488,7 @@ fn check_attributable(statement: &Statement, key: &CertifiedKey) -> Result<(), R
     if !key.is_valid_at(statement.time()) {
         return Err(RecordError::OutsideKeyWindow);
     }
-    if statement.is_high_impact() && !key.custody().permits_high_impact() {
+    if statement.is_high_impact() && !high_impact_custody_permitted(key.custody()) {
         return Err(RecordError::EvaluationCustody);
     }
     Ok(())

@@ -38,17 +38,22 @@ pub(super) struct Pilot {
     shutdown: oneshot::Sender<()>,
 }
 
-pub(super) fn check_binds(listen: SocketAddr, token: &str) -> Result<SocketAddr> {
+pub(super) fn check_binds_for(
+    listen: SocketAddr,
+    token: &str,
+    test_environment_listen: bool,
+) -> Result<SocketAddr> {
     let bind: SocketAddr = token
         .parse()
         .context("pilot requires a numeric Token Service address")?;
+    let listen_ok = listen.ip().is_loopback() || test_environment_listen;
     ensure!(
-        listen.ip().is_loopback()
+        listen_ok
             && bind.ip().is_loopback()
             && listen.port() != 0
             && bind.port() != 0
             && listen != bind,
-        "pilot requires distinct loopback listeners with nonzero ports"
+        "pilot requires distinct listeners with nonzero ports and a loopback Token Service"
     );
     Ok(bind)
 }
@@ -174,9 +179,11 @@ mod tests {
             "127.0.0.1:0",
             "127.0.0.1:9443",
         ] {
-            assert!(check_binds(listen, token).is_err());
+            assert!(check_binds_for(listen, token, false).is_err());
         }
-        assert!(check_binds("0.0.0.0:9443".parse().unwrap(), "[::1]:9555").is_err());
-        assert!(check_binds(listen, "[::1]:9555").is_ok());
+        assert!(check_binds_for("0.0.0.0:9443".parse().unwrap(), "[::1]:9555", false).is_err());
+        assert!(check_binds_for(listen, "[::1]:9555", false).is_ok());
+        assert!(check_binds_for("0.0.0.0:9443".parse().unwrap(), "[::1]:9555", true).is_ok());
+        assert!(check_binds_for("0.0.0.0:9443".parse().unwrap(), "0.0.0.0:9555", true).is_err());
     }
 }

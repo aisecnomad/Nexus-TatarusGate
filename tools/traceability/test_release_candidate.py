@@ -61,8 +61,8 @@ class Review(unittest.TestCase):
             ] + [{"id": "RMP-112", "phase": "4", "result": None}],
         }
         self.enterContext(patch.object(acceptance, "load", return_value=self.observations))
-        self.enterContext(patch("release_drills.DAYS", 1))
-        self.enterContext(patch("release_drills.MINUTES", 2))
+        self.enterContext(patch("qualification_profile.PRODUCTION_DRILL_DAYS", 1))
+        self.enterContext(patch("qualification_profile.PRODUCTION_DRILL_MINUTES", 2))
         stage(self.root, self.observations)
 
     def git(self, *args):

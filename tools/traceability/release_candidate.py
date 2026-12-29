@@ -14,6 +14,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
 import acceptance  # noqa: E402
 import check_main_ruleset  # noqa: E402
 import qualify_1a  # noqa: E402
+import qualification_profile as profile  # noqa: E402
 import release_gate  # noqa: E402
 import release_rebuild as rebuild  # noqa: E402
 
@@ -95,11 +96,13 @@ def review_record(build: dict, dashboard: dict, deployment: Path, environment: s
     # the exact report or signed evidence index for each claim as well.
     # The maintainers also sign which node and Pod inventory was accepted as
     # the deployment, so a later review reads the same cluster record.
-    checked = qualify_1a.collect(proofs, candidate, claims)
+    qualification = profile.require_profile(dashboard.get("profile", profile.PRODUCTION))
+    checked = qualify_1a.collect(proofs, candidate, claims, qualification=qualification)
     return encode({
         "schema": REVIEW, "build": build, "candidate": candidate, **tree_pin,
         "claims": claims, "reports_sha256": checked["reports_sha256"],
         "cluster_sha256": checked["cluster"]["record_sha256"], "main_ruleset_sha256": ruleset,
+        "profile": qualification,
     })
 
 

@@ -24,8 +24,9 @@ import stat
 import sys
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE.parent / "ci")]
+sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
 from reference_rig import MAX_REPORT_BYTES, hex_value, require  # noqa: E402
+import qualification_profile as profile  # noqa: E402
 
 SCHEMA = "tatarus.cluster-record.v1"
 # deploy/helm/tatarusgate/templates/workloads.yaml labels each log replica Pod.
@@ -75,8 +76,9 @@ def ready(node: dict) -> bool:
     return states == ["True"]
 
 
-def check_nodes(document) -> tuple[list[str], set[str]]:
+def check_nodes(document, qualification: str = profile.PRODUCTION) -> tuple[list[str], set[str]]:
     """Return the reasons this node inventory is refused, and the node names."""
+    qualification = profile.require_profile(qualification)
     nodes = listed(document, "Node")
     refusals = []
     if len(nodes) < REPLICAS:
@@ -97,14 +99,15 @@ def check_nodes(document) -> tuple[list[str], set[str]]:
         require(provider is None or isinstance(provider, str), "malformed Node providerID")
         made_by_kind += isinstance(provider, str) and provider.lower().startswith("kind://")
         unready += not ready(node)
-    if made_by_kind:
+    if made_by_kind and not profile.allows_kind(qualification):
         refusals.append(f"{made_by_kind} node(s) were created by kind (providerID kind://), "
                         "which runs every node as a container on one machine")
     if unready:
         refusals.append(f"{unready} node(s) are not Ready")
-    for name, meaning in MACHINE_FACTS:
-        if count := shared(facts[name]):
-            refusals.append(f"{count} nodes {meaning}")
+    if not profile.allows_kind(qualification):
+        for name, meaning in MACHINE_FACTS:
+            if count := shared(facts[name]):
+                refusals.append(f"{count} nodes {meaning}")
     return refusals, {node["metadata"]["name"] for node in nodes}
 
 
@@ -140,10 +143,11 @@ def check_replicas(document, nodes: set[str]) -> list[str]:
     return refusals
 
 
-def check(nodes, pods=_PODS_OMITTED) -> dict:
+def check(nodes, pods=_PODS_OMITTED, qualification: str = profile.PRODUCTION) -> dict:
     """Refuse with every reason at once, so one fix does not hide the next."""
-    refusals, names = check_nodes(nodes)
-    summary = {"nodes": len(names)}
+    qualification = profile.require_profile(qualification)
+    refusals, names = check_nodes(nodes, qualification)
+    summary = {"nodes": len(names), "profile": qualification}
     if pods is not _PODS_OMITTED:
         refusals += check_replicas(pods, names)
         summary["log_replica_nodes"] = REPLICAS
@@ -151,22 +155,24 @@ def check(nodes, pods=_PODS_OMITTED) -> dict:
     return summary
 
 
-def inspect(proofs: Path, candidate: dict, document) -> dict:
+def inspect(proofs: Path, candidate: dict, document, qualification: str = profile.PRODUCTION) -> dict:
     """Check the inventory that PROOFS/cluster commits to for this candidate.
 
     `document(path, pin=None)` returns the parsed JSON and its SHA-256, as
     `qualify_1a.document` does for every other file in PROOFS.
     """
+    qualification = profile.require_profile(qualification)
     index, pin = document(proofs / "cluster")
     require(isinstance(index, dict)
-            and index.keys() == {"schema", "candidate", "scope", "nodes_sha256", "pods_sha256"}
+            and index.keys() == {"schema", "candidate", "scope", "profile",
+                                 "nodes_sha256", "pods_sha256"}
             and index["schema"] == SCHEMA and index["candidate"] == candidate
-            and index["scope"] == "measured"
+            and index["scope"] == "measured" and index["profile"] == qualification
             and hex_value(index["nodes_sha256"], 64) and hex_value(index["pods_sha256"], 64),
             "wrong cluster record for this deployment")
     nodes, _ = document(proofs / "cluster.nodes", index["nodes_sha256"])
     pods, _ = document(proofs / "cluster.pods", index["pods_sha256"])
-    return {"record_sha256": pin, **check(nodes, pods)}
+    return {"record_sha256": pin, **check(nodes, pods, qualification)}
 
 
 def members(pairs) -> dict:
@@ -199,10 +205,12 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--nodes", type=Path, required=True, help="kubectl get nodes -o json")
     parser.add_argument("--pods", type=Path, help="kubectl get pods --namespace NAMESPACE -o json")
+    parser.add_argument("--profile", choices=profile.PROFILES, required=True)
     args = parser.parse_args(argv)
     try:
         nodes = load(args.nodes)
-        summary = check(nodes) if args.pods is None else check(nodes, load(args.pods))
+        summary = (check(nodes, qualification=args.profile) if args.pods is None
+                   else check(nodes, load(args.pods), args.profile))
     except (ValueError, OSError, RecursionError) as error:
         message = str(error) if isinstance(error, ValueError) else "missing or unreadable input"
         print("Cluster inventory refused:", message, file=sys.stderr)

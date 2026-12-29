@@ -202,6 +202,9 @@ pub struct Config {
     /// Whether a client certificate must name a pod instance. True unless set to `false`.
     #[serde(default)]
     require_pod_uid: Option<bool>,
+    /// ADR 0035 test-environment profile only. Production refuses this.
+    #[serde(default)]
+    test_environment_evaluation_custody: bool,
 }
 
 /// What `check-config` found: the checks `serve` makes, and what it would run on.
@@ -491,6 +494,9 @@ impl Config {
     /// As [`Config::check`], and: the workload identity cannot be loaded, the version state or
     /// the log is held by another process or cannot be read, or the address cannot be bound.
     pub async fn start(self) -> Result<Running> {
+        if self.test_environment_evaluation_custody {
+            tatarus_wal::allow_test_environment_evaluation_custody();
+        }
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let (roots, access) = self.signed_inputs(clock.now())?;
         let identity = self.identity.load().await?;

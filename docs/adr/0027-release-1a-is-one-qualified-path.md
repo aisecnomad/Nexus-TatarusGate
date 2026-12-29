@@ -1,6 +1,8 @@
 # 0027. Release 1a is one qualified path, and its contract is a short list of falsifiable claims
 
-Status: Accepted. On 2026-12-10 the maintainer directed that the fixes recommended in issues
+Status: Accepted. Amended by [0035](0035-pre-release-1a-test-environment-qualification.md),
+which adds a named test-environment profile and leaves this production bar unchanged.
+On 2026-12-10 the maintainer directed that the fixes recommended in issues
 [#242](https://github.com/aisecnomad/Nexus-TatarusGate/issues/242),
 [#243](https://github.com/aisecnomad/Nexus-TatarusGate/issues/243),
 [#246](https://github.com/aisecnomad/Nexus-TatarusGate/issues/246),

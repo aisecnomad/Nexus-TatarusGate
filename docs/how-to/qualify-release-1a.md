@@ -41,6 +41,7 @@ set -eu
 umask 077
 check_observations() {
   python3 -I "$POLICY/tools/traceability/qualify_1a.py" \
+    --profile production \
     --deployment "$DEPLOYMENT" --commit "$COMMIT" --environment "$ENVIRONMENT" \
     --proofs "$PROOFS" "$@"
 }
@@ -101,6 +102,7 @@ observed release is installed, and check it before collecting anything else.
 kubectl get nodes -o json > "$PROOFS/cluster.nodes"
 kubectl get pods --namespace "$NAMESPACE" -o json > "$PROOFS/cluster.pods"
 python3 -I "$POLICY/tools/traceability/cluster_record.py" \
+  --profile production \
   --nodes "$PROOFS/cluster.nodes" --pods "$PROOFS/cluster.pods"
 ```
 
@@ -111,10 +113,11 @@ The file `cluster` commits to both inventories for one candidate.
 | `schema` | `tatarus.cluster-record.v1` |
 | `candidate` | The same `candidate` as every capture |
 | `scope` | `measured` |
+| `profile` | `production` or `test-environment`. The checker requires the same profile on the command line. |
 | `nodes_sha256` | Digest of `cluster.nodes` |
 | `pods_sha256` | Digest of `cluster.pods` |
 
-The checker refuses the record, and with it every claim, when:
+The production checker refuses the record, and with it every claim, when:
 
 * the cluster has fewer than three nodes, or a node is not Ready;
 * a node was created by kind (`providerID` starting `kind://`);
@@ -125,6 +128,11 @@ The checker refuses the record, and with it every claim, when:
   `app.kubernetes.io/component=wal`, as the
   [chart](../../deploy/helm/tatarusgate/README.md) labels its log replicas,
   each on a different listed node.
+
+The [test-environment profile](../adr/0035-pre-release-1a-test-environment-qualification.md)
+accepts a three-node kind cluster and still requires Ready nodes and three WAL
+replicas on three node names. Pass `--profile test-environment`. That profile
+cannot satisfy a production review.
 
 A refusal gives every reason at once and names no node or Pod. On success the
 checker's output includes the record digest under `cluster`, and the

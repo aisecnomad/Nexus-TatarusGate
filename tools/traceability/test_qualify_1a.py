@@ -107,6 +107,7 @@ def stage_cluster(root, candidate, nodes=None, pods=None):
     default = inventory()
     return write(root / "cluster", {
         "schema": "tatarus.cluster-record.v1", "candidate": candidate, "scope": "measured",
+        "profile": "production",
         "nodes_sha256": write(root / "cluster.nodes", default[0] if nodes is None else nodes),
         "pods_sha256": write(root / "cluster.pods", default[1] if pods is None else pods),
     })
@@ -138,6 +139,7 @@ def stage(root, dashboard):
         "RC-5": {"operations": operations,
                  "checks": counts(no=["changed_body", "changed_destination", "changed_operation"])},
         "RC-6": {"start_ms": 1000, "deadline_ns": 200, "boundary": boundary(),
+                 "profile": "production",
                  "days": [write(root / "RC-6.00", day(candidate, 1000, 2))]},
         "RC-7": {"checks": counts(["caller_notified", "restart_reconciled"], ["without_intent_quorum"]),
                  "operation": "retry", "pending": "a" * 64, "recovered": "a" * 64,
@@ -152,6 +154,7 @@ def stage(root, dashboard):
         if key in data:
             raw = data[key] if key == "RC-10" else {
                 "schema": "tatarus.capture.v1", "candidate": candidate, "scope": "measured",
+                "profile": "production",
                 "claim": key, "observations": data[key],
             }
             write(root / key, {"schema": "tatarus.release-evidence.v1", "claim": key,
@@ -196,8 +199,8 @@ class CommitFloorBinding(unittest.TestCase):
 class Review(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.object(release_drills, "DAYS", 1))
-        self.enterContext(patch.object(release_drills, "MINUTES", 2))
+        self.enterContext(patch.object(review.profile, "PRODUCTION_DRILL_DAYS", 1))
+        self.enterContext(patch.object(review.profile, "PRODUCTION_DRILL_MINUTES", 2))
         self.enterContext(patch.object(review, "floor_sha256_for_commit", return_value=review.read(review.FLOOR)[1]))
         (self.root / "manifest").write_bytes(b"manifest")
         self.identity = {"commit": "b" * 40, "environment": "lab",
@@ -225,11 +228,12 @@ class Review(unittest.TestCase):
         self.assertEqual(len(result["reports_sha256"]), 10)
         self.assertEqual(result["cluster"], {
             "record_sha256": hashlib.sha256((self.root / "cluster").read_bytes()).hexdigest(),
-            "nodes": 3, "log_replica_nodes": 3})
+            "nodes": 3, "log_replica_nodes": 3, "profile": "production"})
         self.assertEqual(result["measurements"]["RC-10"]["normal"]["p99_difference_ns"], 11)
         self.assertEqual(result["measurements"]["RC-6"]["connected_pairs"], 4)
         args = ["--deployment", self.root / "manifest", "--environment", "lab",
-                "--commit", self.identity["commit"], "--proofs", self.root]
+                "--commit", self.identity["commit"], "--proofs", self.root,
+                "--profile", "production"]
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(review.main([str(arg) for arg in args] + ["--include-series"]), 0)
@@ -460,7 +464,8 @@ class Review(unittest.TestCase):
 class Series(unittest.TestCase):
     def test_all_thirty_days_include_outliers_and_separate_stale_population(self):
         pins = [f"{d:064x}" for d in range(30)]
-        manifest = {"start_ms": 1000, "days": pins, "boundary": boundary(), "deadline_ns": 200}
+        manifest = {"start_ms": 1000, "days": pins, "boundary": boundary(), "deadline_ns": 200,
+                    "profile": "production"}
 
         def load(index, pin):
             self.assertEqual(pin, pins[index])
@@ -480,8 +485,10 @@ class Series(unittest.TestCase):
         self.assertEqual(result["slowest_by_drill"][1]["gateway"], "west")
 
     def test_incomplete_or_out_of_bounds_samples(self):
-        with patch.object(release_drills, "DAYS", 1), patch.object(release_drills, "MINUTES", 2):
-            manifest = {"start_ms": 1000, "days": ["7" * 64], "boundary": boundary(), "deadline_ns": 200}
+        with patch.object(release_drills.profile, "PRODUCTION_DRILL_DAYS", 1), \
+                patch.object(release_drills.profile, "PRODUCTION_DRILL_MINUTES", 2):
+            manifest = {"start_ms": 1000, "days": ["7" * 64], "boundary": boundary(), "deadline_ns": 200,
+                        "profile": "production"}
             for edit in (
                 lambda d: d["drills"].pop(),
                 lambda d: d["drills"][1].update(commit_ms=1000),

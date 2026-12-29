@@ -244,8 +244,9 @@ class RevocationCapture(unittest.TestCase):
         self.boundaries["observed_ms"] = self.start
         self.row["gateways"]["east"].update(first_deny_ns=1_000_000_001, last_dispatch_ns=1_000_000_000)
         self.populate(2)
-        with (patch.object(capture, "WINDOW", 120_000), patch.object(capture.drills, "DAYS", 1),
-              patch.object(capture.drills, "MINUTES", 2)):
+        with (patch.object(capture, "WINDOW", 120_000),
+              patch.object(capture.drills.profile, "PRODUCTION_DRILL_DAYS", 1),
+              patch.object(capture.drills.profile, "PRODUCTION_DRILL_MINUTES", 2)):
             self.boundaries["boundary"]["stale"]["age_ms"] = 5001
             self.export("five-second boundary")
             self.boundaries["boundary"] = boundary()
