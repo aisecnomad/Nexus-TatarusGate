@@ -5,9 +5,15 @@ This collector never induces a dependency outage or authorizes a release. Run it
 only against a deployment you operate, with synthetic, reviewed request cases.
 Each attempt opens a new mutually authenticated HTTP/1.1 connection. Queueing,
 TLS, complete response consumption and failures are included in its latency.
+
+Every case is one `tools/call` request of the MCP revision named below. That
+revision makes a client repeat the method and the tool name in headers, and a
+gateway refuses a request whose headers and body disagree, so the collector
+derives both headers from the reviewed case and never from an argument.
 """
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
@@ -33,6 +39,19 @@ MAX_CONCURRENCY = 32
 MAX_BODY = 1024 * 1024
 MAX_RESPONSE = 2 * 1024 * 1024
 ARM_SCHEMA = "tatarus.route-arm.v1"
+# The one MCP revision this collector speaks. A case declares the same revision
+# in `params._meta`, and the header and the body are sent together or not at all.
+REVISION = "2026-07-28"
+META_REVISION = "io.modelcontextprotocol/protocolVersion"
+META_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
+MAX_HEADER_VALUE = 8 * 1024
+BASE64_OPEN, BASE64_CLOSE = "=?base64?", "?="
+# The names a Registry can pin (`ToolName` of tatarus-core). The gateway answers
+# any other name with a 403, which would be recorded as a denial by policy.
+TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+# A DNS name or an IPv4 address with an optional port. Nothing a header line
+# could be split on is accepted.
+AUTHORITY = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::([1-9][0-9]{0,4}))?")
 
 
 def sha(data):
@@ -51,6 +70,49 @@ def bounded_file(path, limit, private=False):
         data = stream.read(limit + 1)
     require(len(data) <= limit, "input exceeds size limit")
     return data
+
+
+def mirrored(text):
+    """Spell a body value for a mirrored MCP header.
+
+    Visible ASCII goes as it is. Anything else, and any text a reader could
+    mistake for the encoded form or lose to trimmed spaces, goes as standard
+    base64 between the markers. The result never holds a control character.
+    """
+    plain = (all(0x20 <= ord(c) <= 0x7E for c in text)
+             and not text.startswith(" ") and not text.endswith(" ")
+             and not (text.startswith(BASE64_OPEN) and text.endswith(BASE64_CLOSE)))
+    value = text if plain else (BASE64_OPEN + base64.b64encode(text.encode("utf-8")).decode("ascii")
+                                + BASE64_CLOSE)
+    require(len(value) <= MAX_HEADER_VALUE, "mirrored header value exceeds the header limit")
+    return value
+
+
+def wire_headers(request):
+    """Return the headers a `tools/call` body is mirrored in, or refuse the case.
+
+    A case that omits the revision or the client capabilities is refused by a
+    gateway before any policy is evaluated. Refusing it here keeps a whole
+    collection from recording that one avoidable answer.
+    """
+    require(isinstance(request, dict) and request.get("method") == "tools/call",
+            "case must be a reviewed MCP tools/call request")
+    params = request.get("params")
+    require(isinstance(params, dict) and isinstance(params.get("name"), str)
+            and TOOL_NAME.fullmatch(params["name"]),
+            "case must name the tool it calls, by a name the gateway accepts")
+    meta = params.get("_meta")
+    require(isinstance(meta, dict) and isinstance(meta.get(META_REVISION), str)
+            and meta[META_REVISION] == REVISION and isinstance(meta.get(META_CAPABILITIES), dict),
+            "case must declare this collector's MCP revision and its client capabilities")
+    return {"Mcp-Method": request["method"], "Mcp-Name": mirrored(params["name"])}
+
+
+def endpoint_pin(url, authority=None):
+    """Digest of what was called: the URL, and the authority when one replaces its host."""
+    # Neither value can hold a line break, so the separator is unambiguous. A
+    # collection without an authority keeps the digest of the URL alone.
+    return sha(url.encode() if authority is None else (url + "\n" + authority).encode())
 
 
 def load_plan(path, pin):
@@ -88,6 +150,7 @@ def load_schedule(path, pin, plan, case_dir):
                     and request.get("method") == "tools/call"
                     and type(request.get("id")) in (str, int),
                     "case must be a reviewed MCP tools/call request")
+            wire_headers(request)
             cases[pin] = body
     summarize(plan, {"deployment_sha256": plan["baseline_sha256"], "samples": samples},
               plan["baseline_sha256"])
@@ -105,7 +168,8 @@ def endpoint(value):
 
 
 class HttpsCaller:
-    def __init__(self, url, ca, certificate, key, peer_pin, timeout_ms, authorization=None):
+    def __init__(self, url, ca, certificate, key, peer_pin, timeout_ms, authorization=None,
+                 authority=None):
         self.host, self.port, self.path = endpoint(url)
         require(hex_value(peer_pin, 64), "server leaf certificate pin is required")
         require(type(timeout_ms) is int and 1 <= timeout_ms <= 10_000, "invalid deadline")
@@ -117,7 +181,15 @@ class HttpsCaller:
         self.peer_pin = peer_pin
         self.timeout = timeout_ms / 1000
         self.headers = {"Content-Type": "application/json", "Accept": "application/json",
-                        "MCP-Protocol-Version": "2026-07-28", "Connection": "close"}
+                        "MCP-Protocol-Version": REVISION, "Connection": "close"}
+        if authority is not None:
+            # The resource a route serves can be named by an authority other
+            # than the address the listener is reached at.
+            match = AUTHORITY.fullmatch(authority) if isinstance(authority, str) else None
+            require(match is not None and int(match.group(1) or 1) <= 65_535,
+                    "authority must be a host name with an optional port")
+            self.headers["Host"] = authority
+        self._mirrors = {}
         # Resolve once before sampling. DNS discovery is not part of this
         # collector's route timing, and cannot stall a sampled worker.
         resolved = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
@@ -150,11 +222,22 @@ class HttpsCaller:
     def context(self):
         return self._thread_context()
 
+    def prepare(self, body):
+        """Derive and keep the complete header set of one case, outside any timed call."""
+        headers = {**self.headers,
+                   **wire_headers(json.loads(body, object_pairs_hook=object_members))}
+        self._mirrors[body] = headers
+        return headers
+
     def __call__(self, body):
         connection = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        # The Host header carries a port only when it is not the default of the scheme.
+        connection.default_port = http.client.HTTPS_PORT
         deadline = time.monotonic() + self.timeout
         raw = None
         try:
+            # A body with no valid mirror is refused before any connection is opened.
+            headers = self._mirrors.get(body) or self.prepare(body)
             family, kind, protocol, _, address = self.address
             raw = socket.socket(family, kind, protocol)
             raw.settimeout(self.timeout)
@@ -168,7 +251,7 @@ class HttpsCaller:
             require(sha(tls.getpeercert(binary_form=True)) == self.peer_pin,
                     "server leaf certificate mismatch")
             tls.settimeout(max(0.000001, deadline - time.monotonic()))
-            connection.request("POST", self.path, body=body, headers=self.headers)
+            connection.request("POST", self.path, body=body, headers=headers)
             tls.settimeout(max(0.000001, deadline - time.monotonic()))
             response = connection.getresponse()
             remaining = MAX_RESPONSE + 1
@@ -324,6 +407,9 @@ def main(argv=None):
     run.add_argument("--condition", required=True)
     run.add_argument("--deployment-manifest", type=Path, required=True)
     run.add_argument("--endpoint", required=True)
+    run.add_argument("--authority",
+                     help="authority of the measured resource, unless its URI names the "
+                          "endpoint's host and port")
     run.add_argument("--ca", type=Path, required=True)
     run.add_argument("--certificate", type=Path, required=True)
     run.add_argument("--key", type=Path, required=True)
@@ -358,7 +444,10 @@ def main(argv=None):
                 require(fault_pin == args.fault_evidence_sha256, "fault evidence digest mismatch")
             rows, cases = load_schedule(args.schedule, args.schedule_sha256, plan, args.case_dir)
             caller = HttpsCaller(args.endpoint, args.ca, args.certificate, args.key,
-                                 args.server_leaf_sha256, args.timeout_ms, args.authorization_file)
+                                 args.server_leaf_sha256, args.timeout_ms, args.authorization_file,
+                                 args.authority)
+            for body in cases.values():
+                caller.prepare(body)
             started = datetime.now(timezone.utc).isoformat()
             samples, warmups = collect(plan, rows, cases, caller)
             result = {"schema": ARM_SCHEMA, "plan_sha256": plan_pin,
@@ -366,7 +455,8 @@ def main(argv=None):
                       "observation": {"deployment_sha256": deployment, "samples": samples},
                       "collection": {"started_at": started,
                                      "finished_at": datetime.now(timezone.utc).isoformat(),
-                                     "warmup_attempts": warmups, "endpoint_sha256": sha(args.endpoint.encode()),
+                                     "warmup_attempts": warmups,
+                                     "endpoint_sha256": endpoint_pin(args.endpoint, args.authority),
                                      "server_leaf_sha256": args.server_leaf_sha256,
                                      "fault_evidence_sha256": fault_pin,
                                      "protocol": "https-mtls-http1.1-fresh-connection",

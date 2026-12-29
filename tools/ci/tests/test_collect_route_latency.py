@@ -1,6 +1,9 @@
 """Pinned HTTPS collection, including refusal, queueing and retention boundaries."""
 
+import base64
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -24,6 +27,18 @@ def write_json(path, value):
     return collector.sha(data)
 
 
+def case(name="get_record", rpc_id=7, **changes):
+    """One complete synthetic `tools/call` request of the collector's revision."""
+    meta = {collector.META_REVISION: collector.REVISION, collector.META_CAPABILITIES: {}}
+    params = {"name": name, "arguments": {"record_id": "sample-1"}, "_meta": meta}
+    params.update(changes)
+    return json.dumps({"jsonrpc": "2.0", "id": rpc_id, "method": "tools/call", "params": params},
+                      separators=(",", ":")).encode()
+
+
+BODY = case()
+
+
 class InputsTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -44,26 +59,90 @@ class InputsTests(unittest.TestCase):
                     collector.load_plan(path, pin)
 
     def test_schedule_binds_exact_bytes_and_order(self):
-        body = b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_record"}}'
-        case = collector.sha(body)
-        (self.root / (case + ".json")).write_bytes(body)
-        rows = [{"attempt": i, "offset_ns": n, "case_sha256": case}
+        body = BODY
+        pin = collector.sha(body)
+        (self.root / (pin + ".json")).write_bytes(body)
+        rows = [{"attempt": i, "offset_ns": n, "case_sha256": pin}
                 for i, n in enumerate((0, 2_000_000, 6_000_000), 1)]
         self.plan["workload_sha256"] = collector.sha("".join(
             f'{r["attempt"]} {r["offset_ns"]} {r["case_sha256"]}\n' for r in rows).encode())
         schedule = self.root / "schedule.json"
-        pin = write_json(schedule, {"schema": "tatarus.route-schedule.v1", "samples": rows})
-        actual, cases = collector.load_schedule(schedule, pin, self.plan, self.root)
+        schedule_pin = write_json(schedule, {"schema": "tatarus.route-schedule.v1", "samples": rows})
+        actual, cases = collector.load_schedule(schedule, schedule_pin, self.plan, self.root)
         self.assertEqual(actual, rows)
-        self.assertEqual(cases, {case: body})
-        (self.root / (case + ".json")).write_bytes(body + b" ")
+        self.assertEqual(cases, {pin: body})
+        (self.root / (pin + ".json")).write_bytes(body + b" ")
         with self.assertRaisesRegex(ValueError, "digest"):
-            collector.load_schedule(schedule, pin, self.plan, self.root)
-        (self.root / (case + ".json")).write_bytes(body)
+            collector.load_schedule(schedule, schedule_pin, self.plan, self.root)
+        (self.root / (pin + ".json")).write_bytes(body)
         rows.reverse()
-        pin = write_json(schedule, {"schema": "tatarus.route-schedule.v1", "samples": rows})
+        schedule_pin = write_json(schedule, {"schema": "tatarus.route-schedule.v1", "samples": rows})
         with self.assertRaises(ValueError):
-            collector.load_schedule(schedule, pin, self.plan, self.root)
+            collector.load_schedule(schedule, schedule_pin, self.plan, self.root)
+
+    def schedule_of(self, body):
+        pin = collector.sha(body)
+        (self.root / (pin + ".json")).write_bytes(body)
+        rows = [{"attempt": i, "offset_ns": n, "case_sha256": pin}
+                for i, n in enumerate((0, 2_000_000, 6_000_000), 1)]
+        self.plan["workload_sha256"] = collector.sha("".join(
+            f'{r["attempt"]} {r["offset_ns"]} {r["case_sha256"]}\n' for r in rows).encode())
+        schedule = self.root / "schedule.json"
+        return schedule, write_json(schedule, {"schema": "tatarus.route-schedule.v1", "samples": rows})
+
+    def test_case_that_a_gateway_would_refuse_unread_is_refused_before_collection(self):
+        # The gateway compares the revision header with the body and requires the
+        # client capabilities; a case without them can only ever record a refusal.
+        meta = {collector.META_REVISION: collector.REVISION, collector.META_CAPABILITIES: {}}
+        accepted = self.schedule_of(BODY)
+        collector.load_schedule(*accepted, self.plan, self.root)
+        for label, body in (
+            ("no metadata", b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_record"}}'),
+            ("metadata is not an object", case(_meta="2026-07-28")),
+            ("another revision", case(_meta={**meta, collector.META_REVISION: "2025-11-25"})),
+            ("revision is not text", case(_meta={**meta, collector.META_REVISION: 20260728})),
+            ("no capabilities", case(_meta={collector.META_REVISION: collector.REVISION})),
+            ("capabilities are not an object", case(_meta={**meta, collector.META_CAPABILITIES: []})),
+            ("no tool name", b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"_meta":{}}}'),
+            ("empty tool name", case(name="")),
+            ("tool name is not text", case(name=7)),
+            ("no parameters", b'{"jsonrpc":"2.0","id":7,"method":"tools/call"}'),
+            ("tool name longer than the gateway accepts", case(name="n" * 129)),
+            ("tool name in another alphabet", case(name="caf\u00e9")),
+            ("tool name with a space", case(name="get record")),
+            ("tool name with a final line break", case(name="get_record\n")),
+            ("tool name with a colon", case(name="records:get")),
+        ):
+            with self.subTest(label):
+                with self.assertRaises(ValueError):
+                    collector.load_schedule(*self.schedule_of(body), self.plan, self.root)
+
+    def test_mirrored_value_is_what_the_gateway_decodes(self):
+        # Visible ASCII is sent as it is; everything else, and anything that
+        # would change under trimming or look encoded, is sent as base64.
+        for text in ("get_record", "a b", "x" * collector.MAX_HEADER_VALUE):
+            self.assertEqual(collector.mirrored(text), text)
+        for text in ("caf\u00e9", " lead", "trail ", "tab\tinside", "line\r\nInjected: yes",
+                     "=?base64?eA==?=", "\x7f"):
+            with self.subTest(text=text):
+                value = collector.mirrored(text)
+                self.assertTrue(value.startswith("=?base64?") and value.endswith("?="))
+                self.assertTrue(all(0x21 <= ord(c) <= 0x7E for c in value))
+                self.assertEqual(base64.b64decode(value[9:-2], validate=True).decode(), text)
+        for text in ("x" * (collector.MAX_HEADER_VALUE + 1), "\u00e9" * collector.MAX_HEADER_VALUE,
+                     "\ud800"):
+            with self.subTest(text=text[:8]), self.assertRaises(ValueError):
+                collector.mirrored(text)
+
+    def test_authority_is_part_of_the_recorded_endpoint(self):
+        url = "https://gateway.example:8443/mcp"
+        # A collection without an authority keeps the digest it always had.
+        self.assertEqual(collector.endpoint_pin(url), collector.sha(url.encode()))
+        self.assertEqual(collector.endpoint_pin(url, None), collector.sha(url.encode()))
+        named = collector.endpoint_pin(url, "records.internal")
+        self.assertNotEqual(named, collector.endpoint_pin(url))
+        self.assertNotEqual(named, collector.endpoint_pin(url, "records.internal:8443"))
+        self.assertEqual(named, collector.sha((url + "\nrecords.internal").encode()))
 
     def test_private_file_symlink_fifo_permissions_and_size(self):
         path = self.root / "private"
@@ -175,13 +254,45 @@ class HttpsTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def server(self, status=200, answer=None, delay=0, chunk_delay=0, *, tls12_only=False):
+    def server(self, status=200, answer=None, delay=0, chunk_delay=0, *, tls12_only=False,
+               resource=None):
+        """Serve one fixed answer. With `resource`, first apply a gateway's header rules.
+
+        The rules are the ones the gateway's classifier and the connector apply
+        to a `tools/call` of the modern revision: one revision header equal to
+        the body's, the method and the tool name mirrored and equal to the body,
+        and the authority of the resource this listener serves.
+        """
         response_body = json.dumps(answer if answer is not None else
                                    {"jsonrpc": "2.0", "id": 7, "result": {"content": []}}).encode()
         self.arrivals = []
         arrivals = self.arrivals
         self.negotiated_versions = []
         negotiated_versions = self.negotiated_versions
+        self.seen = []
+        seen = self.seen
+
+        def decoded(value):
+            value = value.strip(" \t")
+            if value.startswith("=?base64?") and value.endswith("?="):
+                return base64.b64decode(value[9:-2], validate=True).decode()
+            return value
+
+        def refusal(headers, body):
+            def one(name):
+                values = headers.get_all(name) or []
+                return values[0] if len(values) == 1 else None
+            try:
+                request = json.loads(body)
+                params = request["params"]
+                if (one("MCP-Protocol-Version") != params["_meta"][collector.META_REVISION]
+                        or not isinstance(params["_meta"][collector.META_CAPABILITIES], dict)
+                        or one("Mcp-Method") != request["method"]
+                        or one("Mcp-Name") is None or decoded(one("Mcp-Name")) != params["name"]):
+                    return 400
+            except (KeyError, TypeError, ValueError):
+                return 400
+            return None if one("Host") == resource else 404
 
         class Handler(BaseHTTPRequestHandler):
             def handle(self):
@@ -194,9 +305,11 @@ class HttpsTests(unittest.TestCase):
             def do_POST(self):
                 negotiated_versions.append(self.connection.version())
                 arrivals.append(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append({name.lower(): self.headers.get_all(name) for name in self.headers.keys()})
+                refused = refusal(self.headers, arrivals[-1]) if resource is not None else None
                 time.sleep(delay)
                 try:
-                    self.send_response(status)
+                    self.send_response(refused or status)
                     self.send_header("Content-Length", str(len(response_body)))
                     self.end_headers()
                     if chunk_delay:
@@ -234,12 +347,117 @@ class HttpsTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return f"https://127.0.0.1:{server.server_port}/mcp"
 
-    def caller(self, url, pin=None, timeout=1000):
+    def caller(self, url, pin=None, timeout=1000, authority=None):
         return collector.HttpsCaller(url, self.root / "ca.pem", self.root / "client.pem",
-                                     self.root / "client.key", pin or self.peer_pin, timeout)
+                                     self.root / "client.key", pin or self.peer_pin, timeout,
+                                     authority=authority)
+
+    def test_headers_agree_with_the_body_as_a_gateway_requires(self):
+        url = self.server(resource="records.internal")
+        caller = self.caller(url, authority="records.internal")
+        self.assertEqual(caller(BODY), "ok")
+        self.assertEqual(self.arrivals, [BODY])
+        sent = self.seen[0]
+        self.assertEqual(sent["mcp-protocol-version"], [collector.REVISION])
+        self.assertEqual(sent["mcp-method"], ["tools/call"])
+        self.assertEqual(sent["mcp-name"], ["get_record"])
+        self.assertEqual(sent["host"], ["records.internal"])
+        # The longest name a gateway accepts, in every character it accepts.
+        name = ("aZ09_.-" * 19)[:128]
+        self.assertEqual(caller(case(name=name)), "ok")
+        self.assertEqual(self.seen[-1]["mcp-name"], [name])
+        # Without the authority of the resource the same request is not served,
+        # and the collector records that answer; it does not retry another name.
+        self.assertEqual(self.caller(url)(BODY), "error")
+        self.assertEqual(self.seen[-1]["host"], [url.split("/")[2]])
+
+    def test_host_header_leaves_out_the_default_port_of_the_scheme(self):
+        listener = self.caller(self.server())
+        for url in ("https://127.0.0.1/mcp", "https://127.0.0.1:443/mcp"):
+            with self.subTest(url=url):
+                caller = self.caller(url)
+                # The test cannot listen on port 443, so only the socket address is another.
+                caller.address = listener.address
+                self.assertEqual(caller(BODY), "ok")
+                self.assertEqual(self.seen[-1]["host"], ["127.0.0.1"])
+
+    def test_body_without_a_valid_mirror_is_never_sent(self):
+        caller = self.caller(self.server(resource="records.internal"), authority="records.internal")
+        for body in (b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_record"}}',
+                     b'{"id":7}', b"not json", case(name=""), case(name="x\r\nInjected: yes"),
+                     b'{"jsonrpc":"2.0","id":7,"id":8,"method":"tools/call"}'):
+            with self.subTest(body=body):
+                self.assertEqual(caller(body), "error")
+        self.assertEqual(self.arrivals, [])
+        self.assertEqual(self.negotiated_versions, [])
+
+    def test_authority_cannot_carry_another_header_or_an_address_form_it_does_not_name(self):
+        url = self.server()
+        for authority in ("", " ", "records.internal ", "records.internal\r\nInjected: yes",
+                          "records.internal:", "records.internal:0", "records.internal:65536",
+                          "records.internal:8443:1", "user@records.internal", "records.internal/mcp",
+                          "-records.internal", "r" * 254, "caf\u00e9.internal", b"records.internal", 7):
+            with self.subTest(authority=authority), self.assertRaises(ValueError):
+                self.caller(url, authority=authority)
+        for authority in ("records.internal", "records.internal:8443", "10.0.0.7:65535", "R"):
+            with self.subTest(authority=authority):
+                self.assertEqual(self.caller(url, authority=authority).headers["Host"], authority)
+        self.assertEqual(self.arrivals, [])
+
+    def test_command_binds_the_authority_it_sent_into_the_arm(self):
+        url = self.server(resource="records.internal")
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        root = Path(work.name)
+        plan, _ = fixture()
+        pin = collector.sha(BODY)
+        (root / (pin + ".json")).write_bytes(BODY)
+        rows = [{"attempt": i, "offset_ns": n, "case_sha256": pin}
+                for i, n in enumerate((0, 2_000_000, 6_000_000), 1)]
+        (root / "deployment.yaml").write_bytes(b"synthetic gateway manifest\n")
+        plan.update(
+            collector_sha256=collector.sha(Path(collector.__file__).read_bytes()),
+            workload_sha256=collector.sha("".join(
+                f'{r["attempt"]} {r["offset_ns"]} {r["case_sha256"]}\n' for r in rows).encode()),
+            candidate={**plan["candidate"],
+                       "deployment_sha256": collector.sha(b"synthetic gateway manifest\n")})
+        plan_pin = write_json(root / "plan.json", plan)
+        schedule_pin = write_json(root / "schedule.json",
+                                  {"schema": "tatarus.route-schedule.v1", "samples": rows})
+
+        def collect(name, *extra):
+            status = collector.main([
+                "--plan", str(root / "plan.json"), "--plan-sha256", plan_pin,
+                "--output", str(root / name), "collect",
+                "--schedule", str(root / "schedule.json"), "--schedule-sha256", schedule_pin,
+                "--case-dir", str(root), "--arm", "gateway", "--condition", "normal",
+                "--deployment-manifest", str(root / "deployment.yaml"), "--endpoint", url,
+                "--ca", str(self.root / "ca.pem"), "--certificate", str(self.root / "client.pem"),
+                "--key", str(self.root / "client.key"), "--server-leaf-sha256", self.peer_pin,
+                "--timeout-ms", "1000", *extra])
+            return status, (json.loads((root / name).read_bytes()) if (root / name).exists() else None)
+
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            status, arm = collect("named.json", "--authority", "records.internal")
+            self.assertEqual(status, 0)
+            self.assertEqual([s["outcome"] for s in arm["observation"]["samples"]], ["ok"] * 3)
+            self.assertEqual(arm["collection"]["endpoint_sha256"],
+                             collector.endpoint_pin(url, "records.internal"))
+            self.assertIs(arm["collection"]["release_authorized"], False)
+            self.assertEqual({tuple(sent["host"]) for sent in self.seen}, {("records.internal",)})
+            # The same collection without the authority is answered, recorded as
+            # it was answered, and carries the digest of the URL alone.
+            status, arm = collect("unnamed.json")
+            self.assertEqual(status, 0)
+            self.assertEqual([s["outcome"] for s in arm["observation"]["samples"]], ["error"] * 3)
+            self.assertEqual(arm["collection"]["endpoint_sha256"], collector.sha(url.encode()))
+            # An authority that could add a header refuses the collection whole.
+            before = len(self.arrivals)
+            status, arm = collect("refused.json", "--authority", "records.internal\r\nInjected: yes")
+            self.assertEqual((status, arm, len(self.arrivals)), (1, None, before))
 
     def test_real_mutual_tls_and_exact_request_bytes(self):
-        body = b'{"jsonrpc":"2.0","id":7,"method":"tools/call"}'
+        body = BODY
         caller = self.caller(self.server())
         self.assertEqual(caller.context.minimum_version, ssl.TLSVersion.TLSv1_3)
         self.assertEqual(caller.context.maximum_version, ssl.TLSVersion.TLSv1_3)
@@ -249,35 +467,35 @@ class HttpsTests(unittest.TestCase):
         self.assertEqual(self.negotiated_versions, ["TLSv1.3"])
 
     def test_tls12_only_peer_receives_no_request(self):
-        self.assertEqual(self.caller(self.server(tls12_only=True))(b'{"id":7}'), "error")
+        self.assertEqual(self.caller(self.server(tls12_only=True))(BODY), "error")
         self.assertEqual(self.arrivals, [])
         self.assertEqual(self.negotiated_versions, [])
 
     def test_wrong_leaf_pin_sends_no_request(self):
-        self.assertEqual(self.caller(self.server(), pin="0" * 64)(b'{"id":7}'), "error")
+        self.assertEqual(self.caller(self.server(), pin="0" * 64)(BODY), "error")
         self.assertEqual(self.arrivals, [])
 
     def test_leaf_pin_does_not_replace_chain_validation(self):
         caller = collector.HttpsCaller(self.server(), self.root / "client.pem",
                                        self.root / "client.pem", self.root / "client.key",
                                        self.peer_pin, 1000)
-        self.assertEqual(caller(b'{"id":7}'), "error")
+        self.assertEqual(caller(BODY), "error")
         self.assertEqual(self.arrivals, [])
 
     def test_response_trickle_cannot_extend_the_total_deadline(self):
-        self.assertEqual(self.caller(self.server(chunk_delay=0.005), timeout=30)(b'{"id":7}'),
+        self.assertEqual(self.caller(self.server(chunk_delay=0.005), timeout=30)(BODY),
                          "timeout")
 
     def test_oversized_response_is_not_a_success(self):
         answer = {"jsonrpc": "2.0", "id": 7,
                   "result": {"content": [{"type": "text", "text": "x" * collector.MAX_RESPONSE}]}}
-        self.assertEqual(self.caller(self.server(answer=answer))(b'{"id":7}'), "error")
+        self.assertEqual(self.caller(self.server(answer=answer))(BODY), "error")
 
     def test_denials_redirects_transport_errors_and_timeouts_are_retained(self):
         for status, expected in ((403, "denied"), (401, "denied"), (302, "error"), (503, "error")):
             with self.subTest(status=status):
-                self.assertEqual(self.caller(self.server(status))(b'{"id":7}'), expected)
-        self.assertEqual(self.caller(self.server(delay=0.1), timeout=30)(b'{"id":7}'), "timeout")
+                self.assertEqual(self.caller(self.server(status))(BODY), expected)
+        self.assertEqual(self.caller(self.server(delay=0.1), timeout=30)(BODY), "timeout")
 
     def test_http_success_does_not_hide_protocol_failure(self):
         for answer in ({"jsonrpc": "2.0", "id": 8, "result": {"content": []}},
@@ -285,7 +503,7 @@ class HttpsTests(unittest.TestCase):
                        {"jsonrpc": "2.0", "id": 7, "result": {"content": [], "isError": True}},
                        {"jsonrpc": "2.0", "id": 7, "result": {}}):
             with self.subTest(answer=answer):
-                self.assertEqual(self.caller(self.server(answer=answer))(b'{"id":7}'), "error")
+                self.assertEqual(self.caller(self.server(answer=answer))(BODY), "error")
 
 
 if __name__ == "__main__":

@@ -89,6 +89,13 @@ until the first stable release.
 - A 2026-07-28 `tools/call` result from a tool server that leaves out
   `resultType` now reaches the caller as `complete`. Clients of that revision
   require the member and rejected the result without it.
+- `tools/ci/collect_route_latency.py` sends the `Mcp-Method` and `Mcp-Name`
+  headers that the gateway's MCP transport compares with each body.
+  `--authority` names the route's host, which the connector behind the gateway
+  requires. Before, the gateway refused every call the collector sent, so a
+  collection recorded only errors. The collector now refuses, before it
+  samples, a case that does not name a tool by a name the gateway accepts, or
+  does not declare MCP revision 2026-07-28 and its client capabilities.
 - The manual [read diagnostics](.github/workflows/test-environment-qualification.yml)
   of the test environment start. GitHub hands a number typed into a manual run
   to the workflow as a string, which the called workflow refused, so each run

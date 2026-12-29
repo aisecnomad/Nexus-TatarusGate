@@ -19,7 +19,7 @@ Afterwards, get the capture digest from an independently verified manifest.
 Use `fixture` for synthetic inputs and `measured` for observations.
 
 ```sh
-python3 -I tools/ci/route_latency.py plan.json capture.json \
+python3 -I -B tools/ci/route_latency.py plan.json capture.json \
   --commit "$COMMIT" --deployment-sha256 "$DEPLOYMENT_SHA256" \
   --environment "$ENVIRONMENT" --scope "$SCOPE" \
   --plan-sha256 "$PLAN_SHA256" --capture-sha256 "$CAPTURE_SHA256"
@@ -28,7 +28,7 @@ python3 -I tools/ci/route_latency.py plan.json capture.json \
 Exit 0 produces a JSON summary even when every call failed. Invalid inputs
 give a nonzero exit and no report. Every report sets `release_authorized`
 to false. The calculator sends no traffic and never updates the acceptance
-matrix. For an offline check, run `python3 -I tools/ci/tests/test_route_latency.py`.
+matrix. For an offline check, run `python3 -I -B tools/ci/tests/test_route_latency.py`.
 The [test fixture](../../tools/ci/tests/test_route_latency.py) builds both files.
 
 ## Prepare the plan
@@ -216,6 +216,17 @@ Place each complete JSON-RPC request in `CASES/<case_sha256>.json` and
 verify its digest. The collector checks duplicate JSON keys and preserves
 the exact request bytes. Use no private customer data.
 
+Write each case as a `tools/call` request of MCP revision `2026-07-28`. Its
+`params._meta` holds `io.modelcontextprotocol/protocolVersion` with that
+revision and `io.modelcontextprotocol/clientCapabilities` as an object. The
+collector sends the revision in `MCP-Protocol-Version` and repeats the method
+and the tool name in `Mcp-Method` and `Mcp-Name`. The gateway compares the
+three headers with the body and answers 400 when one is missing or differs.
+A case without the revision, the capabilities or a tool name is refused
+before sampling starts. The collector sends no `Mcp-Param-*` header, so it
+cannot measure a tool whose pinned schema marks an argument with
+`x-mcp-header`. Neither tool of the Release 1a connector does.
+
 Warm-up repeats the same cases. Use read-only cases for this mode. For
 an annotation workload set `warmup_ms` to zero and prepare equivalent
 backend state for both arms explicitly: replaying a warm-up write can
@@ -243,11 +254,38 @@ python3 -I -B tools/ci/collect_route_latency.py \
   --server-leaf-sha256 "$SERVER_LEAF_SHA256" --timeout-ms "$DEADLINE_MS"
 ```
 
+Add `--authority "$AUTHORITY"` unless the URI of the measured resource names
+the endpoint's host and port. For the resource `https://records.internal/mcp`
+behind `https://records.internal:8443/mcp`, pass `--authority records.internal`.
+The chart's gateway passes the caller's authority on, and the connector serves
+a tool call only for its own resource. It answers any other authority with a
+404, which the collector records as `error`. The value is a host name or an
+IPv4 address with an optional port. It is part of what was measured:
+`endpoint_sha256` is the SHA-256 of the endpoint URL, or of the URL, a line
+feed and the authority when one is set.
+
 Add `--authorization-file "$TOKEN_FILE"` when the route requires it.
 Keep credentials valid for the complete collection window and retain any
 expiry-induced refusals. Do not remove errors to make an expired run look
 healthy. A successful HTTP status counts as `ok` only for a matching
 JSON-RPC result without a protocol or MCP tool error.
+
+One token file is one delegation tree for the whole invocation, and a token
+lasts at most 60 seconds. With the default behaviour limits the gateway
+refuses the fourth call with identical arguments and the sixth consecutive
+call to one tool in a tree with a 403, which the collector records as
+`denied` ([known limit BM-1](../kernel/known-limits.md#the-behaviour-monitors-default-profile)).
+Under those limits, a gateway arm that reads through one tool with one token
+file holds at most five successes. A budgeted plan needs 100 paired successes
+under normal conditions
+([known limit QL-5](../kernel/known-limits.md#release-artifacts-and-qualification)).
+A signed route can raise the limits for a read tool that opted into
+`batched_reads`
+([ADR 0034](../adr/0034-behaviour-limits-are-a-signed-route-setting.md)), to
+at most 100 consecutive calls and ten with identical arguments. An arm of 100
+reads then needs at least ten cases with different arguments, and has no room
+for a warm-up call or for one counted call that fails. No such collection has
+been run.
 
 For each dependency in the plan, the operator establishes the reviewed
 failure condition separately and collects both arms again. Set
