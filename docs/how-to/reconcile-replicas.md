@@ -258,7 +258,8 @@ Build `tatarus_wal::UnionReader::new(replication, &roots, &grants, max_copies)`.
 Use an authenticated `MtlsTransport`, a trusted certificate verification time and
 one absolute Tokio deadline. Size `max_copies` for the sum of log lengths, including
 duplicates. Bound memory using the auditor's available memory and the maximum record
-size. A scan retains distinct statements in memory until reconciliation completes. A reader
+size: the reader refuses a copy larger than 64 KiB, the most a replica stores.
+A scan retains distinct statements in memory until reconciliation completes. A reader
 of the [test-environment approval pilot](qualify-test-environment-1a.md) adds
 `.with_profile(WalProfile::for_deployment(&roots, true)?)`. Without it the records of
 an approved annotation do not verify.

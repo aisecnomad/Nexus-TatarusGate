@@ -18,7 +18,7 @@ use tatarus_trust::TrustRoots;
 use tokio::time::Instant;
 
 use crate::reconcile::VerifiedRecords;
-use crate::store::MAX_PAGE_RECORDS;
+use crate::store::{MAX_PAGE_RECORDS, encode_entry};
 use crate::wire::{HealthReport, ReadResponse};
 use crate::{
     Finding, MtlsTransport, ReceiptSummary, Replication, TransportError, UnverifiedRecord,
@@ -36,7 +36,8 @@ pub enum UnionError {
         /// Transport failure or replica refusal.
         source: TransportError,
     },
-    /// Positions, the cursor, writer attribution or an envelope were inconsistent.
+    /// Positions, the cursor, writer attribution, an envelope or the size of a copy were
+    /// inconsistent.
     #[error("inconsistent Receipt WAL page from {0}")]
     Inconsistent(SpiffeId),
     /// The checkpoint document, signing authority or replica membership is invalid.
@@ -112,6 +113,8 @@ pub struct UnionReader<'a> {
 
 impl<'a> UnionReader<'a> {
     /// Choose a finite memory and verification budget, counting every replica copy.
+    /// A copy is at most [`MAX_ENTRY_BYTES`](crate::store::MAX_ENTRY_BYTES), the most a
+    /// replica stores.
     #[must_use]
     pub fn new(
         replication: Replication,
@@ -230,6 +233,10 @@ impl<'a> UnionReader<'a> {
                 }
                 for wire in page.records {
                     check_time(deadline)?;
+                    // A replica stores no larger entry, so it has none to serve. The
+                    // record's signature does not cover its chain, and a chain with a
+                    // surplus signature verifies, so a replica could pad each copy.
+                    encode_entry(&wire.envelope, &wire.node_chain).map_err(|_| inconsistent())?;
                     prefix.extend(&wire)?;
                     prefix.check(prior, &replica.identity)?;
                     let record = wire.into_stored().map_err(|_| inconsistent())?.record;

@@ -26,8 +26,10 @@ use tatarus_net::{
 use tatarus_trust::NodeChain;
 use tatarus_wal::server::{MAX_STATEMENT_SKEW, MAX_UNREAD_PAGES};
 use tatarus_wal::statement::Resolution;
-use tatarus_wal::store::default_log_options;
-use tatarus_wal::wire::{AppendRequest, HEALTH_PATH, HealthReport, RECORDS_PATH};
+use tatarus_wal::store::{MAX_ENTRY_BYTES, default_log_options};
+use tatarus_wal::wire::{
+    AppendRequest, HEALTH_PATH, HealthReport, RECORDS_PATH, ReadResponse, WireRecord,
+};
 use tatarus_wal::{
     MtlsTransport, NodeSigner, ReplicaConfig, ReplicaSpec, Replication, Statement, StatementKind,
     Transport, TransportError, WalAccess, WalClient, WalError, WalProfile, WalRecord, WalStore,
@@ -209,6 +211,51 @@ impl Replica {
         assert!(self.running.is_none(), "the replica is stopped");
         self.offline.shutdown().await;
         self.run();
+    }
+
+    /// Answers as this stopped replica, under its identity and at its address, but with
+    /// `record` as the whole log. A replica that is compromised can do this.
+    async fn impersonate(&mut self, record: WireRecord) {
+        assert!(self.running.is_none(), "the replica is stopped");
+        self.offline.shutdown().await;
+        let health = canonical_bytes_of(&HealthReport {
+            replica: self.id.clone(),
+            last_position: record.position,
+            dropped_bytes_at_open: 0,
+            conflicts_refused: 0,
+            access_version: self.config.access_version,
+            access_digest: self.config.access_digest,
+        })
+        .unwrap();
+        let page = canonical_bytes_of(&ReadResponse {
+            next_after: record.position,
+            last_position: record.position,
+            records: vec![record],
+        })
+        .unwrap();
+        let policy = ServerTlsPolicy {
+            allowed_trust_domains: std::iter::once(trust_domain()).collect(),
+            require_pod_uid: false,
+        };
+        let tls = tatarus_net::server_config(self.source.clone(), policy).unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(tatarus_net::serve(
+            self.clone_listener(),
+            tls,
+            self.config.limits,
+            move |request, _peer| {
+                let body = if request.uri().path() == HEALTH_PATH {
+                    health.clone()
+                } else {
+                    page.clone()
+                };
+                async move { tatarus_net::json_response(StatusCode::OK, body) }
+            },
+            async move {
+                stopped.await.ok();
+            },
+        ));
+        self.running = Some(Running { stop, task });
     }
 
     fn spec(&self) -> ReplicaSpec {
@@ -1811,6 +1858,64 @@ fn padded_chain(record: &WalRecord, bytes: usize) -> NodeChain {
             sig: vec![0x5a; bytes],
         });
     chain
+}
+
+/// The signature of a record does not cover its certificate chain, and a chain with a
+/// surplus signature still verifies. A compromised replica could therefore pad every copy
+/// up to the page limit, and the reader would keep them all in memory.
+#[tokio::test]
+async fn replica_union_refuses_a_copy_larger_than_any_a_replica_stores() {
+    let mut cluster = Cluster::new(1).await;
+    let record = cluster.intent(1);
+    let padded = |bytes: usize| WireRecord {
+        position: 1,
+        envelope: record.envelope().clone(),
+        node_chain: padded_chain(&record, bytes),
+    };
+    // An append carries the members of a stored entry, so it has the same size.
+    let stored_size = |wire: &WireRecord| {
+        canonical_bytes_of(&AppendRequest {
+            envelope: wire.envelope.clone(),
+            node_chain: wire.node_chain.clone(),
+        })
+        .unwrap()
+        .len()
+    };
+    // Base64 writes three bytes as four characters.
+    let room = MAX_ENTRY_BYTES
+        .checked_sub(stored_size(&padded(0)))
+        .unwrap();
+    let most = room.div_euclid(4).checked_mul(3).unwrap();
+    let largest = padded(most);
+    let too_large = padded(most.checked_add(3).unwrap());
+    assert!(stored_size(&largest) <= MAX_ENTRY_BYTES);
+    assert!(stored_size(&too_large) > MAX_ENTRY_BYTES);
+
+    let access = default_access();
+    let roots = cluster.pki.roots.clone();
+    let transport = cluster.transport(&auditor(), None);
+    let reader = tatarus_wal::UnionReader::new(
+        Replication::single(cluster.replicas[0].spec()),
+        &roots,
+        &access,
+        1,
+    );
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0].impersonate(largest).await;
+    let union = reader.read(&transport, NOW, soon()).await.unwrap();
+    assert_eq!(union.records().intents.len(), 1);
+    assert!(union.unverified().is_empty());
+
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0].impersonate(too_large).await;
+    let refusal = reader.read(&transport, NOW, soon()).await;
+    assert!(
+        matches!(
+            &refusal,
+            Err(tatarus_wal::UnionError::Inconsistent(id)) if *id == cluster.replicas[0].id
+        ),
+        "{refusal:?}"
+    );
 }
 
 #[tokio::test]
