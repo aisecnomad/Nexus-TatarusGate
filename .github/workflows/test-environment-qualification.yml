@@ -9,9 +9,6 @@ on:
         description: Additional minutes of read observations (0–60). No release claims are awarded.
         type: number
         default: 0
-  push:
-    branches:
-      - cursor/sign-release-artifacts-cc83
 
 permissions:
   contents: read
@@ -25,4 +22,4 @@ jobs:
     uses: $/.github/workflows/engineering-distribution.yml
     with:
       read_diagnostics: true
-      sample_minutes: ${{ inputs.sample_minutes || 60 }}
+      sample_minutes: ${{ inputs.sample_minutes }}
