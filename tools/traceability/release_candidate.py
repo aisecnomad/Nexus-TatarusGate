@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from copy import copy
 import hashlib
 import json
 from pathlib import Path
@@ -74,13 +75,13 @@ def main_ruleset_digest(trust: Path) -> str:
 
 
 def review_record(build: dict, dashboard: dict, deployment: Path, environment: str,
-                  proofs: Path, trust: Path) -> bytes:
+                  proofs: Path, trust: Path, qualification: str) -> bytes:
     candidate = {
         "commit": build["commit"],
         "deployment_sha256": digest(deployment, 32 << 20),
         "environment": environment,
     }
-    claims = acceptance.release_observations(dashboard, candidate)
+    claims = acceptance.release_observations(dashboard, candidate, qualification)
     # Resolve the reviewed commit, even in a clone checked out at a different
     # revision. The optional register pin is never a source of Git identity.
     tree_pin = {}
@@ -96,7 +97,6 @@ def review_record(build: dict, dashboard: dict, deployment: Path, environment: s
     # the exact report or signed evidence index for each claim as well.
     # The maintainers also sign which node and Pod inventory was accepted as
     # the deployment, so a later review reads the same cluster record.
-    qualification = profile.require_profile(dashboard.get("profile", profile.PRODUCTION))
     checked = qualify_1a.collect(proofs, candidate, claims, qualification=qualification)
     return encode({
         "schema": REVIEW, "build": build, "candidate": candidate, **tree_pin,
@@ -110,8 +110,9 @@ def check(args: argparse.Namespace) -> bytes:
     build = inventory(args.binaries, args.tag, args.commit)
     if args.action == "inventory":
         return encode(build)
+    qualification = profile.require_profile(getattr(args, "profile", None))
     reviewer_input = review_record(build, acceptance.load(), args.deployment, args.environment,
-                                   args.proofs, args.trust)
+                                   args.proofs, args.trust, qualification)
     builder = verify_role("builder", args.trust, args.proofs, encode(build), BUILD)
     if args.action == "review":
         return reviewer_input
@@ -123,9 +124,22 @@ def check(args: argparse.Namespace) -> bytes:
         keys.add(key)
     return encode({
         "gate": "binary-rebuild-and-review-only",
+        "profile": qualification,
         "record_sha256": hashlib.sha256(reviewer_input).hexdigest(),
         "build": build,
     })
+
+
+def verify_production(args: argparse.Namespace) -> dict:
+    """Release signing and distribution only consume production reviews."""
+    private = copy(args)
+    private.action = "verify"
+    private.profile = profile.PRODUCTION
+    result = json.loads(check(private))
+    if (result.get("gate") != "binary-rebuild-and-review-only"
+            or result.get("profile") != profile.PRODUCTION):
+        raise ValueError("production candidate review did not pass")
+    return result
 
 
 def main() -> int:
@@ -137,6 +151,7 @@ def main() -> int:
         sub.add_argument("--commit", required=True)
         sub.add_argument("--binaries", type=Path, required=True)
         if name != "inventory":
+            sub.add_argument("--profile", choices=profile.PROFILES, required=True)
             sub.add_argument("--environment", required=True)
             sub.add_argument("--deployment", type=Path, required=True)
             sub.add_argument("--trust", type=Path, required=True)

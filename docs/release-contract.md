@@ -22,7 +22,7 @@ revocation tier and partition mode.
 
 ## How to read a claim
 
-Each claim has one of three states.
+Each claim has one of four states.
 
 | State | Meaning |
 |---|---|

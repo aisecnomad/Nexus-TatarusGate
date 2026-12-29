@@ -48,7 +48,7 @@ def boundary():
             "unverified": dict(values, state="unverified", age_ms=None, existing_reads=0)}
 
 
-def route(root, candidate):
+def route(root, candidate, qualification="production"):
     samples = [{"attempt": i, "offset_ns": (i - 1) * 10_000, "case_sha256": f"{i:064x}",
                 "elapsed_ns": 1500, "outcome": "ok" if i <= 100 else "denied"}
                for i in range(1, 102)]
@@ -58,7 +58,7 @@ def route(root, candidate):
               "max_baseline_errors": 0, "max_gateway_errors": 0}
     plan = {
         "schema": "tatarus.route-plan.v2", "scope": "measured", "candidate": candidate,
-        "profile": "production",
+        "profile": qualification,
         "baseline_sha256": "c" * 64, "rig": "lab", "versions": {"proxy": "envoy"},
         "bundles": {"d" * 64: 4}, "collector_sha256": "e" * 64, "request_mix": "read-write",
         "workload_sha256": hashlib.sha256(schedule.encode()).hexdigest(), "caches_warm": True,
