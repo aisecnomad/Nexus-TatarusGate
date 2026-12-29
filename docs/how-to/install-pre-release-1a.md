@@ -27,8 +27,8 @@ successful run and record its repository, workflow revision and commit.
 The workflow's short retention period is not an evidence archive; copy the
 reviewed artifacts to your own immutable store. The download retains
 `distribution/`, `candidate-build/candidate/`, `chart/`, `image-scans/` and
-`engineering-build.json`. The candidate directory contains build records
-and inventories; the executable bytes are in the distribution archives.
+`engineering-build.json`. The candidate directory contains the five programs,
+their build records and inventories.
 
 To build locally, follow the [candidate builder prerequisites](review-release-candidate.md#prepare-the-inputs):
 clean canonical source, the pinned native Linux amd64 Rust toolchain, a
@@ -102,10 +102,11 @@ remain useful for individual service evaluation. Do not put one of them
 in `images.services`. The [retired rehearsal](../../examples/release-1a/README.md)
 explains the migration.
 
-Use the **commissioned** artifact of the same reviewed run. It includes a
-separately built unified distribution, a Calico read receipt and a distinct
-backend recovery observation. These have their own digests and evidence
-scope. Verify the actual built revision, including any synthetic merge
+Use the **commissioned** artifact of the same reviewed run. It includes the
+unified distribution, a Calico read receipt and a distinct backend recovery
+observation. The unified image holds the five programs of the candidate above,
+byte for byte, and has its own image digest. Each observation has its own
+evidence scope. Verify the actual built revision, including any synthetic merge
 commit, before selecting a download. Use a clean matching checkout and a
 disposable Linux amd64 runner with a local Docker daemon and the
 [commissioning prerequisites](../../deploy/rehearsal/commission/README.md).

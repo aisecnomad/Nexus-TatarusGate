@@ -24,9 +24,10 @@ Python 3.12 and the [pinned dependencies](../../tools/ci/requirements-traceabili
 Use a fresh private directory outside the clone for `OUT` at every step.
 The Linux verifier also needs Git and OpenSSH with SSH signature support.
 
-Use the per-service recipe below for both builders. The [single-image
+Use the per-service recipe below for both builders. The [distribution](../../deploy/distribution/README.md)
+that a cluster installs packages the output of the same recipe. The [single-image
 engineering build](build-pre-release-1a.md) compiles the five binaries together
-and can select different Cargo features. Each build needs its own evidence.
+and can select different Cargo features. It needs its own evidence.
 
 Each builder builds from its own clean checkout of the requested commit,
 including no untracked or ignored files. Use the reviewed toolchain and

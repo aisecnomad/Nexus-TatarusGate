@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -24,6 +25,31 @@ def artifact(path):
 def document(archive, name):
     with archive.extractfile(name) as stream:
         return json.load(stream)
+
+
+def blob(archive, digest):
+    """Read one blob of an OCI layout and check it against the digest that names it."""
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+        raise ValueError("invalid OCI digest")
+    data = archive.extractfile("blobs/sha256/" + digest[7:]).read()
+    if hashlib.sha256(data).hexdigest() != digest[7:]:
+        raise ValueError("OCI blob digest mismatch")
+    return data
+
+
+def programs(archive, layers):
+    """Hash each program inside the image, so that the record describes the image and not its inputs."""
+    found = {}
+    for layer in layers:
+        with tarfile.open(fileobj=io.BytesIO(blob(archive, layer["digest"])), mode="r:*") as files:
+            for member in files:
+                name = member.name.removeprefix("./")
+                if name.startswith("usr/local/bin/"):
+                    if not member.isfile():
+                        raise ValueError("the image holds a program that is not a regular file")
+                    found[name.removeprefix("usr/local/bin/")] = hashlib.file_digest(
+                        files.extractfile(member), "sha256").hexdigest()
+    return found
 
 
 def main():
@@ -59,22 +85,16 @@ def main():
         if (not re.fullmatch(r"sha256:[a-f0-9]{64}", digest) or len(manifests) != 1
                 or manifests[0]["digest"] != digest):
             raise ValueError("OCI descriptor and digest sidecar disagree")
-        manifest_bytes = archive.extractfile("blobs/sha256/" + digest[7:]).read()
-        if hashlib.sha256(manifest_bytes).hexdigest() != digest[7:]:
-            raise ValueError("OCI manifest blob digest mismatch")
-        image_manifest = json.loads(manifest_bytes)
+        image_manifest = json.loads(blob(archive, digest))
         config_digest = image_manifest["config"]["digest"]
-        if not isinstance(config_digest, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", config_digest):
-            raise ValueError("invalid OCI config digest")
-        config_bytes = archive.extractfile("blobs/sha256/" + config_digest[7:]).read()
-        if hashlib.sha256(config_bytes).hexdigest() != config_digest[7:]:
-            raise ValueError("OCI config blob digest mismatch")
-        config = json.loads(config_bytes)
+        config = json.loads(blob(archive, config_digest))
         labels = config["config"]["Labels"]
         if (labels["org.opencontainers.image.revision"] != args.binary_source
                 or labels["org.opencontainers.image.version"] != VERSION
                 or (config["os"], config["architecture"]) != ("linux", "amd64")):
             raise ValueError("image and native build metadata disagree")
+        if programs(archive, image_manifest["layers"]) != build["sha256"]:
+            raise ValueError("the image does not hold exactly the programs of this build")
     image = f"ghcr.io/aisecnomad/tatarusgate@{digest}"
     (root / "image-values.yaml").write_text(f"images:\n  services: {image}\n")
     files["image-values.yaml"] = artifact(root / "image-values.yaml")
@@ -82,7 +102,7 @@ def main():
         "version": VERSION, "scope": "engineering", "release_authorized": False,
         "platform": "linux/amd64", "target": build["target"], "debian_depends": build["debian_depends"],
         "binary_source_commit": args.binary_source, "packaging_source_commit": args.packaging_source,
-        "oci_image": image, "image_config_digest": config_digest,
+        "oci_image": image, "image_config_digest": config_digest, "programs": build["sha256"],
         "base_image": labels.get("org.opencontainers.image.base.name", ""),
         "floor_sha256": build["asset_sha256"]["share/tatarusgate/policy/release-1a.cedar"],
         "files": files,

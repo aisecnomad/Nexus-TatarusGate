@@ -13,7 +13,7 @@ the ten [release claims](../release-contract.md), and the
 ## Download
 
 You need Linux amd64, Python 3.11 or later, a signed-in GitHub CLI and about
-1.5 GB of space. Work in your own clone of this repository. Take `RUN` from the
+2 GB of space. Work in your own clone of this repository. Take `RUN` from the
 workflow's page and `COMMIT` from the run.
 
 ```sh

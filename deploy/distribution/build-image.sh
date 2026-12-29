@@ -41,6 +41,19 @@ for program in "${programs[@]}"; do
     esac
     case "$deps" in *"not found"*) echo "$deps" >&2; exit 1 ;; esac
 done
+# The release path signs the programs of a candidate build. Put no others in the
+# image: each staged copy has to match that build's inventory.
+jq -er --arg commit "$SOURCE_COMMIT" '
+    if .commit == $commit and (.sha256 | type) == "object"
+        and (.sha256 | keys) == ($ARGS.positional | sort)
+        and (.sha256 | all(type == "string" and test("^[0-9a-f]{64}$")))
+    then .sha256 | to_entries[] | "\(.value)  \(.key)"
+    else error("the candidate inventory does not list the five programs of this commit") end' \
+    "$bin/inventory.json" --args "${programs[@]}" > "$stage/programs.sha256"
+if ! (cd "$rootfs/usr/local/bin" && sha256sum --check --strict --quiet "$stage/programs.sha256"); then
+    echo "a program differs from the candidate inventory" >&2
+    exit 1
+fi
 install -m 0444 -- "$bin/THIRD-PARTY-NOTICES.txt" "$repo/LICENSE" "$rootfs/usr/share/doc/tatarusgate/"
 install -m 0444 -- "$bin/cargo.cdx.json" "$rootfs/usr/share/tatarusgate/cargo.cdx.json"
 install -m 0444 -- "$repo/crates/tatarus-policy/floor/release-1a.cedar" "$rootfs/usr/share/tatarusgate/policy/"

@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Build an unsigned engineering distribution from a clean checkout.
+# Build an unsigned engineering distribution from a clean checkout. The programs come
+# from CANDIDATE_DIRECTORY, a finished build_candidate.py candidate of the same commit.
+# Without one, this script builds it.
 set -euo pipefail
 
-if [[ $# != 1 || $(uname -sm) != "Linux x86_64" ]]; then
-    echo "Usage on Linux amd64: deploy/distribution/build.sh NEW_OUTPUT_DIRECTORY" >&2
+if [[ $# != [12] || $(uname -sm) != "Linux x86_64" ]]; then
+    echo "Usage on Linux amd64: deploy/distribution/build.sh NEW_OUTPUT_DIRECTORY [CANDIDATE_DIRECTORY]" >&2
     exit 2
 fi
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 out=$(realpath -m -- "$1")
+candidate=${2+$(realpath -e -- "$2")}
 cd "$root"
 if [[ -e $out || -L $out || $out == "$root"/* ]]; then
     echo "Choose a new output directory outside the checkout." >&2
@@ -28,18 +31,26 @@ helm=${HELM:-helm}
 mkdir -p -- "$(dirname "$out")"
 stage=$(mktemp -d -- "$(dirname "$out")/.tatarus-distribution.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$stage/target"}
-target=x86_64-unknown-linux-gnu
-services=(tatarus-connector tatarus-extproc-server tatarus-tokend tatarus-wald tatarusctl)
-packages=()
-for service in "${services[@]}"; do packages+=(-p "$service"); done
+export CARGO_HOME=${CARGO_HOME:-"$HOME/.cargo"}
 cargo fetch --locked
-cargo build --release --locked --target "$target" "${packages[@]}" --bins
+if [[ -z $candidate ]]; then
+    # The release path signs programs that this recipe built one by one. One Cargo
+    # call for all five would unify their features and give other bytes.
+    if ! python3 -I -B tools/traceability/build_candidate.py --commit "$SOURCE_COMMIT" \
+        --output "$stage/candidate-build" > /dev/null; then
+        # The trap deletes the captures, so show what the compiler said.
+        cat "$stage"/candidate-build/captures/*.stderr >&2 2> /dev/null || true
+        exit 1
+    fi
+    rm -rf -- "$stage"/candidate-build/target-*
+    candidate="$stage/candidate-build/candidate"
+fi
 mkdir -p "$stage/input" "$stage/out/bin"
-for service in "${services[@]}"; do
-    install -m 0755 "$CARGO_TARGET_DIR/$target/release/$service" "$stage/out/bin/$service"
+for service in tatarus-connector tatarus-extproc-server tatarus-tokend tatarus-wald tatarusctl; do
+    install -m 0755 "$candidate/binaries/$service" "$stage/out/bin/$service"
     ln "$stage/out/bin/$service" "$stage/input/$service"
 done
+install -m 0644 "$candidate/inventory.json" "$stage/input/inventory.json"
 python3 -I deploy/distribution/notices.py --output "$stage/input/THIRD-PARTY-NOTICES.txt" \
     --inventory "$stage/out/cargo-inventory.json" \
     --cyclonedx "$stage/input/cargo.cdx.json"

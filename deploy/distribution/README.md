@@ -18,6 +18,8 @@ Version `0.1.0-pre.1a.1` builds for Linux amd64. The Actions job produces an eng
 
 Use Linux amd64 with a Debian-family packaging environment, GNU coreutils, Bash, Git, Python 3.11 or newer, a C/C++ toolchain with CMake and Perl, binutils, dpkg-dev, rustup, Docker Engine 25 or newer with Buildx and the classic image store used for the tested OCI export, and Helm 4.3.3. Use the repository's pinned Rust toolchain and its standard-library notices. The initial build downloads locked Cargo dependencies, toolchain components and the pinned Debian base. Choose a new output directory outside the checkout. The build verifies the exported files before making them available.
 
+`build.sh` builds the five programs with [`build_candidate.py`](../../docs/how-to/review-release-candidate.md#prepare-the-inputs), one Cargo call and one target directory each. The release path signs the output of the same recipe, so the image holds the bytes that it signs. One Cargo call for all five would select other dependency features and give other bytes. The recipe needs a clone of the canonical repository without untracked or ignored files, and a `CARGO_HOME` outside it. A hosted runner takes about 15 minutes for the five programs. To package a candidate that is already built, pass its directory as the second argument. It has to be of the same commit, and nothing is compiled again.
+
 ```sh
 rustup show active-toolchain
 rustup component add rust-docs
@@ -26,7 +28,7 @@ cd ../tatarusgate-engineering-1a
 sha256sum --check --strict SHA256SUMS
 ```
 
-`distribution.json` identifies both the binary source and the packaging source. A clean build uses the same commit for both. Compare the manifest for the specific download you use. Linker, system libraries, Docker exporter and Helm packaging can affect checksums across builders. `build-info.json` in the native archive includes runtime dependencies derived from the ELF binaries. Cargo programs may display the workspace crate version `0.1.0`.
+An image is built only from programs that equal the candidate's `inventory.json`. The build then reads the programs back from the finished image. `distribution.json` records their digests as `programs`. The file also identifies the binary source and the packaging source. A clean build uses the same commit for both. Compare the manifest for the specific download you use. Linker, system libraries, Docker exporter and Helm packaging can affect checksums across builders. `build-info.json` in the native archive includes runtime dependencies derived from the ELF binaries. Cargo programs may display the workspace crate version `0.1.0`.
 
 For an Actions download, unpack the workflow's ZIP first. Extract its tar archive to restore executable permissions, then verify the full bundle.
 
