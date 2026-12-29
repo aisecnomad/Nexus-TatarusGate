@@ -100,6 +100,10 @@ until the first stable release.
   of the test environment start. GitHub hands a number typed into a manual run
   to the workflow as a string, which the called workflow refused, so each run
   ended before its first job.
+- A Receipt WAL replica keeps at most four pages that one enrolled reader has
+  asked for and not taken, and refuses its next read as overloaded. Before, a
+  reader that took none of its pages could fill the memory of every replica,
+  and the gateway's writes then found no quorum.
 
 ## [Engineering checkpoint] - 2026-12-19
 

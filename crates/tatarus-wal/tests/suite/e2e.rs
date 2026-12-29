@@ -24,7 +24,7 @@ use tatarus_net::{
     ShutdownReport, WorkloadIdentity, read_limited_within,
 };
 use tatarus_trust::NodeChain;
-use tatarus_wal::server::MAX_STATEMENT_SKEW;
+use tatarus_wal::server::{MAX_STATEMENT_SKEW, MAX_UNREAD_PAGES};
 use tatarus_wal::statement::Resolution;
 use tatarus_wal::store::default_log_options;
 use tatarus_wal::wire::{AppendRequest, HEALTH_PATH, HealthReport, RECORDS_PATH};
@@ -1476,6 +1476,74 @@ async fn an_authorised_reader_pages_through_the_log_and_every_record_verifies() 
     );
 }
 
+/// A replica keeps a page in memory until its reader takes it, and no timeout ends that.
+#[tokio::test]
+async fn a_reader_that_takes_no_page_is_refused_and_holds_up_nobody_else() {
+    let access = default_access().allow_reader(token_service());
+    let cluster = Cluster::with(1, Pki::new(KeyCustody::Hardware), access).await;
+    let spec = cluster.replicas[0].spec();
+    let writer = cluster.transport(&engine(), None);
+    // Entries near the largest a replica stores, so that a page holds about a mebibyte.
+    for n in 1..=17 {
+        let record = cluster.intent(n);
+        let chain = padded_chain(&record, 45_000);
+        let large = record.with_chain(Arc::new(chain));
+        writer.append(&spec, &large, soon()).await.unwrap();
+    }
+
+    let client = Client::new(cluster.mesh.source(&auditor(), None));
+    let destination = Destination {
+        address: spec.address.clone(),
+        expected: ExpectedServer::Exact(spec.identity.clone()),
+    };
+    // The connection has room for a few pages that nobody reads. The replica keeps the rest.
+    let mut untaken = Vec::new();
+    let refusal = loop {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(RECORDS_PATH)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = client
+            .send_until(&destination, request, soon())
+            .await
+            .unwrap();
+        if response.status() != StatusCode::OK {
+            break response;
+        }
+        untaken.push(response);
+        assert!(
+            untaken.len() < 40,
+            "the replica keeps every page it is asked for"
+        );
+    };
+    assert_eq!(refusal.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(untaken.len() >= MAX_UNREAD_PAGES);
+
+    // Another reader still gets its page, and a writer its acknowledgement.
+    let other = cluster.transport(&token_service(), None);
+    let page = other.read_page(&spec, 0, 100, soon()).await.unwrap();
+    assert_eq!(page.last_position, 17);
+    writer
+        .append(&spec, &cluster.intent(18), soon())
+        .await
+        .unwrap();
+
+    // The reader is served again once it has given up what it did not take.
+    drop((untaken, refusal));
+    let reader = cluster.transport(&auditor(), None);
+    let started = Instant::now();
+    loop {
+        match reader.read_page(&spec, 17, 1, soon()).await {
+            Ok(page) => break assert_eq!(page.records.len(), 1),
+            Err(TransportError::Refused(Reason::Overloaded)) => {}
+            Err(error) => panic!("{error}"),
+        }
+        assert!(started.elapsed() < PATIENCE, "the pages are still held");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_workload_that_is_not_a_reader_cannot_read_records_or_health() {
     let cluster = Cluster::new(3).await;
@@ -1720,6 +1788,20 @@ async fn replica_union_requires_every_replica_and_retries_after_recovery() {
             .await
             .is_err()
     );
+}
+
+/// The chain of `record` with a surplus signature of `bytes` bytes. It still verifies.
+fn padded_chain(record: &WalRecord, bytes: usize) -> NodeChain {
+    let mut chain = record.chain().unwrap().as_ref().clone();
+    let stranger = SigningKey::generate(tatarus_crypto::SignatureAlgorithm::Ed25519).unwrap();
+    chain
+        .node_certificate
+        .signatures
+        .push(dsse::EnvelopeSignature {
+            keyid: stranger.public_key().key_id(),
+            sig: vec![0x5a; bytes],
+        });
+    chain
 }
 
 #[tokio::test]
