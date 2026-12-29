@@ -19,6 +19,7 @@ from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import qualification_profile as profiles  # noqa: E402
 import qualify_1a as review  # noqa: E402
 import release_drills as drills  # noqa: E402
 from reference_rig import MAX_REPORT_BYTES, require  # noqa: E402
@@ -27,19 +28,15 @@ from route_latency import count, fields, identifier  # noqa: E402
 MINUTE = drills.MINUTE_MS
 
 
-def window_days():
-    return drills.profile.PRODUCTION_DRILL_DAYS
+class Plan(NamedTuple):
+    candidate: dict
+    deadline: int
+    profile: str
+    legacy: bool
 
-
-def window_minutes():
-    return drills.profile.PRODUCTION_DRILL_MINUTES
-
-
-def window_ms():
-    return window_days() * window_minutes() * MINUTE
-
-
-WINDOW = 30 * 24 * 60 * MINUTE
+    @property
+    def window(self):
+        return profiles.drill_window(self.profile)
 
 
 def encode(value):
@@ -59,20 +56,23 @@ def initialize(args):
                  "deployment_sha256": review.read(args.deployment)[1]}
     review.acceptance.verify_results({"candidate": candidate, "results": {}}, set())
     require(count(args.deadline_ns), "invalid route deadline")
+    qualification = profiles.require_profile(args.profile)
     args.store.mkdir(mode=0o700)
     database = args.store / "history.db"
     database.touch(mode=0o600, exist_ok=False)
     with closing(sqlite3.connect(database)) as db:
         db.executescript("""
-            CREATE TABLE plan(candidate BLOB NOT NULL, deadline INTEGER NOT NULL);
+            CREATE TABLE plan(candidate BLOB NOT NULL, deadline INTEGER NOT NULL,
+                              profile TEXT NOT NULL);
             CREATE TABLE inventory(effective INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
                                    members BLOB NOT NULL, source_sha256 TEXT NOT NULL);
             CREATE TABLE minutes(slot INTEGER PRIMARY KEY, receipt BLOB NOT NULL,
                                  source_sha256 TEXT NOT NULL, failed INTEGER NOT NULL);
         """)
-        db.execute("INSERT INTO plan VALUES (?, ?)", (encode(candidate), args.deadline_ns))
+        db.execute("INSERT INTO plan VALUES (?, ?, ?)", (encode(candidate), args.deadline_ns, qualification))
         db.commit()
-    return {"candidate": candidate, "deadline_ns": args.deadline_ns}
+    return {"candidate": candidate, "deadline_ns": args.deadline_ns,
+            "profile": qualification, "legacy_store": False}
 
 
 def open_store(store):
@@ -89,15 +89,38 @@ def open_store(store):
     return db
 
 
-def measured(data, candidate, schema, keys):
+def read_plan(db):
+    # Original stores have a two-column plan and untagged receipts. Never
+    # migrate or relabel them. They use only the full production window.
+    columns = tuple(row[1] for row in db.execute("PRAGMA table_info(plan)"))
+    legacy = columns == ("candidate", "deadline")
+    require(legacy or columns == ("candidate", "deadline", "profile"), "unknown collection plan")
+    if legacy:
+        (raw, deadline), = db.execute("SELECT candidate, deadline FROM plan")
+        qualification = profiles.PRODUCTION
+    else:
+        (raw, deadline, qualification), = db.execute("SELECT candidate, deadline, profile FROM plan")
+    require(isinstance(raw, bytes) and count(deadline), "invalid collection plan")
+    candidate = json.loads(raw.decode("utf-8"), object_pairs_hook=review.acceptance.unique,
+                           parse_constant=review._reject_constant)
+    require(isinstance(candidate, dict), "invalid collection plan")
+    review.acceptance.verify_results({"candidate": candidate, "results": {}}, set())
+    return Plan(candidate, deadline, profiles.require_profile(qualification), legacy)
+
+
+def measured(data, plan, schema, keys):
+    if not plan.legacy:
+        require(isinstance(data, dict) and data.get("profile") == plan.profile,
+                "measurement profile differs from the plan")
+        keys = keys | {"profile"}
     fields(data, {"schema", "scope", "candidate", *keys})
     require(data["schema"] == schema and data["scope"] == "measured"
-            and data["candidate"] == candidate, "expected measurements for this deployment")
+            and data["candidate"] == plan.candidate, "expected measurements for this deployment")
 
 
-def register(db, path, candidate):
+def register(db, path, plan):
     data, pin = review.document(path)
-    measured(data, candidate, "tatarus.drill-roster.v1", {"effective_ms", "roster", "gateways"})
+    measured(data, plan, "tatarus.drill-roster.v1", {"effective_ms", "roster", "gateways"})
     effective, name = data["effective_ms"], data["roster"]
     require(count(effective) and identifier(name), "invalid inventory revision")
     members = drills.population(data["gateways"])
@@ -118,11 +141,11 @@ def roster_at(db, commit):
     return item[0], json.loads(item[1])
 
 
-def observation(raw, candidate, deadline):
+def observation(raw, plan):
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=review.acceptance.unique,
                       parse_constant=review._reject_constant)
-    measured(data, candidate, "tatarus.drill-minute.v1", {"deadline_ns", "drill"})
-    require(count(data["deadline_ns"]) and data["deadline_ns"] == deadline,
+    measured(data, plan, "tatarus.drill-minute.v1", {"deadline_ns", "drill"})
+    require(count(data["deadline_ns"]) and data["deadline_ns"] == plan.deadline,
             "route deadline differs from the plan")
     row = data["drill"]
     require(isinstance(row, dict) and count(row.get("commit_ms")), "missing durable commit")
@@ -136,9 +159,9 @@ class MinuteResult(NamedTuple):
     failure: ValueError | None
 
 
-def insert_minute(db, raw, pin, candidate, deadline, now, *, resume=False, expected=None):
+def insert_minute(db, raw, pin, plan, now, *, resume=False, expected=None):
     """Store one authenticated receipt. Preserve failed slots across archive retries."""
-    row = observation(raw, candidate, deadline)
+    row = observation(raw, plan)
     slot = row["commit_ms"] // MINUTE * MINUTE
     require(expected is None or expected == slot, "archive minutes must be consecutive")
     require(slot + MINUTE <= now, "minute has not closed")
@@ -155,34 +178,35 @@ def insert_minute(db, raw, pin, candidate, deadline, now, *, resume=False, expec
     # failed measurement must also occupy that slot permanently.
     failure = None
     try:
-        drills.validate_minute(row, slot, {name: set(members)}, deadline, now)
+        drills.validate_minute(row, slot, {name: set(members)}, plan.deadline, now)
     except ValueError as error:
         failure = error
     db.execute("INSERT INTO minutes VALUES (?, ?, ?, ?)", (slot, raw, pin, int(failure is not None)))
     return MinuteResult(slot, name, False, failure)
 
 
-def record(db, path, candidate, deadline, now):
+def record(db, path, plan, now):
     raw, pin = review.read(path)
-    result = insert_minute(db, raw, pin, candidate, deadline, now)
+    result = insert_minute(db, raw, pin, plan, now)
     if result.failure is not None:
         db.commit()
         raise ValueError(f"failed minute retained at {result.slot}: {result.failure}") from result.failure
     return {"slot_ms": result.slot, "roster": result.roster, "source_sha256": pin}
 
 
-def import_day(db, path, expected_pin, candidate, deadline, now):
-    """Ingest up to one day in a single write transaction, keeping original bytes."""
+def import_day(db, path, expected_pin, plan, now):
+    """Ingest one batch of consecutive receipts, keeping original bytes."""
     require(expected_pin is not None, "missing archive digest")
     data, pin = review.read(path, expected_pin)
     require(data.endswith(b"\n"), "archive requires LF after every receipt")
-    require(data.count(b"\n") <= window_minutes(), "archive exceeds one day")
+    _, minutes = plan.window
+    require(data.count(b"\n") <= minutes, f"archive exceeds {minutes} minutes")
     first = expected = None
     imported = matched = failures = 0
     try:
         for number, raw in enumerate(io.BytesIO(data), 1):
             result = insert_minute(
-                db, raw, digest(raw), candidate, deadline, now, resume=True, expected=expected)
+                db, raw, digest(raw), plan, now, resume=True, expected=expected)
             if first is None:
                 first = result.slot
             expected = result.slot + MINUTE
@@ -202,8 +226,9 @@ def import_day(db, path, expected_pin, candidate, deadline, now):
             "imported": imported, "matched": matched}
 
 
-def coverage(db, end):
-    start = end - WINDOW
+def coverage(db, plan, end):
+    days, minutes = plan.window
+    start = end - days * minutes * MINUTE
     rows = db.execute("SELECT slot, failed FROM minutes WHERE slot >= ? AND slot < ? ORDER BY slot",
                       (start, end))
     cursor, present, failed, gaps = start, 0, [], []
@@ -218,20 +243,21 @@ def coverage(db, end):
     if cursor < end:
         gaps.append([cursor, end])
     return {"start_ms": start, "end_exclusive_ms": end, "records": present,
-            "missing_minutes": WINDOW // MINUTE - present, "gaps_ms": gaps,
+            "missing_minutes": days * minutes - present, "gaps_ms": gaps,
             "failed_slots_ms": failed, "complete_population": not gaps and not failed}
 
 
-def day(db, candidate, deadline, start):
-    data = {"schema": "tatarus.drill-day.v1", "scope": "measured", "candidate": candidate,
+def day(db, plan, start):
+    data = {"schema": "tatarus.drill-day.v1", "scope": "measured", "candidate": plan.candidate,
             "rosters": {}, "drills": []}
-    end = start + window_minutes() * MINUTE
+    _, minutes = plan.window
+    end = start + minutes * MINUTE
     size = 0
     rows = db.execute("SELECT receipt, source_sha256 FROM minutes WHERE slot >= ? AND slot < ? "
                       "ORDER BY slot", (start, end))
     for raw, pin in rows:
         require(digest(raw) == pin, "changed minute receipt")
-        row = observation(raw, candidate, deadline)
+        row = observation(raw, plan)
         name, members = roster_at(db, row["commit_ms"])
         require(row.get("roster") == name, "inventory changed")
         data["rosters"][name] = members
@@ -249,10 +275,10 @@ def stage(path, data):
     return digest(raw)
 
 
-def export(db, candidate, deadline, window, boundary, output):
+def export(db, plan, window, boundary, output):
     require(window["complete_population"], "missing or failed minutes, check status")
     source, boundary_pin = review.document(boundary)
-    measured(source, candidate, "tatarus.drill-boundary.v1", {"observed_ms", "boundary"})
+    measured(source, plan, "tatarus.drill-boundary.v1", {"observed_ms", "boundary"})
     start = window["start_ms"]
     require(count(source["observed_ms"]) and start <= source["observed_ms"] < window["end_exclusive_ms"],
             "boundary observations outside selected window")
@@ -260,15 +286,16 @@ def export(db, candidate, deadline, window, boundary, output):
     with TemporaryDirectory(dir=output.parent) as work:
         root = Path(work)
         pins = []
-        for index in range(window_days()):
-            offset = start + index * window_minutes() * MINUTE
-            pins.append(stage(root / f"RC-6.{index:02d}", day(db, candidate, deadline, offset)))
-        manifest = {"start_ms": start, "deadline_ns": deadline, "days": pins,
-                    "boundary": source["boundary"], "profile": "production"}
+        days, minutes = plan.window
+        for index in range(days):
+            offset = start + index * minutes * MINUTE
+            pins.append(stage(root / f"RC-6.{index:02d}", day(db, plan, offset)))
+        manifest = {"start_ms": start, "deadline_ns": plan.deadline, "days": pins,
+                    "boundary": source["boundary"], "profile": plan.profile}
         # Use the actual release evaluator, including every gateway, boundary and p99 check.
-        results = review.observations("RC-6", manifest, candidate, root, False, "production")
-        capture = {"schema": "tatarus.capture.v1", "candidate": candidate, "scope": "measured",
-                   "profile": "production", "claim": "RC-6", "observations": manifest}
+        results = review.observations("RC-6", manifest, plan.candidate, root, False, plan.profile)
+        capture = {"schema": "tatarus.capture.v1", "candidate": plan.candidate, "scope": "measured",
+                   "profile": plan.profile, "claim": "RC-6", "observations": manifest}
         pin = stage(root / "RC-6.capture", capture)
         output.mkdir(mode=0o700)
         # Publish the capture last. Never write a passing acceptance index.
@@ -284,20 +311,20 @@ def run(args):
     with closing(open_store(args.store.absolute())) as db, db:
         db.execute("BEGIN IMMEDIATE" if args.action in ("record", "roster", "import-day") else "BEGIN")
         now = time.time_ns() // 1_000_000
-        (raw, deadline), = db.execute("SELECT candidate, deadline FROM plan")
-        candidate = json.loads(raw)
-        require(isinstance(candidate, dict) and count(deadline), "invalid collection plan")
-        review.acceptance.verify_results({"candidate": candidate, "results": {}}, set())
+        plan = read_plan(db)
         if args.action == "roster":
-            return register(db, args.input, candidate)
-        if args.action == "record":
-            return record(db, args.input, candidate, deadline, now)
-        if args.action == "import-day":
-            return import_day(db, args.input, args.archive_sha256, candidate, deadline, now)
-        window = coverage(db, now // MINUTE * MINUTE)
-        if args.action == "status":
-            return {"candidate": candidate, "deadline_ns": deadline, **window}
-        return export(db, candidate, deadline, window, args.boundary, args.output)
+            result = register(db, args.input, plan)
+        elif args.action == "record":
+            result = record(db, args.input, plan, now)
+        elif args.action == "import-day":
+            result = import_day(db, args.input, args.archive_sha256, plan, now)
+        else:
+            window = coverage(db, plan, now // MINUTE * MINUTE)
+            if args.action == "status":
+                result = {"candidate": plan.candidate, "deadline_ns": plan.deadline, **window}
+            else:
+                result = export(db, plan, window, args.boundary, args.output)
+        return {"profile": plan.profile, "legacy_store": plan.legacy, **result}
 
 
 def main(argv=None):
@@ -305,16 +332,17 @@ def main(argv=None):
     parser.add_argument("store", type=Path, help="private, persistent directory outside the checkout")
     actions = parser.add_subparsers(dest="action", required=True)
     init = actions.add_parser("init", help="start an empty series bound to one deployment")
+    init.add_argument("--profile", required=True, choices=profiles.PROFILES)
     init.add_argument("--commit", required=True)
     init.add_argument("--environment", required=True)
     init.add_argument("--deployment", required=True, type=Path)
     init.add_argument("--deadline-ns", required=True, type=int)
     for action in ("roster", "record"):
         actions.add_parser(action).add_argument("input", type=Path)
-    archive = actions.add_parser("import-day", help="resume up to 1,440 consecutive JSONL receipts")
+    archive = actions.add_parser("import-day", help="resume one batch of consecutive JSONL receipts")
     archive.add_argument("input", type=Path)
     archive.add_argument("--archive-sha256", required=True)
-    actions.add_parser("status", help="show population and gaps in the last 30 days")
+    actions.add_parser("status", help="show population and gaps in the selected window")
     finish = actions.add_parser("export", help="prepare RC-6.capture and daily files for review")
     finish.add_argument("--boundary", type=Path, required=True)
     finish.add_argument("--output", type=Path, required=True)
