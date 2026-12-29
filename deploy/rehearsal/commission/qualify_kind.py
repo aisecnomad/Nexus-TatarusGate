@@ -169,6 +169,77 @@ OPEN_CLAIMS = {
     "RC-10": "No paired baseline, fixed budgets or dependency-failure arms.",
 }
 
+STORE_LIMIT = 16 * 1024 * 1024
+CLAIM_CLIENT = r'''
+import hashlib, http.client, json, ssl, sys, time
+from pathlib import Path
+TOKEN_SERVICE = "spiffe://drill.example/ns/tatarus-system/sa/token-service"
+GATEWAY = "spiffe://drill.example/ns/gateway/sa/envoy"
+
+def exchange(host, port, identity, peer, path, body=None, headers=None, timeout=8):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(str(identity / "ca.crt"))
+    context.load_cert_chain(str(identity / "tls.crt"), str(identity / "tls.key"))
+    context.check_hostname = False
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.set_alpn_protocols(["http/1.1"])
+    connection = http.client.HTTPSConnection(host, port, context=context, timeout=timeout)
+    try:
+        connection.connect()
+        names = connection.sock.getpeercert().get("subjectAltName", ())
+        if peer and [value for kind, value in names if kind == "URI"] != [peer]:
+            raise ValueError("unexpected workload identity")
+        content = None if body is None else json.dumps(body, separators=(",", ":")).encode()
+        connection.request("POST", path, content, {"content-type": "application/json", **(headers or {})})
+        response = connection.getresponse()
+        raw = response.read(262145)
+        return response.status, raw
+    finally:
+        connection.close()
+
+def root_token(secrets, token_host, pod_uid):
+    edge, agent = secrets / "edge", secrets / "agent"
+    thumb = hashlib.sha256(ssl.PEM_cert_to_DER_cert((agent / "tls.crt").read_text())).hexdigest()
+    body = {
+        "client_id": "edge-web", "sub": "spiffe://drill.example/ns/finance/sa/scheduler",
+        "session_ends_at": time.time_ns() // 1_000_000 + 900_000,
+        "entry_agent": "refund-agent", "audience": "refund-agent", "agent_pod_uid": pod_uid,
+        "agent_cnf": {"x5t_s256": thumb}, "scope": ["a2a:invoke"], "requested_hops": 2,
+    }
+    status, raw = exchange(token_host, 8443, edge, TOKEN_SERVICE, "/v1/token/root", body)
+    payload = json.loads(raw)
+    if status != 200:
+        print(json.dumps({"root_status": status}))
+        raise SystemExit(1)
+    return payload["access_token"], agent
+
+action, token_host, pod_uid, target = sys.argv[1:5]
+secrets = Path("/identities")
+token, agent = root_token(secrets, token_host, pod_uid)
+if action == "annotate":
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "annotate_record",
+                       "arguments": {"record_id": "sample-1", "note": "qualify", "idempotency_key": "qualify-1"}}}
+    try:
+        status, raw = exchange(target, 8443, agent, GATEWAY, "/mcp", call,
+                               {"authorization": "Bearer " + token, "host": "records.internal"})
+        payload = json.loads(raw) if raw[:1] == b"{" else {}
+        print(json.dumps({"status": status, "reason": payload.get("reason")}))
+    except Exception as error:
+        print(json.dumps({"status": None, "error": type(error).__name__}))
+elif action == "direct":
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_record", "arguments": {"record_id": "sample-1"}}}
+    try:
+        status, raw = exchange(target, 8443, agent, None, "/mcp", call,
+                               {"authorization": "Bearer " + token}, timeout=4)
+        print(json.dumps({"reached": True, "status": status}))
+    except Exception as error:
+        print(json.dumps({"reached": False, "error": type(error).__name__}))
+else:
+    raise SystemExit("unknown action")
+'''
+
 
 def read_succeeded(observation):
     return (
@@ -248,7 +319,128 @@ def read_samples(kube, fixture, uids, minutes):
     return samples
 
 
-def exercise(kube, fixture, images, receipt, private, settings_path, minutes):
+def parse_store(raw):
+    if len(raw) < 33 or len(raw) > STORE_LIMIT:
+        raise ValueError("backend snapshot size is outside the store bound")
+    checksum, payload = raw[:32], raw[32:]
+    if hashlib.sha256(payload).digest() != checksum:
+        raise ValueError("backend snapshot checksum mismatch")
+    state = json.loads(payload.decode("utf-8"))
+    if set(state) != {"records", "journal", "next_note"}:
+        raise ValueError("backend snapshot fields differ from the store schema")
+    return {"journal_entries": len(state["journal"]), "records": len(state["records"])}
+
+
+def copy_backend_store(cluster, destination):
+    nodes = commission.output("kind", "get", "nodes", "--name", cluster).decode().split()
+    found = []
+    for node in nodes:
+        listing = subprocess.run(
+            ["docker", "exec", node, "find", "/var/lib/kubelet/pods", "-name", "records.v1"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=False,
+        )
+        if listing.returncode == 0:
+            found.extend((node, line) for line in listing.stdout.decode().splitlines() if line.endswith("/records.v1"))
+    if len(found) != 1:
+        raise RuntimeError("expected one backend snapshot")
+    node, remote = found[0]
+    commission.checked("docker", "cp", f"{node}:{remote}", str(destination), stdout=subprocess.DEVNULL, timeout=30)
+    return parse_store(read_bounded(destination, STORE_LIMIT))
+
+
+def run_claim_client(kube, action, pod_uid, target):
+    result = subprocess.run(
+        [*namespaced(kube), "exec", "-i", commission.CHECKER, "--", "python3", "-I", "-B", "-",
+         action, commission.RELEASE + "-tokend", pod_uid, target],
+        input=CLAIM_CLIENT.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=45, check=False,
+    )
+    try:
+        payload = json.loads(result.stdout.decode("utf-8"))
+    except ValueError:
+        payload = {"unparsed": True}
+    return {key: payload[key] for key in payload if key in ("status", "reason", "reached", "error", "root_status")}
+
+
+def attempt_kill(kube):
+    result = subprocess.run(
+        [*namespaced(kube), "exec", commission.stateful_pod_name("revocation"), "--",
+         "/usr/local/bin/tatarusctl", "kill", "--dir", "/var/lib/tatarus/private/operator",
+         "--cluster", "local-drill", "--key", "/run/tatarus/config/entry.pub",
+         "--tenant", "finance", "--kind", "logical-agent", "--value", "refund-agent",
+         "--owner", "qualify", "--reason-code", "drill"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
+    )
+    return {"accepted": result.returncode == 0}
+
+
+def claim_results(observations):
+    claims = {name: {"status": "open", "reason": reason} for name, reason in OPEN_CLAIMS.items()}
+    annotation = observations.get("annotation", {})
+    journal_before = observations.get("backend_before", {}).get("journal_entries")
+    journal_after = observations.get("backend_after_annotation", {}).get("journal_entries")
+    if annotation.get("status") != 200 or journal_after == journal_before:
+        claims["RC-1"] = {
+            "status": "failed",
+            "reason": "connector annotation did not arrive at the backend journal",
+        }
+    if observations.get("direct_with_credential", {}).get("reached") is True:
+        claims["RC-1"] = {
+            "status": "failed",
+            "reason": "a caller-position request with a captured credential reached the connector",
+        }
+    kill = observations.get("kill", {})
+    after = observations.get("read_after_kill", {})
+    if kill.get("accepted") is True and after.get("ok") is True:
+        claims["RC-6"] = {"status": "failed", "reason": "a read still succeeded after the durable kill"}
+    elif kill.get("accepted") is not True:
+        claims["RC-6"] = {"status": "open", "reason": "the durable kill was not accepted, so the revocation window was not measured"}
+    restart = observations.get("read_after_restart", {})
+    if restart.get("ok") is not True:
+        claims["RC-7"] = {"status": "failed", "reason": "the commissioned read failed after the connector restart"}
+    return claims
+
+
+def exercise_claims(kube, cluster, fixture, uids, private):
+    observations = {}
+    try:
+        observations["backend_before"] = copy_backend_store(cluster, private / "backend-before.records.v1")
+        observations["annotation"] = run_claim_client(
+            kube, "annotate", uids[commission.CHECKER], commission.RELEASE + "-gateway"
+        )
+        observations["backend_after_annotation"] = copy_backend_store(
+            cluster, private / "backend-after-annotation.records.v1"
+        )
+        observations["direct_with_credential"] = run_claim_client(
+            kube, "direct", uids[commission.CHECKER], commission.RELEASE + "-connector"
+        )
+        observations["kill"] = attempt_kill(kube)
+        seed = json.loads(read_bounded(fixture / "records.json", 1 << 20))
+        observations["read_after_kill"] = smoke(
+            kube, fixture, uids, sha256_bytes(seed[0]["body"].encode())
+        )
+        observations["read_after_kill"] = {
+            "ok": observations["read_after_kill"]["ok"],
+            "gateway_status": observations["read_after_kill"]["observation"]["gateway_status"],
+        }
+        subprocess.run(
+            [*namespaced(kube), "delete", "pod", commission.stateful_pod_name("connector"), "--wait=true"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False,
+        )
+        commission.wait_ready(namespaced(kube), [commission.stateful_pod_name("connector")])
+        observations["backend_after_restart"] = copy_backend_store(
+            cluster, private / "backend-after-restart.records.v1"
+        )
+        restarted = smoke(kube, fixture, uids, sha256_bytes(seed[0]["body"].encode()))
+        observations["read_after_restart"] = {
+            "ok": restarted["ok"],
+            "gateway_status": restarted["observation"]["gateway_status"],
+        }
+    except Exception as error:
+        observations["exercise_error"] = type(error).__name__
+    return observations
+
+
+def exercise(kube, fixture, images, receipt, private, settings_path, minutes, cluster=None):
     ns = namespaced(kube)
     uids = json.loads(read_bounded(fixture / "pod-uids.json", 1 << 20))
     observed, gateway = commission.observed_identities(ns)
@@ -275,9 +467,13 @@ def exercise(kube, fixture, images, receipt, private, settings_path, minutes):
         raise RuntimeError("cluster inventory diagnostic failed")
     check_connectivity(kube, pods, images["client"])
     samples = read_samples(kube, fixture, uids, minutes)
+    observations = exercise_claims(kube, cluster, fixture, uids, private) if cluster else {}
     final = commission.snapshot(ns)
     commission.verified_pods(final, uids, gateway, images)
     commission.service_ports(ns, final, gateway)
+    claims = claim_results(observations) if observations else {
+        name: {"status": "open", "reason": reason} for name, reason in OPEN_CLAIMS.items()
+    }
     return {
         "schema": "tatarus.test-environment-diagnostic.v1",
         "scope": "diagnostic",
@@ -286,7 +482,12 @@ def exercise(kube, fixture, images, receipt, private, settings_path, minutes):
         "cluster_inventory_checked": True,
         "connector_isolation_checked": True,
         "read_samples": samples,
-        "claims": {name: {"status": "open", "reason": reason} for name, reason in OPEN_CLAIMS.items()},
+        "observations": {
+            key: observations[key]
+            for key in observations
+            if key != "exercise_error"
+        },
+        "claims": claims,
         "accepted_claims": 0,
         "release_authorized": False,
     }
@@ -349,10 +550,14 @@ def main():
             write_json(args.output / "commissioned-read.json", receipt)
             if not receipt["success"]:
                 raise SystemExit("the commissioned read diagnostic failed")
-            report = exercise(kube, fixture, images, receipt, private, values_path, args.sample_minutes)
+            report = exercise(
+                kube, fixture, images, receipt, private, values_path, args.sample_minutes, name
+            )
     # A failed diagnostic or cleanup never leaves a successful run report.
     write_json(args.output / "run-report.json", report)
-    print("Read and isolation diagnostics passed. All ten claims remain open.")
+    failed = sum(claim["status"] == "failed" for claim in report["claims"].values())
+    opened = sum(claim["status"] == "open" for claim in report["claims"].values())
+    print(f"Read diagnostics finished. Claims failed: {failed}. Claims still open: {opened}.")
 
 
 if __name__ == "__main__":

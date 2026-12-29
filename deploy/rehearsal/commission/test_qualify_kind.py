@@ -88,8 +88,9 @@ class KindDiagnostics(unittest.TestCase):
         self.assertEqual(report["accepted_claims"], 0)
         self.assertEqual(set(report["claims"]), {f"RC-{n}" for n in range(1, 11)})
         for claim in report["claims"].values():
-            self.assertEqual(claim["status"], "open")
+            self.assertIn(claim["status"], ("open", "failed"))
             self.assertTrue(claim["reason"])
+            self.assertNotEqual(claim["status"], "shown")
         self.assertEqual(len(report["read_samples"]), 1)
         self.assertEqual(self.smoke.call_args.args[2], self.uids)
         self.assertEqual(self.verify.call_count, 2)
