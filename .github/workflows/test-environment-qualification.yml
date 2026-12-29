@@ -22,4 +22,6 @@ jobs:
     uses: $/.github/workflows/engineering-distribution.yml
     with:
       read_diagnostics: true
-      sample_minutes: ${{ inputs.sample_minutes }}
+      # GitHub hands a dispatch input to this file as a string. The called workflow
+      # declares a number, refuses a string and then starts no job.
+      sample_minutes: ${{ fromJSON(format('{0}', inputs.sample_minutes)) }}

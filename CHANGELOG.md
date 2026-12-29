@@ -89,6 +89,10 @@ until the first stable release.
 - A 2026-07-28 `tools/call` result from a tool server that leaves out
   `resultType` now reaches the caller as `complete`. Clients of that revision
   require the member and rejected the result without it.
+- The manual [read diagnostics](.github/workflows/test-environment-qualification.yml)
+  of the test environment start. GitHub hands a number typed into a manual run
+  to the workflow as a string, which the called workflow refused, so each run
+  ended before its first job.
 
 ## [Engineering checkpoint] - 2026-12-19
 
