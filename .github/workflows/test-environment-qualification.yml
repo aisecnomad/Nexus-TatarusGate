@@ -39,11 +39,28 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/distribution-python"
           "$RUNNER_TEMP/distribution-python/bin/python" -m pip install \
             --disable-pip-version-check --require-hashes --only-binary=:all: \
-            -r tools/ci/requirements-distribution.txt
+            -r tools/ci/requirements-traceability.txt
           printf '%s\n' "$RUNNER_TEMP/distribution-python/bin" >> "$GITHUB_PATH"
+      - name: Prepare the isolated Cargo cache
+        run: |
+          cargo_cache="$RUNNER_TEMP/distribution-cargo"
+          mkdir -m 700 "$cargo_cache"
+          printf 'CARGO_HOME=%s\n' "$cargo_cache" >> "$GITHUB_ENV"
+          rustup_home="$RUNNER_TEMP/distribution-rustup"
+          mkdir -m 700 "$rustup_home"
+          printf 'RUSTUP_HOME=%s\n' "$rustup_home" >> "$GITHUB_ENV"
+      - name: Preload the locked build inputs
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          cargo +1.100.0 fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Install pinned Helm
+        run: bash tools/helm/fetch_helm.sh "$RUNNER_TEMP/helm"
       - name: Build the unsigned engineering distribution
+        env:
+          HELM: ${{ runner.temp }}/helm/helm
         run: bash deploy/distribution/build.sh "$RUNNER_TEMP/engineering-distribution"
-      - name: Install pinned kind, kubectl and Helm
+      - name: Install pinned kind and kubectl
         run: |
           set -euo pipefail
           clients=$(mktemp -d "$RUNNER_TEMP/chart-tools.XXXXXXXX")
@@ -54,7 +71,6 @@ jobs:
           printf '%s  %s\n' aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "$clients/kind" \
             6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f "$clients/kubectl" | sha256sum --check --strict
           chmod 0500 "$clients/kind" "$clients/kubectl"
-          bash tools/helm/fetch_helm.sh "$RUNNER_TEMP/helm"
           printf '%s\n' "$clients" >> "$GITHUB_PATH"
       - name: Commission the chart and record one ordinary read
         env:
