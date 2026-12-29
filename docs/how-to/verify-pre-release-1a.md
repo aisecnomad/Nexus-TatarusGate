@@ -43,15 +43,17 @@ It prints `verified <count> files built from <commit> on main`, or
 | The [SLSA provenance](https://slsa.dev/spec/v0.2/provenance): builder, repository and its permanent ID, commit, workflow, and every file name with its digest | A build from a re-created repository, or two files under each other's names |
 | Every downloaded file against the signed list | A changed, missing or added file |
 
-To check the signature with standard tools only:
+The following commands check the signature and the files listed in `SHA256SUMS`.
+Use the Python verifier above to check the provenance and detect unlisted files.
 
 ```sh
 "$work/bin/cosign" verify-blob --bundle "$work/signatures/SHA256SUMS.sigstore.json" \
   --certificate-identity https://github.com/aisecnomad/Nexus-TatarusGate/.github/workflows/pre-release-1a-signatures.yml@refs/heads/main \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-github-workflow-repository aisecnomad/Nexus-TatarusGate \
-  --certificate-github-workflow-sha "$COMMIT" "$work/signatures/SHA256SUMS"
-(cd "$work/downloads" && sha256sum --check --strict --quiet "$work/signatures/SHA256SUMS")
+  --certificate-github-workflow-ref refs/heads/main \
+  --certificate-github-workflow-sha "$COMMIT" "$work/signatures/SHA256SUMS" &&
+  (cd "$work/downloads" && sha256sum --check --strict --quiet "$work/signatures/SHA256SUMS")
 ```
 
 Keep the identity exact, with no pattern. A copy of the workflow on another

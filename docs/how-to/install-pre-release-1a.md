@@ -110,6 +110,24 @@ commit, before selecting a download. Use a clean matching checkout and a
 disposable Linux amd64 runner with a local Docker daemon and the
 [commissioning prerequisites](../../deploy/rehearsal/commission/README.md).
 
+For a signed run, complete [download and verification](verify-pre-release-1a.md)
+first. In the same shell, keep `work`, `RUN` and `COMMIT` from that guide.
+Use the verified archive directly. Stop on any error.
+
+```sh
+set -eu
+umask 077
+test "$(git rev-parse HEAD)" = "${COMMIT:?}"
+test -z "$(git status --porcelain)"
+python3 -I -B tools/ci/signed_distribution.py verify --commit "$COMMIT" \
+  --downloads "$work/downloads" --signatures "$work/signatures" --cosign "$work/bin/cosign"
+artifact="$work/downloads/commissioned-engineering-$COMMIT"
+```
+
+Only for a deliberately unsigned engineering rehearsal, obtain the
+artifact with the following commands. Never use this path to continue
+after a failed verification.
+
 ```sh
 set -eu
 umask 077
@@ -118,9 +136,16 @@ umask 077
 test "$(git rev-parse HEAD)" = "$COMMIT"
 test -z "$(git status --porcelain)"
 work="$(mktemp -d "$HOME/tatarus-1a.XXXXXXXX")"
+artifact="$work/unsigned"
 gh run download "$RUN_ID" --repo aisecnomad/Nexus-TatarusGate \
-  --name "commissioned-engineering-$COMMIT" --dir "$work"
-tar -xf "$work/engineering-distribution.tar" -C "$work"
+  --name "commissioned-engineering-$COMMIT" --dir "$artifact"
+```
+
+Continue with the artifact selected above.
+
+```sh
+set -eu
+tar -xf "$artifact/engineering-distribution.tar" -C "$work"
 dist="$work/engineering-distribution"
 (cd "$dist" && sha256sum --check --strict SHA256SUMS)
 export CARGO_TARGET_DIR="$work/target"

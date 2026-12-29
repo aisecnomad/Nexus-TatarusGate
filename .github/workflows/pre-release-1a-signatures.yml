@@ -24,7 +24,7 @@ defaults:
 jobs:
   distribution:
     name: Build and rehearse
-    # Another branch, or a fork, builds and signs nothing: every job below needs this one.
+    # Filter out forks and other refs. The subjects job also checks the exact case.
     if: >-
       github.ref == 'refs/heads/main' &&
       github.repository_id == '1481738990' && github.repository_owner_id == '193167434'
@@ -42,6 +42,9 @@ jobs:
     outputs:
       subjects: ${{ steps.list.outputs.subjects }}
     steps:
+      # Actions expressions compare strings without regard to case. Both signers need this job.
+      - name: Require the exact main branch before signing
+        run: test "$GITHUB_REF" = refs/heads/main
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
