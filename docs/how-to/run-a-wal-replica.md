@@ -177,6 +177,7 @@ One JSON file per replica. A member the process does not know is an error.
 | `access` | Where the signed access document is. The file decides the grants. This member only finds it. |
 | `state_dir` | Where the highest access document version this replica accepted is kept. Keep it on the replica's persistent volume: a replica that starts with an empty `state_dir` accepts any validly signed version ([WD5](../kernel/known-limits.md#tatarus-wald)). |
 | `require_pod_uid` | Optional, `true` when left out: a caller whose certificate names no pod instance is turned away in the TLS handshake. Set it to `false` only where the writers' certificates name none. |
+| `test_environment_evaluation_custody` | Defaults to `false`. Select `true` only for the [isolated annotation rehearsal](qualify-test-environment-1a.md) with evaluation roots and dedicated replica storage. The replica refuses high-impact records signed for the other profile. |
 
 A caller must hold a certificate in the trust domain of the pinned roots.
 

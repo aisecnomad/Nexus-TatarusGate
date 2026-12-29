@@ -66,7 +66,34 @@ kind or loopback runs are rehearsals unless the checker is invoked with
      --nodes "$PROOFS/cluster.nodes" --pods "$PROOFS/cluster.pods"
    ```
 
-5. Exercise each claim on that deployment. Keep failed runs.
+5. Save the [cluster record and captures](qualify-release-1a.md#files-in-proofs)
+   with `profile` set to `test-environment`. Include the profile in the
+   RC-6 observations and in the RC-10 plan before fixing its digest. The
+   commissioned fixture runs a read. The write cases require a separate
+   approval pilot and a configured test deployment. Leave those claims open
+   until their full path has run. Keep failed runs.
+
+   If the pilot accepts Envoy traffic from a separate Pod, pass
+   `--test-environment-approval-listen` and set `--listen` to the specific
+   Pod IP and a nonzero port. The wildcard default is refused. Keep the
+   embedded Token Service on a distinct loopback socket. Verify that
+   NetworkPolicy and authenticated client identities restrict access to Envoy.
+
+   For an approved annotation under evaluation custody, use dedicated
+   evaluation roots, replica volumes, reader credentials and checkpoint
+   witnesses. Select the same profile independently on each component.
+
+   | Component | Test-only setting |
+   | --- | --- |
+   | Processor | Pass `--test-environment-evaluation-custody` with `--engineering-approval-pilot`. |
+   | Embedded Token Service | Set `test_environment_evaluation_custody` to `true` in the pilot's `tokend.json`. The processor checks that the settings agree. Standalone service startup refuses this option. |
+   | Each [WAL replica](run-a-wal-replica.md) | Set `test_environment_evaluation_custody` to `true` in its configuration. |
+   | [Auditor](reconcile-replicas.md) | Set `test_environment_evaluation_custody` to `true` in the audit configuration. Check the reported profile and retain the test checkpoint separately. |
+
+   The flags default to off. The exception covers the WAL records needed
+   for the annotation ceremony. It grants no permission to call a tool,
+   leaves the platform floor in force and requires evaluation roots.
+   Never reuse these credentials, data directories or checkpoints in production.
    - RC-1: connector read and annotation succeed; agent and proxy
      positions, with and without a captured credential, produce no backend
      arrival.
@@ -77,8 +104,8 @@ kind or loopback runs are rehearsals unless the checker is invoked with
    - RC-4: granted call; outside-task call; benign-advisor override.
    - RC-5: operation, body digest and audience at decision, intent, mint,
      dispatch and backend for the read and the annotation.
-   - RC-6: 60 consecutive minute drills, plus the 5-second stale boundary
-     and the never-verified case.
+   - RC-6 requires [60 consecutive UTC minute drills](collect-revocation-evidence.md)
+     per gateway, plus the 5-second stale boundary and the never-verified case.
    - RC-7: no dispatch without intent quorum; caller notified of an
      unrecorded outcome; restart with the same writer and volume; one
      backend effect.
@@ -99,12 +126,15 @@ kind or loopback runs are rehearsals unless the checker is invoked with
      --include-series
    ```
 
-   Report the count the checker returns. A failed or unexercised claim
-   stays failed or open.
+   The checker reports observations. Record the reviewed results through
+   the [acceptance matrix](../traceability/acceptance.md) and report its
+   test-environment count. A failed or unexercised claim stays failed or open.
 
-7. Two maintainers review the captures independently and sign the review
-   record. Do not generate those signatures for them. Production review
-   refuses this profile.
+7. For [signed candidate review](review-release-candidate.md), use
+   `--profile test-environment` for both review and verification. The tag,
+   branch policy and distinct reviewer requirements still apply. Two
+   maintainers review the captures independently and sign the review
+   record. Production review refuses this profile.
 
 ## After merge: first real signing
 

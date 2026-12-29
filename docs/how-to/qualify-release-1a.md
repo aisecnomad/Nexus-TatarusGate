@@ -90,8 +90,9 @@ Each file named `RC-1` through `RC-10` is an index with four fields.
 
 For RC-1 through RC-9, the capture fields are `schema` equal to
 `tatarus.capture.v1`, `claim`, the same `candidate`, `scope` equal to
-`measured`, and `observations` as specified below. For RC-10 use the original
-route capture directly. The verifier accepts only a passing observation on
+`measured`, `profile` matching the cluster record, and `observations` as
+specified below. For RC-10 the original route capture pins the profile
+through its reviewed plan digest. The verifier accepts only a passing observation on
 the declared deployment. Keep lower-level evidence and failed runs in the
 engineering register and evidence store.
 
@@ -217,13 +218,21 @@ For a negative case the event count must be zero.
 
 ## RC-6 drill series
 
-For the selected rolling 30 days, include `start_ms` (UTC epoch),
-`deadline_ns` for the route, `boundary` and `days`. The last field is a list
+For the selected rolling 30 days, include `profile` set to `production`,
+`start_ms` (UTC epoch), `deadline_ns` for the route, `boundary` and `days`.
+The last field is a list
 of 30 ordered daily file digests for `RC-6.00` through `RC-6.29`. Each daily
 file contains `schema` equal to `tatarus.drill-day.v1`, `scope` equal to
 `measured`, the same `candidate`, `rosters` mapping inventory names to arrays
 of gateway labels, and `drills` with one row per successive minute. Verify
 the roster in force against signed inventory for each drill.
+
+For a [test-environment run](qualify-test-environment-1a.md), set the capture
+and observation profiles to `test-environment` before collection. Start on a
+UTC minute boundary. Supply one digest in `days` for `RC-6.00` containing
+60 consecutive drills. Every gateway must have a connected sample in every
+minute. Each gateway's slowest dispatch must be below one second. Exercise
+the stale and never-verified cases separately.
 
 Each row gives the durable `commit_ms`, a `roster` name, `last_mint_ns`
 and a `gateways` object keyed by every registered gateway. Event times
