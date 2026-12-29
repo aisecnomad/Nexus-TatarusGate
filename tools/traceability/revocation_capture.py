@@ -19,6 +19,7 @@ from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import deployment_manifest  # noqa: E402
 import qualification_profile as profiles  # noqa: E402
 import qualify_1a as review  # noqa: E402
 import release_drills as drills  # noqa: E402
@@ -52,8 +53,10 @@ def private_location(path):
 
 
 def initialize(args):
-    candidate = {"commit": args.commit, "environment": args.environment,
-                 "deployment_sha256": review.read(args.deployment)[1]}
+    # Every drill names this digest, so a wrong file would cost the whole window.
+    deployment = deployment_manifest.load(args.deployment, args.image_inventory)
+    require(deployment.commit == args.commit, "the deployment manifest is of another commit")
+    candidate = {"commit": args.commit, "environment": args.environment, "deployment_sha256": deployment.sha256}
     review.acceptance.verify_results({"candidate": candidate, "results": {}}, set())
     require(count(args.deadline_ns), "invalid route deadline")
     qualification = profiles.require_profile(args.profile)
@@ -335,7 +338,9 @@ def main(argv=None):
     init.add_argument("--profile", required=True, choices=profiles.PROFILES)
     init.add_argument("--commit", required=True)
     init.add_argument("--environment", required=True)
-    init.add_argument("--deployment", required=True, type=Path)
+    init.add_argument("--deployment", required=True, type=Path, help="deployment manifest of the installed release")
+    init.add_argument("--image-inventory", required=True, type=Path,
+                      help="distribution.json of the build it was installed from")
     init.add_argument("--deadline-ns", required=True, type=int)
     for action in ("roster", "record"):
         actions.add_parser(action).add_argument("input", type=Path)

@@ -38,6 +38,7 @@ class EngineeringBuildRecordTests(unittest.TestCase):
         }
         self.write("candidate-build/candidate/build.json", self.build)
         self.write("candidate-build/candidate/inventory.json", self.build["build"])
+        self.write("candidate-build/candidate/binaries/service", "program")
         self.write("candidate-build/candidate/attachments/test.cdx.json", "sbom")
         self.write("distribution/distribution.json", self.distribution)
         self.write("distribution/SHA256SUMS", "checksums")

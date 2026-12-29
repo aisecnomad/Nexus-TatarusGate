@@ -97,8 +97,8 @@ def save_inventory(kube, proofs, candidate):
     return {"accepted": checked.returncode == 0}
 
 
-def smoke(kube, fixture, logical_uids, body_sha256):
-    """Use the commissioned MCP client and retain only its typed observation."""
+def commissioned_client(kube, fixture, logical_uids, *options):
+    """Keep raw client output private to the calling diagnostic."""
     issued = json.loads(read_bounded(fixture / "pod-uids.json", 1 << 20))
     uid = logical_uids[commission.CHECKER]
     if issued[commission.CHECKER] != uid:
@@ -112,7 +112,7 @@ def smoke(kube, fixture, logical_uids, body_sha256):
         "--gateway-host", commission.RELEASE + "-gateway",
         "--pod-uid", uid,
         "--record", "sample-1",
-        "--record-body-sha256", body_sha256,
+        *options,
     ]
     started = time.monotonic_ns()
     result = subprocess.run(
@@ -120,12 +120,23 @@ def smoke(kube, fixture, logical_uids, body_sha256):
     )
     elapsed = time.monotonic_ns() - started
     try:
-        observation = commission.read_observation(json.loads(result.stdout))
+        payload = json.loads(result.stdout) if len(result.stdout) <= 4096 else None
     except (ValueError, RecursionError):
-        observation = commission.read_observation({})
+        payload = None
+    if result.returncode != 0 or not isinstance(payload, dict):
+        return None, elapsed
+    return payload, elapsed
+
+
+def smoke(kube, fixture, logical_uids, body_sha256):
+    """Use the commissioned MCP client and retain only its typed observation."""
+    payload, elapsed = commissioned_client(
+        kube, fixture, logical_uids, "--record-body-sha256", body_sha256
+    )
+    observation = commission.read_observation(payload or {})
     return {
         "ok": (
-            result.returncode == 0
+            payload is not None
             and observation["root_status"] == 200
             and observation["gateway_status"] == 200
             and observation["record_id_matched"] is True
@@ -248,7 +259,7 @@ def read_samples(kube, fixture, uids, minutes):
     return samples
 
 
-def exercise(kube, fixture, images, receipt, private, settings_path, minutes):
+def exercise(kube, fixture, images, receipt, private, settings_path, minutes, *, extra_checks=None):
     ns = namespaced(kube)
     uids = json.loads(read_bounded(fixture / "pod-uids.json", 1 << 20))
     observed, gateway = commission.observed_identities(ns)
@@ -275,10 +286,16 @@ def exercise(kube, fixture, images, receipt, private, settings_path, minutes):
         raise RuntimeError("cluster inventory diagnostic failed")
     check_connectivity(kube, pods, images["client"])
     samples = read_samples(kube, fixture, uids, minutes)
+    extra = None
+    if extra_checks is not None:
+        extra = extra_checks(kube, fixture, uids)
+        # Fresh authenticated read verifies the seed, including its empty note list,
+        # after the expected refusal and any transaction acknowledgements.
+        read_samples(kube, fixture, uids, 0)
     final = commission.snapshot(ns)
     commission.verified_pods(final, uids, gateway, images)
     commission.service_ports(ns, final, gateway)
-    return {
+    report = {
         "schema": "tatarus.test-environment-diagnostic.v1",
         "scope": "diagnostic",
         "profile": PROFILE,
@@ -290,27 +307,23 @@ def exercise(kube, fixture, images, receipt, private, settings_path, minutes):
         "accepted_claims": 0,
         "release_authorized": False,
     }
+    if extra_checks is not None:
+        report["claim_diagnostics"] = extra
+    return report
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Run read-only kind diagnostics. No qualification is recorded.")
-    parser.add_argument("distribution", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--sample-minutes", type=int, default=0,
-                        help="additional minutes of smoke reads, from 0 to 60")
-    args = parser.parse_args()
-    if not 0 <= args.sample_minutes <= 60:
-        parser.error("--sample-minutes must be between 0 and 60")
+def run(distribution, output, minutes=0, *, extra_checks=None, drill_timing=False):
+    """Commission a disposable installation shared by both diagnostic drivers."""
     os.umask(0o077)
     os.environ["KIND_EXPERIMENTAL_PROVIDER"] = "docker"
     revision = commission.output("git", "-C", str(REPO), "rev-parse", "--verify", "HEAD").decode().strip()
     if commission.output("git", "-C", str(REPO), "status", "--porcelain"):
         raise ValueError("run the diagnostic from a clean source revision")
-    args.output.mkdir(mode=0o700)
+    output.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(prefix="tatarus-kind-diagnostic-") as temporary:
         private = Path(temporary)
         chart, archive, service, manifest_sha = commission.packaged(
-            args.distribution.resolve(), revision, stage=private
+            distribution.resolve(), revision, stage=private
         )
         images = {
             "services": service,
@@ -322,7 +335,7 @@ def main():
         commission.fixtures("generate", fixture, service, images["client"])
         roots = (fixture / "trust-root-sha256.txt").read_text(encoding="utf-8").strip()
         wal_access = (fixture / "wal-access-sha256.txt").read_text(encoding="utf-8").strip()
-        settings = commission.values(service, images["envoy"], roots, wal_access)
+        settings = commission.values(service, images["envoy"], roots, wal_access, drill_timing=drill_timing)
         values_path = private / "values.json"
         values_path.write_text(json.dumps(settings), encoding="utf-8")
         with commission.new_cluster(private) as (name, kubeconfig, calico_lock):
@@ -346,12 +359,24 @@ def main():
             )
             result = commission.commission(ns, fixture, images, calico_lock)
             receipt = read_receipt(result, revision, manifest_sha, commission.digest(chart))
-            write_json(args.output / "commissioned-read.json", receipt)
+            write_json(output / "commissioned-read.json", receipt)
             if not receipt["success"]:
                 raise SystemExit("the commissioned read diagnostic failed")
-            report = exercise(kube, fixture, images, receipt, private, values_path, args.sample_minutes)
+            report = exercise(kube, fixture, images, receipt, private, values_path, minutes, extra_checks=extra_checks)
     # A failed diagnostic or cleanup never leaves a successful run report.
-    write_json(args.output / "run-report.json", report)
+    write_json(output / "run-report.json", report)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run read-only kind diagnostics. No qualification is recorded.")
+    parser.add_argument("distribution", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--sample-minutes", type=int, default=0,
+                        help="additional minutes of smoke reads, from 0 to 60")
+    args = parser.parse_args()
+    if not 0 <= args.sample_minutes <= 60:
+        parser.error("--sample-minutes must be between 0 and 60")
+    run(args.distribution, args.output, args.sample_minutes)
     print("Read and isolation diagnostics passed. All ten claims remain open.")
 
 

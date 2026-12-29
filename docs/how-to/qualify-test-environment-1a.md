@@ -49,11 +49,23 @@ kind or loopback runs are rehearsals unless the checker is invoked with
 2. Package the unified image and chart from the first build. Import the
    image into every kind node by digest.
 
+   ```sh
+   bash deploy/distribution/build.sh "$DIST" "$BUILD_A/candidate"
+   IMAGES="$DIST/distribution.json"
+   ```
+
 3. Create a three-node kind cluster with Calico. Follow
    [Commission an engineering read fixture](../../deploy/rehearsal/commission/README.md)
    for identities, signed inputs and the chart install. Wait until
    `GET /v1/token/health` returns `revocation_current: true`. A TCP-ready
    Pod can still refuse mints with `stale_freshness`.
+
+   Run every client in a namespace other than the release's, and name that
+   namespace in the chart's `client` and `tokenEntry` selectors. Apply
+   `$DIST/image-values.yaml` to select the service and Envoy Linux amd64
+   manifests named by `IMAGES`. The diagnostic fixture keeps its own checker
+   Pod in the release namespace. Its inventory therefore cannot serve as
+   qualification evidence.
 
 4. Save the cluster inventory and check it under the test-environment
    profile.
@@ -66,12 +78,21 @@ kind or loopback runs are rehearsals unless the checker is invoked with
      --nodes "$PROOFS/cluster.nodes" --pods "$PROOFS/cluster.pods"
    ```
 
+   Then write the [deployment manifest](qualify-release-1a.md#the-deployment-manifest)
+   from the same inventory and `IMAGES`. Pass `--profile test-environment`
+   to `deployment_manifest.py` and save the result as `DEPLOYMENT`. Every
+   container has to run the image that `IMAGES` lists for it, as in production.
+
 5. Save the [cluster record and captures](qualify-release-1a.md#files-in-proofs)
    with `profile` set to `test-environment`. Include the profile in the
    RC-6 observations and in the RC-10 plan before fixing its digest. The
    commissioned fixture runs a read. The write cases require a separate
    approval pilot and a configured test deployment. Leave those claims open
-   until their full path has run. Keep failed runs.
+   until their full path has run. Keep failed runs. The pilot needs OPA and
+   the receipt ledger beside the processor, and the
+   [cluster record](qualify-release-1a.md#the-cluster-record) refuses those
+   containers today ([limit QL-4](../kernel/known-limits.md#release-artifacts-and-qualification)),
+   so no claim can count from such a deployment yet.
 
    If the pilot accepts Envoy traffic from a separate Pod, pass
    `--test-environment-approval-listen` and set `--listen` to the specific
@@ -128,7 +149,7 @@ kind or loopback runs are rehearsals unless the checker is invoked with
    ```sh
    python3 -I tools/traceability/qualify_1a.py \
      --profile test-environment \
-     --deployment "$DEPLOYMENT" --commit "$COMMIT" \
+     --deployment "$DEPLOYMENT" --image-inventory "$IMAGES" --commit "$COMMIT" \
      --environment "$ENVIRONMENT" --proofs "$PROOFS" \
      --include-series
    ```

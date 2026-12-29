@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
 import acceptance  # noqa: E402
 import cluster_record  # noqa: E402
+import deployment_manifest  # noqa: E402
 import qualification_profile as profile  # noqa: E402
 import release_drills  # noqa: E402
 import release_rebuild  # noqa: E402
@@ -25,6 +26,18 @@ FLOOR_RELPATH = "crates/tatarus-policy/floor/release-1a.cedar"
 FLOOR = HERE.parents[1] / FLOOR_RELPATH
 MAX_ACTOR_DEPTH = 8  # tatarus-token/src/claims.rs
 HOPS_CEILING = 3  # tatarus-core/src/limits.rs
+# Without one of these the deployed route has to refuse every call. Once its
+# revocation list is 5 s old the Token Service mints nothing, not even for a read.
+ROUTE_NEEDS = ("processor", "tokend", "wal-quorum", "revocation", "connector", "backend")
+# Any two log replicas are a quorum, so the route has to serve without one of them.
+ROUTE_SPARES = ("wal-0", "wal-1", "wal-2")
+# securityAdaptersConfig arms four more services. The gateway asks OPA and OpenFGA
+# about every call of the route.
+ADAPTERS_NEED = ("opa", "openfga")
+# These two outages need a figure and have no required outcome. The first-party
+# connector takes a token of the Token Service, never a credential from Vault, and
+# receipts wait in the spool while the ledger is away.
+ADAPTERS_OTHER = ("vault", "receipt-ledger")
 
 
 def floor_sha256_for_commit(commit: str, *, repo: Path | None = None) -> str:
@@ -220,6 +233,24 @@ def reconciliation(data):
     return ids
 
 
+def require_receipt_adapters(claim, deployment):
+    """Only the processor with armed security adapters can emit the receipts RC-9 joins."""
+    if claim == "RC-9":
+        require(deployment.adapters is True, "RC-9 requires armed security adapters for receipts")
+
+
+def outages(runs, adapters):
+    """A gateway that fails open is faster, so no latency budget notices it. Count what it served."""
+    needs = (*ROUTE_NEEDS, *(ADAPTERS_NEED if adapters else ()))
+    require(runs.keys() == {"normal", *needs, *ROUTE_SPARES, *(ADAPTERS_OTHER if adapters else ())},
+            "RC-10 must measure exactly the dependencies of the deployed route")
+    for name in needs:
+        require(runs[name]["gateway"]["successes"] == 0, f"RC-10 shows calls served without {name}")
+    for name in ROUTE_SPARES:
+        require(runs[name]["paired_successes"] >= route_latency.P99_MIN,
+                f"RC-10 shows too few calls served without {name}")
+
+
 def observations(claim, data, candidate, proofs, series, qualification):
     if claim == "RC-1":
         cases(data, allowed=("connector_read", "connector_annotation"),
@@ -295,23 +326,31 @@ def inspect(proofs, claim, candidate, expected=None, series=False,
     return result, pin, observations(claim, data, candidate, proofs, series, qualification)
 
 
-def collect(proofs, candidate, claims=None, *, series=False, selected=acceptance.RELEASE_1A,
+def collect(proofs, candidate, deployment, claims=None, *, series=False, selected=acceptance.RELEASE_1A,
             qualification=profile.PRODUCTION):
+    """Check the captures of one candidate. `deployment` is its loaded deployment manifest."""
     qualification = profile.require_profile(qualification)
     expected = {row["id"]: row["result"] for row in claims} if claims is not None else {}
-    # Production still requires separate machines. The test-environment
-    # profile accepts a three-node kind cluster and records that fact.
+    require(candidate["deployment_sha256"] == deployment.sha256 and candidate["commit"] == deployment.commit,
+            "the deployment manifest and its images are of another candidate")
+    # A claim is shown only on a cluster that runs the images of its build.
+    # Production also requires separate machines. The test-environment profile
+    # accepts a three-node kind cluster and records that fact. Decide that
+    # before reading any observation, for one claim as for all ten.
     try:
-        cluster = cluster_record.inspect(proofs, candidate, document, qualification)
+        cluster = cluster_record.inspect(proofs, candidate, deployment, document, qualification)
     except (ValueError, RecursionError, OverflowError) as error:
         raise ValueError(f"cluster inventory refused: {error}") from error
     results, pins, computed = {}, {}, {}
     for claim in selected:
+        require_receipt_adapters(claim, deployment)
         try:
             results[claim], pins[claim], computed[claim] = inspect(
                 proofs, claim, candidate, expected.get(claim), series, qualification)
         except (ValueError, RecursionError, OverflowError) as error:
             raise ValueError(f"{claim} observation check failed") from error
+    if "RC-10" in computed:
+        outages(computed["RC-10"], deployment.adapters)
     if {"RC-5", "RC-7", "RC-9"} <= computed.keys():
         dispatch = computed["RC-5"]
         recovered = computed["RC-7"]["operation"]
@@ -322,8 +361,9 @@ def collect(proofs, candidate, claims=None, *, series=False, selected=acceptance
                 "RC-9 differs from the reviewed operations")
         require({dispatch["annotation"], recovered} <= set(joined["approved"]),
                 "RC-9 lacks approval for a reviewed annotation")
-    return {"candidate": candidate, "cluster": cluster, "results": results, "reports_sha256": pins,
-            "measurements": computed, "profile": qualification, "release_authorized": False}
+    return {"candidate": candidate, "cluster": cluster, "programs": deployment.programs, "results": results,
+            "reports_sha256": pins, "measurements": computed, "profile": qualification,
+            "release_authorized": False}
 
 
 def main(argv=None):
@@ -331,15 +371,17 @@ def main(argv=None):
     parser.add_argument("--commit", required=True)
     parser.add_argument("--environment", required=True)
     parser.add_argument("--deployment", type=Path, required=True)
+    parser.add_argument("--image-inventory", type=Path, required=True, help="distribution.json of the signed build")
     parser.add_argument("--proofs", type=Path, required=True)
     parser.add_argument("--claim", choices=acceptance.RELEASE_1A)
     parser.add_argument("--include-series", action="store_true")
     parser.add_argument("--profile", choices=profile.PROFILES, required=True)
     args = parser.parse_args(argv)
     try:
+        deployment = deployment_manifest.load(args.deployment, args.image_inventory)
         candidate = {"commit": args.commit, "environment": args.environment,
-                     "deployment_sha256": read(args.deployment)[1]}
-        report = collect(args.proofs, candidate, series=args.include_series,
+                     "deployment_sha256": deployment.sha256}
+        report = collect(args.proofs, candidate, deployment, series=args.include_series,
                          selected=(args.claim,) if args.claim else acceptance.RELEASE_1A,
                          qualification=args.profile)
     except (ValueError, OSError, RecursionError) as error:

@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import revocation_capture as capture
-from test_qualify_1a import boundary, day, write
+from test_qualify_1a import boundary, day, deploy, write
 
 
 class RevocationCapture(unittest.TestCase):
@@ -21,14 +21,13 @@ class RevocationCapture(unittest.TestCase):
         self.output = self.root / "proofs"
         self.end = 1_800_000_000_000
         self.enterContext(patch("time.time_ns", return_value=self.end * 1_000_000))
+        self.deployment = deploy(self.root)
         self.start_series("production", 43_200)
 
     def start_series(self, profile, minutes):
         self.store = self.root / profile
         self.start = self.end - minutes * capture.MINUTE
-        self.source.write_bytes(b"fixture")
-        info = self.cli("init", "--profile", profile, "--commit", "c"*40, "--environment", "fixture",
-                        "--deployment", self.source, "--deadline-ns", "200")
+        info = self.init(profile)
         self.assertEqual(info["profile"], profile)
         self.assertFalse(info["legacy_store"])
         self.candidate = info["candidate"]
@@ -56,6 +55,11 @@ class RevocationCapture(unittest.TestCase):
         self.assertIs(data["release_authorized"], False)
         return data
 
+    def init(self, profile="production", deployment="deployment", commit="b"*40, refusal=None):
+        return self.cli("init", "--profile", profile, "--commit", commit, "--environment", "fixture",
+                        "--deployment", self.root / deployment, "--image-inventory", self.root / "images",
+                        "--deadline-ns", "200", refusal=refusal)
+
     def submit(self, action, obj, refusal=None):
         pin = write(self.source, obj)
         result = self.cli(action, self.source, refusal=refusal)
@@ -66,6 +70,20 @@ class RevocationCapture(unittest.TestCase):
     def export(self, refusal=None):
         write(self.source, self.boundaries)
         return self.cli("export", "--output", self.output, "--boundary", self.source, refusal=refusal)
+
+    def test_a_series_starts_only_for_the_manifest_of_the_named_build(self):
+        self.assertEqual(self.candidate, {"commit": "b"*40, "environment": "fixture",
+                                          "deployment_sha256": self.deployment.sha256})
+        self.store = self.root / "other"
+        (self.root / "chart").write_text("apiVersion: v1\nkind: Service\n")
+        for deployment, commit, refusal in (
+                ("chart", "b"*40, "deployment manifest refused"),
+                ("images", "b"*40, "deployment manifest refused"),
+                ("deployment", "a"*40, "the deployment manifest is of another commit")):
+            with self.subTest(deployment=deployment, commit=commit):
+                self.init(deployment=deployment, commit=commit, refusal=refusal)
+                self.assertFalse(self.store.exists())
+        self.init()
 
     def test_closed_minutes_gaps_duplicates_and_rollover(self):
         self.assertEqual(self.cli("status")["missing_minutes"], 43_200)
@@ -251,8 +269,10 @@ class RevocationCapture(unittest.TestCase):
         for options in ([], ["--profile", "unknown"]):
             with self.subTest(options=options), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as refusal:
-                    capture.main([str(store), "init", "--commit", "c"*40, "--environment", "fixture",
-                                  "--deployment", str(self.source), "--deadline-ns", "200", *options])
+                    capture.main([str(store), "init", "--commit", "b"*40, "--environment", "fixture",
+                                  "--deployment", str(self.root / "deployment"),
+                                  "--image-inventory", str(self.root / "images"),
+                                  "--deadline-ns", "200", *options])
                 self.assertEqual(refusal.exception.code, 2)
                 self.assertFalse(store.exists())
 

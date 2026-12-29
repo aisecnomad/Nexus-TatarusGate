@@ -16,6 +16,8 @@ revocationCluster: pilot
 # This lets the whole connector Pod, including the backend and init containers,
 # reach the Token Service on TCP 8443 and cluster DNS on TCP/UDP 53.
 refreshWorkingCertificates: false
+# Isolated evaluation only. Log local monotonic timestamps for new durable kills.
+revocationDrillTiming: false
 identities:
   agent: spiffe://tatarus.example/ns/agents/sa/agent
   gateway: spiffe://tatarus.example/ns/gateway/sa/envoy

@@ -60,8 +60,8 @@ def record(root: Path, environment: dict[str, str], source: Path) -> dict:
         raise ValueError("expected images for all five service binaries")
     paths = [candidate / "build.json", candidate / "inventory.json", packages[0],
              chart / "SHA256SUMS"]
-    for directory in (candidate / "attachments", distribution, root / "image-scans",
-                      root / "package-smoke"):
+    for directory in (candidate / "binaries", candidate / "attachments", distribution,
+                      root / "image-scans", root / "package-smoke"):
         if directory.is_symlink() or not directory.is_dir():
             raise ValueError("missing artifact directory: " + directory.name)
         for path in directory.rglob("*"):

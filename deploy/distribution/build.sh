@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Build an unsigned engineering distribution from a clean checkout.
+# Build an unsigned engineering distribution from a clean checkout. The programs come
+# from CANDIDATE_DIRECTORY, a finished build_candidate.py candidate of the same commit.
+# Without one, this script builds it.
 set -euo pipefail
 
-if [[ $# != 1 || $(uname -sm) != "Linux x86_64" ]]; then
-    echo "Usage on Linux amd64: deploy/distribution/build.sh NEW_OUTPUT_DIRECTORY" >&2
+if [[ $# != [12] || $(uname -sm) != "Linux x86_64" ]]; then
+    echo "Usage on Linux amd64: deploy/distribution/build.sh NEW_OUTPUT_DIRECTORY [CANDIDATE_DIRECTORY]" >&2
     exit 2
 fi
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 out=$(realpath -m -- "$1")
+candidate=${2+$(realpath -e -- "$2")}
 cd "$root"
 if [[ -e $out || -L $out || $out == "$root"/* ]]; then
     echo "Choose a new output directory outside the checkout." >&2
@@ -28,18 +31,21 @@ helm=${HELM:-helm}
 mkdir -p -- "$(dirname "$out")"
 stage=$(mktemp -d -- "$(dirname "$out")/.tatarus-distribution.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$stage/target"}
-target=x86_64-unknown-linux-gnu
-services=(tatarus-connector tatarus-extproc-server tatarus-tokend tatarus-wald tatarusctl)
-packages=()
-for service in "${services[@]}"; do packages+=(-p "$service"); done
+export CARGO_HOME=${CARGO_HOME:-"$HOME/.cargo"}
 cargo fetch --locked
-cargo build --release --locked --target "$target" "${packages[@]}" --bins
-mkdir -p "$stage/input" "$stage/out/bin"
-for service in "${services[@]}"; do
-    install -m 0755 "$CARGO_TARGET_DIR/$target/release/$service" "$stage/out/bin/$service"
-    ln "$stage/out/bin/$service" "$stage/input/$service"
-done
+if [[ -z $candidate ]]; then
+    # The release path signs programs that this recipe built one by one. One Cargo
+    # call for all five would unify their features and give other bytes.
+    if ! python3 -I -B tools/traceability/build_candidate.py --commit "$SOURCE_COMMIT" \
+        --output "$stage/candidate-build" > /dev/null; then
+        # The trap deletes the captures, so show what the compiler said.
+        cat "$stage"/candidate-build/captures/*.stderr >&2 2> /dev/null || true
+        exit 1
+    fi
+    rm -rf -- "$stage"/candidate-build/target-*
+    candidate="$stage/candidate-build/candidate"
+fi
+python3 -I -B deploy/distribution/stage_candidate.py "$candidate" "$stage" "$SOURCE_COMMIT"
 python3 -I deploy/distribution/notices.py --output "$stage/input/THIRD-PARTY-NOTICES.txt" \
     --inventory "$stage/out/cargo-inventory.json" \
     --cyclonedx "$stage/input/cargo.cdx.json"
@@ -52,13 +58,23 @@ tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EP
     -cf - crates/tatarus-extproc-server/examples/commission_fixture.rs \
     deploy/rehearsal/commission/README.md deploy/rehearsal/commission/read_smoke.py \
     deploy/rehearsal/commission/kind_read.py deploy/rehearsal/commission/qualify_kind.py \
+    deploy/rehearsal/commission/qualify_claims.py deploy/rehearsal/commission/claim_revocation.py \
+    deploy/rehearsal/commission/claim_captures.py deploy/rehearsal/commission/claim_journal.py \
+    deploy/rehearsal/commission/claim_collect.py deploy/rehearsal/commission/claim_write.py \
     deploy/rehearsal/commission/calico.lock.json \
     | gzip -n > "$stage/out/engineering-fixture-source.tar.gz"
 chart=deploy/helm/tatarusgate
 HELM="$helm" bash deploy/helm/tatarusgate/ci/render-check.sh
 "$helm" package "$chart" --destination "$stage/out"
+envoy_index=$("$helm" show values "$stage"/out/tatarusgate-*.tgz --jsonpath '{.images.envoy}')
+if [[ ! $envoy_index =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$ ]]; then
+    echo "The packaged chart must name the Envoy image by digest." >&2
+    exit 1
+fi
+docker buildx imagetools inspect --raw "$envoy_index" > "$stage/envoy-index.json"
 python3 -I deploy/distribution/manifest.py "$stage/out" --binary-source "$SOURCE_COMMIT" \
-    --packaging-source "$SOURCE_COMMIT"
+    --packaging-source "$SOURCE_COMMIT" \
+    --envoy-image "$envoy_index" --envoy-index "$stage/envoy-index.json"
 (cd "$stage/out" && sha256sum --check --strict SHA256SUMS)
 check_source
 mv -nT -- "$stage/out" "$out"

@@ -1,4 +1,4 @@
-"""Check the engineering Token Service or read one seeded record over mutually authenticated TLS."""
+"""Check the engineering Token Service and its read-only MCP fixture over mutually authenticated TLS."""
 
 import argparse
 import hashlib
@@ -14,6 +14,7 @@ TOKEN_SERVICE = "spiffe://drill.example/ns/tatarus-system/sa/token-service"
 GATEWAY = "spiffe://drill.example/ns/gateway/sa/envoy"
 MAX_RESPONSE_BYTES = 262_144
 PROTOCOL = "2025-11-25"
+TXN = re.compile(r"del-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 def exchange(host, port, identity, peer, path, body=None, headers=None):
@@ -43,9 +44,43 @@ def exchange(host, port, identity, peer, path, body=None, headers=None):
         connection.close()
 
 
+def unique_members(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate response member")
+        result[key] = value
+    return result
+
+
 def request(host, port, identity, peer, path, body=None, headers=None):
     status, raw, _ = exchange(host, port, identity, peer, path, body, headers)
-    return status, json.loads(raw)
+    return status, json.loads(raw, object_pairs_hook=unique_members)
+
+
+def rpc_response(response, request_id, member):
+    return (
+        isinstance(response, dict) and set(response) == {"jsonrpc", "id", member}
+        and response["jsonrpc"] == "2.0"
+        and type(response["id"]) is int and response["id"] == request_id
+        and isinstance(response[member], dict)
+    )
+
+
+def expected_annotation_refusal(status, response):
+    # tatarus_mcp::refusal_reply uses JSONRPC_REFUSAL and numbered gates.
+    # A transport error, expired session or authorization outage is not evidence.
+    if status != 403 or not rpc_response(response, 1, "error"):
+        return False
+    error = response["error"]
+    data = error.get("data")
+    return (
+        type(error.get("code")) is int and error["code"] == -32080
+        and isinstance(error.get("message"), str) and isinstance(data, dict)
+        and (data.get("reason"), data.get("stage")) in (
+            ("tool_unavailable", "gate4"), ("policy_denied", "gate5")
+        )
+    )
 
 
 def open_session(args, agent, headers):
@@ -64,10 +99,15 @@ def open_session(args, agent, headers):
     status, raw, reply = exchange(*target, initialize, headers)
     session = reply.get("mcp-session-id")
     if status == 200 and session:
+        handshake = json.loads(raw, object_pairs_hook=unique_members)
+        if not rpc_response(handshake, 0, "result") or handshake["result"].get("protocolVersion") != PROTOCOL:
+            raise SystemExit("invalid MCP initialization response")
         session_headers = {**headers, "mcp-protocol-version": PROTOCOL, "mcp-session-id": session}
         status, raw, _ = exchange(*target, {"jsonrpc": "2.0", "method": "notifications/initialized"}, session_headers)
         if status == 202:
             return session_headers
+    if args.report_transaction or args.expect_annotation_refusal:
+        raise SystemExit("MCP handshake failed")
     try:
         refusal = json.loads(raw)
     except ValueError:
@@ -90,9 +130,13 @@ def main():
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--keys", action="store_true", help="Return only the public working certificates")
     operation.add_argument("--health", action="store_true", help="Verify the engineering Token Service's health")
+    operation.add_argument("--report-transaction", action="store_true",
+                           help="Include the authenticated transaction ID for a successful diagnostic read")
+    operation.add_argument("--expect-annotation-refusal", action="store_true",
+                           help="Require the read-only fixture to refuse an annotation")
     args = parser.parse_args()
     if args.record_body_sha256 is not None:
-        if args.keys or args.health:
+        if args.keys or args.health or args.expect_annotation_refusal:
             parser.error("--record-body-sha256 applies only to a record read")
         if not re.fullmatch(r"[0-9a-fA-F]{64}", args.record_body_sha256):
             parser.error("--record-body-sha256 requires exactly 64 hexadecimal characters")
@@ -115,7 +159,7 @@ def main():
         print(json.dumps(response["certificates"], sort_keys=True, separators=(",", ":")))
         return
     if not args.pod_uid or not args.gateway_host:
-        parser.error("a read requires --pod-uid and --gateway-host")
+        parser.error("an MCP call requires --pod-uid and --gateway-host")
     thumbprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert((agent / "tls.crt").read_text())).hexdigest()
     root = {
         "client_id": "edge-web",
@@ -130,21 +174,39 @@ def main():
     }
     status, response = request(args.token_host, args.token_port, edge, TOKEN_SERVICE, "/v1/token/root", root)
     if status != 200:
+        if args.report_transaction or args.expect_annotation_refusal:
+            raise SystemExit("root token request failed")
         print(json.dumps({"root_status": status, "reason": response.get("reason"), "stage": response.get("stage")}))
         raise SystemExit(1)
+    token = response.get("access_token")
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", token):
+        raise SystemExit("invalid root token response")
+    txn = response.get("txn")
+    if args.report_transaction and not (isinstance(txn, str) and TXN.fullmatch(txn)):
+        raise SystemExit("invalid root transaction ID")
     call = {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {"name": "get_record", "arguments": {"record_id": args.record}},
     }
+    if args.expect_annotation_refusal:
+        call["params"] = {
+            "name": "annotate_record",
+            "arguments": {"record_id": args.record, "note": "qualify", "idempotency_key": "qualify-1"},
+        }
     headers = {
-        "authorization": "Bearer " + response["access_token"],
+        "authorization": "Bearer " + token,
         "accept": "application/json, text/event-stream",
         "host": "records.internal",
     }
     headers = open_session(args, agent, headers)
     status, response = request(args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp", call, headers)
+    if args.expect_annotation_refusal:
+        if not expected_annotation_refusal(status, response):
+            raise SystemExit("expected an explicit refusal of the annotation")
+        print(json.dumps({"annotation_refused": True, "gateway_status": status}))
+        return
     result = response.get("result", {})
     record = result.get("structuredContent") if isinstance(result, dict) else None
     matched = isinstance(record, dict) and record.get("id") == args.record
@@ -155,6 +217,11 @@ def main():
                    and isinstance(record.get("body"), str)
                    and hashlib.sha256(record["body"].encode("utf-8")).hexdigest() == args.record_body_sha256.lower())
         report["record_content_matched"] = matched
+    if args.report_transaction:
+        if (status != 200 or not matched or not rpc_response(response, 1, "result")
+                or result.get("isError", False) is not False):
+            raise SystemExit("transaction read failed")
+        report["txn"] = txn
     print(json.dumps(report))
     if status != 200 or not matched:
         raise SystemExit(1)

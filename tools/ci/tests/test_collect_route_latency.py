@@ -99,7 +99,8 @@ class InputsTests(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         with self.assertRaises(FileExistsError):
             collector.write_new(path, {"result": 2})
-        self.assertEqual(json.loads(path.read_bytes()), {"result": 1})
+        # The size limit of a plan counts on this compact form.
+        self.assertEqual(path.read_bytes(), b'{"result":1}\n')
 
     def arms(self):
         pin = "a" * 64
