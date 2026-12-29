@@ -76,7 +76,8 @@ To rebuild the source-only handoff, run the distribution builder or archive the 
 tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --format=%ct HEAD)" --mode=0644 \
   -cf - crates/tatarus-extproc-server/examples/commission_fixture.rs \
   deploy/rehearsal/commission/README.md deploy/rehearsal/commission/read_smoke.py \
-  deploy/rehearsal/commission/kind_read.py deploy/rehearsal/commission/calico.lock.json | gzip -n > engineering-fixture-source.tar.gz
+  deploy/rehearsal/commission/kind_read.py deploy/rehearsal/commission/qualify_kind.py \
+  deploy/rehearsal/commission/calico.lock.json | gzip -n > engineering-fixture-source.tar.gz
 tar -tzf engineering-fixture-source.tar.gz
 ```
 
