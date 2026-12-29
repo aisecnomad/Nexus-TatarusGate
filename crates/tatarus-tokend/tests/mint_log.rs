@@ -156,7 +156,14 @@ impl Rig {
 
         let clock = Arc::new(ManualClock::new(T0));
         let signer = Arc::new(
-            NodeSigner::new(Arc::new(node_key), chain.clone(), &roots, clock.now()).unwrap(),
+            NodeSigner::new(
+                Arc::new(node_key),
+                KeyCustody::Evaluation,
+                chain.clone(),
+                &roots,
+                clock.now(),
+            )
+            .unwrap(),
         );
         let replica = Arc::new(Replica {
             received: Mutex::new(Vec::new()),

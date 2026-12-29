@@ -1,7 +1,9 @@
 # Install an engineering candidate of Release 1a
 
 Use these artifacts to rehearse the [one-cluster Release 1a path](../release-contract.md#the-path)
-in an isolated environment. An engineering build is **unsigned and unqualified**.
+in an isolated environment. An engineering build is **unsigned and unqualified**,
+unless the signing workflow made it on `main`: then it is unqualified and has
+[signatures you can check](verify-pre-release-1a.md).
 An archive, Debian package, image or chart does not establish any of the ten
 deployment claims. The [acceptance matrix](../traceability/acceptance.md) and
 [release verification](verify-release-distribution.md) remain separate.
