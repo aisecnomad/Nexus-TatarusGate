@@ -5,7 +5,9 @@ collect and validate live observations against a real multi-machine Kubernetes c
 three `Ready` nodes with distinct `bootID`, `machineID`, and `systemUUID`, running the three
 `tatarus-wald` replicas on three separate nodes).
 
-The harness refuses `kind://` clusters and single-host container clusters via
+Use `--profile production` for every command. For the separate
+[test-environment profile](qualify-test-environment-1a.md) follow its own procedure.
+The production harness refuses `kind://` clusters and single-host container clusters via
 [`cluster_record.py`](../../tools/traceability/cluster_record.py), never fabricates observations,
 never translates missing RC-6 telemetry into `null`, never modifies
 [`docs/traceability/acceptance.json`](../traceability/acceptance.json), and always outputs
@@ -83,6 +85,7 @@ Do not reinitialize an existing deployment.
 set -eu
 umask 077
 python3 -I -B tools/qualification/cluster_qualify.py preflight \
+  --profile production \
   --commit "$COMMIT" \
   --deployment "$DEPLOYMENT" \
   --environment "$ENVIRONMENT" \
@@ -104,6 +107,7 @@ Check that the installed Cedar floor matches `release-1a.cedar` at `$COMMIT`.
 
 ```sh
 python3 -I -B tools/qualification/cluster_qualify.py verify-floor \
+  --profile production \
   --commit "$COMMIT" \
   --installed-floor "$INSTALLED_FLOOR_PATH"
 ```
@@ -116,6 +120,7 @@ inputs leave existing observations intact. Retain any failed runs separately.
 ```sh
 python3 -I -B tools/qualification/cluster_qualify.py stage-capture \
   --claim RC-1 \
+  --profile production \
   --commit "$COMMIT" \
   --deployment "$DEPLOYMENT" \
   --environment "$ENVIRONMENT" \
@@ -128,8 +133,10 @@ python3 -I -B tools/qualification/cluster_qualify.py stage-capture \
 
 ## Step 3 — Rolling 30-day RC-6 drill ingestion and RC-10 paired latency
 
-For [RC-6](collect-revocation-evidence.md), initialize a private store and register every
-independently collected roster before ingesting its minutes. Use the Python helper
+For [RC-6](collect-revocation-evidence.md), initialize a new private store with
+`init --profile production` and register each independently collected production
+roster before ingesting its minutes. Include `"profile": "production"` in the roster
+and boundary documents. Use the Python helper
 `cluster_qualify.record_rc6_minute(..., telemetry_complete=True)` only for complete
 telemetry. Export after 43,200 consecutive closed UTC minutes plus the independent
 `stale` (5,000 ms) and `unverified` boundary runs. Copy the exact exported files
@@ -137,7 +144,7 @@ telemetry. Export after 43,200 consecutive closed UTC minutes plus the independe
 `observations` object to `stage-capture --claim RC-6 --write-index`.
 
 For [RC-10](measure-route-latency.md), review the synthetic cases and the measured
-`tatarus.route-plan.v2` before collecting either arm. Pin `cluster_qualify.py` as
+`tatarus.route-plan.v2` with `"profile": "production"` before collecting either arm. Pin `cluster_qualify.py` as
 `collector_sha256` and keep the plan digest independently. Set `client` to a
 `cluster_qualify.McpHttpsClient` with an explicit HTTPS path, CA file, client certificate,
 owner-private key file and independently verified DER server leaf digest. Legacy MCP
@@ -169,6 +176,7 @@ and a 60-second offer window.
 
 ```sh
 python3 -I -B tools/qualification/cluster_qualify.py verify \
+  --profile production \
   --commit "$COMMIT" \
   --deployment "$DEPLOYMENT" \
   --environment "$ENVIRONMENT" \

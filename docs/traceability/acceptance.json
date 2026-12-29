@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "profile": "production",
   "route": "Release 1a / stock Envoy / buffered MCP tools/call / first-party connector",
   "claims": {
     "RC-1": ["Network security", "Attempt a direct connection from the workload and the proxy. Confirm zero effects."],

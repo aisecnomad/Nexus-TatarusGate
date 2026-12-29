@@ -28,6 +28,7 @@ duplicate JSON keys, missing inputs and changed signed membership fail.
 | `receipt_stream` | Protected JSON array of signed receipt events described below, at most 16 MiB and 10,000 events. |
 | `max_copies` | Between 1 and 10,000, counting all replica copies, including duplicates. Exceeding the bound fails the scan. |
 | `deadline_ms` | One network scan deadline between 1 and 120,000 ms. Missing replicas cannot be silently omitted. |
+| `test_environment_evaluation_custody` | Defaults to `false`. Only the [test-environment approval pilot](qualify-test-environment-1a.md) uses `true`. Use a separate witness directory and check the profile in the report. A production checkpoint cannot continue a test history. |
 
 The configuration and trusted files must be owned by the audit account
 and protected from group or other writes. The file-backed signing key is

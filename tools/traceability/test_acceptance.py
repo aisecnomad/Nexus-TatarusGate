@@ -24,6 +24,7 @@ class AcceptanceTests(unittest.TestCase):
 
     def test_repository_matrix_matches_the_contract_and_phase_exits(self):
         report = acceptance.load()
+        self.assertIn(report["profile"], acceptance.profile.PROFILES)
         self.assertEqual(report["claims"]["total"], 10)
         self.assertEqual(len(report["phase_gates"]), 7)
         self.assertEqual(len(report["gates"]), 43)
@@ -117,6 +118,7 @@ class AcceptanceTests(unittest.TestCase):
             acceptance.contract(claim + claim)
         matrix = {
             "schema_version": 1,
+            "profile": "production",
             "route": "route",
             "claims": {"RC-1": ["owner", "test"]},
             "phases": {"1": ["owner", "route", 45, 45]},
@@ -124,7 +126,35 @@ class AcceptanceTests(unittest.TestCase):
             "results": {},
         }
         gate = {"id": "RMP-045", "phase": "1", "spec_ref": "Phase 1 > Exit gate"}
-        with self.assertRaisesRegex(ValueError, "path claims"):
+        with self.assertRaisesRegex(ValueError, "production claims"):
             acceptance.report(matrix, acceptance.contract(claim), [gate], [])
         with self.assertRaisesRegex(ValueError, "roadmap"):
             acceptance.report(matrix, acceptance.contract(claim), [], [])
+
+    def test_test_environment_passes_never_count_as_deployed_or_close_exit_gates(self):
+        claim = "### RC-1. Test\n- Falsified by: effect\n- State: **Shown in a test environment.**\n"
+        states = acceptance.contract(claim)
+        matrix = {
+            "schema_version": 1, "route": "pilot", "profile": "test-environment",
+            "claims": {"RC-1": ["owner", "test"]},
+            "phases": {"1": ["owner", "route", 45, 45]},
+            "candidate": self.candidate, "results": {"RC-1": self.row, "RMP-045": self.row},
+        }
+        gates = [{"id": "RMP-045", "phase": "1", "spec_ref": "Phase 1 > Exit gate",
+                  "verification": "exercise", "statement": "test", "security_critical": True}]
+        report = acceptance.report(matrix, states, gates, [])
+        self.assertEqual(report["profile"], "test-environment")
+        self.assertEqual(report["claims"], {"deployed": 0, "test_environment": 1, "total": 1})
+        self.assertEqual(report["phase_gates"]["1"]["observed"], 0)
+        self.assertEqual(report["gates"][0]["state"], "Shown in a test environment")
+        with self.assertRaisesRegex(ValueError, "claims"):
+            acceptance.report(matrix | {"profile": "production"}, states, gates, [])
+        with self.assertRaisesRegex(ValueError, "claims"):
+            acceptance.report(matrix, {"RC-1": ("Shown on the path", "effect")}, gates, [])
+        self.row["outcome"] = "fail"
+        with self.assertRaisesRegex(ValueError, "test-environment claims"):
+            acceptance.report(matrix, states, gates, [])
+        del matrix["profile"]
+        for invalid in (matrix, matrix | {"profile": "lab"}):
+            with self.assertRaisesRegex(ValueError, "profile"):
+                acceptance.report(invalid, states, gates, [])

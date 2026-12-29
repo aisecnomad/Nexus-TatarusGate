@@ -68,6 +68,15 @@ class ClusterQualifyTests(unittest.TestCase):
             ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True
         ).strip()
 
+    def test_command_requires_production_profile_before_accessing_cluster(self):
+        args = ["preflight", "--commit", self.commit, "--deployment", "manifest",
+                "--environment", "prod", "--proofs", "proofs"]
+        with patch.object(cq, "_run_kubectl") as kubectl, patch.object(sys, "stderr"):
+            for profile in ([], ["--profile", "test-environment"]):
+                with self.assertRaises(SystemExit):
+                    cq.main(args + profile)
+            kubectl.assert_not_called()
+
     def test_preflight_accepts_three_distinct_nodes_and_refuses_kind_or_shared_kernel(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -124,7 +133,7 @@ class ClusterQualifyTests(unittest.TestCase):
             self.assertFalse(res["release_authorized"])
             self.assertEqual(res["cluster"]["nodes"], 3)
             self.assertEqual(res["cluster"]["log_replica_nodes"], 3)
-            self.assertTrue((proofs / "cluster").is_file())
+            self.assertEqual(json.loads((proofs / "cluster").read_text())["profile"], "production")
 
     def test_preflight_rejects_wrong_namespace_and_symlink_without_chmod(self):
         with TemporaryDirectory() as tmp:
@@ -192,6 +201,7 @@ class ClusterQualifyTests(unittest.TestCase):
                 conditions="3-node Calico cluster",
                 write_index=True,
             )
+            self.assertEqual(json.loads((proofs / "RC-1.capture").read_text())["profile"], "production")
             self.assertIsNotNone(res1["index_sha256"])
             self.assertFalse(res1["release_authorized"])
 
@@ -237,6 +247,12 @@ class ClusterQualifyTests(unittest.TestCase):
             )
             self.assertFalse(checked["release_authorized"])
             self.assertIn("RC-2", checked["reports_sha256"])
+            self.assertEqual(checked["profile"], "production")
+            cluster = json.loads((proofs / "cluster").read_text())
+            (proofs / "cluster").write_text(json.dumps({**cluster, "profile": "test-environment"}))
+            with self.assertRaisesRegex(ValueError, "cluster"):
+                cq.verify_proofs(commit=self.commit, deployment=manifest, environment="staging-3node",
+                                 proofs=proofs, claim="RC-2")
 
     def test_rc6_minute_refuses_missing_telemetry_translation_and_ingests_valid_minute(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -251,7 +267,7 @@ class ClusterQualifyTests(unittest.TestCase):
             self.assertEqual(
                 revocation_capture.main([
                     str(store),
-                    "init",
+                    "init", "--profile", "production",
                     "--commit",
                     self.commit,
                     "--environment",
@@ -267,7 +283,7 @@ class ClusterQualifyTests(unittest.TestCase):
             roster_file = root / "roster.json"
             roster_file.write_text(
                 json.dumps({
-                    "schema": "tatarus.drill-roster.v1",
+                    "schema": "tatarus.drill-roster.v1", "profile": "production",
                     "scope": "measured",
                     "candidate": cand,
                     "effective_ms": slot_ms - 60_000,
@@ -329,6 +345,7 @@ class ClusterQualifyTests(unittest.TestCase):
                 environment="prod-eval",
             )
             self.assertTrue(out["recorded"])
+            self.assertEqual(out["profile"], "production")
 
     def test_rc10_records_only_reviewed_bytes_with_the_pinned_collector(self):
         with TemporaryDirectory() as tmp:
@@ -343,6 +360,7 @@ class ClusterQualifyTests(unittest.TestCase):
                 "max_paired_delta_p99_ns": 10**9,
             }
             plan = {
+                "profile": "production",
                 "schema": "tatarus.route-plan.v2", "scope": "measured", "attempts": 100,
                 "candidate": {"commit": self.commit, "deployment_sha256": "a" * 64, "environment": "prod"},
                 "baseline_sha256": "b" * 64, "workload_sha256": hashlib.sha256(workload.encode()).hexdigest(),
@@ -367,6 +385,16 @@ class ClusterQualifyTests(unittest.TestCase):
                                {"schedule": [(1, 1, case_hash), *schedule[1:]]}):
                 with self.assertRaises(ValueError):
                     cq.run_paired_latency_arm(**{**args, **patch_args})
+            for profile in (None, "test-environment"):
+                wrong = plan.copy()
+                if profile is None:
+                    wrong.pop("profile")
+                else:
+                    wrong["profile"] = profile
+                path = root / f"{profile}.plan"
+                wrong_pin = cq.route_capture.save(path, wrong)
+                with self.assertRaisesRegex(ValueError, "production route plan"):
+                    cq.run_paired_latency_arm(**{**args, "plan_path": path, "plan_sha256": wrong_pin})
             self.assertEqual(calls, [])
             report = cq.run_paired_latency_arm(**args)
             self.assertEqual(sorted(calls), [(n, payload) for n in range(1, 101)])

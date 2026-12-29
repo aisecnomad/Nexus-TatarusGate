@@ -10,7 +10,10 @@ private evidence in Git. Retain failed runs as well as the selected run.
 The [engineering installation guide](install-pre-release-1a.md) maps each
 claim to its required observation and describes the artifact, configuration
 and state boundaries to retain. Installing its chart or passing its build
-checks does not create a deployment result.
+checks does not create a deployment result. The
+[test-environment sequence](qualify-test-environment-1a.md) is the named
+profile for a single-host kind cluster. Its count is separate from
+production.
 
 A newly provisioned isolated test cluster can be the named environment if
 its nodes are separate machines. Record what was actually installed there and
@@ -41,6 +44,7 @@ set -eu
 umask 077
 check_observations() {
   python3 -I "$POLICY/tools/traceability/qualify_1a.py" \
+    --profile production \
     --deployment "$DEPLOYMENT" --commit "$COMMIT" --environment "$ENVIRONMENT" \
     --proofs "$PROOFS" "$@"
 }
@@ -86,8 +90,9 @@ Each file named `RC-1` through `RC-10` is an index with four fields.
 
 For RC-1 through RC-9, the capture fields are `schema` equal to
 `tatarus.capture.v1`, `claim`, the same `candidate`, `scope` equal to
-`measured`, and `observations` as specified below. For RC-10 use the original
-route capture directly. The verifier accepts only a passing observation on
+`measured`, `profile` matching the cluster record, and `observations` as
+specified below. For RC-10 the original route capture pins the profile
+through its reviewed plan digest. The verifier accepts only a passing observation on
 the declared deployment. Keep lower-level evidence and failed runs in the
 engineering register and evidence store.
 
@@ -101,6 +106,7 @@ observed release is installed, and check it before collecting anything else.
 kubectl get nodes -o json > "$PROOFS/cluster.nodes"
 kubectl get pods --namespace "$NAMESPACE" -o json > "$PROOFS/cluster.pods"
 python3 -I "$POLICY/tools/traceability/cluster_record.py" \
+  --profile production \
   --nodes "$PROOFS/cluster.nodes" --pods "$PROOFS/cluster.pods"
 ```
 
@@ -111,10 +117,11 @@ The file `cluster` commits to both inventories for one candidate.
 | `schema` | `tatarus.cluster-record.v1` |
 | `candidate` | The same `candidate` as every capture |
 | `scope` | `measured` |
+| `profile` | `production` or `test-environment`. The checker requires the same profile on the command line. |
 | `nodes_sha256` | Digest of `cluster.nodes` |
 | `pods_sha256` | Digest of `cluster.pods` |
 
-The checker refuses the record, and with it every claim, when:
+The production checker refuses the record, and with it every claim, when:
 
 * the cluster has fewer than three nodes, or a node is not Ready;
 * a node was created by kind (`providerID` starting `kind://`);
@@ -125,6 +132,11 @@ The checker refuses the record, and with it every claim, when:
   `app.kubernetes.io/component=wal`, as the
   [chart](../../deploy/helm/tatarusgate/README.md) labels its log replicas,
   each on a different listed node.
+
+The [test-environment profile](../adr/0035-pre-release-1a-test-environment-qualification.md)
+accepts a three-node kind cluster and still requires Ready nodes and three WAL
+replicas on three node names. Pass `--profile test-environment`. That profile
+cannot satisfy a production review.
 
 A refusal gives every reason at once and names no node or Pod. On success the
 checker's output includes the record digest under `cluster`, and the
@@ -206,13 +218,21 @@ For a negative case the event count must be zero.
 
 ## RC-6 drill series
 
-For the selected rolling 30 days, include `start_ms` (UTC epoch),
-`deadline_ns` for the route, `boundary` and `days`. The last field is a list
+For the selected rolling 30 days, include `profile` set to `production`,
+`start_ms` (UTC epoch), `deadline_ns` for the route, `boundary` and `days`.
+The last field is a list
 of 30 ordered daily file digests for `RC-6.00` through `RC-6.29`. Each daily
 file contains `schema` equal to `tatarus.drill-day.v1`, `scope` equal to
 `measured`, the same `candidate`, `rosters` mapping inventory names to arrays
 of gateway labels, and `drills` with one row per successive minute. Verify
 the roster in force against signed inventory for each drill.
+
+For a [test-environment run](qualify-test-environment-1a.md), set the capture
+and observation profiles to `test-environment` before collection. Start on a
+UTC minute boundary. Supply one digest in `days` for `RC-6.00` containing
+60 consecutive drills. Every gateway must have a connected sample in every
+minute. Each gateway's slowest dispatch must be below one second. Exercise
+the stale and never-verified cases separately.
 
 Each row gives the durable `commit_ms`, a `roster` name, `last_mint_ns`
 and a `gateways` object keyed by every registered gateway. Event times

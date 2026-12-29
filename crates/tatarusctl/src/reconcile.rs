@@ -117,6 +117,8 @@ struct Config {
     receipt_stream: PathBuf,
     max_copies: u64,
     deadline_ms: u64,
+    #[serde(default)]
+    test_environment_evaluation_custody: bool,
 }
 
 #[derive(Deserialize)]
@@ -577,7 +579,12 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         _ => anyhow::bail!("previous checkpoint and independent pin are required"),
     };
     let transport = MtlsTransport::new(Client::new(identity));
-    let reader = UnionReader::new(replication, &roots, &grants, config.max_copies);
+    let profile = tatarus_wal::WalProfile::for_deployment(
+        &roots,
+        config.test_environment_evaluation_custody,
+    )?;
+    let reader =
+        UnionReader::new(replication, &roots, &grants, config.max_copies).with_profile(profile);
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(config.deadline_ms))
         .context("deadline overflow")?;
@@ -616,6 +623,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         .collect();
     let encoded = canonical_bytes_of(&serde_json::json!({
         "schema": "tatarusgate/wal-reconciliation/v1", "at": now, "deployment": config.deployment,
+        "profile": if profile.is_test_environment() { "test-environment" } else { "production" },
         "clean": clean, "health_clean": health_clean, "heads": union.heads(), "unverified": union.unverified().len(),
         "findings": findings, "alerts": alerts, "checkpoint_sha256": next_pin,
         "previous_checkpoint_sha256": expected,
@@ -1099,6 +1107,36 @@ mod tests {
             auto_chain: false,
             checkpoint_store: None,
         };
+        assert_eq!(report.get("profile").unwrap(), "production");
+        // A test deployment cannot inherit even an empty production checkpoint.
+        let mut test = config.clone();
+        test["test_environment_evaluation_custody"] = serde_json::json!(true);
+        fs::write(&config_file, canonical_bytes_of(&test).unwrap()).unwrap();
+        assert!(run(next()).await.is_err());
+        assert_eq!(
+            json::<Witness>(&witness_dir.join("current.json"), 4096).unwrap(),
+            saved
+        );
+        let isolated = private_tempdir();
+        test["witness_dir"] = serde_json::json!(isolated.path());
+        fs::write(&config_file, canonical_bytes_of(&test).unwrap()).unwrap();
+        let rehearsal = dir.path().join("rehearsal");
+        run(Args {
+            config: config_file.clone(),
+            output: rehearsal.clone(),
+            expected_identity: None,
+            auto_chain: false,
+            checkpoint_store: None,
+            initialize: true,
+            previous_checkpoint: None,
+            expected_checkpoint: None,
+        })
+        .await
+        .unwrap();
+        let test_report: serde_json::Value =
+            json(&rehearsal.join("report.json"), REPORT_LIMIT).unwrap();
+        assert_eq!(test_report.get("profile").unwrap(), "test-environment");
+        fs::write(&config_file, canonical_bytes_of(&config).unwrap()).unwrap();
         let mut altered: Envelope = json(&first.join("checkpoint.json"), 128 * 1024).unwrap();
         altered.payload.push(0);
         let altered_path = dir.path().join("altered-checkpoint.json");

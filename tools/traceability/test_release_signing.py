@@ -145,6 +145,11 @@ class ServiceSigning(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             signing.prepare(self.args)
 
+    def test_signing_request_always_requires_the_production_dashboard(self):
+        self.case.observations["profile"] = self.args.profile = "test-environment"
+        with self.assertRaisesRegex(ValueError, "dashboard profile"):
+            signing.prepare(self.args)
+
     def test_only_pinned_protected_tag_push(self):
         for key in self.event:
             if key.startswith("GITHUB_"):

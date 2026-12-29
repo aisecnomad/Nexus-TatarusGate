@@ -38,17 +38,32 @@ pub(super) struct Pilot {
     shutdown: oneshot::Sender<()>,
 }
 
-pub(super) fn check_binds(listen: SocketAddr, token: &str) -> Result<SocketAddr> {
+pub(super) fn check_binds_for(
+    listen: SocketAddr,
+    token: &str,
+    test_environment_listen: bool,
+) -> Result<SocketAddr> {
     let bind: SocketAddr = token
         .parse()
         .context("pilot requires a numeric Token Service address")?;
+    let diagnostic = if test_environment_listen {
+        "pilot requires an explicit unicast listener, a distinct loopback Token Service and nonzero ports"
+    } else {
+        "pilot requires distinct loopback listeners with nonzero ports"
+    };
+    // Opting in must not expose the pilot on every interface via --listen's default.
+    let ip = listen.ip().to_canonical();
+    let pod_address = test_environment_listen
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && ip != std::net::Ipv4Addr::BROADCAST;
     ensure!(
-        listen.ip().is_loopback()
+        (listen.ip().is_loopback() || pod_address)
             && bind.ip().is_loopback()
             && listen.port() != 0
             && bind.port() != 0
-            && listen != bind,
-        "pilot requires distinct loopback listeners with nonzero ports"
+            && (ip, listen.port()) != (bind.ip(), bind.port()),
+        diagnostic
     );
     Ok(bind)
 }
@@ -60,6 +75,7 @@ impl Pilot {
         issuer: &ResourceUri,
         roots: Sha256Digest,
         registry: Registry,
+        wal_profile: tatarus_wal::WalProfile,
     ) -> Result<Self> {
         Supervisor::check_directory(&directory)?;
         let adapters = parse_as(
@@ -70,6 +86,10 @@ impl Pilot {
         let counters = DurableCounters::open(&directory.join("counters"))?;
         let config = Config::load(&directory.join("tokend.json"))?;
         config.check_approval_authorities(issuer, roots)?;
+        ensure!(
+            config.test_environment_evaluation_custody() == wal_profile.is_test_environment(),
+            "pilot requires matching processor and Token Service custody profiles"
+        );
         let (running, endpoint) = Box::pin(config.start_approval_pilot(bind, registry)).await?;
         let (shutdown, stop) = oneshot::channel();
         // Dropping the sender on *any* startup error stops the service too.
@@ -174,9 +194,33 @@ mod tests {
             "127.0.0.1:0",
             "127.0.0.1:9443",
         ] {
-            assert!(check_binds(listen, token).is_err());
+            assert!(check_binds_for(listen, token, false).is_err());
         }
-        assert!(check_binds("0.0.0.0:9443".parse().unwrap(), "[::1]:9555").is_err());
-        assert!(check_binds(listen, "[::1]:9555").is_ok());
+        assert!(check_binds_for("0.0.0.0:9443".parse().unwrap(), "[::1]:9555", false).is_err());
+        assert!(check_binds_for(listen, "[::1]:9555", false).is_ok());
+    }
+
+    #[test]
+    fn test_pilot_requires_an_explicit_listener_and_a_loopback_token_service() {
+        for address in [
+            "0.0.0.0:9443",
+            "[::]:9443",
+            "[::ffff:0.0.0.0]:9443",
+            "255.255.255.255:9443",
+            "224.0.0.1:9443",
+            "[ff02::1]:9443",
+            "10.1.2.3:0",
+            "[::ffff:127.0.0.1]:9555",
+        ] {
+            assert!(check_binds_for(address.parse().unwrap(), "127.0.0.1:9555", true).is_err());
+        }
+        for address in ["10.1.2.3:9443", "[fd00::1]:9443"] {
+            let listen = address.parse().unwrap();
+            assert!(check_binds_for(listen, "[::1]:9555", true).is_ok());
+            assert!(check_binds_for(listen, "[::1]:9555", false).is_err());
+        }
+        let error =
+            check_binds_for("10.1.2.3:9443".parse().unwrap(), "0.0.0.0:9555", true).unwrap_err();
+        assert!(error.to_string().contains("loopback Token Service"));
     }
 }

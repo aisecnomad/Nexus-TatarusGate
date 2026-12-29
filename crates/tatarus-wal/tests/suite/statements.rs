@@ -637,6 +637,69 @@ fn a_high_impact_statement_under_evaluation_custody_is_refused() {
 }
 
 #[test]
+fn test_environment_signers_are_local_and_do_not_authorize_unrelated_writes() {
+    use tatarus_wal::WalProfile;
+    let pki = Pki::new(KeyCustody::Evaluation);
+    let node = pki.node(&engine());
+    let strict = pki.signer(&node);
+    let test = WalProfile::for_deployment(&pki.roots, true).unwrap();
+    let pilot = pki.signer(&node).with_profile(test);
+    let clock = ManualClock::new(NOW);
+    assert!(WalProfile::for_deployment(&hardware().roots, true).is_err());
+
+    let mut intent = high_impact_intent(&engine(), 1, NOW);
+    intent.task_grant_digest = Some(digest(42));
+    assert!(
+        pilot
+            .sign(&Statement::Intent(intent.clone()), &clock)
+            .is_err()
+    );
+    intent.tool = tatarus_core::ToolName::parse("annotate_record").unwrap();
+    let approved = Statement::Intent(intent.clone());
+    let record = pilot.sign(&approved, &clock).unwrap();
+    assert!(strict.sign(&approved, &clock).is_err());
+    assert!(pki.signer(&node).sign(&approved, &clock).is_err());
+    assert!(
+        record
+            .verify_with_chain(&node.chain, &pki.roots, NOW)
+            .is_err()
+    );
+    assert!(
+        record
+            .verify_historical_with_chain(&node.chain, &pki.roots, NOW)
+            .is_err()
+    );
+    assert!(
+        record
+            .verify_with_chain_for(&node.chain, &pki.roots, NOW, test)
+            .is_ok()
+    );
+
+    let mut relabelled = record.envelope().clone();
+    relabelled.payload_type = approved.kind().payload_type().to_owned();
+    let altered = WalRecord::from_envelope(relabelled).unwrap();
+    assert_eq!(
+        altered
+            .verify_with_chain(&node.chain, &pki.roots, NOW)
+            .unwrap_err(),
+        RecordError::BadSignature
+    );
+    let unmarked = WalRecord::sign(&approved, node.key.as_ref()).unwrap();
+    assert!(
+        unmarked
+            .verify_with_chain_for(&node.chain, &pki.roots, NOW, test)
+            .is_err()
+    );
+    intent.high_impact = false;
+    let downgraded = Statement::Intent(intent.clone());
+    assert!(strict.sign(&downgraded, &clock).is_err());
+    assert!(pilot.sign(&downgraded, &clock).is_err());
+    intent.high_impact = true;
+    intent.approval_h = None;
+    assert!(pilot.sign(&Statement::Intent(intent), &clock).is_err());
+}
+
+#[test]
 fn a_high_impact_statement_under_hardware_custody_is_accepted() {
     let pki = hardware();
     let node = pki.node(&engine());

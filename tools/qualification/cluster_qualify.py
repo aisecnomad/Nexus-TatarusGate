@@ -1,4 +1,4 @@
-"""Operator-runnable Release 1a live 3+ node Kubernetes qualification harness.
+"""Production-only Release 1a qualification harness for a 3+ node Kubernetes cluster.
 
 Talks to a real multi-machine Kubernetes cluster (refusing kind:// or single-host
 container clusters via cluster_record.py), stages digest-pinned PROOFS captures,
@@ -34,6 +34,7 @@ for folder in (ROOT / "tools" / "traceability", ROOT / "tools" / "ci"):
 import cluster_record  # noqa: E402
 import collect_route_latency as collector  # noqa: E402
 import qualify_1a  # noqa: E402
+from qualification_profile import PRODUCTION  # noqa: E402
 import revocation_capture  # noqa: E402
 import route_capture  # noqa: E402
 import route_latency  # noqa: E402
@@ -139,7 +140,7 @@ def preflight_cluster(
     pods_doc = _json(raw_pods)
 
     # Fails closed on <3 nodes, kind://, shared bootID/machineID/systemUUID, or co-located WAL pods.
-    summary = cluster_record.check(nodes_doc, pods_doc)
+    summary = cluster_record.check(nodes_doc, pods_doc, PRODUCTION)
 
     require(namespace and all(pod["metadata"]["namespace"] == namespace for pod in pods_doc["items"]),
             "inventory is not from the requested namespace")
@@ -152,6 +153,7 @@ def preflight_cluster(
         "schema": cluster_record.SCHEMA,
         "candidate": cand,
         "scope": "measured",
+        "profile": PRODUCTION,
         "nodes_sha256": nodes_sha,
         "pods_sha256": pods_sha,
     }
@@ -161,6 +163,7 @@ def preflight_cluster(
         "cluster": {"record_sha256": record_sha, **summary},
         "nodes_sha256": nodes_sha,
         "pods_sha256": pods_sha,
+        "profile": PRODUCTION,
         "release_authorized": False,
     }
 
@@ -183,20 +186,21 @@ def stage_claim_capture(
     cand = _candidate(commit, deployment, environment)
     _private_directory(proofs)
     # Require an accepted cluster record first.
-    cluster_info = cluster_record.inspect(proofs, cand, qualify_1a.document)
+    cluster_info = cluster_record.inspect(proofs, cand, qualify_1a.document, PRODUCTION)
 
     capture_obj = {
         "schema": SCHEMA_CAPTURE,
         "claim": claim,
         "candidate": cand,
         "scope": "measured",
+        "profile": PRODUCTION,
         "observations": observations,
     }
     capture_bytes = _canonical_bytes(capture_obj)
     capture_sha = hashlib.sha256(capture_bytes).hexdigest()
     # Validate both inputs before publishing either file. A rejected rerun
     # must leave previously accepted evidence intact.
-    measured = qualify_1a.observations(claim, observations, cand, proofs, False)
+    measured = qualify_1a.observations(claim, observations, cand, proofs, False, PRODUCTION)
     index_sha = None
     if write_index:
         require(bool(evidence_url and conditions), "write_index requires --evidence-url and --conditions")
@@ -217,7 +221,7 @@ def stage_claim_capture(
     _write_private(proofs / f"{claim}.capture", capture_bytes)
     if write_index:
         index_sha = _write_private(proofs / claim, _canonical_bytes(index_obj))
-        qualify_1a.collect(proofs, cand, selected=(claim,))
+        qualify_1a.collect(proofs, cand, selected=(claim,), qualification=PRODUCTION)
 
     return {
         "claim": claim,
@@ -226,6 +230,7 @@ def stage_claim_capture(
         "capture_sha256": capture_sha,
         "index_sha256": index_sha,
         "measured": measured,
+        "profile": PRODUCTION,
         "release_authorized": False,
     }
 
@@ -266,6 +271,7 @@ def record_rc6_minute(
     minute_doc = {
         "schema": "tatarus.drill-minute.v1",
         "scope": "measured",
+        "profile": PRODUCTION,
         "candidate": cand,
         "deadline_ns": deadline_ns,
         "drill": {
@@ -461,6 +467,7 @@ def run_paired_latency_arm(
     """Offer only reviewed cases. The plan sets concurrency and the operator witnesses each run."""
     plan, pin = qualify_1a.document(plan_path, plan_sha256)
     route_latency.validate_plan(plan)
+    require(plan.get("profile") == PRODUCTION, "expected a production route plan")
     require(hex_value(plan_sha256, 64) and plan["schema"] == route_latency.BUDGETED_PLAN
             and plan["scope"] == "measured", "expected a pinned, measured budgeted plan")
     require(plan["attempts"] <= collector.MAX_ATTEMPTS and plan["concurrency"] <= collector.MAX_CONCURRENCY
@@ -481,7 +488,7 @@ def run_paired_latency_arm(
         collector_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         run_id=run_id, schedule=reviewed, invoke=invoke, directory=output_trace.parent,
     )
-    return {"trace_sha256": trace_sha, "samples": len(reviewed), "release_authorized": False}
+    return {"trace_sha256": trace_sha, "samples": len(reviewed), "profile": PRODUCTION, "release_authorized": False}
 
 
 def verify_proofs(
@@ -502,6 +509,7 @@ def verify_proofs(
         cand,
         series=include_series,
         selected=selected,
+        qualification=PRODUCTION,
     )
 
 
@@ -542,6 +550,9 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--claim", choices=VALID_CLAIMS)
     p_ver.add_argument("--include-series", action="store_true")
 
+    for command in (p_pre, p_stage, p_rc2, p_ver):
+        command.add_argument("--profile", required=True, choices=(PRODUCTION,))
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "preflight":
@@ -572,7 +583,7 @@ def main(argv: list[str] | None = None) -> int:
             expected = qualify_1a.floor_sha256_for_commit(args.commit, repo=ROOT)
             _, installed = qualify_1a.read(args.installed_floor)
             require(installed == expected, "installed floor SHA-256 differs from candidate commit release-1a.cedar")
-            out = {"floor_sha256": installed, "matches_commit": True, "release_authorized": False}
+            out = {"floor_sha256": installed, "matches_commit": True, "profile": PRODUCTION, "release_authorized": False}
         else:
             out = verify_proofs(
                 commit=args.commit,
