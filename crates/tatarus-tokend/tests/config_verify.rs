@@ -20,8 +20,8 @@ use tatarus_core::{
     SystemClock, TrustDomain, UnixMillis,
 };
 use tatarus_crypto::{
-    AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey, SoftwareKeyStore,
-    sha256,
+    AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
+    SignatureAlgorithm, SigningKey, SoftwareKeyStore, sha256,
 };
 use tatarus_registry::StateIsolation;
 use tatarus_token_service::entry_file::{MIN_ENTRY_REVIEWERS, MINIMAL_ENTRY_SCHEMA};
@@ -47,6 +47,35 @@ fn name(text: &str) -> BackendName {
     BackendName::parse(text).unwrap()
 }
 
+/// Reports hardware custody over a software store, to make the files a deployment with a
+/// hardware key manager would have.
+struct HardwareManager<'a>(&'a SoftwareKeyStore);
+
+impl KeyManager for HardwareManager<'_> {
+    fn custody(&self) -> KeyCustody {
+        KeyCustody::Hardware
+    }
+    fn root_public_key(&self, class: RootKeyClass) -> Result<PublicKey, KeyManagerError> {
+        self.0.root_public_key(class)
+    }
+    fn sign_with_root(
+        &self,
+        class: RootKeyClass,
+        caller: &SpiffeId,
+        message: &[u8],
+    ) -> Result<Vec<u8>, KeyManagerError> {
+        self.0.sign_with_root(class, caller, message)
+    }
+    fn derive(
+        &self,
+        master: DerivationMaster,
+        caller: &SpiffeId,
+        info: &[&[u8]],
+    ) -> Result<Secret<32>, KeyManagerError> {
+        self.0.derive(master, caller, info)
+    }
+}
+
 /// Everything a deployment's files hold, valid as of now, written to a directory.
 struct Deployment {
     dir: TempDir,
@@ -65,13 +94,18 @@ impl Deployment {
     }
 
     fn new() -> Self {
+        Self::under(KeyCustody::Evaluation)
+    }
+
+    /// A deployment whose roots and certificates state `custody`.
+    fn under(custody: KeyCustody) -> Self {
         let dir = TempDir::new().unwrap();
         let now = SystemClock.now();
         let before = UnixMillis(now.0.saturating_sub(3_600_000));
         let after = now.plus(HOUR.saturating_mul(24 * 100));
         let service = spiffe("tatarus-system", "token-service");
         let enrolment = spiffe("tatarus-system", "enrolment");
-        let manager = SoftwareKeyStore::create(
+        let store = SoftwareKeyStore::create(
             &dir.path().join("km"),
             AccessPolicy {
                 issuer: service.clone(),
@@ -87,6 +121,11 @@ impl Deployment {
             },
         )
         .unwrap();
+        let hardware = HardwareManager(&store);
+        let manager: &dyn KeyManager = match custody {
+            KeyCustody::Hardware => &hardware,
+            KeyCustody::Evaluation => &store,
+        };
         let reviewers = [
             SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap(),
             SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap(),
@@ -95,7 +134,7 @@ impl Deployment {
             schema: TRUST_ROOTS_SCHEMA.to_owned(),
             version: 1,
             trust_domain: TrustDomain::parse(DOMAIN).unwrap(),
-            custody: KeyCustody::Evaluation,
+            custody,
             roots: RootKeyClass::ALL
                 .into_iter()
                 .map(|class| TrustRoot {
@@ -121,7 +160,7 @@ impl Deployment {
 
         let enrolment_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let enrolment_cert = issue_key_certificate(
-            &manager,
+            manager,
             RootKeyClass::Enrolment,
             &enrolment,
             CertificateRequest {
@@ -149,7 +188,7 @@ impl Deployment {
             },
         )
         .unwrap();
-        drop(manager);
+        drop(store);
 
         let deployment = Self {
             dir,
@@ -735,6 +774,13 @@ fn a_node_key_that_the_chain_does_not_certify_is_refused() {
     deployment.write_node_key(&SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
     let message = refused(deployment.load(&deployment.config()).unwrap().verify());
     assert!(message.contains("node"), "{message}");
+}
+
+#[test]
+fn a_node_key_from_a_file_is_refused_under_a_chain_that_claims_hardware_custody() {
+    let deployment = Deployment::under(KeyCustody::Hardware);
+    let message = refused(deployment.load(&deployment.config()).unwrap().verify());
+    assert!(message.contains("claims hardware custody"), "{message}");
 }
 
 #[test]

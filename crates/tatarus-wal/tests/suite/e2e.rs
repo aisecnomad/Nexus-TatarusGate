@@ -780,6 +780,7 @@ async fn a_key_certified_for_a_pod_is_accepted_only_over_that_pods_connection() 
         .node_with(&engine(), Some(pod(1)), NOW.minus(HOUR), NOW.plus(HOUR));
     let signer = NodeSigner::new(
         pinned.key.clone(),
+        KeyCustody::Hardware,
         pinned.chain.clone(),
         &cluster.pki.roots,
         NOW,
@@ -813,10 +814,16 @@ async fn a_replica_refuses_the_outcome_of_an_operation_from_another_pod_of_the_d
         let node = cluster
             .pki
             .node_with(&engine(), Some(pod(n)), NOW.minus(HOUR), NOW.plus(HOUR));
-        NodeSigner::new(node.key.clone(), node.chain, &cluster.pki.roots, NOW)
-            .unwrap()
-            .sign(&statement, &*clock())
-            .unwrap()
+        NodeSigner::new(
+            node.key.clone(),
+            KeyCustody::Hardware,
+            node.chain,
+            &cluster.pki.roots,
+            NOW,
+        )
+        .unwrap()
+        .sign(&statement, &*clock())
+        .unwrap()
     };
     let pod_a = cluster.transport(&engine(), Some(&pod(1)));
     let pod_b = cluster.transport(&engine(), Some(&pod(2)));
@@ -863,6 +870,7 @@ async fn a_replica_takes_a_persons_decision_from_a_resolver_and_from_nobody_else
     let sign = |node: &Node, statement: Statement| {
         NodeSigner::new(
             node.key.clone(),
+            KeyCustody::Hardware,
             node.chain.clone(),
             &cluster.pki.roots,
             NOW,

@@ -469,12 +469,6 @@ pub enum LoadError {
     /// The node signer was refused.
     #[error("node signer: {0}")]
     Signer(#[from] SignerError),
-    /// A file key under a chain of hardware custody.
-    #[error(
-        "the node chain claims hardware custody, but the node key was read from a file; a file key \
-         may sign only under evaluation custody"
-    )]
-    FileKeyUnderHardwareCustody,
     /// The node chain certifies the audit key for another workload than the
     /// one this node presents.
     #[error(
@@ -858,14 +852,7 @@ pub fn load_node_and_audit_signer(
         Arc::new(tatarus_revocation_state::signing_key_from_seed(&seed)?);
     let bytes = read_file(chain, MAX_SMALL_FILE_BYTES)?;
     let chain: NodeChain = serde_json::from_slice(&bytes).map_err(LoadError::NodeChain)?;
-    let signer = NodeSigner::new(Arc::clone(&key), chain, roots, now)?;
-    // Hardware custody tells every verifier that the chain's keys are held
-    // where they cannot be copied, and verifiers accept high-impact records
-    // on the strength of it. A key read from a file can be copied by whoever
-    // reads the file, so it signs only what evaluation custody permits.
-    if signer.custody() != KeyCustody::Evaluation {
-        return Err(LoadError::FileKeyUnderHardwareCustody);
-    }
+    let signer = NodeSigner::new(Arc::clone(&key), KeyCustody::Evaluation, chain, roots, now)?;
     Ok((signer, key))
 }
 

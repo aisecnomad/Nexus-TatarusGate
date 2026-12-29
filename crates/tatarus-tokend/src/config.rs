@@ -36,7 +36,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use tatarus_canon::{Limits, parse_as};
-use tatarus_core::{Clock, ResourceUri, Sha256Digest, SpiffeId, SystemClock};
+use tatarus_core::{Clock, KeyCustody, ResourceUri, Sha256Digest, SpiffeId, SystemClock};
 use tatarus_crypto::{
     AccessPolicy, KeyManager, PublicKey, SignatureAlgorithm, SigningKey, SoftwareKeyStore,
     Zeroizing,
@@ -745,7 +745,7 @@ impl Config {
             },
         )
         .context("parse the node chain")?;
-        NodeSigner::new(Arc::new(signer), chain, roots, now)
+        NodeSigner::new(Arc::new(signer), KeyCustody::Evaluation, chain, roots, now)
             .context("the node chain does not certify the node key under the pinned roots")
     }
 

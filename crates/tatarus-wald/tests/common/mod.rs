@@ -208,7 +208,7 @@ impl World {
         )
         .unwrap();
         let key: Arc<dyn Signer> = key;
-        NodeSigner::new(key, chain, &self.roots, self.now).unwrap()
+        NodeSigner::new(key, KeyCustody::Hardware, chain, &self.roots, self.now).unwrap()
     }
 
     /// A client that presents `id`'s workload certificate, in `pod` if given.

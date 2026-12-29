@@ -286,7 +286,14 @@ impl Pki {
     /// The signer a node uses to write records.
     pub(crate) fn signer(&self, node: &Node) -> NodeSigner {
         let key: Arc<dyn Signer> = node.key.clone();
-        NodeSigner::new(key, node.chain.clone(), &self.roots, NOW).unwrap()
+        NodeSigner::new(
+            key,
+            KeyCustody::Hardware,
+            node.chain.clone(),
+            &self.roots,
+            NOW,
+        )
+        .unwrap()
     }
 
     /// Signs `statement` as `node`, with the chain attached, as a writer

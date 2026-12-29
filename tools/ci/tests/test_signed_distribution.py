@@ -1,0 +1,410 @@
+"""The signature over an engineering build covers every retained file, and only from main."""
+
+import base64
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+from tools.ci import signed_distribution as signed
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_governance import job_lines, job_names, job_parts  # noqa: E402
+from test_release_on_main import code_lines  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[3]
+COMMIT = "a" * 40
+RUN = "12"
+BUILD, COMMISSIONED = f"pre-release-1a-{COMMIT}", f"commissioned-engineering-{COMMIT}"
+
+
+class StandIn:
+    """Answers as cosign v3.1.6 does for the signed build that ``sums`` describes."""
+
+    def __init__(self, expected, sums, refuse=None):
+        self.expected, self.sums, self.refuse, self.calls = expected, sums, refuse, []
+
+    def _certificate(self, expected, fields):
+        if self.refuse:
+            raise signed.Refused(self.refuse)
+        for field, text in fields:
+            if getattr(expected, field) != getattr(self.expected, field):
+                raise signed.Refused(f'no matching CertificateIdentity found, last error: {text} "x", got "y"')
+
+    def signature(self, expected, sums, bundle):
+        self.calls.append("signature")
+        self._certificate(expected, (("workflow", "expected SAN value"), ("repository", "expected SAN value"),
+                                     ("branch", "expected SAN value"), ("commit", "expected GithubWorkflowSHA to be")))
+        if sums.read_bytes() != self.sums:
+            raise signed.Refused("invalid signature when validating ASN.1 encoded signature")
+
+    def provenance(self, expected, digest, provenance):
+        self.calls.append("provenance")
+        self._certificate(expected, (("repository", "expected GithubWorkflowRepository to be"),
+                                     ("branch", "expected GithubWorkflowRef to be"),
+                                     ("commit", "expected GithubWorkflowSHA to be")))
+        if digest.encode() not in self.sums:
+            raise signed.Refused("provided artifact digest does not match any digest in statement")
+
+
+class SignedDistributionTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.downloads, self.signatures = self.root / "downloads", self.root / "signatures"
+        self.signatures.mkdir()
+        self.expected = signed.Expected.pinned(COMMIT)
+        self.write(f"{BUILD}/distribution/tatarusgate-0.1.0~pre1a.g0-linux-amd64.tar.gz", "archive")
+        self.write(f"{BUILD}/chart/chart-0.1.0+build.tgz", "chart")
+        self.write(f"{COMMISSIONED}/{signed.PACKED}", "commissioned")
+        self.rehearsed()
+        self.record()
+
+    def write(self, name, text):
+        path = self.downloads / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def rehearsed(self, **changes):
+        self.write(f"{COMMISSIONED}/{signed.REHEARSAL}",
+                   json.dumps({"source_commit": COMMIT, "success": True, **changes}))
+
+    def record(self, **changes):
+        root = self.downloads / BUILD
+        value = {
+            "source": {"repository": self.expected.repository, "commit": COMMIT, "tree": "b" * 40},
+            "execution": {"run_id": RUN, "run_attempt": "1"},
+            "sha256": {str(path.relative_to(root)): signed.sha256(path)
+                       for path in root.rglob("*") if path.is_file() and path.name != signed.RECORD},
+        }
+        self.write(f"{BUILD}/{signed.RECORD}", json.dumps({**value, **changes}))
+
+    def stage(self):
+        return signed.stage(self.downloads, COMMIT, self.expected.repository, RUN)
+
+    def refused(self, reason, function, *arguments):
+        with self.assertRaises(signed.Refused) as caught:
+            function(*arguments)
+        self.assertIn(reason, str(caught.exception))
+
+    def statement(self, sums):
+        source = f"git+https://github.com/{self.expected.repository}@refs/heads/main"
+        return {
+            "_type": signed.gate.STATEMENT_TYPE, "predicateType": signed.gate.PREDICATE_TYPE,
+            "subject": [{"name": name, "digest": {"sha256": value}} for name, value in reversed(sums.items())],
+            "predicate": {
+                "builder": {"id": self.expected.builder}, "buildType": self.expected.build_type,
+                "invocation": {
+                    "configSource": {"uri": source, "digest": {"sha1": COMMIT}, "entryPoint": signed.WORKFLOW},
+                    "environment": {
+                        "github_ref": "refs/heads/main", "github_ref_type": "branch", "github_sha1": COMMIT,
+                        "github_repository_id": self.expected.repository_id,
+                        "github_repository_owner_id": self.expected.owner_id,
+                        "github_event_name": "schedule"}}}}
+
+    @staticmethod
+    def envelope(statement):
+        payload = base64.b64encode(json.dumps(statement).encode()).decode()
+        return json.dumps({"payloadType": signed.gate.PAYLOAD_TYPE, "payload": payload,
+                           "signatures": [{"sig": "x"}]}).encode()
+
+    def signed_build(self, refuse=None):
+        data = self.stage()
+        (self.signatures / signed.SUMS).write_bytes(data)
+        (self.signatures / signed.BUNDLE).write_text("{}")
+        (self.signatures / signed.PROVENANCE).write_bytes(
+            self.envelope(self.statement(signed.parse(data, COMMIT))))
+        return StandIn(self.expected, data, refuse)
+
+    def test_the_list_names_every_file_and_reads_back(self):
+        listed = signed.parse(self.stage(), COMMIT)
+        self.assertEqual(list(listed), sorted(
+            str(path.relative_to(self.downloads)) for path in self.downloads.rglob("*") if path.is_file()))
+        self.assertIn(f"{BUILD}/{signed.RECORD}", listed)
+
+    def test_a_build_that_differs_from_its_record_is_not_listed(self):
+        archive = f"{BUILD}/chart/chart-0.1.0+build.tgz"
+        self.write(archive, "changed")
+        self.refused("differs from its build record: chart/chart-0.1.0+build.tgz", self.stage)
+        (self.downloads / archive).unlink()
+        self.refused("differs from its build record", self.stage)
+        self.record()
+        self.write(f"{BUILD}/chart/added.tgz", "added")
+        self.refused("differs from its build record: chart/added.tgz", self.stage)
+
+    def test_a_record_of_another_build_is_refused(self):
+        repository = self.expected.repository
+        for source, execution in (
+            ({"repository": "example/fork", "commit": COMMIT}, {"run_id": RUN}),
+            ({"repository": repository, "commit": "b" * 40}, {"run_id": RUN}),
+            ({"repository": repository, "commit": COMMIT}, {"run_id": "13"}),
+        ):
+            with self.subTest(source=source, execution=execution):
+                self.record(source=source, execution=execution)
+                self.refused("another repository, commit or run", self.stage)
+        self.record(sha256=None)
+        self.refused("is not a build record", self.stage)
+
+    def test_only_a_rehearsed_build_is_listed(self):
+        # The rehearsal retains its artifact even when it fails.
+        self.rehearsed(source_commit="b" * 40)
+        self.refused("another repository, commit or run", self.stage)
+        for value in (False, None, "true"):
+            with self.subTest(value=value):
+                self.rehearsed(success=value)
+                self.refused("the rehearsal of this build failed", self.stage)
+        self.rehearsed()
+        for name in (f"{COMMISSIONED}/{signed.REHEARSAL}", f"{COMMISSIONED}/{signed.PACKED}",
+                     f"{BUILD}/{signed.RECORD}"):
+            with self.subTest(name=name):
+                path = self.downloads / name
+                held = path.read_bytes()
+                path.unlink()
+                self.refused(f"the build has no {path.name}", self.stage)
+                path.write_bytes(held)
+
+    def test_missing_and_empty_artifacts_are_refused(self):
+        artifact = self.downloads / COMMISSIONED
+        for path in artifact.iterdir():
+            path.unlink()
+        self.refused(f"{COMMISSIONED} is empty", self.stage)
+        artifact.rmdir()
+        self.refused(f"{COMMISSIONED} is missing", self.stage)
+
+    def test_links_special_files_and_unusual_names_are_refused(self):
+        root = self.downloads / COMMISSIONED
+        for name, make in (
+            ("link", lambda path: path.symlink_to(signed.PACKED)),
+            ("directory-link", lambda path: path.symlink_to(self.downloads / BUILD)),
+            ("pipe", os.mkfifo),
+        ):
+            with self.subTest(name=name):
+                make(root / name)
+                self.refused("is not a regular file", self.stage)
+                (root / name).unlink()
+        for name in (".hidden", "-option", "two words", "line\nbreak", "back\\slash", "caf\u00e9"):
+            with self.subTest(name=name):
+                (root / name).write_text("x")
+                self.refused("is not a portable file name", self.stage)
+                (root / name).unlink()
+
+    def test_only_the_listed_form_is_read(self):
+        good = self.stage()
+        lines = good.decode().splitlines(keepends=True)
+        for reason, data in (
+            ("cut short", good[:-1]),
+            ("cut short", b""),
+            ("not sorted, or repeats", "".join(reversed(lines)).encode()),
+            ("not sorted, or repeats", (lines[0] + "".join(lines)).encode()),
+            ("unexpected line", good + b"\n"),
+            ("unexpected line", good + b"0" * 64 + b"  zz/../../etc/passwd\n"),
+            ("unexpected line", good + b"0" * 64 + b"  zzz-other-artifact/file\n"),
+            ("unexpected line", good.replace(b"  ", b" *")),
+            ("not ASCII", good + "caf\u00e9".encode()),
+        ):
+            with self.subTest(reason=reason, data=data[-40:]):
+                self.refused(reason, signed.parse, data, COMMIT)
+        self.refused("unexpected line", signed.parse, good, "b" * 40)
+        self.refused("full commit SHA", signed.parse, good, "main")
+
+    def test_a_signed_build_is_verified(self):
+        cosign = self.signed_build()
+        verified = signed.verify(cosign, self.expected, self.downloads, self.signatures)
+        self.assertEqual(verified, signed.files(self.downloads, COMMIT))
+        self.assertEqual(cosign.calls, ["signature", "provenance"])
+
+    def test_an_unsigned_list_is_never_read(self):
+        cosign = self.signed_build(refuse="no matching CertificateIdentity found")
+        (self.signatures / signed.SUMS).write_text("not a checksum file")
+        self.refused("no matching CertificateIdentity", signed.verify,
+                     cosign, self.expected, self.downloads, self.signatures)
+        self.assertEqual(cosign.calls, ["signature"])
+
+    def test_every_downloaded_file_has_to_match_the_signed_list(self):
+        packed = self.downloads / COMMISSIONED / signed.PACKED
+        for name, change in (
+            ("changed", lambda: packed.write_text("changed")),
+            ("missing", packed.unlink),
+            ("added", lambda: packed.with_name("added").write_text("added")),
+        ):
+            with self.subTest(name=name):
+                packed.write_text("commissioned")
+                cosign = self.signed_build()
+                change()
+                self.refused("the download differs", signed.verify,
+                             cosign, self.expected, self.downloads, self.signatures)
+
+    def test_every_provenance_fact_is_compared(self):
+        sums = signed.parse(self.stage(), COMMIT)
+        signed.check_statement(self.envelope(self.statement(sums)), self.expected, sums)
+
+        def changed(path, value):
+            statement = self.statement(sums)
+            target = statement
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            return self.envelope(statement)
+
+        invocation = ("predicate", "invocation")
+        cases = [
+            ("_type", ("_type",)), ("predicateType", ("predicateType",)),
+            ("id", ("predicate", "builder", "id")), ("buildType", ("predicate", "buildType")),
+            ("uri", (*invocation, "configSource", "uri")), ("sha1", (*invocation, "configSource", "digest", "sha1")),
+            ("entryPoint", (*invocation, "configSource", "entryPoint")),
+        ]
+        environment = self.statement(sums)["predicate"]["invocation"]["environment"]
+        cases += [(name, (*invocation, "environment", name)) for name in environment]
+        for name, path in cases:
+            for value in ("other", None, {"nested": 1}):
+                with self.subTest(name=name, value=value):
+                    self.refused(f"{name} is ", signed.check_statement, changed(path, value), self.expected, sums)
+        subjects = self.statement(sums)["subject"]
+        # Cosign compares digests only, so two files under each other's names pass it.
+        swapped = [{**subjects[0], "name": subjects[1]["name"]}, {**subjects[1], "name": subjects[0]["name"]}]
+        for value in ([], None, subjects[1:], [*swapped, *subjects[2:]],
+                      [*subjects, {"name": "extra", "digest": {"sha256": "0" * 64}}]):
+            with self.subTest(subjects=value):
+                self.refused("subjects differ", signed.check_statement, changed(("subject",), value),
+                             self.expected, sums)
+        for value in ([{"name": subjects[0]["name"]}], ["text"], [subjects[0]] * 2):
+            with self.subTest(subjects=value):
+                self.refused("malformed or repeated", signed.check_statement, changed(("subject",), value),
+                             self.expected, sums)
+
+    def test_the_drill_needs_each_refusal_and_its_reason(self):
+        cosign = self.signed_build()
+        self.assertEqual(len(signed.drill(cosign, self.expected, self.signatures)), 9)
+        self.assertEqual(cosign.calls, ["signature"] * 5 + ["provenance"] * 4)
+        cosign.provenance = lambda *_: None
+        self.refused("drill: a file that was not built was accepted", signed.drill,
+                     cosign, self.expected, self.signatures)
+        offline = StandIn(self.expected, cosign.sums, refuse="dial tcp: no route to host")
+        self.refused("was refused for another reason: dial tcp", signed.drill,
+                     offline, self.expected, self.signatures)
+
+    def test_cosign_gets_exact_identities_and_no_inherited_secrets(self):
+        program = self.root / "cosign"
+        program.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                           f"json.dump([sys.argv[1:], dict(os.environ)], open({str(self.root / 'log')!r}, 'w'))\n")
+        program.chmod(0o700)
+        self.refused("unrecognised cosign executable", signed.Cosign, program)
+        pin, signed.COSIGN_SHA256 = signed.COSIGN_SHA256, signed.sha256(program)
+        self.addCleanup(setattr, signed, "COSIGN_SHA256", pin)
+        os.environ["SIGNED_DISTRIBUTION_SECRET"] = "x"
+        self.addCleanup(os.environ.pop, "SIGNED_DISTRIBUTION_SECRET")
+        repository = "aisecnomad/Nexus-TatarusGate"
+        root, bundle = self.root / "trusted_root.json", self.root / "bundle"
+        for cosign, call, identity, rest in (
+            (signed.Cosign(program), lambda c: c.signature(self.expected, self.root / "sums", bundle),
+             f"https://github.com/{repository}/.github/workflows/pre-release-1a-signatures.yml@refs/heads/main",
+             ["--bundle", str(bundle), str(self.root / "sums")]),
+            (signed.Cosign(program, root), lambda c: c.provenance(self.expected, "0" * 64, bundle),
+             "https://github.com/slsa-framework/slsa-github-generator/"
+             ".github/workflows/generator_generic_slsa3.yml@refs/tags/v2.1.0",
+             ["--bundle", str(bundle), "--type", "slsaprovenance02", "--digest", "0" * 64, "--digestAlg", "sha256"]),
+        ):
+            call(cosign)
+            arguments, environment = json.loads((self.root / "log").read_text())
+            with self.subTest(command=arguments[0]):
+                self.assertNotIn("SIGNED_DISTRIBUTION_SECRET", environment)
+                self.assertNotEqual(environment["HOME"], os.environ.get("HOME"))
+                offline = ["--trusted-root", str(root.resolve())] if cosign.trusted_root else []
+                self.assertEqual(arguments[1:], [
+                    *offline, "--certificate-identity", identity,
+                    "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
+                    "--certificate-github-workflow-repository", repository,
+                    "--certificate-github-workflow-ref", "refs/heads/main",
+                    "--certificate-github-workflow-sha", COMMIT, *rest])
+
+
+class SigningWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.code = code_lines((ROOT / signed.WORKFLOW).read_text(encoding="utf-8"))
+        self.text = "\n".join(self.code)
+
+    def test_only_main_of_this_repository_is_signed(self):
+        guard = "\n".join(job_lines(self.code, "distribution"))
+        lock = signed.gate.read_lock(ROOT / "tools/ci/release.lock")
+        self.assertIn("github.ref == 'refs/heads/main' &&", guard)
+        self.assertIn(f"github.repository_id == '{lock['RELEASE_SOURCE_REPOSITORY_ID']}' &&", guard)
+        self.assertIn(f"github.repository_owner_id == '{lock['RELEASE_SOURCE_OWNER_ID']}'", guard)
+        # A certificate names the called workflow, so a workflow_call trigger would
+        # let another repository sign under this name.
+        triggers = self.code[self.code.index("on:") + 1:self.code.index("permissions: {}")]
+        self.assertEqual([line.strip() for line in triggers if line.startswith("  ") and line[2] != " "],
+                         ["workflow_dispatch:", "schedule:"])
+        needs = {name: next(line.split(": ", 1)[1] for line in job_lines(self.code, name)
+                            if line.startswith("    needs: ")) for name in job_names(self.code)[1:]}
+        self.assertEqual(needs, {"subjects": "distribution", "provenance": "subjects", "signature": "subjects",
+                                 "verify": "[provenance, signature]"})
+        # A status function in a later job would run it after a skipped or failed one.
+        self.assertEqual(self.text.count("    if: "), 1)
+
+    def test_the_signing_job_runs_only_the_pinned_signer(self):
+        header, steps = job_parts(self.code, "signature")
+        self.assertEqual(header[header.index("    permissions:"):], ["    permissions:", "      id-token: write"])
+        self.assertEqual([step[0] for step in steps],
+                         ["      - name: Sign with a pinned cosign",
+                          "      - uses: actions/upload-artifact@<pinned>"])
+        script = "\n".join(steps[0]).split("run: |\n")[1]
+        self.assertNotIn("${{", script)
+        self.assertEqual(self.text.count("id-token: write"), 2)
+        self.assertIn("      upload-assets: false", job_lines(self.code, "provenance"))
+
+    def test_the_signing_step_signs_exactly_the_list_and_only_with_the_pinned_binary(self):
+        _, steps = job_parts(self.code, "signature")
+        script = textwrap.dedent("\n".join(steps[0]).split("run: |\n")[1])
+        data = b"0" * 64 + b"  a/b\n"
+        for genuine in (True, False):
+            with self.subTest(genuine=genuine), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                stand_ins = root / "stand-ins"
+                stand_ins.mkdir()
+                for name, text in (
+                    ("curl", "#!/bin/sh\nwhile [ \"$1\" != --output ]; do shift; done\n"
+                             "printf '#!/bin/sh\\necho \"$@\" > arguments\\n' > \"$2\"\n"),
+                    # The real comparison is against a 140 MB download.
+                    ("sha256sum", f"#!/bin/sh\ncat > compared\nexit {0 if genuine else 1}\n"),
+                ):
+                    (stand_ins / name).write_text(text)
+                    (stand_ins / name).chmod(0o700)
+                result = subprocess.run(
+                    ["bash", "-c", script], capture_output=True, text=True,
+                    env={"PATH": f"{stand_ins}:{os.environ['PATH']}", "RUNNER_TEMP": str(root),
+                         "SUBJECTS": base64.b64encode(data).decode()})
+                self.assertEqual((root / "compared").read_text(), f"{signed.COSIGN_SHA256}  cosign\n")
+                if not genuine:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse((root / "arguments").exists())
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((root / "signed" / signed.SUMS).read_bytes(), data)
+                self.assertEqual((root / "arguments").read_text().split(), [
+                    "sign-blob", "--yes", "--oidc-provider=github-actions",
+                    "--bundle", f"signed/{signed.BUNDLE}", f"signed/{signed.SUMS}"])
+
+    def test_the_verified_set_is_named_only_after_the_drill(self):
+        _, steps = job_parts(self.code, "verify")
+        text = ["\n".join(step) for step in steps]
+        order = [next(i for i, step in enumerate(text) if needle in step) for needle in (
+            "signed_distribution.py verify", "signed_distribution.py drill",
+            "pre-release-1a-signatures-${{ github.sha }}")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(order[-1], len(steps) - 1)
+        self.assertIn(f"      provenance-name: {signed.PROVENANCE}", job_lines(self.code, "provenance"))
+
+    def test_one_daily_build_serves_both(self):
+        engineering = code_lines((ROOT / ".github/workflows/engineering-distribution.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("  schedule:", engineering)
+        self.assertIn("  schedule:", self.code)
+
+
+if __name__ == "__main__":
+    unittest.main()
