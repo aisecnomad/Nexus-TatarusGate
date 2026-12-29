@@ -78,19 +78,25 @@ class EngineeringClaims(unittest.TestCase):
 
     def test_optional_observation_set_is_checked_in_full_or_absent(self):
         qualifier = Mock()
-        args = argparse.Namespace(revision="a" * 40, proofs=None, deployment=None, environment=None)
+        args = argparse.Namespace(revision="a" * 40, proofs=None, deployment=None, image_inventory=None,
+                                  environment=None)
         self.assertIsNone(checks.observations(args, qualifier))
         args.proofs = Path("/proofs")
         with self.assertRaises(ValueError):
             checks.observations(args, qualifier)
-        qualifier.collect.assert_not_called()
         args.deployment, args.environment = Path("/manifest"), "cluster"
-        qualifier.read.return_value = (b"manifest", "b" * 64)
+        with self.assertRaisesRegex(ValueError, "--image-inventory"):
+            checks.observations(args, qualifier)
+        qualifier.collect.assert_not_called()
+        args.image_inventory = Path("/distribution.json")
+        deployment = qualifier.deployment_manifest.load.return_value
+        deployment.sha256 = "b" * 64
         qualifier.collect.side_effect = ValueError("RC-9 differs from the reviewed operations")
         with self.assertRaisesRegex(ValueError, "RC-9"):
             checks.observations(args, qualifier)
         candidate = {"deployment_sha256": "b" * 64, "commit": args.revision, "environment": "cluster"}
-        qualifier.collect.assert_called_once_with(args.proofs, candidate)
+        qualifier.deployment_manifest.load.assert_called_once_with(args.deployment, args.image_inventory)
+        qualifier.collect.assert_called_once_with(args.proofs, candidate, deployment)
         qualifier.collect.side_effect = None
         qualifier.collect.return_value = {"reports_sha256": {"RC-1": "c" * 64}, "measurements": "private"}
         with self.assertRaisesRegex(ValueError, "all ten"):

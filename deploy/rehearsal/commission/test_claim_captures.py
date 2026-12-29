@@ -15,7 +15,9 @@ class CaptureStaging(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.proofs = Path(temp.name)
         self.source = self.proofs / "source"
-        self.candidate = {"commit": "a" * 40, "deployment_sha256": "b" * 64, "environment": "kind"}
+        installed = fixtures.deploy(self.proofs, "a" * 40)
+        self.inputs = {"deployment": self.proofs / "deployment", "image_inventory": self.proofs / "images"}
+        self.candidate = {"commit": installed.commit, "deployment_sha256": installed.sha256, "environment": "kind"}
         fixtures.stage_cluster(self.proofs, self.candidate)
         cluster = self.proofs / "cluster"
         fixtures.write(cluster, dict(fixtures.read(cluster), profile=captures.PROFILE))
@@ -29,7 +31,7 @@ class CaptureStaging(unittest.TestCase):
 
     def stage(self, data, claim="RC-1"):
         pin = fixtures.write(self.source, data)
-        return captures.stage_claim(self.proofs, self.candidate, claim, self.source, pin)
+        return captures.stage_claim(self.proofs, self.candidate, claim, self.source, pin, **self.inputs)
 
     def test_capture_is_private_and_never_creates_a_pass_or_replaces_evidence(self):
         digest = self.stage(self.capture)
@@ -57,7 +59,7 @@ class CaptureStaging(unittest.TestCase):
         fixtures.write(self.source, self.capture)
         for bad in (None, "c" * 64):
             with self.subTest(pin=bad), self.assertRaises(ValueError):
-                captures.stage_claim(self.proofs, self.candidate, "RC-1", self.source, bad)
+                captures.stage_claim(self.proofs, self.candidate, "RC-1", self.source, bad, **self.inputs)
         link = self.proofs / "RC-1.capture"
         link.symlink_to(self.proofs / "outside")
         with self.assertRaises(FileExistsError):
@@ -72,6 +74,28 @@ class CaptureStaging(unittest.TestCase):
         self.assertFalse((self.proofs / "RC-10.capture").exists())
         self.stage(route, "RC-10")
         self.assertFalse((self.proofs / "RC-10").exists())
+
+    def test_same_commit_other_deployment_or_inventory_never_stages(self):
+        fixtures.deploy(self.proofs, self.candidate["commit"], armed=True)
+        with self.assertRaisesRegex(ValueError, "candidate"):
+            self.stage(self.capture)
+        (self.proofs / "images").write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "manifest"):
+            self.stage(self.capture)
+        self.assertFalse((self.proofs / "RC-1.capture").exists())
+
+    def test_passing_budgets_do_not_excuse_missing_dependency_outages(self):
+        route = fixtures.route(self.proofs, self.candidate, captures.PROFILE, armed=True)
+        with self.assertRaisesRegex(ValueError, "dependencies"):
+            self.stage(route, "RC-10")
+        self.assertFalse((self.proofs / "RC-10.capture").exists())
+
+    def test_receipts_require_an_armed_deployment_before_staging(self):
+        records = dict.fromkeys(("intent", "mint", "approval", "outcome", "receipt"), ["op-1"])
+        observations = {"records": records, "checks": fixtures.counts(["detected_" + k for k in records])}
+        with self.assertRaisesRegex(ValueError, "RC-9"):
+            self.stage(dict(self.capture, claim="RC-9", observations=observations), "RC-9")
+        self.assertFalse((self.proofs / "RC-9.capture").exists())
 
     def test_attempt_bounds(self):
         for attempts, accepted in ((0, 0), (1, 2), (1, True), (1, -1)):

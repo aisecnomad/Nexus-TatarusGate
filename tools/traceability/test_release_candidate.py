@@ -14,7 +14,9 @@ import unittest
 from unittest.mock import patch
 
 import acceptance
-from test_qualify_1a import day, read, route, stage, write
+import deployment_manifest
+import test_qualify_1a
+from test_qualify_1a import day, deploy, distribution, inventory, read, route, stage, values, write
 import release_candidate as candidate
 
 
@@ -27,9 +29,7 @@ class Review(unittest.TestCase):
         self.binaries = self.root / "outputs"
         self.binaries.mkdir()
         for name in candidate.BINARIES:
-            (self.binaries / name).write_bytes(name.encode())
-        self.manifest = self.root / "deployment"
-        self.manifest.write_bytes(b"manifest")
+            (self.binaries / name).write_bytes(test_qualify_1a.program(name))
         self.git("init", "--quiet", "--initial-branch=main")
         self.git("remote", "add", "origin", "https://github.com/aisecnomad/Nexus-TatarusGate.git")
         floor_dest = self.root / candidate.qualify_1a.FLOOR_RELPATH
@@ -40,10 +40,13 @@ class Review(unittest.TestCase):
         commit = self.git("rev-parse", "HEAD")
         self.git("update-ref", "refs/remotes/origin/main", commit)
         self.git("tag", "-a", "v1.2.3", "-m", "candidate")
+        deployment = deploy(self.root, commit, armed=True)
+        self.manifest = self.root / "deployment"
         self.args = argparse.Namespace(
             action="inventory", binaries=self.binaries, commit=commit, tag="v1.2.3",
             profile="production",
-            environment="lab", deployment=self.manifest, trust=self.root / "trust", proofs=self.root,
+            environment="lab", deployment=self.manifest, image_inventory=self.root / "images",
+            trust=self.root / "trust", proofs=self.root,
         )
         self.args.trust.mkdir()
         self.ruleset = self.args.trust / "main-ruleset.json"
@@ -51,8 +54,7 @@ class Review(unittest.TestCase):
         self.policy = json.loads(baseline.read_text(encoding="utf-8"))
         self.policy.update(source_type="Repository", source="aisecnomad/Nexus-TatarusGate", id=28669761)
         self.ruleset.write_text(json.dumps(self.policy))
-        identity = {"commit": commit, "environment": "lab",
-                    "deployment_sha256": hashlib.sha256(b"manifest").hexdigest()}
+        identity = {"commit": commit, "environment": "lab", "deployment_sha256": deployment.sha256}
         self.observations = {
             "profile": "production",
             "candidate": identity,
@@ -66,7 +68,7 @@ class Review(unittest.TestCase):
         self.enterContext(patch.object(acceptance, "load", return_value=self.observations))
         self.enterContext(patch("qualification_profile.PRODUCTION_DRILL_DAYS", 1))
         self.enterContext(patch("qualification_profile.PRODUCTION_DRILL_MINUTES", 2))
-        stage(self.root, self.observations)
+        stage(self.root, self.observations, armed=True)
 
     def git(self, *args):
         return subprocess.run(
@@ -123,6 +125,7 @@ class Review(unittest.TestCase):
                 [sys.executable, "-I", "-B", candidate.__file__, action,
                  "--tag", self.args.tag, "--commit", self.args.commit, "--binaries", self.binaries,
                  "--environment", self.args.environment, "--deployment", self.manifest,
+                 "--image-inventory", self.args.image_inventory,
                  "--trust", self.args.trust, "--proofs", self.root],
                 text=True, capture_output=True, check=False,
             )
@@ -154,7 +157,7 @@ class Review(unittest.TestCase):
             claim = gate["id"]
             path = self.root / (claim + ".capture")
             if claim == "RC-10":
-                capture = route(self.root, identity, qualification)
+                capture = route(self.root, identity, qualification, armed=True)
             else:
                 capture = read(path) | {"profile": qualification}
                 if claim == "RC-6":
@@ -304,7 +307,7 @@ class Review(unittest.TestCase):
         self.args.action = "review"
         path = self.binaries / candidate.BINARIES[0]
         path.write_bytes(path.read_bytes() + b"x")
-        with self.assertRaisesRegex(ValueError, "signature"):
+        with self.assertRaisesRegex(ValueError, "deployed image holds other programs"):
             candidate.check(self.args)
         path.unlink()
         with self.assertRaisesRegex(ValueError, "exactly"):
@@ -314,6 +317,29 @@ class Review(unittest.TestCase):
             candidate.check(self.args)
         shutil.copyfile(self.manifest, self.binaries / "extra")
         with self.assertRaisesRegex(ValueError, "exactly"):
+            candidate.check(self.args)
+
+    def test_the_deployed_image_holds_the_programs_that_the_builder_signed(self):
+        self.prepare()
+        self.args.action = "review"
+        # The image came from another build of the commit, in which one program differs.
+        other = b"another build"
+        images = distribution(self.args.commit)
+        images["programs"]["tatarus-wald"] = hashlib.sha256(other).hexdigest()
+        images["files"]["bin/tatarus-wald"] = {"bytes": len(other), "sha256": images["programs"]["tatarus-wald"]}
+        write(self.root / "images", images)
+        self.manifest.write_bytes(deployment_manifest.describe(
+            self.args.image_inventory.read_bytes(), values(armed=True), inventory()[0], "gateway", "gateway"))
+        identity = self.observations["candidate"]
+        identity["deployment_sha256"] = hashlib.sha256(self.manifest.read_bytes()).hexdigest()
+        for row in self.observations["gates"][:-1]:
+            row["result"]["candidate"] = dict(identity)
+        stage(self.root, self.observations, armed=True)
+        with self.assertRaisesRegex(ValueError, "deployed image holds other programs"):
+            candidate.check(self.args)
+        # Putting that program among the reviewed binaries does not make it the signed one.
+        (self.binaries / "tatarus-wald").write_bytes(other)
+        with self.assertRaisesRegex(ValueError, "builder signature"):
             candidate.check(self.args)
 
     def test_tag_object_is_part_of_what_was_signed(self):
@@ -329,8 +355,12 @@ class Review(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "deployment candidate"):
             candidate.check(self.args)
         self.args.environment = "lab"
-        self.manifest.write_bytes(b"manifest 2")
+        self.manifest.write_bytes(deployment_manifest.describe(
+            self.args.image_inventory.read_bytes(), values(armed=True), inventory()[0], "gateway", "other"))
         with self.assertRaisesRegex(ValueError, "deployment candidate"):
+            candidate.check(self.args)
+        self.manifest.write_bytes(b"manifest 2")
+        with self.assertRaisesRegex(ValueError, "deployment manifest refused"):
             candidate.check(self.args)
 
     def test_no_incomplete_or_failed_results(self):

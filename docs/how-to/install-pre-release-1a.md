@@ -27,8 +27,8 @@ successful run and record its repository, workflow revision and commit.
 The workflow's short retention period is not an evidence archive; copy the
 reviewed artifacts to your own immutable store. The download retains
 `distribution/`, `candidate-build/candidate/`, `chart/`, `image-scans/` and
-`engineering-build.json`. The candidate directory contains build records
-and inventories; the executable bytes are in the distribution archives.
+`engineering-build.json`. The candidate directory contains the five programs,
+their build records and inventories.
 
 To build locally, follow the [candidate builder prerequisites](review-release-candidate.md#prepare-the-inputs):
 clean canonical source, the pinned native Linux amd64 Rust toolchain, a
@@ -102,10 +102,11 @@ remain useful for individual service evaluation. Do not put one of them
 in `images.services`. The [retired rehearsal](../../examples/release-1a/README.md)
 explains the migration.
 
-Use the **commissioned** artifact of the same reviewed run. It includes a
-separately built unified distribution, a Calico read receipt and a distinct
-backend recovery observation. These have their own digests and evidence
-scope. Verify the actual built revision, including any synthetic merge
+Use the **commissioned** artifact of the same reviewed run. It includes the
+unified distribution, a Calico read receipt and a distinct backend recovery
+observation. The unified image holds the five programs of the candidate above,
+byte for byte, and has its own image digest. Each observation has its own
+evidence scope. Verify the actual built revision, including any synthetic merge
 commit, before selecting a download. Use a clean matching checkout and a
 disposable Linux amd64 runner with a local Docker daemon and the
 [commissioning prerequisites](../../deploy/rehearsal/commission/README.md).
@@ -239,7 +240,7 @@ helm template r1a "$CHART" --namespace "$NAMESPACE" -f "$VALUES" \
   --set bootstrap.backend=true --set bootstrap.revocation=true \
   --set "bootstrap.notAfter=$BOOTSTRAP_UNTIL_MS" > "$BOOTSTRAP_MANIFEST"
 helm template r1a "$CHART" --namespace "$NAMESPACE" -f "$VALUES" \
-  --set bootstrap.backend=false --set bootstrap.revocation=false > "$DEPLOYMENT"
+  --set bootstrap.backend=false --set bootstrap.revocation=false > "$STEADY_MANIFEST"
 ```
 
 Follow [install, verify and recover](../../deploy/helm/tatarusgate/README.md#install-verify-and-recover)
@@ -249,8 +250,11 @@ both switches after provisioning. Never bootstrap a replacement volume
 to work around a missing journal. Plan for replacement Pod UIDs and
 coordinate new SVIDs before rolling out the steady-state manifest.
 
-Check the installed resources and image digests against the retained
-manifest. With the default `refreshWorkingCertificates: false`,
+Check the installed resources against the retained render. Then write the
+[deployment manifest](qualify-release-1a.md#the-deployment-manifest), which
+compares every container with the image inventory of the build. Its digest
+identifies this installation in each observation, so do this before you collect
+any. With the default `refreshWorkingCertificates: false`,
 [restage both inputs](../../deploy/helm/tatarusgate/README.md#refresh-working-certificates)
 after each six-hour rotation and every Token Service restart. Keep the
 Token Service running while restaging the files.

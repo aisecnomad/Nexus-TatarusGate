@@ -37,13 +37,16 @@
 //! other connection this crate makes or accepts is mutual TLS pinned by SPIFFE
 //! ID through `tatarus-net`.
 //!
-//! The reference desk uses a single process. Authenticator counters are shared
-//! across its tickets and retained for enrolled credentials on Registry reload.
-//! They do not survive process restarts. The desk trusts its pinned notification
-//! service to confirm a complete batch, and it authenticates approvers through
-//! WebAuthn alone. Deployments requiring IdP session binding, durable shared
-//! counters or individually confirmed notices need those controls in the
-//! Token Service before exposing a signing page.
+//! The reference desk uses a single process. Without a shared counter store,
+//! authenticator counters live only in process memory and do not survive
+//! process restarts. Pass [`PostgresAuthenticatorCounter`] (or
+//! `--authenticator-counter-postgres` on the CLI) to enforce monotonic
+//! WebAuthn `signCount` values durably across restarts and replicas through
+//! `tatarus_proof.advance_authenticator_counter` under synchronous replication.
+//! The desk trusts its pinned notification service to confirm a complete batch,
+//! and it authenticates approvers through WebAuthn alone. Deployments requiring
+//! IdP session binding or individually confirmed notices need those controls in
+//! the Token Service before exposing a signing page.
 //!
 //! Nothing here is an approval until `tatarus_approval` says so: every refusal
 //! from the library is passed through as a refusal, every transport failure is
@@ -98,6 +101,7 @@
 //! confirmation to the plain ceremony on one ticket, which the library's
 //! no-downgrade rule forbids.
 
+pub mod counter;
 pub mod desk;
 pub mod desk_api;
 pub mod enrol;
@@ -109,8 +113,12 @@ pub mod page;
 pub mod remote;
 pub mod wire;
 
+pub use counter::{
+    AuthenticatorCounterStore, CounterError, PostgresAuthenticatorCounter,
+    PostgresAuthenticatorCounterConfig,
+};
 pub use desk::{BoxFuture, DeskError, TicketDesk};
-pub use desk_api::DeskApi;
+pub use desk_api::{ApprovalHandoff, DeskApi, HandoffRefused};
 pub use enrol::{
     ApproverEnrolment, AttestationError, AttestationOutcome, AttestationSubmission,
     ENROLMENT_GRANT_PAYLOAD_TYPE, EnrolError, EnrolmentDesk, EnrolmentGrant, EnrolmentLimits,

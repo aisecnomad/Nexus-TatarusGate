@@ -34,15 +34,16 @@ hardware profile of the deployed route. RC-6 still requires the full rolling
 30-day drill series. Short local rehearsals remain integration evidence.
 
 Use a separate, reviewed checkout for `POLICY`. Use the pinned traceability
-dependencies and Python 3.12. Set `COMMIT` to the full candidate revision and
-`DEPLOYMENT` to the immutable manifest actually installed. Set `ENVIRONMENT`
-from the release request. Authenticate the evidence before staging it under
-`PROOFS`. Run at the root of your own clone of the canonical repository, one
-that contains `COMMIT`. The checker reads the Cedar floor of that commit
-through Git in the working directory, and refuses RC-2 and RC-8 when Git
-cannot find it there. It cannot authenticate a clone that someone else
-supplied. Use a fresh private directory outside the clone for `OUT`. Do not
-run from `OUT`, and write nothing into the clone.
+dependencies and Python 3.12. Set `COMMIT` to the full candidate revision,
+`DEPLOYMENT` to the [deployment manifest](#the-deployment-manifest) of the
+installed release and `IMAGES` to the `distribution.json` of the
+[verified build](verify-pre-release-1a.md) it was installed from. Set
+`ENVIRONMENT` from the release request. Authenticate the evidence before
+staging it under `PROOFS`. Run at the root of your own clone of the canonical
+repository containing `COMMIT`. The checker reads that commit's Cedar floor
+through Git and refuses RC-2 and RC-8 when it cannot find the floor. It
+cannot authenticate a clone supplied by someone else. Use a fresh private
+directory outside the clone for `OUT`. Write nothing into the clone.
 
 ```sh
 set -eu
@@ -50,8 +51,8 @@ umask 077
 check_observations() {
   python3 -I -B "$POLICY/tools/traceability/qualify_1a.py" \
     --profile production \
-    --deployment "$DEPLOYMENT" --commit "$COMMIT" --environment "$ENVIRONMENT" \
-    --proofs "$PROOFS" "$@"
+    --deployment "$DEPLOYMENT" --image-inventory "$IMAGES" \
+    --commit "$COMMIT" --environment "$ENVIRONMENT" --proofs "$PROOFS" "$@"
 }
 check_observations --claim RC-7
 check_observations --include-series > "$OUT/observations.json"
@@ -68,9 +69,9 @@ writes no acceptance status.
 
 Compare every result to the authenticated source, including the deployment
 inventory, full population of calls, policy and outages. A checker cannot
-establish who collected a file, that measurements cover every live dependency
-or that the deployment matches the manifest. Obtain independent review of
-these facts. Record accepted observations and their conditions under the
+establish who collected a file, that a dependency was away during its RC-10
+condition, or that the image inventory is the signed one. Obtain independent
+review of these facts. Record accepted observations and their conditions under the
 [dashboard procedure](../traceability/acceptance.md). The [candidate
 preflight](review-release-candidate.md) repeats the checks before signing.
 A new attempt requires an updated index and new reviews.
@@ -120,32 +121,68 @@ The file `cluster` commits to both inventories for one candidate.
 | Field | Meaning |
 | --- | --- |
 | `schema` | `tatarus.cluster-record.v1` |
-| `candidate` | The same `candidate` as every capture |
+| `candidate` | The same `candidate` as every capture. Its `deployment_sha256` is the digest of the [deployment manifest](#the-deployment-manifest) |
 | `scope` | `measured` |
 | `profile` | `production` or `test-environment`. The checker requires the same profile on the command line. |
 | `nodes_sha256` | Digest of `cluster.nodes` |
 | `pods_sha256` | Digest of `cluster.pods` |
 
-The production checker refuses the record, and with it every claim, when:
+With the production profile the observation checker refuses the record, and with
+it every claim, in the cases below. The command above checks the first four of
+them. The command that writes the [deployment manifest](#the-deployment-manifest)
+checks the others.
 
-* the cluster has fewer than three nodes, or a node is not Ready;
-* a node was created by kind (`providerID` starting `kind://`);
+* the cluster has fewer than three nodes, or a node is not Ready
+* a node was created by kind (`providerID` starting `kind://`)
 * two nodes report the same `bootID`, `machineID` or `systemUUID`, or a node
   reports none. Containers on one host read the same kernel boot ID whatever
-  their names, so this also refuses other tools that run nodes as containers;
+  their names, so this also refuses other tools that run nodes as containers
 * the namespace does not hold exactly three Running Pods labelled
   `app.kubernetes.io/component=wal`, as the
   [chart](../../deploy/helm/tatarusgate/README.md) labels its log replicas,
-  each on a different listed node.
+  each on a different listed node
+* a container of the release runs another image than the image inventory lists
+  for it, its Pod names the image by a tag alone, or its node reports no image
+  digest. Init containers and sidecars count
+* a workload or a container of the release is missing, or the namespace holds a
+  Pod or a container that the inventory does not list. Such a Pod could mount
+  the release's Secrets, so run callers and measuring tools in other namespaces
+* a workload has a second Pod during rollout, fails to finish staging or has
+  a container that is not ready and running on a listed node
+* the container role or command differs from the chart, or a production
+  processor uses a test-only approval or custody option
+* a node runs another Kubernetes version than the manifest names, or the Pods are
+  in another namespace
+* the processor or the connector is not started with the trust roots, the WAL
+  access document or the adapter setting of the manifest.
 
 The [test-environment profile](../adr/0035-pre-release-1a-test-environment-qualification.md)
-accepts a three-node kind cluster and still requires Ready nodes and three WAL
-replicas on three node names. Pass `--profile test-environment`. That profile
+accepts a three-node kind cluster, whose nodes share one machine. Every case about
+readiness, the log replicas, the containers and the manifest applies to it
+unchanged. Only the test environment permits the approval pilot and its
+evaluation custody flags. Pass `--profile test-environment`. That profile
 cannot satisfy a production review.
 
-A refusal gives every reason at once and names no node or Pod. On success the
-checker's output includes the record digest under `cluster`, and the
-[candidate preflight](review-release-candidate.md) signs it as `cluster_sha256`.
+A refusal gives every reason at once. It names workloads and containers of the
+chart, and no node or Pod. On success the output of `check_observations` includes
+the record digest and the image digest of every container under `cluster`, and
+the [candidate preflight](review-release-candidate.md) signs the record digest as
+`cluster_sha256`.
+
+RC-9 requires armed security adapters. The checker refuses receipt claims for
+evaluation deployments. A manifest that selects an adapter configuration
+does not establish that the required peers are present. The processor
+reaches OPA and the receipt ledger over Unix sockets in its own Pod. The chart has
+no container for either, and one that an overlay adds is in no image inventory.
+RC-9 needs the receipts of such a deployment, so it cannot pass yet
+([QL-4](../kernel/known-limits.md#release-artifacts-and-qualification)).
+
+When installing the distribution, pass its `image-values.yaml` to Helm to pin
+the exact Envoy Linux amd64 manifest selected from the stock image index.
+The running image is the one that the kubelet reports as `imageID`. The node has
+to report the digest that the Pod names. A runtime that reports another digest for
+the same image, such as the platform manifest of a multi-platform index, or none
+for an image imported without its repository digest, is refused.
 
 The record is what the collector saved. The checker cannot establish who
 saved it, that it was not edited, or that the observations came from the
@@ -154,6 +191,53 @@ kernel and pass, although they share that host's failure. A cluster whose
 machines were cloned with one `machine-id`, or whose firmware reports no
 system UUID, is refused until that is corrected. The independent reviewer
 compares the record with the provider's own inventory.
+
+## The deployment manifest
+
+`deployment_sha256` in every capture is the digest of one file, the deployment
+manifest. It identifies the installed release.
+
+| Field | Content |
+| --- | --- |
+| `schema` | `tatarus.deployment-manifest.v1` |
+| `release`, `namespace` | Name of the Helm release and its namespace |
+| `kubernetes_version` | The version that the kubelet of every node reports |
+| `chart_sha256` | Digest of the chart archive of the build |
+| `image_inventory_sha256` | Digest of the build's `distribution.json`. That file lists the image digest of every container and the digest of each program in the services image |
+| `values` | The values the release runs with, including the image references, `trustRootsSha256`, `walAccess` and the adapter setting |
+
+Install the release from the chart archive and the image of one signed build:
+[verify the build](verify-pre-release-1a.md), unpack
+`engineering-distribution.tar` and use the files next to `distribution.json`.
+Switch the `bootstrap` values off again after the first start. Then save the two
+inventories of the cluster record and write the manifest.
+
+```sh
+IMAGES=/absolute/engineering-distribution/distribution.json
+helm get values "$RELEASE" --namespace "$NAMESPACE" --all -o json > "$OUT/values.json"
+python3 -I "$POLICY/tools/traceability/deployment_manifest.py" \
+  --profile production --image-inventory "$IMAGES" --values "$OUT/values.json" \
+  --nodes "$PROOFS/cluster.nodes" --pods "$PROOFS/cluster.pods" \
+  --release "$RELEASE" --namespace "$NAMESPACE" > "$DEPLOYMENT"
+```
+
+The command writes a manifest only when the cluster runs what the manifest says.
+Discard the empty file of a refused run. The same deployment always gives the same
+bytes. After the last observation, save new inventories and values outside
+`PROOFS`, write the manifest from them and compare the two files.
+
+The manifest leaves out the values that name Secrets and ConfigMaps, and
+`inputRevision`. A renewal of certificates, keys or staged files replaces only
+those, so it keeps the candidate. The chart takes no secret as a value. Any
+other change of a value, the chart, an image or the Kubernetes version makes
+another candidate, and captures of the former one no longer count for it. For
+RC-6, choose a WAL access document that stays valid for the whole 30 days: its
+digest is part of the manifest.
+
+A cluster does not show which chart archive it was installed from. The manifest
+takes `chart_sha256` from the build, and the checker compares what the cluster
+does show. The contents of the staged Secrets and ConfigMaps, such as the policy
+bundle and the adapter configuration, are not covered. Review them separately.
 
 ## Observation fields
 
@@ -218,10 +302,13 @@ For a negative case the event count must be zero.
   capture in `RC-10.capture`. The checker recomputes both p99 measures for
   every condition and checks the [v2 plan budgets](measure-route-latency.md#set-the-route-budgets).
   At least 100 normal-load requests must succeed on the same attempts in
-  both arms. The checker retains all errors and refusals. Missing budgets
-  or any missed limit block qualification. Confirm the independently
-  reviewed plan digest predates sampling and review sample sufficiency,
-  workload, budget choices and dependency coverage before accepting a result.
+  both arms. The plan must hold one condition for [each dependency of the
+  deployed route](measure-route-latency.md#cover-every-dependency) and no other,
+  no call may succeed where the route must refuse, and the route must serve
+  without any one log replica. The checker retains all errors and refusals.
+  Missing budgets or any missed limit block qualification. Confirm the
+  independently reviewed plan digest predates sampling and review sample
+  sufficiency, workload and budget choices before accepting a result.
 
 ## RC-6 drill series
 

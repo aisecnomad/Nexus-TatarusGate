@@ -322,7 +322,7 @@ impl TokenEndpoint {
         &self,
         ticket: tatarus_token_service::ApprovalTicket,
     ) -> Result<(), Reason> {
-        self.with_service(|service| service.hold_approval_ticket(ticket))
+        self.with_service(|service| service.hold_approval_ticket_at(ticket, self.clock.now()))
             .map_err(|ServiceUnavailable| Reason::DependencyUnavailable)?
             .map_err(|_| Reason::ApprovalRequired)
     }

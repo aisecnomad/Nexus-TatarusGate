@@ -64,18 +64,13 @@ class ContainerApproval(unittest.TestCase):
         # Use the same independent rebuild, qualification record, and approved Git inputs as service signing.
         case = self.service = services.ServiceSigning()
         self.addCleanup(case.doCleanups)
-        original = services.private_review.Review.setUp
-
-        def setup(review):
-            original(review)
-            for path in review.args.binaries.iterdir():
-                path.write_bytes(b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\x3e\x00" + path.read_bytes())
-
-        with patch.object(services.private_review.Review, "setUp", setup):
+        # An image holds programs with the header of a Linux amd64 executable.
+        header = b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\x3e\x00"
+        with patch("test_qualify_1a.program", lambda name: header + name.encode()):
             case.setUp()
         args = case.args
         self.root = case.case.root
-        self.images = self.root / "images"
+        self.images = self.root / "archives"
         self.images.mkdir()
         for name in candidate.BINARIES:
             binary = (args.binaries / name).read_bytes()

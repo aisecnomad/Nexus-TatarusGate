@@ -324,7 +324,7 @@ def collect(plan, rows, cases, call):
 
 
 def write_new(path, value):
-    payload = (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
+    payload = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
     require(len(payload) <= 32 * 1024 * 1024, "output exceeds report limit")
     # Never replace prior observations or follow a pre-existing symlink.
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)

@@ -208,7 +208,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     for name, fn, fields in (
-        ("request", prepare, ("binaries", "inventories", "trust", "proofs", "deployment")),
+        ("request", prepare, ("binaries", "inventories", "trust", "proofs", "deployment", "image-inventory")),
         ("authorize", authorize, ("binaries", "trust", "output")),
         ("check-output", check_output, ("reviewed", "provenance", "bundles", "cosign", "output")),
     ):

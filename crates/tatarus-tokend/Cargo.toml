@@ -27,6 +27,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tatarus-approval = { path = "../tatarus-approval", version = "0.1.0" }
+tatarus-approval-verifier = { path = "../tatarus-approval-verifier", version = "0.1.0" }
 tatarus-canon.workspace = true
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true

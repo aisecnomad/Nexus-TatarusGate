@@ -41,12 +41,6 @@ def deployment(plan, arm):
     return plan["baseline_sha256"] if arm == "baseline" else plan["candidate"]["deployment_sha256"]
 
 
-def check_size(plan):
-    # Even the shortest valid compact sample exceeds 128 bytes.
-    arms = len(ARMS) * (1 + len(plan["dependencies"]))
-    require(plan["attempts"] * arms * 128 <= MAX_REPORT_BYTES, "capture cannot fit")
-
-
 def reviewed_schedule(plan, schedule):
     """Check every offered case before the first call. Never include the fixture bytes in a trace."""
     rows = []
@@ -86,7 +80,6 @@ def record_arm(plan_path: Path, plan_sha256: str, *, arm: str, condition: str, r
             and collector_sha256 == plan["collector_sha256"], "unexpected run identity")
     path = directory / f"{run_id}.trace"
     require(directory.is_dir() and not path.exists() and not path.is_symlink(), "use a fresh run ID")
-    check_size(plan)
     rows = reviewed_schedule(plan, schedule)
 
     def observe(attempt, offset, case, digest):
@@ -167,7 +160,6 @@ def assemble(plan, pin, windows, directory):
     require(windows["schema"] == "tatarus.route-windows.v1" and windows["scope"] == plan["scope"]
             and windows["plan_sha256"] == pin and isinstance(runs, dict)
             and len(runs) == 2 * len(conditions), "incomplete or mismatched run inventory")
-    check_size(plan)
     pairs = {name: {} for name in conditions}
     for run_id, witness in runs.items():
         fields(witness, {"arm", "condition", "trace_sha256", "deployment_sha256",

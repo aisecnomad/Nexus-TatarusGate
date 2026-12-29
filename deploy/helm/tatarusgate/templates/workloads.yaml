@@ -116,6 +116,9 @@ spec:
 {{- $args := dict "root" $root "component" $roleName }}
 {{- $gid := ternary 12000 $role.uid $connector }}
 {{- $claim := get $root.Values.existingClaims $suffix }}
+{{- $tokendDeskCfg := ($root.Values.tokend | default dict).approvalDesk | default dict }}
+{{- $tokendDesk := and (eq $roleName "tokend") ($tokendDeskCfg.enabled | default false) }}
+{{- $tokendDeskPort := int ($tokendDeskCfg.port | default 8444) }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -134,6 +137,9 @@ spec:
   selector: {{ include "tg.labels" $ctx | nindent 4 }}
   ports:
     - {name: tls, port: {{ $role.port }}, targetPort: tls, protocol: TCP}
+    {{- if $tokendDesk }}
+    - {name: desk, port: {{ $tokendDeskPort }}, targetPort: desk, protocol: TCP}
+    {{- end }}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -224,6 +230,10 @@ spec:
             {{- if eq $roleName "tokend" }}
             - --copy-dir
             - /source/keystore:/work/keystore
+            {{- if $tokendDesk }}
+            - --copy-file
+            - /source/approval-code-master/code-master.key:/work/approval/code-master.key
+            {{- end }}
             {{- end }}
             {{- if $connector }}
             - --copy-file
@@ -244,6 +254,9 @@ spec:
             {{- end }}
             {{- if eq $roleName "tokend" }}
             - {name: keystore-source, mountPath: /source/keystore, readOnly: true}
+            {{- if $tokendDesk }}
+            - {name: approval-code-master-source, mountPath: /source/approval-code-master, readOnly: true}
+            {{- end }}
             {{- end }}
         {{- if $connector }}
         - name: stage-backend
@@ -273,6 +286,10 @@ spec:
           args: {{ include "tg.roleArgs" $args }}
           ports:
             - {name: tls, containerPort: {{ $role.port }}, protocol: TCP}
+            {{- if $tokendDesk }}
+            - {name: desk, containerPort: {{ $tokendDeskPort }}, protocol: TCP}
+          startupProbe: {tcpSocket: {port: desk}, periodSeconds: 5, failureThreshold: 36}
+            {{- end }}
           readinessProbe: {tcpSocket: {port: tls}, periodSeconds: 5}
           securityContext: {{ include "tg.lockdown" $ctx | nindent 12 }}
           resources: {{ $root.Values.resources | toJson }}
@@ -362,6 +379,13 @@ spec:
           secret:
             secretName: {{ $root.Values.tokenKeyStoreSecret | default (printf "%s-tokend-keystore" $root.Release.Name) | quote }}
             defaultMode: 0400
+        {{- if $tokendDesk }}
+        - name: approval-code-master-source
+          secret:
+            secretName: {{ $tokendDeskCfg.codeMasterSecret | default (printf "%s-tokend-approval-code-master" $root.Release.Name) | quote }}
+            items: [{key: code-master.key, path: code-master.key}]
+            defaultMode: 0400
+        {{- end }}
         {{- end }}
         {{- if $claim }}
         - name: state

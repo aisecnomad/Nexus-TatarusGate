@@ -20,6 +20,16 @@ tg.validate holds it to the rules for client and tokenEntry. */ -}}
 {{- $callers := dict "gateway" .Values.client "tokend" .Values.tokenEntry "wal" (.Values.walReader | default dict) -}}
 {{- $ext := .Values.externalDependencies | default dict -}}
 {{- $rec := .Values.reconciler | default dict -}}
+{{- $td := (.Values.tokend | default dict).approvalDesk | default dict -}}
+{{- $tdEnabled := $td.enabled | default false -}}
+{{- $tdPort := int ($td.port | default 8444) -}}
+{{- $allowProcIntake := $td.allowProcessorIntake | default false -}}
+{{- $tdIntake := $td.intakeCallers | default dict -}}
+{{- $hasTdIntakeCallers := and $tdEnabled (not (empty ($tdIntake.namespaceLabels | default dict))) (not (empty ($tdIntake.podLabels | default dict))) -}}
+{{- $tdCeremony := $td.ceremonyCallers | default dict -}}
+{{- $hasTdCeremonyCallers := and $tdEnabled (not (empty ($tdCeremony.namespaceLabels | default dict))) (not (empty ($tdCeremony.podLabels | default dict))) -}}
+{{- $av := .Values.approvalVerifier | default dict -}}
+{{- $avUsesTokendDesk := and $tdEnabled ($av.enabled | default false) ($av.useTokendDesk | default false) -}}
 {{- range $component, $destinations := $edges }}
 {{- $caller := get $callers $component | default dict }}
 {{- $componentPort := get $ports $component }}
@@ -27,6 +37,12 @@ tg.validate holds it to the rules for client and tokenEntry. */ -}}
 {{- range $source, $targets := $edges }}{{- if has $component $targets }}{{- $hasInternalIngress = true }}{{- end }}{{- end }}
 {{- $extraInternalSources := list -}}
 {{- if and $rec.enabled (eq $component "wal") }}{{- $extraInternalSources = append $extraInternalSources "reconciler" -}}{{- $hasInternalIngress = true -}}{{- end -}}
+{{- $tokendDeskInternalSources := list -}}
+{{- if and $tdEnabled (eq $component "tokend") -}}
+{{- if $allowProcIntake }}{{- $tokendDeskInternalSources = append $tokendDeskInternalSources "processor" -}}{{- end -}}
+{{- if $avUsesTokendDesk }}{{- $tokendDeskInternalSources = append $tokendDeskInternalSources "approval-verifier" -}}{{- end -}}
+{{- end -}}
+{{- $hasTokendDeskIngress := and (eq $component "tokend") (or (not (empty $tokendDeskInternalSources)) $hasTdIntakeCallers $hasTdCeremonyCallers) -}}
 {{- $extEgress := list -}}
 {{- if eq $component "processor" -}}
 {{- $fga := $ext.openfga | default dict -}}
@@ -38,9 +54,14 @@ tg.validate holds it to the rules for client and tokenEntry. */ -}}
 {{- else if eq $component "tokend" -}}
 {{- $pg := $ext.postgres | default dict -}}
 {{- if and ($pg.namespaceLabels | default dict) ($pg.podLabels | default dict) }}{{- $extEgress = append $extEgress $pg -}}{{- end -}}
+{{- if $tdEnabled -}}
+{{- $notifier := $ext.notifier | default dict -}}
+{{- if and ($notifier.namespaceLabels | default dict) ($notifier.podLabels | default dict) }}{{- $extEgress = append $extEgress $notifier -}}{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- $hasExternalIngress := and $caller.namespaceLabels $caller.podLabels }}
-{{- $hasAnyEgress := or (not (empty $destinations)) (not (empty $extEgress)) }}
+{{- $hasProcDeskEgress := and $tdEnabled $allowProcIntake (eq $component "processor") }}
+{{- $hasAnyEgress := or (not (empty $destinations)) (not (empty $extEgress)) $hasProcDeskEgress }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -50,7 +71,7 @@ spec:
   podSelector:
     matchLabels: {{ include "tg.labels" (dict "root" $root "component" $component) | nindent 6 }}
   policyTypes: [Ingress, Egress]
-  ingress:{{ if and (not $hasExternalIngress) (not $hasInternalIngress) }} []{{ end }}
+  ingress:{{ if and (not $hasExternalIngress) (not $hasInternalIngress) (not $hasTokendDeskIngress) }} []{{ end }}
     {{- if $hasExternalIngress }}
     - from:
         - namespaceSelector:
@@ -79,6 +100,31 @@ spec:
               app.kubernetes.io/component: {{ $extraSrc }}
       ports: [{protocol: TCP, port: {{ $componentPort }}}]
     {{- end }}
+    {{- range $deskSrc := $tokendDeskInternalSources }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tatarusgate
+              app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+              app.kubernetes.io/component: {{ $deskSrc }}
+      ports: [{protocol: TCP, port: {{ $tdPort }}}]
+    {{- end }}
+    {{- if and (eq $component "tokend") $hasTdIntakeCallers }}
+    - from:
+        - namespaceSelector:
+            matchLabels: {{ $tdIntake.namespaceLabels | toJson }}
+          podSelector:
+            matchLabels: {{ $tdIntake.podLabels | toJson }}
+      ports: [{protocol: TCP, port: {{ $tdPort }}}]
+    {{- end }}
+    {{- if and (eq $component "tokend") $hasTdCeremonyCallers }}
+    - from:
+        - namespaceSelector:
+            matchLabels: {{ $tdCeremony.namespaceLabels | toJson }}
+          podSelector:
+            matchLabels: {{ $tdCeremony.podLabels | toJson }}
+      ports: [{protocol: TCP, port: {{ $tdPort }}}]
+    {{- end }}
   egress:{{ if not $hasAnyEgress }} []{{ end }}
     {{- if $hasAnyEgress }}
     - to:
@@ -94,6 +140,15 @@ spec:
               app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
               app.kubernetes.io/component: {{ . }}
       ports: [{protocol: TCP, port: {{ get $ports . }}}]
+    {{- end }}
+    {{- if $hasProcDeskEgress }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tatarusgate
+              app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+              app.kubernetes.io/component: tokend
+      ports: [{protocol: TCP, port: {{ $tdPort }}}]
     {{- end }}
     {{- range $dep := $extEgress }}
     - to:

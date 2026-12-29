@@ -1,5 +1,5 @@
 # Run read diagnostics against the same distribution as the scanned rehearsal.
-# The separate reproducibility job compares its own five per-service builds.
+# The separate reproducibility job builds the five programs that its image holds.
 name: Test-environment read diagnostics
 
 on:
@@ -7,8 +7,8 @@ on:
     inputs:
       sample_minutes:
         description: Additional minutes of read observations (0–60). No release claims are awarded.
-        type: number
-        default: 0
+        type: string
+        default: '0'
 
 permissions:
   contents: read
@@ -22,6 +22,4 @@ jobs:
     uses: $/.github/workflows/engineering-distribution.yml
     with:
       read_diagnostics: true
-      # GitHub hands a dispatch input to this file as a string. The called workflow
-      # declares a number, refuses a string and then starts no job.
-      sample_minutes: ${{ fromJSON(format('{0}', inputs.sample_minutes)) }}
+      sample_minutes: ${{ inputs.sample_minutes }}

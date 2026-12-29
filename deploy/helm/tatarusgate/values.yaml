@@ -84,7 +84,8 @@ evaluationAdapters: false
 grantCounter:
   mode: ""
   postgresConfig: ""
-# Optional browser front end. Requires a separately deployed mTLS ticket desk.
+# Optional browser front end. Connects to either a separately deployed mTLS ticket
+# desk (default) or the Token Service-hosted desk (useTokendDesk: true).
 approvalVerifier:
   enabled: false
   image: ""
@@ -93,11 +94,27 @@ approvalVerifier:
   origin: ""
   originSecret: ""
   port: 8443
+  useTokendDesk: false
   deskService: ""
   deskSpiffeId: ""
   ingress:
     namespaceLabels: {}
     podLabels: {}
+# Opt-in Token Service-hosted Approval Desk (APR-007). Opens a separate mTLS
+# listener distinct from port 8443 and stages a distinct code-master Secret.
+tokend:
+  approvalDesk:
+    enabled: false
+    port: 8444
+    codeMasterSecret: ""
+    # External intake callers do not grant the processor Pod access to the Desk.
+    allowProcessorIntake: false
+    intakeCallers:
+      namespaceLabels: {}
+      podLabels: {}
+    ceremonyCallers:
+      namespaceLabels: {}
+      podLabels: {}
 # Opt-in scheduled WAL + receipt reconciliation CronJob running tatarusctl reconcile-wal --auto-chain.
 reconciler:
   enabled: false
@@ -126,6 +143,10 @@ externalDependencies:
     podLabels: {}
     port: 8200
   approvalDesk:
+    namespaceLabels: {}
+    podLabels: {}
+    port: 8443
+  notifier:
     namespaceLabels: {}
     podLabels: {}
     port: 8443

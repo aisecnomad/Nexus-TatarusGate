@@ -14,21 +14,18 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
 import acceptance  # noqa: E402
 import check_main_ruleset  # noqa: E402
+import deployment_manifest  # noqa: E402
 import qualify_1a  # noqa: E402
 import qualification_profile as profile  # noqa: E402
 import release_gate  # noqa: E402
 import release_rebuild as rebuild  # noqa: E402
+from deployment_manifest import encode  # noqa: E402
 
 BUILD = "binary-rebuild-v1@tatarusgate"
 REVIEW = "candidate-review-v3@tatarusgate"
 BINARIES = (
     "tatarus-connector", "tatarus-extproc-server", "tatarus-tokend", "tatarus-wald", "tatarusctl",
 )
-
-
-def encode(record: dict) -> bytes:
-    return (json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
-            + "\n").encode("ascii")
 
 
 def digest(source: Path, limit: int) -> str:
@@ -74,11 +71,11 @@ def main_ruleset_digest(trust: Path) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def review_record(build: dict, dashboard: dict, deployment: Path, environment: str,
-                  proofs: Path, trust: Path, qualification: str) -> bytes:
+def review_record(build: dict, dashboard: dict, deployment: deployment_manifest.Deployment,
+                  environment: str, proofs: Path, trust: Path, qualification: str) -> bytes:
     candidate = {
         "commit": build["commit"],
-        "deployment_sha256": digest(deployment, 32 << 20),
+        "deployment_sha256": deployment.sha256,
         "environment": environment,
     }
     claims = acceptance.release_observations(dashboard, candidate, qualification)
@@ -97,7 +94,9 @@ def review_record(build: dict, dashboard: dict, deployment: Path, environment: s
     # the exact report or signed evidence index for each claim as well.
     # The maintainers also sign which node and Pod inventory was accepted as
     # the deployment, so a later review reads the same cluster record.
-    checked = qualify_1a.collect(proofs, candidate, claims, qualification=qualification)
+    checked = qualify_1a.collect(proofs, candidate, deployment, claims, qualification=qualification)
+    if checked["programs"] != build["sha256"]:
+        raise ValueError("the deployed image holds other programs than the reviewed binaries")
     return encode({
         "schema": REVIEW, "build": build, "candidate": candidate, **tree_pin,
         "claims": claims, "reports_sha256": checked["reports_sha256"],
@@ -111,7 +110,8 @@ def check(args: argparse.Namespace) -> bytes:
     if args.action == "inventory":
         return encode(build)
     qualification = profile.require_profile(getattr(args, "profile", None))
-    reviewer_input = review_record(build, acceptance.load(), args.deployment, args.environment,
+    deployment = deployment_manifest.load(args.deployment, args.image_inventory)
+    reviewer_input = review_record(build, acceptance.load(), deployment, args.environment,
                                    args.proofs, args.trust, qualification)
     builder = verify_role("builder", args.trust, args.proofs, encode(build), BUILD)
     if args.action == "review":
@@ -154,6 +154,7 @@ def main() -> int:
             sub.add_argument("--profile", choices=profile.PROFILES, required=True)
             sub.add_argument("--environment", required=True)
             sub.add_argument("--deployment", type=Path, required=True)
+            sub.add_argument("--image-inventory", type=Path, required=True)
             sub.add_argument("--trust", type=Path, required=True)
             sub.add_argument("--proofs", type=Path, required=True)
     try:
