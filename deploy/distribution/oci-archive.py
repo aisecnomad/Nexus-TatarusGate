@@ -42,7 +42,7 @@ def add_document(archive, name, value):
     add_file(archive, name, len(data), io.BytesIO(data))
 
 
-def write_layout(source, destination, tag, image_id):
+def write_layout(source, destination, tag, image_id, build_id=None):
     with tarfile.open(source, "r:") as exported:
         layout = document(exported, "oci-layout")
         require(layout == {"imageLayoutVersion": "1.0.0"}, "expected OCI layout 1.0.0")
@@ -55,8 +55,16 @@ def write_layout(source, destination, tag, image_id):
         ), "expected an OCI or Docker image manifest")
         manifest_blob = verify_blob(exported, descriptor)
         manifest = document(exported, manifest_blob.name)
+        require(manifest["schemaVersion"] == 2
+                and manifest.get("mediaType", descriptor["mediaType"]) == descriptor["mediaType"],
+                "image manifest schema or media type mismatch")
         require(image_id in (descriptor["digest"], manifest["config"]["digest"]),
                 "exported image differs from tested image")
+        # The Buildx fallback looks up a manifest by metadata. The original
+        # --iidfile must still identify the config of that exact manifest.
+        if build_id is not None and build_id != image_id:
+            require(image_id == descriptor["digest"] and build_id == manifest["config"]["digest"],
+                    "exported manifest differs from the Buildx config")
         config_blob = verify_blob(exported, manifest["config"])
         config = document(exported, config_blob.name)
         require((config["os"], config["architecture"]) == ("linux", "amd64"), "wrong platform")
