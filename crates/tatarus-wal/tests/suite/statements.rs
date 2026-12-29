@@ -698,7 +698,14 @@ fn a_node_signer_will_not_be_built_for_a_chain_that_certifies_another_key() {
     let stranger = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
     let signer: Arc<dyn Signer> = stranger;
     assert!(matches!(
-        NodeSigner::new(signer, node.chain.clone(), &pki.roots, NOW).unwrap_err(),
+        NodeSigner::new(
+            signer,
+            KeyCustody::Hardware,
+            node.chain.clone(),
+            &pki.roots,
+            NOW
+        )
+        .unwrap_err(),
         SignerError::KeyMismatch
     ));
 }
@@ -710,7 +717,14 @@ fn a_node_signer_will_not_be_built_for_a_chain_from_another_authority() {
     let node = foreign.node(&engine());
     let signer: Arc<dyn Signer> = node.key.clone();
     assert!(matches!(
-        NodeSigner::new(signer, node.chain.clone(), &pki.roots, NOW).unwrap_err(),
+        NodeSigner::new(
+            signer,
+            KeyCustody::Hardware,
+            node.chain.clone(),
+            &pki.roots,
+            NOW
+        )
+        .unwrap_err(),
         SignerError::Chain(_)
     ));
 }
@@ -722,9 +736,38 @@ fn a_node_signer_will_not_be_built_for_a_key_that_is_not_ed25519() {
     let node = pki.node_for_key(es256, &engine(), None, NOW.minus(HOUR), NOW.plus(HOUR));
     let signer: Arc<dyn Signer> = node.key.clone();
     assert!(matches!(
-        NodeSigner::new(signer, node.chain.clone(), &pki.roots, NOW).unwrap_err(),
+        NodeSigner::new(
+            signer,
+            KeyCustody::Hardware,
+            node.chain.clone(),
+            &pki.roots,
+            NOW
+        )
+        .unwrap_err(),
         SignerError::WrongAlgorithm
     ));
+}
+
+#[test]
+fn a_node_signer_will_not_be_built_for_a_chain_that_claims_more_custody_than_its_key_has() {
+    let pki = hardware();
+    let node = pki.node(&engine());
+    let signer: Arc<dyn Signer> = node.key.clone();
+    let error = NodeSigner::new(
+        signer,
+        KeyCustody::Evaluation,
+        node.chain.clone(),
+        &pki.roots,
+        NOW,
+    )
+    .unwrap_err();
+    assert!(matches!(error, SignerError::CustodyClaim), "{error}");
+    assert_eq!(error.reason(), Reason::RecordUnavailable);
+
+    // A key held in hardware gains nothing from it when the chain says evaluation.
+    let pki = Pki::new(KeyCustody::Evaluation);
+    let node = pki.node(&engine());
+    assert_eq!(pki.signer(&node).custody(), KeyCustody::Evaluation);
 }
 
 #[test]

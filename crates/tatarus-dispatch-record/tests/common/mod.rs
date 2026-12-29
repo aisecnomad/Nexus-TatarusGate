@@ -256,12 +256,26 @@ impl Pki {
 
     pub fn signer(&self, node: &Node) -> NodeSigner {
         let key: Arc<dyn Signer> = node.key.clone();
-        NodeSigner::new(key, node.chain.clone(), &self.roots, NOW).unwrap()
+        NodeSigner::new(
+            key,
+            KeyCustody::Hardware,
+            node.chain.clone(),
+            &self.roots,
+            NOW,
+        )
+        .unwrap()
     }
 
     pub fn signer_at(&self, node: &Node, at: UnixMillis) -> NodeSigner {
         let key: Arc<dyn Signer> = node.key.clone();
-        NodeSigner::new(key, node.chain.clone(), &self.roots, at).unwrap()
+        NodeSigner::new(
+            key,
+            KeyCustody::Hardware,
+            node.chain.clone(),
+            &self.roots,
+            at,
+        )
+        .unwrap()
     }
 }
 
