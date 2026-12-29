@@ -116,13 +116,13 @@ fn tatarusctl_policy_rollback_resigns_v4_as_v6_and_verify_blocks_downgrade() {
     })
     .unwrap();
 
+    let v5_floor =
+        "@id(\"bad-floor\") forbid (principal, action, resource) when { resource.agentic };";
     let (env_v5, _, _) = sign_platform_bundle(SignPlatformRequest {
         trust_domain,
         version: BundleVersion(5),
         schema: &schema,
-        floor_cedar:
-            "@id(\"bad-floor\") forbid (principal, action, resource) when { resource.agentic };"
-                .to_owned(),
+        floor_cedar: v5_floor.to_owned(),
         teams: vec![TeamBundleEntry {
             namespace: finance,
             cedar: team_cedar.to_owned(),
@@ -170,6 +170,12 @@ fn tatarusctl_policy_rollback_resigns_v4_as_v6_and_verify_blocks_downgrade() {
         out_v5.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out_v5.stderr)
+    );
+    // The summary names the floor that the bundle installs (`RC-2`, `RC-8`).
+    let summary: serde_json::Value = serde_json::from_slice(&out_v5.stdout).unwrap();
+    assert_eq!(
+        summary["floor_sha256"],
+        sha256(v5_floor.as_bytes()).to_hex()
     );
 
     // 2. Attempting to apply v4 directly fails anti-rollback (`POL-140`, `MODE-154`)!

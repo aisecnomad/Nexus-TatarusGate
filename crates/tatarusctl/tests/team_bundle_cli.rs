@@ -152,5 +152,6 @@ fn one_policy_signer_cannot_move_a_teams_version_watermark() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("\"bundle_kind\":\"team\""), "{stdout}");
+    assert!(!stdout.contains("floor_sha256"), "{stdout}");
     assert!(state.exists());
 }

@@ -99,6 +99,9 @@ until the first stable release.
   test-environment diagnostics, `commissioned-read.json`, carries the result as
   `audit_export_confirmed`. The run remains a rehearsal and authorizes no
   release.
+- `tatarusctl policy verify` prints `floor_sha256` for a platform bundle, the
+  SHA-256 of the Cedar floor that the bundle holds. An operator can compare the
+  installed floor with the reviewed source without unpacking the signed payload.
 
 ### Fixed
 - The gateway now accepts complete, single-page `tools/list` responses with

@@ -9,8 +9,8 @@ use clap::Subcommand;
 use serde::Serialize;
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{Sha256Digest, UnixMillis};
-use tatarus_crypto::Signer;
 use tatarus_crypto::dsse::Envelope;
+use tatarus_crypto::{Signer, sha256};
 use tatarus_pap::bundle::{
     CosignRollbackRequest, cosign_rollback_platform_bundle, engine_floor_record_path,
     propose_rollback_platform_bundle, sign_rollback_platform_bundle,
@@ -182,6 +182,9 @@ struct PolicySummary {
     /// `rollback` only: whether `floor_exceptions` were computed against `--current` (`CCA-040`).
     #[serde(skip_serializing_if = "Option::is_none")]
     exceptions_computed: Option<bool>,
+    /// `verify` of a platform bundle only: SHA-256 of the Cedar text of its floor, as signed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    floor_sha256: Option<String>,
 }
 
 // CCA-040: without `--current` the rollback carries no floor exceptions, and an Engine on a
@@ -212,6 +215,7 @@ fn report_rollback(
             .map(|s| s.subject.as_str().to_owned())
             .collect(),
         exceptions_computed: Some(exceptions_computed),
+        floor_sha256: None,
     };
     if !exceptions_computed {
         #[expect(
@@ -456,9 +460,11 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
                 }
             }
 
-            let kind_label = match doc.kind {
-                PolicyBundleKind::Platform { .. } => "platform",
-                PolicyBundleKind::Team { .. } => "team",
+            let (kind_label, floor_sha256) = match &doc.kind {
+                PolicyBundleKind::Platform { floor_cedar, .. } => {
+                    ("platform", Some(sha256(floor_cedar.as_bytes()).to_hex()))
+                }
+                PolicyBundleKind::Team { .. } => ("team", None),
             };
             let summary = PolicySummary {
                 trust_domain: doc.trust_domain.as_str().to_owned(),
@@ -471,6 +477,7 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
                     .map(|s| s.subject.as_str().to_owned())
                     .collect(),
                 exceptions_computed: None,
+                floor_sha256,
             };
             #[expect(
                 clippy::print_stdout,

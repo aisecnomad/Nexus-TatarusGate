@@ -167,7 +167,9 @@ For a negative case the event count must be zero.
   collected backend record, including all scheduled cases.
 * **RC-2** contains `floor_sha256` of the installed Cedar source and `checks`
   for dispatch. Positive is `permitted`. Negative cases are `floor_denial` and
-  `evaluation_error`. The reviewed source must match the installed floor.
+  `evaluation_error`. The reviewed source must match the installed floor. Run
+  `tatarusctl policy verify` on the bundle that the processor mounts. It prints
+  the digest of the bundle's floor as `floor_sha256`.
 * **RC-3** contains the reviewed `root_scopes` map of audiences to allowed
   scope arrays, ordered `hops` and negative acceptance `checks` for
   `extra_audience`, `wider_scope`, `later_expiry` and `wrong_key`.
