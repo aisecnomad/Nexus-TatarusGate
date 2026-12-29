@@ -256,6 +256,9 @@ impl Fixture {
             review_due_at,
         ));
         backend.tools = vec![tool(READ_TOOL, "records:read", Effect::ReadOnly)];
+        if write_fixture() {
+            backend.tools.push(tool("annotate_record", "records:write", Effect::Additive));
+        }
         let mut agent_entry = AgentEntry::new(
             BackendName::parse(AGENT_NAME).unwrap(),
             agent(),
@@ -267,7 +270,11 @@ impl Fixture {
         .with_state_isolation(StateIsolation::SingleUser);
         agent_entry.grants = vec![Grant {
             backend: BackendName::parse(CONNECTOR_NAME).unwrap(),
-            scopes: vec![scope("records:read")],
+            scopes: if write_fixture() {
+                vec![scope("records:read"), scope("records:write")]
+            } else {
+                vec![scope("records:read")]
+            },
         }];
         let mut edge_entry = EdgeEntry::new(
             BackendName::parse("edge-main").unwrap(),
@@ -442,14 +449,17 @@ fn generate_read_fixture() -> Result<()> {
     let wal_ids: BTreeSet<_> = (0..3)
         .map(|n| spiffe("tatarus-system", &format!("wal-{n}")))
         .collect();
+    let engine_writes = if write_fixture() {
+        vec![
+            StatementKind::TaskGrant,
+            StatementKind::DispatchIntent,
+            StatementKind::DispatchOutcome,
+        ]
+    } else {
+        vec![StatementKind::DispatchIntent, StatementKind::DispatchOutcome]
+    };
     let access = WalAccess::new()
-        .allow_writer(
-            engine(),
-            [
-                StatementKind::DispatchIntent,
-                StatementKind::DispatchOutcome,
-            ],
-        )
+        .allow_writer(engine(), engine_writes)
         .allow_writer(
             token_service_id(),
             [StatementKind::MintRecord, StatementKind::ApprovalUse],
@@ -499,6 +509,22 @@ fn generate_read_fixture() -> Result<()> {
             "test_environment_evaluation_custody": write_fixture(),
         });
         store(&role, "wal.json", &canonical_bytes_of(&config)?);
+    }
+    if write_fixture() {
+        let task_dir = output.join("inputs/annotation-task-keys");
+        fs::create_dir_all(&task_dir)?;
+        for name in ["workflow", "entitlement", "sender"] {
+            let key = SigningKey::generate(SignatureAlgorithm::Es256)?;
+            write(task_dir.join(format!("{name}.key")), key.to_pkcs8()?.as_slice());
+            write(
+                output.join("inputs/configs/processor").join(format!("{name}.der")),
+                &key.public_key().to_spki_der(),
+            );
+        }
+        write(
+            output.join("write-custody.txt"),
+            b"test-environment evaluation custody; not a human approval\n",
+        );
     }
     let catalog = signed_catalog(
         client_image,
