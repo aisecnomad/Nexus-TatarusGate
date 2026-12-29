@@ -11,10 +11,11 @@ class WriteCustody(unittest.TestCase):
         self.assertFalse(label["human_approval"])
         self.assertIn("not a human approval", label["note"])
 
-    def test_human_approval_label_is_refused(self):
-        bad = dict(claim_write.ceremony_label(), human_approval=True)
-        with self.assertRaises(ValueError):
-            claim_write.require_test_custody(bad)
+    def test_incorrect_or_extended_labels_are_refused(self):
+        for changes in ({"human_approval": True}, {"human_approval": 0}, {"custody": "production"},
+                        {"note": "approved"}, {"release_authorized": True}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                claim_write.require_test_custody(dict(claim_write.ceremony_label(), **changes))
 
 
 if __name__ == "__main__":

@@ -1,81 +1,61 @@
-"""Write qualify_1a captures only from complete measured observations.
+"""Stage independently collected test measurements for offline review.
 
-A missing case, a missing signed timing, or an incomplete join leaves that
-claim without a capture. Synthetic unit-test fixtures are never written here.
+The operator must establish provenance and supply the reviewed source digest.
+Only the measured capture is staged. No pass index or acceptance is created.
+The complete bundle, including cross-claim joins, still needs qualify_1a.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
+import os
 from pathlib import Path
+import stat
 import sys
+from tempfile import NamedTemporaryFile
 
-HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[2]
-sys.path.insert(0, str(REPO / "tools" / "traceability"))
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "tools" / "traceability"))
 import qualify_1a  # noqa: E402
+import revocation_capture  # noqa: E402
 
-PROFILE = "test-environment"
-INDEX = "tatarus.release-evidence.v1"
-CAPTURE = "tatarus.capture.v1"
-
-
-def canonical(value):
-    return (json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+PROFILE = qualify_1a.profile.TEST_ENVIRONMENT
 
 
-def write_bytes(path, data):
-    path.write_bytes(data)
-    return hashlib.sha256(data).hexdigest()
-
-
-def passing_result(candidate, claim):
-    return {
-        "candidate": candidate,
-        "level": "deployed",
-        "conditions": "test-environment kind cluster; not production evidence",
-        "outcome": "pass",
-        "evidence": f"https://github.com/aisecnomad/Nexus-TatarusGate/blob/{candidate['commit']}/docs/how-to/qualify-test-environment-1a.md#{claim.lower()}",
-    }
-
-
-def stage_claim(proofs, candidate, claim, observations):
-    """Validate observations with the checker rules, then write the capture."""
-    qualify_1a.observations(claim, observations, candidate, proofs, False, PROFILE)
-    capture = {
-        "schema": CAPTURE,
-        "claim": claim,
-        "candidate": candidate,
-        "scope": "measured",
-        "profile": PROFILE,
-        "observations": observations,
-    }
-    digest = write_bytes(proofs / f"{claim}.capture", canonical(capture))
-    write_bytes(proofs / claim, canonical({
-        "schema": INDEX,
-        "claim": claim,
-        "result": passing_result(candidate, claim),
-        "capture_sha256": digest,
-    }))
-    return digest
-
-
-def stage_route(proofs, candidate, plan, capture):
-    plan_digest = write_bytes(proofs / "RC-10.plan", canonical(plan))
-    if capture.get("plan_sha256") != plan_digest:
-        raise ValueError("route capture does not pin the reviewed plan")
-    digest = write_bytes(proofs / "RC-10.capture", canonical(capture))
-    write_bytes(proofs / "RC-10", canonical({
-        "schema": INDEX,
-        "claim": "RC-10",
-        "result": passing_result(candidate, "RC-10"),
-        "capture_sha256": digest,
-    }))
+def stage_claim(proofs, candidate, claim, source, source_sha256):
+    """Check and privately publish the same bytes, without overwriting a prior run."""
+    require = qualify_1a.require
+    require(claim in qualify_1a.acceptance.RELEASE_1A, "unknown claim")
+    require(isinstance(candidate, dict), "missing candidate")
+    qualify_1a.acceptance.verify_results({"candidate": candidate, "results": {}}, set())
+    revocation_capture.private_location(proofs)
+    info = proofs.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+            "expected an owner-private evidence directory")
+    qualify_1a.cluster_record.inspect(proofs, candidate, qualify_1a.document, PROFILE)
+    require(qualify_1a.hex_value(source_sha256, 64), "missing source digest")
+    raw, digest = qualify_1a.read(source, source_sha256)
+    with NamedTemporaryFile(dir=proofs) as pending:
+        pending.write(raw)
+        pending.flush()
+        os.fsync(pending.fileno())
+        capture, _ = qualify_1a.document(Path(pending.name), digest)
+        if claim == "RC-10":
+            # The reviewed route plan pins the profile. The checker compares both
+            # arms, the schedule and budgets before we make the capture visible.
+            observations = capture
+        else:
+            qualify_1a.fields(capture, {"schema", "claim", "candidate", "scope", "profile", "observations"})
+            require(capture["schema"] == "tatarus.capture.v1" and capture["claim"] == claim
+                    and capture["candidate"] == candidate and capture["scope"] == "measured"
+                    and capture["profile"] == PROFILE, "capture is not for this test deployment")
+            observations = capture["observations"]
+        qualify_1a.observations(claim, observations, candidate, proofs, False, PROFILE)
+        os.link(pending.name, proofs / f"{claim}.capture")
     return digest
 
 
 def cases(attempts, accepted):
-    if type(attempts) is not int or attempts < 1 or type(accepted) is not int or accepted < 0:
-        raise ValueError("case counts must be positive attempts and a nonnegative accepted count")
+    if (type(attempts) is not int or attempts < 1 or type(accepted) is not int
+            or not 0 <= accepted <= attempts):
+        raise ValueError("invalid case counts")
     return {"attempts": attempts, "accepted": accepted}

@@ -33,6 +33,12 @@ def signed_output(sequence=1, **changes):
     }).encode() + b"\n"
 
 
+def timing_line(sequence, digest, tick):
+    return json.dumps({
+        "head": {"sequence": sequence, "hash": digest}, "monotonic_ns": tick,
+    }).encode() + b"\n"
+
+
 class Acknowledgements(unittest.TestCase):
     def setUp(self):
         self.run = self.enterContext(patch.object(diagnostic.subprocess, "run"))
@@ -174,6 +180,68 @@ class Window(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "clock changed"):
                 diagnostic.run_window(KUBE, read, 1)
         self.kill.assert_not_called()
+
+    def test_each_timed_read_requires_its_own_verified_head_and_exports_only_the_count(self):
+        second = TXN[:-1] + "9"
+        first = signed_output()
+        digest = json.loads(first)["hash"]
+        payload = json.loads(first)["body"]["payload"]
+        payload["selector"]["value"] = second
+        following = signed_output(2, previous_hash=digest, payload=payload)
+        line = timing_line(1, digest, 17300001)
+        logs = line + timing_line(2, json.loads(following)["hash"], 72400002)
+        outputs = [first, b"", line, following, b"private diagnostic\n" + logs]
+        with patch.object(diagnostic.subprocess, "run") as run:
+            run.side_effect = [subprocess.CompletedProcess([], 0, raw) for raw in outputs]
+            report = diagnostic.run_window(KUBE, Mock(side_effect=[TXN, second]), 2, timing=True)
+        self.assertEqual(report, {
+            "scope": "acknowledgements-only", "minutes": 2, "elapsed_ns": 2 * MINUTE,
+            "acknowledgements": 2, "sequences": [1, 2], "timing_samples": 2,
+        })
+        # A log may appear a little after the CLI returns. Never retry the kill.
+        commands = [call.args[0] for call in run.call_args_list]
+        prefix = [*KUBE, "--namespace", "commissioned-read"]
+        self.assertEqual([command[len(prefix)] for command in commands], ["exec", "logs", "logs", "exec", "logs"])
+        for command in (commands[1], commands[2], commands[4]):
+            self.assertEqual(command, [
+                *prefix, "logs", "r1a-revocation-0", "--container", "revocation",
+                f"--limit-bytes={diagnostic.LOG_LIMIT}",
+            ])
+
+    def test_missing_conflicting_or_malformed_timings_do_not_count(self):
+        digest = json.loads(signed_output())["hash"]
+        line = timing_line(1, digest, 99)
+        invalid = [
+            line + line, line[:-1], line + b"\xff\n", b"{" + b" " * diagnostic.LOG_LIMIT + b"}\n",
+            line.replace(b'"sequence": 1', b'"sequence": 1, "sequence": 1'),
+            line.replace(b'"sequence": 1', b'"sequence": 1, "unknown": 1'),
+            line.replace(b'"monotonic_ns": 99', b'"monotonic_ns": 99, "private": 1'),
+            line.replace(b', "hash": "' + digest.encode() + b'"', b""),
+            timing_line(1, "0" * 64, 99), timing_line(2, digest, 99),
+            *[timing_line(1, digest, tick) for tick in (True, 99.0, "99", 0, -1, 2**64)],
+            *[timing_line(number, digest, 99) for number in (True, 1.0, "1", 0)],
+        ]
+        with patch.object(diagnostic, "_kill", return_value=(1, digest)), \
+                patch.object(diagnostic.subprocess, "run") as logs:
+            for code, raw in [(0, raw) for raw in invalid] + [(1, line), (0, b"private error\n")]:
+                logs.return_value = subprocess.CompletedProcess([], code, raw)
+                with self.assertRaisesRegex(RuntimeError, "^revocation drill timing is missing or invalid$"):
+                    diagnostic.run_window(KUBE, lambda: TXN, 1, timing=True)
+            logs.side_effect = subprocess.TimeoutExpired([TXN], 5, output=line)
+            with self.assertRaises(RuntimeError) as caught:
+                diagnostic.run_window(KUBE, lambda: TXN, 1, timing=True)
+            self.assertIsNone(caught.exception.__context__)
+            self.assertNotIn(TXN, str(caught.exception))
+
+    def test_late_or_regressive_timing_fails_the_window(self):
+        with patch.object(diagnostic, "_kill", side_effect=[(1, "a"), (1, "a"), (2, "b")]), \
+                patch.object(diagnostic, "_read_timing") as sample:
+            sample.side_effect = lambda *_: self.advance(MINUTE) or 1
+            with self.assertRaisesRegex(RuntimeError, "overran"):
+                diagnostic.run_window(KUBE, lambda: TXN, 1, timing=True)
+            sample.side_effect = [100, 99]
+            with self.assertRaisesRegex(RuntimeError, "timing"):
+                diagnostic.run_window(KUBE, Mock(side_effect=[TXN, TXN[:-1] + "9"]), 2, timing=True)
 
 
 if __name__ == "__main__":

@@ -114,15 +114,48 @@ No production credentials or external deployment are needed.
 The client first confirms that the read-only policy refuses an unapproved
 annotation. During each of 60 UTC minutes, it then reads the seeded record
 and asks the local revocation authority to revoke that read's transaction.
-The CLI checks each signed acknowledgement. A missing or late observation,
-changed workload identity, unexpected response or failed cleanup fails the run.
+The CLI checks each signed acknowledgement. For these drills only, the
+isolated chart sets `revocationDrillTiming`. Each minute must have one
+matching local timing record with the acknowledged sequence and hash.
+The authority's monotonic clock is unsigned and local to the process.
+A missing or late observation, changed workload identity, unexpected response
+or failed cleanup fails the run.
 A fresh read at the end checks the seed and the empty note list. Pull request
 CI runs a one-minute regression on the original disposable fixture.
 
-The retained files are the diagnostic receipt, the summary, and any checker
-captures that a complete measured observation produced. Journal export keeps
-counts and evidence digests only. Record bodies and notes stay out of the
-artifact. A missing drill-timing line fails that sample. The default chart
-still leaves `revocationDrillTiming` and `testEnvironmentWrite` off.
-Approved writes also need security adapters, the annotation task and the
-approval ceremony. Incomplete claims stay open. No acceptance file is written.
+The two retained JSON files contain a diagnostic receipt and summary.
+No credential is presented to the connector probe. No backend store is copied.
+The harness measures acknowledgements only. It cannot prove backend journal
+contents, time to refusal at the gateway, or a completed approved write.
+All ten claims remain open. No acceptance file is written.
+
+## Private offline inputs
+
+Use the matching source checkout for the offline helpers. The engineering
+archive records the fixture sources. Running the checker also requires the
+repository's traceability tools.
+
+For an isolated catalog exercise, point `FIXTURE_OUTPUT` at a new empty
+directory with mode 0700 outside the checkout. Set `FIXTURE_SERVICE_IMAGE`
+and `FIXTURE_CLIENT_IMAGE_SHA256` as for the read fixture. Run
+`cargo run --locked -p tatarus-extproc-server --example commission_fixture -- generate-test-write`.
+The separate mode produces a signed evaluation catalog, registry, access
+policy, trust roots, three private task keys and their public pins. Check
+`write-custody.json` with `claim_write.require_test_custody`. Keep all output
+private and destroy it after the exercise. It cannot issue workload identities,
+start a write service, grant a task or substitute for a person's approval.
+The Helm rehearsal remains read-only.
+
+- `claim_journal.parse_store` accepts private snapshot bytes and returns only
+  counts. The checksum detects corruption. Provenance requires separate review.
+- `claim_collect` checks the structure of individual observation records.
+  The collector must independently establish which attempts were refused.
+  Missing responses and transport errors are inconclusive.
+- `claim_captures.stage_claim(proofs, candidate, claim, source, source_sha256)`
+  checks a separately collected measurement against its reviewed digest,
+  candidate and test-environment inventory. Use a private directory outside
+  the checkout with the pinned cluster files and any required day file or
+  route plan. Staging creates one new capture and returns its digest. It
+  never writes a pass index. The complete review still needs independent
+  evidence, the cross-claim checks in `qualify_1a.py` and the
+  [qualification procedure](../../../docs/how-to/qualify-test-environment-1a.md).

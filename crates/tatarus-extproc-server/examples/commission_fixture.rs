@@ -1,5 +1,8 @@
 //! Prepare signed inputs for a disposable, read-only Helm exercise.
 //!
+//! The separate `generate-test-write` command creates offline test material only.
+//! It neither commissions a workload nor signs an annotation or an approval.
+//!
 //! Static fixture values and signatures are asserted like other integration-test fixtures.
 //! Operator-supplied paths, image pins and Pod observations return descriptive errors.
 #![allow(clippy::unwrap_used)]
@@ -11,7 +14,7 @@ use common::deployment::{
     SELF_SCOPE, TEAM_POLICY, scope, tool,
 };
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use zeroize::Zeroizing;
 
 use serde_json::json;
@@ -92,17 +95,21 @@ fn domain() -> TrustDomain {
 fn issuer() -> ResourceUri {
     ResourceUri::parse("https://tokens.dev.example").unwrap()
 }
-fn write_fixture() -> bool {
-    std::env::var("FIXTURE_WRITE").ok().as_deref() == Some("1")
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixtureMode {
+    Read,
+    OfflineWrite,
 }
 
 fn signed_catalog(
     client_image: Sha256Digest,
     roots: &TrustRoots,
     reviewers: [&SigningKey; 2],
+    mode: FixtureMode,
 ) -> Vec<u8> {
     let finance = Namespace::parse("finance").unwrap();
-    let write = write_fixture();
+    let write = mode == FixtureMode::OfflineWrite;
     let scopes = if write {
         BTreeSet::from([scope("records:read"), scope("records:write")])
     } else {
@@ -237,6 +244,7 @@ impl Fixture {
         address: String,
         repository: ImageRepository,
         image_digest: Sha256Digest,
+        mode: FixtureMode,
     ) -> RegistryFile {
         let finance = Namespace::parse("finance").unwrap();
         let review_due_at = now().plus(Duration::from_secs(24 * 3600));
@@ -256,8 +264,17 @@ impl Fixture {
             review_due_at,
         ));
         backend.tools = vec![tool(READ_TOOL, "records:read", Effect::ReadOnly)];
-        if write_fixture() {
-            backend.tools.push(tool("annotate_record", "records:write", Effect::Additive));
+        if mode == FixtureMode::OfflineWrite {
+            let mut annotation = tool("annotate_record", "records:write", Effect::Additive);
+            annotation.definition = tatarus_canon::from_serde_json(
+                &tatarus_connector::tools::Tool::AnnotateRecord.definition(),
+            )
+            .unwrap();
+            annotation.pin =
+                tatarus_registry::pin::pin_tool_definition(&annotation.definition).unwrap();
+            annotation.record_argument = Some("record_id".to_owned());
+            annotation.idempotency_key_argument = Some("idempotency_key".to_owned());
+            backend.tools.push(annotation);
         }
         let mut agent_entry = AgentEntry::new(
             BackendName::parse(AGENT_NAME).unwrap(),
@@ -270,7 +287,7 @@ impl Fixture {
         .with_state_isolation(StateIsolation::SingleUser);
         agent_entry.grants = vec![Grant {
             backend: BackendName::parse(CONNECTOR_NAME).unwrap(),
-            scopes: if write_fixture() {
+            scopes: if mode == FixtureMode::OfflineWrite {
                 vec![scope("records:read"), scope("records:write")]
             } else {
                 vec![scope("records:read")]
@@ -376,22 +393,104 @@ fn label(input: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn generate_read_fixture() -> Result<()> {
+fn signed_access(fixture: &Fixture, cluster: &str, mode: FixtureMode) -> Result<Vec<u8>> {
+    let wal_ids: BTreeSet<_> = (0..3)
+        .map(|n| spiffe("tatarus-system", &format!("wal-{n}")))
+        .collect();
+    let mut engine_writes = vec![
+        StatementKind::DispatchIntent,
+        StatementKind::DispatchOutcome,
+    ];
+    if mode == FixtureMode::OfflineWrite {
+        engine_writes.push(StatementKind::TaskGrant);
+    }
+    let access = WalAccess::new()
+        .allow_writer(engine(), engine_writes)
+        .allow_writer(
+            token_service_id(),
+            [StatementKind::MintRecord, StatementKind::ApprovalUse],
+        )
+        .allow_reader(token_service_id());
+    Ok(sign_access_document(
+        1,
+        cluster,
+        &wal_ids,
+        &access,
+        &[&fixture.admin],
+    )?)
+}
+
+/// Keep the signing roots temporary and the three task keys private. Export no
+/// service configuration or Pod credentials that the commissioning path could use.
+fn generate_offline_write(
+    output: &Path,
+    repo: ImageRepository,
+    digest: Sha256Digest,
+    client_image: Sha256Digest,
+) -> Result<()> {
+    let mode = FixtureMode::OfflineWrite;
+    let scratch = tempfile::tempdir_in(output.join("private"))?;
+    fs::create_dir_all(scratch.path().join("inputs/secrets"))?;
+    let fixture = Fixture::new(scratch.path());
+    let catalog = signed_catalog(
+        client_image,
+        &fixture.roots,
+        [&fixture.reviewer_a, &fixture.reviewer_b],
+        mode,
+    );
+    SignedEntryCatalog::load_from_bytes(&catalog, &fixture.roots, 2, now())?;
+    let registry = Fixture::registry_file("offline.invalid:8443".to_owned(), repo, digest, mode);
+    let signed = fixture.signed_registry(&registry);
+    let guard = VersionGuard::open(&scratch.path().join("version-guard"))?;
+    Registry::load(&signed, &fixture.roots, &guard, now())?;
+    let access = signed_access(&fixture, "offline-test-write", mode)?;
+    tatarus_wal::SignedAccess::load(&access, &fixture.roots, now())?;
+    write(output.join("trust-roots.json"), &fixture.roots_bytes);
+    write(output.join("registry.json"), &signed);
+    write(output.join("catalog.json"), &catalog);
+    write(output.join("access.json"), &access);
+    drop(fixture);
+    scratch.close()?;
+
+    let task_keys = output.join("private/annotation-task-keys");
+    fs::DirBuilder::new().mode(0o700).create(&task_keys)?;
+    for name in ["workflow", "entitlement", "sender"] {
+        let key = SigningKey::generate(SignatureAlgorithm::Es256)?;
+        write(task_keys.join(format!("{name}.key")), &key.to_pkcs8()?);
+        write(
+            output
+                .join("annotation-task-pins")
+                .join(format!("{name}.der")),
+            &key.public_key().to_spki_der(),
+        );
+    }
+    write(
+        output.join("write-custody.json"),
+        &canonical_bytes_of(&json!({
+            "custody": "test-environment evaluation custody",
+            "human_approval": false,
+            "note": "not a human approval"
+        }))?,
+    );
+    Ok(())
+}
+
+fn fixture_inputs() -> Result<(
+    std::path::PathBuf,
+    ImageRepository,
+    Sha256Digest,
+    Sha256Digest,
+)> {
     let output =
         std::path::PathBuf::from(std::env::var_os("FIXTURE_OUTPUT").context("FIXTURE_OUTPUT")?);
     let metadata = output.symlink_metadata()?;
     ensure!(
         output.is_absolute()
             && metadata.is_dir()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
             && metadata.permissions().mode() & 0o077 == 0
             && output.read_dir()?.next().is_none(),
         "provide an empty, private output directory with an absolute path"
-    );
-    let release = std::env::var("FIXTURE_RELEASE").context("FIXTURE_RELEASE")?;
-    let namespace = std::env::var("FIXTURE_NAMESPACE").context("FIXTURE_NAMESPACE")?;
-    ensure!(
-        label(&release) && release.len() <= 53 && label(&namespace),
-        "invalid Helm release or Kubernetes namespace"
     );
     let image = std::env::var("FIXTURE_SERVICE_IMAGE").context("FIXTURE_SERVICE_IMAGE")?;
     let (repo, digest) = image
@@ -404,6 +503,17 @@ fn generate_read_fixture() -> Result<()> {
     fs::DirBuilder::new()
         .mode(0o700)
         .create(output.join("private"))?;
+    Ok((output, repo, digest, client_image))
+}
+
+fn generate_read_fixture() -> Result<()> {
+    let release = std::env::var("FIXTURE_RELEASE").context("FIXTURE_RELEASE")?;
+    let namespace = std::env::var("FIXTURE_NAMESPACE").context("FIXTURE_NAMESPACE")?;
+    ensure!(
+        label(&release) && release.len() <= 53 && label(&namespace),
+        "invalid Helm release or Kubernetes namespace"
+    );
+    let (output, repo, digest, client_image) = fixture_inputs()?;
     fs::create_dir_all(output.join("inputs/secrets"))?;
     for name in ["entry", "freshness"] {
         let seed = Zeroizing::new(tatarus_crypto::random::random_array::<32>()?);
@@ -446,26 +556,7 @@ fn generate_read_fixture() -> Result<()> {
         "readers.dsse.json",
         &canonical_bytes_of(&rev_bytes).unwrap(),
     );
-    let wal_ids: BTreeSet<_> = (0..3)
-        .map(|n| spiffe("tatarus-system", &format!("wal-{n}")))
-        .collect();
-    let engine_writes = if write_fixture() {
-        vec![
-            StatementKind::TaskGrant,
-            StatementKind::DispatchIntent,
-            StatementKind::DispatchOutcome,
-        ]
-    } else {
-        vec![StatementKind::DispatchIntent, StatementKind::DispatchOutcome]
-    };
-    let access = WalAccess::new()
-        .allow_writer(engine(), engine_writes)
-        .allow_writer(
-            token_service_id(),
-            [StatementKind::MintRecord, StatementKind::ApprovalUse],
-        )
-        .allow_reader(token_service_id());
-    let data = sign_access_document(1, cluster, &wal_ids, &access, &[&fixture.admin]).unwrap();
+    let data = signed_access(&fixture, cluster, FixtureMode::Read)?;
     // Pin the verified payload common to all WAL replicas. The envelope
     // bytes include the signatures and have a different hash.
     let access = tatarus_wal::SignedAccess::load(&data, &fixture.roots, now())?;
@@ -506,30 +597,14 @@ fn generate_read_fixture() -> Result<()> {
             "trust_roots":"/run/tatarus/config/trust-roots.json", "trust_roots_sha256":pin,
             "access":"/run/tatarus/config/access.json",
             "log_dir":"/var/lib/tatarus/private/log", "state_dir":"/var/lib/tatarus/private/guard",
-            "test_environment_evaluation_custody": write_fixture(),
         });
         store(&role, "wal.json", &canonical_bytes_of(&config)?);
-    }
-    if write_fixture() {
-        let task_dir = output.join("inputs/annotation-task-keys");
-        fs::create_dir_all(&task_dir)?;
-        for name in ["workflow", "entitlement", "sender"] {
-            let key = SigningKey::generate(SignatureAlgorithm::Es256)?;
-            write(task_dir.join(format!("{name}.key")), key.to_pkcs8()?.as_slice());
-            write(
-                output.join("inputs/configs/processor").join(format!("{name}.der")),
-                &key.public_key().to_spki_der(),
-            );
-        }
-        write(
-            output.join("write-custody.txt"),
-            b"test-environment evaluation custody; not a human approval\n",
-        );
     }
     let catalog = signed_catalog(
         client_image,
         &fixture.roots,
         [&fixture.reviewer_a, &fixture.reviewer_b],
+        FixtureMode::Read,
     );
     let service = TokenService::new(
         token_service_id(),
@@ -627,7 +702,7 @@ fn generate_read_fixture() -> Result<()> {
         .unwrap(),
     );
     let address = format!("{release}-connector.{namespace}.svc.cluster.local:8443");
-    let registry = Fixture::registry_file(address, repo, digest);
+    let registry = Fixture::registry_file(address, repo, digest, FixtureMode::Read);
     let signed = fixture.signed_registry(&registry);
     let guard = VersionGuard::open(&output.join("private/version-guard")).unwrap();
     let loaded = Registry::load(&signed, &fixture.roots, &guard, now()).unwrap();
@@ -656,8 +731,15 @@ fn issue_workload_identities() -> Result<()> {
         std::path::PathBuf::from(std::env::var_os("FIXTURE_OUTPUT").context("FIXTURE_OUTPUT")?);
     let metadata = directory.symlink_metadata()?;
     ensure!(
-        directory.is_absolute() && metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
+        directory.is_absolute()
+            && metadata.is_dir()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.permissions().mode() & 0o077 == 0,
         "use a private output directory"
+    );
+    ensure!(
+        !directory.join("write-custody.json").try_exists()?,
+        "offline test write material cannot receive workload identities"
     );
     let release = std::env::var("FIXTURE_RELEASE")?;
     ensure!(
@@ -726,13 +808,51 @@ fn issue_workload_identities() -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let mode = args.next().context("use generate or issue")?;
+    let mode = args
+        .next()
+        .context("use generate, generate-test-write or issue")?;
     ensure!(args.next().is_none(), "expected exactly one mode");
     if mode == "generate" {
         generate_read_fixture()
+    } else if mode == "generate-test-write" {
+        let (output, repo, digest, client_image) = fixture_inputs()?;
+        generate_offline_write(&output, repo, digest, client_image)
     } else if mode == "issue" {
         issue_workload_identities()
     } else {
-        anyhow::bail!("use generate for signed inputs or issue for observed Pod identities")
+        anyhow::bail!(
+            "use generate for reads, generate-test-write for offline fixtures or issue for observed Pod identities"
+        )
     }
+}
+
+#[test]
+fn offline_material_has_private_keys_and_no_deployable_inputs() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let output = directory.path();
+    let private = output.join("private");
+    fs::DirBuilder::new().mode(0o700).create(&private)?;
+    generate_offline_write(
+        output,
+        ImageRepository::parse("registry.invalid/connector")?,
+        sha256(b"test service"),
+        sha256(b"test client"),
+    )?;
+    assert!(!output.join("inputs").exists());
+    assert!(!output.join("identities").exists());
+    assert_eq!(private.read_dir()?.count(), 1);
+    let label: serde_json::Value =
+        serde_json::from_slice(&fs::read(output.join("write-custody.json"))?)?;
+    assert_eq!(label["human_approval"], false);
+    let mut pins = BTreeSet::new();
+    for name in ["workflow", "entitlement", "sender"] {
+        let path = private.join(format!("annotation-task-keys/{name}.key"));
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+        let key =
+            SigningKey::from_pkcs8(SignatureAlgorithm::Es256, &Zeroizing::new(fs::read(path)?))?;
+        let pin = fs::read(output.join(format!("annotation-task-pins/{name}.der")))?;
+        assert_eq!(key.public_key().to_spki_der(), pin);
+        assert!(pins.insert(pin));
+    }
+    Ok(())
 }

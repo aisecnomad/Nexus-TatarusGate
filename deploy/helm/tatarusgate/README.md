@@ -128,3 +128,5 @@ By default `evaluationAdapters` is `false` and `securityAdaptersConfig` is empty
 
 - **Armed security adapters:** Place your adapter configuration file (for example `security-adapters.json`) in ConfigMap `NAME-processor-config` — which `stage-inputs` copies to `/run/tatarus/config/` with mode `0400` owned by UID `10011` — and set `securityAdaptersConfig: security-adapters.json` and supply the required local sockets, sealing key and external peer access through a separately reviewed deployment overlay. Selecting the configuration file alone provides none of these resources.
 - **Isolated engineering evaluation:** Set `evaluationAdapters: true` (never combined with `securityAdaptersConfig`) when exercising the governed read pilot without OPA, OpenFGA, receipt spool, or Vault adapters.
+
+For an isolated revocation exercise, set `revocationDrillTiming: true` alongside `evaluationAdapters: true`. The revocation authority then logs the journal head and a local monotonic timestamp for each new durable kill. Timing is off by default. A commit timestamp alone cannot establish when a gateway stopped processing the transaction.

@@ -30,7 +30,8 @@ class CommissionedClaims(unittest.TestCase):
     def test_only_a_successful_transaction_is_used_and_the_identifier_stays_private(self, client, window):
         client.side_effect = [(self.refusal, 1), (self.read, 2)]
 
-        def sample(kube, read, minutes):
+        def sample(kube, read, minutes, *, timing):
+            self.assertIs(timing, True)
             self.assertEqual(read(), TXN)
             self.assertEqual(minutes, 1)
             return {"minutes": 1, "acknowledgements": 1, "sequences": [1]}
@@ -58,15 +59,13 @@ class CommissionedClaims(unittest.TestCase):
     @patch.object(claims.diagnostic, "commissioned_client")
     def test_zero_minutes_does_not_submit_an_operator_request(self, client, kill):
         client.return_value = (self.refusal, 1)
-        report = self.exercise(0)
-        self.assertEqual(report["annotation_refused"], True)
-        self.assertNotIn("revocation", report)
+        self.assertEqual(self.exercise(0), {"annotation_refused": True})
         kill.assert_not_called()
 
     @patch.object(claims.claim_revocation, "run_window")
     @patch.object(claims.diagnostic, "commissioned_client")
     def test_partial_read_cannot_supply_an_operator_selector(self, client, window):
-        window.side_effect = lambda kube, read, minutes: read()
+        window.side_effect = lambda kube, read, minutes, **kwargs: read()
         for key in self.read.keys() - {"error"}:
             with self.subTest(field=key), self.assertRaisesRegex(RuntimeError, "authenticated read"):
                 bad = self.read.copy()
@@ -82,10 +81,15 @@ class CommissionedClaims(unittest.TestCase):
                 claims.main()
         run.assert_not_called()
 
-    def test_checker_identity_is_not_replaced_after_commissioning(self):
-        source = Path(claims.__file__).read_text(encoding="utf-8")
-        self.assertNotIn("delete", source)
-        self.assertIn("commissioned checker", claims.exercise_claims.__doc__)
+    @patch.object(claims.diagnostic, "run")
+    def test_only_revocation_windows_request_authority_timing(self, run):
+        for minutes in (0, 1, 60):
+            argv = ["qualify_claims.py", "dist", "--output", "public", "--drill-minutes", str(minutes)]
+            with self.subTest(minutes=minutes), patch.object(sys, "argv", argv), patch("builtins.print"):
+                claims.main()
+                self.assertIs(run.call_args.kwargs["drill_timing"], minutes > 0)
+                config = claims.diagnostic.commission.values("service", "envoy", "roots", "wal")
+                self.assertIs(config["revocationDrillTiming"], False)
 
     def test_cluster_is_deleted_when_calico_fails_before_yield(self):
         commissioning = claims.diagnostic.commission

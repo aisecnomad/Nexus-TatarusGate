@@ -76,6 +76,23 @@ class KindDiagnostics(unittest.TestCase):
             diagnostic.main()
         return json.loads((self.out / "run-report.json").read_text())
 
+    def test_claim_mode_keeps_private_files_out_of_the_artifact(self):
+        def extra(kube, fixture, uids):
+            self.assertEqual(uids, self.uids)
+            scratch = fixture.parent / "proofs"
+            scratch.mkdir()
+            (scratch / "inventory").write_text("private")
+            return {"annotation_refused": True}
+
+        with patch.dict(os.environ), patch.object(os, "umask"):
+            diagnostic.run(self.root, self.out, extra_checks=extra, drill_timing=True)
+        self.assertEqual({p.name for p in self.out.iterdir()}, {"run-report.json", "commissioned-read.json"})
+        report = json.loads((self.out / "run-report.json").read_bytes())
+        self.assertEqual(report["claim_diagnostics"], {"annotation_refused": True})
+        self.assertFalse(report["release_authorized"])
+        self.assertEqual(report["accepted_claims"], 0)
+        self.assertNotIn("private", json.dumps(report))
+
     def test_only_sanitized_diagnostics_and_all_claims_open(self):
         report = self.run_cli()
         self.assertEqual({p.name for p in self.out.iterdir()}, {"run-report.json", "commissioned-read.json"})

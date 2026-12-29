@@ -19,6 +19,8 @@ MAX_DRIFT_NS = 1_000_000_000
 MAX_ENTRIES = 10_000  # tatarus_revocation_state::revocation::MAX_ENTRIES
 CLUSTER = "local-drill"
 REFUSED = "transaction revocation acknowledgement refused"
+TIMING_REFUSED = "revocation drill timing is missing or invalid"
+LOG_LIMIT = 64 * 1024
 
 
 def _unique(pairs):
@@ -28,7 +30,7 @@ def _unique(pairs):
     return obj
 
 
-def _sequence(raw, txn):
+def _head(raw, txn):
     # tatarusctl kill verifies the challenge, pinned key, signed response and
     # journal record before printing Record<Kill>. Require the exact operator
     # statement too, since a pre-existing kill can cover a different request.
@@ -60,10 +62,10 @@ def _sequence(raw, txn):
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("ascii")
     if hashlib.sha256(canonical).hexdigest() != record["hash"]:
         raise ValueError("invalid record digest")
-    return sequence
+    return sequence, record["hash"]
 
 
-def kill_transaction(kube, txn):
+def _kill(kube, txn):
     """Submit one transaction from a successful read, never retry an ambiguous commit."""
     if (type(txn) is not str or not TXN.fullmatch(txn)
             or not isinstance(kube, list) or len(kube) != 7
@@ -82,47 +84,71 @@ def kill_transaction(kube, txn):
             timeout=30, check=False,
         )
         if result.returncode == 0:
-            return _sequence(result.stdout, txn)
+            return _head(result.stdout, txn)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, RecursionError):
         # Never include command arguments, transaction IDs or output in diagnostics.
         pass
     raise RuntimeError(REFUSED)
 
 
-def kill_with_timing(kube, txn):
-    """Require the signed acknowledgement and the authority drill-timing line."""
-    sequence = kill_transaction(kube, txn)
-    return {"sequence": sequence, "monotonic_ns": read_timing(kube, sequence)}
+def kill_transaction(kube, txn):
+    """Return only the acknowledged sequence."""
+    sequence, _ = _kill(kube, txn)
+    return sequence
 
 
-def read_timing(kube, sequence):
-    """Read the authority's drill-timing line. Missing timing fails the sample."""
-    logs = subprocess.run(
-        [*namespaced(kube), "logs", commission.stateful_pod_name("revocation"),
-         "--container", "revocation", "--tail=40"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=False,
-    )
-    if logs.returncode != 0:
-        raise RuntimeError("revocation drill timing is missing")
-    matched = None
-    for line in logs.stdout.decode("utf-8", errors="replace").splitlines():
-        try:
-            row = json.loads(line)
-        except ValueError:
+def _timing_sample(raw, sequence, digest):
+    """Match a single authority-local CommitTiming against the authenticated head."""
+    if not isinstance(raw, bytes) or len(raw) >= LOG_LIMIT or (raw and not raw.endswith(b"\n")):
+        raise ValueError("truncated authority log")
+    previous_sequence = previous_tick = 0
+    for line in raw.decode("utf-8").splitlines():
+        # kubectl merges plain-text server diagnostics and JSON commit lines.
+        if not line.lstrip().startswith("{") and "monotonic_ns" not in line:
             continue
-        if (isinstance(row, dict) and set(row) == {"head", "monotonic_ns"}
-                and isinstance(row["head"], dict) and row["head"].get("sequence") == sequence
-                and type(row["monotonic_ns"]) is int and row["monotonic_ns"] > 0):
-            matched = row["monotonic_ns"]
-    if matched is None:
-        raise RuntimeError("revocation drill timing is missing")
-    return matched
+        row = json.loads(line, object_pairs_hook=_unique)
+        head, tick = row["head"], row["monotonic_ns"]
+        number = head["sequence"]
+        if (set(row) != {"head", "monotonic_ns"} or set(head) != {"sequence", "hash"}
+                or type(number) is not int or not previous_sequence < number <= sequence
+                or type(tick) is not int or not previous_tick < tick < 2**64
+                or not re.fullmatch("[0-9a-f]{64}", head["hash"])
+                or (number == sequence) != (head["hash"] == digest)):
+            raise ValueError("unexpected timing record")
+        previous_sequence, previous_tick = number, tick
+    return previous_tick if previous_sequence == sequence else None
 
 
-def run_window(kube, read_transaction, minutes):
+def _read_timing(kube, sequence, digest):
+    # serve --drill-timing prints *after* writing the signed acknowledgement.
+    # Retry the bounded log read only, never resubmit a revocation. Read the
+    # entire small fixture log so a duplicate cannot be hidden by tailing it.
+    try:
+        for attempt in range(4):
+            if attempt:
+                time.sleep(0.25)
+            logs = subprocess.run(
+                [*namespaced(kube), "logs", commission.stateful_pod_name("revocation"),
+                 "--container", "revocation", f"--limit-bytes={LOG_LIMIT}"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=5, check=False,
+            )
+            if logs.returncode != 0:
+                break
+            sample = _timing_sample(logs.stdout, sequence, digest)
+            if sample is not None:
+                return sample
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    raise RuntimeError(TIMING_REFUSED)
+
+
+def run_window(kube, read_transaction, minutes, *, timing=False):
     """Acknowledge one fresh governed read per UTC minute, including the final full slot."""
     if type(minutes) is not int or not 1 <= minutes <= 60:
         raise ValueError("expected 1 to 60 whole minutes")
+    if type(timing) is not bool:
+        raise ValueError("expected a boolean timing option")
     origin = time.time_ns()
     baseline = time.monotonic_ns()
     start = (origin // MINUTE_NS + 1) * MINUTE_NS
@@ -153,6 +179,7 @@ def run_window(kube, read_transaction, minutes):
 
     seen = set()
     sequences = []
+    last_authority_tick = 0
     started = wait_until(start)
     for index in range(minutes):
         slot = start + index * MINUTE_NS
@@ -166,17 +193,30 @@ def run_window(kube, read_transaction, minutes):
             raise RuntimeError("expected a fresh governed read transaction")
         seen.add(txn)
         check_slot(slot + MINUTE_NS)
-        sequence = kill_transaction(kube, txn)
+        if timing:
+            sequence, digest = _kill(kube, txn)
+            check_slot(slot + MINUTE_NS)
+            tick = _read_timing(kube, sequence, digest)
+            if tick <= last_authority_tick:
+                raise RuntimeError(TIMING_REFUSED)
+            last_authority_tick = tick
+        else:
+            sequence = kill_transaction(kube, txn)
         check_slot(slot + MINUTE_NS)
         if sequences and sequence <= sequences[-1]:
             raise RuntimeError("revocation sequence did not advance")
         sequences.append(sequence)
     duration = minutes * MINUTE_NS
     ended = wait_until(start + duration, started + duration)
-    return {
+    report = {
         "scope": "acknowledgements-only",
         "minutes": minutes,
         "elapsed_ns": ended - started,
         "acknowledgements": len(sequences),
         "sequences": sequences,
     }
+    if timing:
+        # Unsigned monotonic ticks belong to the authority's clock. They
+        # provide neither UTC commit times nor gateway dispatch measurements.
+        report["timing_samples"] = len(sequences)
+    return report

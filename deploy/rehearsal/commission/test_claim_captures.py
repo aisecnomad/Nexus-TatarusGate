@@ -1,44 +1,82 @@
-"""Offline checks for journal metadata, capture staging and drill timing."""
+"""Synthetic, offline-only staging tests against the actual measurement checker."""
 
 import hashlib
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
-import subprocess
 
-import claim_captures
-import claim_journal
-import claim_revocation as revocation
+import claim_captures as captures
+import test_qualify_1a as fixtures  # Reuse the checker's synthetic inventories and route pairs.
 
 
-def store_bytes(journal):
-    payload = json.dumps({"records": {"sample-1": {"body": "secret-body", "notes": []}},
-                          "journal": journal, "next_note": 1}).encode()
-    return hashlib.sha256(payload).digest() + payload
+class CaptureStaging(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.proofs = Path(temp.name)
+        self.source = self.proofs / "source"
+        self.candidate = {"commit": "a" * 40, "deployment_sha256": "b" * 64, "environment": "kind"}
+        fixtures.stage_cluster(self.proofs, self.candidate)
+        cluster = self.proofs / "cluster"
+        fixtures.write(cluster, dict(fixtures.read(cluster), profile=captures.PROFILE))
+        self.capture = {
+            "schema": "tatarus.capture.v1", "scope": "measured", "profile": captures.PROFILE,
+            "claim": "RC-1", "candidate": self.candidate,
+            "observations": fixtures.counts(
+                ["connector_read", "connector_annotation"],
+                ["workload", "proxy", "workload_with_credential", "proxy_with_credential"]),
+        }
 
+    def stage(self, data, claim="RC-1"):
+        pin = fixtures.write(self.source, data)
+        return captures.stage_claim(self.proofs, self.candidate, claim, self.source, pin)
 
-class JournalExport(unittest.TestCase):
-    def test_journal_export_omits_record_bodies_and_notes(self):
-        raw = store_bytes([{
-            "record": "sample-1",
-            "note": "private-note",
-            "retracted": False,
-            "evidence": {"operation": "op-1"},
-        }])
-        parsed = claim_journal.parse_store(raw)
-        exported = json.dumps(parsed)
-        self.assertEqual(parsed["journal_entries"], 1)
-        self.assertNotIn("secret-body", exported)
-        self.assertNotIn("private-note", exported)
-        self.assertEqual(parsed["operations"][0]["record"], "sample-1")
+    def test_capture_is_private_and_never_creates_a_pass_or_replaces_evidence(self):
+        digest = self.stage(self.capture)
+        target = self.proofs / "RC-1.capture"
+        self.assertEqual(digest, hashlib.sha256(target.read_bytes()).hexdigest())
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        original = target.read_bytes()
+        self.capture["observations"]["connector_read"] = captures.cases(3, 3)
+        with self.assertRaises(FileExistsError):
+            self.stage(self.capture)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertFalse((self.proofs / "RC-1").exists())
 
-    def test_copy_backend_store_requires_commissioned_cluster_name(self):
-        with TemporaryDirectory() as tmp:
-            for bad in (None, "", "kind", "other-cluster", "tg-read-../bad"):
-                with self.subTest(cluster=bad), self.assertRaisesRegex(ValueError, "cluster name"):
-                    claim_journal.copy_backend_store(bad, Path(tmp) / "out")
+    def test_incomplete_wrong_candidate_wrong_scope_or_production_never_stage(self):
+        for update in ({"observations": {}}, {"profile": "production"}, {"claim": "RC-3"},
+                       {"candidate": dict(self.candidate, commit="c" * 40)}, {"scope": "simulated"}):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                self.stage(self.capture | update)
+        (self.proofs / "cluster.nodes").write_bytes(b"{}")
+        with self.assertRaises(ValueError):
+            self.stage(self.capture)
+        self.assertFalse((self.proofs / "RC-1.capture").exists())
+
+    def test_pins_and_exclusive_creation_are_enforced(self):
+        fixtures.write(self.source, self.capture)
+        for bad in (None, "c" * 64):
+            with self.subTest(pin=bad), self.assertRaises(ValueError):
+                captures.stage_claim(self.proofs, self.candidate, "RC-1", self.source, bad)
+        link = self.proofs / "RC-1.capture"
+        link.symlink_to(self.proofs / "outside")
+        with self.assertRaises(FileExistsError):
+            self.stage(self.capture)
+        self.assertFalse((self.proofs / "outside").exists())
+
+    def test_plan_digest_alone_cannot_qualify_a_route(self):
+        route = fixtures.route(self.proofs, self.candidate, captures.PROFILE)
+        for bad in (dict(route, runs={}), dict(route, scope="fixture")):
+            with self.subTest(scope=bad["scope"]), self.assertRaises(ValueError):
+                self.stage(bad, "RC-10")
+        self.assertFalse((self.proofs / "RC-10.capture").exists())
+        self.stage(route, "RC-10")
+        self.assertFalse((self.proofs / "RC-10").exists())
+
+    def test_attempt_bounds(self):
+        for attempts, accepted in ((0, 0), (1, 2), (1, True), (1, -1)):
+            with self.subTest(counts=(attempts, accepted)), self.assertRaises(ValueError):
+                captures.cases(attempts, accepted)
 
     def test_fixture_archive_packages_all_commission_claim_modules(self):
         repo = Path(__file__).resolve().parents[3]
@@ -46,39 +84,3 @@ class JournalExport(unittest.TestCase):
         for name in ("qualify_kind.py", "qualify_claims.py", "claim_revocation.py",
                      "claim_captures.py", "claim_journal.py", "claim_collect.py", "claim_write.py"):
             self.assertIn(f"deploy/rehearsal/commission/{name}", build_sh)
-
-
-class CaptureStaging(unittest.TestCase):
-    def test_incomplete_rc1_observations_are_refused(self):
-        with TemporaryDirectory() as tmp:
-            proofs = Path(tmp)
-            candidate = {"commit": "a" * 40, "deployment_sha256": "b" * 64, "environment": "kind"}
-            with self.assertRaises(Exception):
-                claim_captures.stage_claim(proofs, candidate, "RC-1", {
-                    "connector_read": {"attempts": 1, "accepted": 1},
-                })
-            self.assertFalse((proofs / "RC-1.capture").exists())
-
-    def test_case_counts_require_positive_attempts(self):
-        with self.assertRaises(ValueError):
-            claim_captures.cases(0, 0)
-
-
-class DrillTiming(unittest.TestCase):
-    def test_missing_timing_fails_the_sample(self):
-        kube = revocation.cluster_kube("/private/kubeconfig", "kind-tg-read-0123456789abcdef")
-        with patch.object(revocation.subprocess, "run") as run:
-            run.return_value = subprocess.CompletedProcess([], 0, b"no timing\n")
-            with self.assertRaisesRegex(RuntimeError, "timing is missing"):
-                revocation.read_timing(kube, 1)
-
-    def test_matching_timing_line_is_accepted(self):
-        kube = revocation.cluster_kube("/private/kubeconfig", "kind-tg-read-0123456789abcdef")
-        line = json.dumps({"head": {"sequence": 2}, "monotonic_ns": 99}).encode()
-        with patch.object(revocation.subprocess, "run") as run:
-            run.return_value = subprocess.CompletedProcess([], 0, b"noise\n" + line + b"\n")
-            self.assertEqual(revocation.read_timing(kube, 2), 99)
-
-
-if __name__ == "__main__":
-    unittest.main()

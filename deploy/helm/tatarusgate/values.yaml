@@ -16,19 +16,8 @@ revocationCluster: pilot
 # This lets the whole connector Pod, including the backend and init containers,
 # reach the Token Service on TCP 8443 and cluster DNS on TCP/UDP 53.
 refreshWorkingCertificates: false
-# Emit local monotonic timestamps for newly durable kill commits.
-# Production and the default chart leave this off.
+# Isolated evaluation only. Log local monotonic timestamps for new durable kills.
 revocationDrillTiming: false
-# Test-environment write path (ADR 0035). Defaults stay off.
-# Enabling it requires security adapters, an annotation task and the
-# approval pilot. Evaluation adapters cannot be combined with this path.
-testEnvironmentWrite:
-  enabled: false
-  annotationTaskConfigMap: ""
-  approvalPilotSecret: ""
-  approvalOrigin: ""
-  approvalRpId: ""
-  listen: ""
 identities:
   agent: spiffe://tatarus.example/ns/agents/sa/agent
   gateway: spiffe://tatarus.example/ns/gateway/sa/envoy

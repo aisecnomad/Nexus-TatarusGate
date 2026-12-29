@@ -18,21 +18,7 @@ tatarusgate.io/replica: {{ .ordinal | quote }}
 {{- if or (hasSuffix (repeat 64 "0") .Values.images.services) (eq .Values.trustRootsSha256 (repeat 64 "0")) (eq .Values.walAccess.sha256 (repeat 64 "0")) }}{{ fail "set the actual images.services digest, independently pinned trustRootsSha256, and walAccess.sha256; use ci/render-values.yaml only for offline rendering" }}{{ end -}}
 {{- if and (ne .Values.securityAdaptersConfig "") .Values.evaluationAdapters }}{{ fail "securityAdaptersConfig cannot be combined with evaluationAdapters=true" }}{{ end -}}
 {{- if and (eq .Values.securityAdaptersConfig "") (not .Values.evaluationAdapters) }}{{ fail "set securityAdaptersConfig to arm the security adapters, or explicitly set evaluationAdapters=true for isolated evaluation" }}{{ end -}}
-{{- $write := .Values.testEnvironmentWrite | default dict -}}
-{{- if $write.enabled -}}
-{{- if .Values.evaluationAdapters }}{{ fail "testEnvironmentWrite requires security adapters and refuses evaluationAdapters=true" }}{{ end -}}
-{{- if eq .Values.securityAdaptersConfig "" }}{{ fail "testEnvironmentWrite requires securityAdaptersConfig" }}{{ end -}}
-{{- if not .Values.refreshWorkingCertificates }}{{ fail "testEnvironmentWrite requires refreshWorkingCertificates=true" }}{{ end -}}
-{{- $task := $write.annotationTaskConfigMap | default "" -}}
-{{- $pilot := $write.approvalPilotSecret | default "" -}}
-{{- if or (empty $task) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $task)) }}{{ fail "testEnvironmentWrite.annotationTaskConfigMap must be a DNS label" }}{{ end -}}
-{{- if or (empty $pilot) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $pilot)) }}{{ fail "testEnvironmentWrite.approvalPilotSecret must be a DNS label" }}{{ end -}}
-{{- if not (regexMatch "^https://[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]{1,5})?$" ($write.approvalOrigin | default "")) }}{{ fail "testEnvironmentWrite.approvalOrigin must be an https origin" }}{{ end -}}
-{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" ($write.approvalRpId | default "")) }}{{ fail "testEnvironmentWrite.approvalRpId must be a relying-party host" }}{{ end -}}
-{{- if not (regexMatch "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+:[1-9][0-9]*$" ($write.listen | default "")) }}{{ fail "testEnvironmentWrite.listen must be an explicit unicast address and nonzero port" }}{{ end -}}
-{{- if hasPrefix "0.0.0.0:" ($write.listen | default "") }}{{ fail "testEnvironmentWrite.listen refuses the wildcard address" }}{{ end -}}
-{{- if hasPrefix "127." ($write.listen | default "") }}{{ fail "testEnvironmentWrite.listen must be the processor Pod address" }}{{ end -}}
-{{- end -}}
+{{- if and .Values.revocationDrillTiming (ne .Values.evaluationAdapters true) }}{{ fail "revocationDrillTiming requires evaluationAdapters=true for an isolated exercise" }}{{ end -}}
 {{- if and (ne .Values.securityAdaptersConfig "") (not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]*$" .Values.securityAdaptersConfig)) }}{{ fail "securityAdaptersConfig must be a non-hidden regular file name without path separators" }}{{ end -}}
 {{- $processor := get .Values.identitySecrets "processor" | default (printf "%s-processor-identity" .Release.Name) -}}
 {{- $gateway := get .Values.identitySecrets "gateway" | default (printf "%s-gateway-identity" .Release.Name) -}}
@@ -159,13 +145,8 @@ capabilities: {drop: ["ALL"]}
 {{- $i := "/run/tatarus/identity" -}}
 {{- $c := "/run/tatarus/config" -}}
 {{- if eq .component "processor" -}}
-{{- $writeListen := "0.0.0.0:9443" -}}
-{{- $write := $v.testEnvironmentWrite | default dict -}}
-{{- if $write.enabled -}}
-{{- $writeListen = $write.listen -}}
-{{- end -}}
 {{- $args := list "serve"
-    "--listen" $writeListen
+    "--listen" "0.0.0.0:9443"
     "--certificate-chain" (printf "%s/tls.crt" $i)
     "--private-key" (printf "%s/tls.key" $i)
     "--envoy-client-certificate-chain" "/run/tatarus/envoy-client/tls.crt"
@@ -210,17 +191,6 @@ capabilities: {drop: ["ALL"]}
 {{- else if eq ($gc.mode | default "") "postgres" -}}
 {{- $args = concat $args (list "--grant-counter-postgres" (printf "%s/%s" $c $gc.postgresConfig)) -}}
 {{- end -}}
-{{- $write := $v.testEnvironmentWrite | default dict -}}
-{{- if $write.enabled -}}
-{{- $args = concat $args (list
-    "--annotation-task" "/run/tatarus/annotation-task"
-    "--annotation-authority" "/run/tatarus/annotation-authority"
-    "--approval-origin" $write.approvalOrigin
-    "--approval-rp-id" $write.approvalRpId
-    "--engineering-approval-pilot" "/run/tatarus/approval-pilot"
-    "--test-environment-approval-listen"
-    "--test-environment-evaluation-custody") -}}
-{{- end -}}
 {{- range $n, $id := $v.identities.wal }}{{ $args = concat $args (list "--wal-replica" (printf "%s-wal-%d:8443=%s" $p $n $id)) }}{{ end -}}
 {{ toJson $args }}
 {{- else if eq .component "connector" -}}
@@ -244,14 +214,10 @@ capabilities: {drop: ["ALL"]}
 {{- if $v.refreshWorkingCertificates -}}
 {{- $args = concat $args (list "--token-service-address" (printf "%s-tokend:8443" $p)) -}}
 {{- end -}}
-{{- $write := $v.testEnvironmentWrite | default dict -}}
-{{- if $write.enabled -}}
-{{- $args = concat $args (list "--annotation-task" "/run/tatarus/annotation-task") -}}
-{{- end -}}
 {{ toJson $args }}
 {{- else if eq .component "revocation" -}}
 {{- $args := list "serve" "--dir" "/var/lib/tatarus/private/operator" "--journal" "/var/lib/tatarus/private/journal" "--cluster" $v.revocationCluster "--key" (printf "%s/entry.key" $i) "--freshness-key" (printf "%s/freshness.key" $i) "--network-config" (printf "%s/network.json" $c) -}}
-{{- if $v.revocationDrillTiming -}}
+{{- if eq $v.revocationDrillTiming true -}}
 {{- $args = append $args "--drill-timing" -}}
 {{- end -}}
 {{ toJson $args }}
