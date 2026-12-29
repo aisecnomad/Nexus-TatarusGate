@@ -231,6 +231,18 @@ class CycloneDxValidateTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 validator.validate_bom(bom, mode="container")
 
+    def test_cargo_legacy_licenses_and_file_only_declarations(self):
+        for raw, expected in (("MIT/Apache-2.0", "MIT OR Apache-2.0"), ("Apache-2.0 / MIT", "Apache-2.0 OR MIT"),
+                              ("Unlicense/MIT", "Unlicense OR MIT"), ("ISC AND MIT", "ISC AND MIT")):
+            component = {}
+            validator.add_cargo_license(component, raw, None)
+            self.assertEqual(component["licenses"], [{"expression": expected}])
+        file_only = {}
+        validator.add_cargo_license(file_only, None, "/private/cargo/cache/COPYING")
+        self.assertEqual(file_only, {"properties": [{"name": "tatarus:cargo:license-file", "value": "COPYING"}]})
+        with self.assertRaisesRegex(ValueError, "unreviewed"):
+            validator.add_cargo_license({}, "custom/path", None)
+
     def test_file_loader_rejects_symlinks_duplicate_keys_and_nan(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

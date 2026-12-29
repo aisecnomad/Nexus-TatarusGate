@@ -188,12 +188,35 @@ deployment. Each real run can create fifteen public transparency log entries.
 1. Before the protected tag push, each maintainer independently builds the
    unsigned engineering candidate from the selected clean checkout with
    `build_candidate.py --commit "$COMMIT"`. Omit `--tag` for this packaging
-   step. Use `package_candidate.py --images` and `--verify` as in the container
-   workflow. Compare the binaries and service inventories to the approved
-   service request. Keep exactly the five `NAME.oci.tar` and five
-   `NAME.cdx.json` files in `IMAGES`. Take `REVIEW_SHA256` from the verified
-   production service request. Review all OCI layers, runtime settings and
-   dependency inventories before signing.
+   step. Set `CANDIDATE` to its `candidate` directory. First land the approved
+   service inputs on `main` as described above. `SERVICE_INPUT_COMMIT` is that
+   full commit ID and `SERVICE_REQUEST_SHA256` is the digest both maintainers
+   verified. The following commands verify the builder and both service
+   approvals, then create a private copy containing the exact approved
+   inventories. Keep `OUT` outside the checkout.
+
+   ```sh
+   set -eu
+   umask 077
+   python3 -I -B "$POLICY/tools/traceability/release_image_signing.py" prepare-package \
+     --candidate "$CANDIDATE" --trust "$TRUST" --tag "$TAG" --commit "$COMMIT" \
+     --input-commit "$SERVICE_INPUT_COMMIT" --service-request-sha256 "$SERVICE_REQUEST_SHA256" \
+     --output "$OUT/approved"
+   python3 -I -B "$POLICY/tools/traceability/package_candidate.py" \
+     --candidate "$OUT/approved/candidate" --output "$OUT/dist" --images
+   python3 -I -B "$POLICY/tools/traceability/package_candidate.py" --verify "$OUT/dist"
+   mkdir "$OUT/images"
+   IMAGES="$OUT/images"
+   cp "$OUT/dist/images/"*.oci.tar "$OUT/dist/images/"*.cdx.json "$IMAGES/"
+   ```
+
+   Take `REVIEW_SHA256` from the verified production service request. Before
+   signing, independently compare the ordered uncompressed base layer digests
+   with the authenticated Linux amd64 image pinned by `runtime.lock.json`.
+   Review all subsequent layers, runtime settings and dependency inventories.
+   Packaging compares the base layers with the pulled image. Offline verification
+   checks the signed archive digest, pinned base label and required runtime
+   libraries. It cannot establish the upstream provenance of those layers alone.
 
    ```sh
    set -eu
@@ -206,10 +229,11 @@ deployment. Each real run can create fifteen public transparency log entries.
      -f "$REVIEWER_SIGNER" "$OUT/container-request.json"
    ```
 
-2. Compare both digests independently. At the same `TATARUS_INPUT_COMMIT`
-   on `main`, put exactly `container-request.json`, `maintainer-1.sig` and
+2. Compare both digests independently. In a subsequent commit on `main`,
+   put exactly `container-request.json`, `maintainer-1.sig` and
    `maintainer-2.sig` in `container-release-requests/TAG/` with mode `100644`.
-   Leave the service request directory unchanged. Set
+   Leave the service request directory unchanged. Set `TATARUS_INPUT_COMMIT`
+   to the new commit containing both sets of approvals. Set
    `TATARUS_CONTAINER_REQUEST_SHA256` in the protected `release-1a-signing`
    environment to the agreed digest. Only after approval set the repository
    variable `TATARUS_CONTAINER_TAG` to the exact final tag. The authorization

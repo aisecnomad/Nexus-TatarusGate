@@ -65,6 +65,24 @@ PURL_RE = re.compile(r"^pkg:[a-z][a-z0-9.+-]*/[^\s\x00-\x1f]+$")
 DIGEST_IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$")
 
 
+def add_cargo_license(component: dict, expression: str | None, license_file: str | None) -> None:
+    """Normalize the reviewed legacy Cargo alternatives. File paths are not SPDX expressions."""
+    if expression:
+        if not isinstance(expression, str) or not expression.strip():
+            raise ValueError("invalid Cargo license")
+        if "/" in expression:
+            choices = tuple(part.strip() for part in expression.split("/"))
+            if choices not in (("MIT", "Apache-2.0"), ("Apache-2.0", "MIT"), ("Unlicense", "MIT")):
+                raise ValueError("unreviewed legacy Cargo license")
+            expression = " OR ".join(choices)
+        component["licenses"] = [{"expression": expression}]
+    if license_file:
+        if not isinstance(license_file, str) or not Path(license_file).name:
+            raise ValueError("invalid Cargo license file")
+        component.setdefault("properties", []).append(
+            {"name": "tatarus:cargo:license-file", "value": Path(license_file).name})
+
+
 def _reject_constant(token: str) -> None:
     raise ValueError(f"unsupported JSON constant: {token}")
 

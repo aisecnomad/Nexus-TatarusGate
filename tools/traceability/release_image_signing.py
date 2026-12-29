@@ -1,8 +1,7 @@
 """Keyless Sigstore container image signing request and verification for Release 1a.
 
-Covers both offline OCI image archives (.oci.tar + manifest + container CycloneDX
-SBOM) and digest-pinned registry references (repo@sha256:<digest>) without
-publishing images or creating GitHub releases.
+Covers exactly the OCI archive, manifest and container CycloneDX SBOM blob
+signatures emitted by the protected workflow. Nothing publishes an image.
 """
 
 from __future__ import annotations
@@ -11,7 +10,6 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import re
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
@@ -31,7 +29,6 @@ import release_rebuild as rebuild  # noqa: E402
 IMAGE_REQUEST_NAMESPACE = "container-signing-request-v1@tatarusgate"
 IMAGE_REVIEW_NAMESPACE = "container-distribution-review-v1@tatarusgate"
 CONTAINER_WORKFLOW_ENTRY = ".github/workflows/container-signing.yml"
-DIGEST_REF_RE = re.compile(r"^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$")
 MAX_ARCHIVE_BYTES = 1 << 30
 REQUEST = "container-request.json"
 INPUTS = {REQUEST: 32 << 10, **{role + ".sig": 4096 for role in signing.REVIEWERS}}
@@ -161,6 +158,34 @@ def approved_request(path: Path, digest: str, request: dict) -> bytes:
     return record
 
 
+def prepare_package(args: argparse.Namespace) -> None:
+    """Stage an unsigned engineering candidate with the exact independently approved inventories."""
+    args.output.mkdir(mode=0o700)
+    with TemporaryDirectory(dir=args.output) as directory:
+        private = Path(directory)
+        staged = private / "candidate"
+        record = package.snapshot_candidate(args.candidate, staged)
+        if record["build"]["commit"] != args.commit:
+            raise ValueError("candidate commit differs from the release")
+        services = private / "services"
+        signing.authorize_services(argparse.Namespace(
+            tag=args.tag, commit=args.commit, input_commit=args.input_commit,
+            request_sha256=args.service_request_sha256, binaries=staged / "binaries",
+            trust=args.trust, output=services,
+        ))
+        reviewed = services / "reviewed"
+        for name in candidate.BINARIES:
+            source = reviewed / "inventories" / f"{name}.cdx.json"
+            bom, digest = cyclonedx_validate.load_sbom(source)
+            cyclonedx_validate.validate_bom(
+                bom, mode="service", expected_name=name, expected_sha256=record["build"]["sha256"][name],
+            )
+            source.replace(staged / "attachments" / source.name)
+            record["unsigned_sbom_sha256"][name] = digest
+        (staged / "build.json").write_bytes(candidate.encode(record))
+        staged.rename(args.output / "candidate")
+
+
 def authorize(args: argparse.Namespace) -> None:
     """Stage only images containing independently rebuilt and production-reviewed services."""
     lock = gate.read_lock(rebuild.HERE / "release.lock")
@@ -249,71 +274,6 @@ def verify_signed_archives(
     }
 
 
-def verify_registry_image(
-    image_ref: str,
-    trust: Path,
-    *,
-    tag: str,
-    commit: str,
-    verify_sbom_attestation: bool = True,
-) -> dict:
-    """Verify a digest-pinned registry image and optional CycloneDX attestation with Cosign v3."""
-    if not DIGEST_REF_RE.fullmatch(image_ref):
-        raise ValueError("registry reference must be digest-pinned (repository@sha256:<64-hex>)")
-    lock = gate.read_lock(rebuild.HERE / "release.lock")
-    tag_oid = rebuild.validate_source(lock, tag, commit)
-    repository = lock["RELEASE_SOURCE_REPOSITORY"]
-    ref = "refs/tags/" + tag
-    identity = f"https://github.com/{repository}/{CONTAINER_WORKFLOW_ENTRY}@{ref}"
-    with TemporaryDirectory() as directory:
-        root = Path(directory).resolve()
-        cosign = _prepare_cosign(trust, root)
-        common_flags = [
-            "--trusted-root",
-            root / "trusted_root.json",
-            "--certificate-identity",
-            identity,
-            "--certificate-oidc-issuer",
-            dist.ISSUER,
-            "--certificate-github-workflow-sha",
-            commit,
-            "--certificate-github-workflow-ref",
-            ref,
-            "--certificate-github-workflow-repository",
-            repository,
-            "--certificate-github-workflow-trigger",
-            "push",
-        ]
-        rebuild.run(
-            f"Cosign image verification for {image_ref}",
-            cosign,
-            "verify",
-            *common_flags,
-            image_ref,
-            workspace=root,
-        )
-        if verify_sbom_attestation:
-            rebuild.run(
-                f"Cosign CycloneDX attestation verification for {image_ref}",
-                cosign,
-                "verify-attestation",
-                "--type",
-                "cyclonedx",
-                *common_flags,
-                image_ref,
-                workspace=root,
-            )
-    return {
-        "gate": "signed-registry-image-only",
-        "image_ref": image_ref,
-        "repository": repository,
-        "tag": tag,
-        "tag_oid": tag_oid,
-        "commit": commit,
-        "sbom_attestation_verified": verify_sbom_attestation,
-    }
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -324,6 +284,12 @@ def main(argv: list[str] | None = None) -> int:
     p_req.add_argument("--tag", required=True)
     p_req.add_argument("--commit", required=True)
     p_req.add_argument("--review-sha256", required=True)
+
+    prepare = sub.add_parser("prepare-package")
+    for field in ("candidate", "trust", "output"):
+        prepare.add_argument("--" + field, type=Path, required=True)
+    for field in ("tag", "commit", "input-commit", "service-request-sha256"):
+        prepare.add_argument("--" + field, required=True)
 
     authorize_cmd = sub.add_parser("authorize")
     for field in ("images", "binaries", "trust", "output"):
@@ -341,13 +307,6 @@ def main(argv: list[str] | None = None) -> int:
     p_arch.add_argument("--request-sha256", required=True)
     p_arch.add_argument("--proofs", type=Path)
 
-    p_reg = sub.add_parser("verify-registry")
-    p_reg.add_argument("--image-ref", required=True)
-    p_reg.add_argument("--trust", type=Path, required=True)
-    p_reg.add_argument("--tag", required=True)
-    p_reg.add_argument("--commit", required=True)
-    p_reg.add_argument("--skip-sbom-attestation", action="store_true")
-
     args = parser.parse_args(argv)
     try:
         if args.action == "request":
@@ -358,6 +317,8 @@ def main(argv: list[str] | None = None) -> int:
                                     review_sha256=args.review_sha256, trust=args.trust,
                                     manifests=root / "manifests")
             sys.stdout.buffer.write(candidate.encode(out))
+        elif args.action == "prepare-package":
+            prepare_package(args)
         elif args.action == "authorize":
             authorize(args)
         elif args.action == "verify-archive":
@@ -369,15 +330,6 @@ def main(argv: list[str] | None = None) -> int:
                 commit=args.commit,
                 approved=args.request, request_sha256=args.request_sha256,
                 proofs=args.proofs,
-            )
-            sys.stdout.buffer.write(candidate.encode(out))
-        else:
-            out = verify_registry_image(
-                args.image_ref,
-                args.trust,
-                tag=args.tag,
-                commit=args.commit,
-                verify_sbom_attestation=not args.skip_sbom_attestation,
             )
             sys.stdout.buffer.write(candidate.encode(out))
     except (OSError, ValueError, tarfile.TarError, KeyError, TypeError, RecursionError, EOFError) as error:

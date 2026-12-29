@@ -99,8 +99,8 @@ def component(package: dict, kinds: set[str], locked: dict, workspace: set[str])
         if not isinstance(license_text, str):
             raise ValueError("invalid Cargo package license")
         if license_text:
-            result["licenses"] = [{"expression": license_text}]
             result["properties"].append({"name": "tatarus:cargo:license", "value": license_text})
+    cyclonedx_validate.add_cargo_license(result, license_text, package.get("license_file"))
     return result
 
 
