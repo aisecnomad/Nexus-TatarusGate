@@ -91,6 +91,9 @@ struct IdentityArgs {
     /// The trust domain callers must be in.
     #[arg(long)]
     trust_domain: String,
+    /// Require this exact workload SPIFFE ID at startup and across reloads.
+    #[arg(long)]
+    expected_identity: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -298,15 +301,22 @@ fn rp_for(origin: &str, rp_id: Option<&str>) -> Result<RelyingParty> {
 }
 
 fn identity_for(args: &IdentityArgs, clock: &Arc<dyn Clock>) -> Result<Arc<IdentitySource>> {
-    IdentitySource::from_files(
-        IdentityPaths {
-            certificate_chain: args.certificate_chain.clone(),
-            private_key: args.private_key.clone(),
-            trust_bundle: args.trust_bundle.clone(),
-        },
-        clock.clone(),
-    )
-    .context("workload identity")
+    let paths = IdentityPaths {
+        certificate_chain: args.certificate_chain.clone(),
+        private_key: args.private_key.clone(),
+        trust_bundle: args.trust_bundle.clone(),
+    };
+    if let Some(id) = &args.expected_identity {
+        let expected = SpiffeId::parse(id).context("--expected-identity")?;
+        let source = IdentitySource::from_files_pinned(paths, clock.clone())
+            .context("pinned workload identity")?;
+        ensure!(
+            source.current().spiffe_id() == &expected,
+            "workload identity does not match --expected-identity"
+        );
+        return Ok(source);
+    }
+    IdentitySource::from_files(paths, clock.clone()).context("workload identity")
 }
 
 fn spiffe_set(ids: &[String], flag: &str) -> Result<BTreeSet<SpiffeId>> {
@@ -948,6 +958,43 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use tempfile::TempDir;
+
+    #[test]
+    fn remote_desk_accepts_the_chart_startup_contract() {
+        let args = Args::try_parse_from([
+            "tatarus-approval-verifier",
+            "serve",
+            "--listen",
+            "0.0.0.0:8443",
+            "--certificate-chain",
+            "/run/tatarus/identity/tls.crt",
+            "--private-key",
+            "/run/tatarus/identity/tls.key",
+            "--trust-bundle",
+            "/run/tatarus/identity/ca.crt",
+            "--trust-domain",
+            "tatarus.example",
+            "--expected-identity",
+            "spiffe://tatarus.example/ns/approvals/sa/verifier",
+            "--origin",
+            "https://approve.example.org",
+            "--origin-certificate-chain",
+            "/run/tatarus/origin/tls.crt",
+            "--origin-private-key",
+            "/run/tatarus/origin/tls.key",
+            "--desk-address",
+            "tickets.desk.svc:9443",
+            "--desk-spiffe-id",
+            "spiffe://tatarus.example/ns/desk/sa/tickets",
+        ])
+        .unwrap();
+        let Command::Serve(serve) = args.command else {
+            panic!("expected serve")
+        };
+        assert!(serve.identity.expected_identity.is_some());
+        assert!(serve.local.registry.is_none());
+        assert_ne!(serve.identity.private_key, serve.origin_private_key);
+    }
 
     fn ids(names: &[&str]) -> BTreeSet<SpiffeId> {
         names

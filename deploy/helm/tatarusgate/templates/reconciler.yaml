@@ -60,6 +60,14 @@ spec:
               command: ["/usr/local/bin/tatarusctl"]
               args:
                 - stage-runtime
+                # fsGroup grants access to the volume roots. Only owner-private
+                # subdirectories are used for audit state and retained scans.
+                - --mkdir
+                - 0700:/state/witness/private
+                - --mkdir
+                - 0700:/state/checkpoints/private
+                - --mkdir
+                - 0700:/state/output/private
                 - --copy-dir
                 - /source/identity:/work/identity
                 - --copy-dir
@@ -68,6 +76,9 @@ spec:
                 - /source/config:/work/config
               volumeMounts:
                 - {name: runtime-private, mountPath: /work}
+                - {name: witness-state, mountPath: /state/witness}
+                - {name: checkpoint-store, mountPath: /state/checkpoints}
+                - {name: scan-output, mountPath: /state/output}
                 - {name: identity-source, mountPath: /source/identity, readOnly: true}
                 - {name: checkpoint-key-source, mountPath: /source/checkpoint-key, readOnly: true}
                 - {name: config-source, mountPath: /source/config, readOnly: true}
@@ -80,6 +91,8 @@ spec:
                 - reconcile-wal
                 - --config
                 - /run/tatarus/config/reconciler.json
+                - --expected-identity
+                - {{ $rec.spiffeId | quote }}
                 - --output
                 - /var/lib/tatarus/output
                 - --auto-chain
@@ -91,9 +104,9 @@ spec:
               resources: {{ $root.Values.resources | toJson }}
               volumeMounts:
                 - {name: runtime-private, mountPath: /run/tatarus, readOnly: true}
-                - {name: witness-state, mountPath: /var/lib/tatarus/witness}
-                - {name: checkpoint-store, mountPath: /var/lib/tatarus/checkpoints}
-                - {name: scan-output, mountPath: /var/lib/tatarus/output}
+                - {name: witness-state, mountPath: /var/lib/tatarus/witness, subPath: private}
+                - {name: checkpoint-store, mountPath: /var/lib/tatarus/checkpoints, subPath: private}
+                - {name: scan-output, mountPath: /var/lib/tatarus/output, subPath: private}
                 - {name: receipt-stream, mountPath: /var/lib/tatarus/receipts, readOnly: true}
           volumes:
             - name: identity-source

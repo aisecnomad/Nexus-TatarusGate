@@ -260,9 +260,7 @@ impl SecurityAdapters {
         let fga_config = OpenFgaConfig {
             server: Destination {
                 address: Address::new(&file.relationship.host, file.relationship.port).map_err(
-                    |error| {
-                        SecurityAdapterError::Refused(format!("relationship address: {error}"))
-                    },
+                    |error| SecurityAdapterError::Refused(format!("relationship address: {error}")),
                 )?,
                 expected: ExpectedServer::Exact(
                     SpiffeId::parse(&file.relationship.server_spiffe_id).map_err(|error| {

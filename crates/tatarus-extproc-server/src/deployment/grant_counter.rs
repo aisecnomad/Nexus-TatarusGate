@@ -9,22 +9,24 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use tatarus_core::limits::deadline::POSTGRES;
 use tatarus_core::{Clock, OperationId, Sha256Digest, SpiffeId, UnixMillis};
 use tatarus_crypto::sha256;
 use tatarus_engine::{GrantCounter, GrantDebit};
 use tatarus_net::IdentitySource;
-use tatarus_postgres_replay::{GrantDebitItem, PostgresReplay};
-use tokio::runtime::Handle;
+use tatarus_postgres_replay::{GrantDebitError, GrantDebitItem, PostgresReplay};
+use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::Mutex;
 
 use crate::files::read_private;
 
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;
 const OPERATION_DOMAIN: &[u8] = b"tatarus.grant-debit.op.v1\0";
-/// Maximum duration we wait for a single synchronous-replication grant debit
-/// beyond the caller's `now` before the database treats the commit as expired.
+/// Additional wall-clock expiry check. The session's shorter monotonic
+/// PostgreSQL deadline still bounds the wait for a durable response.
 const DEBIT_EXPIRY_WINDOW: Duration = Duration::from_secs(5);
 
 /// Private JSON configuration for a shared PostgreSQL task-grant counter.
@@ -55,11 +57,25 @@ impl PostgresGrantCounterConfig {
         }
         Ok(config)
     }
+
+    async fn open(&self, source: &Arc<IdentitySource>) -> Result<PostgresReplay, GrantDebitError> {
+        PostgresReplay::connect_grant_counter(
+            Arc::clone(source),
+            self.identity.clone(),
+            self.address,
+            &self.database,
+            &self.writer,
+        )
+        .await
+        .map_err(|_| GrantDebitError::Unavailable)
+    }
 }
 
 /// Multi-host transactional [`GrantCounter`] backed by [`PostgresReplay`].
 pub struct PostgresGrantCounter {
-    store: Arc<PostgresReplay>,
+    slot: Mutex<Option<PostgresReplay>>,
+    config: PostgresGrantCounterConfig,
+    source: Arc<IdentitySource>,
     handle: Handle,
     clock: Arc<dyn Clock>,
 }
@@ -77,29 +93,64 @@ impl PostgresGrantCounter {
         handle: Handle,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, String> {
-        let replay = PostgresReplay::connect(
-            identity,
-            config.identity.clone(),
-            config.address,
-            &config.database,
-            &config.writer,
-        )
-        .await
-        .map_err(|_| "failed to connect to PostgreSQL grant counter primary".to_owned())?;
-        let store = replay
-            .with_grant_counter()
-            .await
-            .map_err(|_| "PostgreSQL role lacks least-privilege grant counter grants".to_owned())?;
+        if !matches!(handle.runtime_flavor(), RuntimeFlavor::MultiThread) {
+            return Err("synchronous grant accounting needs a multi-thread runtime".to_owned());
+        }
+        let store = config.open(&identity).await.map_err(|_| {
+            "could not authenticate a dedicated PostgreSQL grant counter writer".to_owned()
+        })?;
         Ok(Self {
-            store: Arc::new(store),
+            slot: Mutex::new(Some(store)),
+            config: config.clone(),
+            source: identity,
             handle,
             clock,
         })
     }
 }
 
+// One deadline covers queueing, fresh authentication and at most one transaction.
+// Taking the session out of the slot also retires it on cancellation. Only a
+// subsequent request can reconnect after an uncertain commit or identity change.
+async fn debit_once<S>(
+    slot: &Mutex<Option<S>>,
+    reconnect: impl Future<Output = Result<S, GrantDebitError>>,
+    debit: impl AsyncFnOnce(&S) -> Result<(), GrantDebitError>,
+) -> Result<(), GrantDebitError> {
+    let started = Instant::now();
+    tokio::time::timeout(POSTGRES, async {
+        let mut slot = slot.lock().await;
+        // A ready future can win a timeout poll after a scheduler stall.
+        // Late waiters must never retire another request's healthy session.
+        if started.elapsed() >= POSTGRES {
+            return Err(GrantDebitError::Unavailable);
+        }
+        let session = match slot.take() {
+            Some(session) => session,
+            None => reconnect.await?,
+        };
+        if started.elapsed() >= POSTGRES {
+            return Err(GrantDebitError::Unavailable);
+        }
+        let result = debit(&session).await;
+        if started.elapsed() >= POSTGRES {
+            return Err(GrantDebitError::Unavailable);
+        }
+        if result != Err(GrantDebitError::Unavailable) {
+            *slot = Some(session);
+        }
+        result
+    })
+    .await
+    .map_err(|_| GrantDebitError::Unavailable)?
+}
+
 fn operation_key(operation: &OperationId) -> Sha256Digest {
-    let mut input = Vec::with_capacity(OPERATION_DOMAIN.len().saturating_add(operation.as_str().len()));
+    let mut input = Vec::with_capacity(
+        OPERATION_DOMAIN
+            .len()
+            .saturating_add(operation.as_str().len()),
+    );
     input.extend_from_slice(OPERATION_DOMAIN);
     input.extend_from_slice(operation.as_str().as_bytes());
     sha256(&input)
@@ -132,15 +183,17 @@ impl GrantCounter for PostgresGrantCounter {
         };
         let op_key = operation_key(operation);
         let deadline = self.clock.now().max(now).plus(DEBIT_EXPIRY_WINDOW);
-        let store = Arc::clone(&self.store);
-        let result = if Handle::try_current().is_ok() {
-            tokio::task::block_in_place(|| {
-                self.handle
-                    .block_on(store.debit_grant(grant, op_key, &items, deadline))
-            })
+        let decision = debit_once(&self.slot, self.config.open(&self.source), async |store| {
+            store.debit_grant(grant, op_key, &items, deadline).await
+        });
+        let result = if let Ok(current) = Handle::try_current() {
+            if !matches!(current.runtime_flavor(), RuntimeFlavor::MultiThread) {
+                // block_in_place would panic and poison the shared engine lock.
+                return false;
+            }
+            tokio::task::block_in_place(|| self.handle.block_on(decision))
         } else {
-            self.handle
-                .block_on(store.debit_grant(grant, op_key, &items, deadline))
+            self.handle.block_on(decision)
         };
         result.is_ok()
     }
@@ -149,6 +202,100 @@ impl GrantCounter for PostgresGrantCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unavailable_debit_is_never_retried_and_next_request_requires_fresh_authentication() {
+        let slot = Mutex::new(Some(1_u8));
+        let mut attempts = Vec::new();
+        let uncertain = debit_once(
+            &slot,
+            async { panic!("do not reconnect to retry this operation") },
+            async |session| {
+                attempts.push(*session);
+                Err(GrantDebitError::Unavailable)
+            },
+        )
+        .await;
+        assert_eq!(uncertain, Err(GrantDebitError::Unavailable));
+        assert_eq!(attempts, [1]);
+        assert!(slot.lock().await.is_none());
+
+        let rejected = debit_once(
+            &slot,
+            async { Err(GrantDebitError::Unavailable) },
+            async |_| panic!("cannot debit without authenticated writer"),
+        )
+        .await;
+        assert_eq!(rejected, Err(GrantDebitError::Unavailable));
+        assert!(slot.lock().await.is_none());
+
+        let next = debit_once(&slot, async { Ok(2) }, async |session| {
+            attempts.push(*session);
+            Ok(())
+        })
+        .await;
+        assert_eq!(next, Ok(()));
+        assert_eq!(attempts, [1, 2]);
+        assert_eq!(*slot.lock().await, Some(2));
+    }
+
+    #[tokio::test]
+    async fn definitive_refusals_preserve_the_authenticated_session() {
+        let slot = Mutex::new(Some(1_u8));
+        for error in [GrantDebitError::Duplicate, GrantDebitError::OverLimit] {
+            let decision = debit_once(
+                &slot,
+                async { panic!("unexpected reconnect") },
+                async |_| Err(error),
+            )
+            .await;
+            assert_eq!(decision, Err(error));
+            assert_eq!(*slot.lock().await, Some(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_waiter_cannot_take_the_session() {
+        let slot = Mutex::new(Some(1_u8));
+        let holder = slot.lock().await;
+        let decision = debit_once(
+            &slot,
+            async { panic!("waiter must not open a second connection") },
+            async |_| panic!("waiter cannot debit through an occupied connection"),
+        )
+        .await;
+        assert_eq!(decision, Err(GrantDebitError::Unavailable));
+        assert_eq!(*holder, Some(1));
+    }
+
+    #[tokio::test]
+    async fn timed_out_or_cancelled_debit_retires_the_session() {
+        let slot = Mutex::new(Some(1_u8));
+        let mut attempts = Vec::new();
+        let timed_out = debit_once(
+            &slot,
+            async { panic!("unexpected reconnect") },
+            async |session| {
+                attempts.push(*session);
+                std::future::pending().await
+            },
+        )
+        .await;
+        assert_eq!(timed_out, Err(GrantDebitError::Unavailable));
+        assert_eq!(attempts, [1]);
+        assert!(slot.lock().await.is_none());
+
+        tokio::select! {
+            biased;
+            _ = debit_once(&slot, async { Ok(2) }, async |session| {
+                attempts.push(*session);
+                std::future::pending().await
+            }) => panic!("unexpected decision"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(attempts, [1, 2]);
+        assert!(slot.lock().await.is_none());
+    }
 
     #[test]
     fn operation_key_is_deterministic_and_distinct() {

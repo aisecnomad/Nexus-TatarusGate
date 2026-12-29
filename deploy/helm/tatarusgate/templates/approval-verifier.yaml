@@ -4,16 +4,10 @@
 {{- $name := printf "%s-approval-verifier" $root.Release.Name -}}
 {{- $ctx := dict "root" $root "component" "approval-verifier" -}}
 {{- $port := int ($av.port | default 8443) -}}
-{{- $deskPeer := $av.deskPeer | default "tokend" -}}
-{{- $deskPort := ternary 9443 8443 (eq $deskPeer "processor") -}}
+{{- $desk := $root.Values.externalDependencies.approvalDesk -}}
+{{- $namespace := get $desk.namespaceLabels "kubernetes.io/metadata.name" -}}
 {{- $ing := $av.ingress | default dict -}}
 {{- $hasExternalIngress := and ($ing.namespaceLabels | default dict) ($ing.podLabels | default dict) -}}
-{{- $ext := $root.Values.externalDependencies | default dict -}}
-{{- $extEgress := list -}}
-{{- range $key := list "approvalIdp" "approvalNotifier" -}}
-{{- $dep := get $ext $key | default dict -}}
-{{- if and ($dep.namespaceLabels | default dict) ($dep.podLabels | default dict) }}{{- $extEgress = append $extEgress $dep -}}{{- end -}}
-{{- end -}}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -80,11 +74,11 @@ spec:
             - --copy-dir
             - /source/identity:/work/identity
             - --copy-dir
-            - /source/config:/work/config
+            - /source/origin:/work/origin
           volumeMounts:
             - {name: runtime-private, mountPath: /work}
             - {name: identity-source, mountPath: /source/identity, readOnly: true}
-            - {name: config-source, mountPath: /source/config, readOnly: true}
+            - {name: origin-source, mountPath: /source/origin, readOnly: true}
       containers:
         - name: approval-verifier
           image: {{ $av.image | quote }}
@@ -100,10 +94,20 @@ spec:
             - /run/tatarus/identity/tls.key
             - --trust-bundle
             - /run/tatarus/identity/ca.crt
+            - --trust-domain
+            - {{ $root.Values.trustDomain | quote }}
+            - --expected-identity
+            - {{ $av.spiffeId | quote }}
+            - --origin
+            - {{ $av.origin | quote }}
+            - --origin-certificate-chain
+            - /run/tatarus/origin/tls.crt
+            - --origin-private-key
+            - /run/tatarus/origin/tls.key
             - --desk-address
-            - {{ printf "%s-%s:%d" $root.Release.Name $deskPeer $deskPort | quote }}
+            - {{ printf "%s.%s.svc:%d" $av.deskService $namespace (int $desk.port) | quote }}
             - --desk-spiffe-id
-            - {{ ternary $root.Values.identities.processor $root.Values.identities.tokenService (eq $deskPeer "processor") | quote }}
+            - {{ $av.deskSpiffeId | quote }}
           ports: [{name: tls, containerPort: {{ $port }}, protocol: TCP}]
           readinessProbe: {tcpSocket: {port: tls}, periodSeconds: 5}
           securityContext:
@@ -117,10 +121,13 @@ spec:
           secret:
             secretName: {{ $av.identitySecret | default (printf "%s-identity" $name) | quote }}
             defaultMode: 0400
-        - name: config-source
-          configMap:
-            name: {{ $av.configMap | default (printf "%s-config" $name) | quote }}
+        - name: origin-source
+          secret:
+            secretName: {{ $av.originSecret | default (printf "%s-origin" $name) | quote }}
             defaultMode: 0400
+            items:
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
         - name: runtime-private
           emptyDir: {medium: Memory, sizeLimit: 4Mi}
 ---
@@ -147,18 +154,9 @@ spec:
           podSelector: {matchLabels: {k8s-app: kube-dns}}
       ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
     - to:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: tatarusgate
-              app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
-              app.kubernetes.io/component: {{ $deskPeer }}
-      ports: [{protocol: TCP, port: {{ $deskPort }}}]
-    {{- range $dep := $extEgress }}
-    - to:
         - namespaceSelector:
-            matchLabels: {{ $dep.namespaceLabels | toJson }}
+            matchLabels: {{ $desk.namespaceLabels | toJson }}
           podSelector:
-            matchLabels: {{ $dep.podLabels | toJson }}
-      ports: [{protocol: TCP, port: {{ int $dep.port }}}]
-    {{- end }}
+            matchLabels: {{ $desk.podLabels | toJson }}
+      ports: [{protocol: TCP, port: {{ int $desk.port }}}]
 {{- end }}

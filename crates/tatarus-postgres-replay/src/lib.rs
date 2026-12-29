@@ -178,7 +178,10 @@ const WRITER: &str = "SELECT ssl AND version = 'TLSv1.3' AND client_dn IS NOT NU
     AND current_setting('synchronous_standby_names') <> ''
     AND current_setting('client_min_messages') = 'warning'
     AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls)
-    AND has_function_privilege(current_user, 'tatarus_proof.consume(text,uuid,bigint)', 'EXECUTE')
+    AND current_setting('fsync') = 'on'
+    AND current_setting('synchronous_commit') = 'remote_apply'
+    AND has_schema_privilege(current_user, 'tatarus_proof', 'USAGE')
+    AND has_function_privilege(current_user, 'tatarus_proof.consume(text,uuid,bigint)', 'EXECUTE') = $1::bool
     AND NOT has_function_privilege(current_user, 'tatarus_proof.collect(bigint)', 'EXECUTE')
     AND NOT has_schema_privilege(current_user, 'tatarus_proof', 'CREATE')
     AND NOT has_table_privilege(current_user, 'tatarus_proof.nonce', 'DELETE,TRUNCATE,TRIGGER')
@@ -188,12 +191,21 @@ const WRITER: &str = "SELECT ssl AND version = 'TLSv1.3' AND client_dn IS NOT NU
     FROM pg_catalog.pg_stat_ssl JOIN pg_catalog.pg_roles r ON r.rolname = current_user
     WHERE pid = pg_catalog.pg_backend_pid()";
 
+// Counter writers must not be able to consume proof nonces. Do not
+// prepare another role's statement even when both migrations are installed.
+#[derive(Clone, Copy)]
+enum WriterPurpose {
+    Replay,
+    GrantCounter,
+    AuthenticatorCounter,
+}
+
 /// One authenticated, reusable database session. Calls on a session serialize
 /// complete transactions; waiting for a busy session counts against the
 /// primary's deadline. Independent sessions coordinate through PostgreSQL.
 pub struct PostgresReplay {
     session: Mutex<Option<Session>>,
-    statement: Statement,
+    consume: Option<Statement>,
     federated: Option<Statement>,
     cumulative: Option<Statement>,
     grant_debit: Option<Statement>,
@@ -293,6 +305,70 @@ impl PostgresReplay {
         database: &str,
         user: &str,
     ) -> Result<Self, ReplayError> {
+        Self::connect_for(
+            source,
+            server,
+            address,
+            database,
+            user,
+            WriterPurpose::Replay,
+        )
+        .await
+    }
+
+    /// Connect as the dedicated processor writer. This role needs schema USAGE
+    /// and EXECUTE on debit_grant, never permission to consume proof nonces.
+    ///
+    /// # Errors
+    /// As for [`Self::connect`], including any missing counter privilege.
+    pub async fn connect_grant_counter(
+        source: Arc<IdentitySource>,
+        server: SpiffeId,
+        address: SocketAddr,
+        database: &str,
+        user: &str,
+    ) -> Result<Self, ReplayError> {
+        Self::connect_for(
+            source,
+            server,
+            address,
+            database,
+            user,
+            WriterPurpose::GrantCounter,
+        )
+        .await
+    }
+
+    /// Connect as the dedicated approval counter writer without nonce access.
+    ///
+    /// # Errors
+    /// As for [`Self::connect`], including any missing counter privilege.
+    pub async fn connect_authenticator_counter(
+        source: Arc<IdentitySource>,
+        server: SpiffeId,
+        address: SocketAddr,
+        database: &str,
+        user: &str,
+    ) -> Result<Self, ReplayError> {
+        Self::connect_for(
+            source,
+            server,
+            address,
+            database,
+            user,
+            WriterPurpose::AuthenticatorCounter,
+        )
+        .await
+    }
+
+    async fn connect_for(
+        source: Arc<IdentitySource>,
+        server: SpiffeId,
+        address: SocketAddr,
+        database: &str,
+        user: &str,
+        purpose: WriterPurpose,
+    ) -> Result<Self, ReplayError> {
         let open = async {
             let connected_at = source.clock().now();
             let identity = source.current();
@@ -319,21 +395,27 @@ impl PostgresReplay {
             let session = Session::open(&config, encrypted).await?;
             let allowed: bool = session
                 .client
-                .query_one(WRITER, &[])
+                .query_one(WRITER, &[&matches!(purpose, WriterPurpose::Replay)])
                 .await
                 .and_then(|row| row.try_get(0))
                 .map_err(|_| ReplayError::Unavailable)?;
             if !allowed {
                 return Err(ReplayError::Unavailable);
             }
-            let statement = session
-                .client
-                .prepare(CONSUME)
-                .await
-                .map_err(|_| ReplayError::Unavailable)?;
-            let store = Self {
+            let consume = if matches!(purpose, WriterPurpose::Replay) {
+                Some(
+                    session
+                        .client
+                        .prepare(CONSUME)
+                        .await
+                        .map_err(|_| ReplayError::Unavailable)?,
+                )
+            } else {
+                None
+            };
+            let mut store = Self {
                 session: Mutex::new(Some(session)),
-                statement,
+                consume,
                 federated: None,
                 cumulative: None,
                 grant_debit: None,
@@ -343,6 +425,20 @@ impl PostgresReplay {
                 peer,
                 connected_at,
             };
+            match purpose {
+                WriterPurpose::Replay => {}
+                WriterPurpose::GrantCounter => {
+                    store.grant_debit =
+                        Some(store.prepare_counter(GRANT_WRITER, DEBIT_GRANT).await?);
+                }
+                WriterPurpose::AuthenticatorCounter => {
+                    store.authenticator_counter = Some(
+                        store
+                            .prepare_counter(COUNTER_WRITER, ADVANCE_COUNTER)
+                            .await?,
+                    );
+                }
+            }
             store.valid_session()?;
             Ok(store)
         };
@@ -411,7 +507,7 @@ impl AsyncReplayStore for PostgresReplay {
         expires_at: UnixMillis,
     ) -> Result<(), ReplayError> {
         self.reserve(
-            &self.statement,
+            self.consume.as_ref().ok_or(ReplayError::Unavailable)?,
             &[&actor.as_str(), &nonce.as_str(), &expires_at.as_millis()],
             expires_at,
         )
@@ -445,32 +541,16 @@ impl PostgresReplay {
         Ok(self)
     }
 
-    /// Check the migration and least-privilege grant for multi-host task-grant
-    /// cumulative debits before serving traffic.
-    ///
-    /// # Errors
-    /// Refuses unavailable storage, unsupported isolation, or incorrect grants.
-    pub async fn with_grant_counter(mut self) -> Result<Self, ReplayError> {
-        let statement = self.prepare_writer(GRANT_WRITER, DEBIT_GRANT).await?;
+    async fn prepare_counter(
+        &mut self,
+        privileges: &str,
+        query: &str,
+    ) -> Result<Statement, ReplayError> {
+        let statement = self.prepare_writer(privileges, query).await?;
         if !matches!(statement.columns(), [column] if column.type_() == &Type::TEXT) {
             return Err(ReplayError::Unavailable);
         }
-        self.grant_debit = Some(statement);
-        Ok(self)
-    }
-
-    /// Check the migration and least-privilege grant for shared WebAuthn
-    /// authenticator signature counters before serving approvals.
-    ///
-    /// # Errors
-    /// Refuses unavailable storage, unsupported isolation, or incorrect grants.
-    pub async fn with_authenticator_counter(mut self) -> Result<Self, ReplayError> {
-        let statement = self.prepare_writer(COUNTER_WRITER, ADVANCE_COUNTER).await?;
-        if !matches!(statement.columns(), [column] if column.type_() == &Type::TEXT) {
-            return Err(ReplayError::Unavailable);
-        }
-        self.authenticator_counter = Some(statement);
-        Ok(self)
+        Ok(statement)
     }
 
     async fn prepare_writer(

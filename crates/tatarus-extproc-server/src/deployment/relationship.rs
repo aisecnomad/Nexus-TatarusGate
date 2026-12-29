@@ -185,6 +185,7 @@ pub(crate) struct RelationshipCheckInput<'a> {
     pub(crate) subject: &'a Subject,
     pub(crate) task_id_raw: &'a str,
     pub(crate) arguments: &'a Object,
+    pub(crate) tool_name: &'a tatarus_core::ToolName,
     pub(crate) tool_effect: Effect,
     pub(crate) trace_id: &'a TraceId,
     pub(crate) clock: &'a dyn Clock,
@@ -395,6 +396,7 @@ impl RelationshipGate {
                 tenant: self.tenant.clone(),
                 backend: input.backend.clone(),
                 subject: input.subject.clone(),
+                tool: input.tool_name.clone(),
                 record_raw: raw,
             })),
             RelationshipOutcome::Skipped { .. } => Ok(None),
@@ -417,6 +419,7 @@ pub(crate) struct VerifiedRecordAccess {
     tenant: Namespace,
     backend: BackendName,
     subject: Subject,
+    tool: tatarus_core::ToolName,
     record_raw: String,
 }
 
@@ -430,13 +433,18 @@ std::thread_local! {
 /// the same thread, clearing it unconditionally on drop.
 pub(crate) struct ScopedRecordProof {
     previous: Option<VerifiedRecordAccess>,
+    // Drop must restore the same thread-local slot that install replaced.
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl ScopedRecordProof {
     pub(crate) fn install(proof: Option<VerifiedRecordAccess>) -> Self {
         let previous =
             ACTIVE_RECORD_PROOF.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), proof));
-        Self { previous }
+        Self {
+            previous,
+            _thread_bound: std::marker::PhantomData,
+        }
     }
 }
 
@@ -481,6 +489,7 @@ impl tatarus_engine::RecordCheck for RelationshipRecordCheck {
             let matches = guard.as_ref().is_some_and(|proof| {
                 proof.tenant == tool.namespace
                     && proof.backend == tool.backend
+                    && proof.tool == tool.name
                     && proof.subject == *sub
                     && proof.record_raw == *raw
             });
@@ -537,11 +546,20 @@ mod tests {
             tenant: tool.namespace.clone(),
             backend: tool.backend.clone(),
             subject: sub.clone(),
+            tool: tool.name.clone(),
             record_raw: "inv-1".to_owned(),
         };
 
         {
             let _guard = ScopedRecordProof::install(Some(proof.clone()));
+            let mut other_tool = sample_tool();
+            other_tool.name = tatarus_core::ToolName::parse("different_tool").unwrap();
+            assert!(!check.related(
+                &sub,
+                &other_tool,
+                &Value::String("inv-1".to_owned()),
+                UnixMillis(1_000)
+            ));
             assert!(!check.related(
                 &other_sub,
                 &tool,

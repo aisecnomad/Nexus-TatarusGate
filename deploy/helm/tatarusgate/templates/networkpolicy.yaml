@@ -17,7 +17,6 @@ spec:
 {{- if $root.Values.refreshWorkingCertificates }}{{ $_ := set $edges "connector" (list "tokend") }}{{ end -}}
 {{- $callers := dict "gateway" .Values.client "tokend" .Values.tokenEntry -}}
 {{- $ext := .Values.externalDependencies | default dict -}}
-{{- $av := .Values.approvalVerifier | default dict -}}
 {{- $rec := .Values.reconciler | default dict -}}
 {{- range $component, $destinations := $edges }}
 {{- $caller := get $callers $component | default dict }}
@@ -26,7 +25,6 @@ spec:
 {{- range $source, $targets := $edges }}{{- if has $component $targets }}{{- $hasInternalIngress = true }}{{- end }}{{- end }}
 {{- $extraInternalSources := list -}}
 {{- if and $rec.enabled (eq $component "wal") }}{{- $extraInternalSources = append $extraInternalSources "reconciler" -}}{{- $hasInternalIngress = true -}}{{- end -}}
-{{- if and $av.enabled (eq $component ($av.deskPeer | default "tokend")) }}{{- $extraInternalSources = append $extraInternalSources "approval-verifier" -}}{{- $hasInternalIngress = true -}}{{- end -}}
 {{- $extEgress := list -}}
 {{- if eq $component "processor" -}}
 {{- $fga := $ext.openfga | default dict -}}

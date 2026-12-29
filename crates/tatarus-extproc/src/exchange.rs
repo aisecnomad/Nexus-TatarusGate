@@ -489,10 +489,13 @@ impl<R: ExchangeRoutes> TokenServicePort<R> {
                 .routes
                 .annotation_scope(&backend, &facts.tool, request)
                 .filter(|scope| scope.as_str() == "records:write"),
-            tatarus_core::Effect::Additive => {
-                self.routes
-                    .reversible_write_scope(&backend, &facts.tool, request)
-            }
+            tatarus_core::Effect::Additive => self
+                .routes
+                .reversible_write_scope(&backend, &facts.tool, request)
+                .filter(|scope| {
+                    scope.as_str() != "records:write"
+                        && self.routes.scope_of(&backend, &facts.tool).as_ref() == Some(scope)
+                }),
             tatarus_core::Effect::Destructive => None,
         }
         .ok_or(ExchangeFailure::NotExchangeable)?;

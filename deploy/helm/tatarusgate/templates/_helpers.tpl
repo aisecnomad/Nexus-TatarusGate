@@ -79,11 +79,17 @@ relabelled, so it is the only namespace label that names one namespace. */ -}}
 {{- if has $avId $ids }}{{ fail "approvalVerifier.spiffeId must be distinct from all other role SPIFFE IDs" }}{{ end -}}
 {{- $ids = append $ids $avId -}}
 {{- $avSecret := $av.identitySecret | default (printf "%s-approval-verifier-identity" .Release.Name) -}}
-{{- $avCm := $av.configMap | default (printf "%s-approval-verifier-config" .Release.Name) -}}
+{{- $originSecret := $av.originSecret | default (printf "%s-approval-verifier-origin" .Release.Name) -}}
+{{- if empty $av.origin }}{{ fail "approvalVerifier.origin requires the HTTPS relying-party origin" }}{{ end -}}
+{{- $desk := .Values.externalDependencies.approvalDesk | default dict -}}
+{{- $ns := get ($desk.namespaceLabels | default dict) "kubernetes.io/metadata.name" | default "" -}}
+{{- if or (empty $av.deskService) (empty $desk.podLabels) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $ns)) (eq $ns .Release.Namespace) }}{{ fail "select a remote Desk service and its pods in a separate namespace" }}{{ end -}}
+{{- $deskId := $av.deskSpiffeId | default "" -}}
+{{- if or (has $deskId $ids) (not (hasPrefix (printf "spiffe://%s/" .Values.trustDomain) $deskId)) }}{{ fail "approvalVerifier.deskSpiffeId must be a distinct SPIFFE ID inside trustDomain" }}{{ end -}}
+{{- $ids = append $ids $deskId -}}
 {{- if has $avSecret $allSecrets }}{{ fail "approvalVerifier.identitySecret must be distinct from all other Secrets" }}{{ end -}}
-{{- if has $avCm $allConfigMaps }}{{ fail "approvalVerifier.configMap must be distinct from all other ConfigMaps" }}{{ end -}}
-{{- $allSecrets = append $allSecrets $avSecret -}}
-{{- $allConfigMaps = append $allConfigMaps $avCm -}}
+{{- if or (has $originSecret $allSecrets) (eq $avSecret $originSecret) }}{{ fail "approvalVerifier.originSecret must be distinct from all other Secrets" }}{{ end -}}
+{{- $allSecrets = concat $allSecrets (list $avSecret $originSecret) -}}
 {{- $avIng := $av.ingress | default dict -}}
 {{- if ne (empty ($avIng.podLabels | default dict)) (empty ($avIng.namespaceLabels | default dict)) }}{{ fail "set both approvalVerifier.ingress.namespaceLabels and podLabels" }}{{ end -}}
 {{- if and (not .Values.evaluationAdapters) (not (empty ($avIng.namespaceLabels | default dict))) -}}

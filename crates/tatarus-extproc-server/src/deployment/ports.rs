@@ -871,6 +871,7 @@ impl RoutePorts {
                 subject: &prepared.verified.claims.sub,
                 task_id_raw: prepared.verified.claims.txn.as_str(),
                 arguments: prepared.verified_call.call().arguments(),
+                tool_name: &prepared.tool.name,
                 tool_effect: prepared.tool.effect(),
                 trace_id: &call.trace_id,
                 clock: self.shared.clock(),
@@ -1026,12 +1027,13 @@ impl RoutePorts {
             Some(opa) => opa,
             None => &mut NoOpAdvisor,
         };
-        let _record_proof = super::relationship::ScopedRecordProof::install(verified_record);
+        let record_proof = super::relationship::ScopedRecordProof::install(verified_record);
         let output = self
             .shared
             .engine()
             .evaluate_call(request, advisor, self.shared.clock())
             .map_err(|_| unavailable(request.trace_id, 1))?;
+        drop(record_proof);
         let policy_bundle_version = output.record.floor_version.0;
         if let Some(sink) = self.shared.span_sink()
             && let Ok((span_ctx, origin)) = tatarus_trace::SpanContext::accept(&[], &[])

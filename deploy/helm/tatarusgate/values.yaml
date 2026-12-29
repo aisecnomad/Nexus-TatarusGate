@@ -78,15 +78,17 @@ evaluationAdapters: false
 grantCounter:
   mode: ""
   postgresConfig: ""
-# Opt-in external WebAuthn approval verifier workload for deployed reversible writes.
+# Optional browser front end. Requires a separately deployed mTLS ticket desk.
 approvalVerifier:
   enabled: false
   image: ""
   spiffeId: ""
   identitySecret: ""
-  configMap: ""
+  origin: ""
+  originSecret: ""
   port: 8443
-  deskPeer: tokend
+  deskService: ""
+  deskSpiffeId: ""
   ingress:
     namespaceLabels: {}
     podLabels: {}
@@ -117,11 +119,7 @@ externalDependencies:
     namespaceLabels: {}
     podLabels: {}
     port: 8200
-  approvalIdp:
-    namespaceLabels: {}
-    podLabels: {}
-    port: 8443
-  approvalNotifier:
+  approvalDesk:
     namespaceLabels: {}
     podLabels: {}
     port: 8443
