@@ -12,6 +12,9 @@ use common::deployment::{
 };
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use tatarus_registry::{
+    ApproverEntry, CommitAuthorization, Credential, CredentialId, UndoEvidence,
+};
 use zeroize::Zeroizing;
 
 use serde_json::json;
@@ -94,6 +97,31 @@ fn issuer() -> ResourceUri {
 }
 fn write_fixture() -> bool {
     std::env::var("FIXTURE_WRITE").ok().as_deref() == Some("1")
+}
+
+/// Development user that owns the labelled test root. Not a person.
+const WRITE_USER: &str = "usr_7c1f3a9e5b2d4f08";
+/// Sixteen raw bytes, canonical unpadded base64url.
+const WRITE_CREDENTIAL: &str = "ZGV2ZWxvcG1lbnQtY3JlZA";
+
+fn write_approver() -> ApproverEntry {
+    let output = std::path::PathBuf::from(std::env::var_os("FIXTURE_OUTPUT").unwrap());
+    let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    write(
+        output.join("inputs/approver.key"),
+        key.to_pkcs8().unwrap().as_slice(),
+    );
+    ApproverEntry {
+        person: PersonId::parse("person:owner-1").unwrap(),
+        user: Some(tatarus_core::UserHandle::parse(WRITE_USER).unwrap()),
+        credentials: vec![Credential {
+            credential_id: CredentialId::parse(WRITE_CREDENTIAL).unwrap(),
+            public_key: key.public_key(),
+            rp_id: "approve.example.org".to_owned(),
+            enrolled_at: now(),
+        }],
+        revoked: false,
+    }
 }
 
 fn signed_catalog(
@@ -250,14 +278,77 @@ impl Fixture {
         .with_agentic(false)
         .with_trust_tier(TrustTier::new(1).unwrap())
         .with_revocation_check(RevocationCheck::OrderedWithCommit)
-        .with_image(repository, image_digest)
+        .with_image(repository.clone(), image_digest)
         .with_review(ReviewPolicy::new(
             PersonId::parse("person:owner-1").unwrap(),
             review_due_at,
         ));
         backend.tools = vec![tool(READ_TOOL, "records:read", Effect::ReadOnly)];
         if write_fixture() {
-            backend.tools.push(tool("annotate_record", "records:write", Effect::Additive));
+            // The connector serves these exact definitions. The simplified
+            // fixture tool uses argument `id`, which the annotation admission
+            // refuses.
+            backend = backend.with_commit_authorization(CommitAuthorization {
+                verifies_approval: true,
+                checks_version: true,
+                records_operation_and_approval: true,
+                conformance_report: sha256(b"records connector conformance"),
+                image_digest,
+                review_due_at,
+            });
+            let definition = tatarus_canon::from_serde_json(
+                &tatarus_connector::tools::Tool::AnnotateRecord.definition(),
+            )
+            .unwrap();
+            let pin = tatarus_registry::pin::pin_tool_definition(&definition).unwrap();
+            let mut annotation = tatarus_registry::ToolEntry::new(
+                tatarus_core::ToolName::parse("annotate_record").unwrap(),
+                definition,
+                pin,
+                scope("records:write"),
+            )
+            .with_effect(Effect::Additive)
+            .with_action_classes(vec![tatarus_core::ActionClass::InternalRecord])
+            .with_source_labels(tatarus_registry::SourceLabels::new(false, false))
+            .with_output_zone(tatarus_core::DataZone::Zone2)
+            .with_idempotent(true);
+            annotation.record_argument = Some("record_id".to_owned());
+            annotation.idempotency_key_argument = Some("idempotency_key".to_owned());
+            annotation.preview_supported = Some(true);
+            annotation.backend_enforces_preview_digest = true;
+            let undo_definition = tatarus_canon::from_serde_json(&json!({
+                "name": "retract_annotation",
+                "description": "Operator retraction of a specific note on a record.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "record_id": {"type": "string"},
+                        "note_id": {"type": "integer"}
+                    },
+                    "required": ["record_id", "note_id"],
+                    "additionalProperties": false
+                }
+            }))
+            .unwrap();
+            let undo_pin = tatarus_registry::pin::pin_tool_definition(&undo_definition).unwrap();
+            let undo = tatarus_registry::ToolEntry::new(
+                tatarus_core::ToolName::parse("retract_annotation").unwrap(),
+                undo_definition,
+                undo_pin.clone(),
+                scope("records:retract"),
+            )
+            .with_effect(Effect::Destructive)
+            .with_action_classes(vec![tatarus_core::ActionClass::InternalRecord]);
+            annotation.undo_tool = Some(undo.name.clone());
+            annotation.undo_evidence = Some(UndoEvidence {
+                conformance_report: sha256(b"fixture: records annotation and operator retraction"),
+                forward_pin: annotation.pin.clone(),
+                undo_pin,
+                image_digest,
+                review_due_at,
+            });
+            backend.tools.push(annotation);
+            backend.tools.push(undo);
         }
         let mut agent_entry = AgentEntry::new(
             BackendName::parse(AGENT_NAME).unwrap(),
@@ -293,11 +384,32 @@ impl Fixture {
         }))
         .unwrap();
 
-        RegistryFile::new(1, domain(), now())
+        let mut file = RegistryFile::new(1, domain(), now())
             .with_backend(backend)
             .with_agent(agent_entry)
             .with_edge(edge_entry)
-            .with_route(route)
+            .with_route(route);
+        if write_fixture() {
+            // Named only so the vault broker has a backend in this tenant.
+            // The records connector keeps its own token credential.
+            let billing = BackendEntry::new(
+                BackendName::parse("billing").unwrap(),
+                finance.clone(),
+                spiffe("finance", "billing"),
+                "billing.finance.svc.cluster.local:8443".to_owned(),
+                ResourceUri::parse("https://billing.internal/mcp").unwrap(),
+            )
+            .with_agentic(false)
+            .with_trust_tier(TrustTier::new(1).unwrap())
+            .with_revocation_check(RevocationCheck::OrderedWithCommit)
+            .with_image(repository, image_digest)
+            .with_review(ReviewPolicy::new(
+                PersonId::parse("person:owner-1").unwrap(),
+                review_due_at,
+            ));
+            file = file.with_backend(billing).with_approver(write_approver());
+        }
+        file
     }
 
     fn signed_registry(&self, file: &RegistryFile) -> Vec<u8> {
@@ -456,7 +568,10 @@ fn generate_read_fixture() -> Result<()> {
             StatementKind::DispatchOutcome,
         ]
     } else {
-        vec![StatementKind::DispatchIntent, StatementKind::DispatchOutcome]
+        vec![
+            StatementKind::DispatchIntent,
+            StatementKind::DispatchOutcome,
+        ]
     };
     let access = WalAccess::new()
         .allow_writer(engine(), engine_writes)
@@ -515,9 +630,14 @@ fn generate_read_fixture() -> Result<()> {
         fs::create_dir_all(&task_dir)?;
         for name in ["workflow", "entitlement", "sender"] {
             let key = SigningKey::generate(SignatureAlgorithm::Es256)?;
-            write(task_dir.join(format!("{name}.key")), key.to_pkcs8()?.as_slice());
             write(
-                output.join("inputs/configs/processor").join(format!("{name}.der")),
+                task_dir.join(format!("{name}.key")),
+                key.to_pkcs8()?.as_slice(),
+            );
+            write(
+                output
+                    .join("inputs/configs/processor")
+                    .join(format!("{name}.der")),
                 &key.public_key().to_spki_der(),
             );
         }
@@ -715,6 +835,21 @@ fn issue_workload_identities() -> Result<()> {
         write(role_dir.join("tls.crt"), svid.cert_chain_pem().as_bytes());
         write(role_dir.join("tls.key"), svid.private_key_pem().as_bytes());
         write(role_dir.join("ca.crt"), ca.bundle_pem().as_bytes());
+    }
+    if write_fixture() {
+        // Adapter listeners are not Pod-bound. They share the development CA.
+        for (role, id) in [
+            ("openfga", spiffe("fga", "openfga")),
+            ("vault", spiffe("vault", "vault")),
+            ("session", spiffe("identity", "session")),
+            ("notifier", spiffe("delivery", "notifier")),
+        ] {
+            let svid = ca.issue_workload(&id, None, Duration::from_secs(3 * 3600), now())?;
+            let role_dir = output.join(role);
+            write(role_dir.join("tls.crt"), svid.cert_chain_pem().as_bytes());
+            write(role_dir.join("tls.key"), svid.private_key_pem().as_bytes());
+            write(role_dir.join("ca.crt"), ca.bundle_pem().as_bytes());
+        }
     }
     // Staging consumes only a completed identity generation.
     write(

@@ -234,7 +234,7 @@ spec:
             - --copy-dir
             - /source/annotation-authority:/work/annotation-authority
             - --copy-dir
-            - /source/approval-pilot:/work/approval-pilot
+            - /source/approval-pilot:/pilot
             {{- end }}
             {{- if $connector }}
             - --copy-file
@@ -263,6 +263,7 @@ spec:
             {{- if and $write.enabled $processor }}
             - {name: annotation-authority-source, mountPath: /source/annotation-authority, readOnly: true}
             - {name: approval-pilot-source, mountPath: /source/approval-pilot, readOnly: true}
+            - {name: approval-pilot, mountPath: /pilot}
             {{- end }}
         {{- if $connector }}
         - name: stage-backend
@@ -290,6 +291,14 @@ spec:
           imagePullPolicy: {{ $root.Values.imagePullPolicy }}
           command: [{{ printf "/usr/local/bin/%s" $role.binary | quote }}]
           args: {{ include "tg.roleArgs" $args }}
+          {{- $write := $root.Values.testEnvironmentWrite | default dict }}
+          {{- if and $write.enabled $processor }}
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          {{- end }}
           ports:
             - {name: tls, containerPort: {{ $role.port }}, protocol: TCP}
           readinessProbe: {tcpSocket: {port: tls}, periodSeconds: 5}
@@ -297,6 +306,10 @@ spec:
           resources: {{ $root.Values.resources | toJson }}
           volumeMounts:
             - {name: inputs, mountPath: /run/tatarus, readOnly: true}
+            {{- $write := $root.Values.testEnvironmentWrite | default dict }}
+            {{- if and $write.enabled $processor }}
+            - {name: approval-pilot, mountPath: /run/tatarus/approval-pilot}
+            {{- end }}
             {{- if $connector }}
             - {name: socket, mountPath: /run/backend, readOnly: true}
             {{- else }}
@@ -391,10 +404,13 @@ spec:
             items:
               - {key: grant.json, path: grant.json}
               - {key: request.json, path: request.json}
+              - {key: preview.json, path: preview.json}
         - name: approval-pilot-source
           secret:
             secretName: {{ $write.approvalPilotSecret | quote }}
             defaultMode: 0400
+        - name: approval-pilot
+          emptyDir: {medium: Memory, sizeLimit: 8Mi}
         {{- end }}
         {{- if eq $roleName "tokend" }}
         - name: keystore-source

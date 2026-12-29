@@ -170,6 +170,10 @@ struct ServeArgs {
     /// on a Pod address while the embedded Token Service stays on loopback.
     #[arg(long, requires = "engineering_approval_pilot")]
     test_environment_approval_listen: bool,
+    /// Test-environment only. Replace the `--listen` host with `POD_IP`.
+    /// The Pod address is unknown when the chart is rendered.
+    #[arg(long, requires = "test_environment_approval_listen")]
+    test_environment_listen_pod_ip: bool,
     /// Test-environment only (ADR 0035). Accept evaluation custody for the
     /// approved write. Production still refuses that custody.
     #[arg(long, requires = "engineering_approval_pilot")]
@@ -348,7 +352,7 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn run(args: ServeArgs) -> Result<()> {
+async fn run(mut args: ServeArgs) -> Result<()> {
     // Installed before anything else: until a handler is installed, SIGHUP's
     // default action ends the process, so a reload sent while the server
     // starts would stop it instead.
@@ -439,6 +443,13 @@ async fn run(args: ServeArgs) -> Result<()> {
             "tatarus-extproc-server: test-environment evaluation custody is enabled; \
              production qualification still refuses this custody"
         );
+    }
+    if args.test_environment_listen_pod_ip {
+        let ip: std::net::IpAddr = std::env::var("POD_IP")
+            .context("POD_IP")?
+            .parse()
+            .context("POD_IP")?;
+        args.listen = std::net::SocketAddr::new(ip, args.listen.port());
     }
     let pilot_bind = args
         .engineering_approval_pilot

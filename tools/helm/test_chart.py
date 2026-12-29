@@ -700,6 +700,8 @@ class CompositeChartTests(unittest.TestCase):
         args = processor["spec"]["template"]["spec"]["containers"][0]["args"]
         self.assertIn("--engineering-approval-pilot", args)
         self.assertIn("--test-environment-evaluation-custody", args)
+        self.assertIn("--test-environment-listen-pod-ip", args)
+        self.assertIn("127.0.0.1:9444", args)
         self.assertIn("192.0.2.10:9443", args)
         self.assertNotIn("--evaluation-adapters", args)
         connector = next(doc for doc in docs if doc["kind"] == "StatefulSet"

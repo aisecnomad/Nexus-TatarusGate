@@ -175,7 +175,7 @@ capabilities: {drop: ["ALL"]}
     "--envoy" $v.identities.gateway
     "--issuer" $v.issuer
     "--token-service" $v.identities.tokenService
-    "--token-service-address" (printf "%s-tokend:8443" $p)
+    "--token-service-address" (ternary "127.0.0.1:9444" (printf "%s-tokend:8443" $p) (eq (($v.testEnvironmentWrite | default dict).enabled) true))
     "--trust-roots" (printf "%s/trust-roots.json" $c)
     "--trust-roots-sha256" $v.trustRootsSha256
     "--registry" (printf "%s/registry.json" $c)
@@ -219,6 +219,7 @@ capabilities: {drop: ["ALL"]}
     "--approval-rp-id" $write.approvalRpId
     "--engineering-approval-pilot" "/run/tatarus/approval-pilot"
     "--test-environment-approval-listen"
+    "--test-environment-listen-pod-ip"
     "--test-environment-evaluation-custody") -}}
 {{- end -}}
 {{- range $n, $id := $v.identities.wal }}{{ $args = concat $args (list "--wal-replica" (printf "%s-wal-%d:8443=%s" $p $n $id)) }}{{ end -}}
