@@ -13,8 +13,8 @@ on:
         type: boolean
         default: false
       sample_minutes:
-        type: number
-        default: 0
+        type: string
+        default: '0'
   workflow_dispatch:
 
 permissions:
@@ -368,9 +368,14 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: '0'
           SAMPLE_MINUTES: ${{ inputs.sample_minutes }}
         run: |
+          set -euo pipefail
+          if [[ ! "$SAMPLE_MINUTES" =~ ^[0-9]+$ ]] || (( 10#$SAMPLE_MINUTES > 60 )); then
+            echo "sample_minutes must be an integer between 0 and 60" >&2
+            exit 1
+          fi
           python3 -I -B deploy/rehearsal/commission/qualify_kind.py \
             "$RUNNER_TEMP/engineering-distribution" \
-            --output "$RUNNER_TEMP/qualification" --sample-minutes "$SAMPLE_MINUTES"
+            --output "$RUNNER_TEMP/qualification" --sample-minutes "$((10#$SAMPLE_MINUTES))"
       - name: Retain only public read diagnostics
         if: ${{ !cancelled() && inputs.read_diagnostics }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

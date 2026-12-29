@@ -874,6 +874,223 @@ class CompositeChartTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 render(bad, success=False)
 
+    def test_tokend_hosted_approval_desk_and_verifier_opt_in_boundaries(self) -> None:
+        digest = "ghcr.io/aisecnomad/tatarus-approval-verifier@sha256:" + "b" * 64
+        base = {
+            "evaluationAdapters": False,
+            "securityAdaptersConfig": "security-adapters.json",
+            "tokend": {
+                "approvalDesk": {
+                    "enabled": True,
+                    "port": 8444,
+                    "intakeCallers": {
+                        "namespaceLabels": {"kubernetes.io/metadata.name": "intake-ns"},
+                        "podLabels": {"app": "intake-gateway"},
+                    },
+                }
+            },
+            "approvalVerifier": {
+                "enabled": True,
+                "image": digest,
+                "spiffeId": "spiffe://tatarus.example/ns/approvals/sa/verifier",
+                "origin": "https://approve.example.org",
+                "useTokendDesk": True,
+                "ingress": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "approval-ui"},
+                    "podLabels": {"app.kubernetes.io/name": "approval-ingress"},
+                },
+            },
+            "externalDependencies": {
+                "notifier": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "notifier-ns"},
+                    "podLabels": {"app": "approval-notifier"},
+                    "port": 8443,
+                }
+            },
+        }
+        docs = render(base)
+        by_key: dict[tuple[str, str], dict] = {
+            (doc["kind"], doc["metadata"]["name"]): doc for doc in docs
+        }
+        policies = by_kind(docs, "NetworkPolicy")
+
+        # tokend Service exposes both tls (8443) and desk (8444).
+        tokend_svc = by_key[("Service", "r1a-tokend")]
+        self.assertEqual(
+            {(p["name"], p["port"], p["targetPort"]) for p in tokend_svc["spec"]["ports"]},
+            {("tls", 8443, "tls"), ("desk", 8444, "desk")},
+        )
+
+        # tokend StatefulSet stages approval code-master Secret (0400, single key) and exposes desk port.
+        tokend_pod = by_key[("StatefulSet", "r1a-tokend")]["spec"]["template"]["spec"]
+        stage_init = tokend_pod["initContainers"][0]
+        self.assertIn(
+            "/source/approval-code-master/code-master.key:/work/approval/code-master.key",
+            stage_init["args"],
+        )
+        self.assertIn(
+            {"name": "approval-code-master-source", "mountPath": "/source/approval-code-master", "readOnly": True},
+            stage_init["volumeMounts"],
+        )
+        tokend_container = tokend_pod["containers"][0]
+        self.assertEqual(
+            {(p["name"], p["containerPort"]) for p in tokend_container["ports"]},
+            {("tls", 8443), ("desk", 8444)},
+        )
+        code_master_vol = next(
+            v for v in tokend_pod["volumes"] if v["name"] == "approval-code-master-source"
+        )
+        self.assertEqual(code_master_vol["secret"]["secretName"], "r1a-tokend-approval-code-master")
+        self.assertEqual(code_master_vol["secret"]["defaultMode"], 0o400)
+        self.assertEqual(
+            code_master_vol["secret"]["items"],
+            [{"key": "code-master.key", "path": "code-master.key"}],
+        )
+
+        # approval-verifier targets tokend:8444 with tokenService SPIFFE ID.
+        av_args = by_key[("StatefulSet", "r1a-approval-verifier")]["spec"]["template"]["spec"]["containers"][0]["args"]
+        self.assertEqual(av_args[av_args.index("--desk-address") + 1], "r1a-tokend:8444")
+        self.assertEqual(
+            av_args[av_args.index("--desk-spiffe-id") + 1],
+            "spiffe://tatarus.example/ns/identity/sa/token-service",
+        )
+
+        # Strict port-level NetworkPolicy separation: verifier and external intake may ONLY hit 8444, never 8443.
+        intake_caller = ("intake-ns", {"kubernetes.io/metadata.name": "intake-ns"}, {"app": "intake-gateway"})
+        notifier = ("notifier-ns", {"kubernetes.io/metadata.name": "notifier-ns"}, {"app": "approval-notifier"})
+        self.assertTrue(permits(policies, self.pod("approval-verifier"), self.pod("tokend"), 8444))
+        self.assertFalse(permits(policies, self.pod("approval-verifier"), self.pod("tokend"), 8443))
+        self.assertTrue(permits(policies, intake_caller, self.pod("tokend"), 8444))
+        self.assertFalse(permits(policies, intake_caller, self.pod("tokend"), 8443))
+        self.assertTrue(permits(policies, self.pod("processor"), self.pod("tokend"), 8443))
+        self.assertTrue(permits(policies, self.pod("processor"), self.pod("tokend"), 8444))
+        self.assertTrue(permits(policies, self.pod("tokend"), notifier, 8443))
+        for denied_src in ("gateway", "connector", "revocation", "wal"):
+            self.assertFalse(
+                permits(policies, self.pod(denied_src), self.pod("tokend"), 8444),
+                f"{denied_src} must not reach tokend desk port 8444",
+            )
+            self.assertFalse(
+                permits(policies, self.pod(denied_src), notifier, 8443),
+                f"{denied_src} must not reach approval notifier",
+            )
+        self.assertFalse(permits(policies, self.pod("approval-verifier"), notifier, 8443))
+        self.assertFalse(permits(policies, self.pod("processor"), notifier, 8443))
+
+        for policy in policies:
+            self.assertEqual(set(policy["spec"]["policyTypes"]), {"Ingress", "Egress"})
+            self.assertNotIn("ipBlock", str(policy["spec"]))
+            for rule in policy["spec"].get("ingress", []):
+                self.assertTrue(rule.get("from"))
+                for peer in rule["from"]:
+                    self.assertTrue(peer.get("podSelector", {}).get("matchLabels"))
+
+        # Explicit allowProcessorIntake=false blocks processor egress/ingress on the desk port,
+        # while supporting external ceremonyCallers on a custom port and custom Secret name.
+        ext_ceremony_cfg = {
+            "evaluationAdapters": False,
+            "securityAdaptersConfig": "security-adapters.json",
+            "tokend": {
+                "approvalDesk": {
+                    "enabled": True,
+                    "port": 9444,
+                    "codeMasterSecret": "custom-approval-code-master",
+                    "allowProcessorIntake": False,
+                    "intakeCallers": {
+                        "namespaceLabels": {"kubernetes.io/metadata.name": "intake-ns"},
+                        "podLabels": {"app": "intake-gateway"},
+                    },
+                    "ceremonyCallers": {
+                        "namespaceLabels": {"kubernetes.io/metadata.name": "ceremony-ns"},
+                        "podLabels": {"app": "external-verifier"},
+                    },
+                }
+            },
+            "externalDependencies": base["externalDependencies"],
+        }
+        ext_docs = render(ext_ceremony_cfg)
+        ext_policies = by_kind(ext_docs, "NetworkPolicy")
+        ext_tokend = next(
+            d for d in ext_docs if d["kind"] == "StatefulSet" and d["metadata"]["name"] == "r1a-tokend"
+        )
+        ext_vol = next(
+            v for v in ext_tokend["spec"]["template"]["spec"]["volumes"]
+            if v["name"] == "approval-code-master-source"
+        )
+        self.assertEqual(ext_vol["secret"]["secretName"], "custom-approval-code-master")
+        ceremony_caller = ("ceremony-ns", {"kubernetes.io/metadata.name": "ceremony-ns"}, {"app": "external-verifier"})
+        self.assertTrue(permits(ext_policies, self.pod("processor"), self.pod("tokend"), 8443))
+        self.assertFalse(permits(ext_policies, self.pod("processor"), self.pod("tokend"), 9444))
+        self.assertTrue(permits(ext_policies, intake_caller, self.pod("tokend"), 9444))
+        self.assertFalse(permits(ext_policies, intake_caller, self.pod("tokend"), 8443))
+        self.assertTrue(permits(ext_policies, ceremony_caller, self.pod("tokend"), 9444))
+        self.assertFalse(permits(ext_policies, ceremony_caller, self.pod("tokend"), 8443))
+
+        # Adversarial misconfigurations must fail closed.
+        missing_notifier = copy.deepcopy(base)
+        missing_notifier["externalDependencies"]["notifier"] = {
+            "namespaceLabels": {},
+            "podLabels": {},
+            "port": 8443,
+        }
+        missing_intake = copy.deepcopy(base)
+        missing_intake["tokend"]["approvalDesk"]["allowProcessorIntake"] = False
+        missing_intake["tokend"]["approvalDesk"]["intakeCallers"] = {
+            "namespaceLabels": {},
+            "podLabels": {},
+        }
+        bad_desk = [
+            deep_merge(base, {"tokend": {"approvalDesk": {"port": 8443}}}),
+            deep_merge(base, {"tokend": {"approvalDesk": {"codeMasterSecret": "r1a-tokend-keystore"}}}),
+            missing_notifier,
+            missing_intake,
+            {
+                "evaluationAdapters": False,
+                "securityAdaptersConfig": "security-adapters.json",
+                "tokend": {"approvalDesk": {"enabled": True}},
+                "externalDependencies": base["externalDependencies"],
+            },
+            deep_merge(ext_ceremony_cfg, {
+                "tokend": {
+                    "approvalDesk": {
+                        "ceremonyCallers": {
+                            "namespaceLabels": {"kubernetes.io/metadata.name": "intake-ns"},
+                            "podLabels": {"app": "external-verifier"},
+                        }
+                    }
+                }
+            }),
+            deep_merge(ext_ceremony_cfg, {
+                "tokend": {
+                    "approvalDesk": {
+                        "intakeCallers": {
+                            "namespaceLabels": {"kubernetes.io/metadata.name": "tatarus-system"},
+                            "podLabels": {"app": "intake-gateway"},
+                        }
+                    }
+                }
+            }),
+            deep_merge(base, {"tokend": {"approvalDesk": {"enabled": False}}}),
+            deep_merge(base, {"approvalVerifier": {"deskService": "remote-desk"}}),
+            deep_merge(base, {
+                "approvalVerifier": {
+                    "deskSpiffeId": "spiffe://tatarus.example/ns/desk/sa/tickets"
+                }
+            }),
+            deep_merge(base, {
+                "externalDependencies": {
+                    "approvalDesk": {
+                        "namespaceLabels": {"kubernetes.io/metadata.name": "desk"},
+                        "podLabels": {"app": "tickets"},
+                        "port": 9443,
+                    }
+                }
+            }),
+        ]
+        for bad in bad_desk:
+            with self.subTest(bad=bad):
+                render(bad, success=False)
+
 
 def main(argv: list[str] | None = None) -> int:
     global HELM

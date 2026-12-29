@@ -27,6 +27,7 @@
 extern crate self as tatarus_tokend;
 
 pub mod admission;
+pub(crate) mod approval_desk;
 pub mod bindings;
 pub mod config;
 pub mod feed;

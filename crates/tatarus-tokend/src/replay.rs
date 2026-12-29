@@ -56,6 +56,15 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn shares_writer_with(
+        &self,
+        address: SocketAddr,
+        database: &str,
+        writer: &str,
+    ) -> bool {
+        self.address == address && self.database == database && self.writer == writer
+    }
+
     async fn connect(
         &self,
         source: &Arc<IdentitySource>,

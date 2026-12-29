@@ -7,8 +7,8 @@ on:
     inputs:
       sample_minutes:
         description: Additional minutes of read observations (0–60). No release claims are awarded.
-        type: number
-        default: 0
+        type: string
+        default: '0'
 
 permissions:
   contents: read

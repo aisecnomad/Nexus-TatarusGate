@@ -189,6 +189,7 @@ The members that carry a security decision:
 | `revocation.entry_key`, `freshness_key` | Two different keys. The replica refuses a heartbeat that the entry key signed. |
 | `replay` | `"none"` (the default) refuses every gateway-forwarded exchange that carries an agent's proof, so high-assurance routes are not served. `"single_replica_memory"` serves them with a nonce store in memory, which forgets every nonce at restart. Configure the [PostgreSQL writer](token-proof-replay.md) for durable replay protection of proofs and [signed federated roots](configure-federated-roots.md#retain-replay-decisions-across-restarts) ([TD7](../kernel/known-limits.md#tatarus-tokend)). |
 | `intent_feed` | Required for gateway operation exchanges. Configure the Receipt WAL replica and authorised intent writers. The service waits within the request deadline for the exact operation and record digest. An absent or mismatched intent grants no authority. |
+| `approval_desk` | Optional. Hosts the mTLS Approval Desk (`DeskApi`) on a dedicated listener distinct from `bind` and transfers approved tickets strictly in-process into `TokenEndpoint::hold_approval_ticket` ([Hosted Approval Desk](#hosted-approval-desk-opt-in)). Requires explicit `replay` and `intent_feed`. |
 | `request_timeout_ms` | The process's own deadline for a whole request, 250 by default, 2000 at most: reading the body, waiting for the service, minting and writing the mint record. The caller's deadline cannot lengthen it. A request that waited for the service past it is shed as `overloaded` and mints nothing, and a token whose record is not acknowledged by it is withheld. `receipt_wal.deadline_ms`, how long the process waits on the log, must be between 1 and this value. |
 
 How fast a caller may ask for mints is set by `admission`, which may be left
@@ -252,6 +253,79 @@ supply these facts.
 Approval use and mint must each reach WAL quorum before the endpoint returns a credential.
 The [connector guide](../../crates/tatarus-connector/README.md) covers decision version pins,
 durable storage and recovery after an unknown result.
+
+## Hosted Approval Desk (opt-in)
+
+To serve the WebAuthn approval ceremony directly from `tatarus-tokend` without
+serializing approved tickets over the network (`APR-007`, `APR-009`, `APR-011`,
+`APR-012`, `APR-015`), add an `approval_desk` object to `tokend.json`:
+
+```json
+"approval_desk": {
+  "bind": "0.0.0.0:8444",
+  "origin": "https://approve.tatarus.example",
+  "registry": "/run/tatarus/config/registry.json",
+  "code_master_secret": "/run/tatarus/approval/code-master.key",
+  "intake_callers": [
+    "spiffe://prod.tatarus.internal/ns/tatarus-system/sa/processor"
+  ],
+  "ceremony_callers": [
+    "spiffe://prod.tatarus.internal/ns/tatarus-system/sa/approval-verifier"
+  ],
+  "notifier": {
+    "host": "approval-notifier.notifier.svc",
+    "port": 8443,
+    "identity": "spiffe://prod.tatarus.internal/ns/notifier/sa/approval-notifier",
+    "path": "/v1/approval-notices",
+    "timeout_ms": 5000
+  },
+  "authenticator_counter": {
+    "postgres": {
+      "address": "10.0.0.50:5432",
+      "identity": "spiffe://prod.tatarus.internal/ns/postgres/sa/primary",
+      "database": "tatarus_proof",
+      "writer": "authenticator_counter_writer"
+    }
+  }
+}
+```
+
+Startup and `check-config` enforce the following invariants fail-closed:
+
+- `approval_desk.bind` must differ from the token listener `bind` (for example
+  port `8444` vs `8443`) so NetworkPolicies isolate `approval-verifier` and
+  external intake callers from `/v1/token/exchange`.
+- `replay` must be configured explicitly (`"single_replica_memory"` or
+  `postgres`) and `intent_feed` must be configured with at least one
+  `DispatchIntent` writer in the pinned trust domain.
+- `intake_callers` and `ceremony_callers` must each be non-empty, mutually
+  disjoint, inside the pinned trust domain, and distinct from both
+  `notifier.identity` and the Token Service's own SPIFFE ID.
+- `code_master_secret` must be owner-only (`0600` or `0400`) containing 32 raw
+  bytes or 64 hex characters; `registry` must verify under the pinned
+  `trust_roots`, obey monotonic version checks in `state_dir`, and contain at
+  least one active approver.
+- Whenever `replay.postgres` is configured, `authenticator_counter` must also
+  use `postgres` (never `"single_replica_memory"`), with a dedicated writer role
+  distinct from `replay.postgres.writer` granted `EXECUTE` solely on
+  `tatarus_proof.advance_authenticator_counter`
+  ([authenticator_counter.sql](../../crates/tatarus-exchange-proof/sql/authenticator_counter.sql)).
+- When all required rules on a ticket are approved, the desk hands the opaque
+  `Ticket` directly in-process into `TokenEndpoint::hold_approval_ticket` for
+  single-use redemption at `/v1/token/exchange`. Approved tickets are never
+  serialized over the wire.
+- **Receipt WAL hardware-custody boundary:** `tatarus-tokend` still loads
+  `receipt_wal.node_key` from a file (`KeyCustody::Evaluation`), and high-impact
+  WAL records (`ApprovalUse` and approval-bound `Mint`) continue to refuse
+  evaluation custody with `evaluation_key_custody` until hardware-custody WAL
+  node signing is provisioned ([TD4](../kernel/known-limits.md#tatarus-tokend),
+  [ADR 0035](../adr/0035-pre-release-1a-test-environment-qualification.md)).
+
+Run the loopback mTLS hosted-desk and approval-bound exchange tests with:
+
+```sh
+cargo test --locked -p tatarus-tokend --test deployed_write_ceremony
+```
 
 ## Serve
 
@@ -363,7 +437,7 @@ reason says where to look.
 | `dependency_unavailable` | 503 | For federated roots or forwarded proofs check the [nonce writer](token-proof-replay.md) and synchronous replication. |
 | `unauthenticated` | 401 | A forwarded actor's chain does not verify for the identity and pod the gateway named: another certificate, an expired one, another trust domain, or a leaf sent without the intermediate that signed it ([TD17](../kernel/known-limits.md#tatarus-tokend)) |
 | `revoked` | 401 | A subject, tree, workload, pod, backend or tool is on the revocation list |
-| `policy_error` | 403 | The call has no durable dispatch intent, or the intent does not match the request. Approved writes require an independently held ticket. The standalone process has no ticket route ([TD5](../kernel/known-limits.md#tatarus-tokend)). |
+| `policy_error` | 403 | The call has no durable dispatch intent, or the intent does not match the request. Approved writes require an independently held ticket (from an embedded host or the opt-in [`approval_desk`](#hosted-approval-desk-opt-in) listener; [TD5](../kernel/known-limits.md#tatarus-tokend)). |
 | `unsupported_operation` | 403 | A federated root with no provider configured, or an operation-bound token that is renewed |
 
 ## Security considerations

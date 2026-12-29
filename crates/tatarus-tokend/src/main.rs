@@ -82,7 +82,21 @@ async fn run(args: Args) -> Result<()> {
             let addr = running
                 .local_addr()
                 .map_or_else(|_| "unknown".to_owned(), |addr| addr.to_string());
-            tracing::info!(addr, "token service listening");
+            match running.approval_desk_addr() {
+                Ok(Some(desk_addr)) => {
+                    tracing::info!(addr, approval_desk_addr = %desk_addr, "token service listening");
+                }
+                Ok(None) => {
+                    tracing::info!(addr, "token service listening");
+                }
+                Err(_) => {
+                    tracing::info!(
+                        addr,
+                        approval_desk_addr = "unknown",
+                        "token service listening"
+                    );
+                }
+            }
             running.run(terminated()).await;
             Ok(())
         }

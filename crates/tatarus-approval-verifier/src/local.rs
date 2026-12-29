@@ -48,6 +48,7 @@ use tatarus_core::{
 use tatarus_crypto::{Secret, b64url_decode_strict, b64url_encode};
 use tatarus_registry::{CredentialId, Registry};
 
+use crate::counter::{AuthenticatorCounterStore, CounterError};
 use crate::desk::{BoxFuture, DeskError, TicketDesk};
 use crate::notify::Notice;
 use crate::wire::{
@@ -226,6 +227,7 @@ pub struct LocalDesk {
     clock: Arc<dyn Clock>,
     code_master: Secret<32>,
     limits: DeskLimits,
+    counters: Option<Arc<dyn AuthenticatorCounterStore>>,
 }
 
 impl std::fmt::Debug for LocalDesk {
@@ -233,6 +235,7 @@ impl std::fmt::Debug for LocalDesk {
         f.debug_struct("LocalDesk")
             .field("rp_id", &self.rp.rp_id())
             .field("limits", &self.limits)
+            .field("shared_counters", &self.counters.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -259,13 +262,37 @@ impl LocalDesk {
             clock,
             code_master,
             limits,
+            counters: None,
         }
+    }
+
+    /// Attaches a shared durable [`AuthenticatorCounterStore`] checked before
+    /// any verified WebAuthn assertion or denial is recorded onto a ticket.
+    #[must_use]
+    pub fn with_authenticator_counter(
+        mut self,
+        counters: Arc<dyn AuthenticatorCounterStore>,
+    ) -> Self {
+        self.counters = Some(counters);
+        self
     }
 
     /// The relying party this desk verifies for.
     #[must_use]
     pub fn relying_party(&self) -> &RelyingParty {
         &self.rp
+    }
+
+    /// The resource bounds this desk enforces.
+    #[must_use]
+    pub const fn limits(&self) -> &DeskLimits {
+        &self.limits
+    }
+
+    /// Current time according to this desk's clock.
+    #[must_use]
+    pub(crate) fn now(&self) -> UnixMillis {
+        self.clock.now()
     }
 
     /// Replaces the Registry. An assertion on a ticket already held is checked
@@ -644,11 +671,11 @@ impl LocalDesk {
         })
     }
 
-    fn submit_now(
+    fn prepare_submission(
         &self,
         ticket: &TicketId,
         submission: AssertionSubmission,
-    ) -> Result<AssertionOutcome, DeskError> {
+    ) -> Result<PreparedSubmission, DeskError> {
         let rule = RuleId::parse(&submission.rule).map_err(|_| DeskError::Malformed("rule"))?;
         let challenge_id = decode_field(&submission.challenge_id, "challenge_id")?;
         let challenge_id: [u8; 32] = challenge_id
@@ -778,9 +805,80 @@ impl LocalDesk {
                 "no current notice and eligibility for this rule",
             )));
         }
-        sign_counts.insert(credential.credential_id.clone(), verified.sign_count());
+        Ok(PreparedSubmission {
+            rule,
+            issued,
+            credential_id: credential.credential_id.clone(),
+            verified,
+            spc_used,
+            entry_code: submission.entry_code,
+        })
+    }
 
-        match verified {
+    fn record_counter_rollback(&self, ticket: &TicketId) -> DeskError {
+        let mut inner = self.lock();
+        if let Some(held) = inner.tickets.get_mut(ticket) {
+            refuse(
+                held,
+                self.limits.max_refused_assertions,
+                AssertionError::ClonedAuthenticator,
+            )
+        } else {
+            DeskError::Assertion(AssertionError::ClonedAuthenticator)
+        }
+    }
+
+    fn commit_submission(
+        &self,
+        ticket: &TicketId,
+        prepared: PreparedSubmission,
+    ) -> Result<AssertionOutcome, DeskError> {
+        let mut inner = self.lock();
+        let Inner {
+            registry,
+            tickets,
+            sign_counts,
+            ..
+        } = &mut *inner;
+        let held = tickets.get_mut(ticket).ok_or(DeskError::UnknownTicket)?;
+        if held.refused_assertions >= self.limits.max_refused_assertions {
+            return Err(DeskError::Exhausted);
+        }
+        let now = self.clock.now();
+        if now >= prepared.issued.plus(CHALLENGE_TTL) {
+            return Err(DeskError::Ticket(ApprovalError::ChallengeInvalid));
+        }
+        // Re-check current Registry standing and eligibility after any async
+        // counter round-trip so a SIGHUP Registry reload cannot be bypassed.
+        let Some((approver, credential)) =
+            registry.approver_by_credential_id(&prepared.credential_id)
+        else {
+            return Err(DeskError::Assertion(AssertionError::UnknownCredential));
+        };
+        if approver.person != *prepared.verified.person()
+            || credential.enrolled_at > prepared.issued
+        {
+            return Err(DeskError::Ticket(ApprovalError::ChallengeInvalid));
+        }
+        if !held
+            .recipients
+            .get(&prepared.rule)
+            .is_some_and(|people| people.contains(prepared.verified.person()))
+            || !held
+                .ticket
+                .eligible_recipients(&prepared.rule, registry, &held.exclusions, now)
+                .map_err(DeskError::Ticket)?
+                .contains(prepared.verified.person())
+        {
+            return Err(DeskError::Ticket(ApprovalError::NotEligible(
+                "no current notice and eligibility for this rule",
+            )));
+        }
+
+        let entry = sign_counts.entry(prepared.credential_id).or_insert(0);
+        *entry = (*entry).max(prepared.verified.sign_count());
+
+        match prepared.verified {
             Signed::Approval(verified) => {
                 let key = EntryCodeKey::derive(
                     &self.code_master,
@@ -792,7 +890,7 @@ impl LocalDesk {
                     .ticket
                     .record_assertion(
                         verified,
-                        submission.entry_code.as_deref(),
+                        prepared.entry_code.as_deref(),
                         Some(&key),
                         registry,
                         &held.exclusions,
@@ -809,7 +907,7 @@ impl LocalDesk {
                     outcome,
                     unsatisfied_rules,
                     fast_decision: held.ticket.fast_decision_flagged(),
-                    spc_used,
+                    spc_used: prepared.spc_used,
                 })
             }
             Signed::Denial(verified) => {
@@ -820,11 +918,20 @@ impl LocalDesk {
                     outcome: OutcomeKind::Denied,
                     unsatisfied_rules: held.ticket.holds().len(),
                     fast_decision: held.ticket.fast_decision_flagged(),
-                    spc_used,
+                    spc_used: prepared.spc_used,
                 })
             }
         }
     }
+}
+
+struct PreparedSubmission {
+    rule: RuleId,
+    issued: UnixMillis,
+    credential_id: CredentialId,
+    verified: Signed,
+    spc_used: bool,
+    entry_code: Option<String>,
 }
 
 impl TicketDesk for LocalDesk {
@@ -850,7 +957,28 @@ impl TicketDesk for LocalDesk {
         submission: AssertionSubmission,
     ) -> BoxFuture<'_, Result<AssertionOutcome, DeskError>> {
         let ticket = ticket.clone();
-        Box::pin(async move { self.submit_now(&ticket, submission) })
+        Box::pin(async move {
+            let prepared = self.prepare_submission(&ticket, submission)?;
+            if let Some(counters) = &self.counters {
+                match counters
+                    .advance(
+                        self.rp.rp_id(),
+                        &prepared.credential_id,
+                        prepared.verified.sign_count(),
+                    )
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(CounterError::Rollback) => {
+                        return Err(self.record_counter_rollback(&ticket));
+                    }
+                    Err(CounterError::Unavailable) => {
+                        return Err(DeskError::Unavailable);
+                    }
+                }
+            }
+            self.commit_submission(&ticket, prepared)
+        })
     }
 }
 

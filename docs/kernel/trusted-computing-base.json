@@ -9,8 +9,10 @@
       "tatarus-canon",
       "tatarus-core",
       "tatarus-crypto",
+      "tatarus-exchange-proof",
       "tatarus-net",
       "tatarus-policy",
+      "tatarus-postgres-replay",
       "tatarus-registry",
       "tatarus-trust",
       "tatarus-wal"
@@ -46,6 +48,7 @@
     "tatarus-devproxy": [
       "tatarus-advisor-opa",
       "tatarus-approval",
+      "tatarus-approval-verifier",
       "tatarus-audit-ledger",
       "tatarus-behaviour-detector",
       "tatarus-canon",
@@ -111,6 +114,7 @@
     "tatarus-extproc-server": [
       "tatarus-advisor-opa",
       "tatarus-approval",
+      "tatarus-approval-verifier",
       "tatarus-audit-ledger",
       "tatarus-behaviour-detector",
       "tatarus-canon",
@@ -177,6 +181,7 @@
     ],
     "tatarus-tokend": [
       "tatarus-approval",
+      "tatarus-approval-verifier",
       "tatarus-canon",
       "tatarus-core",
       "tatarus-crypto",
@@ -267,7 +272,10 @@
       "path": "crates/tatarus-approval-verifier",
       "tier": "shipped",
       "linked_by": [
-        "tatarus-approval-verifier"
+        "tatarus-approval-verifier",
+        "tatarus-devproxy",
+        "tatarus-extproc-server",
+        "tatarus-tokend"
       ]
     },
     "tatarus-audit-ledger": {
@@ -418,6 +426,7 @@
       "path": "crates/tatarus-exchange-proof",
       "tier": "shipped",
       "linked_by": [
+        "tatarus-approval-verifier",
         "tatarus-connector",
         "tatarus-devproxy",
         "tatarus-extproc-server",
@@ -614,6 +623,7 @@
       "path": "crates/tatarus-postgres-replay",
       "tier": "shipped",
       "linked_by": [
+        "tatarus-approval-verifier",
         "tatarus-devproxy",
         "tatarus-extproc-server",
         "tatarus-tokend"

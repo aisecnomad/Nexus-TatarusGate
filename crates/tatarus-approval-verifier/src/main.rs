@@ -40,7 +40,8 @@ use rustls::pki_types::pem::PemObject;
 use tatarus_approval::RelyingParty;
 use tatarus_approval_verifier::{
     DeskApi, DeskLimits, EnrolmentApi, EnrolmentDesk, EnrolmentLimits, LocalDesk, Notifier,
-    OriginApp, OriginLimits, OriginTls, RedactedLogNotifier, RemoteDesk, TicketDesk,
+    OriginApp, OriginLimits, OriginTls, PostgresAuthenticatorCounter,
+    PostgresAuthenticatorCounterConfig, RedactedLogNotifier, RemoteDesk, TicketDesk,
     WebhookNotifier, serve_origin,
 };
 use tatarus_core::{Clock, Sha256Digest, SpiffeId, SystemClock, TrustDomain};
@@ -136,6 +137,10 @@ struct LocalDeskArgs {
     /// How many tickets the desk holds at once.
     #[arg(long, default_value_t = 65_536)]
     max_tickets: usize,
+    /// Private JSON configuration for a shared PostgreSQL WebAuthn
+    /// authenticator counter (`tatarus_proof.advance_authenticator_counter`).
+    #[arg(long, requires = "registry")]
+    authenticator_counter_postgres: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -385,7 +390,7 @@ struct LocalDeskParts {
     files: RegistryFiles,
 }
 
-fn local_desk(
+async fn local_desk(
     args: &LocalDeskArgs,
     rp: RelyingParty,
     identity: &Arc<IdentitySource>,
@@ -411,7 +416,7 @@ fn local_desk(
             .as_deref()
             .context("--code-master-secret")?,
     )?;
-    let desk = Arc::new(LocalDesk::new(
+    let mut desk = LocalDesk::new(
         registry,
         rp,
         secret,
@@ -420,7 +425,19 @@ fn local_desk(
             max_tickets: args.max_tickets,
             ..DeskLimits::default()
         },
-    ));
+    );
+    if let Some(counter_path) = &args.authenticator_counter_postgres {
+        let raw = read_private(counter_path).context("--authenticator-counter-postgres")?;
+        let config = PostgresAuthenticatorCounterConfig::from_json_bytes(&raw)
+            .map_err(anyhow::Error::msg)
+            .context("--authenticator-counter-postgres")?;
+        let store = PostgresAuthenticatorCounter::connect(&config, identity.clone(), clock.clone())
+            .await
+            .map_err(anyhow::Error::msg)
+            .context("--authenticator-counter-postgres")?;
+        desk = desk.with_authenticator_counter(Arc::new(store));
+    }
+    let desk = Arc::new(desk);
     let notifier: Arc<dyn Notifier> = match (&args.notifier_address, &args.notifier_spiffe_id) {
         (Some(address), Some(spiffe_id)) => Arc::new(WebhookNotifier::new(
             Client::new(identity.clone()),
@@ -513,7 +530,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             eprintln!(
                 "tatarus-approval-verifier: the desk runs in this process; this deviates from APR-007 and APR-009, see the crate documentation"
             );
-            let parts = local_desk(&args.local, rp.clone(), &identity, &clock)?;
+            let parts = local_desk(&args.local, rp.clone(), &identity, &clock).await?;
             let desk = parts.desk.clone();
             local = Some(parts);
             desk
@@ -608,7 +625,7 @@ async fn run_desk(args: DeskArgs) -> Result<()> {
     let identity = identity_for(&args.identity, &clock)?;
     let identity_reloader = identity.spawn_reloader(IDENTITY_RELOAD_INTERVAL);
     let listen = args.local.desk_listen.context("--desk-listen")?;
-    let parts = local_desk(&args.local, rp, &identity, &clock)?;
+    let parts = local_desk(&args.local, rp, &identity, &clock).await?;
     let reloads = reload_task(
         identity.clone(),
         Some((parts.desk.clone(), &parts.files)),

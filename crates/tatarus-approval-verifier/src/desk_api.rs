@@ -13,8 +13,8 @@
 //! of the three lists is refused on every route, whatever the start-up
 //! checks let through.
 
-use std::collections::BTreeSet;
-use std::sync::{Arc, OnceLock};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
@@ -22,7 +22,8 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Body;
 use serde::de::DeserializeOwned;
-use tatarus_core::{RuleId, SpiffeId, TicketId};
+use tatarus_approval::Ticket;
+use tatarus_core::{RuleId, SpiffeId, TicketId, UnixMillis};
 use tatarus_net::{PeerIdentity, json_response, read_limited, strip_untrusted_headers};
 
 use crate::desk::{DeskError, TicketDesk};
@@ -30,13 +31,31 @@ use crate::enrol_api::EnrolmentApi;
 use crate::local::{IntakeError, LocalDesk, PendingIntake};
 use crate::notify::Notifier;
 use crate::wire::{
-    AssertionSubmission, ChallengeRequest, ErrorWire, PaymentTicketIntake, TicketIntake,
+    AssertionSubmission, ChallengeRequest, ErrorWire, OutcomeKind, PaymentTicketIntake,
+    TicketIntake, TicketStatus,
 };
 
 /// The largest intake document: 64 arguments of a few kilobytes each.
 const MAX_INTAKE_BYTES: usize = 256 * 1024;
 /// The largest ceremony document.
 const MAX_CEREMONY_BYTES: usize = 32 * 1024;
+
+/// Failure to hand an approved [`Ticket`] off to the embedding Token Service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("approved ticket handoff refused")]
+pub struct HandoffRefused;
+
+/// In-process recipient for a fully approved [`Ticket`] hosted inside the
+/// Token Service (`APR-007`, `APR-009`). Approved tickets never cross a network
+/// serialization boundary.
+pub trait ApprovalHandoff: Send + Sync {
+    /// Transfers ownership of an approved [`Ticket`] to the Token Service for
+    /// redemption at `/v1/token/exchange`.
+    ///
+    /// # Errors
+    /// Returns [`HandoffRefused`] when the Token Service cannot hold the ticket.
+    fn accept(&self, ticket: Ticket) -> Result<(), HandoffRefused>;
+}
 
 /// The desk's API.
 pub struct DeskApi {
@@ -47,6 +66,12 @@ pub struct DeskApi {
     /// The enrolment routes, attached once at start-up when the Verifier
     /// enrols authenticators.
     enrolment: OnceLock<Arc<EnrolmentApi>>,
+    /// Optional in-process handoff to the embedding Token Service.
+    handoff: OnceLock<Arc<dyn ApprovalHandoff>>,
+    /// Read-only status cache for unexpired tickets already moved to the Token
+    /// Service, so intake callers still see `approved` while ceremony callers
+    /// see `unknown_ticket`.
+    handed_off: Mutex<BTreeMap<TicketId, (TicketStatus, UnixMillis)>>,
 }
 
 impl std::fmt::Debug for DeskApi {
@@ -55,6 +80,7 @@ impl std::fmt::Debug for DeskApi {
             .field("intake_callers", &self.intake_callers)
             .field("ceremony_callers", &self.ceremony_callers)
             .field("enrolment", &self.enrolment.get())
+            .field("handoff", &self.handoff.get().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -76,6 +102,8 @@ impl DeskApi {
             intake_callers,
             ceremony_callers,
             enrolment: OnceLock::new(),
+            handoff: OnceLock::new(),
+            handed_off: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -90,6 +118,13 @@ impl DeskApi {
     /// returns `false`.
     pub fn attach_enrolment(&self, enrolment: Arc<EnrolmentApi>) -> bool {
         self.enrolment.set(enrolment).is_ok()
+    }
+
+    /// Attaches an in-process [`ApprovalHandoff`] that receives each approved
+    /// [`Ticket`] as soon as all rules are satisfied. Attach once at start-up;
+    /// a second call changes nothing and returns `false`.
+    pub fn attach_handoff(&self, handoff: Arc<dyn ApprovalHandoff>) -> bool {
+        self.handoff.set(handoff).is_ok()
     }
 
     /// The enrolment API attached to this one, when there is one.
@@ -132,7 +167,10 @@ impl DeskApi {
                 let Ok(ticket) = TicketId::parse(id) else {
                     return error(StatusCode::NOT_FOUND, "unknown_ticket");
                 };
-                match self.desk.status(&ticket) {
+                if let Some(status) = self.desk.status(&ticket) {
+                    return json(StatusCode::OK, &status);
+                }
+                match self.handed_off_status(&ticket) {
                     Some(status) => json(StatusCode::OK, &status),
                     None => error(StatusCode::NOT_FOUND, "unknown_ticket"),
                 }
@@ -177,7 +215,29 @@ impl DeskApi {
                         Ok(submission) => submission,
                         Err(response) => return response,
                     };
-                desk_result(self.desk.submit(&ticket, submission).await, StatusCode::OK)
+                let result = self.desk.submit(&ticket, submission).await;
+                let Ok(outcome) = result else {
+                    return desk_result(result, StatusCode::OK);
+                };
+                if outcome.outcome == OutcomeKind::Approved
+                    && let Some(handoff) = self.handoff.get()
+                {
+                    let status = self.desk.status(&ticket);
+                    let expires_at = self
+                        .desk
+                        .with_ticket(&ticket, |held| held.subject().expires_at);
+                    let Some(approved_ticket) = self.desk.take(&ticket) else {
+                        return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+                    };
+                    if handoff.accept(approved_ticket).is_err() {
+                        tracing::warn!("approved ticket handoff to token service refused");
+                        return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+                    }
+                    if let (Some(status), Some(expires_at)) = (status, expires_at) {
+                        self.record_handed_off(ticket, status, expires_at);
+                    }
+                }
+                json(StatusCode::OK, &outcome)
             }
             (Method::POST, ["v1", "payment-tickets"]) => {
                 if !self.intake_callers.contains(caller) {
@@ -215,7 +275,52 @@ impl DeskApi {
         (intake && ceremony) || (intake && enrolment) || (ceremony && enrolment)
     }
 
+    fn handed_off_status(&self, ticket: &TicketId) -> Option<TicketStatus> {
+        let now = self.desk.now();
+        let mut cache = self
+            .handed_off
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|_, (_, expires_at)| *expires_at > now);
+        cache.get(ticket).map(|(status, _)| status.clone())
+    }
+
+    fn is_handed_off(&self, ticket_id: &str) -> bool {
+        let Ok(ticket) = TicketId::parse(ticket_id) else {
+            return false;
+        };
+        let now = self.desk.now();
+        let mut cache = self
+            .handed_off
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|_, (_, expires_at)| *expires_at > now);
+        cache.contains_key(&ticket)
+    }
+
+    fn record_handed_off(&self, ticket: TicketId, status: TicketStatus, expires_at: UnixMillis) {
+        let now = self.desk.now();
+        let limit = self.desk.limits().max_tickets.max(1);
+        let mut cache = self
+            .handed_off
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|_, (_, exp)| *exp > now);
+        if cache.len() >= limit
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, (_, exp))| *exp)
+                .map(|(id, _)| id.clone())
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(ticket, (status, expires_at));
+    }
+
     async fn intake(&self, intake: TicketIntake) -> Response<Full<Bytes>> {
+        if self.is_handed_off(&intake.ticket_id) {
+            return error(StatusCode::CONFLICT, "duplicate_ticket");
+        }
         let pending = match self.desk.prepare(intake) {
             Ok(pending) => pending,
             Err(refusal) => {
@@ -230,6 +335,9 @@ impl DeskApi {
     /// the notice goes out first, and a ticket nobody was told about is never
     /// published.
     async fn intake_payment(&self, intake: PaymentTicketIntake) -> Response<Full<Bytes>> {
+        if self.is_handed_off(&intake.ticket.ticket_id) {
+            return error(StatusCode::CONFLICT, "duplicate_ticket");
+        }
         let pending = match self.desk.prepare_payment(intake.ticket, intake.payment) {
             Ok(pending) => pending,
             Err(refusal) => {

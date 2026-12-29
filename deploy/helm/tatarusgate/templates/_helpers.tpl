@@ -71,6 +71,39 @@ relabelled, so it is the only namespace label that names one namespace. */ -}}
 {{- if or (empty $pgCfg) (not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]*$" $pgCfg)) }}{{ fail "grantCounter.postgresConfig must be a non-hidden regular file name when grantCounter.mode=postgres" }}{{ end -}}
 {{- end -}}
 {{- $av := .Values.approvalVerifier | default dict -}}
+{{- $td := (.Values.tokend | default dict).approvalDesk | default dict -}}
+{{- if $td.enabled -}}
+{{- $tdPort := int ($td.port | default 8444) -}}
+{{- if or (lt $tdPort 1024) (gt $tdPort 65535) (eq $tdPort 8443) }}{{ fail "tokend.approvalDesk.port must be in 1024..65535 and distinct from token port 8443" }}{{ end -}}
+{{- $tdSecret := $td.codeMasterSecret | default (printf "%s-tokend-approval-code-master" .Release.Name) -}}
+{{- if has $tdSecret $allSecrets }}{{ fail "tokend.approvalDesk.codeMasterSecret must be distinct from all other Secrets" }}{{ end -}}
+{{- $allSecrets = append $allSecrets $tdSecret -}}
+{{- $notifier := (.Values.externalDependencies | default dict).notifier | default dict -}}
+{{- if or (empty ($notifier.namespaceLabels | default dict)) (empty ($notifier.podLabels | default dict)) }}{{ fail "tokend.approvalDesk requires externalDependencies.notifier namespaceLabels and podLabels" }}{{ end -}}
+{{- $allowProcIntake := true -}}
+{{- if hasKey $td "allowProcessorIntake" }}{{- $allowProcIntake = $td.allowProcessorIntake -}}{{- end -}}
+{{- $tdIntake := $td.intakeCallers | default dict -}}
+{{- $tdIntakeNs := $tdIntake.namespaceLabels | default dict -}}
+{{- $tdIntakePods := $tdIntake.podLabels | default dict -}}
+{{- if ne (empty $tdIntakeNs) (empty $tdIntakePods) }}{{ fail "set both tokend.approvalDesk.intakeCallers.namespaceLabels and podLabels" }}{{ end -}}
+{{- if and (not $allowProcIntake) (empty $tdIntakeNs) }}{{ fail "tokend.approvalDesk requires allowProcessorIntake=true or non-empty intakeCallers" }}{{ end -}}
+{{- $tdCeremony := $td.ceremonyCallers | default dict -}}
+{{- $tdCeremonyNs := $tdCeremony.namespaceLabels | default dict -}}
+{{- $tdCeremonyPods := $tdCeremony.podLabels | default dict -}}
+{{- if ne (empty $tdCeremonyNs) (empty $tdCeremonyPods) }}{{ fail "set both tokend.approvalDesk.ceremonyCallers.namespaceLabels and podLabels" }}{{ end -}}
+{{- if and (not (and ($av.enabled | default false) ($av.useTokendDesk | default false))) (empty $tdCeremonyNs) }}{{ fail "tokend.approvalDesk requires approvalVerifier.useTokendDesk=true (with approvalVerifier.enabled=true) or non-empty ceremonyCallers" }}{{ end -}}
+{{- if and (not .Values.evaluationAdapters) (not (empty $tdIntakeNs)) -}}
+{{- $tdInNs := get $tdIntakeNs "kubernetes.io/metadata.name" -}}
+{{- if or (not (kindIs "string" $tdInNs)) (empty $tdInNs) }}{{ fail "tokend.approvalDesk.intakeCallers.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" }}{{ end -}}
+{{- if eq $tdInNs .Release.Namespace }}{{ fail "tokend.approvalDesk.intakeCallers.namespaceLabels must not select the release namespace" }}{{ end -}}
+{{- end -}}
+{{- if and (not .Values.evaluationAdapters) (not (empty $tdCeremonyNs)) -}}
+{{- $tdCerNs := get $tdCeremonyNs "kubernetes.io/metadata.name" -}}
+{{- if or (not (kindIs "string" $tdCerNs)) (empty $tdCerNs) }}{{ fail "tokend.approvalDesk.ceremonyCallers.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" }}{{ end -}}
+{{- if eq $tdCerNs .Release.Namespace }}{{ fail "tokend.approvalDesk.ceremonyCallers.namespaceLabels must not select the release namespace" }}{{ end -}}
+{{- end -}}
+{{- if and (not .Values.evaluationAdapters) (not (empty $tdIntakeNs)) (not (empty $tdCeremonyNs)) (eq (get $tdIntakeNs "kubernetes.io/metadata.name") (get $tdCeremonyNs "kubernetes.io/metadata.name")) }}{{ fail "tokend.approvalDesk.intakeCallers and ceremonyCallers must select distinct namespaces" }}{{ end -}}
+{{- end -}}
 {{- if $av.enabled -}}
 {{- $avImg := $av.image | default "" -}}
 {{- if or (not (regexMatch "^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$" $avImg)) (hasSuffix (repeat 64 "0") $avImg) }}{{ fail "approvalVerifier.image must be a non-zero repository@sha256 digest when approvalVerifier.enabled=true" }}{{ end -}}
@@ -82,11 +115,16 @@ relabelled, so it is the only namespace label that names one namespace. */ -}}
 {{- $originSecret := $av.originSecret | default (printf "%s-approval-verifier-origin" .Release.Name) -}}
 {{- if empty $av.origin }}{{ fail "approvalVerifier.origin requires the HTTPS relying-party origin" }}{{ end -}}
 {{- $desk := .Values.externalDependencies.approvalDesk | default dict -}}
+{{- if ($av.useTokendDesk | default false) -}}
+{{- if not ($td.enabled | default false) }}{{ fail "approvalVerifier.useTokendDesk requires tokend.approvalDesk.enabled=true" }}{{ end -}}
+{{- if or (not (empty ($av.deskService | default ""))) (not (empty ($av.deskSpiffeId | default ""))) (not (empty ($desk.namespaceLabels | default dict))) (not (empty ($desk.podLabels | default dict))) }}{{ fail "approvalVerifier.useTokendDesk cannot be combined with deskService, deskSpiffeId, or externalDependencies.approvalDesk" }}{{ end -}}
+{{- else -}}
 {{- $ns := get ($desk.namespaceLabels | default dict) "kubernetes.io/metadata.name" | default "" -}}
 {{- if or (empty $av.deskService) (empty $desk.podLabels) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $ns)) (eq $ns .Release.Namespace) }}{{ fail "select a remote Desk service and its pods in a separate namespace" }}{{ end -}}
 {{- $deskId := $av.deskSpiffeId | default "" -}}
 {{- if or (has $deskId $ids) (not (hasPrefix (printf "spiffe://%s/" .Values.trustDomain) $deskId)) }}{{ fail "approvalVerifier.deskSpiffeId must be a distinct SPIFFE ID inside trustDomain" }}{{ end -}}
 {{- $ids = append $ids $deskId -}}
+{{- end -}}
 {{- if has $avSecret $allSecrets }}{{ fail "approvalVerifier.identitySecret must be distinct from all other Secrets" }}{{ end -}}
 {{- if or (has $originSecret $allSecrets) (eq $avSecret $originSecret) }}{{ fail "approvalVerifier.originSecret must be distinct from all other Secrets" }}{{ end -}}
 {{- $allSecrets = concat $allSecrets (list $avSecret $originSecret) -}}

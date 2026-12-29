@@ -8,11 +8,11 @@ use tatarus_core::{
     ToolName, TrustDomain, UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
-#[cfg(unix)]
-use tatarus_trust::VersionGuard;
 use tatarus_trust::{
     MAX_STATEMENT_BYTES, Role, StatementSigner, TrustRoots, VerifiedStatement, verify_and_parse,
 };
+#[cfg(unix)]
+use tatarus_trust::{ObservedVersions, VersionGuard};
 
 use crate::agent::{AgentEntry, EdgeEntry};
 use crate::approval::{
@@ -141,6 +141,47 @@ impl Registry {
         guard: &VersionGuard,
         as_of: UnixMillis,
     ) -> Result<Self, RegistryError> {
+        let registry = Self::parse_and_verify(envelope_bytes, roots, as_of)?;
+        guard.check(
+            VERSION_KIND,
+            VERSION_SCOPE,
+            registry.file.version,
+            &registry.digest,
+        )?;
+        Ok(registry)
+    }
+
+    /// Loads and verifies a signed Registry against a read-only
+    /// [`ObservedVersions`] snapshot without acquiring the version-guard lock
+    /// or mutating durable version state. Intended for preflight checks
+    /// (`check-config`) that may run beside a live service.
+    ///
+    /// # Errors
+    /// Returns [`RegistryError`] for any signature, canonicality, schema, or
+    /// rollback check failure.
+    #[cfg(unix)]
+    pub fn load_observed(
+        envelope_bytes: &[u8],
+        roots: &TrustRoots,
+        observed: &ObservedVersions,
+        as_of: UnixMillis,
+    ) -> Result<Self, RegistryError> {
+        let registry = Self::parse_and_verify(envelope_bytes, roots, as_of)?;
+        observed.would_accept(
+            VERSION_KIND,
+            VERSION_SCOPE,
+            registry.file.version,
+            &registry.digest,
+        )?;
+        Ok(registry)
+    }
+
+    #[cfg(unix)]
+    fn parse_and_verify(
+        envelope_bytes: &[u8],
+        roots: &TrustRoots,
+        as_of: UnixMillis,
+    ) -> Result<Self, RegistryError> {
         let envelope: Envelope = parse_as(envelope_bytes, &ENVELOPE_LIMITS)?;
         let (file, statement): (RegistryFile, VerifiedStatement) = verify_and_parse(
             &envelope,
@@ -180,7 +221,6 @@ impl Registry {
         }
 
         let digest = statement.payload_digest();
-        guard.check(VERSION_KIND, VERSION_SCOPE, file.version, &digest)?;
 
         Ok(Self {
             file,
