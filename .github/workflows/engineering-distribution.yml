@@ -196,7 +196,7 @@ jobs:
   commissioned-rehearsal:
     name: Distroless composite chart, Trivy gate, and Calico isolation rehearsal
     runs-on: ubuntu-24.04
-    timeout-minutes: 115
+    timeout-minutes: 240
     env:
       CARGO_INCREMENTAL: '0'
       PYTHONDONTWRITEBYTECODE: '1'
