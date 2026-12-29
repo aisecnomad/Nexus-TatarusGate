@@ -109,6 +109,11 @@ class RouteLatencyTests(unittest.TestCase):
                     budgets={key: limits.copy() for key in ("normal", "wal", "mint")})
         plan["budgets"]["wal"].update(min_paired_successes=0, max_gateway_errors=100)
         route_latency.validate_plan(plan)
+        for profile in ("production", "test-environment"):
+            route_latency.validate_plan({**plan, "profile": profile})
+        for profile in ("unknown", None, [], True):
+            with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, "profile"):
+                route_latency.validate_plan({**plan, "profile": profile})
         for patch in ({"attempts": 99}, {"schema": "tatarus.route-plan.v1"}, {"budgets": None},
                       {"budgets": {"normal": limits}}, {"budgets": {**plan["budgets"], "extra": limits}}):
             with self.subTest(change=patch), self.assertRaises(ValueError):
@@ -156,7 +161,8 @@ class RouteLatencyTests(unittest.TestCase):
                        {"dependencies": []}, {"dependencies": ["mint", "wal", "WAL"]},
                        {"dependencies": ["mint", "wal", "normal"]}, {"caches_warm": 1},
                        {"baseline_sha256": plan["candidate"]["deployment_sha256"]},
-                       {"concurrency": 0}, {"window_ms": 6}, {"warmup_ms": -1}, {"other": 3}):
+                       {"concurrency": 0}, {"window_ms": 6}, {"warmup_ms": -1}, {"other": 3},
+                       {"profile": "production"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 route_latency.compare({**plan, **change}, capture, capture["plan_sha256"])
         for missing in ("normal", "wal", "mint"):

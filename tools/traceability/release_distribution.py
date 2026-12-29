@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from copy import copy
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -144,9 +143,7 @@ def evidence(args: argparse.Namespace, build: dict) -> dict:
 def check(args: argparse.Namespace) -> bytes:
     if args.action == "review":
         # Only the release reviewers have access to the private deployed reports.
-        private = copy(args)
-        private.action = "verify"
-        verified = json.loads(candidate.check(private))
+        verified = candidate.verify_production(args)
         build = verified["build"]
         review_digest = verified["record_sha256"]
     else:

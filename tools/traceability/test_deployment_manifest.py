@@ -190,7 +190,7 @@ class CommandLine(unittest.TestCase):
         (self.root / "deployment").write_text(out)
         deployment = manifest.load(self.root / "deployment", self.root / "images")
         self.assertEqual(deployment.sha256, hashlib.sha256(out.encode()).hexdigest())
-        cluster.check(self.inputs["nodes"], self.inputs["pods"], deployment)
+        cluster.check(self.inputs["nodes"], self.inputs["pods"], deployment=deployment)
 
     def test_it_describes_no_cluster_that_runs_something_else(self):
         self.inputs["values"]["walAccess"]["version"] = 4

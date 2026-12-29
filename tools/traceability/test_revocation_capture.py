@@ -17,21 +17,27 @@ class RevocationCapture(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.store = self.root / "state"
         self.source = self.root / "source"
         self.output = self.root / "proofs"
         self.end = 1_800_000_000_000
-        self.start = self.end - capture.WINDOW
         self.enterContext(patch("time.time_ns", return_value=self.end * 1_000_000))
         self.deployment = deploy(self.root)
-        self.candidate = self.start_series()["candidate"]
-        self.roster = {"schema": "tatarus.drill-roster.v1", "scope": "measured",
+        self.start_series("production", 43_200)
+
+    def start_series(self, profile, minutes):
+        self.store = self.root / profile
+        self.start = self.end - minutes * capture.MINUTE
+        info = self.init(profile)
+        self.assertEqual(info["profile"], profile)
+        self.assertFalse(info["legacy_store"])
+        self.candidate = info["candidate"]
+        self.roster = {"profile": profile, "schema": "tatarus.drill-roster.v1", "scope": "measured",
                        "candidate": self.candidate, "effective_ms": self.start,
                        "roster": "fleet", "gateways": ["east", "west"]}
         self.row = day(self.candidate, self.start, 1)["drills"][0]
-        self.receipt = {"schema": "tatarus.drill-minute.v1", "scope": "measured",
+        self.receipt = {"profile": profile, "schema": "tatarus.drill-minute.v1", "scope": "measured",
                         "candidate": self.candidate, "deadline_ns": 200, "drill": self.row}
-        self.boundaries = {"schema": "tatarus.drill-boundary.v1", "scope": "measured",
+        self.boundaries = {"profile": profile, "schema": "tatarus.drill-boundary.v1", "scope": "measured",
                            "candidate": self.candidate, "observed_ms": self.start, "boundary": boundary()}
         self.submit("roster", self.roster)
 
@@ -49,8 +55,8 @@ class RevocationCapture(unittest.TestCase):
         self.assertIs(data["release_authorized"], False)
         return data
 
-    def start_series(self, deployment="deployment", commit="b"*40, refusal=None):
-        return self.cli("init", "--commit", commit, "--environment", "fixture",
+    def init(self, profile="production", deployment="deployment", commit="b"*40, refusal=None):
+        return self.cli("init", "--profile", profile, "--commit", commit, "--environment", "fixture",
                         "--deployment", self.root / deployment, "--image-inventory", self.root / "images",
                         "--deadline-ns", "200", refusal=refusal)
 
@@ -75,9 +81,9 @@ class RevocationCapture(unittest.TestCase):
                 ("images", "b"*40, "deployment manifest refused"),
                 ("deployment", "a"*40, "the deployment manifest is of another commit")):
             with self.subTest(deployment=deployment, commit=commit):
-                self.start_series(deployment, commit, refusal)
+                self.init(deployment=deployment, commit=commit, refusal=refusal)
                 self.assertFalse(self.store.exists())
-        self.start_series()
+        self.init()
 
     def test_closed_minutes_gaps_duplicates_and_rollover(self):
         self.assertEqual(self.cli("status")["missing_minutes"], 43_200)
@@ -131,7 +137,7 @@ class RevocationCapture(unittest.TestCase):
                 east.clear()
                 east.update(boundary()["stale"], writes=1)
             else:
-                east["first_deny_ns"] = capture.WINDOW * 1_000_000 + 1
+                east["first_deny_ns"] = (self.end - self.start) * 1_000_000 + 1
             self.submit("record", dict(self.receipt, drill=row), "failed minute retained")
             self.row["commit_ms"] = row["commit_ms"]
             self.submit("record", self.receipt, "Duplicate")
@@ -176,7 +182,7 @@ class RevocationCapture(unittest.TestCase):
         raw = self.minute(0)
         self.archive(raw, pin="0"*64, refusal="digest")
         self.archive(raw[:-1], refusal="LF")
-        self.archive(raw*1441, refusal="exceeds one day")
+        self.archive(raw*1441, refusal="exceeds 1440 minutes")
         link = self.root / "link"
         link.symlink_to(self.source)
         self.cli("import-day", link, "--archive-sha256", capture.digest(self.source.read_bytes()),
@@ -246,14 +252,113 @@ class RevocationCapture(unittest.TestCase):
         self.export("outside selected window")
         self.boundaries["observed_ms"] = self.start
         report = self.export()
+        self.assertTrue(report["measurements"]["supports_thirty_day_claim"])
         self.assertEqual(report["measurements"]["connected_pairs"], 86_400)
         self.assertEqual(report["measurements"]["last_dispatch"]["p99_ns"], 81)
         self.assertFalse((self.output / "RC-6").exists())
         self.assertEqual((self.output / "RC-6.capture").stat().st_mode & 0o777, 0o600)
         data, _ = capture.review.document(self.output / "RC-6.capture", report["capture_sha256"])
+        self.assertEqual(data["profile"], "production")
+        self.assertEqual(data["observations"]["profile"], "production")
         self.assertEqual(len(data["observations"]["days"]), 30)
         final, _ = capture.review.document(self.output / "RC-6.29", data["observations"]["days"][-1])
         self.assertEqual(final["drills"][-1]["commit_ms"], self.end - 60_000)
+
+    def test_new_plan_requires_an_explicit_known_profile(self):
+        store = self.root / "new"
+        for options in ([], ["--profile", "unknown"]):
+            with self.subTest(options=options), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as refusal:
+                    capture.main([str(store), "init", "--commit", "b"*40, "--environment", "fixture",
+                                  "--deployment", str(self.root / "deployment"),
+                                  "--image-inventory", str(self.root / "images"),
+                                  "--deadline-ns", "200", *options])
+                self.assertEqual(refusal.exception.code, 2)
+                self.assertFalse(store.exists())
+
+    def test_untagged_legacy_store_keeps_only_the_production_window(self):
+        # Reproduce the original two-column plan with an untagged minute.
+        with contextlib.closing(capture.open_store(self.store)) as db, db:
+            db.execute("ALTER TABLE plan DROP COLUMN profile")
+        legacy = dict(self.receipt)
+        del legacy["profile"]
+        self.submit("record", legacy)
+        info = self.cli("status")
+        self.assertTrue(info["legacy_store"])
+        self.assertEqual(info["profile"], "production")
+        self.assertEqual(info["missing_minutes"], 43_199)
+        self.row["commit_ms"] += capture.MINUTE
+        for profile in ("production", "test-environment"):
+            self.submit("record", dict(self.receipt, profile=profile), "unexpected fields")
+        self.assertEqual(self.cli("status")["records"], 1)
+        self.export("missing or failed")
+
+    def test_profile_binding_survives_reopen_and_rejects_cross_profile_or_untagged_inputs(self):
+        for selected, other in (("production", "test-environment"), ("test-environment", "production")):
+            if selected == "test-environment":
+                self.start_series(selected, 60)
+            with self.subTest(selected=selected):
+                self.assertEqual(self.cli("status")["profile"], selected)
+                for action, receipt in (("roster", self.roster), ("record", self.receipt)):
+                    self.submit(action, dict(receipt, profile=other), "profile differs")
+                    untagged = dict(receipt)
+                    del untagged["profile"]
+                    self.submit(action, untagged, "profile differs")
+                self.archive(capture.encode(dict(self.receipt, profile=other)), refusal="line 1")
+                self.assertEqual(self.cli("status")["records"], 0)
+
+    def test_short_window_records_and_exports_exactly_sixty_closed_minutes(self):
+        self.start_series("test-environment", 60)
+        self.assertEqual(self.cli("status")["missing_minutes"], 60)
+        self.archive(b"".join(self.minute(i) for i in range(61)), refusal="exceeds 60 minutes")
+        self.assertEqual(self.cli("status")["records"], 0)
+        # Retain exactly the same bytes that the archive will replay.
+        self.source.write_bytes(self.minute(0))
+        self.cli("record", self.source)
+        self.archive(b"".join(self.minute(i) for i in range(1, 59)))
+        self.export("missing or failed")
+        self.assertFalse(self.output.exists())
+        batch = b"".join(self.minute(i) for i in range(60))
+        result = self.archive(batch)
+        self.assertEqual((result["imported"], result["matched"]), (1, 59))
+        self.assertTrue(self.cli("status")["complete_population"])
+        self.boundaries["profile"] = "production"
+        self.export("profile differs")
+        self.boundaries["profile"] = "test-environment"
+        self.boundaries["boundary"]["stale"]["age_ms"] = 5001
+        self.export("five-second boundary")
+        self.assertFalse(self.output.exists())
+        self.boundaries["boundary"] = boundary()
+        report = self.export()
+        self.assertEqual(report["profile"], "test-environment")
+        result = report["measurements"]
+        self.assertEqual(result["drills"], 60)
+        self.assertEqual(result["connected_pairs"], 120)
+        self.assertEqual(result["last_dispatch_by_gateway"]["east"]["p99_ns"], 81)
+        self.assertFalse(result["supports_thirty_day_claim"])
+        self.assertEqual({p.name for p in self.output.iterdir()}, {"RC-6.capture", "RC-6.00"})
+        data, _ = capture.review.document(self.output / "RC-6.capture", report["capture_sha256"])
+        manifest = data["observations"]
+        self.assertEqual(data["profile"], "test-environment")
+        self.assertEqual(manifest["profile"], "test-environment")
+        self.assertEqual(len(manifest["days"]), 1)
+        rows, _ = capture.review.document(self.output / "RC-6.00", manifest["days"][0])
+        self.assertEqual([row["commit_ms"] for row in rows["drills"]],
+                         list(range(self.start, self.end, capture.MINUTE)))
+        with self.assertRaisesRegex(ValueError, "profile differs"):
+            capture.review.observations("RC-6", manifest, self.candidate, self.output, False, "production")
+        with patch("time.time_ns", return_value=(self.end + capture.MINUTE) * 1_000_000):
+            self.assertEqual(self.cli("status")["missing_minutes"], 1)
+
+    def test_short_window_rechecks_stored_receipt_profile_before_publishing(self):
+        self.start_series("test-environment", 60)
+        self.archive(b"".join(self.minute(i) for i in range(60)))
+        raw = capture.encode(dict(self.receipt, profile="production"))
+        with contextlib.closing(capture.open_store(self.store)) as db, db:
+            db.execute("UPDATE minutes SET receipt=?, source_sha256=? WHERE slot=?",
+                       (raw, capture.digest(raw), self.start))
+        self.export("profile differs")
+        self.assertFalse(self.output.exists())
 
     def test_received_failures_and_review_failure_never_publish(self):
         # Fast negative tests shorten the in-memory fixture only.
@@ -261,8 +366,8 @@ class RevocationCapture(unittest.TestCase):
         self.boundaries["observed_ms"] = self.start
         self.row["gateways"]["east"].update(first_deny_ns=1_000_000_001, last_dispatch_ns=1_000_000_000)
         self.populate(2)
-        with (patch.object(capture, "WINDOW", 120_000), patch.object(capture.drills, "DAYS", 1),
-              patch.object(capture.drills, "MINUTES", 2)):
+        with (patch.object(capture.drills.profile, "PRODUCTION_DRILL_DAYS", 1),
+              patch.object(capture.drills.profile, "PRODUCTION_DRILL_MINUTES", 2)):
             self.boundaries["boundary"]["stale"]["age_ms"] = 5001
             self.export("five-second boundary")
             self.boundaries["boundary"] = boundary()

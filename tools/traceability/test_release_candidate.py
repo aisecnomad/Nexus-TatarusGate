@@ -8,13 +8,14 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import acceptance
 import deployment_manifest
-from test_qualify_1a import deploy, distribution, inventory, read, stage, values, write
+from test_qualify_1a import day, deploy, distribution, inventory, read, route, stage, values, write
 import release_candidate as candidate
 
 
@@ -42,6 +43,7 @@ class Review(unittest.TestCase):
         self.manifest = self.root / "deployment"
         self.args = argparse.Namespace(
             action="inventory", binaries=self.binaries, commit=commit, tag="v1.2.3",
+            profile="production",
             environment="lab", deployment=self.manifest, image_inventory=self.root / "images",
             trust=self.root / "trust", proofs=self.root,
         )
@@ -53,6 +55,7 @@ class Review(unittest.TestCase):
         self.ruleset.write_text(json.dumps(self.policy))
         identity = {"commit": commit, "environment": "lab", "deployment_sha256": deployment.sha256}
         self.observations = {
+            "profile": "production",
             "candidate": identity,
             "gates": [
                 {"id": gate, "state": "Shown on the path", "result": {
@@ -62,8 +65,8 @@ class Review(unittest.TestCase):
             ] + [{"id": "RMP-112", "phase": "4", "result": None}],
         }
         self.enterContext(patch.object(acceptance, "load", return_value=self.observations))
-        self.enterContext(patch("release_drills.DAYS", 1))
-        self.enterContext(patch("release_drills.MINUTES", 2))
+        self.enterContext(patch("qualification_profile.PRODUCTION_DRILL_DAYS", 1))
+        self.enterContext(patch("qualification_profile.PRODUCTION_DRILL_MINUTES", 2))
         stage(self.root, self.observations)
 
     def git(self, *args):
@@ -97,12 +100,14 @@ class Review(unittest.TestCase):
 
     def test_exact_approval_and_evidence(self):
         record = self.prepare()
+        self.assertEqual(json.loads(record)["profile"], "production")
         self.assertEqual(json.loads(record)["main_ruleset_sha256"],
                          hashlib.sha256(self.ruleset.read_bytes()).hexdigest())
         with self.assertRaises(FileNotFoundError):
             candidate.check(self.args)
         self.sign("maintainer-2", record, candidate.REVIEW)
         result = json.loads(candidate.check(self.args))
+        self.assertEqual(result["profile"], "production")
         self.assertEqual(result["record_sha256"], hashlib.sha256(record).hexdigest())
         self.assertEqual(result["gate"], "binary-rebuild-and-review-only")
         self.assertEqual(set(result["build"]["sha256"]), {
@@ -112,6 +117,69 @@ class Review(unittest.TestCase):
         self.observations["gates"][0]["result"]["conditions"] = "different workload"
         with self.assertRaisesRegex(ValueError, "RC-1"):
             candidate.check(self.args)
+
+    def test_review_and_verify_cli_require_an_explicit_profile(self):
+        for action in ("review", "verify"):
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", candidate.__file__, action,
+                 "--tag", self.args.tag, "--commit", self.args.commit, "--binaries", self.binaries,
+                 "--environment", self.args.environment, "--deployment", self.manifest,
+                 "--image-inventory", self.args.image_inventory,
+                 "--trust", self.args.trust, "--proofs", self.root],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--profile", result.stderr)
+            self.assertEqual(result.stdout, "")
+
+    def test_missing_or_mixed_dashboard_profiles_and_states_fail_closed(self):
+        self.args.action = "review"
+        for value in (None, "unknown", "test-environment"):
+            self.observations["profile"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "profile"):
+                candidate.check(self.args)
+        del self.observations["profile"]
+        with self.assertRaisesRegex(ValueError, "profile"):
+            candidate.check(self.args)
+        self.observations["profile"] = "production"
+        self.observations["gates"][0]["state"] = "Shown in a test environment"
+        with self.assertRaisesRegex(ValueError, "RC-1"):
+            candidate.check(self.args)
+
+    def test_short_profile_has_its_own_signed_review_and_cannot_authorize_release(self):
+        qualification = self.args.profile = self.observations["profile"] = "test-environment"
+        identity = self.observations["candidate"]
+        for gate in self.observations["gates"]:
+            if "phase" in gate:
+                continue
+            gate["state"] = "Shown in a test environment"
+            claim = gate["id"]
+            path = self.root / (claim + ".capture")
+            if claim == "RC-10":
+                capture = route(self.root, identity, qualification)
+            else:
+                capture = read(path) | {"profile": qualification}
+                if claim == "RC-6":
+                    pin = write(self.root / "RC-6.00", day(identity, 60_000, 60))
+                    capture["observations"].update(profile=qualification, start_ms=60_000, days=[pin])
+            index = self.root / claim
+            write(index, read(index) | {"capture_sha256": write(path, capture)})
+        with self.assertRaisesRegex(ValueError, "cluster inventory"):
+            self.args.action = "review"
+            candidate.check(self.args)
+        cluster = self.root / "cluster"
+        write(cluster, read(cluster) | {"profile": qualification})
+        self.args.action = "inventory"
+        record = self.prepare()
+        self.assertEqual(json.loads(record)["profile"], qualification)
+        self.assertTrue(all(row["state"] == "Shown in a test environment"
+                            for row in json.loads(record)["claims"]))
+        self.sign("maintainer-2", record, candidate.REVIEW)
+        result = json.loads(candidate.check(self.args))
+        self.assertEqual(result["profile"], qualification)
+        self.assertEqual(result["record_sha256"], hashlib.sha256(record).hexdigest())
+        with self.assertRaisesRegex(ValueError, "dashboard profile"):
+            candidate.verify_production(self.args)
 
     def test_tree_pin_uses_the_selected_commit_and_is_signed(self):
         self.observations["tree"] = self.git("rev-parse", f"{self.args.commit}^{{tree}}")
@@ -319,6 +387,7 @@ class Review(unittest.TestCase):
         write(index, read(index) | {"result": results["RC-9"]})
         matrix = {
             "schema_version": 1, "route": "pilot",
+            "profile": "production",
             "claims": {key: ["team", "check"] for key in results},
             "candidate": self.observations["candidate"], "results": results,
             "tree": self.git("rev-parse", f"{self.args.commit}^{{tree}}"),
@@ -333,6 +402,7 @@ class Review(unittest.TestCase):
             with self.subTest(tree=malformed), self.assertRaisesRegex(ValueError, "tree"):
                 acceptance.report(matrix | {"tree": malformed}, states, requirements, [])
         dashboard = acceptance.report(matrix, states, requirements, [])
+        self.assertEqual(dashboard["claims"], {"deployed": 10, "test_environment": 0, "total": 10})
         self.assertEqual(dashboard["tree"], matrix["tree"])
         with patch.object(acceptance, "load", return_value=dashboard):
             claims = json.loads(self.prepare())["claims"]

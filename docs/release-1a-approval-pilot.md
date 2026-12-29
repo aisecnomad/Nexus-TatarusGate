@@ -99,6 +99,9 @@ restoring an old counter value would lose replay protection.
 Use [check-config](how-to/run-the-token-service.md#check-the-configuration-before-startup)
 for the ordinary service checks. The embedded startup path performs
 additional pilot checks. Leave the loopback port free for that instance.
+The standalone preflight refuses the [test-environment custody
+setting](how-to/qualify-test-environment-1a.md). Only embedded pilot startup
+can verify that configuration against the processor's Registry.
 
 ### Signing and notification settings
 

@@ -88,16 +88,28 @@ def bounded(path: Path, limit: int) -> bytes:
 def files(downloads: Path, commit: str) -> dict[str, str]:
     """Hash every file of both artifacts. Anything but a plain file or directory is refused."""
     found: dict[str, str] = {}
-    for name in artifacts(commit):
+    names = artifacts(commit)
+    if downloads.is_symlink():
+        raise Refused("downloads must be a plain directory")
+    for entry in downloads.iterdir():
+        if entry.name not in names:
+            raise Refused(f"unexpected download {entry.name!r}")
+    for name in names:
         root = downloads / name
         if root.is_symlink() or not root.is_dir():
             raise Refused(f"artifact {name} is missing")
         before = len(found)
-        for path in root.rglob("*"):
-            relative = path.relative_to(downloads).as_posix()
-            if path.is_symlink() or not (path.is_dir() or path.is_file()):
-                raise Refused(f"{relative!r} is not a regular file")
-            if path.is_file():
+        # rglob can silently skip unreadable subtrees. A partial inventory must fail.
+        pending = [root]
+        while pending:
+            for path in pending.pop().iterdir():
+                relative = path.relative_to(downloads).as_posix()
+                mode = path.lstat().st_mode
+                if stat.S_ISDIR(mode):
+                    pending.append(path)
+                    continue
+                if not stat.S_ISREG(mode):
+                    raise Refused(f"{relative!r} is not a regular file")
                 if not NAME_RE.fullmatch(relative):
                     raise Refused(f"{relative!r} is not a portable file name")
                 found[relative] = sha256(path)
@@ -129,6 +141,8 @@ def check_record(downloads: Path, found: dict[str, str], commit: str, repository
         raise Refused("the build record describes another repository, commit or run")
     if rehearsed[1] is not True:
         raise Refused("the rehearsal of this build failed")
+    if receipt.get("run_id") != run or receipt.get("archive_sha256") != found[commissioned + PACKED]:
+        raise Refused("the commissioned archive or run differs from the rehearsal receipt")
     retained = {name.removeprefix(prefix): value for name, value in found.items()
                 if name.startswith(prefix) and name != prefix + RECORD}
     if retained != recorded:

@@ -43,7 +43,10 @@ class Distribution(unittest.TestCase):
         self.build = dist.candidate.inventory(self.args.binaries, self.args.tag, self.args.commit)
         self.private_review = self.enterContext(patch.object(
             dist.candidate, "check",
-            return_value=dist.candidate.encode({"build": self.build, "record_sha256": "3" * 64}),
+            return_value=dist.candidate.encode({
+                "gate": "binary-rebuild-and-review-only", "profile": "production",
+                "build": self.build, "record_sha256": "3" * 64,
+            }),
         ))
         self.enterContext(patch.object(dist, "COSIGN_SHA256", hashlib.sha256(b"tool").hexdigest()))
         (self.args.trust / "cosign-linux-amd64").write_bytes(b"tool")
@@ -120,6 +123,7 @@ class Distribution(unittest.TestCase):
     def approve(self):
         record = dist.check(self.args)
         self.assertEqual(self.private_review.call_args.args[0].action, "verify")
+        self.assertEqual(self.private_review.call_args.args[0].profile, "production")
         self.assertEqual(len(json.loads(record)["attachments_sha256"]), 20)
         self.sign("builder", dist.candidate.encode(self.build), dist.candidate.BUILD)
         for role in ("maintainer-1", "maintainer-2"):
@@ -127,6 +131,15 @@ class Distribution(unittest.TestCase):
         self.args.action = "verify"
         self.args.review_sha256 = "3" * 64
         return record
+
+    def test_distribution_refuses_a_missing_or_test_review_profile(self):
+        review = json.loads(self.private_review.return_value)
+        del review["profile"]
+        for invalid in (review, review | {"profile": "test-environment"}):
+            self.private_review.return_value = dist.candidate.encode(invalid)
+            with self.assertRaisesRegex(ValueError, "production candidate"):
+                dist.check(self.args)
+        self.assertFalse(self.external)
 
     def test_consumer_verifies_all_files_without_private_evidence(self):
         record = self.approve()

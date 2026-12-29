@@ -42,6 +42,7 @@ plus signs and hyphens up to 128 characters.
 | Plan field | Value |
 | --- | --- |
 | `schema`, `scope` | `tatarus.route-plan.v2` and the reviewed scope |
+| `profile` | For qualification, choose `production` or `test-environment` before reviewing the plan digest. Use the same value for `qualify_1a.py --profile`. |
 | `candidate` | [Acceptance identity](../traceability/acceptance.md) with the full 40-character Git `commit`, the `deployment_sha256` of the [deployment manifest](qualify-release-1a.md#the-deployment-manifest) and the `environment` name |
 | `baseline_sha256`, `collector_sha256` | Digests of the reviewed file that describes the baseline deployment and of the collector executable |
 | `rig`, `versions` | Hardware profile name and a nonempty map of software names to exact versions |
@@ -117,10 +118,11 @@ the required precision and justify the sample size in the review. Every
 condition uses the same scheduled population, even if an outage results in
 zero successful pairs. All attempts remain in the timing distributions.
 
-The calculator still reads `tatarus.route-plan.v1` without a `budgets` field
-for historical comparisons. Only a measured v2 plan can qualify. Collect
-new observations after changing the plan or its limits. Never relabel an
-earlier capture.
+The calculator still reads `tatarus.route-plan.v1` plans without budgets and
+v2 plans without a profile for historical comparisons. Qualification requires a measured v2 plan
+whose profile matches the review. The capture pins that choice through
+`plan_sha256`. Collect new observations whenever the plan changes, including
+its profile or limits. Never relabel an earlier capture.
 
 ### Bind the workload
 

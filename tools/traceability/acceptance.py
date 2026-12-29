@@ -11,11 +11,16 @@ from urllib.parse import urlsplit
 
 import coverage
 import evidence
+import qualification_profile as profile
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
 MATRIX = DOCS / "traceability" / "acceptance.json"
 RELEASE_1A = tuple(f"RC-{index}" for index in range(1, 11))
-STATES = {"Not met", "Shown in a library", "Shown on the path"}
+QUALIFIED_STATE = {
+    profile.PRODUCTION: "Shown on the path",
+    profile.TEST_ENVIRONMENT: "Shown in a test environment",
+}
+STATES = {"Not met", "Shown in a library", *QUALIFIED_STATE.values()}
 LEVELS = ("library", "integrated", "deployed", "independent")
 DEFERRAL_DECISION = (
     "https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7592365448"
@@ -121,8 +126,10 @@ def verify_results(matrix: dict, gates: set[str]) -> set[str]:
     return shown
 
 
-def release_observations(output: dict, expected: dict) -> list[dict]:
-    """Select all ten deployed passes, in contract order, for the requested build."""
+def release_observations(output: dict, expected: dict, qualification: str) -> list[dict]:
+    """Select the ten passes for exactly the requested build and profile."""
+    if profile.require_profile(output.get("profile")) != profile.require_profile(qualification):
+        raise ValueError("dashboard profile differs from requested review")
     if output["candidate"] is None or output["candidate"] != expected:
         raise ValueError("missing or mismatched deployment candidate")
     claims = [row for row in output["gates"] if "phase" not in row]
@@ -133,9 +140,9 @@ def release_observations(output: dict, expected: dict) -> list[dict]:
     results = {row["id"]: row["result"] for row in rows if row["result"] is not None}
     passed = verify_results({"candidate": expected, "results": results}, set(RELEASE_1A))
     missing = [row["id"] for row in rows
-               if row["id"] not in passed or row["state"] != "Shown on the path"]
+               if row["id"] not in passed or row["state"] != QUALIFIED_STATE[qualification]]
     if missing:
-        raise ValueError("missing deployed passes for " + ", ".join(missing))
+        raise ValueError(f"missing {qualification} passes for " + ", ".join(missing))
     return rows
 
 
@@ -157,6 +164,7 @@ def report(
 ) -> dict:
     if matrix["schema_version"] != 1 or not required_text(matrix["route"]):
         raise ValueError("unknown acceptance schema or missing route")
+    qualification = profile.require_profile(matrix.get("profile"))
     claims = matrix["claims"]
     if not claims or claims.keys() != states.keys():
         raise ValueError("contract and matrix claims disagree")
@@ -178,10 +186,12 @@ def report(
     if not expected or expected != {k: v["phase"] for k, v in gates.items()}:
         raise ValueError("exit gate set or phase disagrees with the roadmap")
     shown = verify_results(matrix, claims.keys() | gates.keys())
-    if shown & claims.keys() != {
-        key for key, value in states.items() if value[0] == "Shown on the path"
-    }:
-        raise ValueError("contract path claims disagree with recorded results")
+    deployed = shown if qualification == profile.PRODUCTION else set()
+    test_environment = shown if qualification == profile.TEST_ENVIRONMENT else set()
+    for selected, passes in ((profile.PRODUCTION, deployed), (profile.TEST_ENVIRONMENT, test_environment)):
+        declared = {key for key, value in states.items() if value[0] == QUALIFIED_STATE[selected]}
+        if passes & claims.keys() != declared:
+            raise ValueError(f"contract {selected} claims disagree with recorded results")
     rows = []
     for key, (owner, test) in claims.items():
         if not required_text(owner) or not required_text(test):
@@ -214,11 +224,13 @@ def report(
     counts = Counter(item["covers"] for item in entries)
     return {
         "candidate": matrix["candidate"],
+        "profile": qualification,
         **({"tree": matrix["tree"]} if "tree" in matrix else {}),
-        "claims": {"deployed": len(shown & claims.keys()), "total": len(claims)},
+        "claims": {"deployed": len(deployed & claims.keys()),
+                   "test_environment": len(test_environment & claims.keys()), "total": len(claims)},
         "phase_gates": {
             phase: {
-                "observed": sum(k in shown for k, p in expected.items() if p == phase),
+                "observed": sum(k in deployed for k, p in expected.items() if p == phase),
                 "total": list(expected.values()).count(phase),
             }
             for phase in phases

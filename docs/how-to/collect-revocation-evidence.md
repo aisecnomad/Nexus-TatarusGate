@@ -21,30 +21,45 @@ installed release and `IMAGES` to the image inventory of its build. `init`
 refuses any other file. Obtain `DEADLINE_NS` from the approved route
 configuration.
 
+Choose the profile before collecting measurements. Use `production` for
+30 days or `test-environment` for the [60-minute test](qualify-test-environment-1a.md).
+Set `PROFILE` to that exact name. Each profile needs its own store.
+
 ```sh
 set -eu
 umask 077
-state="$PRIVATE/rc6-history"
+state="$PRIVATE/rc6-history-$PROFILE"
 rc6() {
   python3 -I -B "$POLICY/tools/traceability/revocation_capture.py" "$state" "$@"
 }
-rc6 init --commit "$COMMIT" --environment "$ENVIRONMENT" \
+rc6 init --profile "$PROFILE" --commit "$COMMIT" --environment "$ENVIRONMENT" \
   --deployment "$DEPLOYMENT" --image-inventory "$IMAGES" \
   --deadline-ns "$DEADLINE_NS"
 rc6 status
 ```
 
-Save the returned `candidate` with the release request. It includes the
-deployment file digest. A new candidate or deadline requires a new series.
+Save the returned `candidate` and `profile` with the release request. The
+candidate includes the deployment file digest. Each later command reads and
+reports the stored profile. A new profile, candidate or deadline requires
+a new series.
 Keep the original observations, signatures, returned hashes and failures
 in an independent protected archive. The local database is a working copy.
 Its integrity depends on the operator and host. Never open a database
 received from a supplier.
 
+An existing store created before profiles were available reports
+`legacy_store: true`. It keeps its 30-day production rules and accepts
+only the original untagged inputs. Continue using its existing directory
+without running `init` again. Do not relabel archived receipts. The
+observation checker refuses its export unless the `deployment_sha256` in its
+`candidate` is the digest of the [deployment manifest](qualify-release-1a.md#the-deployment-manifest).
+
 ## Feed the operator's measurements
 
 Use regular UTF-8 JSON files, each at most 32 MiB. Every input is an object
 with `schema`, `scope` set to `measured`, and the exact `candidate` object.
+New stores require a matching top-level `profile` on every roster, minute
+(including every archive line) and boundary file.
 The table lists all additional fields. Use integers for counts, times and
 durations. Times ending in `_ms` use UTC epoch milliseconds except for
 heartbeat age. Use opaque labels and keep secrets out of these files.
@@ -92,8 +107,9 @@ slot and blocks the window. Retain the failure and investigate. Never retry a
 failed drill with a replacement result. Only an authenticated original can
 fill a missing minute.
 
-`status` reports the latest 43,200 closed minutes, including those before
-collection began. It lists gaps as half-open ranges `[start_ms, end_ms)` in
+`status` reports the latest 43,200 closed UTC minutes for production or 60
+for the test environment, including those before collection began.
+It lists gaps as half-open ranges `[start_ms, end_ms)` in
 `gaps_ms` and unsuccessful slots in `failed_slots_ms`. Alert on new gaps or
 failures. The command can succeed while the population is incomplete.
 `complete_population` is a coverage check only. The percentile and boundary
@@ -101,8 +117,9 @@ checks run at export.
 
 ## Import an authenticated archive
 
-Use `import-day` to load up to 1,440 consecutive closed minutes in one
-invocation. For a full 30-day window, use 30 daily files or smaller batches.
+Use `import-day` to load consecutive closed minutes. One invocation accepts
+up to 1,440 minutes for production or 60 for the test environment.
+For a full 30-day window, use 30 daily files or smaller batches.
 Obtain each SHA-256 digest from an independently authenticated manifest.
 Verify the collector, signatures and actual measurements before import.
 The digest check only compares bytes.
@@ -141,19 +158,26 @@ separately authenticated heartbeat boundary file. Repeat the export to
 a fresh location for a later rolling window.
 
 ```sh
-rc6 export --boundary "$REVIEWED_BOUNDARY" --output "$PRIVATE/rc6-window"
+rc6 export --boundary "$REVIEWED_BOUNDARY" --output "$PRIVATE/rc6-window-$PROFILE"
 ```
 
-The command assembles 30 ordered daily files and runs the same evaluator as
-the release qualifier before publishing `RC-6.00` through `RC-6.29` and
-`RC-6.capture`. It checks all gateway pairs, counts disconnected nodes,
-computes the dispatch p99 over every connected pair and enforces the strict
-one-second threshold. It also checks the mint and arrival bounds and both
-heartbeat cases. Discard any incomplete output after interruption.
+The command runs the release evaluator before publishing `RC-6.capture`
+and its ordered data files. The capture and its `observations` both record
+the profile. Both profiles enforce the mint and arrival bounds, both
+heartbeat cases and a dispatch p99 strictly below one second.
+
+- Production publishes `RC-6.00` through `RC-6.29`, counts disconnected
+  gateways and computes the p99 across all connected pairs.
+- The test environment publishes one file, `RC-6.00`. Every gateway must
+  have a connected sample in all 60 minutes. The p99 for each gateway is
+  its slowest sample. The result reports `supports_thirty_day_claim: false`.
+
+Discard incomplete output after an interruption.
 
 Compare the printed capture digest and measurements with the independent
 archive. The command always reports `release_authorized` as false. It leaves
 the `RC-6` acceptance index to the reviewer. Follow the
 [index and review procedure](qualify-release-1a.md#files-in-proofs) and run
-`check_observations --claim RC-6 --include-series` there to retain the slowest
-gateway for every minute. No collection command updates the dashboard.
+`qualify_1a.py` with the same `--profile` and `--claim RC-6 --include-series`
+to retain the slowest gateway for every minute. No collection command updates
+the dashboard.

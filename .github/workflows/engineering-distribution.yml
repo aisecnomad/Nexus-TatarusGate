@@ -10,6 +10,13 @@ name: Pre-Release 1a engineering distribution
 # of them, so the image it runs holds the bytes that the first job retained.
 on:
   workflow_call:
+    inputs:
+      read_diagnostics:
+        type: boolean
+        default: false
+      sample_minutes:
+        type: number
+        default: 0
   workflow_dispatch:
 
 permissions:
@@ -193,7 +200,7 @@ jobs:
     name: Distroless composite chart, Trivy gate, and Calico isolation rehearsal
     needs: distribution
     runs-on: ubuntu-24.04
-    timeout-minutes: 115
+    timeout-minutes: 240
     env:
       CARGO_INCREMENTAL: '0'
       PYTHONDONTWRITEBYTECODE: '1'
@@ -300,8 +307,11 @@ jobs:
       - name: Preserve executable modes in the downloadable artifact
         id: bundle
         run: |
+          set -euo pipefail
           tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --format=%ct HEAD)" \
             -cf "$RUNNER_TEMP/engineering-distribution.tar" -C "$RUNNER_TEMP" engineering-distribution
+          checksum=$(sha256sum < "$RUNNER_TEMP/engineering-distribution.tar")
+          printf 'sha256=%s\n' "${checksum%% *}" >> "$GITHUB_OUTPUT"
       - name: Install pinned kind v0.33.0 and kubectl v1.37.0
         id: clients
         run: |
@@ -332,6 +342,20 @@ jobs:
         run: |
           python3 -I -B deploy/rehearsal/commission/kind_read.py "$RUNNER_TEMP/engineering-distribution" \
             --report "$RUNNER_TEMP/commissioned-read.json"
+      - name: Bind the read receipt to the retained archive
+        env:
+          ARCHIVE_SHA256: ${{ steps.bundle.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          # Repack the directory used by both rehearsals and require the original bytes.
+          [[ "$ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --format=%ct HEAD)" \
+            -cf - -C "$RUNNER_TEMP" engineering-distribution | cmp - "$RUNNER_TEMP/engineering-distribution.tar"
+          printf '%s  %s\n' "$ARCHIVE_SHA256" "$RUNNER_TEMP/engineering-distribution.tar" | sha256sum --check --strict
+          receipt="$RUNNER_TEMP/commissioned-read.json"
+          jq -e --arg digest "$ARCHIVE_SHA256" --arg run "$GITHUB_RUN_ID" \
+            'select(.success == true) | .archive_sha256 = $digest | .run_id = $run' "$receipt" > "$receipt.new"
+          mv "$receipt.new" "$receipt"
       - name: Retain commissioned engineering distribution, scan summary, and public receipts
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -345,3 +369,26 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
           compression-level: 1
+
+      - name: Observe authenticated reads on a fresh cluster with the scanned distribution
+        if: inputs.read_diagnostics
+        timeout-minutes: 90
+        env:
+          HELM: ${{ runner.temp }}/helm/helm
+          CARGO_TARGET_DIR: ${{ runner.temp }}/commission-cargo-target
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          SAMPLE_MINUTES: ${{ inputs.sample_minutes }}
+        run: |
+          python3 -I -B deploy/rehearsal/commission/qualify_kind.py \
+            "$RUNNER_TEMP/engineering-distribution" \
+            --output "$RUNNER_TEMP/qualification" --sample-minutes "$SAMPLE_MINUTES"
+      - name: Retain only public read diagnostics
+        if: ${{ !cancelled() && inputs.read_diagnostics }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-environment-read-diagnostics-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/qualification/commissioned-read.json
+            ${{ runner.temp }}/qualification/run-report.json
+          if-no-files-found: warn
+          retention-days: 14

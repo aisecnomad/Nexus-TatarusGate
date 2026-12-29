@@ -47,8 +47,7 @@ and said nothing about the images they ran.
 
 - The rehearsal job now waits for the distribution job. In run 52461498026 they
   took 34 and 16 minutes side by side, 6 of the 16 in a `build.sh` that
-  compiled. One after the other they should need about 45 minutes. Their limits
-  stay at 90 and 115 minutes.
+  compiled. One after the other they should need about 45 minutes.
 - The signed artifact grows by the five programs.
 - A local `build.sh` needs a clean clone of the canonical repository and
   compiles for about 15 minutes, unless it is given a candidate.

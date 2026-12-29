@@ -96,9 +96,14 @@ impl ReplicaUnion {
 }
 
 impl Prefix {
-    pub(super) fn new(replica: &SpiffeId) -> Self {
+    pub(super) fn new(replica: &SpiffeId, profile: crate::WalProfile) -> Self {
         let mut hash = Sha256::new();
-        hash.update(b"tatarusgate/wal-prefix/v1\0");
+        // Preserve production checkpoint bytes and separate even empty test logs.
+        if profile.is_test_environment() {
+            hash.update(b"tatarusgate/wal-prefix/test-environment/v1\0");
+        } else {
+            hash.update(b"tatarusgate/wal-prefix/v1\0");
+        }
         hash.update(replica.as_str().as_bytes());
         Self {
             position: 0,

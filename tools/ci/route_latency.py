@@ -9,7 +9,9 @@ from pathlib import Path
 import re
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "traceability")]
+import qualification_profile
 from reference_rig import MAX_REPORT_BYTES, hex_value, percentiles, read_measurement, require
 
 
@@ -59,10 +61,17 @@ def validate_budgets(plan):
 
 def validate_plan(plan):
     budgeted = isinstance(plan, dict) and plan.get("schema") == BUDGETED_PLAN
-    fields(plan, {"schema", "scope", "candidate", "baseline_sha256", "rig", "versions",
-                  "bundles", "collector_sha256", "request_mix", "workload_sha256",
-                  "caches_warm", "concurrency", "warmup_ms", "window_ms", "attempts",
-                  "dependencies"} | ({"budgets"} if budgeted else set()))
+    expected = {"schema", "scope", "candidate", "baseline_sha256", "rig", "versions",
+                "bundles", "collector_sha256", "request_mix", "workload_sha256",
+                "caches_warm", "concurrency", "warmup_ms", "window_ms", "attempts",
+                "dependencies"}
+    if budgeted:
+        expected.add("budgets")
+        # Historical comparisons can omit a profile. Qualification requires one.
+        if "profile" in plan:
+            qualification_profile.require_profile(plan["profile"])
+            expected.add("profile")
+    fields(plan, expected)
     require((budgeted or plan["schema"] == "tatarus.route-plan.v1")
             and plan["scope"] in ("fixture", "measured"),
             "unknown plan schema or scope")

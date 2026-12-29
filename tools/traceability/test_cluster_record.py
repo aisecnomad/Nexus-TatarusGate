@@ -36,12 +36,23 @@ class Nodes(unittest.TestCase):
 
     def test_three_machines_with_a_log_replica_each_are_accepted(self):
         nodes, pods = inventory()
-        self.assertEqual(cluster.check(nodes, pods), {"nodes": 3, "log_replica_nodes": 3})
-        self.assertEqual(cluster.check(nodes), {"nodes": 3})
+        self.assertEqual(cluster.check(nodes, pods),
+                         {"nodes": 3, "log_replica_nodes": 3, "profile": "production"})
+        self.assertEqual(cluster.check(nodes), {"nodes": 3, "profile": "production"})
         # A cluster installed without a cloud provider sets no providerID.
         for item in nodes["items"]:
             del item["spec"]["providerID"]
-        self.assertEqual(cluster.check(nodes, pods), {"nodes": 3, "log_replica_nodes": 3})
+        self.assertEqual(cluster.check(nodes, pods),
+                         {"nodes": 3, "log_replica_nodes": 3, "profile": "production"})
+
+    def test_kind_is_accepted_only_under_the_test_environment_profile(self):
+        nodes, pods = kind_cluster()
+        self.assertEqual(
+            cluster.check(nodes, pods, "test-environment"),
+            {"nodes": 3, "log_replica_nodes": 3, "profile": "test-environment"},
+        )
+        with self.assertRaises(ValueError):
+            cluster.check(nodes, pods, "production")
 
     def test_a_kind_cluster_is_refused_for_every_reason_at_once(self):
         nodes, pods = kind_cluster()
@@ -176,7 +187,7 @@ class Containers(unittest.TestCase):
         items = {item["metadata"]["name"][len("gateway-"):-2]: item for item in pods["items"]}
         change(items)
         pods["items"] = list(items.values())
-        return cluster.check(nodes, pods, self.deployment)
+        return cluster.check(nodes, pods, deployment=self.deployment)
 
     def refused(self, change):
         with self.assertRaises(ValueError) as caught:
@@ -305,17 +316,17 @@ class Containers(unittest.TestCase):
             armed = deploy(Path(directory), armed=True)
         nodes, pods = inventory()
         with self.assertRaisesRegex(ValueError, "^processor is not started with the manifest's --security-adapters$"):
-            cluster.check(nodes, pods, armed)
+            cluster.check(nodes, pods, deployment=armed)
         nodes, pods = inventory(armed=True)
-        cluster.check(nodes, pods, armed)
+        cluster.check(nodes, pods, deployment=armed)
         with self.assertRaisesRegex(ValueError, "^processor is not started with the manifest's --evaluation-adapters$"):
-            cluster.check(nodes, pods, self.deployment)
+            cluster.check(nodes, pods, deployment=self.deployment)
 
     def test_the_nodes_run_the_kubernetes_version_of_the_manifest(self):
         nodes, pods = inventory()
         nodes["items"][1]["status"]["nodeInfo"]["kubeletVersion"] = "v1.36.4"
         with self.assertRaisesRegex(ValueError, r"^1 node\(s\) run another Kubernetes version than the manifest names$"):
-            cluster.check(nodes, pods, self.deployment)
+            cluster.check(nodes, pods, deployment=self.deployment)
 
     def test_malformed_containers_and_statuses(self):
         for change, reason in (
@@ -339,8 +350,8 @@ class Qualifier(unittest.TestCase):
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.object(release_drills, "DAYS", 1))
-        self.enterContext(patch.object(release_drills, "MINUTES", 2))
+        self.enterContext(patch.object(release_drills.profile, "PRODUCTION_DRILL_DAYS", 1))
+        self.enterContext(patch.object(release_drills.profile, "PRODUCTION_DRILL_MINUTES", 2))
         self.enterContext(patch.object(review, "floor_sha256_for_commit",
                                        return_value=review.read(review.FLOOR)[1]))
         self.deployment = deploy(self.root)
@@ -353,7 +364,8 @@ class Qualifier(unittest.TestCase):
 
     def run_cli(self, *extra):
         args = ["--deployment", self.root / "deployment", "--image-inventory", self.root / "images",
-                "--environment", "lab", "--commit", self.identity["commit"], "--proofs", self.root, *extra]
+                "--environment", "lab", "--commit", self.identity["commit"], "--proofs", self.root,
+                "--profile", "production", *extra]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             status = review.main([str(arg) for arg in args])
@@ -380,6 +392,16 @@ class Qualifier(unittest.TestCase):
             self.assertEqual((status, out), (1, ""))
             self.assertEqual(err, "Observation review refused: cluster inventory refused: "
                                   "processor/processor runs another image than the inventory lists\n")
+
+    def test_a_test_environment_runs_the_images_of_its_build_as_well(self):
+        nodes, pods = kind_cluster()
+        pods["items"][3]["status"]["containerStatuses"][0]["imageID"] = Containers.OTHER
+        stage_cluster(self.root, self.identity, nodes, pods)
+        write(self.root / "cluster", read(self.root / "cluster") | {"profile": "test-environment"})
+        status, out, err = self.run_cli("--profile", "test-environment")
+        self.assertEqual((status, out), (1, ""))
+        self.assertEqual(err, "Observation review refused: cluster inventory refused: "
+                              "processor/processor runs another image than the inventory lists\n")
 
     def test_the_image_inventory_must_be_the_one_the_manifest_names(self):
         saved = (self.root / "images").read_bytes()
@@ -455,7 +477,7 @@ class CommandLine(unittest.TestCase):
 
     def run_cli(self, nodes, pods=OMITTED):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        args = ["--nodes", str(root / "nodes")]
+        args = ["--nodes", str(root / "nodes"), "--profile", "production"]
         (root / "nodes").write_bytes(nodes if isinstance(nodes, bytes) else json.dumps(nodes).encode())
         if pods is not self.OMITTED:
             (root / "pods").write_text(json.dumps(pods))
@@ -482,8 +504,9 @@ class CommandLine(unittest.TestCase):
 
     def test_an_operator_can_check_an_inventory_before_collecting(self):
         nodes, pods = inventory()
-        self.assertEqual(self.run_cli(nodes, pods), (0, '{"log_replica_nodes": 3, "nodes": 3}\n', ""))
-        self.assertEqual(self.run_cli(nodes), (0, '{"nodes": 3}\n', ""))
+        self.assertEqual(self.run_cli(nodes, pods),
+                         (0, '{"log_replica_nodes": 3, "nodes": 3, "profile": "production"}\n', ""))
+        self.assertEqual(self.run_cli(nodes), (0, '{"nodes": 3, "profile": "production"}\n', ""))
         status, out, err = self.run_cli(*kind_cluster())
         self.assertEqual((status, out), (1, ""))
         self.assertTrue(err.startswith("Cluster inventory refused: 3 node(s) were created by kind"))
@@ -500,7 +523,7 @@ class CommandLine(unittest.TestCase):
                              ("directory", "missing or unreadable input"), ("pipe", "expected a regular file")):
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                self.assertEqual(cluster.main(["--nodes", str(root / name)]), 1)
+                self.assertEqual(cluster.main(["--nodes", str(root / name), "--profile", "production"]), 1)
             self.assertEqual((out.getvalue(), err.getvalue()), ("", f"Cluster inventory refused: {reason}\n"))
         with patch.object(cluster, "MAX_REPORT_BYTES", 64):
             self.assertEqual(self.run_cli(nodes)[2], "Cluster inventory refused: inventory exceeds 32 MiB\n")

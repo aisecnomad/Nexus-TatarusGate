@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from copy import copy
 import hashlib
-import json
 import os
 from pathlib import Path
 import sys
@@ -60,11 +58,7 @@ def request(build: dict, review: str, inventories: Path, root: Path, builder: Pa
 
 def prepare(args: argparse.Namespace) -> bytes:
     """Each maintainer runs this on the private reports, before signing anything."""
-    private = copy(args)
-    private.action = "verify"
-    result = json.loads(candidate.check(private))
-    if result["gate"] != "binary-rebuild-and-review-only":
-        raise ValueError("candidate review did not pass")
+    result = candidate.verify_production(args)
     return request(result["build"], result["record_sha256"], args.inventories,
                    args.trust / "trusted_root.json", args.proofs / "builder.sig")
 

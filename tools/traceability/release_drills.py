@@ -7,12 +7,14 @@ from pathlib import Path
 import sys
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci"))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
 from reference_rig import hex_value, percentiles, require  # noqa: E402
 from route_latency import count, fields, identifier  # noqa: E402
+import qualification_profile as profile  # noqa: E402
 
-DAYS = 30
-MINUTES = 24 * 60
+DAYS = profile.PRODUCTION_DRILL_DAYS
+MINUTES = profile.PRODUCTION_DRILL_MINUTES
 MINUTE_MS = 60_000
 SECOND_NS = 1_000_000_000
 
@@ -79,16 +81,23 @@ def validate_minute(row, slot, rosters, deadline, now):
     return connected
 
 
-def evaluate(manifest, candidate, load_day, *, include_series=False):
+def evaluate(manifest, candidate, load_day, *, include_series=False,
+             qualification=profile.PRODUCTION):
     """Use actual last dispatch for RC-6. First denial is an additional REV-097 measure."""
-    fields(manifest, {"start_ms", "deadline_ns", "days", "boundary"})
+    qualification = profile.require_profile(qualification)
+    days_needed, minutes = profile.drill_window(qualification)
+    fields(manifest, {"start_ms", "deadline_ns", "days", "boundary", "profile"})
+    require(manifest["profile"] == qualification, "drill series profile differs from the review")
     start, deadline = manifest["start_ms"], manifest["deadline_ns"]
     days = manifest["days"]
     require(count(start) and count(deadline) and isinstance(days, list)
-            and len(days) == DAYS and all(hex_value(d, 64) for d in days)
-            and len(set(days)) == DAYS, "missing or duplicate drill day")
+            and len(days) == days_needed and all(hex_value(d, 64) for d in days)
+            and len(set(days)) == days_needed, "missing or duplicate drill day")
+    short_run = qualification == profile.TEST_ENVIRONMENT
+    if short_run:
+        require(start % MINUTE_MS == 0, "test window must start on a UTC minute")
     now = time.time_ns() // 1_000_000
-    require(start + DAYS * MINUTES * MINUTE_MS <= now, "incomplete drill window")
+    require(start + days_needed * minutes * MINUTE_MS <= now, "incomplete drill window")
     # Exercise the two boundaries separately, even if all nodes stayed connected.
     boundary = manifest["boundary"]
     fields(boundary, {"stale", "unverified"})
@@ -99,6 +108,7 @@ def evaluate(manifest, candidate, load_day, *, include_series=False):
             "missing positive read at the five-second boundary")
 
     dispatches, denials, slowest = [], [], []
+    by_gateway = {}
     other = Counter()
     maxima = {"last_mint_ns": None, "last_dispatch_ns": None, "last_arrival_ns": None}
     for day_index, pin in enumerate(days):
@@ -110,10 +120,16 @@ def evaluate(manifest, candidate, load_day, *, include_series=False):
                 and all(identifier(key) for key in day["rosters"]), "invalid inventory")
         rosters = {key: population(nodes) for key, nodes in day["rosters"].items()}
         rows = day["drills"]
-        require(isinstance(rows, list) and len(rows) == MINUTES, "missing drill minutes")
+        require(isinstance(rows, list) and len(rows) == minutes, "missing drill minutes")
         for minute, row in enumerate(rows):
-            slot = start + (day_index * MINUTES + minute) * MINUTE_MS
+            slot = start + (day_index * minutes + minute) * MINUTE_MS
             connected = validate_minute(row, slot, rosters, deadline, now)
+            if short_run:
+                # Include even a gateway that stayed disconnected for the whole run.
+                for name in row["gateways"]:
+                    samples = by_gateway.setdefault(name, [])
+                    if name in connected:
+                        samples.append(connected[name])
             mint = row["last_mint_ns"]
             if mint is not None and (maxima["last_mint_ns"] is None or mint > maxima["last_mint_ns"]):
                 maxima["last_mint_ns"] = mint
@@ -132,10 +148,20 @@ def evaluate(manifest, candidate, load_day, *, include_series=False):
                 slowest.append({"commit_ms": row["commit_ms"], "gateway": worst,
                                 "dispatch_ns": connected[worst]})
     require(dispatches, "no connected gateway measurements")
-    result = {"drills": DAYS * MINUTES, "connected_pairs": len(dispatches),
+    result = {"drills": days_needed * minutes, "connected_pairs": len(dispatches),
               "other_pairs": dict(other), "last_dispatch": percentiles(dispatches),
               "first_deny": percentiles(denials), "maxima": maxima,
-              "deadline_ns": deadline, "start_ms": start}
+              "deadline_ns": deadline, "start_ms": start, "profile": qualification,
+              "supports_thirty_day_claim": qualification == profile.PRODUCTION}
+    if short_run:
+        # ADR 0035 requires 60 connected samples per gateway. A fleet-wide p99
+        # alone could hide the slowest dispatch when several gateways took part.
+        require(all(len(samples) == minutes for samples in by_gateway.values()),
+                "expected one connected sample per gateway in every test minute")
+        per_gateway = {name: percentiles(samples) for name, samples in by_gateway.items()}
+        require(all(stats["p99_ns"] < SECOND_NS for stats in per_gateway.values()),
+                "RC-6 gateway p99 misses one second")
+        result["last_dispatch_by_gateway"] = per_gateway
     if include_series:
         result["slowest_by_drill"] = slowest
     require(result["last_dispatch"]["p99_ns"] < SECOND_NS, "RC-6 p99 misses one second")

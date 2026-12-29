@@ -66,8 +66,23 @@ fi
 
 docker buildx build --platform linux/amd64 --network none --provenance=false --no-cache --load \
     --build-arg "SOURCE_COMMIT=$SOURCE_COMMIT" --build-arg "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" \
-    --build-arg "VERSION=$version" --iidfile "$stage/image-id" "$context"
-image_id=$(cat "$stage/image-id")
+    --build-arg "VERSION=$version" --iidfile "$stage/image-id" \
+    --metadata-file "$stage/image-metadata.json" "$context"
+build_id=$(cat "$stage/image-id")
+[[ $build_id =~ ^sha256:[0-9a-f]{64}$ ]] || {
+    echo "invalid Buildx image digest" >&2
+    exit 1
+}
+image_id=$build_id
+# Buildx 0.30 with --provenance=false writes the config digest to --iidfile.
+# The loaded image is addressed by the manifest digest in the metadata file.
+if ! docker image inspect "$image_id" >/dev/null 2>&1; then
+    image_id=$(jq -er '."containerimage.digest" | select(type == "string")' "$stage/image-metadata.json")
+fi
+[[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || {
+    echo "image build did not produce an inspectable digest" >&2
+    exit 1
+}
 
 docker image inspect "$image_id" | jq -e --arg base "$base_image" '
     length == 1 and .[0].Os == "linux" and .[0].Architecture == "amd64"
@@ -128,7 +143,7 @@ if actual != expected:
 PY
 
 python3 -I "$recipe/oci-archive.py" "$stage/docker.tar" "$stage/$stem.tar" \
-    "$tag" "$image_id" > "$stage/$stem.digest"
+    "$tag" "$image_id" "$build_id" > "$stage/$stem.digest"
 
 # Publish immutable files without overwriting another invocation. The sidecar
 # appears last, once the complete archive is visible to consumers.

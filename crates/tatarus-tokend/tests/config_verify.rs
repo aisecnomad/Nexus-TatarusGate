@@ -500,6 +500,32 @@ fn pilot_config(deployment: &Deployment) -> Value {
 }
 
 #[tokio::test]
+async fn test_environment_custody_cannot_be_enabled_by_a_standalone_daemon() {
+    let deployment = Deployment::new();
+    let mut config = pilot_config(&deployment);
+    assert!(
+        !deployment
+            .load(&config)
+            .unwrap()
+            .test_environment_evaluation_custody()
+    );
+    config["test_environment_evaluation_custody"] = json!(true);
+    let configured = deployment.load(&config).unwrap();
+    assert!(configured.test_environment_evaluation_custody());
+    assert!(refused(configured.check()).contains("embedded approval pilot"));
+    assert!(refused(configured.verify()).contains("embedded approval pilot"));
+    assert!(state_files(&deployment).is_empty());
+    assert!(refused(configured.start().await).contains("embedded approval pilot"));
+    assert!(state_files(&deployment).is_empty());
+    assert!(
+        !deployment
+            .load(&deployment.config())
+            .unwrap()
+            .test_environment_evaluation_custody()
+    );
+}
+
+#[tokio::test]
 async fn approval_pilot_rejects_invalid_startup_before_recording_versions() {
     let deployment = Deployment::new();
     let other = Deployment::new();

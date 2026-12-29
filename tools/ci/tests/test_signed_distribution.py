@@ -9,6 +9,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 from tools.ci import signed_distribution as signed
 
@@ -72,8 +73,10 @@ class SignedDistributionTests(unittest.TestCase):
         return path
 
     def rehearsed(self, **changes):
+        archive = self.downloads / COMMISSIONED / signed.PACKED
         self.write(f"{COMMISSIONED}/{signed.REHEARSAL}",
-                   json.dumps({"source_commit": COMMIT, "success": True, **changes}))
+                   json.dumps({"source_commit": COMMIT, "success": True, "run_id": RUN,
+                               "archive_sha256": signed.sha256(archive), **changes}))
 
     def record(self, **changes):
         root = self.downloads / BUILD
@@ -169,6 +172,15 @@ class SignedDistributionTests(unittest.TestCase):
                 self.refused(f"the build has no {path.name}", self.stage)
                 path.write_bytes(held)
 
+    def test_stage_requires_the_rehearsed_archive_from_this_run(self):
+        for changes in ({"run_id": "13"}, {"archive_sha256": None}, {"archive_sha256": "0" * 64}):
+            with self.subTest(changes=changes):
+                self.rehearsed(**changes)
+                self.refused("differs from the rehearsal receipt", self.stage)
+        self.rehearsed()
+        self.write(f"{COMMISSIONED}/{signed.PACKED}", "changed before signing")
+        self.refused("differs from the rehearsal receipt", self.stage)
+
     def test_missing_and_empty_artifacts_are_refused(self):
         artifact = self.downloads / COMMISSIONED
         for path in artifact.iterdir():
@@ -193,6 +205,29 @@ class SignedDistributionTests(unittest.TestCase):
                 (root / name).write_text("x")
                 self.refused("is not a portable file name", self.stage)
                 (root / name).unlink()
+
+    def test_an_unreadable_subtree_cannot_escape_the_inventory(self):
+        cosign = self.signed_build()
+        unreadable = self.write(f"{COMMISSIONED}/extra/file", "unlisted").parent
+        iterdir = Path.iterdir
+
+        def read(path):
+            if path == unreadable:
+                raise PermissionError("cannot enumerate extra")
+            return iterdir(path)
+
+        with mock.patch.object(Path, "iterdir", read):
+            with self.assertRaisesRegex(PermissionError, "cannot enumerate extra"):
+                self.stage()
+            with self.assertRaisesRegex(PermissionError, "cannot enumerate extra"):
+                signed.verify(cosign, self.expected, self.downloads, self.signatures)
+
+    def test_unexpected_downloads_outside_the_two_artifacts_are_refused(self):
+        cosign = self.signed_build()
+        self.write("unlisted", "unexpected")
+        self.refused("unexpected download", self.stage)
+        self.refused("unexpected download", signed.verify,
+                     cosign, self.expected, self.downloads, self.signatures)
 
     def test_only_the_listed_form_is_read(self):
         good = self.stage()
@@ -347,6 +382,19 @@ class SigningWorkflowTests(unittest.TestCase):
         # A status function in a later job would run it after a skipped or failed one.
         self.assertEqual(self.text.count("    if: "), 1)
 
+    def test_ref_is_checked_case_sensitively_before_preparing_subjects(self):
+        header, steps = job_parts(self.code, "subjects")
+        self.assertNotIn("continue-on-error", "\n".join(header))
+        self.assertEqual(steps[0], [
+            "      - name: Require the exact main branch before signing",
+            '        run: test "$GITHUB_REF" = refs/heads/main',
+        ])
+        script = steps[0][1].split("run: ", 1)[1]
+        for ref in ("refs/heads/main", "refs/heads/Main", "refs/heads/MAIN", "refs/tags/main", ""):
+            with self.subTest(ref=ref):
+                result = subprocess.run(["bash", "-c", script], env={"GITHUB_REF": ref})
+                self.assertEqual(result.returncode, 0 if ref == "refs/heads/main" else 1)
+
     def test_the_signing_job_runs_only_the_pinned_signer(self):
         header, steps = job_parts(self.code, "signature")
         self.assertEqual(header[header.index("    permissions:"):], ["    permissions:", "      id-token: write"])
@@ -404,6 +452,49 @@ class SigningWorkflowTests(unittest.TestCase):
         engineering = code_lines((ROOT / ".github/workflows/engineering-distribution.yml").read_text(encoding="utf-8"))
         self.assertNotIn("  schedule:", engineering)
         self.assertIn("  schedule:", self.code)
+
+    def test_receipt_binds_the_exact_bundle_used_in_rehearsal(self):
+        workflow = ROOT / ".github/workflows/engineering-distribution.yml"
+        _, steps = job_parts(code_lines(workflow.read_text()), "commissioned-rehearsal")
+        bundle = next(step for step in steps if "        id: bundle" in step)
+        exercise = next(step for step in steps if "        id: commissioned" in step)
+        bind = next(step for step in steps if "          ARCHIVE_SHA256: ${{ steps.bundle.outputs.sha256 }}" in step)
+        self.assertLess(steps.index(bundle), steps.index(exercise))
+        self.assertLess(steps.index(exercise), steps.index(bind))
+
+        def execute(step, env):
+            script = textwrap.dedent("\n".join(step).split("run: |\n")[1])
+            return subprocess.run(["bash", "-c", script], env=env, cwd=ROOT, capture_output=True)
+
+        for case in ("ok", "changed archive", "changed input", "wrong digest", "failed rehearsal"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                dist = root / "engineering-distribution"
+                dist.mkdir()
+                (dist / "distribution.json").write_text("{}")
+                output = root / "output"
+                env = {"RUNNER_TEMP": tmp, "GITHUB_RUN_ID": RUN, "GITHUB_OUTPUT": str(output),
+                       "PATH": os.environ["PATH"]}
+                result = execute(bundle, env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                archive = root / signed.PACKED
+                pin = signed.sha256(archive)
+                self.assertEqual(output.read_text(), f"sha256={pin}\n")
+                receipt = root / signed.REHEARSAL
+                receipt.write_text(json.dumps({"success": case != "failed rehearsal", "source_commit": COMMIT}))
+                if case == "changed archive":
+                    archive.write_bytes(b"changed")
+                if case == "changed input":
+                    (dist / "distribution.json").write_text("changed")
+                env["ARCHIVE_SHA256"] = "0" * 64 if case == "wrong digest" else pin
+                result = execute(bind, env)
+                self.assertEqual(result.returncode == 0, case == "ok", result.stderr)
+                data = json.loads(receipt.read_bytes())
+                if case == "ok":
+                    self.assertEqual(data, {"archive_sha256": pin, "source_commit": COMMIT,
+                                            "run_id": RUN, "success": True})
+                else:
+                    self.assertNotIn("archive_sha256", data)
 
 
 if __name__ == "__main__":
