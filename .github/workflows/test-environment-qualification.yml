@@ -41,8 +41,9 @@ jobs:
             --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r tools/ci/requirements-traceability.txt
           printf '%s\n' "$RUNNER_TEMP/distribution-python/bin" >> "$GITHUB_PATH"
-      - name: Prepare the isolated Cargo cache
+      - name: Prepare the isolated Cargo cache and Debian packaging tools
         run: |
+          bash tools/ci/ubuntu-packages.sh distribution
           cargo_cache="$RUNNER_TEMP/distribution-cargo"
           mkdir -m 700 "$cargo_cache"
           printf 'CARGO_HOME=%s\n' "$cargo_cache" >> "$GITHUB_ENV"
@@ -52,7 +53,9 @@ jobs:
       - name: Preload the locked build inputs
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          # notices.py includes the standard library notices in the distribution.
+          rustup toolchain install 1.100.0 --profile minimal --component rust-docs --component clippy --component rustfmt --no-self-update
+          test -s "$(rustc +1.100.0 --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
           cargo +1.100.0 fetch --locked --target x86_64-unknown-linux-gnu
       - name: Install pinned Helm
         run: bash tools/helm/fetch_helm.sh "$RUNNER_TEMP/helm"
