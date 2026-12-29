@@ -1,8 +1,9 @@
 # Pre-release 1a engineering verification
 
-On 29 December 2026, the [single-host deployment at `5bb3930`](../engineering-results/5bb3930-local.md)
+On 29 December 2026, the [single-host deployment at `fa96832`](../engineering-results/fa96832-local.md)
 qualified **10 of 10** claims under the [small-environment requirements](qualify-local-1a.md).
 The test key signed the Debian package, tarball and a manifest covering 52 files.
+Seven additional tests passed for the shared hardware-custody check.
 The cluster results and historical comparisons below are separate.
 
 On 17 December 2026, the acceptance checker at `f935081e28c9c4a11650d9e62d6899223fa6d33e` reported **0 of 10 claims demonstrated on a deployment**. The contract covers one stock Envoy cluster, one connector, one read and one reversible write. The checks below establish which parts an operator can already reproduce and what evidence to collect from that candidate. [Release contract](../release-contract.md) · [Acceptance register](../traceability/acceptance.json)

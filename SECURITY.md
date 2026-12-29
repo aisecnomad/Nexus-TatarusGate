@@ -1,6 +1,6 @@
 # Security Policy
 
-> **Pre-Release 1a.** The [single-host engineering build](docs/engineering-results/5bb3930-local.md) includes Linux amd64 packages signed with a disposable test key. Its 10 of 10 result applies only to that test profile. The [full cluster path](docs/release-contract.md#the-path) and production distribution still require qualification. The earlier tags `v0.1.0-rc.1` and `v0.1.0` cover source only.
+> **Pre-Release 1a.** The [single-host engineering build](docs/engineering-results/fa96832-local.md) includes Linux amd64 packages signed with a disposable test key. Its 10 of 10 result applies only to that test profile. The [full cluster path](docs/release-contract.md#the-path) and production distribution still require qualification. The earlier tags `v0.1.0-rc.1` and `v0.1.0` cover source only.
 
 ---
 

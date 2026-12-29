@@ -1,0 +1,2587 @@
+{
+  "binaries_sha256": {
+    "tatarus-connector": "7358953877b6743d1098e4e0f0330bdc611e0b0e9c1357106d7b971067d36d8e",
+    "tatarus-extproc-server": "0c0de4c30cbd3cf9e7bef59b057140f743f799bef2fb43274f7ebe1c0209318c",
+    "tatarus-tokend": "1eccfd6d9a4af9bf5b38eedf99d63cb138ebdb0e9e79fb80063b387be43f27df",
+    "tatarus-wald": "58ae430c4501dabac4f804d82d43de2f17d9d7f5a6d3da526563636a6f94d5d4",
+    "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+  },
+  "collector_sha256": "27525044469d01697036d9f3bd52c982c43d20623e1d0aa70c716bdb9cf24615",
+  "commit": "fa96832d40ea37826eef1da2b36c494330bb0225",
+  "deployment": {
+    "backend_denials": [
+      401,
+      401
+    ],
+    "envoy_config_sha256": "08726169fb9f2125379aee851062c90dc3c66ed0725b2fe4c892aa1e1bc800dc",
+    "fixture_sha256": "5857e9ef33738f56a609cd69879a48ec013a61ee9af77c19fda2a5e9b3f30f67",
+    "registry_sha256": "09dda925c862228c48d16d7337af297ba4a44acfe90d0a0fa5bf2932d70de94b",
+    "roles": {
+      "backend": "tatarus-connector",
+      "connector": "tatarus-connector",
+      "gateway": "envoy",
+      "processor": "tatarus-extproc-server",
+      "revocation": "tatarusctl",
+      "tokend": "tatarus-tokend",
+      "wal-0": "tatarus-wald",
+      "wal-1": "tatarus-wald",
+      "wal-2": "tatarus-wald"
+    },
+    "roots_checked": 203,
+    "runs": {
+      "connector_offline": {
+        "backend_ns": [
+          660543,
+          431548,
+          435852,
+          325116,
+          456290,
+          462239,
+          404692,
+          497983,
+          438238,
+          498745,
+          384660,
+          360463,
+          476445,
+          630562,
+          2611335,
+          581945,
+          414092,
+          659902,
+          602948,
+          820692,
+          373087,
+          1205902,
+          775378,
+          626076,
+          702261,
+          1322652,
+          721355,
+          836277,
+          489993,
+          393386,
+          4856331,
+          435395,
+          324735,
+          347964,
+          395160,
+          475113,
+          972235,
+          391001,
+          308895,
+          341998,
+          332941,
+          368526,
+          356405,
+          353552,
+          519838,
+          480854,
+          375975,
+          374168,
+          510636,
+          405694,
+          613119,
+          421700,
+          413678,
+          535038,
+          368089,
+          337137,
+          574827,
+          384995,
+          363007,
+          383282,
+          402951,
+          522705,
+          370129,
+          387356,
+          1258530,
+          399890,
+          365997,
+          293022,
+          388556,
+          325515,
+          367484,
+          395264,
+          379429,
+          316429,
+          443648,
+          302715,
+          400944,
+          478221,
+          602607,
+          360120,
+          351510,
+          311582,
+          388394,
+          397051,
+          325942,
+          279996,
+          393066,
+          376356,
+          722184,
+          612354,
+          380334,
+          598448,
+          405879,
+          5280697,
+          482314,
+          637649,
+          1876537,
+          557160,
+          369624,
+          611624
+        ],
+        "http_status": 503,
+        "refusal": {
+          "reason": "dependency_unavailable",
+          "stage": "gate4"
+        },
+        "route_ns": [
+          8017557,
+          5612497,
+          6198446,
+          7249644,
+          5907815,
+          6478739,
+          5392380,
+          5379421,
+          5364345,
+          5217387,
+          5221170,
+          5998369,
+          15994715,
+          8709526,
+          6010096,
+          7850770,
+          5718928,
+          8647337,
+          7592110,
+          6169436,
+          5990925,
+          7786205,
+          5957915,
+          6738979,
+          5865682,
+          6310238,
+          5448395,
+          7891465,
+          5809643,
+          5285833,
+          6110532,
+          5141250,
+          5732534,
+          5730801,
+          5339836,
+          5708557,
+          6096629,
+          7160873,
+          5672809,
+          5593237,
+          4925911,
+          7140131,
+          5018580,
+          5861757,
+          6586393,
+          5493530,
+          5243448,
+          5178424,
+          7911398,
+          4885365,
+          9052586,
+          5501794,
+          5683892,
+          6087231,
+          5054009,
+          5040228,
+          5033839,
+          5343961,
+          5170426,
+          5403073,
+          5398752,
+          6941823,
+          7000643,
+          4967387,
+          7537817,
+          5159187,
+          5256059,
+          4654513,
+          4839805,
+          5304325,
+          5079793,
+          6273966,
+          5024661,
+          4379012,
+          4682114,
+          4992565,
+          5185643,
+          6393326,
+          5369193,
+          5554242,
+          5836802,
+          4818979,
+          5084001,
+          7846544,
+          6348727,
+          5089538,
+          5566520,
+          4943598,
+          5084420,
+          5928245,
+          5650080,
+          5173550,
+          8618326,
+          7898456,
+          6490123,
+          6082345,
+          5626678,
+          5259572,
+          5284474,
+          5279433
+        ]
+      },
+      "healthy": {
+        "backend_ns": [
+          548836,
+          865131,
+          452875,
+          468360,
+          667242,
+          470812,
+          714883,
+          408080,
+          482132,
+          741953,
+          477054,
+          449015,
+          462478,
+          545225,
+          578556,
+          1229138,
+          704863,
+          527606,
+          420160,
+          436438,
+          462508,
+          504837,
+          589340,
+          525439,
+          549643,
+          574037,
+          1767911,
+          1480222,
+          907904,
+          625488,
+          465830,
+          482430,
+          469772,
+          415824,
+          513612,
+          643534,
+          450550,
+          653185,
+          435256,
+          413162,
+          475711,
+          537674,
+          469295,
+          445621,
+          457868,
+          449305,
+          463815,
+          585306,
+          525768,
+          463763,
+          577250,
+          1806878,
+          2617768,
+          440337,
+          432690,
+          493876,
+          446055,
+          589071,
+          474248,
+          613329,
+          401640,
+          499004,
+          442653,
+          651205,
+          521945,
+          506509,
+          508452,
+          449687,
+          428190,
+          509838,
+          496388,
+          401721,
+          340153,
+          361382,
+          451287,
+          330958,
+          387686,
+          508328,
+          774529,
+          418684,
+          398608,
+          517003,
+          680772,
+          384832,
+          351104,
+          349371,
+          534189,
+          311735,
+          1091149,
+          371993,
+          931069,
+          406464,
+          407492,
+          519513,
+          355507,
+          470335,
+          435766,
+          415190,
+          392678,
+          800861
+        ],
+        "http_status": 200,
+        "route_ns": [
+          227924102,
+          188572477,
+          196976861,
+          196318983,
+          204693037,
+          186764910,
+          194242739,
+          198900661,
+          233031016,
+          155553013,
+          209929871,
+          193897780,
+          198464673,
+          192938204,
+          219389708,
+          220011613,
+          176452941,
+          198584083,
+          199043981,
+          197613941,
+          197396804,
+          196329511,
+          200416345,
+          197667325,
+          198617662,
+          225273409,
+          186797413,
+          188720857,
+          193661072,
+          195767483,
+          200914344,
+          198779528,
+          198211578,
+          199528484,
+          200014954,
+          198795430,
+          211966747,
+          189763008,
+          199029983,
+          200379812,
+          197954363,
+          198487773,
+          202501834,
+          196986072,
+          206042195,
+          194799575,
+          214507925,
+          187382392,
+          201940237,
+          191055041,
+          202165604,
+          194240871,
+          196807439,
+          199918132,
+          201256382,
+          205093941,
+          207942944,
+          191340387,
+          198874938,
+          202661051,
+          198189987,
+          197691552,
+          199918652,
+          198129921,
+          196787989,
+          198678539,
+          196296871,
+          196974845,
+          197342000,
+          198882177,
+          192188625,
+          199952026,
+          198332317,
+          198974238,
+          197451142,
+          198331565,
+          197887609,
+          195820543,
+          199453465,
+          197934693,
+          197269722,
+          198258570,
+          198521407,
+          198343924,
+          199306730,
+          198192042,
+          198804874,
+          200746165,
+          196296768,
+          199076542,
+          198434208,
+          195022699,
+          199384496,
+          198279504,
+          200129086,
+          197177185,
+          198503503,
+          201636949,
+          198204152,
+          196310834
+        ]
+      }
+    },
+    "signed_policy_sha256": "ffcbbe132781552c76c35d3ea4ffb62134366cdeb82fabcb497c4058d942a621",
+    "trust_root_sha256": "26564779991382ded8c8bf23f19b766b072a14bf552bbf1f24d4b15e0c7ee269",
+    "ungranted_write": {
+      "http_status": 403,
+      "reason": "tool_unavailable",
+      "stage": "gate4"
+    },
+    "wal": {
+      "access_sha256": "ef185770050a73c21155e5910d931491fdff8308932afae3081fee1aa8548c61",
+      "exchange_mints": 100,
+      "not_sent": 0,
+      "quorum": 2,
+      "records_per_replica": [
+        504,
+        503,
+        503
+      ],
+      "replicas": 3,
+      "root_mints": 203,
+      "uncommitted_intents": 1,
+      "verified_reads": 100
+    },
+    "wal_access_sha256": "ef185770050a73c21155e5910d931491fdff8308932afae3081fee1aa8548c61",
+    "wal_quorum_loss": {
+      "http_status": 503,
+      "reason": "record_unavailable",
+      "stage": "gate7"
+    }
+  },
+  "envoy_sha256": "1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc",
+  "finished_utc": "2026-12-29T18:51:26Z",
+  "floor_sha256": "c5eb7366d750844d19b2d18d22ccdd179cb33c1c3b57aeaf7f3061ee4ad72e7a",
+  "host": {
+    "logical_cpus": 5,
+    "platform": "Linux-x86_64"
+  },
+  "profile": "single-host",
+  "release_authorized": false,
+  "revocation": {
+    "binary_sha256": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac",
+    "commit": "fa96832d40ea37826eef1da2b36c494330bb0225",
+    "end_ns": 10543389174226,
+    "finished_ms": 1798570285670,
+    "recovery": {
+      "checkpoint_sha256": "cd4c4f9a9a5aee5e5fd275bb5f3028f5fbbc5d0ac10d44c10193e34a396dd710",
+      "journal_sha256": "6ff8fb35a4dce850b4d2b7c2c5ae1a7134485b1dabe674c401b4ba5309470ca3",
+      "receipts_sha256": "6d5bbf78f424cd4203f0389787dc645ffaf4293001678e19b131f52a12596b5c"
+    },
+    "release_authorized": false,
+    "samples": [
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10534052500054,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10534052893097,
+            "gateway": "watcher-1",
+            "latency_ns": 393043,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10534052872718,
+            "gateway": "watcher-2",
+            "latency_ns": 372664,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "d2597ee664d8caf8759595b13c9d0caa6652fe31f389a60b0b3f359bb29a37db",
+          "sequence": 1
+        },
+        "run": "237cd8c5416c414e940fbccaf6653f4a",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10534052893097,
+          "gateway": "watcher-1",
+          "latency_ns": 393043,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570276154
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10534237884035,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10534238308606,
+            "gateway": "watcher-1",
+            "latency_ns": 424571,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10534238425785,
+            "gateway": "watcher-2",
+            "latency_ns": 541750,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "b4ac88bc32ee3d29c5605e1b8a2fc62ab013a4fc8703c0ce05fc82d9642e777a",
+          "sequence": 1
+        },
+        "run": "d5afcb1611574742a603da8606d7ea92",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10534238425785,
+          "gateway": "watcher-2",
+          "latency_ns": 541750,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570276344
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10534383133973,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10534383459699,
+            "gateway": "watcher-1",
+            "latency_ns": 325726,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10534383375064,
+            "gateway": "watcher-2",
+            "latency_ns": 241091,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "c36b3c58f554f190421dfff03072f76b1149976a133312dfb339f197119a9b87",
+          "sequence": 1
+        },
+        "run": "bd068347c946438c8e936beba1f129a2",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10534383459699,
+          "gateway": "watcher-1",
+          "latency_ns": 325726,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570276524
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10534594533139,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10534594958275,
+            "gateway": "watcher-1",
+            "latency_ns": 425136,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10534594949714,
+            "gateway": "watcher-2",
+            "latency_ns": 416575,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "4196b63262887a8ffe7e766e62ea5dc4a5531a71ddde362c4c5c7e8a4963385b",
+          "sequence": 1
+        },
+        "run": "228a2ed22e084b91839b4bc46aed6524",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10534594958275,
+          "gateway": "watcher-1",
+          "latency_ns": 425136,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570276671
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10534775581080,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10534776155274,
+            "gateway": "watcher-1",
+            "latency_ns": 574194,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10534775986793,
+            "gateway": "watcher-2",
+            "latency_ns": 405713,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "e59a7f301004ee26104778d7d32ca8a4e580bbb78e68efcfd6ced01467df6c73",
+          "sequence": 1
+        },
+        "run": "c80d4f7fb37441ff82beef9a7fba8f45",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10534776155274,
+          "gateway": "watcher-1",
+          "latency_ns": 574194,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570276881
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10534993459329,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10534993883083,
+            "gateway": "watcher-1",
+            "latency_ns": 423754,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10534993883035,
+            "gateway": "watcher-2",
+            "latency_ns": 423706,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "10da24c100ae80c3629b946bcc669495c40bbc6725e88625d81a2bf1a7d03bc4",
+          "sequence": 1
+        },
+        "run": "d277205f6b204ef79a5889beb1143062",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10534993883083,
+          "gateway": "watcher-1",
+          "latency_ns": 423754,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570277062
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10535185312397,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10535186139010,
+            "gateway": "watcher-1",
+            "latency_ns": 826613,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10535185865441,
+            "gateway": "watcher-2",
+            "latency_ns": 553044,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "641a0b5b635eb4305d755161a088175f4c47b1f99d94bf258be0294e16732bea",
+          "sequence": 1
+        },
+        "run": "400666cd9acc40ae8a7ae223cccc1c40",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10535186139010,
+          "gateway": "watcher-1",
+          "latency_ns": 826613,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570277280
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10535406460080,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10535406819405,
+            "gateway": "watcher-1",
+            "latency_ns": 359325,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10535406819546,
+            "gateway": "watcher-2",
+            "latency_ns": 359466,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "26d5818e68f7992baf1a2a9a9d3780d54adcef47f57f31c53c73aee8415d9289",
+          "sequence": 1
+        },
+        "run": "42acd157da3c4e82aa50df0605e47b2e",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10535406819546,
+          "gateway": "watcher-2",
+          "latency_ns": 359466,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570277472
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10535587811888,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10535588364436,
+            "gateway": "watcher-1",
+            "latency_ns": 552548,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10535588589984,
+            "gateway": "watcher-2",
+            "latency_ns": 778096,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "bf8531dd8600fabed4f26229c8aa2711d609f1c0f913e288dc012e4e63b29631",
+          "sequence": 1
+        },
+        "run": "9cd8791eaaa9478b898635dadd960118",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10535588589984,
+          "gateway": "watcher-2",
+          "latency_ns": 778096,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570277693
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10535763373238,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10535763776027,
+            "gateway": "watcher-1",
+            "latency_ns": 402789,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10535763750164,
+            "gateway": "watcher-2",
+            "latency_ns": 376926,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "96c02f34c1c7cf541924894504b69188b6ecc90236a1d2d3c038a4ca1ba1a592",
+          "sequence": 1
+        },
+        "run": "c8ad9568787e4e1f83d4c26f617c594b",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10535763776027,
+          "gateway": "watcher-1",
+          "latency_ns": 402789,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570277874
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10535940527935,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10535940862226,
+            "gateway": "watcher-1",
+            "latency_ns": 334291,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10535940927765,
+            "gateway": "watcher-2",
+            "latency_ns": 399830,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "94cbd9579539ba4b5d57888e4db3f7a5c5dbee1dc899d5f2bb1f8266d2251d47",
+          "sequence": 1
+        },
+        "run": "6353052943c843fd9eef063545ec3f0f",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10535940927765,
+          "gateway": "watcher-2",
+          "latency_ns": 399830,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570278049
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10536145132087,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10536145717003,
+            "gateway": "watcher-1",
+            "latency_ns": 584916,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10536145652917,
+            "gateway": "watcher-2",
+            "latency_ns": 520830,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "a2b4da9c0d6aafaac3e2d5d991c7a5a2e3e8e638a0dac7bdd350b8b91956c291",
+          "sequence": 1
+        },
+        "run": "efdd3d1bf1de48918771fd778cb24c79",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10536145717003,
+          "gateway": "watcher-1",
+          "latency_ns": 584916,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570278226
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10536327694872,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10536328117021,
+            "gateway": "watcher-1",
+            "latency_ns": 422149,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10536328162545,
+            "gateway": "watcher-2",
+            "latency_ns": 467673,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "c0b64db41cbedf43a22d20cfdc81eb2608e9cdd778f076782e7ae62774e9cf64",
+          "sequence": 1
+        },
+        "run": "a41353d4a4c34c9a8d268625850506a6",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10536328162545,
+          "gateway": "watcher-2",
+          "latency_ns": 467673,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570278432
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10536504714044,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10536505363295,
+            "gateway": "watcher-1",
+            "latency_ns": 649251,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10536505126824,
+            "gateway": "watcher-2",
+            "latency_ns": 412780,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "750c9151b9f9c8de9672a1493d56f50a53cfd111efe7c1bf7fba55c8c4633e90",
+          "sequence": 1
+        },
+        "run": "492aa3bffa7a4262a234e686a0a04d23",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10536505363295,
+          "gateway": "watcher-1",
+          "latency_ns": 649251,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570278614
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10536690943424,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10536691502671,
+            "gateway": "watcher-1",
+            "latency_ns": 559247,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10536691364904,
+            "gateway": "watcher-2",
+            "latency_ns": 421480,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "c6baaf8c10b50c0274e534341dc2ebf8ca4dcf40f2da8f370f4603dc2da44aa0",
+          "sequence": 1
+        },
+        "run": "45759b8f5df1450e961d4a0ab1d0b689",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10536691502671,
+          "gateway": "watcher-1",
+          "latency_ns": 559247,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570278791
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10536883918560,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10536884352907,
+            "gateway": "watcher-1",
+            "latency_ns": 434347,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10536884628408,
+            "gateway": "watcher-2",
+            "latency_ns": 709848,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "ba5e6faa8d2b38c7c3b5e38a5126afa672be6ba6a3a69101974e41328af5e09d",
+          "sequence": 1
+        },
+        "run": "7170230070014b21acd0781cc99ca75d",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10536884628408,
+          "gateway": "watcher-2",
+          "latency_ns": 709848,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570278977
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10537074476172,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10537075227170,
+            "gateway": "watcher-1",
+            "latency_ns": 750998,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10537074954257,
+            "gateway": "watcher-2",
+            "latency_ns": 478085,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "4254ab49a4e36a0a673bb0d00d6d01b925edb27ec194d1442475c65243753419",
+          "sequence": 1
+        },
+        "run": "de7d5b6caa3c48f4a48efd02a61301e0",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10537075227170,
+          "gateway": "watcher-1",
+          "latency_ns": 750998,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570279170
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10537257118113,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10537257602723,
+            "gateway": "watcher-1",
+            "latency_ns": 484610,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10537257599243,
+            "gateway": "watcher-2",
+            "latency_ns": 481130,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "3129f77d12fabf1aa13113d6e7dc3b070029010a242930d1db01bb87ac0eb66d",
+          "sequence": 1
+        },
+        "run": "03b3b7bb88b746dba4c71eaea6b15769",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10537257602723,
+          "gateway": "watcher-1",
+          "latency_ns": 484610,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570279361
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10537429228745,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10537429616000,
+            "gateway": "watcher-1",
+            "latency_ns": 387255,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10537429606620,
+            "gateway": "watcher-2",
+            "latency_ns": 377875,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "533eee1bb3bc0d2e3f7f0a7c7ebcb3e4e767eca0d9a18b1be72e7f5e4de30257",
+          "sequence": 1
+        },
+        "run": "3967a1dd9b354f64bb2b04a052c9e496",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10537429616000,
+          "gateway": "watcher-1",
+          "latency_ns": 387255,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570279543
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10537638192434,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10537638571476,
+            "gateway": "watcher-1",
+            "latency_ns": 379042,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10537638627408,
+            "gateway": "watcher-2",
+            "latency_ns": 434974,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "b3b78657005b6a0baf10e155da755faee0feb77c8ee8ada80cbca7fda1f15688",
+          "sequence": 1
+        },
+        "run": "b564a5c2c74f4ebcae702d495e310ea3",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10537638627408,
+          "gateway": "watcher-2",
+          "latency_ns": 434974,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570279715
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10537853109976,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10537853478564,
+            "gateway": "watcher-1",
+            "latency_ns": 368588,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10537853963437,
+            "gateway": "watcher-2",
+            "latency_ns": 853461,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "4dd060b84829375db982461e6defb7f82aaf31a2881d17898f27eda00236c4c7",
+          "sequence": 1
+        },
+        "run": "f4da03176dc449949cdbc459daf92d69",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10537853963437,
+          "gateway": "watcher-2",
+          "latency_ns": 853461,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570279924
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10538065603744,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10538066246329,
+            "gateway": "watcher-1",
+            "latency_ns": 642585,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10538066254189,
+            "gateway": "watcher-2",
+            "latency_ns": 650445,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "aaeacf232ba0ae17f68f8fb34c938706b6fc0335f790d4d71933250034b65251",
+          "sequence": 1
+        },
+        "run": "afd9881c842940d782e764d237769b9b",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10538066254189,
+          "gateway": "watcher-2",
+          "latency_ns": 650445,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570280139
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10538246431037,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10538246891217,
+            "gateway": "watcher-1",
+            "latency_ns": 460180,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10538247023902,
+            "gateway": "watcher-2",
+            "latency_ns": 592865,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "956f785b5e35f34e48c6497d28b01a419eac69be035f5ccc467346c235181102",
+          "sequence": 1
+        },
+        "run": "5b0a4e2a018047ed9af402032425bcda",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10538247023902,
+          "gateway": "watcher-2",
+          "latency_ns": 592865,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570280352
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10538430012285,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10538430405063,
+            "gateway": "watcher-1",
+            "latency_ns": 392778,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10538430371006,
+            "gateway": "watcher-2",
+            "latency_ns": 358721,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "8e7cc981043d80db11f129f0aa11a224b0ff000c1f8425a1736e92ae17458bbc",
+          "sequence": 1
+        },
+        "run": "d82b6228486c4c2eb487350023e5d99a",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10538430405063,
+          "gateway": "watcher-1",
+          "latency_ns": 392778,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570280532
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10538709070220,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10538709541653,
+            "gateway": "watcher-1",
+            "latency_ns": 471433,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10538709493699,
+            "gateway": "watcher-2",
+            "latency_ns": 423479,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "ff5791b3f62cc881987274945069bc38774c89fde0d7deebd6e10c87a0b7303a",
+          "sequence": 1
+        },
+        "run": "ea34348e9f294c62b5f4a68a340787a0",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10538709541653,
+          "gateway": "watcher-1",
+          "latency_ns": 471433,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570280716
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10538890162122,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10538890505112,
+            "gateway": "watcher-1",
+            "latency_ns": 342990,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10538890842041,
+            "gateway": "watcher-2",
+            "latency_ns": 679919,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "abdf2350117fadebb506a3ea144bc6080686de37cf65122d1a17ce568eb38013",
+          "sequence": 1
+        },
+        "run": "fcba30e1976f42b6b2053c6b999d8e12",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10538890842041,
+          "gateway": "watcher-2",
+          "latency_ns": 679919,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570280996
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10539071552173,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10539071912803,
+            "gateway": "watcher-1",
+            "latency_ns": 360630,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10539071915071,
+            "gateway": "watcher-2",
+            "latency_ns": 362898,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "a106121bcc17405019484fb2a33311897644039b194109d5a568b4cd7eb7c89f",
+          "sequence": 1
+        },
+        "run": "6f721fa7e38b40c59e58b3a1c5e986d4",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10539071915071,
+          "gateway": "watcher-2",
+          "latency_ns": 362898,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570281176
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10539250225995,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10539250854587,
+            "gateway": "watcher-1",
+            "latency_ns": 628592,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10539250518871,
+            "gateway": "watcher-2",
+            "latency_ns": 292876,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "4b39dfadec778150f76bd88be06587df88082895c8b7953cd9b8fcbaf222bcd5",
+          "sequence": 1
+        },
+        "run": "5536a38f2d7c40d7adfbcd13e5a69052",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10539250854587,
+          "gateway": "watcher-1",
+          "latency_ns": 628592,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570281357
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10539426141197,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10539426625034,
+            "gateway": "watcher-1",
+            "latency_ns": 483837,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10539426603797,
+            "gateway": "watcher-2",
+            "latency_ns": 462600,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "a19d176186c60f7f1f63b3c0c9bb4aa2d9b93c45aa58e0727617f73eae88d8e6",
+          "sequence": 1
+        },
+        "run": "be535299cb854c919692d108b519a45f",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10539426625034,
+          "gateway": "watcher-1",
+          "latency_ns": 483837,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570281536
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10539602105969,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10539602424125,
+            "gateway": "watcher-1",
+            "latency_ns": 318156,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10539602463437,
+            "gateway": "watcher-2",
+            "latency_ns": 357468,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "04dcae4e4f325863316908336c367c5fc625b195d78bc4ee14fb3cd6e02d397c",
+          "sequence": 1
+        },
+        "run": "639b55cabb394a69a62b652d2182e65a",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10539602463437,
+          "gateway": "watcher-2",
+          "latency_ns": 357468,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570281712
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10539782767651,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10539783079166,
+            "gateway": "watcher-1",
+            "latency_ns": 311515,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10539783031278,
+            "gateway": "watcher-2",
+            "latency_ns": 263627,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "62ccdc3b8719eb9a74d39eaad8d827ffc52e122cbf41d4a75532611352b59c03",
+          "sequence": 1
+        },
+        "run": "eade0e6f7b7843f88a221111b522de94",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10539783079166,
+          "gateway": "watcher-1",
+          "latency_ns": 311515,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570281888
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10539958795701,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10539959212629,
+            "gateway": "watcher-1",
+            "latency_ns": 416928,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10539959222671,
+            "gateway": "watcher-2",
+            "latency_ns": 426970,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "2b5265586ffbf5f9539feb5bcf15af3420b0b6377f68752d37f372018d944bdf",
+          "sequence": 1
+        },
+        "run": "96f3156d17644ce1b32f118887d8d76c",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10539959222671,
+          "gateway": "watcher-2",
+          "latency_ns": 426970,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570282069
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10540140381809,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10540140668517,
+            "gateway": "watcher-1",
+            "latency_ns": 286708,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10540140726093,
+            "gateway": "watcher-2",
+            "latency_ns": 344284,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "57a3f295a85fc581f22d8f12ac9f2627540f79b5cba77e5d06c5aad4a47e8bc5",
+          "sequence": 1
+        },
+        "run": "84581f0c96bc43b2beafaae6b6f13812",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10540140726093,
+          "gateway": "watcher-2",
+          "latency_ns": 344284,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570282247
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10540376834792,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10540377433631,
+            "gateway": "watcher-1",
+            "latency_ns": 598839,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10540377420484,
+            "gateway": "watcher-2",
+            "latency_ns": 585692,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "3cfca3327d1c4517e3507f9fa032a0c496cb4931b4ce667fdae2c62e8aaa0e47",
+          "sequence": 1
+        },
+        "run": "9b78ffaf6e564a91a6e0284d1cd1ca0c",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10540377433631,
+          "gateway": "watcher-1",
+          "latency_ns": 598839,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570282426
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10540569635107,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10540570083555,
+            "gateway": "watcher-1",
+            "latency_ns": 448448,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10540570142257,
+            "gateway": "watcher-2",
+            "latency_ns": 507150,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "ea917689154d44313e306231fa0b8250188e739f7c7fdeb92ba61dd0d2e27d40",
+          "sequence": 1
+        },
+        "run": "f35532196d5f4972b2ae88828469ef1f",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10540570142257,
+          "gateway": "watcher-2",
+          "latency_ns": 507150,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570282663
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10540745864376,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10540746464079,
+            "gateway": "watcher-1",
+            "latency_ns": 599703,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10540747031351,
+            "gateway": "watcher-2",
+            "latency_ns": 1166975,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "5c4c62e8e3b65ddb436013cd267c152a754eb7c55f4a54262c073ee72f01ebd1",
+          "sequence": 1
+        },
+        "run": "c47111ae0ab4435db6a6559a194a0883",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10540747031351,
+          "gateway": "watcher-2",
+          "latency_ns": 1166975,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570282856
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10540943475616,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10540944042931,
+            "gateway": "watcher-1",
+            "latency_ns": 567315,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10540943936800,
+            "gateway": "watcher-2",
+            "latency_ns": 461184,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "408ac60bf9bb8fd5a8f042fa93797bdee535a3809a8500c157793c73d029637b",
+          "sequence": 1
+        },
+        "run": "cc9e92e2851446678bad480cddb01eea",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10540944042931,
+          "gateway": "watcher-1",
+          "latency_ns": 567315,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570283032
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10541132971743,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10541133398550,
+            "gateway": "watcher-1",
+            "latency_ns": 426807,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10541133671947,
+            "gateway": "watcher-2",
+            "latency_ns": 700204,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "e19d5d3a2b142419546645e0f2e1544f214e23badf50bcc1f0e9a205ac2f90db",
+          "sequence": 1
+        },
+        "run": "6c8408bdd4984104905cf456fa0a261e",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10541133671947,
+          "gateway": "watcher-2",
+          "latency_ns": 700204,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570283229
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10541374876042,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10541375230035,
+            "gateway": "watcher-1",
+            "latency_ns": 353993,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10541375386685,
+            "gateway": "watcher-2",
+            "latency_ns": 510643,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "857da53e93800e3c806d75c022abbbe77bc63bc42011fc6b505c947361431054",
+          "sequence": 1
+        },
+        "run": "468b5797cb2a48298ad6aa67b0ca1db3",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10541375386685,
+          "gateway": "watcher-2",
+          "latency_ns": 510643,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570283419
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10541562536456,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10541562980891,
+            "gateway": "watcher-1",
+            "latency_ns": 444435,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10541563031652,
+            "gateway": "watcher-2",
+            "latency_ns": 495196,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "e5102c95391e0a33990c1ffc2459e402bf08dcbba185752b3938318feaad9a67",
+          "sequence": 1
+        },
+        "run": "cba93baf52404f3383af5c07cad7aca3",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10541563031652,
+          "gateway": "watcher-2",
+          "latency_ns": 495196,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570283661
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10541745976047,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10541746433869,
+            "gateway": "watcher-1",
+            "latency_ns": 457822,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10541746411467,
+            "gateway": "watcher-2",
+            "latency_ns": 435420,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "8aff007428e0b0d175e31bd5b3435aa7c14890a471a095baef22d7df0146a73a",
+          "sequence": 1
+        },
+        "run": "f5118c14739d46c2ab728fa44b93585b",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10541746433869,
+          "gateway": "watcher-1",
+          "latency_ns": 457822,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570283849
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10541926891062,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10541927486082,
+            "gateway": "watcher-1",
+            "latency_ns": 595020,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10541927394577,
+            "gateway": "watcher-2",
+            "latency_ns": 503515,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "e45c2cf80b2c4a3fc1d8594df45dd7bc1546f1111bd5714675d9ec79b2b0989a",
+          "sequence": 1
+        },
+        "run": "963288838da548d681d1273b117f70f7",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10541927486082,
+          "gateway": "watcher-1",
+          "latency_ns": 595020,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570284032
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10542143887184,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10542144426980,
+            "gateway": "watcher-1",
+            "latency_ns": 539796,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10542144426961,
+            "gateway": "watcher-2",
+            "latency_ns": 539777,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "926fe0e2c58eb6e83fe4617ac0f93939f12263fd65f6c1d6e801321ae69707d7",
+          "sequence": 1
+        },
+        "run": "868f975bf6af42c09f176edcff863b08",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10542144426980,
+          "gateway": "watcher-1",
+          "latency_ns": 539796,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570284213
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10542323994157,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10542324504835,
+            "gateway": "watcher-1",
+            "latency_ns": 510678,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10542324399998,
+            "gateway": "watcher-2",
+            "latency_ns": 405841,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "90f936e5b0e34e159ffa011c20ed811ea54cd9f7cf8a9c7d296130bf8daa9e30",
+          "sequence": 1
+        },
+        "run": "c550fa42b8d1418b8a1fdcbee59aa563",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10542324504835,
+          "gateway": "watcher-1",
+          "latency_ns": 510678,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570284430
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10542504834718,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10542505766533,
+            "gateway": "watcher-1",
+            "latency_ns": 931815,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10542505593520,
+            "gateway": "watcher-2",
+            "latency_ns": 758802,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "02be86047b0e1c6d87d68c7afd4410d737c5cc4d042b8be47b7a13878886090b",
+          "sequence": 1
+        },
+        "run": "31bc9796f84e4e5bbc8df27a4b4d34e3",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10542505766533,
+          "gateway": "watcher-1",
+          "latency_ns": 931815,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570284610
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10542689251087,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10542689910243,
+            "gateway": "watcher-1",
+            "latency_ns": 659156,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10542689881598,
+            "gateway": "watcher-2",
+            "latency_ns": 630511,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "871d97e5a963149758d7ecf146519b3ba169c8b958a90f467643197279f97d57",
+          "sequence": 1
+        },
+        "run": "09837e007b2b48ffb7301968a6319978",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10542689910243,
+          "gateway": "watcher-1",
+          "latency_ns": 659156,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570284791
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10542871365301,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10542871855328,
+            "gateway": "watcher-1",
+            "latency_ns": 490027,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10542871935010,
+            "gateway": "watcher-2",
+            "latency_ns": 569709,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "66bc42d3fc6ae44bf6fbec190d4c44c3ac6325cc78502a04e2fb6d579b69c93f",
+          "sequence": 1
+        },
+        "run": "4cbdc9ee228f4480b3977c00bbcd8710",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10542871935010,
+          "gateway": "watcher-2",
+          "latency_ns": 569709,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570284976
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10543055819565,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10543056347365,
+            "gateway": "watcher-1",
+            "latency_ns": 527800,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10543056198937,
+            "gateway": "watcher-2",
+            "latency_ns": 379372,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "f76ff4ceaaf806e73a6075fc27cf7e3529a02347e48d9fc056cf5b1be78d42fe",
+          "sequence": 1
+        },
+        "run": "976c6513672d47efa7c2abf3b55892e0",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10543056347365,
+          "gateway": "watcher-1",
+          "latency_ns": 527800,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570285157
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10543237198935,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10543237535156,
+            "gateway": "watcher-1",
+            "latency_ns": 336221,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10543237580800,
+            "gateway": "watcher-2",
+            "latency_ns": 381865,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "b705a34069b90d9c981effc43272a4a9aaa670a235fa6c2548fd00c62a116d66",
+          "sequence": 1
+        },
+        "run": "0ad02fa36521480bb731eb26b4ee258a",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10543237580800,
+          "gateway": "watcher-2",
+          "latency_ns": 381865,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570285342
+      },
+      {
+        "binaries": {
+          "tatarusctl": "ab814e3377161cc7ee11234e4570523eb9d3dec0ea69f19e0bafdc85e3519fac"
+        },
+        "committed_monotonic_ns": 10543383865015,
+        "gateways": [
+          {
+            "denied_monotonic_ns": 10543384259487,
+            "gateway": "watcher-1",
+            "latency_ns": 394472,
+            "outcome": "denied"
+          },
+          {
+            "denied_monotonic_ns": 10543384363624,
+            "gateway": "watcher-2",
+            "latency_ns": 498609,
+            "outcome": "denied"
+          }
+        ],
+        "head": {
+          "hash": "4f6ee4a8d5c0cae9076e3cd08b161cfa3fdeaf510a36eb8db9334d96e2ca296b",
+          "sequence": 1
+        },
+        "run": "1da2d4ad9f0b4efe8dd4c3fbe0e80c15",
+        "schema": "tatarusgate-local-kill-drill-v1",
+        "slowest": {
+          "denied_monotonic_ns": 10543384363624,
+          "gateway": "watcher-2",
+          "latency_ns": 498609,
+          "outcome": "denied"
+        },
+        "unix_ms": 1798570285523
+      }
+    ],
+    "schema": "tatarus.local-revocation.v1",
+    "scope": "local",
+    "start_ns": 10533872827756,
+    "started_ms": 1798570276154
+  },
+  "schema": "tatarus.local-1a.v1",
+  "started_utc": "2026-12-29T18:50:13Z",
+  "summary": {
+    "claims": {
+      "RC-1": {
+        "criterion": "Credential refusals on the private backend socket, authenticated connector and gateway read.",
+        "outcome": "pass"
+      },
+      "RC-10": {
+        "criterion": "100 direct and routed reads per condition, healthy and connector offline, route p99 at most 5 s.",
+        "outcome": "pass"
+      },
+      "RC-2": {
+        "criterion": "Signed policy loaded by the processor, floor substitution and evaluation errors refused in tests.",
+        "outcome": "pass"
+      },
+      "RC-3": {
+        "criterion": "203 unique certificate-bound roots and 100 scoped read exchanges, audience and lifetime tests.",
+        "outcome": "pass"
+      },
+      "RC-4": {
+        "criterion": "Unenrolled annotation denied without an effect, restrictive advice and task grant tests.",
+        "outcome": "pass"
+      },
+      "RC-5": {
+        "criterion": "Exact seeded responses on the read route, approved single-effect write and retraction in the Envoy pilot.",
+        "outcome": "pass"
+      },
+      "RC-6": {
+        "criterion": "50 local kills, two watchers, first denial p99 below one second, stale and recovery tests.",
+        "outcome": "pass"
+      },
+      "RC-7": {
+        "criterion": "Live two-replica outage and recovery, unrecorded outcome and signed replay in the write pilot.",
+        "outcome": "pass"
+      },
+      "RC-8": {
+        "criterion": "Fixture floor publication and signed load, probe, corpus and structural publication tests.",
+        "outcome": "pass"
+      },
+      "RC-9": {
+        "criterion": "Signed read intents, exchanges and outcomes joined on WAL quorum, write recovery and omission tests.",
+        "outcome": "pass"
+      }
+    },
+    "qualified": 10,
+    "revocation": {
+      "denials": 100,
+      "first_denial_p99_ns": 931815,
+      "max_first_denial_ns": 1166975,
+      "restart_recovery": true,
+      "rounds": 50,
+      "watchers": 2
+    },
+    "route": {
+      "connector_offline": {
+        "backend_p99_ns": 4856331,
+        "http_status": 503,
+        "pairs": 100,
+        "route_p99_ns": 9052586
+      },
+      "healthy": {
+        "backend_p99_ns": 1806878,
+        "http_status": 200,
+        "paired_delta_p99_ns": 227375266,
+        "pairs": 100,
+        "route_p99_ns": 227924102
+      }
+    },
+    "total": 10,
+    "unique_tests": 50
+  },
+  "tests": {
+    "binaries_sha256": {
+      "tatarus-audit-ledger::reconciliation": "46c0c8be475bffd4170d5ac0f70ae95a994326a87613ba81209cd1397fe76ca9",
+      "tatarus-connector::commit_guard": "07a6b3d7d9472a203d510a981951198fc9cc0fda21191c358a396219440a291e",
+      "tatarus-connector::connector_path": "0830cf30cfa042465619ecaddb66f842f16ade61d31e03f9c3cbcd193f61e48d",
+      "tatarus-connector::mtls_path": "53e4504416ea70b396ade6714772703957db66993670e7101d7e6bc848839bec",
+      "tatarus-connector::service_binary": "0a6631609f5f0e931478fa4dc6c778ae478f216b369c283e89536ab50ae6098e",
+      "tatarus-connector::uds_backend": "a91fd427bbf8d6dc6176b83973875cf817c7216af4e2e3ea0159445f8c17b70d",
+      "tatarus-dispatch-record::dispatch_record": "23bf90aeb5f0a05ddd1836b4550a6ca51e656fa57e653b8599a493b2ceab7364",
+      "tatarus-engine::engine_conformance": "925fb16664d3b3276a5f4e07b26c5244afaaffc8ecdc0e9d293a5298479c9025",
+      "tatarus-engine::task_grants": "47cf3c6df0170d46e1b6ba5e7fae7a63f6faeb9b235fd8623a4e47bc371c07b1",
+      "tatarus-extproc-server::inputs": "e5bae3f12de21c807dc02c3a2751f999feaf9d4576246840487b157f17cba0e6",
+      "tatarus-extproc-server::server_path": "a9be0c2e9dbb81f48f1a735b9c537b5572037294ef314ccc51fb35a3f0ec022b",
+      "tatarus-extproc-server::service_binary": "c4d57fb5459db4833597870f9459d449ec01fee1346d3c1764d5d3b56207e0ca",
+      "tatarus-extproc-server::token_exchange": "a8881cc1e20d10dedc2b99f4b3d1e035c165a58b485fae3d0cfb11c7eccd7176",
+      "tatarus-pap::advisor_and_properties": "7cadcd12fddaf43b30bbcec85e4c15e2798b496d6d29423dd75a3bd28f0ae8c3",
+      "tatarus-pap::floor_scope_retype": "0f4ef90cedf918790c3a505b834e9ff87579ce5c13ed0ef777996e14ae781bd6",
+      "tatarus-pap::proofs_and_lint": "e904b90c8b55d374f1d1837f51cd71cfd77ce5c14c7b405734cac0ecfad11812",
+      "tatarus-pap::shipped_floor_proofs": "02ce19c98e94b8095ca8486a1482841efffd08eb09feb68ecfdce646c5905374",
+      "tatarus-pep::fail_closed": "ae4f95ceddd00a7e7c71924f5d68877cd830ea8d789d0f4b61e0f81073e03a80",
+      "tatarus-policy::shipped_floor": "13f632b4f4ff02576b68f88f442276c8370ba9b9e314de6b5318b44d1d07fd9e",
+      "tatarus-revocation::freshness": "360eee368d095859522a9a45b1cd45de4418f9352dc72ac1c1321a3377f7b319",
+      "tatarus-token-service::phase1_attack_matrix": "23f9f17248086e5bec566a264828b8d8f1a30284f1cd76102722e3207287c939",
+      "tatarus-token::exchange_rules": "51657879162a00d542e59e38f9aee90d3d5939bfa35e04c7b1093bdcfbb20069",
+      "tatarus-tokend::revocation_view": "49a37ab9f02ad282a606114aba4401ece042e5c839619741a7ca9262817c6106",
+      "tatarus-wal::suite": "027da0e875dd52425cef1ce7cb05a268717af7aa697e6c9e5b3a5f50f97df7d5"
+    },
+    "by_claim": {
+      "RC-1": [
+        "tatarus-connector::service_binary::a_credential_file_others_can_read_is_refused_before_anything_is_bound",
+        "tatarus-connector::service_binary::provision_once_without_a_listener_and_never_replace_spent_state",
+        "tatarus-connector::mtls_path::the_gateway_reaches_the_connector_over_mutual_tls_and_the_agent_cannot_use_its_credential",
+        "tatarus-connector::connector_path::an_agent_presenting_its_own_direct_exchanged_credential_is_refused",
+        "tatarus-connector::uds_backend::the_connector_reads_and_writes_through_the_socket_and_the_operator_reverses",
+        "tatarus-extproc-server::token_exchange::live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange",
+        "tatarus-extproc-server::token_exchange::approved::an_approved_write_through_stock_envoy_commits_once"
+      ],
+      "RC-10": [
+        "tatarus-extproc-server::token_exchange::live::timing::measure_loopback_reads"
+      ],
+      "RC-2": [
+        "tatarus-extproc-server::service_binary::the_binary_serves_envoy_reloads_on_sighup_and_stops_on_sigterm",
+        "tatarus-policy::shipped_floor::a_team_cannot_lift_a_floor_hold_but_can_add_to_it",
+        "tatarus-policy::shipped_floor::without_a_team_permit_nothing_is_allowed",
+        "tatarus-extproc-server::inputs::two_valid_signatures_cannot_substitute_a_different_release_floor",
+        "tatarus-engine::engine_conformance::engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny"
+      ],
+      "RC-3": [
+        "tatarus-token::exchange_rules::exactly_one_canonical_resource_the_tree_may_reach",
+        "tatarus-token::exchange_rules::a_child_expires_no_later_than_its_parent",
+        "tatarus-token::exchange_rules::a_token_lives_sixty_seconds_at_most",
+        "tatarus-token::exchange_rules::a_round_trip_through_another_audience_never_widens_scope",
+        "tatarus-token::exchange_rules::an_unbound_token_is_never_issued",
+        "tatarus-token-service::phase1_attack_matrix::authenticated_actor_and_gateway_keys_have_distinct_roles",
+        "tatarus-extproc-server::token_exchange::the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it"
+      ],
+      "RC-4": [
+        "tatarus-engine::task_grants::a_trusted_destination_still_needs_explicit_authority",
+        "tatarus-pap::advisor_and_properties::prop_advisor_never_widens_any_cedar_decision",
+        "tatarus-extproc-server::token_exchange::the_pilot_refuses_even_a_team_permitted_write_before_minting",
+        "tatarus-extproc-server::token_exchange::live::exact_task_requires_all_roles_and_the_same_authenticated_actor_and_body"
+      ],
+      "RC-5": [
+        "tatarus-engine::task_grants::dispatch_binds_the_exact_final_message_and_the_registry_audience",
+        "tatarus-token-service::phase1_attack_matrix::operation_bound_exchange_rejects_every_intent_field_mismatch",
+        "tatarus-connector::commit_guard::commit_guard_requires_matching_operation_versions_approval_and_preview",
+        "tatarus-extproc-server::token_exchange::approved::an_approved_write_joins_the_signed_grant_intent_mint_and_resource_commit",
+        "tatarus-extproc-server::token_exchange::live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange",
+        "tatarus-extproc-server::token_exchange::approved::an_approved_write_through_stock_envoy_commits_once"
+      ],
+      "RC-6": [
+        "tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage",
+        "tatarus-tokend::revocation_view::a_kill_that_cannot_be_read_refuses_every_mint_and_is_not_dropped",
+        "tatarus-pep::fail_closed::a_node_with_a_stale_heartbeat_writes_nothing_however_small",
+        "tatarus-pep::fail_closed::a_newly_revoked_or_unverified_dispatch_closes_the_intent",
+        "tatarus-revocation::freshness::without_stale_writes_only_a_read_on_a_live_tree_survives_a_stale_heartbeat",
+        "tatarus-revocation::freshness::gateway_freshness_changes_at_the_specified_boundaries"
+      ],
+      "RC-7": [
+        "tatarus-dispatch-record::dispatch_record::wal_unavailable_refuses_with_503_record_unavailable_and_never_dispatches",
+        "tatarus-dispatch-record::dispatch_record::high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile",
+        "tatarus-dispatch-record::dispatch_record::a_restart_retries_the_signed_outcome_without_repeating_the_effect",
+        "tatarus-extproc-server::server_path::a_failed_outcome_append_marks_both_release_and_withhold_replies",
+        "tatarus-extproc-server::token_exchange::unavailable_intent_quorum_prevents_even_a_read_mint",
+        "tatarus-extproc-server::token_exchange::approved::an_unrecorded_write_is_recovered_without_a_second_effect",
+        "tatarus-extproc-server::token_exchange::approved::an_approved_write_through_stock_envoy_commits_once",
+        "tatarus-extproc-server::token_exchange::approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome"
+      ],
+      "RC-8": [
+        "tatarus-pap::shipped_floor_proofs::the_shipped_floor_proves_and_signs_with_a_registry_backend",
+        "tatarus-pap::shipped_floor_proofs::dropping_a_floor_rule_without_an_exception_is_refused",
+        "tatarus-pap::floor_scope_retype::a_floor_forbid_retyped_to_a_type_no_request_carries_fails_proof_2",
+        "tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions"
+      ],
+      "RC-9": [
+        "tatarus-extproc-server::token_exchange::approved::an_approved_write_through_stock_envoy_commits_once",
+        "tatarus-wal::suite::reconcile::a_high_impact_intent_that_left_the_node_with_no_mint_is_reported",
+        "tatarus-wal::suite::reconcile::approved_intent_with_unapproved_mint_or_missing_approval_use_is_reported",
+        "tatarus-wal::suite::reconcile::a_record_that_did_not_verify_is_reported_and_not_joined",
+        "tatarus-audit-ledger::reconciliation::signed_execution_receipt_must_match_the_dispatch_pod_and_pinned_tool",
+        "tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records",
+        "tatarus-extproc-server::token_exchange::approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome"
+      ]
+    },
+    "manifest_sha256": "8e16d1f49c6eec5f791313535c8a486f8056f35f1751fee55f02007f7a87b11b",
+    "outputs": {
+      "tatarus-audit-ledger::reconciliation": "test signed_execution_receipt_must_match_the_dispatch_pod_and_pinned_tool ... ok\ntest three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.09s",
+      "tatarus-connector::commit_guard": "test commit_guard_requires_matching_operation_versions_approval_and_preview ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.22s",
+      "tatarus-connector::connector_path": "test an_agent_presenting_its_own_direct_exchanged_credential_is_refused ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.06s",
+      "tatarus-connector::mtls_path": "test the_gateway_reaches_the_connector_over_mutual_tls_and_the_agent_cannot_use_its_credential ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s",
+      "tatarus-connector::service_binary": "test a_credential_file_others_can_read_is_refused_before_anything_is_bound ... ok\ntest provision_once_without_a_listener_and_never_replace_spent_state ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.14s",
+      "tatarus-connector::uds_backend": "test the_connector_reads_and_writes_through_the_socket_and_the_operator_reverses ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s",
+      "tatarus-dispatch-record::dispatch_record": "test a_restart_retries_the_signed_outcome_without_repeating_the_effect ... ok\ntest high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile ... ok\ntest wal_unavailable_refuses_with_503_record_unavailable_and_never_dispatches ... ok\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.08s",
+      "tatarus-engine::engine_conformance": "test engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.13s",
+      "tatarus-engine::task_grants": "test a_trusted_destination_still_needs_explicit_authority ... ok\ntest dispatch_binds_the_exact_final_message_and_the_registry_audience ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.17s",
+      "tatarus-extproc-server::inputs": "test two_valid_signatures_cannot_substitute_a_different_release_floor ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.22s",
+      "tatarus-extproc-server::server_path": "test a_failed_outcome_append_marks_both_release_and_withhold_replies ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.14s",
+      "tatarus-extproc-server::service_binary": "test the_binary_serves_envoy_reloads_on_sighup_and_stops_on_sigterm ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.48s",
+      "tatarus-extproc-server::token_exchange": "test approved::an_approved_write_joins_the_signed_grant_intent_mint_and_resource_commit ... ok\ntest approved::an_approved_write_through_stock_envoy_commits_once ... ok\ntest approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome ... ok\ntest approved::an_unrecorded_write_is_recovered_without_a_second_effect ... ok\ntest live::exact_task_requires_all_roles_and_the_same_authenticated_actor_and_body ... ok\ntest live::one_read_through_stock_envoy_then_no_dispatch_without_quorum_or_exchange ... ok\ntest live::timing::measure_loopback_reads ... ok\ntest the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it ... ok\ntest the_pilot_refuses_even_a_team_permitted_write_before_minting ... ok\ntest unavailable_intent_quorum_prevents_even_a_read_mint ... ok\ntest result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 16.55s",
+      "tatarus-pap::advisor_and_properties": "test prop_advisor_never_widens_any_cedar_decision ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.41s",
+      "tatarus-pap::floor_scope_retype": "test a_floor_forbid_retyped_to_a_type_no_request_carries_fails_proof_2 ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.27s",
+      "tatarus-pap::proofs_and_lint": "test floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.33s",
+      "tatarus-pap::shipped_floor_proofs": "test dropping_a_floor_rule_without_an_exception_is_refused ... ok\ntest the_shipped_floor_proves_and_signs_with_a_registry_backend ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 1.40s",
+      "tatarus-pep::fail_closed": "test a_newly_revoked_or_unverified_dispatch_closes_the_intent ... ok\ntest a_node_with_a_stale_heartbeat_writes_nothing_however_small ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.00s",
+      "tatarus-policy::shipped_floor": "test a_team_cannot_lift_a_floor_hold_but_can_add_to_it ... ok\ntest without_a_team_permit_nothing_is_allowed ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.11s",
+      "tatarus-revocation::freshness": "test gateway_freshness_changes_at_the_specified_boundaries ... ok\ntest without_stale_writes_only_a_read_on_a_live_tree_survives_a_stale_heartbeat ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s",
+      "tatarus-token-service::phase1_attack_matrix": "test all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage ... ok\ntest authenticated_actor_and_gateway_keys_have_distinct_roles ... ok\ntest operation_bound_exchange_rejects_every_intent_field_mismatch ... ok\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.31s",
+      "tatarus-token::exchange_rules": "test a_child_expires_no_later_than_its_parent ... ok\ntest a_round_trip_through_another_audience_never_widens_scope ... ok\ntest a_token_lives_sixty_seconds_at_most ... ok\ntest an_unbound_token_is_never_issued ... ok\ntest exactly_one_canonical_resource_the_tree_may_reach ... ok\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 0.04s",
+      "tatarus-tokend::revocation_view": "test a_kill_that_cannot_be_read_refuses_every_mint_and_is_not_dropped ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.00s",
+      "tatarus-wal::suite": "test reconcile::a_high_impact_intent_that_left_the_node_with_no_mint_is_reported ... ok\ntest reconcile::a_record_that_did_not_verify_is_reported_and_not_joined ... ok\ntest reconcile::approved_intent_with_unapproved_mint_or_missing_approval_use_is_reported ... ok\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 253 filtered out; finished in 0.10s"
+    },
+    "pilot": {
+      "concurrency": 1,
+      "debug_assertions": true,
+      "healthy": {
+        "http_status": 200,
+        "max_ns": 129863484,
+        "p50_ns": 32136949,
+        "p95_ns": 52478533,
+        "p99_ns": 93379264,
+        "samples_ns": [
+          38015045,
+          31912846,
+          28103859,
+          26005322,
+          32721662,
+          26349497,
+          31073612,
+          31671589,
+          29064600,
+          29549201,
+          30770893,
+          30142046,
+          28957868,
+          38065367,
+          30910630,
+          71046900,
+          37912472,
+          31598934,
+          30225980,
+          30624117,
+          29021895,
+          33727721,
+          27477772,
+          30636978,
+          34323731,
+          30024891,
+          31197587,
+          33684094,
+          32177288,
+          35836256,
+          42116723,
+          34286970,
+          59745163,
+          93379264,
+          31629441,
+          30997046,
+          37399967,
+          36452361,
+          30668317,
+          31599159,
+          33637852,
+          31692681,
+          30501411,
+          31303177,
+          32733769,
+          27836708,
+          36204996,
+          31598935,
+          33059219,
+          32998597,
+          31553042,
+          33376736,
+          29337455,
+          30752760,
+          33739794,
+          29784387,
+          46398662,
+          33549330,
+          36165411,
+          35418241,
+          35754913,
+          32136949,
+          28718342,
+          33771251,
+          31993665,
+          32499922,
+          33018710,
+          30701859,
+          27515883,
+          30450429,
+          32638507,
+          33547664,
+          30510065,
+          32395013,
+          27233560,
+          30250950,
+          30414667,
+          34556768,
+          31687661,
+          31995454,
+          32864219,
+          33422117,
+          129863484,
+          41250030,
+          31277975,
+          43199791,
+          36712771,
+          71993650,
+          29151081,
+          32751973,
+          36633752,
+          52478533,
+          31945959,
+          35863266,
+          38110309,
+          38956805,
+          33879355,
+          31386609,
+          27443875,
+          36744700
+        ]
+      },
+      "inventory_unavailable": {
+        "http_status": 503,
+        "max_ns": 34262590,
+        "p50_ns": 8097298,
+        "p95_ns": 11132524,
+        "p99_ns": 18738412,
+        "samples_ns": [
+          7755325,
+          8044340,
+          7721436,
+          7721569,
+          9272995,
+          7995340,
+          7300032,
+          8734180,
+          8400197,
+          7627375,
+          7325390,
+          9890484,
+          8356569,
+          7651090,
+          7947810,
+          11995054,
+          7432388,
+          8681852,
+          7484640,
+          10196147,
+          8009696,
+          8027158,
+          9218728,
+          7710400,
+          9095388,
+          7483070,
+          8418086,
+          7291405,
+          9747331,
+          7934764,
+          8096016,
+          7993666,
+          34262590,
+          8903871,
+          8097298,
+          8983762,
+          8666522,
+          7754652,
+          7612734,
+          7605593,
+          8041778,
+          7737959,
+          8114436,
+          8024888,
+          7958453,
+          7196114,
+          10080818,
+          9144121,
+          7619814,
+          7738474,
+          8540055,
+          9409571,
+          9611774,
+          8415656,
+          8956824,
+          7912169,
+          8153595,
+          7650234,
+          9742526,
+          9460209,
+          8086943,
+          8666002,
+          7774387,
+          8051861,
+          7609420,
+          8777180,
+          8456064,
+          7901459,
+          7957092,
+          8510760,
+          8243276,
+          9130060,
+          7623877,
+          7764613,
+          7843786,
+          8656778,
+          8679302,
+          8134456,
+          7783410,
+          8531130,
+          10685097,
+          18738412,
+          12206829,
+          8451526,
+          8336743,
+          8435007,
+          7431675,
+          8176792,
+          7465872,
+          7389123,
+          10242975,
+          7564388,
+          8152096,
+          11132524,
+          17407350,
+          9296679,
+          8545530,
+          7678892,
+          7392993,
+          7712866
+        ]
+      },
+      "release_authorized": false,
+      "schema": "tatarus.loopback-read-timing.v1",
+      "scope": "loopback"
+    }
+  },
+  "tree": "ed3237ada508c47807e098348bb57c41de2445f6"
+}

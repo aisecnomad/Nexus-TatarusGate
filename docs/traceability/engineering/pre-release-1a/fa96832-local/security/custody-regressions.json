@@ -1,0 +1,52 @@
+{
+  "build_sha256": "53e1bde132f27df1d605c246fcd797acd72e2e2ebbad7471a86ce1ec11833871",
+  "check_config": {
+    "appended_test": "\n#[test]\nfn packaged_tokend_enforces_custody_at_check_config() {\n    let binary = std::env::var_os(\"TOKEND_UNDER_TEST\").unwrap();\n    for custody in [KeyCustody::Evaluation, KeyCustody::Hardware] {\n        let deployment = Deployment::under(custody);\n        deployment.load(&deployment.config()).unwrap();\n        let result = std::process::Command::new(&binary)\n            .env_clear()\n            .arg(\"check-config\")\n            .arg(\"--config\")\n            .arg(deployment.path(\"tokend.json\"))\n            .output().unwrap();\n        match custody {\n            KeyCustody::Evaluation => {\n                assert_eq!(result.status.code(), Some(0));\n                assert!(String::from_utf8_lossy(&result.stdout).contains(\"ok: entry catalog version\"));\n                println!(\"evaluation_chain_file_key exit=0 accepted\");\n            }\n            KeyCustody::Hardware => {\n                assert_eq!(result.status.code(), Some(1));\n                assert!(String::from_utf8_lossy(&result.stderr).contains(\"claims hardware custody\"));\n                println!(\"hardware_chain_file_key exit=1 rejected_for_custody\");\n            }\n        }\n    }\n}\n",
+    "at_utc": "2026-12-29T18:44:12.634534+00:00",
+    "base_fixture": "crates/tatarus-tokend/tests/config_verify.rs",
+    "base_fixture_sha256": "dc4428ac732a61fddb66369538810c40c6c0aca2499ebeac6237638372d7b5a6",
+    "binary_sha256": "1eccfd6d9a4af9bf5b38eedf99d63cb138ebdb0e9e79fb80063b387be43f27df",
+    "command": "tatarus-tokend check-config",
+    "fixture_sha256": "5a81271754375c888fa0f947eb955f9cec3a4447758e216fa54bbf16dcdd0d87",
+    "harness_sha256": "bf51feea9aa8429afebc21d43fcf5cf2b834aa1256090fc0c91eabe972e9a45e",
+    "stdout": "\nrunning 1 test\ntest packaged_tokend_enforces_custody_at_check_config ... evaluation_chain_file_key exit=0 accepted\nhardware_chain_file_key exit=1 rejected_for_custody\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 30 filtered out; finished in 0.10s\n\n"
+  },
+  "commit": "fa96832d40ea37826eef1da2b36c494330bb0225",
+  "evidence_sha256": "3f8aeefe2e6a835897fb944e32b8b8d65935b76a161788f8062ff53a3775c12f",
+  "finished_utc": "2026-12-29T18:40:41Z",
+  "fix": "e2c85cee5dacd4d318cd76032ff5ec81b7beae1d",
+  "harnesses": {
+    "tatarus-extproc-server::inputs": {
+      "sha256": "e5bae3f12de21c807dc02c3a2751f999feaf9d4576246840487b157f17cba0e6",
+      "stdout": "\nrunning 1 test\ntest a_file_key_is_taken_under_evaluation_custody_and_refused_under_hardware_custody ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.07s\n\n"
+    },
+    "tatarus-tokend::config_verify": {
+      "sha256": "c8541fa35c67e0db24d99f27917d9e3c8a41419357636bda90e2212db783d00f",
+      "stdout": "\nrunning 1 test\ntest a_node_key_from_a_file_is_refused_under_a_chain_that_claims_hardware_custody ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 29 filtered out; finished in 0.05s\n\n"
+    },
+    "tatarus-tokend::mint_log": {
+      "sha256": "bc16d32a414e48dd05bb5baf6c05428bcd5189e8a550ad9694fdc6f5daf9b4da",
+      "stdout": "\nrunning 1 test\ntest a_high_impact_record_is_refused_under_evaluation_custody_and_says_why ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.05s\n\n"
+    },
+    "tatarus-wal::suite": {
+      "sha256": "027da0e875dd52425cef1ce7cb05a268717af7aa697e6c9e5b3a5f50f97df7d5",
+      "stdout": "\nrunning 4 tests\ntest statements::a_high_impact_statement_under_evaluation_custody_is_refused ... ok\ntest statements::a_high_impact_statement_under_hardware_custody_is_accepted ... ok\ntest statements::a_node_signer_refuses_a_high_impact_statement_under_evaluation_custody ... ok\ntest statements::a_node_signer_will_not_be_built_for_a_chain_that_claims_more_custody_than_its_key_has ... ok\n\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 252 filtered out; finished in 0.20s\n\n"
+    }
+  },
+  "manifest_sha256": "2ba2071f0edbd3015fa034284290ef707622444470fd7cab5197aba677966535",
+  "notices_sha256": "a7f922763a72ed920c95b12f234f7c25fdb6b9ddc42df579bc99a3443fe2e528",
+  "release_authorized": false,
+  "schema": "tatarus.single-host.custody-regressions.v1",
+  "scope": "Test fixtures only. No hardware attestation.",
+  "started_utc": "2026-12-29T18:40:40Z",
+  "tests": [
+    "tatarus-tokend::config_verify::a_node_key_from_a_file_is_refused_under_a_chain_that_claims_hardware_custody",
+    "tatarus-tokend::mint_log::a_high_impact_record_is_refused_under_evaluation_custody_and_says_why",
+    "tatarus-extproc-server::inputs::a_file_key_is_taken_under_evaluation_custody_and_refused_under_hardware_custody",
+    "tatarus-wal::suite::statements::a_node_signer_will_not_be_built_for_a_chain_that_claims_more_custody_than_its_key_has",
+    "tatarus-wal::suite::statements::a_node_signer_refuses_a_high_impact_statement_under_evaluation_custody",
+    "tatarus-wal::suite::statements::a_high_impact_statement_under_evaluation_custody_is_refused",
+    "tatarus-wal::suite::statements::a_high_impact_statement_under_hardware_custody_is_accepted"
+  ],
+  "tree": "ed3237ada508c47807e098348bb57c41de2445f6"
+}

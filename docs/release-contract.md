@@ -15,7 +15,7 @@ Small test environments can qualify all ten claims under the
 [single-host profile](how-to/qualify-local-1a.md). It combines a live read deployment,
 fault injection, an approved write pilot, a short revocation drill and named tests.
 The results below describe the full cluster path. The single-host profile has its
-own [signed record with 10 of 10 qualified at `5bb3930`](engineering-results/5bb3930-local.md). It grants no
+own [signed record with 10 of 10 qualified at `fa96832`](engineering-results/fa96832-local.md). It grants no
 publication or production approval.
 
 ## The path

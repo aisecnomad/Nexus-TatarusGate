@@ -1,6 +1,6 @@
 # Qualify Pre-Release 1a on one Linux host
 
-Use the **single-host** profile for a private test deployment. The runner starts nine processes from five Linux amd64 executables and stock Envoy, including three receipt WAL replicas and the connector's separate record store. It also runs a stock Envoy pilot for the approved write path and a short revocation drill. The report binds all three exercises to one candidate revision. [Recorded run](../engineering-results/5bb3930-local.md)
+Use the **single-host** profile for a private test deployment. The runner starts nine processes from five Linux amd64 executables and stock Envoy, including three receipt WAL replicas and the connector's separate record store. It also runs a stock Envoy pilot for the approved write path and a short revocation drill. The report binds all three exercises to one candidate revision. [Recorded run](../engineering-results/fa96832-local.md)
 
 The processes share a user, kernel, clock and filesystem. Only use an isolated test account with reviewed code and disposable data. The operator can read the backend credential for direct comparisons. The agent and proxy receive no backend credential, but filesystem isolation from a hostile process under this user is outside the test. Loopback mTLS uses temporary test identities. The runner removes the identities and service state on exit.
 
@@ -27,7 +27,7 @@ The direct read uses a Unix socket. Gateway time includes a fresh TLS connection
 
 Use Linux x86-64, Python 3.12 with venv, Git, curl, OpenSSH with SSH signature support, a native compiler and the exact toolchain from `rust-toolchain.toml`. Allow several GiB for five isolated release builds and the test harnesses. Temporary storage must allow execution and Unix sockets. No cluster, container daemon or signing service is needed.
 
-Start in a trusted policy checkout with the candidate Git object available locally. The build checks the canonical HTTPS origin. Choose the full commit to test. For the recorded run it was `5bb3930d8e9c580803ddc0e14cfc6fd7747d4077`. Keep build products outside both checkouts.
+Start in a trusted policy checkout with the candidate Git object available locally. The build checks the canonical HTTPS origin. Choose the full commit to test. For the recorded run it was `fa96832d40ea37826eef1da2b36c494330bb0225`. Keep build products outside both checkouts.
 
 ```bash
 set -euo pipefail

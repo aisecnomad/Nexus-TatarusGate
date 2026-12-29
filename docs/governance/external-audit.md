@@ -147,7 +147,7 @@ the number shown on the path; today that number is 0 of 10. The steps:
 4. Repeat per claim, per candidate. A different cluster, manifest or commit
    needs its own record.
 5. Close each publication gate in the
-   [security policy](../../SECURITY.md#what-publication-still-requires) before
+   [security policy](../../SECURITY.md#what-production-publication-still-requires) before
    anything is called a release.
 
 ## Inviting external reviewers

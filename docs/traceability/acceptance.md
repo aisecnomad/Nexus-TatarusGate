@@ -2,7 +2,7 @@
 
 For Pre-Release 1a in a small test environment, use
 [`acceptance.py --single-host`](../how-to/qualify-local-1a.md#sign-and-verify)
-with the [signed run and pinned public key](../engineering-results/5bb3930-local.md).
+with the [signed run and pinned public key](../engineering-results/fa96832-local.md).
 This view authenticates the evidence and recomputes the local count.
 The default commands below report the cluster and roadmap gates.
 
