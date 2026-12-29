@@ -50,7 +50,7 @@ class IsolatedPilot(unittest.TestCase):
 
     def test_partial_or_mislabelled_timings_are_rejected(self):
         for key, value in (("samples_ns", [1] * 99), ("max_ns", 99), ("http_status", 200),
-                           ("samples_ns", [True] * 100), ("p99_ns", 98)):
+                           ("samples_ns", [True] * 100), ("p99_ns", 98), ("http_status", 503.0)):
             with self.subTest(key=key), mock.patch.dict(self.report["inventory_unavailable"], {key: value}):
                 with self.assertRaises(ValueError):
                     pilot.validate(self.output())

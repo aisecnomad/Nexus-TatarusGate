@@ -52,17 +52,25 @@ def validate(output):
     *log, raw = output.splitlines()
     for case in CASES:
         require(log.count(f"test {case} ... ok") == 1, f"missing or duplicate result for {case}")
-    report = json.loads(raw, object_pairs_hook=object_members)
-    require(report["schema"] == "tatarus.loopback-read-timing.v1"
+    return validate_timings(json.loads(raw, object_pairs_hook=object_members))
+
+
+def validate_timings(report):
+    require(isinstance(report, dict) and report.keys() == {
+                "schema", "scope", "release_authorized", "concurrency", "debug_assertions",
+                "healthy", "inventory_unavailable"}
+            and report["schema"] == "tatarus.loopback-read-timing.v1"
+            and type(report["debug_assertions"]) is bool
             and report["scope"] == "loopback" and report["release_authorized"] is False
-            and report["concurrency"] == 1, "expected serial loopback observations")
+            and type(report["concurrency"]) is int and report["concurrency"] == 1, "expected serial loopback observations")
     for key, status in (("healthy", 200), ("inventory_unavailable", 503)):
         row = report[key]
         samples = row["samples_ns"]
         require(isinstance(samples, list) and len(samples) == 100 and all(map(positive_integer, samples)),
                 f"incomplete {key} samples")
-        require(row == {"samples_ns": samples, "http_status": status,
-                        "max_ns": max(samples), **percentiles(samples)}, f"inconsistent {key} summary")
+        expected = {"http_status": status, "max_ns": max(samples), **percentiles(samples)}
+        require(row == {"samples_ns": samples, **expected} and all(positive_integer(row[k]) for k in expected),
+                f"inconsistent {key} summary")
     return report
 
 

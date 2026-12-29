@@ -5,7 +5,11 @@ Use this procedure for the five Linux services covered by the
 record containing digests and build identity. Customers can verify that
 record without access to private deployment reports.
 
-**No release artefact has been published.** The Git tags `v0.1.0-rc.1` and
+For the single-host engineering pre-release, use the
+[local signature verification procedure](qualify-local-1a.md#sign-and-verify).
+The following procedure applies to the protected production distribution.
+
+The Git tags `v0.1.0-rc.1` and
 `v0.1.0` mark engineering prereleases of the source tree and nothing more. The
 [provenance workflow](../../.github/workflows/slsa-provenance.yml)
 attests only the source archive by default. Its [opt-in service jobs](#authorize-the-protected-service-jobs)

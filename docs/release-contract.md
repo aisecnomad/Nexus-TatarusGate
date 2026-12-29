@@ -9,6 +9,15 @@ Nothing else in this repository is a release promise. The
 [requirements register](traceability/README.md) is an inventory of that design: 3,889 entries, of
 which none is a measure of progress.
 
+## Single-host Pre-Release 1a
+
+Small test environments can qualify all ten claims under the
+[single-host profile](how-to/qualify-local-1a.md). It combines a live read deployment,
+fault injection, an approved write pilot, a short revocation drill and named tests.
+The results below describe the full cluster path. The single-host profile has its
+own [signed record with 10 of 10 qualified at `5bb3930`](engineering-results/5bb3930-local.md). It grants no
+publication or production approval.
+
 ## The path
 
 One cluster and one trust domain. One stock Envoy deployment. Buffered MCP `tools/call`. One
@@ -30,7 +39,7 @@ Each claim has one of three states.
 | Shown in a library | An in-process test shows the property for a library. The complete deployment path still needs qualification. |
 | Not met | The code does not have the property today. The claim is listed so that the gap is visible. |
 
-**Progress is the number of claims shown on the path. Today that number is 0 of 10.**
+**The full cluster path has 0 of 10 claims qualified.**
 The [acceptance matrix](traceability/acceptance.json) has no deployment candidate or recorded
 results. [Check the measured observations](how-to/qualify-release-1a.md) before
 [registering a run](traceability/acceptance.md).

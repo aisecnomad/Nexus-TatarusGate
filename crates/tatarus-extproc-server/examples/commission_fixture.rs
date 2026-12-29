@@ -1,10 +1,14 @@
-//! Prepare signed inputs for a disposable, read-only Helm exercise.
+//! Prepare signed inputs for a disposable, read-only Helm or loopback exercise.
 //!
 //! Static fixture values and signatures are asserted like other integration-test fixtures.
 //! Operator-supplied paths, image pins and Pod observations return descriptive errors.
+//! `generate-local` binds test identities to the connector executable and client script
+//! digests. Its local repository label does not identify a published container image.
 #![allow(clippy::unwrap_used)]
 #[path = "../tests/common/mod.rs"]
 mod common;
+#[path = "commission_fixture/local_wal.rs"]
+mod local_wal;
 use anyhow::{Context, Result, ensure};
 use common::deployment::{
     AGENT_NAME, AGENT_RESOURCE, CONNECTOR_NAME, CONNECTOR_RESOURCE, FLOOR_POLICY, READ_TOOL, ROUTE,
@@ -356,7 +360,58 @@ fn label(input: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn generate_read_fixture() -> Result<()> {
+enum Deployment {
+    Helm,
+    Local,
+}
+
+struct ReadTarget {
+    address: String,
+    repository: ImageRepository,
+    connector_digest: Sha256Digest,
+    client_digest: Sha256Digest,
+    service_bind: &'static str,
+}
+
+impl ReadTarget {
+    fn helm(release: &str) -> Result<Self> {
+        let namespace = std::env::var("FIXTURE_NAMESPACE").context("FIXTURE_NAMESPACE")?;
+        ensure!(label(&namespace), "invalid Kubernetes namespace");
+        let image = std::env::var("FIXTURE_SERVICE_IMAGE").context("FIXTURE_SERVICE_IMAGE")?;
+        let (repo, digest) = image
+            .split_once("@sha256:")
+            .context("expected repository@sha256:digest")?;
+        Ok(Self {
+            address: format!("{release}-connector.{namespace}.svc.cluster.local:8443"),
+            repository: ImageRepository::parse(repo)?,
+            connector_digest: Sha256Digest::from_hex(digest)?,
+            client_digest: Sha256Digest::from_hex(&std::env::var("FIXTURE_CLIENT_IMAGE_SHA256")?)?,
+            service_bind: "0.0.0.0:8443",
+        })
+    }
+
+    fn local(port: &str, connector: &str, client: &str) -> Result<Self> {
+        let number = port.parse::<u16>().context("FIXTURE_CONNECTOR_PORT")?;
+        ensure!(
+            number != 0 && number.to_string() == port,
+            "expected FIXTURE_CONNECTOR_PORT in 1..=65535 without a sign or leading zero"
+        );
+        Ok(Self {
+            // Registry entries require a DNS name. The local runner binds the
+            // connector and configures Envoy's upstream at 127.0.0.1 on this port.
+            address: format!("localhost:{number}"),
+            repository: ImageRepository::parse(
+                "localhost/tatarusgate/local-fixture/connector-binary",
+            )?,
+            connector_digest: Sha256Digest::from_hex(connector)
+                .context("FIXTURE_CONNECTOR_SHA256")?,
+            client_digest: Sha256Digest::from_hex(client).context("FIXTURE_CLIENT_SHA256")?,
+            service_bind: "127.0.0.1:8443",
+        })
+    }
+}
+
+fn generate_read_fixture(deployment: Deployment) -> Result<()> {
     let output =
         std::path::PathBuf::from(std::env::var_os("FIXTURE_OUTPUT").context("FIXTURE_OUTPUT")?);
     let metadata = output.symlink_metadata()?;
@@ -368,18 +423,18 @@ fn generate_read_fixture() -> Result<()> {
         "provide an empty, private output directory with an absolute path"
     );
     let release = std::env::var("FIXTURE_RELEASE").context("FIXTURE_RELEASE")?;
-    let namespace = std::env::var("FIXTURE_NAMESPACE").context("FIXTURE_NAMESPACE")?;
     ensure!(
-        label(&release) && release.len() <= 53 && label(&namespace),
-        "invalid Helm release or Kubernetes namespace"
+        label(&release) && release.len() <= 53,
+        "invalid release name"
     );
-    let image = std::env::var("FIXTURE_SERVICE_IMAGE").context("FIXTURE_SERVICE_IMAGE")?;
-    let (repo, digest) = image
-        .split_once("@sha256:")
-        .context("expected repository@sha256:digest")?;
-    let repo = ImageRepository::parse(repo)?;
-    let digest = Sha256Digest::from_hex(digest)?;
-    let client_image = Sha256Digest::from_hex(&std::env::var("FIXTURE_CLIENT_IMAGE_SHA256")?)?;
+    let target = match deployment {
+        Deployment::Helm => ReadTarget::helm(&release)?,
+        Deployment::Local => ReadTarget::local(
+            &std::env::var("FIXTURE_CONNECTOR_PORT").context("FIXTURE_CONNECTOR_PORT")?,
+            &std::env::var("FIXTURE_CONNECTOR_SHA256").context("FIXTURE_CONNECTOR_SHA256")?,
+            &std::env::var("FIXTURE_CLIENT_SHA256").context("FIXTURE_CLIENT_SHA256")?,
+        )?,
+    };
     // Claim the empty directory once. Only the first concurrent generator may proceed.
     fs::DirBuilder::new()
         .mode(0o700)
@@ -467,7 +522,7 @@ fn generate_read_fixture() -> Result<()> {
         "revocation",
         "network.json",
         &canonical_bytes_of(&json!({
-            "bind": "0.0.0.0:8443",
+            "bind": target.service_bind,
             "identity": identity,
             "trust_roots": "/run/tatarus/config/trust-roots.json",
             "trust_roots_sha256": pin,
@@ -479,7 +534,7 @@ fn generate_read_fixture() -> Result<()> {
         store(&role, "access.json", &data);
         store(&role, "trust-roots.json", &fixture.roots_bytes);
         let config = json!({
-            "bind":"0.0.0.0:8443", "deployment":cluster, "identity":identity,
+            "bind":target.service_bind, "deployment":cluster, "identity":identity,
             "trust_roots":"/run/tatarus/config/trust-roots.json", "trust_roots_sha256":pin,
             "access":"/run/tatarus/config/access.json",
             "log_dir":"/var/lib/tatarus/private/log", "state_dir":"/var/lib/tatarus/private/guard",
@@ -487,7 +542,7 @@ fn generate_read_fixture() -> Result<()> {
         store(&role, "wal.json", &canonical_bytes_of(&config)?);
     }
     let catalog = signed_catalog(
-        client_image,
+        target.client_digest,
         &fixture.roots,
         [&fixture.reviewer_a, &fixture.reviewer_b],
     );
@@ -551,7 +606,7 @@ fn generate_read_fixture() -> Result<()> {
         })
         .collect();
     let token_config = json!({
-        "bind":"0.0.0.0:8443", "identity":identity,
+        "bind":target.service_bind, "identity":identity,
         "trust_roots":"/run/tatarus/config/trust-roots.json", "trust_roots_sha256":pin,
         "issuer":issuer(), "entry_catalog":"/run/tatarus/config/catalog.json",
         "entry_catalog_reviewers":2, "key_store":"/run/tatarus/keystore",
@@ -586,8 +641,8 @@ fn generate_read_fixture() -> Result<()> {
         )
         .unwrap(),
     );
-    let address = format!("{release}-connector.{namespace}.svc.cluster.local:8443");
-    let registry = Fixture::registry_file(address, repo, digest);
+    let registry =
+        Fixture::registry_file(target.address, target.repository, target.connector_digest);
     let signed = fixture.signed_registry(&registry);
     let guard = VersionGuard::open(&output.join("private/version-guard")).unwrap();
     let loaded = Registry::load(&signed, &fixture.roots, &guard, now()).unwrap();
@@ -686,13 +741,58 @@ fn issue_workload_identities() -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let mode = args.next().context("use generate or issue")?;
+    let mode = args
+        .next()
+        .context("use generate, generate-local, issue or verify-local-wal")?;
     ensure!(args.next().is_none(), "expected exactly one mode");
     if mode == "generate" {
-        generate_read_fixture()
+        generate_read_fixture(Deployment::Helm)
+    } else if mode == "generate-local" {
+        generate_read_fixture(Deployment::Local)
     } else if mode == "issue" {
         issue_workload_identities()
+    } else if mode == "verify-local-wal" {
+        local_wal::run()
     } else {
-        anyhow::bail!("use generate for signed inputs or issue for observed Pod identities")
+        anyhow::bail!("use generate, generate-local, issue or verify-local-wal")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_target_uses_only_loopback_and_separate_artifact_pins() {
+        let connector = sha256(b"connector").to_hex();
+        let client = sha256(b"client").to_hex();
+        let target = ReadTarget::local("65535", &connector, &client).unwrap();
+        assert_eq!(target.service_bind, "127.0.0.1:8443");
+        assert_eq!(target.address, "localhost:65535");
+        assert_eq!(
+            target.repository.as_str(),
+            "localhost/tatarusgate/local-fixture/connector-binary"
+        );
+        assert_eq!(target.connector_digest.to_hex(), connector);
+        assert_eq!(target.client_digest.to_hex(), client);
+    }
+
+    #[test]
+    fn local_target_rejects_host_overrides_invalid_ports_and_malformed_pins() {
+        let pin = sha256(b"test").to_hex();
+        for bad in [
+            "",
+            "0",
+            "65536",
+            "+80",
+            "080",
+            "80 ",
+            "example.test:80",
+            "127.0.0.1:80",
+        ] {
+            assert!(ReadTarget::local(bad, &pin, &pin).is_err());
+        }
+        assert!(ReadTarget::local("1", "bad", &pin).is_err());
+        assert!(ReadTarget::local("1", &pin, "bad").is_err());
     }
 }

@@ -77,6 +77,30 @@ def open_session(args, agent, headers):
     raise SystemExit(1)
 
 
+def mint_headers(args, agent, edge):
+    thumbprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert((agent / "tls.crt").read_text())).hexdigest()
+    root = {
+        "client_id": "edge-web",
+        "sub": "spiffe://drill.example/ns/finance/sa/scheduler",
+        "session_ends_at": time.time_ns() // 1_000_000 + 900_000,
+        "entry_agent": "refund-agent",
+        "audience": "refund-agent",
+        "agent_pod_uid": args.pod_uid,
+        "agent_cnf": {"x5t_s256": thumbprint},
+        "scope": ["a2a:invoke"],
+        "requested_hops": 2,
+    }
+    status, response = request(args.token_host, args.token_port, edge, TOKEN_SERVICE, "/v1/token/root", root)
+    if status != 200:
+        print(json.dumps({"root_status": status, "reason": response.get("reason"), "stage": response.get("stage")}))
+        raise SystemExit(1)
+    return {
+        "authorization": "Bearer " + response["access_token"],
+        "accept": "application/json, text/event-stream",
+        "host": "records.internal",
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--secrets", type=Path, required=True, help="Directory with edge/ and agent/ SVIDs")
@@ -116,32 +140,12 @@ def main():
         return
     if not args.pod_uid or not args.gateway_host:
         parser.error("a read requires --pod-uid and --gateway-host")
-    thumbprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert((agent / "tls.crt").read_text())).hexdigest()
-    root = {
-        "client_id": "edge-web",
-        "sub": "spiffe://drill.example/ns/finance/sa/scheduler",
-        "session_ends_at": time.time_ns() // 1_000_000 + 900_000,
-        "entry_agent": "refund-agent",
-        "audience": "refund-agent",
-        "agent_pod_uid": args.pod_uid,
-        "agent_cnf": {"x5t_s256": thumbprint},
-        "scope": ["a2a:invoke"],
-        "requested_hops": 2,
-    }
-    status, response = request(args.token_host, args.token_port, edge, TOKEN_SERVICE, "/v1/token/root", root)
-    if status != 200:
-        print(json.dumps({"root_status": status, "reason": response.get("reason"), "stage": response.get("stage")}))
-        raise SystemExit(1)
+    headers = mint_headers(args, agent, edge)
     call = {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {"name": "get_record", "arguments": {"record_id": args.record}},
-    }
-    headers = {
-        "authorization": "Bearer " + response["access_token"],
-        "accept": "application/json, text/event-stream",
-        "host": "records.internal",
     }
     headers = open_session(args, agent, headers)
     status, response = request(args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp", call, headers)

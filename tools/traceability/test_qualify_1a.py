@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -160,29 +161,30 @@ def stage(root, dashboard):
 
 
 class CommitFloorBinding(unittest.TestCase):
-    def test_floor_sha256_for_commit_reads_candidate_git_blob_not_working_tree(self):
-        import subprocess
+    @staticmethod
+    def git(repo, *args):
+        return subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@invalid", *args],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
 
+    def test_floor_sha256_for_commit_reads_candidate_git_blob_not_working_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            git = lambda *a: subprocess.run(
-                ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@invalid", *a],
-                check=True, capture_output=True, text=True,
-            ).stdout.strip()
-            git("init", "--quiet", "--initial-branch=main")
+            self.git(repo, "init", "--quiet", "--initial-branch=main")
             floor_path = repo / review.FLOOR_RELPATH
             floor_path.parent.mkdir(parents=True, exist_ok=True)
             v1 = b"forbid(principal, action, resource);\n"
             floor_path.write_bytes(v1)
-            git("add", review.FLOOR_RELPATH)
-            git("commit", "-q", "-m", "v1")
-            c1 = git("rev-parse", "HEAD")
+            self.git(repo, "add", review.FLOOR_RELPATH)
+            self.git(repo, "commit", "-q", "-m", "v1")
+            c1 = self.git(repo, "rev-parse", "HEAD")
 
             v2 = b"forbid(principal, action, resource) when { true };\n"
             floor_path.write_bytes(v2)
-            git("add", review.FLOOR_RELPATH)
-            git("commit", "-q", "-m", "v2")
-            c2 = git("rev-parse", "HEAD")
+            self.git(repo, "add", review.FLOOR_RELPATH)
+            self.git(repo, "commit", "-q", "-m", "v2")
+            c2 = self.git(repo, "rev-parse", "HEAD")
 
             self.assertEqual(review.floor_sha256_for_commit(c1, repo=repo), hashlib.sha256(v1).hexdigest())
             self.assertEqual(review.floor_sha256_for_commit(c2, repo=repo), hashlib.sha256(v2).hexdigest())
@@ -191,6 +193,48 @@ class CommitFloorBinding(unittest.TestCase):
                 review.floor_sha256_for_commit("HEAD", repo=repo)
             with self.assertRaises(ValueError):
                 review.floor_sha256_for_commit("0" * 40, repo=repo)
+
+    def test_private_directory_uses_explicit_candidate_clone_for_both_floor_checks(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repo, proofs = root / "candidate clone", root / "private"
+        proofs.mkdir()
+        self.enterContext(contextlib.chdir(proofs))
+
+        floor = repo / review.FLOOR_RELPATH
+        floor.parent.mkdir(parents=True)
+        floor.write_bytes(review.FLOOR.read_bytes())
+        self.git(repo, "init", "--quiet", "--initial-branch=main")
+        self.git(repo, "add", review.FLOOR_RELPATH)
+        self.git(repo, "commit", "-qm", "candidate")
+        commit = self.git(repo, "rev-parse", "HEAD")
+        floor.write_bytes(b"different working tree")
+        (proofs / "manifest").write_bytes(b"manifest")
+        identity = {"commit": commit, "environment": "lab",
+                    "deployment_sha256": hashlib.sha256(b"manifest").hexdigest()}
+        gates = [{"id": key, "result": {
+            "candidate": identity, "outcome": "pass", "level": "deployed",
+            "conditions": "observed", "evidence": "https://example.org/" + key,
+        }} for key in ("RC-2", "RC-8")]
+        stage(proofs, {"candidate": identity, "gates": gates})
+
+        def check(claim, *extra):
+            args = ["--deployment", "manifest", "--environment", "lab", "--commit", commit,
+                    "--proofs", ".", "--claim", claim, *extra]
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                status = review.main(args)
+            return status, out.getvalue(), err.getvalue()
+
+        for claim in ("RC-2", "RC-8"):
+            with self.subTest(claim=claim):
+                status, output, error = check(claim, "--repo", str(repo))
+                self.assertEqual((status, error), (0, ""))
+                self.assertEqual(list(json.loads(output)["results"]), [claim])
+                self.assertEqual(check(claim)[:2], (1, ""))
+                with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 30)):
+                    status, output, error = check(claim, "--repo", str(repo))
+                self.assertEqual((status, output), (1, ""))
+                self.assertIn(f"{claim} observation check failed", error)
 
 
 class Review(unittest.TestCase):

@@ -1,5 +1,8 @@
 # Check Release 1a observations
 
+For a private test deployment on one machine use the [single-host profile](qualify-local-1a.md).
+The following checks apply to cluster qualification.
+
 Collect observations for the [one-cluster path](../release-contract.md#the-path)
 from the named candidate deployment you are authorized to test. Keep the
 manifest, five binary hashes, backend
@@ -34,7 +37,10 @@ Use a separate, reviewed checkout for `POLICY`. Use the pinned traceability
 dependencies and Python 3.12. Set `COMMIT` to the full candidate revision and
 `DEPLOYMENT` to the immutable manifest actually installed. Set `ENVIRONMENT`
 from the release request. Authenticate the evidence before staging it under
-`PROOFS`. Run from a private directory.
+`PROOFS`. Run from a private directory. Set `REPO` to the root of a local
+candidate clone containing `COMMIT` and its floor blob. RC-2 and RC-8 read
+the floor directly from that commit, even if the checkout has advanced.
+You can omit `--repo` when running at the candidate clone root.
 
 ```sh
 set -eu
@@ -42,7 +48,7 @@ umask 077
 check_observations() {
   python3 -I "$POLICY/tools/traceability/qualify_1a.py" \
     --deployment "$DEPLOYMENT" --commit "$COMMIT" --environment "$ENVIRONMENT" \
-    --proofs "$PROOFS" "$@"
+    --repo "$REPO" --proofs "$PROOFS" "$@"
 }
 check_observations --claim RC-7
 check_observations --include-series > "$OUT/observations.json"
