@@ -117,8 +117,10 @@ changed workload identity, unexpected response or failed cleanup fails the run.
 A fresh read at the end checks the seed and the empty note list. Pull request
 CI runs a one-minute regression on the original disposable fixture.
 
-The two retained JSON files contain a diagnostic receipt and summary.
-No credential is presented to the connector probe. No backend store is copied.
-The harness measures acknowledgements only. It cannot prove backend journal
-contents, time to refusal at the gateway, or a completed approved write.
-All ten claims remain open. No acceptance file is written.
+The retained files are the diagnostic receipt, the summary, and any checker
+captures that a complete measured observation produced. Journal export keeps
+counts and evidence digests only. Record bodies and notes stay out of the
+artifact. A missing drill-timing line fails that sample. The default chart
+still leaves `revocationDrillTiming` and `testEnvironmentWrite` off.
+Approved writes also need security adapters, the annotation task and the
+approval ceremony. Incomplete claims stay open. No acceptance file is written.

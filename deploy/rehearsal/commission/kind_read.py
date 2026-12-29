@@ -293,6 +293,7 @@ def values(service, envoy, roots, wal_access):
         "route": "records-v1",
         "revocationCluster": "local-drill",
         "refreshWorkingCertificates": True,
+        "revocationDrillTiming": True,
         "walAccess": {"version": 1, "sha256": wal_access},
         "evaluationAdapters": True,
         "identities": {

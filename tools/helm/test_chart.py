@@ -666,6 +666,62 @@ class CompositeChartTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 render(bad, success=False)
 
+    def test_drill_timing_and_write_path_stay_off_by_default(self) -> None:
+        revocation = next(doc for doc in self.documents if doc["kind"] == "StatefulSet"
+                          and doc["metadata"]["name"] == "r1a-revocation")
+        args = revocation["spec"]["template"]["spec"]["containers"][0]["args"]
+        self.assertNotIn("--drill-timing", args)
+        processor = next(doc for doc in self.documents if doc["kind"] == "StatefulSet"
+                         and doc["metadata"]["name"] == "r1a-processor")
+        processor_args = processor["spec"]["template"]["spec"]["containers"][0]["args"]
+        self.assertNotIn("--engineering-approval-pilot", processor_args)
+        self.assertIn("--evaluation-adapters", processor_args)
+
+    def test_test_environment_write_and_drill_timing_are_opt_in(self) -> None:
+        docs = render({
+            "evaluationAdapters": False,
+            "securityAdaptersConfig": "security-adapters.json",
+            "refreshWorkingCertificates": True,
+            "revocationDrillTiming": True,
+            "testEnvironmentWrite": {
+                "enabled": True,
+                "annotationTaskConfigMap": "r1a-annotation-task",
+                "approvalPilotSecret": "r1a-approval-pilot",
+                "approvalOrigin": "https://approve.example.org",
+                "approvalRpId": "approve.example.org",
+                "listen": "192.0.2.10:9443",
+            },
+        })
+        revocation = next(doc for doc in docs if doc["kind"] == "StatefulSet"
+                          and doc["metadata"]["name"] == "r1a-revocation")
+        self.assertIn("--drill-timing", revocation["spec"]["template"]["spec"]["containers"][0]["args"])
+        processor = next(doc for doc in docs if doc["kind"] == "StatefulSet"
+                         and doc["metadata"]["name"] == "r1a-processor")
+        args = processor["spec"]["template"]["spec"]["containers"][0]["args"]
+        self.assertIn("--engineering-approval-pilot", args)
+        self.assertIn("--test-environment-evaluation-custody", args)
+        self.assertIn("192.0.2.10:9443", args)
+        self.assertNotIn("--evaluation-adapters", args)
+        connector = next(doc for doc in docs if doc["kind"] == "StatefulSet"
+                         and doc["metadata"]["name"] == "r1a-connector")
+        self.assertIn("--annotation-task", connector["spec"]["template"]["spec"]["containers"][0]["args"])
+
+    def test_write_path_refuses_evaluation_adapters_and_wildcard_listen(self) -> None:
+        render({"testEnvironmentWrite": {"enabled": True}}, success=False)
+        render({
+            "evaluationAdapters": False,
+            "securityAdaptersConfig": "security-adapters.json",
+            "refreshWorkingCertificates": True,
+            "testEnvironmentWrite": {
+                "enabled": True,
+                "annotationTaskConfigMap": "r1a-annotation-task",
+                "approvalPilotSecret": "r1a-approval-pilot",
+                "approvalOrigin": "https://approve.example.org",
+                "approvalRpId": "approve.example.org",
+                "listen": "0.0.0.0:9443",
+            },
+        }, success=False)
+
     def test_local_grant_counter_gets_a_private_persistent_directory(self) -> None:
         docs = render({"grantCounter": {"mode": "dir"}})
         processor = next(doc for doc in docs if doc["kind"] == "StatefulSet"

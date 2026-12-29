@@ -89,6 +89,36 @@ def kill_transaction(kube, txn):
     raise RuntimeError(REFUSED)
 
 
+def kill_with_timing(kube, txn):
+    """Require the signed acknowledgement and the authority drill-timing line."""
+    sequence = kill_transaction(kube, txn)
+    return {"sequence": sequence, "monotonic_ns": read_timing(kube, sequence)}
+
+
+def read_timing(kube, sequence):
+    """Read the authority's drill-timing line. Missing timing fails the sample."""
+    logs = subprocess.run(
+        [*namespaced(kube), "logs", commission.stateful_pod_name("revocation"),
+         "--container", "revocation", "--tail=40"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=False,
+    )
+    if logs.returncode != 0:
+        raise RuntimeError("revocation drill timing is missing")
+    matched = None
+    for line in logs.stdout.decode("utf-8", errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(row, dict) and set(row) == {"head", "monotonic_ns"}
+                and isinstance(row["head"], dict) and row["head"].get("sequence") == sequence
+                and type(row["monotonic_ns"]) is int and row["monotonic_ns"] > 0):
+            matched = row["monotonic_ns"]
+    if matched is None:
+        raise RuntimeError("revocation drill timing is missing")
+    return matched
+
+
 def run_window(kube, read_transaction, minutes):
     """Acknowledge one fresh governed read per UTC minute, including the final full slot."""
     if type(minutes) is not int or not 1 <= minutes <= 60:

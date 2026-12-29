@@ -225,6 +225,17 @@ spec:
             - --copy-dir
             - /source/keystore:/work/keystore
             {{- end }}
+            {{- $write := $root.Values.testEnvironmentWrite | default dict }}
+            {{- if and $write.enabled (or $processor $connector) }}
+            - --copy-dir
+            - /source/annotation-task:/work/annotation-task
+            {{- end }}
+            {{- if and $write.enabled $processor }}
+            - --copy-dir
+            - /source/annotation-authority:/work/annotation-authority
+            - --copy-dir
+            - /source/approval-pilot:/work/approval-pilot
+            {{- end }}
             {{- if $connector }}
             - --copy-file
             - /source/backend/credential:/work/private/credential
@@ -244,6 +255,14 @@ spec:
             {{- end }}
             {{- if eq $roleName "tokend" }}
             - {name: keystore-source, mountPath: /source/keystore, readOnly: true}
+            {{- end }}
+            {{- $write := $root.Values.testEnvironmentWrite | default dict }}
+            {{- if and $write.enabled (or $processor $connector) }}
+            - {name: annotation-task-source, mountPath: /source/annotation-task, readOnly: true}
+            {{- end }}
+            {{- if and $write.enabled $processor }}
+            - {name: annotation-authority-source, mountPath: /source/annotation-authority, readOnly: true}
+            - {name: approval-pilot-source, mountPath: /source/approval-pilot, readOnly: true}
             {{- end }}
         {{- if $connector }}
         - name: stage-backend
@@ -356,6 +375,26 @@ spec:
             items: [{key: records.json, path: records.json}]
             defaultMode: 0400
         {{- end }}
+        {{- end }}
+        {{- $write := $root.Values.testEnvironmentWrite | default dict }}
+        {{- if and $write.enabled (or $processor $connector) }}
+        - name: annotation-task-source
+          configMap:
+            name: {{ $write.annotationTaskConfigMap | quote }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if and $write.enabled $processor }}
+        - name: annotation-authority-source
+          secret:
+            secretName: {{ $write.approvalPilotSecret | quote }}
+            defaultMode: 0400
+            items:
+              - {key: grant.json, path: grant.json}
+              - {key: request.json, path: request.json}
+        - name: approval-pilot-source
+          secret:
+            secretName: {{ $write.approvalPilotSecret | quote }}
+            defaultMode: 0400
         {{- end }}
         {{- if eq $roleName "tokend" }}
         - name: keystore-source

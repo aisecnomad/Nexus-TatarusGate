@@ -58,7 +58,9 @@ class CommissionedClaims(unittest.TestCase):
     @patch.object(claims.diagnostic, "commissioned_client")
     def test_zero_minutes_does_not_submit_an_operator_request(self, client, kill):
         client.return_value = (self.refusal, 1)
-        self.assertEqual(self.exercise(0), {"annotation_refused": True})
+        report = self.exercise(0)
+        self.assertEqual(report["annotation_refused"], True)
+        self.assertNotIn("revocation", report)
         kill.assert_not_called()
 
     @patch.object(claims.claim_revocation, "run_window")
@@ -79,6 +81,11 @@ class CommissionedClaims(unittest.TestCase):
             with patch.object(sys, "argv", argv), patch.object(sys, "stderr"), self.assertRaises(SystemExit):
                 claims.main()
         run.assert_not_called()
+
+    def test_checker_identity_is_not_replaced_after_commissioning(self):
+        source = Path(claims.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("delete", source)
+        self.assertIn("commissioned checker", claims.exercise_claims.__doc__)
 
     def test_cluster_is_deleted_when_calico_fails_before_yield(self):
         commissioning = claims.diagnostic.commission

@@ -92,13 +92,22 @@ fn domain() -> TrustDomain {
 fn issuer() -> ResourceUri {
     ResourceUri::parse("https://tokens.dev.example").unwrap()
 }
+fn write_fixture() -> bool {
+    std::env::var("FIXTURE_WRITE").ok().as_deref() == Some("1")
+}
+
 fn signed_catalog(
     client_image: Sha256Digest,
     roots: &TrustRoots,
     reviewers: [&SigningKey; 2],
 ) -> Vec<u8> {
     let finance = Namespace::parse("finance").unwrap();
-    let scopes = BTreeSet::from([scope("records:read")]);
+    let write = write_fixture();
+    let scopes = if write {
+        BTreeSet::from([scope("records:read"), scope("records:write")])
+    } else {
+        BTreeSet::from([scope("records:read")])
+    };
     let doc = MinimalEntryCatalogDoc {
         federation: Vec::new(),
         schema: MINIMAL_ENTRY_SCHEMA.to_owned(),
@@ -137,7 +146,11 @@ fn signed_catalog(
                 tatarus_core::ToolName::parse(READ_TOOL).unwrap(),
                 scope("records:read"),
             )]),
-            high_impact_tools: BTreeSet::new(),
+            high_impact_tools: if write {
+                BTreeSet::from([tatarus_core::ToolName::parse("annotate_record").unwrap()])
+            } else {
+                BTreeSet::new()
+            },
             destructive_scopes: BTreeSet::new(),
             external_sink: false,
         }],
@@ -483,6 +496,7 @@ fn generate_read_fixture() -> Result<()> {
             "trust_roots":"/run/tatarus/config/trust-roots.json", "trust_roots_sha256":pin,
             "access":"/run/tatarus/config/access.json",
             "log_dir":"/var/lib/tatarus/private/log", "state_dir":"/var/lib/tatarus/private/guard",
+            "test_environment_evaluation_custody": write_fixture(),
         });
         store(&role, "wal.json", &canonical_bytes_of(&config)?);
     }
