@@ -123,8 +123,8 @@ def checkout(revision):
             "lock_sha256": digest(ROOT / "Cargo.lock"), "contract_sha256": digest(CONTRACT)}
 
 
-def harnesses(messages, groups):
-    targets = {(str(ROOT / "crates" / p / "Cargo.toml"), t): (p, t) for p, t in groups}
+def harnesses(messages, groups, *, source=ROOT):
+    targets = {(str(source / "crates" / p / "Cargo.toml"), t): (p, t) for p, t in groups}
     paths = {}
     for item in messages:
         if item["reason"] != "compiler-artifact" or item["target"]["kind"] != ["test"]:
@@ -137,15 +137,15 @@ def harnesses(messages, groups):
     return paths
 
 
-def compile_tests(groups):
+def compile_tests(groups, *, source=ROOT):
     args = ["cargo", "test", "--workspace", "--frozen", "--no-run", "--message-format=json-render-diagnostics"]
     for name in sorted({target for _, target in groups}):
         args.extend(["--test", name])
-    messages = command(*args)
-    return harnesses(map(json.loads, messages.splitlines()), groups)
+    messages = subprocess.check_output(args, cwd=source, text=True, timeout=3600)
+    return harnesses(map(json.loads, messages.splitlines()), groups, source=source)
 
 
-def run_cases(groups, paths, envoy, report, passed_exactly):
+def run_cases(groups, paths, envoy, report, passed_exactly, *, source=ROOT, outputs=None):
     # Never rely on the default test selection. The real Envoy cases are ignored by default.
     timings = None
     hashes = {}
@@ -158,11 +158,14 @@ def run_cases(groups, paths, envoy, report, passed_exactly):
             env.update(TATARUS_ENVOY_BIN=str(envoy), TATARUS_PILOT_REPORT=str(report))
         result = subprocess.run(
             [binary, "--exact", "--include-ignored", "--color", "never", "--test-threads=1", *names],
-            cwd=ROOT / "crates" / package, env=env, text=True, stdout=subprocess.PIPE,
+            cwd=source / "crates" / package, env=env, text=True, stdout=subprocess.PIPE, timeout=600,
         )
         if result.returncode or not passed_exactly(result.stdout, names):
             sys.stderr.write(result.stdout)
             raise ValueError(f"{key} did not report exactly the requested passes")
+        if outputs is not None:
+            # Keep harness result lines only. Never include arbitrary program output.
+            outputs[key] = "\n".join(line for line in result.stdout.splitlines() if line.startswith("test "))
         require(digest(binary) == hashes[key], f"{key} changed during the run")
         if key + "::" == EXCHANGE:
             timings = isolated_pilot.validate(result.stdout + "\n" + report.read_text(encoding="utf-8"))
@@ -244,7 +247,7 @@ def main(argv=None):
                 "choose a new file outside the checkout")
         report = capture(args)
         pin = save(report, args.output)
-    except (ImportError, OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.CalledProcessError) as exc:
+    except (ImportError, OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError) as exc:
         print(f"Engineering checks failed: {exc}", file=sys.stderr)
         return 1
     print(f"{report['unique_tests']} local Rust tests passed across ten claims. Report SHA-256 {pin}")

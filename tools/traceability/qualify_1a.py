@@ -32,15 +32,18 @@ def floor_sha256_for_commit(commit: str, *, repo: Path | None = None) -> str:
     base = ["git"]
     if repo is not None:
         base.extend(["-C", str(repo)])
-    tree_proc = subprocess.run(
-        [*base, "ls-tree", f"{commit}^{{commit}}", "--", FLOOR_RELPATH],
-        capture_output=True,
-        env=release_rebuild.ENV,
-        check=False,
-        timeout=30,
-    )
-    require(tree_proc.returncode == 0, "unable to inspect Release 1a floor in candidate commit")
-    entries = [line for line in tree_proc.stdout.decode("utf-8", errors="strict").splitlines() if line]
+
+    def git(*args: str) -> bytes:
+        # Qualification is offline. Missing objects in a partial clone must fail locally.
+        env = {**release_rebuild.ENV, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+        try:
+            return subprocess.run([*base, *args], input=b"", capture_output=True, env=env,
+                                  check=True, timeout=30).stdout
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError("unable to read Release 1a floor from candidate commit") from error
+
+    tree = git("ls-tree", f"{commit}^{{commit}}", "--", FLOOR_RELPATH)
+    entries = [line for line in tree.decode("utf-8", errors="strict").splitlines() if line]
     require(len(entries) == 1, "missing Release 1a floor entry in candidate commit")
     meta, _, entry_path = entries[0].partition("\t")
     parts = meta.split()
@@ -50,25 +53,9 @@ def floor_sha256_for_commit(commit: str, *, repo: Path | None = None) -> str:
     )
     blob_oid = parts[2]
     require(hex_value(blob_oid, 40), "invalid Release 1a floor blob OID")
-    size_proc = subprocess.run(
-        [*base, "cat-file", "-s", blob_oid],
-        capture_output=True,
-        env=release_rebuild.ENV,
-        check=False,
-        timeout=30,
-    )
-    require(size_proc.returncode == 0, "unable to size Release 1a floor blob")
-    blob_size = int(size_proc.stdout.decode("ascii").strip())
+    blob_size = int(git("cat-file", "-s", blob_oid).decode("ascii").strip())
     require(0 < blob_size <= MAX_REPORT_BYTES, "invalid Release 1a floor blob size")
-    proc = subprocess.run(
-        [*base, "cat-file", "blob", blob_oid],
-        capture_output=True,
-        env=release_rebuild.ENV,
-        check=False,
-        timeout=30,
-    )
-    require(proc.returncode == 0, "unable to read Release 1a floor from candidate commit")
-    blob = proc.stdout
+    blob = git("cat-file", "blob", blob_oid)
     require(len(blob) == blob_size, "Release 1a floor blob size mismatch")
     return hashlib.sha256(blob).hexdigest()
 
@@ -219,14 +206,14 @@ def reconciliation(data):
     return ids
 
 
-def observations(claim, data, candidate, proofs, series):
+def observations(claim, data, candidate, proofs, series, *, repo: Path | None = None):
     if claim == "RC-1":
         cases(data, allowed=("connector_read", "connector_annotation"),
               refused=("workload", "proxy", "workload_with_credential", "proxy_with_credential"))
     elif claim in ("RC-2", "RC-8"):
         fields(data, {"floor_sha256", "checks"})
         require(
-            data["floor_sha256"] == floor_sha256_for_commit(candidate["commit"]),
+            data["floor_sha256"] == floor_sha256_for_commit(candidate["commit"], repo=repo),
             "installed floor differs from policy at candidate commit",
         )
         if claim == "RC-2":
@@ -268,7 +255,7 @@ def observations(claim, data, candidate, proofs, series):
     return {}
 
 
-def inspect(proofs, claim, candidate, expected=None, series=False):
+def inspect(proofs, claim, candidate, expected=None, series=False, *, repo: Path | None = None):
     """Read a claim index and the exact capture it commits to. No URL is fetched."""
     require(claim in acceptance.RELEASE_1A, "unknown claim")
     index, pin = document(proofs / claim)
@@ -286,10 +273,11 @@ def inspect(proofs, claim, candidate, expected=None, series=False):
                 and data["candidate"] == candidate and data["scope"] == "measured",
                 "capture differs from the selected deployment")
         data = data["observations"]
-    return result, pin, observations(claim, data, candidate, proofs, series)
+    return result, pin, observations(claim, data, candidate, proofs, series, repo=repo)
 
 
-def collect(proofs, candidate, claims=None, *, series=False, selected=acceptance.RELEASE_1A):
+def collect(proofs, candidate, claims=None, *, series=False, selected=acceptance.RELEASE_1A,
+            repo: Path | None = None):
     expected = {row["id"]: row["result"] for row in claims} if claims is not None else {}
     # A claim is shown on the path only on separate machines. Decide that
     # before reading any observation, for one claim as for all ten.
@@ -301,7 +289,7 @@ def collect(proofs, candidate, claims=None, *, series=False, selected=acceptance
     for claim in selected:
         try:
             results[claim], pins[claim], computed[claim] = inspect(
-                proofs, claim, candidate, expected.get(claim), series)
+                proofs, claim, candidate, expected.get(claim), series, repo=repo)
         except (ValueError, RecursionError, OverflowError) as error:
             raise ValueError(f"{claim} observation check failed") from error
     if {"RC-5", "RC-7", "RC-9"} <= computed.keys():
@@ -324,13 +312,15 @@ def main(argv=None):
     parser.add_argument("--environment", required=True)
     parser.add_argument("--deployment", type=Path, required=True)
     parser.add_argument("--proofs", type=Path, required=True)
+    parser.add_argument("--repo", type=Path,
+                        help="candidate clone root for RC-2 and RC-8 (default: current directory)")
     parser.add_argument("--claim", choices=acceptance.RELEASE_1A)
     parser.add_argument("--include-series", action="store_true")
     args = parser.parse_args(argv)
     try:
         candidate = {"commit": args.commit, "environment": args.environment,
                      "deployment_sha256": read(args.deployment)[1]}
-        report = collect(args.proofs, candidate, series=args.include_series,
+        report = collect(args.proofs, candidate, series=args.include_series, repo=args.repo,
                          selected=(args.claim,) if args.claim else acceptance.RELEASE_1A)
     except (ValueError, OSError, RecursionError) as error:
         message = str(error) if isinstance(error, ValueError) else "missing or unreadable input"

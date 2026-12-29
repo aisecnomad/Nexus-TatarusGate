@@ -1,6 +1,6 @@
 # Security Policy
 
-> **Pre-Release 1a.** No release artefact has been published: there is no container image, package, Helm chart, or prebuilt binary. The Git tags `v0.1.0-rc.1` and `v0.1.0` mark engineering prereleases of the source tree only (SemVer 0.x, no stability promise) and exercise the provenance workflow; they are not Release 1a and carry no deployment qualification. Build the CLI from source with `cargo run --locked -p tatarusctl`. A documented control is not a shipped control until its acceptance evidence is linked in the [Release 1a contract](docs/release-contract.md).
+> **Pre-Release 1a.** The [single-host engineering build](docs/engineering-results/5bb3930-local.md) includes Linux amd64 packages signed with a disposable test key. Its 10 of 10 result applies only to that test profile. The [full cluster path](docs/release-contract.md#the-path) and production distribution still require qualification. The earlier tags `v0.1.0-rc.1` and `v0.1.0` cover source only.
 
 ---
 
@@ -80,6 +80,11 @@ Before the first release publishes, every requirement below must be closed and v
 
 ## Release tags and signing
 
+The [single-host Pre-Release 1a profile](docs/how-to/qualify-local-1a.md) uses a
+dedicated test key and the OpenSSH namespace `local-engineering-v1@tatarusgate`.
+Its signature covers the local artifacts and observations. It has no authority
+to sign a release, endorse a distribution or publish a tag.
+
 Live repository rulesets, read from GitHub on 17 December 2026. Files in this repository do not change them.
 
 | Ruleset | ID | What it enforces now |
@@ -93,7 +98,7 @@ Tag signing, as of the tags cut on 17 December 2026:
 - Maintainer signing keys are not published. An unsigned tag is not a signature control. Immutability comes from ruleset `28939859`, not from a signature.
 - When signing keys are published, a release tag has to be an annotated tag signed by a published maintainer key. Until then, do not describe a tag as signed, and do not treat creating a tag as publishing a release.
 
-## What publication still requires
+## What production publication still requires
 
 These gates stay open. None of them is closed by the tag ruleset or by the source-archive attestation:
 

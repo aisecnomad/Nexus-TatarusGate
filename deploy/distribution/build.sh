@@ -50,6 +50,7 @@ python3 -I deploy/distribution/build-floor.py --verifier "$stage/out/bin/tatarus
     --output "$stage/out/tatarusgate-0.1.0-pre.1a.1-engineering-floor.tar.gz"
 tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --mode=0644 \
     -cf - crates/tatarus-extproc-server/examples/commission_fixture.rs \
+    crates/tatarus-extproc-server/examples/commission_fixture/local_wal.rs \
     deploy/rehearsal/commission/README.md deploy/rehearsal/commission/read_smoke.py \
     deploy/rehearsal/commission/kind_read.py deploy/rehearsal/commission/calico.lock.json \
     | gzip -n > "$stage/out/engineering-fixture-source.tar.gz"

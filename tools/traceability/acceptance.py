@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from collections import Counter
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import coverage
-import evidence
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import coverage  # noqa: E402
+import evidence  # noqa: E402
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
 MATRIX = DOCS / "traceability" / "acceptance.json"
@@ -259,13 +261,32 @@ def load() -> dict:
     return output
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--json", action="store_true", help="Include individual checks and evidence"
     )
-    args = parser.parse_args()
-    output = load()
-    if not args.json:
-        del output["gates"]
+    parser.add_argument("--single-host", type=Path, metavar="DIR",
+                        help="verify a signed local Pre-Release 1a report separately from the cluster matrix")
+    parser.add_argument("--public-key", type=Path, help="trusted local evidence key for --single-host")
+    args = parser.parse_args(argv)
+    if bool(args.single_host) != bool(args.public_key):
+        parser.error("--single-host and --public-key must be supplied together")
+    if args.single_host:
+        import local_signing
+
+        try:
+            output = local_signing.verify_report(args.single_host, args.public_key)
+        except (KeyError, OSError, RecursionError, TypeError, ValueError) as error:
+            parser.error(f"single-host evidence refused ({error})")
+        if not args.json:
+            del output["claims"]
+    else:
+        output = load()
+        if not args.json:
+            del output["gates"]
     print(json.dumps(output, indent=2))
+
+
+if __name__ == "__main__":
+    main()
