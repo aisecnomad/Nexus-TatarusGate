@@ -10,7 +10,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from reference_rig import hex_value, percentiles, read_measurement, require
+from reference_rig import MAX_REPORT_BYTES, hex_value, percentiles, read_measurement, require
 
 
 def fields(obj, names):
@@ -29,6 +29,8 @@ BUDGETED_PLAN = "tatarus.route-plan.v2"
 # Nearest-rank p99 selects the maximum below this size. This is a floor
 # on resolution, not a claim that the sample represents a deployment.
 P99_MIN = 100
+# A compact capture spends at most 184 bytes on a sample. The rest is for its names and pins.
+SAMPLE_BYTES = 192
 BUDGET_FIELDS = {
     "max_gateway_p99_ns", "max_p99_difference_ns", "max_paired_delta_p99_ns",
     "max_baseline_errors", "max_gateway_errors", "min_paired_successes",
@@ -86,6 +88,9 @@ def validate_plan(plan):
     require(isinstance(deps, list) and deps and all(identifier(dep) for dep in deps)
             and len({dep.lower() for dep in deps} | {"normal"}) == len(deps) + 1,
             "missing, duplicate or reserved dependency")
+    arms = 2 * (1 + len(deps))
+    require(arms * plan["attempts"] * SAMPLE_BYTES <= MAX_REPORT_BYTES,
+            "the capture cannot fit 32 MiB, plan fewer attempts")
     if budgeted:
         validate_budgets(plan)
 

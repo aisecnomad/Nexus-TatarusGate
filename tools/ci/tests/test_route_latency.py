@@ -1,5 +1,6 @@
 """Synthetic RC-10 captures. No measurements are recorded in the acceptance matrix."""
 
+from bisect import bisect_left
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 import hashlib
@@ -13,6 +14,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import route_latency
+from reference_rig import MAX_REPORT_BYTES
 
 
 def digest(data):
@@ -76,6 +78,27 @@ class RouteLatencyTests(unittest.TestCase):
         self.assertEqual(arm["successes_per_second"], 0)
         self.assertEqual((arm["denied"], arm["errors"], arm["timeouts"]), (1, 2, 1))
         self.assertEqual(arm["error_rate"], 2 / 3)
+
+    def test_the_longest_capture_of_an_accepted_plan_fits_one_file(self):
+        plan, capture = fixture()
+        longest = {"attempt": 99_999, "offset_ns": 2**63 - 1, "case_sha256": "f" * 64,
+                   "elapsed_ns": 2**63 - 1, "outcome": "timeout"}
+
+        def refused(attempts):
+            try:
+                route_latency.validate_plan({**plan, "attempts": attempts})
+            except ValueError:
+                return True
+            return False
+
+        for dependencies in (1, 9, 13):
+            plan["dependencies"] = [str(index).ljust(128, "x") for index in range(dependencies)]
+            most = bisect_left(range(100_000), True, lo=1, key=refused) - 1
+            arm = {"deployment_sha256": "f" * 64, "samples": [longest] * most}
+            capture["runs"] = {name: {"baseline": arm, "gateway": arm} for name in ("normal", *plan["dependencies"])}
+            size = len(json.dumps(capture, separators=(",", ":"))) + 1
+            self.assertLessEqual(size, MAX_REPORT_BYTES)
+            self.assertGreater(size, 0.95 * MAX_REPORT_BYTES)
 
     def test_budgeted_plan_requires_complete_limits_and_a_resolvable_normal_p99(self):
         plan, _ = fixture()

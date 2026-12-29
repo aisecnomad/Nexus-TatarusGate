@@ -25,6 +25,18 @@ FLOOR_RELPATH = "crates/tatarus-policy/floor/release-1a.cedar"
 FLOOR = HERE.parents[1] / FLOOR_RELPATH
 MAX_ACTOR_DEPTH = 8  # tatarus-token/src/claims.rs
 HOPS_CEILING = 3  # tatarus-core/src/limits.rs
+# Without one of these the deployed route has to refuse every call. Once its
+# revocation list is 5 s old the Token Service mints nothing, not even for a read.
+ROUTE_NEEDS = ("processor", "tokend", "wal-quorum", "revocation", "connector", "backend")
+# Any two log replicas are a quorum, so the route has to serve without one of them.
+ROUTE_SPARES = ("wal-0", "wal-1", "wal-2")
+# securityAdaptersConfig arms four more services. The gateway asks OPA and OpenFGA
+# about every call of the route.
+ADAPTERS_NEED = ("opa", "openfga")
+# These two outages need a figure and have no required outcome. The first-party
+# connector takes a token of the Token Service, never a credential from Vault, and
+# receipts wait in the spool while the ledger is away.
+ADAPTERS_OTHER = ("vault", "receipt-ledger")
 
 
 def floor_sha256_for_commit(commit: str, *, repo: Path | None = None) -> str:
@@ -220,6 +232,18 @@ def reconciliation(data):
     return ids
 
 
+def outages(runs, adapters):
+    """A gateway that fails open is faster, so no latency budget notices it. Count what it served."""
+    needs = (*ROUTE_NEEDS, *(ADAPTERS_NEED if adapters else ()))
+    require(runs.keys() == {"normal", *needs, *ROUTE_SPARES, *(ADAPTERS_OTHER if adapters else ())},
+            "RC-10 must measure exactly the dependencies of the deployed route")
+    for name in needs:
+        require(runs[name]["gateway"]["successes"] == 0, f"RC-10 shows calls served without {name}")
+    for name in ROUTE_SPARES:
+        require(runs[name]["paired_successes"] >= route_latency.P99_MIN,
+                f"RC-10 shows too few calls served without {name}")
+
+
 def observations(claim, data, candidate, proofs, series):
     if claim == "RC-1":
         cases(data, allowed=("connector_read", "connector_annotation"),
@@ -309,6 +333,8 @@ def collect(proofs, candidate, deployment, claims=None, *, series=False, selecte
                 proofs, claim, candidate, expected.get(claim), series)
         except (ValueError, RecursionError, OverflowError) as error:
             raise ValueError(f"{claim} observation check failed") from error
+    if "RC-10" in computed:
+        outages(computed["RC-10"], deployment.adapters)
     if {"RC-5", "RC-7", "RC-9"} <= computed.keys():
         dispatch = computed["RC-5"]
         recovered = computed["RC-7"]["operation"]

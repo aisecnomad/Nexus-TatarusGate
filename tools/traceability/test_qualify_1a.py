@@ -47,7 +47,7 @@ def boundary():
             "unverified": dict(values, state="unverified", age_ms=None, existing_reads=0)}
 
 
-def route(root, candidate):
+def route(root, candidate, *, armed=False):
     samples = [{"attempt": i, "offset_ns": (i - 1) * 10_000, "case_sha256": f"{i:064x}",
                 "elapsed_ns": 1500, "outcome": "ok" if i <= 100 else "denied"}
                for i in range(1, 102)]
@@ -55,22 +55,32 @@ def route(root, candidate):
     limits = {"max_gateway_p99_ns": 1511, "max_p99_difference_ns": 11,
               "max_paired_delta_p99_ns": 11, "min_paired_successes": 100,
               "max_baseline_errors": 0, "max_gateway_errors": 0}
+    refused = ["processor", "tokend", "wal-quorum", "revocation", "connector", "backend"]
+    served = ["wal-0", "wal-1", "wal-2"]
+    if armed:
+        refused += ["opa", "openfga"]
+        served += ["vault", "receipt-ledger"]
     plan = {
         "schema": "tatarus.route-plan.v2", "scope": "measured", "candidate": candidate,
         "baseline_sha256": "c" * 64, "rig": "lab", "versions": {"proxy": "envoy"},
         "bundles": {"d" * 64: 4}, "collector_sha256": "e" * 64, "request_mix": "read-write",
         "workload_sha256": hashlib.sha256(schedule.encode()).hexdigest(), "caches_warm": True,
         "concurrency": 1, "warmup_ms": 0, "window_ms": 50, "attempts": len(samples),
-        "dependencies": ["mint", "wal"],
-        "budgets": {"normal": limits, "wal": limits,
-                    "mint": dict(limits, min_paired_successes=0, max_gateway_errors=100)},
+        "dependencies": [*refused, *served],
+        "budgets": {**dict.fromkeys(["normal", *served], limits),
+                    **dict.fromkeys(refused, dict(limits, min_paired_successes=0, max_gateway_errors=100))},
     }
-    pair = {"baseline": {"deployment_sha256": "c" * 64, "samples": samples},
-            "gateway": {"deployment_sha256": candidate["deployment_sha256"],
-                        "samples": [dict(row, elapsed_ns=1511) for row in samples]}}
+
+    def pair(outcome):
+        gateway = [dict(row, elapsed_ns=1511, outcome=outcome if row["outcome"] == "ok" else "denied")
+                   for row in samples]
+        return {"baseline": {"deployment_sha256": "c" * 64, "samples": samples},
+                "gateway": {"deployment_sha256": candidate["deployment_sha256"], "samples": gateway}}
+
     return {"schema": "tatarus.route-capture.v1", "scope": "measured",
             "plan_sha256": write(root / "RC-10.plan", plan), "candidate": candidate,
-            "runs": {name: pair for name in ("normal", "mint", "wal")}}
+            "runs": {**{name: pair("ok") for name in ("normal", *served)},
+                     **{name: pair("timeout") for name in refused}}}
 
 
 def node(name, **changes):
@@ -169,9 +179,9 @@ def stage_cluster(root, candidate, nodes=None, pods=None):
     })
 
 
-def stage(root, dashboard):
+def stage(root, dashboard, *, armed=False):
     candidate = dashboard["candidate"]
-    stage_cluster(root, candidate)
+    stage_cluster(root, candidate, *inventory(armed=armed))
     floor = review.read(review.FLOOR)[1]
     operations = {name: {step: {"operation": name, "body_sha256": "4" * 64, "audience": "connector"}
                          for step in ("decision", "intent", "mint", "dispatch", "backend")}
@@ -202,7 +212,7 @@ def stage(root, dashboard):
         "RC-8": {"floor_sha256": floor, "checks": counts(["unchanged"],
                     ["weaker_probe", "weaker_corpus", "weaker_structure"])},
         "RC-9": {"records": records, "checks": counts(["detected_" + k for k in records])},
-        "RC-10": route(root, candidate),
+        "RC-10": route(root, candidate, armed=armed),
     }
     for row in dashboard["gates"]:
         key = row["id"]
@@ -315,7 +325,7 @@ class Review(unittest.TestCase):
             ("RC-7", lambda x: x.update(recovered="b" * 64)),
             ("RC-8", lambda x: x["checks"]["weaker_structure"].update(attempts=0)),
             ("RC-9", lambda x: x["records"]["outcome"].pop()),
-            ("RC-10", lambda x: x["runs"].pop("mint")),
+            ("RC-10", lambda x: x["runs"].pop("tokend")),
             ("RC-10", lambda x: x.update(scope="fixture")),
             ("RC-10", lambda x: x["runs"]["normal"]["gateway"]["samples"][0].update(outcome="error")),
         ):
@@ -326,15 +336,10 @@ class Review(unittest.TestCase):
                     self.check()
 
     def test_route_requires_successes_on_the_same_attempts_and_honours_outage_budgets(self):
-        def mint_outage(capture):
-            for sample in capture["runs"]["mint"]["gateway"]["samples"][:100]:
-                sample["outcome"] = "timeout"
-
-        self.change("RC-10", mint_outage)
         report = self.check()["measurements"]["RC-10"]
         self.assertEqual(report["normal"]["paired_successes"], 100)
-        self.assertEqual(report["mint"]["paired_successes"], 0)
-        self.assertEqual(report["mint"]["gateway"]["timeouts"], 100)
+        self.assertEqual(report["tokend"]["paired_successes"], 0)
+        self.assertEqual(report["tokend"]["gateway"]["timeouts"], 100)
 
         def different_successes(capture):
             # Both arms have 100 successes, only 99 of them on the same attempts.
@@ -349,7 +354,7 @@ class Review(unittest.TestCase):
     def test_route_outage_budget_miss_is_reported_and_refuses_review(self):
         # A smaller baseline p99 alone can make the measured added p99 excessive.
         def change(capture):
-            for sample in capture["runs"]["mint"]["baseline"]["samples"]:
+            for sample in capture["runs"]["tokend"]["baseline"]["samples"]:
                 sample["elapsed_ns"] -= 1
 
         self.change("RC-10", change)
@@ -358,10 +363,107 @@ class Review(unittest.TestCase):
         report = review.route_latency.compare(plan, capture, capture["plan_sha256"])
         self.assertIs(report["release_authorized"], False)
         self.assertEqual(report["runs"]["normal"]["budget_failures"], [])
-        self.assertEqual(report["runs"]["mint"]["budget_failures"],
+        self.assertEqual(report["runs"]["tokend"]["budget_failures"],
                          ["max_p99_difference_ns", "max_paired_delta_p99_ns"])
         with self.assertRaisesRegex(ValueError, "RC-10"):
             self.check()
+
+    def change_route(self, edit):
+        """Edit the plan and the runs together, as one consistent and freshly pinned measurement."""
+        plan = read(self.root / "RC-10.plan")
+
+        def change(capture):
+            edit(plan, capture["runs"])
+            capture["plan_sha256"] = write(self.root / "RC-10.plan", plan)
+
+        self.change("RC-10", change)
+
+    def arm(self):
+        """Stage the same deployment with the security adapters in place of evaluation mode."""
+        self.deployment = deploy(self.root, armed=True)
+        self.identity["deployment_sha256"] = self.deployment.sha256
+        stage(self.root, {"candidate": self.identity, "gates": self.gates}, armed=True)
+
+    def test_a_route_that_serves_a_call_without_what_it_needs_is_refused(self):
+        self.arm()
+        self.check()
+        for name in ("processor", "tokend", "wal-quorum", "revocation", "connector", "backend", "opa", "openfga"):
+            # One served call of a hundred stays within every budget of the plan.
+            with self.subTest(name=name):
+                self.change_route(lambda _, runs: runs[name]["gateway"]["samples"][0].update(outcome="ok"))
+                with self.assertRaisesRegex(ValueError, f"^RC-10 shows calls served without {name}$"):
+                    self.check()
+                self.change_route(lambda _, runs: runs[name]["gateway"]["samples"][0].update(outcome="denied"))
+        self.check()
+
+    def test_a_route_that_stops_with_one_log_replica_is_refused(self):
+        def stop(name):
+            def edit(plan, runs):
+                # The reviewed budgets allow the outage. The claim does not.
+                plan["budgets"][name].update(min_paired_successes=0, max_gateway_errors=101)
+                for sample in runs[name]["gateway"]["samples"][:1]:
+                    sample["outcome"] = "timeout"
+            return edit
+
+        for name in ("wal-0", "wal-1", "wal-2"):
+            with self.subTest(name=name):
+                stage(self.root, {"candidate": self.identity, "gates": self.gates})
+                self.change_route(stop(name))
+                with self.assertRaisesRegex(ValueError, f"^RC-10 shows too few calls served without {name}$"):
+                    self.check()
+
+    def test_the_route_plan_names_the_dependencies_of_the_deployment_and_no_other(self):
+        def rename(old, new):
+            def edit(plan, runs):
+                plan["dependencies"][plan["dependencies"].index(old)] = new
+                for named in (plan["budgets"], runs):
+                    named[new] = named.pop(old)
+            return edit
+
+        def only(*names):
+            def edit(plan, runs):
+                plan["dependencies"] = list(names)
+                for named in (plan["budgets"], runs):
+                    for name in named.keys() - {"normal", *names}:
+                        del named[name]
+            return edit
+
+        def add(name):
+            def edit(plan, runs):
+                plan["dependencies"].append(name)
+                for named in (plan["budgets"], runs):
+                    named[name] = named["tokend"]
+            return edit
+
+        def refused(edit):
+            self.change_route(edit)
+            with self.assertRaisesRegex(ValueError, "exactly the dependencies of the deployed route"):
+                self.check()
+
+        names = read(self.root / "RC-10.plan")["dependencies"]
+        for edit in (only("tokend"), rename("tokend", "mint"), add("opa"),
+                     *(only(*(other for other in names if other != name)) for name in names)):
+            stage(self.root, {"candidate": self.identity, "gates": self.gates})
+            refused(edit)
+        self.arm()
+        for name in ("opa", "openfga", "vault", "receipt-ledger"):
+            stage(self.root, {"candidate": self.identity, "gates": self.gates}, armed=True)
+            names = read(self.root / "RC-10.plan")["dependencies"]
+            refused(only(*(other for other in names if other != name)))
+
+    def test_a_vault_or_ledger_outage_needs_a_figure_and_no_particular_outcome(self):
+        self.arm()
+        self.check()
+
+        def stop(plan, runs):
+            for name in ("vault", "receipt-ledger"):
+                plan["budgets"][name].update(min_paired_successes=0, max_gateway_errors=101)
+                for sample in runs[name]["gateway"]["samples"]:
+                    sample["outcome"] = "timeout"
+
+        self.change_route(stop)
+        measured = self.check()["measurements"]["RC-10"]
+        self.assertEqual([measured[name]["gateway"]["successes"] for name in ("vault", "receipt-ledger")], [0, 0])
 
     def test_the_manifest_and_the_images_must_be_of_the_candidate(self):
         for change in ({"commit": "a" * 40}, {"deployment_sha256": "0" * 64}):

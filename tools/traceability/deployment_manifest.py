@@ -52,6 +52,8 @@ class Deployment:
     containers: dict[str, dict[str, str]]
     # The options a workload's program is started with.
     options: dict[str, list[list[str]]]
+    # Whether the processor consults OPA, OpenFGA, Vault and the receipt ledger.
+    adapters: bool
     # The digest of each program inside the services image.
     programs: dict[str, str]
 
@@ -139,7 +141,7 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
     return Deployment(
         sha256=hashlib.sha256(manifest).hexdigest(), commit=commit, release=record["release"],
         namespace=record["namespace"], kubernetes_version=record["kubernetes_version"],
-        containers=containers, options=options, programs=programs,
+        containers=containers, options=options, adapters=bool(adapters), programs=programs,
     )
 
 

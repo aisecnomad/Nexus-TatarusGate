@@ -61,9 +61,9 @@ writes no acceptance status.
 
 Compare every result to the authenticated source, including the deployment
 inventory, full population of calls, policy and outages. A checker cannot
-establish who collected a file, that measurements cover every live dependency
-or that the image inventory is the signed one. Obtain independent review of
-these facts. Record accepted observations and their conditions under the
+establish who collected a file, that a dependency was away during its RC-10
+condition, or that the image inventory is the signed one. Obtain independent
+review of these facts. Record accepted observations and their conditions under the
 [dashboard procedure](../traceability/acceptance.md). The [candidate
 preflight](review-release-candidate.md) repeats the checks before signing.
 A new attempt requires an updated index and new reviews.
@@ -275,10 +275,13 @@ For a negative case the event count must be zero.
   capture in `RC-10.capture`. The checker recomputes both p99 measures for
   every condition and checks the [v2 plan budgets](measure-route-latency.md#set-the-route-budgets).
   At least 100 normal-load requests must succeed on the same attempts in
-  both arms. The checker retains all errors and refusals. Missing budgets
-  or any missed limit block qualification. Confirm the independently
-  reviewed plan digest predates sampling and review sample sufficiency,
-  workload, budget choices and dependency coverage before accepting a result.
+  both arms. The plan must hold one condition for [each dependency of the
+  deployed route](measure-route-latency.md#cover-every-dependency) and no other,
+  no call may succeed where the route must refuse, and the route must serve
+  without any one log replica. The checker retains all errors and refusals.
+  Missing budgets or any missed limit block qualification. Confirm the
+  independently reviewed plan digest predates sampling and review sample
+  sufficiency, workload and budget choices before accepting a result.
 
 ## RC-6 drill series
 
