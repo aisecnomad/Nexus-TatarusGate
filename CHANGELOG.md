@@ -130,6 +130,14 @@ until the first stable release.
   and the gateway's writes then found no quorum.
 - A pipe in place of a workload's certificate, key or trust bundle file is
   refused at once. Before, the process waited for a writer without a deadline.
+- The publication check of the platform floor judges each call of a recorded
+  corpus by the previous and the candidate floor. Before, the engine denied a
+  call between real teams for want of a team bundle and read neither floor, so
+  the corpus could not reveal a weakened rule. The refusal now names the check
+  that found the rule: `probe`, `recorded_input` or `subsumption`. A recorded
+  call that the previous floor cannot judge refuses the publication. For
+  embedders of `tatarus-pap`, `FloorCounterexample` has a new field, `found_by`,
+  and `ProofError` a new variant, `RecordedInputNotJudged`.
 - The Release 1a guides. The observation checker runs at the root of a clone
   that holds the candidate commit, which the qualification guide now says.
   The qualification, candidate review, rebuild and distribution commands run

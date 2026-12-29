@@ -15,6 +15,7 @@
 
 pub mod deployment;
 pub mod envoy;
+pub mod floor_cases;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};

@@ -29,9 +29,9 @@ use tatarus_core::{
 };
 use tatarus_policy::{
     ANNOTATION_SEMANTICS, ApproverCount, BundleOwner, BundleSource, BundleVersion, CEDAR_NAMESPACE,
-    CallContext, CodeMode, Decision, DecisionInput, FindingKind, Hold, LoadError, MAX_POLICY_DEPTH,
-    PlatformFloor, PolicyAction, PolicyRef, PolicySchema, PolicyStore, Principal, TeamPolicy, Tool,
-    VerifiedApprovals, evaluate, lint,
+    CallContext, CodeMode, Decision, DecisionInput, DenialDetail, FindingKind, Hold, LoadError,
+    MAX_POLICY_DEPTH, PlatformFloor, PolicyAction, PolicyRef, PolicySchema, PolicyStore, Principal,
+    TeamPolicy, Tool, VerifiedApprovals, evaluate, explain, lint,
 };
 use tatarus_registry::{BackendEntry, Registry, RemoteSaasMcpEntry, ToolEntry};
 
@@ -204,9 +204,34 @@ impl OutcomeSummary {
     }
 }
 
+/// The check that found a weakened floor rule (`POL-062`, `RMP-049`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloorCheck {
+    /// The candidate decides a synthesized boundary probe less strictly.
+    Probe,
+    /// The candidate decides an input of the recorded corpus less strictly.
+    RecordedInput,
+    /// No rule of the candidate subsumes a rule of the previous floor.
+    Subsumption,
+}
+
+impl FloorCheck {
+    /// The name a record of a publication gives the check.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Probe => "probe",
+            Self::RecordedInput => "recorded_input",
+            Self::Subsumption => "subsumption",
+        }
+    }
+}
+
 /// Counterexample showing a request whose floor restriction was loosened (`POL-062`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FloorCounterexample {
+    /// The check that found it. The probes run first, then the corpus, then subsumption.
+    pub found_by: FloorCheck,
     /// Floor rule in the previous bundle whose restriction was removed or weakened.
     pub weakened_rule: RuleId,
     /// Summary of the previous floor's decision on the probe request (or structural witness).
@@ -240,11 +265,21 @@ pub enum ProofError {
     TeamConfinementViolation(Box<ConfinementCounterexample>),
     /// Proof 2 (`POL-062`): A floor change removed or loosened a prior deny/hold without a valid two-signer exception.
     #[error(
-        "candidate floor weakens rule `{}` without a two-signer exception ({})",
+        "candidate floor weakens rule `{}` without a two-signer exception ({}: {})",
         .0.weakened_rule,
+        .0.found_by.as_str(),
         .0.probe_description
     )]
     FloorMonotonicityViolation(Box<FloorCounterexample>),
+    /// Proof 2 (`POL-062`): The previous floor never judged an input of the recorded corpus, so
+    /// replaying it shows nothing about the candidate.
+    #[error("the previous floor cannot judge recorded input {index}: {detail:?}")]
+    RecordedInputNotJudged {
+        /// Position of the input in the corpus, from zero.
+        index: usize,
+        /// Why the engine denied it before it read a policy.
+        detail: DenialDetail,
+    },
     /// Proof 2 (`POL-062`): Floor exceptions were named without at least two distinct signers.
     #[error("floor exceptions require at least 2 distinct policy signers; {signer_count} provided")]
     FloorExceptionNeedsTwoSigners {
@@ -508,7 +543,10 @@ pub struct PlatformProofInput<'a> {
     pub distinct_signer_count: usize,
     /// Optional Registry-backed team backend ownership and cumulative limit metadata.
     pub inventory: &'a TeamInventory,
-    /// Optional recorded [`DecisionInput`] corpus evaluated alongside the synthetic probe set.
+    /// Optional recorded [`DecisionInput`] corpus evaluated alongside the synthetic probe set
+    /// when there is a previous floor. The candidate floor must decide each input at least as
+    /// strictly as the previous one, whatever the bundles of the input's teams say. An input
+    /// that the previous floor cannot judge refuses the bundle.
     pub recorded_corpus: &'a [DecisionInput],
 }
 
@@ -2117,6 +2155,40 @@ pub(crate) fn floor_rule_ids(
     Ok(floor.rule_ids().cloned().collect())
 }
 
+/// One team for each namespace with a permit for every call that the namespace makes or
+/// receives, so that only a platform floor restricts what a store with these teams allows.
+fn permissive_teams(
+    namespaces: &BTreeSet<Namespace>,
+    version: BundleVersion,
+    schema: &PolicySchema,
+) -> Result<Vec<TeamPolicy>, ProofError> {
+    namespaces
+        .iter()
+        .map(|namespace| {
+            // The loader refuses a permit without a condition. A namespace is a DNS label, so
+            // its text needs no escape in a Cedar string.
+            let policies = format!(
+                r#"@id("allow-probe")
+                permit (principal, action, resource)
+                when {{ principal.namespace == "{namespace}" || resource.namespace == "{namespace}" }};"#
+            );
+            TeamPolicy::load(
+                namespace.clone(),
+                &BundleSource {
+                    annotation_semantics: ANNOTATION_SEMANTICS,
+                    version,
+                    schema,
+                    policies: &policies,
+                },
+            )
+            .map_err(|error| ProofError::EngineLoad {
+                owner: namespace.as_str().to_owned(),
+                error,
+            })
+        })
+        .collect()
+}
+
 /// Proof 2 (`POL-062`, `POL-064`, `RMP-049`): Proves `candidate_floor_cedar` is at least as
 /// restrictive as `prev_floor_cedar` unless two distinct policy signers declare each loosened
 /// rule in `floor_exceptions`.
@@ -2193,57 +2265,59 @@ pub(crate) fn prove_floor_monotonicity(
 
     let probe_ns =
         Namespace::parse("probe").map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
-    let probe_team_cedar = "@id(\"allow-probe\")\npermit (principal, action, resource) when { principal.namespace == \"probe\" };";
 
-    let prev_team = TeamPolicy::load(
-        probe_ns.clone(),
-        &BundleSource {
-            annotation_semantics: ANNOTATION_SEMANTICS,
-            version: BundleVersion(1),
-            schema: prev_schema,
-            policies: probe_team_cedar,
-        },
-    )
-    .map_err(|error| ProofError::EngineLoad {
-        owner: probe_ns.as_str().to_owned(),
-        error,
-    })?;
-    let cand_team = TeamPolicy::load(
-        probe_ns.clone(),
-        &BundleSource {
-            annotation_semantics: ANNOTATION_SEMANTICS,
-            version: BundleVersion(2),
-            schema: candidate_schema,
-            policies: probe_team_cedar,
-        },
-    )
-    .map_err(|error| ProofError::EngineLoad {
-        owner: probe_ns.as_str().to_owned(),
-        error,
-    })?;
+    // The engine denies a call before it reads the floor when the caller's team or the tool's
+    // team has no bundle. Each namespace that a recorded input names therefore gets a team that
+    // permits every call, as the probes' namespace does, and the floor alone decides.
+    let mut namespaces = BTreeSet::from([probe_ns.clone()]);
+    for input in recorded_corpus {
+        namespaces.extend(input.principal.id.namespace());
+        namespaces.insert(input.resource.namespace.clone());
+    }
+    let prev_teams = permissive_teams(&namespaces, BundleVersion(1), prev_schema)?;
+    let cand_teams = permissive_teams(&namespaces, BundleVersion(2), candidate_schema)?;
 
-    let prev_store = PolicyStore::new(trust_domain.clone(), prev_filtered_floor, [prev_team])
+    let prev_store = PolicyStore::new(trust_domain.clone(), prev_filtered_floor, prev_teams)
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
-    let cand_store = PolicyStore::new(trust_domain.clone(), cand_floor, [cand_team])
+    let cand_store = PolicyStore::new(trust_domain.clone(), cand_floor, cand_teams)
         .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
 
     // Layer A: Evaluate synthesized boundary probes + caller's recorded corpus through
     // `tatarus_policy::evaluate` (`RMP-049`).
-    let mut probes = synthesize_floor_probes(
+    let probes = synthesize_floor_probes(
         trust_domain,
         &probe_ns,
         prev_schema,
         &prev_non_excepted_cedar,
         candidate_floor_cedar,
     )?;
-    probes.extend(recorded_corpus.iter().cloned());
+    let probes = probes.iter().map(|probe| (None, probe));
+    let recorded = recorded_corpus
+        .iter()
+        .enumerate()
+        .map(|(index, input)| (Some(index), input));
 
-    for probe in &probes {
+    for (recorded_index, probe) in probes.chain(recorded) {
         let old_dec = evaluate(&prev_store, probe);
+        // An input that no policy judged is not evidence. Passing over it would let a corpus
+        // of another trust domain or of another schema count as replayed.
+        if let Some(index) = recorded_index
+            && explain(&old_dec).passes.is_empty()
+            && let Decision::Deny(denial) = &old_dec
+        {
+            return Err(ProofError::RecordedInputNotJudged {
+                index,
+                detail: denial.detail().clone(),
+            });
+        }
         let new_dec = evaluate(&cand_store, probe);
         if let Some(weakened_rule) = floor_decision_weakened(&old_dec, &new_dec) {
             return Err(ProofError::FloorMonotonicityViolation(Box::new(
                 FloorCounterexample {
+                    found_by: match recorded_index {
+                        Some(_) => FloorCheck::RecordedInput,
+                        None => FloorCheck::Probe,
+                    },
                     weakened_rule,
                     previous_outcome: OutcomeSummary::from_decision(&old_dec),
                     candidate_outcome: OutcomeSummary::from_decision(&new_dec),
@@ -2336,6 +2410,7 @@ pub(crate) fn prove_floor_monotonicity(
             let new_dec = evaluate(&cand_store, &witness);
             return Err(ProofError::FloorMonotonicityViolation(Box::new(
                 FloorCounterexample {
+                    found_by: FloorCheck::Subsumption,
                     weakened_rule: old_id.clone(),
                     previous_outcome: OutcomeSummary::from_decision(&old_dec),
                     candidate_outcome: OutcomeSummary::from_decision(&new_dec),
