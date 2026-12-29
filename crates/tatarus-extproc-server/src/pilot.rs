@@ -46,14 +46,18 @@ pub(super) fn check_binds_for(
     let bind: SocketAddr = token
         .parse()
         .context("pilot requires a numeric Token Service address")?;
-    let listen_ok = listen.ip().is_loopback() || test_environment_listen;
+    let diagnostic = if test_environment_listen {
+        "pilot requires distinct listeners with nonzero ports and a loopback Token Service"
+    } else {
+        "pilot requires distinct loopback listeners with nonzero ports"
+    };
     ensure!(
-        listen_ok
+        (listen.ip().is_loopback() || test_environment_listen)
             && bind.ip().is_loopback()
             && listen.port() != 0
             && bind.port() != 0
             && listen != bind,
-        "pilot requires distinct listeners with nonzero ports and a loopback Token Service"
+        diagnostic
     );
     Ok(bind)
 }
@@ -184,6 +188,8 @@ mod tests {
         assert!(check_binds_for("0.0.0.0:9443".parse().unwrap(), "[::1]:9555", false).is_err());
         assert!(check_binds_for(listen, "[::1]:9555", false).is_ok());
         assert!(check_binds_for("0.0.0.0:9443".parse().unwrap(), "[::1]:9555", true).is_ok());
-        assert!(check_binds_for("0.0.0.0:9443".parse().unwrap(), "0.0.0.0:9555", true).is_err());
+        let error =
+            check_binds_for("0.0.0.0:9443".parse().unwrap(), "0.0.0.0:9555", true).unwrap_err();
+        assert!(error.to_string().contains("loopback Token Service"));
     }
 }
