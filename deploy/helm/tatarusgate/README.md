@@ -126,12 +126,14 @@ Because the chart configures three receipt WAL replicas, you must set `walAccess
 
 By default `evaluationAdapters` is `false` and `securityAdaptersConfig` is empty, so rendering fails closed until you choose one mode explicitly:
 
-- **Armed security adapters:** Place your adapter configuration file (for example `security-adapters.json`) in ConfigMap `NAME-processor-config` — which `stage-inputs` copies to `/run/tatarus/config/` with mode `0400` owned by UID `10011` — and set `securityAdaptersConfig: security-adapters.json` and supply the required local sockets, sealing key and external peer access through a separately reviewed deployment overlay. Selecting the configuration file alone provides none of these resources.
+- **Armed security adapters:** Place your adapter configuration file (for example `security-adapters.json`) in ConfigMap `NAME-processor-config` — which `stage-inputs` copies to `/run/tatarus/config/` with mode `0400` owned by UID `10011` — and set `securityAdaptersConfig: security-adapters.json` and supply the required local sockets, sealing key and external peer access through a separately reviewed deployment overlay. Selecting the configuration file alone provides none of these resources. A [release qualification](../../../docs/how-to/qualify-release-1a.md#the-cluster-record) refuses the containers that such an overlay adds, so a deployment in this mode cannot be qualified yet.
 - **Isolated engineering evaluation:** Set `evaluationAdapters: true` (never combined with `securityAdaptersConfig`) when exercising the governed read pilot without OPA, OpenFGA, receipt spool, or Vault adapters.
 
 ## Optional parts that need services of your own
 
 The approval verifier, the task-grant counter and the scheduled reconciliation are off by default. Even with all three, this chart cannot approve or carry out a write: `tatarus-tokend` and the processor have no network address where the verifier could deliver a ticket. A rendered Service or a successful TCP connection shows no human approval.
+
+Keep the verifier and the reconciliation off in a deployment that you [qualify](../../../docs/how-to/qualify-release-1a.md#the-cluster-record). The checker refuses every Pod in the release namespace that the image inventory of the build does not list, including the finished Pod of a job.
 
 ### Approval verifier
 

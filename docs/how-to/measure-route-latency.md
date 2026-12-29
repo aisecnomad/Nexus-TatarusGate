@@ -43,14 +43,52 @@ plus signs and hyphens up to 128 characters.
 | --- | --- |
 | `schema`, `scope` | `tatarus.route-plan.v2` and the reviewed scope |
 | `profile` | For qualification, choose `production` or `test-environment` before reviewing the plan digest. Use the same value for `qualify_1a.py --profile`. |
-| `candidate` | [Acceptance identity](../traceability/acceptance.md) with the full 40-character Git `commit`, manifest `deployment_sha256` and `environment` name |
-| `baseline_sha256`, `collector_sha256` | Digests of the distinct baseline deployment manifest and the collector executable |
+| `candidate` | [Acceptance identity](../traceability/acceptance.md) with the full 40-character Git `commit`, the `deployment_sha256` of the [deployment manifest](qualify-release-1a.md#the-deployment-manifest) and the `environment` name |
+| `baseline_sha256`, `collector_sha256` | Digests of the reviewed file that describes the baseline deployment and of the collector executable |
 | `rig`, `versions` | Hardware profile name and a nonempty map of software names to exact versions |
 | `bundles` | Map each signed policy bundle SHA-256 to its nonnegative rule count |
 | `request_mix`, `workload_sha256` | Workload profile name and ordered schedule digest described below |
-| `attempts`, `concurrency`, `window_ms` | Positive sample count per arm, concurrency limit and duration of offered traffic |
+| `attempts`, `concurrency`, `window_ms` | Positive sample count per arm, concurrency limit and duration of offered traffic. The capture has to fit 32 MiB, so a plan with nine dependencies may hold at most 8,738 attempts and one with thirteen 6,241 |
 | `warmup_ms`, `caches_warm` | Nonnegative warm-up duration excluded from sampling and boolean cache condition |
-| `dependencies` | Nonempty list of distinct dependency names for this route. Reserve `normal` for the healthy run. |
+| `dependencies` | Nonempty list of distinct dependency names for this route. Reserve `normal` for the healthy run. A plan for the deployed route needs [these names](#cover-every-dependency). |
+
+### Cover every dependency
+
+A gateway that fails open answers faster, so no latency budget notices it. For
+RC-10 the [observation checker](qualify-release-1a.md) therefore requires these
+names in `dependencies`, no other name, and this outcome in the gateway arm.
+
+| Name | Unavailable for the whole run | Calls in the gateway arm |
+| --- | --- | --- |
+| `processor` | The processing server | None succeeds |
+| `tokend` | The Token Service | None succeeds |
+| `wal-0`, `wal-1`, `wal-2` | That log replica alone | At least 100 succeed on the same attempts in both arms |
+| `wal-quorum` | Any two log replicas | None succeeds |
+| `revocation` | The revocation authority | None succeeds |
+| `connector` | The connector | None succeeds |
+| `backend` | The records backend | None succeeds |
+
+On this version one of the three log replicas cannot meet its row, so RC-10
+cannot pass. The Token Service reads dispatch intents only from the replica that
+its `intent_feed` names, and refuses every new call while that replica is away
+([TD20](../kernel/known-limits.md#tatarus-tokend)).
+
+A deployment that sets `securityAdaptersConfig` needs four more. One in evaluation
+mode must leave them out. The [cluster record](qualify-release-1a.md#the-cluster-record)
+of the first kind is refused for now.
+
+| Name | Unavailable for the whole run | Calls in the gateway arm |
+| --- | --- | --- |
+| `opa` | The OPA advisor | None succeeds |
+| `openfga` | The relationship store | None succeeds |
+| `vault` | Vault | Any outcome. The first-party connector takes a token of the Token Service, so its route does not use Vault |
+| `receipt-ledger` | The receiver of the receipt spool | Any outcome. Receipts wait in the spool until it is nearly full |
+
+Start the warm-up more than five seconds after the revocation authority or the
+relationship store stops. Until then the Token Service still accepts the last
+signed revocation state, and the gateway can still answer a read from a cached
+relationship. A call that succeeds in that time counts as served without the
+dependency.
 
 ### Set the route budgets
 
@@ -64,13 +102,13 @@ The capture pins the complete plan, including these limits.
 | `max_gateway_p99_ns` | Positive ceiling for gateway p99 in nanoseconds |
 | `max_p99_difference_ns` | Nonnegative ceiling for gateway p99 minus baseline p99 |
 | `max_paired_delta_p99_ns` | Nonnegative ceiling for the p99 of gateway minus baseline time per attempt |
-| `min_paired_successes` | Minimum attempts successful in both arms, at least 100 for normal traffic and optionally zero for an outage |
+| `min_paired_successes` | Minimum attempts successful in both arms, at least 100 for normal traffic and zero for an outage in which [no call may succeed](#cover-every-dependency) |
 | `max_baseline_errors` | Maximum combined errors and timeouts in the baseline arm |
 | `max_gateway_errors` | Maximum combined errors and timeouts in the gateway arm |
 
 All counts must be between zero and `attempts`. For example, on a schedule
-of 10,000 expected successes with at most 0.1% unmatched outcomes, set
-`min_paired_successes` to 9,990. Set error limits separately because
+of 6,000 expected successes with at most 0.1% unmatched outcomes, set
+`min_paired_successes` to 5,994. Set error limits separately because
 a policy refusal loses a paired success without counting as a transport error.
 Choose the limits for the actual workload, including expected refusals.
 
@@ -167,7 +205,8 @@ show the trace and window formats using fixtures only.
 
 Use the reviewed candidate and plan pins and the authenticated window digest.
 Set `TRACES` to the private directory containing the original traces and
-`BASELINE` to the installed baseline manifest. Choose a new output path.
+`BASELINE` to the reviewed file that describes the baseline. Choose a new output
+path.
 
 ```sh
 set -eu
@@ -201,7 +240,8 @@ about a persistent HTTP/2 client.
 
 The collector permits at most 10,000 attempts, 32 concurrent calls, a
 60-second offered window and a warm-up setting of at most 10 seconds per
-invocation. A call already in flight can extend the warm-up. A call
+invocation. The [size limit of the plan](#prepare-the-plan) can be lower.
+A call already in flight can extend the warm-up. A call
 deadline is between 1 and 10,000 ms. The scheduled work drains after the
 offered window; queueing and timeouts remain in the observations. If the
 representative workload needs different bounds or transport behavior,
@@ -313,5 +353,5 @@ Throughput uses the full offered window plus any time needed to drain.
 `errors` includes timeouts. `error_rate` divides this count by attempts
 and excludes policy denials from the numerator. These are observed fractions.
 A reviewer still needs to verify collection integrity, signatures, sampling
-adequacy and whether every deployed dependency was covered before recording
+adequacy and that each dependency was away for its whole run before recording
 any [acceptance evidence](../traceability/acceptance.md).

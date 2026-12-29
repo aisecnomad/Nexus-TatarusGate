@@ -49,11 +49,23 @@ kind or loopback runs are rehearsals unless the checker is invoked with
 2. Package the unified image and chart from the first build. Import the
    image into every kind node by digest.
 
+   ```sh
+   bash deploy/distribution/build.sh "$DIST" "$BUILD_A/candidate"
+   IMAGES="$DIST/distribution.json"
+   ```
+
 3. Create a three-node kind cluster with Calico. Follow
    [Commission an engineering read fixture](../../deploy/rehearsal/commission/README.md)
    for identities, signed inputs and the chart install. Wait until
    `GET /v1/token/health` returns `revocation_current: true`. A TCP-ready
    Pod can still refuse mints with `stale_freshness`.
+
+   Run every client in a namespace other than the release's, and name that
+   namespace in the chart's `client` and `tokenEntry` selectors. Keep the
+   chart's own `images.envoy`. The kind runner of the fixture does neither, so
+   the observation checker refuses its cluster: it accepts no Pod in the
+   release's namespace that is not part of the chart, and no image that `IMAGES`
+   does not list.
 
 4. Save the cluster inventory and check it under the test-environment
    profile.
@@ -65,6 +77,10 @@ kind or loopback runs are rehearsals unless the checker is invoked with
      --profile test-environment \
      --nodes "$PROOFS/cluster.nodes" --pods "$PROOFS/cluster.pods"
    ```
+
+   Then write the [deployment manifest](qualify-release-1a.md#the-deployment-manifest)
+   from the same inventory and `IMAGES`, and save it as `DEPLOYMENT`. Every
+   container has to run the image that `IMAGES` lists for it, as in production.
 
 5. Save the [cluster record and captures](qualify-release-1a.md#files-in-proofs)
    with `profile` set to `test-environment`. Include the profile in the
@@ -128,7 +144,7 @@ kind or loopback runs are rehearsals unless the checker is invoked with
    ```sh
    python3 -I tools/traceability/qualify_1a.py \
      --profile test-environment \
-     --deployment "$DEPLOYMENT" --commit "$COMMIT" \
+     --deployment "$DEPLOYMENT" --image-inventory "$IMAGES" --commit "$COMMIT" \
      --environment "$ENVIRONMENT" --proofs "$PROOFS" \
      --include-series
    ```

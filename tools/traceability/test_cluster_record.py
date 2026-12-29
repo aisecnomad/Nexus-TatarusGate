@@ -2,7 +2,6 @@
 
 import contextlib
 import copy
-import hashlib
 import io
 import json
 import os
@@ -15,7 +14,7 @@ import acceptance
 import cluster_record as cluster
 import qualify_1a as review
 import release_drills
-from test_qualify_1a import inventory, pod, read, stage, stage_cluster, write
+from test_qualify_1a import deploy, inventory, pod, read, stage, stage_cluster, write
 
 
 def kind_cluster(name="tatarus-review"):
@@ -156,7 +155,7 @@ class Replicas(unittest.TestCase):
             self.assertEqual(self.refused(lambda p: p[0]["status"].update(phase=phase)),
                              "1 log replica(s) are not Running")
         found = "expected the chart's 3 log replica Pods (app.kubernetes.io/component=wal); found "
-        self.assertEqual(self.refused(lambda p: p.append(pod("gateway-wal-3", "north"))), found + "4")
+        self.assertEqual(self.refused(lambda p: p.append(pod("wal-3", "north"))), found + "4")
         self.assertEqual(self.refused(lambda p: p.pop(0)), found + "2")
         self.assertEqual(self.refused(lambda p: [i["metadata"].pop("labels") for i in p]), found + "0")
         self.assertEqual(self.refused(lambda p: p.clear()), found + "0")
@@ -175,6 +174,177 @@ class Replicas(unittest.TestCase):
                 self.assertIn(reason, self.refused(change))
 
 
+class Containers(unittest.TestCase):
+    """Every container of the release runs the image that the build's inventory lists for it."""
+
+    OTHER = "registry.invalid/tatarusgate@sha256:" + "f" * 64
+
+    def setUp(self):
+        self.deployment = deploy(Path(self.enterContext(tempfile.TemporaryDirectory())))
+
+    def check(self, change=lambda pods: None):
+        nodes, pods = inventory()
+        items = {item["metadata"]["name"][len("gateway-"):-2]: item for item in pods["items"]}
+        change(items)
+        pods["items"] = list(items.values())
+        return cluster.check(nodes, pods, deployment=self.deployment)
+
+    def refused(self, change):
+        with self.assertRaises(ValueError) as caught:
+            self.check(change)
+        return str(caught.exception)
+
+    def test_the_record_holds_the_digest_that_runs_in_every_container(self):
+        services, envoy = "sha256:" + "5" * 64, "sha256:" + "6" * 64
+        self.assertEqual(self.check()["containers"], {
+            "gateway": {"stage-gateway": services, "gateway": envoy},
+            "processor": {"stage-inputs": services, "processor": services},
+            "connector": {"stage-inputs": services, "stage-backend": services,
+                          "connector": services, "backend": services},
+            "tokend": {"stage-inputs": services, "tokend": services},
+            "revocation": {"stage-inputs": services, "revocation": services},
+            **{f"wal-{index}": {"stage-inputs": services, "wal": services} for index in range(3)},
+        })
+        # A node that pulled the image from a mirror names the mirror. The digest names the bytes.
+        self.check(lambda pods: pods["tokend"]["status"]["containerStatuses"][0].update(
+            imageID="mirror.invalid/copy@" + services))
+
+    def test_a_changed_image_is_refused_wherever_it_shows(self):
+        reason = " runs another image than the inventory lists"
+        for workload, group, position, name in (
+            ("processor", "containers", 0, "processor"), ("connector", "containers", 1, "backend"),
+            ("connector", "initContainers", 1, "stage-backend"), ("gateway", "containers", 0, "gateway"),
+            ("wal-2", "initContainers", 0, "stage-inputs"),
+        ):
+            statuses = group[:-1] + "Statuses"
+            with self.subTest(workload=workload, name=name):
+                # The Pod asks for the listed image and the node runs another one.
+                self.assertEqual(self.refused(lambda pods: pods[workload]["status"][statuses][position].update(
+                    imageID=self.OTHER)), f"{workload}/{name}{reason}")
+                # The Pod asks for another image. The node has not replaced the container yet.
+                self.assertEqual(self.refused(lambda pods: pods[workload]["spec"][group][position].update(
+                    image=self.OTHER)), f"{workload}/{name}{reason}")
+        # Both images are in the inventory. Each belongs in its own containers.
+        def swap(pods):
+            services = pods["tokend"]["spec"]["containers"][0]["image"]
+            pods["gateway"]["spec"]["containers"][0]["image"] = services
+            pods["gateway"]["status"]["containerStatuses"][0]["imageID"] = services
+        self.assertEqual(self.refused(swap), "gateway/gateway" + reason)
+
+    def test_an_image_without_a_digest_is_refused(self):
+        digest = "sha256:" + "5" * 64
+        reason = "tokend/tokend is not identified by an image digest"
+        for image in ("registry.invalid/tatarusgate:0.1", "registry.invalid/tatarusgate", digest, "",
+                      "registry.invalid/tatarusgate@" + digest[:-1], "registry.invalid/a b@" + digest,
+                      "registry.invalid/tatarusgate@" + digest + "\n", None, 7):
+            with self.subTest(image=image):
+                self.assertEqual(self.refused(lambda pods: pods["tokend"]["spec"]["containers"][0].update(
+                    image=image)), reason)
+                # containerd reports a bare configuration digest for an image it did not pull.
+                self.assertEqual(self.refused(lambda pods: pods["tokend"]["status"]["containerStatuses"][0].update(
+                    imageID=image)), reason)
+        for absent in (lambda s: s.pop("containerStatuses"), lambda s: s.update(containerStatuses=None),
+                       lambda s: s["containerStatuses"][0].pop("imageID")):
+            self.assertEqual(self.refused(lambda pods: absent(pods["tokend"]["status"])), reason)
+
+    def test_a_missing_or_an_unknown_container_is_refused(self):
+        def remove(pods):
+            pods["connector"]["spec"]["containers"].pop()
+            pods["connector"]["status"]["containerStatuses"].pop()
+        self.assertEqual(self.refused(remove), "connector/backend is missing")
+        # Even a container that runs the listed image is a program nobody reviewed.
+        image = "registry.invalid/tatarusgate@sha256:" + "5" * 64
+        for group in ("initContainers", "containers", "ephemeralContainers"):
+            def add(pods):
+                pods["processor"]["spec"].setdefault(group, []).append({"name": "debugger", "image": image})
+                pods["processor"]["status"].setdefault(group[:-1] + "Statuses", []).append(
+                    {"name": "debugger", "imageID": image})
+            with self.subTest(group=group):
+                self.assertEqual(self.refused(add),
+                                 "processor has 1 container(s) that the image inventory does not list")
+
+    def test_every_pod_of_the_namespace_is_one_workload_of_the_release(self):
+        unlisted = " Pod(s) are more than the one Pod of each workload in the image inventory"
+        for name, value in (("app.kubernetes.io/name", "other"), ("app.kubernetes.io/instance", "other"),
+                            ("app.kubernetes.io/component", "agent"), ("tatarusgate.io/replica", "0")):
+            with self.subTest(label=name):
+                self.assertEqual(self.refused(lambda pods: pods["tokend"]["metadata"]["labels"].update({name: value})),
+                                 "1" + unlisted + "; tokend has no Pod")
+
+        def second(pods):
+            pods["other"] = copy.deepcopy(pods["gateway"])
+            pods["other"]["metadata"]["name"] = "gateway-gateway-7d"
+        self.assertEqual(self.refused(second), "1" + unlisted)
+
+        def caller(pods):
+            pods["other"] = pod("tokend", "north")
+            pods["other"]["metadata"].update(name="private-caller", labels={"app": "caller"})
+        self.assertEqual(self.refused(caller), "1" + unlisted)
+        self.assertEqual(self.refused(lambda pods: pods.pop("revocation")), "revocation has no Pod")
+        self.assertEqual(
+            self.refused(lambda pods: [item["metadata"].update(namespace="other") for item in pods.values()]),
+            "8 Pod(s) are not in the namespace the manifest names")
+
+    def test_every_workload_is_running_on_a_listed_node(self):
+        # The node still reports the image of a Pod that stopped. A node outside the
+        # inventory escapes the checks of the machines and the Kubernetes version.
+        for change in (lambda p: p["status"].update(phase="Failed"), lambda p: p["status"].update(phase="Pending"),
+                       lambda p: p["status"].pop("phase"), lambda p: p["spec"].update(nodeName="elsewhere"),
+                       lambda p: p["spec"].update(nodeName=["north"]), lambda p: p["spec"].pop("nodeName")):
+            self.assertEqual(self.refused(lambda pods: change(pods["gateway"])),
+                             "gateway is not Running on a listed node")
+
+    def test_the_pods_run_with_the_values_of_the_manifest(self):
+        reason = " is not started with the manifest's "
+        for workload, option, value in (
+            ("processor", "--trust-roots-sha256", "0" * 64), ("connector", "--trust-roots-sha256", "0" * 64),
+            ("processor", "--wal-access-version", "2"), ("processor", "--wal-access-sha256", "0" * 64),
+        ):
+            def replace(pods):
+                args = pods[workload]["spec"]["containers"][0]["args"]
+                args[args.index(option) + 1] = value
+
+            def repeat(pods):
+                pods[workload]["spec"]["containers"][0]["args"] += [option, value]
+            for change in (replace, repeat):
+                with self.subTest(workload=workload, option=option):
+                    self.assertEqual(self.refused(change), workload + reason + option)
+        for args in ([], None, "serve --evaluation-adapters"):
+            message = self.refused(lambda pods: pods["processor"]["spec"]["containers"][0].update(args=args))
+            self.assertEqual(message.count(reason), 4)
+        with tempfile.TemporaryDirectory() as directory:
+            armed = deploy(Path(directory), armed=True)
+        nodes, pods = inventory()
+        with self.assertRaisesRegex(ValueError, "^processor is not started with the manifest's --security-adapters$"):
+            cluster.check(nodes, pods, deployment=armed)
+        nodes, pods = inventory(armed=True)
+        cluster.check(nodes, pods, deployment=armed)
+        with self.assertRaisesRegex(ValueError, "^processor is not started with the manifest's --evaluation-adapters$"):
+            cluster.check(nodes, pods, deployment=self.deployment)
+
+    def test_the_nodes_run_the_kubernetes_version_of_the_manifest(self):
+        nodes, pods = inventory()
+        nodes["items"][1]["status"]["nodeInfo"]["kubeletVersion"] = "v1.36.4"
+        with self.assertRaisesRegex(ValueError, r"^1 node\(s\) run another Kubernetes version than the manifest names$"):
+            cluster.check(nodes, pods, deployment=self.deployment)
+
+    def test_malformed_containers_and_statuses(self):
+        for change, reason in (
+            (lambda p: p["spec"].update(containers={"name": "tokend"}), "malformed containers"),
+            (lambda p: p["spec"].update(containers=["tokend"]), "malformed containers"),
+            (lambda p: p["spec"]["containers"][0].update(name=["tokend"]), "malformed containers"),
+            (lambda p: p["spec"]["containers"].append(dict(p["spec"]["containers"][0])), "duplicate container name"),
+            # A debug container cannot take the name of a container it would hide.
+            (lambda p: (p["spec"].update(ephemeralContainers=p["spec"]["containers"]),
+                        p["status"].update(ephemeralContainerStatuses=p["status"]["containerStatuses"])),
+             "their statuses disagree"),
+            (lambda p: p["status"]["containerStatuses"][0].update(name="other"), "their statuses disagree"),
+            (lambda p: p["metadata"]["labels"].update({"app.kubernetes.io/component": 1}), "malformed Pod labels"),
+        ):
+            with self.subTest(reason=reason):
+                self.assertIn(reason, self.refused(lambda pods: change(pods["tokend"])))
+
+
 class Qualifier(unittest.TestCase):
     """The qualifier reads no observation until the inventory under it is accepted."""
 
@@ -184,9 +354,8 @@ class Qualifier(unittest.TestCase):
         self.enterContext(patch.object(release_drills.profile, "PRODUCTION_DRILL_MINUTES", 2))
         self.enterContext(patch.object(review, "floor_sha256_for_commit",
                                        return_value=review.read(review.FLOOR)[1]))
-        (self.root / "manifest").write_bytes(b"manifest")
-        self.identity = {"commit": "b" * 40, "environment": "lab",
-                         "deployment_sha256": hashlib.sha256(b"manifest").hexdigest()}
+        self.deployment = deploy(self.root)
+        self.identity = {"commit": "b" * 40, "environment": "lab", "deployment_sha256": self.deployment.sha256}
         self.gates = [{"id": key, "result": {
             "candidate": self.identity, "outcome": "pass", "level": "deployed",
             "conditions": "observed", "evidence": "https://example.org/" + key,
@@ -194,8 +363,8 @@ class Qualifier(unittest.TestCase):
         stage(self.root, {"candidate": self.identity, "gates": self.gates})
 
     def run_cli(self, *extra):
-        args = ["--deployment", self.root / "manifest", "--environment", "lab",
-                "--commit", self.identity["commit"], "--proofs", self.root,
+        args = ["--deployment", self.root / "deployment", "--image-inventory", self.root / "images",
+                "--environment", "lab", "--commit", self.identity["commit"], "--proofs", self.root,
                 "--profile", "production", *extra]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -212,7 +381,40 @@ class Qualifier(unittest.TestCase):
                           "3 node(s) were created by kind", err)
             self.assertIn("3 nodes share a running kernel", err)
         with self.assertRaisesRegex(ValueError, "cluster inventory refused"):
-            review.collect(self.root, self.identity, self.gates)
+            review.collect(self.root, self.identity, self.deployment, self.gates)
+
+    def test_no_claim_qualifies_on_images_the_signed_inventory_does_not_list(self):
+        nodes, pods = inventory()
+        pods["items"][3]["status"]["containerStatuses"][0]["imageID"] = Containers.OTHER
+        stage_cluster(self.root, self.identity, nodes, pods)
+        for extra in ((), ("--claim", "RC-7")):
+            status, out, err = self.run_cli(*extra)
+            self.assertEqual((status, out), (1, ""))
+            self.assertEqual(err, "Observation review refused: cluster inventory refused: "
+                                  "processor/processor runs another image than the inventory lists\n")
+
+    def test_a_test_environment_runs_the_images_of_its_build_as_well(self):
+        nodes, pods = kind_cluster()
+        pods["items"][3]["status"]["containerStatuses"][0]["imageID"] = Containers.OTHER
+        stage_cluster(self.root, self.identity, nodes, pods)
+        write(self.root / "cluster", read(self.root / "cluster") | {"profile": "test-environment"})
+        status, out, err = self.run_cli("--profile", "test-environment")
+        self.assertEqual((status, out), (1, ""))
+        self.assertEqual(err, "Observation review refused: cluster inventory refused: "
+                              "processor/processor runs another image than the inventory lists\n")
+
+    def test_the_image_inventory_must_be_the_one_the_manifest_names(self):
+        saved = (self.root / "images").read_bytes()
+        for change, reason in ((saved + b" ", "the manifest names another image inventory"),
+                               (None, "missing or unreadable input")):
+            (self.root / "images").unlink()
+            if change is not None:
+                (self.root / "images").write_bytes(change)
+            status, out, err = self.run_cli("--claim", "RC-7")
+            self.assertEqual((status, out), (1, ""))
+            self.assertIn(reason, err)
+            (self.root / "images").write_bytes(saved)
+        self.assertEqual(self.run_cli("--claim", "RC-7")[0], 0)
 
     def test_the_inventory_is_required_and_pinned(self):
         for name in ("cluster", "cluster.nodes", "cluster.pods"):
@@ -262,12 +464,12 @@ class Qualifier(unittest.TestCase):
             change(changed)
             write(self.root / "cluster", changed)
             with self.assertRaisesRegex(ValueError, "cluster inventory refused"):
-                review.collect(self.root, self.identity, self.gates)
+                review.collect(self.root, self.identity, self.deployment, self.gates)
         write(self.root / "cluster", ["cluster"])
         with self.assertRaisesRegex(ValueError, "wrong cluster record"):
-            review.collect(self.root, self.identity, self.gates)
+            review.collect(self.root, self.identity, self.deployment, self.gates)
         write(self.root / "cluster", index)
-        self.assertEqual(review.collect(self.root, self.identity, self.gates)["cluster"]["nodes"], 3)
+        self.assertEqual(review.collect(self.root, self.identity, self.deployment, self.gates)["cluster"]["nodes"], 3)
 
 
 class CommandLine(unittest.TestCase):

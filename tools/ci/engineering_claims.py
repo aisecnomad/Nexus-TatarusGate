@@ -109,6 +109,7 @@ DEPLOYMENT = {
 FIXTURES = (
     "tools/traceability/test_qualify_1a.py",
     "tools/traceability/test_cluster_record.py",
+    "tools/traceability/test_deployment_manifest.py",
     "tools/traceability/test_revocation_capture.py",
     "tools/traceability/test_route_capture.py",
     "tools/ci/tests/test_route_latency.py",
@@ -184,14 +185,15 @@ def fixtures(path):
 
 
 def observations(args, qualifier):
-    supplied = (args.proofs, args.deployment, args.environment)
+    supplied = (args.proofs, args.deployment, args.image_inventory, args.environment)
     if all(value is None for value in supplied):
         return None
-    require(all(supplied), "supply --proofs, --deployment and --environment together")
+    require(all(supplied), "supply --proofs, --deployment, --image-inventory and --environment together")
+    deployment = qualifier.deployment_manifest.load(args.deployment, args.image_inventory)
     candidate = {"commit": args.revision, "environment": args.environment,
-                 "deployment_sha256": qualifier.read(args.deployment)[1]}
+                 "deployment_sha256": deployment.sha256}
     # Always validate the entire set, including the cross-claim join. Do not export raw captures.
-    pins = qualifier.collect(args.proofs, candidate)["reports_sha256"]
+    pins = qualifier.collect(args.proofs, candidate, deployment)["reports_sha256"]
     require(pins.keys() == CASES.keys() and all(hex_value(pin, 64) for pin in pins.values()),
             "expected all ten validated observation indices")
     return {"candidate": candidate, "reports_sha256": pins}
@@ -237,6 +239,7 @@ def main(argv=None):
     parser.add_argument("--envoy", type=Path, required=True)
     parser.add_argument("--proofs", type=Path)
     parser.add_argument("--deployment", type=Path)
+    parser.add_argument("--image-inventory", type=Path)
     parser.add_argument("--environment")
     args = parser.parse_args(argv)
     try:

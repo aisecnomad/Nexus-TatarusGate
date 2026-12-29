@@ -93,8 +93,9 @@ Pod keeps the identity issued to it at commissioning.
 
 Only the commissioned receipt and diagnostic report belong in the diagnostics
 artifact. Raw inventories stay in the temporary working directory. The separate
-reproducibility job compares its own two sets of service binaries. It provides
-no evidence of builder independence or equality with the chart's service image.
+reproducibility job builds the five programs twice and compares them. The
+chart's service image holds the first set. Both builds share one runner, so they
+are no evidence of builder independence.
 
 These checks leave all ten claims open. Read timings do not establish durable
 revocation times, paired route budgets or approved writes. Use the

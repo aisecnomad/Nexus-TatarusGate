@@ -13,7 +13,7 @@ the ten [release claims](../release-contract.md), and the
 ## Download
 
 You need Linux amd64, Python 3.11 or later, a signed-in GitHub CLI and about
-1.5 GB of space. Work in your own clone of this repository. Take `RUN` from the
+2 GB of space. Work in your own clone of this repository. Take `RUN` from the
 workflow's page and `COMMIT` from the run.
 
 ```sh
@@ -62,6 +62,24 @@ branch also gets a valid certificate, which differs only in its branch.
 **Without a network:** cosign normally fetches Sigstore's current trusted root.
 Add `--trusted-root FILE` to either command, with a `trusted_root.json` that you
 got from a channel you trust and not with the download.
+
+## Find the chart, the image and their inventory
+
+A cluster is installed from one archive of the verified set.
+
+```sh
+tar -xf "$work/downloads/commissioned-engineering-$COMMIT/engineering-distribution.tar" -C "$work"
+IMAGES="$work/engineering-distribution/distribution.json"
+```
+
+`distribution.json` lists the digests of the chart archive and the image next to it,
+the image of every container of the chart, and the five programs inside the image.
+They are the programs under `candidate-build/candidate/binaries` in the other
+artifact. The [qualification of a cluster](qualify-release-1a.md#the-deployment-manifest)
+takes this file as `IMAGES`. The other artifact has a chart and a
+`distribution.json` too. Do not use those. That chart is the same chart under
+another version, so its digest is not the one in `IMAGES`. That
+`distribution.json` lists the per-service images, and the qualification refuses it.
 
 ## What a signature does not tell you
 
