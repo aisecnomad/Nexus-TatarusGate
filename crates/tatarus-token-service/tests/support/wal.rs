@@ -244,7 +244,7 @@ impl ReceiptWal {
         let at = self.start.plus(MINUTE);
         let signer: Arc<dyn Signer> = key;
         let clock: &dyn Clock = &ManualClock::new(at);
-        let record = NodeSigner::new(signer, chain.clone(), &self.roots, at)
+        let record = NodeSigner::new(signer, KeyCustody::Hardware, chain.clone(), &self.roots, at)
             .unwrap()
             .sign(statement, clock)
             .unwrap();
@@ -266,7 +266,7 @@ impl ReceiptWal {
         let at = self.start.plus(MINUTE);
         let signer: Arc<dyn Signer> = key;
         let clock: &dyn Clock = &ManualClock::new(at);
-        let record = NodeSigner::new(signer, chain.clone(), &self.roots, at)
+        let record = NodeSigner::new(signer, KeyCustody::Hardware, chain.clone(), &self.roots, at)
             .unwrap()
             .sign(&statement, clock)
             .unwrap();

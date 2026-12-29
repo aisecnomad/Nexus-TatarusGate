@@ -42,6 +42,7 @@ use tatarus_revocation_state::revocation::{
     Authority, Block, Kill, Kind, Operation, Replica, Selector, unix_ms,
 };
 use tatarus_revocation_state::signing_key_from_seed;
+use tatarus_wal::SignerError;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -598,7 +599,7 @@ fn a_file_key_is_taken_under_evaluation_custody_and_refused_under_hardware_custo
     let chain = write_chain(&hardware, public);
     let error = load_node_signer(&seed_path, &chain, &hardware.roots, NOW).unwrap_err();
     assert!(
-        matches!(error, LoadError::FileKeyUnderHardwareCustody),
+        matches!(error, LoadError::Signer(SignerError::CustodyClaim)),
         "{error}"
     );
 

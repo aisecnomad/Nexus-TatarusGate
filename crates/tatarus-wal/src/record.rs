@@ -561,6 +561,12 @@ pub enum SignerError {
     /// The certified key is not Ed25519.
     #[error("node audit keys are Ed25519 keys")]
     WrongAlgorithm,
+    /// The chain claims hardware custody for a key that is not held in hardware.
+    #[error(
+        "the certificate chain claims hardware custody, but this node's key can be copied; such a \
+         key may sign only under evaluation custody"
+    )]
+    CustodyClaim,
     /// The key is not in force at the time of signing.
     #[error("the signing key is not in force")]
     KeyNotInForce,
@@ -587,6 +593,7 @@ impl SignerError {
             Self::Chain(_)
             | Self::KeyMismatch
             | Self::WrongAlgorithm
+            | Self::CustodyClaim
             | Self::KeyNotInForce
             | Self::NodeMismatch
             | Self::Record(_) => Reason::RecordUnavailable,
@@ -615,13 +622,20 @@ impl std::fmt::Debug for NodeSigner {
 
 impl NodeSigner {
     /// Verifies `chain` against the pinned `roots` at `now` and checks that
-    /// it certifies `signer`'s key.
+    /// it certifies `signer`'s key, which this process holds in `held_in`.
+    ///
+    /// Hardware custody tells every verifier that the key cannot be copied,
+    /// and verifiers accept high-impact records on the strength of it. Only
+    /// the process that opened the key knows whether that is so: pass
+    /// [`KeyCustody::Evaluation`] for a key read from a file.
     ///
     /// # Errors
     /// Returns [`SignerError`] when the chain is refused, certifies another
-    /// key than `signer`'s, or certifies a key that is not Ed25519.
+    /// key than `signer`'s, certifies a key that is not Ed25519, or claims
+    /// hardware custody for a key held in evaluation custody.
     pub fn new(
         signer: Arc<dyn Signer>,
+        held_in: KeyCustody,
         chain: NodeChain,
         roots: &TrustRoots,
         now: UnixMillis,
@@ -632,6 +646,9 @@ impl NodeSigner {
         }
         if *certified.public_key() != signer.public_key() {
             return Err(SignerError::KeyMismatch);
+        }
+        if certified.custody() == KeyCustody::Hardware && held_in != KeyCustody::Hardware {
+            return Err(SignerError::CustodyClaim);
         }
         let writer = Writer::of_certified(&certified);
         Ok(Self {
