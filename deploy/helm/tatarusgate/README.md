@@ -145,13 +145,13 @@ Keep the verifier and the reconciliation off in a deployment that you [qualify](
 - Under `externalDependencies.approvalDesk`, select the Desk's namespace by `kubernetes.io/metadata.name` and its Pods by `podLabels`. Its Service and its target use the same TCP `port`.
 - Set both `approvalVerifier.ingress` selectors for the browser proxy.
 
-After you rotate one of its Secrets, roll the workload with `inputRevision`. The readiness probe checks the listener only.
+To rotate one of its Secrets, put the new material in a new Secret and name it in `identitySecret` or `originSecret`, which restarts only the verifier. The readiness probe checks the listener only.
 
 ### Task-grant counter
 
 `grantCounter.mode` chooses where the processor counts what a task grant has used up: `dir` in a private directory on its own volume, for a single writer, or `postgres` in a database that several processors share. The chart installs no signed annotation task and no annotation authority. The processor accepts only a task grant that fixes every argument to one value, so no call reaches the counter today and neither mode is evidence that a limit was enforced.
 
-For `postgres`, first apply [`grant_counter.sql`](../../../crates/tatarus-exchange-proof/sql/grant_counter.sql). Give the processor its own role with nothing but schema usage and execute on `debit_grant`. No service calls the counter of [`authenticator_counter.sql`](../../../crates/tatarus-exchange-proof/sql/authenticator_counter.sql) yet. If you install it, give it another role. A failed or uncertain transaction refuses the operation. The next request may reconnect, without replaying the transaction.
+For `postgres`, first apply [`replay.sql`](../../../crates/tatarus-exchange-proof/sql/replay.sql) and then [`grant_counter.sql`](../../../crates/tatarus-exchange-proof/sql/grant_counter.sql) as the migration owner ([token proof replay](../../../docs/how-to/token-proof-replay.md)). Give the processor its own role with nothing but schema usage and execute on `debit_grant`. No service calls the counter of [`authenticator_counter.sql`](../../../crates/tatarus-exchange-proof/sql/authenticator_counter.sql) yet. If you install it, give it another role. A failed or uncertain transaction refuses the operation. The next request may reconnect, without replaying the transaction.
 
 ### Scheduled reconciliation
 

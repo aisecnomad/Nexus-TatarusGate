@@ -815,6 +815,20 @@ class CompositeChartTests(unittest.TestCase):
         by_kind: dict[tuple[str, str], dict] = {
             (doc["kind"], doc["metadata"]["name"]): doc for doc in docs
         }
+        # A qualified deployment keeps these two parts off, so the build record leaves their containers out.
+        listed = {(workload, name) for workload, images in build_record.containers("", "").items() for name in images}
+        rendered = set()
+        for (kind, name), doc in by_kind.items():
+            if kind in ("Deployment", "StatefulSet", "CronJob"):
+                spec = doc["spec"]["jobTemplate"]["spec"] if kind == "CronJob" else doc["spec"]
+                rendered |= {(name.removeprefix("r1a-"), container["name"])
+                             for group in ("initContainers", "containers")
+                             for container in spec["template"]["spec"].get(group, [])}
+        self.assertEqual(rendered - listed, {
+            ("approval-verifier", "stage-approval-verifier"), ("approval-verifier", "approval-verifier"),
+            ("reconciler", "stage-reconciler"), ("reconciler", "reconciler"),
+        })
+        self.assertEqual(listed - rendered, set())
         # Processor receives --grant-counter-postgres flag.
         processor = by_kind[("StatefulSet", "r1a-processor")]
         proc_args = processor["spec"]["template"]["spec"]["containers"][0]["args"]

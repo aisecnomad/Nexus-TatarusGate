@@ -236,7 +236,9 @@ body unchanged over mutually authenticated HTTPS with TLS 1.3 or newer. Each att
 new HTTP/1.1 connection. Its timing includes executor queueing, connection
 setup, TLS and the complete response; DNS resolves before sampling and is
 excluded. This is the workload profile to record in the plan, not a claim
-about a persistent HTTP/2 client.
+about a persistent HTTP/2 client. The gateway refuses these requests
+today: they lack the `Mcp-Method` and `Mcp-Name` headers that this protocol
+revision needs.
 
 The collector permits at most 10,000 attempts, 32 concurrent calls, a
 60-second offered window and a warm-up setting of at most 10 seconds per
@@ -314,7 +316,9 @@ python3 -I -B tools/ci/collect_route_latency.py \
 The assembly step checks the complete condition/arm set, schedule and
 deployment bindings, and requires the same endpoint and server leaf for
 each arm across conditions. A certificate rotation during a comparison
-requires a newly reviewed collection. Run the calculator above on the resulting capture,
+requires a newly reviewed collection. The collector does not notice one: every
+later call fails the pin and counts as `error`. Compare the server's
+certificate before and after each run. Run the calculator above on the resulting capture,
 then use the [Release 1a observation checker](qualify-release-1a.md).
 Preserve the individual arm files and fault evidence for independent
 review; their collection metadata is not copied into the comparator's

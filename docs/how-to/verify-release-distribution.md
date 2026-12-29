@@ -209,8 +209,8 @@ deployment. Each real run can create fifteen public transparency log entries.
      --candidate "$OUT/approved/candidate" --output "$OUT/dist" --images
    python3 -I -B "$POLICY/tools/traceability/package_candidate.py" --verify "$OUT/dist"
    mkdir "$OUT/images"
-   IMAGES="$OUT/images"
-   cp "$OUT/dist/images/"*.oci.tar "$OUT/dist/images/"*.cdx.json "$IMAGES/"
+   CONTAINERS="$OUT/images"
+   cp "$OUT/dist/images/"*.oci.tar "$OUT/dist/images/"*.cdx.json "$CONTAINERS/"
    ```
 
    Take `REVIEW_SHA256` from the verified production service request. Before
@@ -225,7 +225,7 @@ deployment. Each real run can create fifteen public transparency log entries.
    set -eu
    umask 077
    python3 -I -B "$POLICY/tools/traceability/release_image_signing.py" request \
-     --images "$IMAGES" --trust "$TRUST" --tag "$TAG" --commit "$COMMIT" \
+     --images "$CONTAINERS" --trust "$TRUST" --tag "$TAG" --commit "$COMMIT" \
      --review-sha256 "$REVIEW_SHA256" > "$OUT/container-request.json"
    sha256sum "$OUT/container-request.json"
    ssh-keygen -Y sign -n container-signing-request-v1@tatarusgate \

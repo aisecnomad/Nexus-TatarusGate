@@ -39,6 +39,8 @@ RENEWED = frozenset({
     "approvalVerifier.identitySecret", "approvalVerifier.originSecret",
     "reconciler.identitySecret", "reconciler.configMap", "reconciler.checkpointKeySecret",
 })
+# Optional parts of the chart whose containers the image inventory does not list.
+KEPT_OFF = ("approvalVerifier", "reconciler")
 
 
 @dataclass(frozen=True)
@@ -69,9 +71,11 @@ def lasting(values, parent=""):
     """Drop what a renewal replaces, and nulls: Helm prints or omits a null for the same setting."""
     if not isinstance(values, dict):
         return values
-    # Compare the whole path. The last name alone can also be a Pod label.
-    return {name: lasting(value, f"{parent}{name}.") for name, value in values.items()
-            if parent + name not in RENEWED and value is not None}
+    # Compare the whole path, because the last name alone can also be a Pod label. No renewed name
+    # has more than one dot, so no longer path is built: it would cost memory for every level.
+    return {name: lasting(value, f"{name}." if parent == "" else None)
+            for name, value in values.items()
+            if value is not None and (parent is None or parent + name not in RENEWED)}
 
 
 def read_images(inventory: bytes) -> tuple[str, str, dict, dict]:
@@ -124,8 +128,10 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
         roots, access = values["trustRootsSha256"], values["walAccess"]
         version, pin = access["version"], access["sha256"]
         adapters, evaluation = values["securityAdaptersConfig"], values["evaluationAdapters"]
+        switched_on = [part for part in KEPT_OFF if values.get(part, {}).get("enabled")]
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError("the values are incomplete; save them with helm get values --all") from error
+    require(not switched_on, f"a qualified deployment keeps {' and '.join(switched_on)} off")
     require(images == {image for entries in containers.values() for image in entries.values()},
             "the values name other images than the image inventory")
     require(hex_value(roots, 64) and hex_value(pin, 64) and positive_integer(version),

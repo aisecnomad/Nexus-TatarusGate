@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import tracemalloc
 import unittest
 
 import cluster_record as cluster
@@ -46,6 +47,18 @@ class Identity(unittest.TestCase):
                 "bootstrap": {"backend": False, "revocation": False},
             }})
         self.assertEqual(manifest.check(describe(), images).commit, "b" * 40)
+
+    def test_a_deep_value_costs_no_memory_for_its_path(self):
+        deep = {"n" * 2000: 1}
+        for _ in range(200):
+            deep = {"n" * 2000: deep}
+        tracemalloc.start()
+        try:
+            manifest.lasting(deep)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 4_000_000)
 
     def test_a_renewal_gives_the_same_bytes(self):
         renewed = dict(reversed(list(values().items()))) | {
@@ -175,7 +188,12 @@ class Check(unittest.TestCase):
         for name in ("images", "trustRootsSha256", "walAccess", "securityAdaptersConfig", "evaluationAdapters"):
             with self.subTest(name=name):
                 self.assertEqual(self.refused(describe(**{name: None})), partial)
+        for change, parts in (({"approvalVerifier": {"enabled": True}}, "approvalVerifier"),
+                              ({"reconciler": {"enabled": True}}, "reconciler")):
+            with self.subTest(parts=parts):
+                self.assertEqual(self.refused(describe(**change)), f"a qualified deployment keeps {parts} off")
         images = encoded(distribution())
+        manifest.check(describe(approvalVerifier={"enabled": False}, reconciler={"enabled": False}), images)
         # Without --all, Helm prints null for a release that was installed with the defaults.
         self.assertEqual(self.refused(manifest.describe(images, None, inventory()[0], "gateway", "gateway")), partial)
 

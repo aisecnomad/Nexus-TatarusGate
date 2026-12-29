@@ -23,7 +23,9 @@ and said nothing about the images they ran.
    `build-image.sh` builds no image unless each program equals the candidate's
    `inventory.json`. `manifest.py` reads the programs back from the finished
    image. `distribution.json` records their digests and the image of every
-   container of the chart.
+   container that a qualified deployment runs. That leaves out the approval
+   verifier and the scheduled reconciliation, which such a deployment keeps
+   off.
 2. **Both CI jobs use the same files.** The distribution job retains the
    programs in the artifact that the daily workflow signs. The rehearsal job
    waits for it and packages those files.
@@ -39,7 +41,9 @@ and said nothing about the images they ran.
    container in the namespace of the release with the inventory, by the digest
    that its node reports. It refuses a changed, missing or unlisted container
    and one without a digest. It also compares the Kubernetes version and the
-   pins and adapter setting that the programs were started with.
+   pins and adapter setting that the programs were started with, and it
+   refuses a manifest that switches on the approval verifier or the scheduled
+   reconciliation.
 6. **The release review joins both ends.** It refuses a candidate whose
    deployed image holds other programs than the signed ones.
 
@@ -51,11 +55,14 @@ and said nothing about the images they ran.
 - The signed artifact grows by the five programs.
 - A local `build.sh` needs a clean clone of the canonical repository and
   compiles for about 15 minutes, unless it is given a candidate.
-- A container that the chart gains must also be listed in `manifest.py`. The
-  chart test fails until it is.
+- A container that the chart gains must be listed in `manifest.py`, unless it
+  belongs to one of those two parts. The chart test fails otherwise.
 - A container that an overlay adds is refused. Armed security adapters need
   OPA and the receipt ledger inside the processor's Pod, and the chart has
-  neither, so such a deployment cannot be qualified yet (limit QL-4).
+  neither, so such a deployment cannot be qualified yet, in either profile
+  (limit QL-4). That also closes, for now, the approval pilot that
+  [ADR 0035](0035-pre-release-1a-test-environment-qualification.md) allows for
+  the write cases.
 - The manifest does not cover the documents staged in Secrets and ConfigMaps
   (limit QL-3).
 

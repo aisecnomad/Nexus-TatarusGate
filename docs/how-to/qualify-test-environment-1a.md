@@ -87,7 +87,11 @@ kind or loopback runs are rehearsals unless the checker is invoked with
    RC-6 observations and in the RC-10 plan before fixing its digest. The
    commissioned fixture runs a read. The write cases require a separate
    approval pilot and a configured test deployment. Leave those claims open
-   until their full path has run. Keep failed runs.
+   until their full path has run. Keep failed runs. The pilot needs OPA and
+   the receipt ledger beside the processor, and the
+   [cluster record](qualify-release-1a.md#the-cluster-record) refuses those
+   containers today ([limit QL-4](../kernel/known-limits.md#release-artifacts-and-qualification)),
+   so no claim can count from such a deployment yet.
 
    If the pilot accepts Envoy traffic from a separate Pod, pass
    `--test-environment-approval-listen` and set `--listen` to the specific

@@ -15,10 +15,11 @@ IMAGE = f"tatarusgate-{VERSION}-linux-amd64.oci"
 
 
 def containers(services, envoy):
-    """Every container of deploy/helm/tatarusgate, by workload, with the image it runs.
+    """The containers of deploy/helm/tatarusgate that a qualified deployment runs, with their images.
 
-    A cluster is qualified against this list. tools/helm/test_chart.py compares it
-    with the rendered chart, so a build whose chart has another container fails.
+    A cluster is qualified against this list, by workload. It leaves out the approval verifier and the
+    scheduled reconciliation, which such a deployment keeps off. tools/helm/test_chart.py compares it
+    with the rendered chart, so a build whose chart has any other container fails.
     """
     return {
         "gateway": {"stage-gateway": services, "gateway": envoy},
