@@ -237,7 +237,7 @@ def install_calico(kubeconfig, context, private):
 
 
 @contextmanager
-def new_cluster(private, keep=False):
+def new_cluster(private):
     name = "tg-read-" + secrets.token_hex(8)
     if name in output("kind", "get", "clusters").decode().split():
         raise ValueError("generated cluster name is already in use")
@@ -275,8 +275,7 @@ def new_cluster(private, keep=False):
         calico_lock = install_calico(kubeconfig, "kind-" + name, private)
         yield name, kubeconfig, calico_lock
     finally:
-        if not keep:
-            checked("kind", "delete", "cluster", "--name", name, "--kubeconfig", kubeconfig, timeout=180)
+        checked("kind", "delete", "cluster", "--name", name, "--kubeconfig", kubeconfig, timeout=180)
 
 
 def values(service, envoy, roots, wal_access):
@@ -963,6 +962,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("distribution", type=Path)
     parser.add_argument("--report", type=Path, required=True, help="new path for a sanitized read receipt")
+    parser.add_argument("--check-claim-client", action="store_true",
+                        help="check the refusal and one transaction on the disposable PR fixture")
     args = parser.parse_args()
     if args.report.exists() or args.report.is_symlink():
         raise ValueError("report path already exists")
@@ -1019,6 +1020,20 @@ def main():
             receipt = commission(kube, fixture, images, calico_lock)
             receipt.update(source_commit=revision, distribution_sha256=manifest_sha,
                            chart_sha256=digest(chart), service_image=service)
+            if receipt["success"] and args.check_claim_client:
+                # Keep the original read receipt unchanged. This regression is
+                # confined to the disposable fixture and grants no claim credit.
+                import sys
+                sys.path.insert(0, str(HERE))
+                import qualify_claims
+                import qualify_kind
+
+                uids, gateway = observed_identities(kube)
+                client = qualify_kind.cluster_kube(kubeconfig, context)
+                qualify_claims.exercise_claims(client, fixture, uids, minutes=1)
+                qualify_kind.read_samples(client, fixture, uids, 0)
+                verified_pods(snapshot(kube), uids, gateway, images)
+                print("Verified annotation refusal, transaction acknowledgement and a fresh read.")
             with args.report.open("x", encoding="utf-8") as out:
                 json.dump(receipt, out, indent=2)
                 out.write("\n")

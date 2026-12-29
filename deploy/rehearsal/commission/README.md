@@ -77,6 +77,7 @@ tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s -
   -cf - crates/tatarus-extproc-server/examples/commission_fixture.rs \
   deploy/rehearsal/commission/README.md deploy/rehearsal/commission/read_smoke.py \
   deploy/rehearsal/commission/kind_read.py deploy/rehearsal/commission/qualify_kind.py \
+  deploy/rehearsal/commission/qualify_claims.py deploy/rehearsal/commission/claim_revocation.py \
   deploy/rehearsal/commission/calico.lock.json | gzip -n > engineering-fixture-source.tar.gz
 tar -tzf engineering-fixture-source.tar.gz
 ```
@@ -100,3 +101,24 @@ These checks leave all ten claims open. Read timings do not establish durable
 revocation times, paired route budgets or approved writes. Use the
 [qualification procedure](../../../docs/how-to/qualify-test-environment-1a.md)
 for claim evidence and independent review.
+
+## Optional claim diagnostics
+
+The [manual workflow](../../../.github/workflows/test-environment-claims.yml)
+runs on protected main for the repository owner. It uses the same scanned
+distribution as the commissioned rehearsal and starts a new disposable cluster.
+No production credentials or external deployment are needed.
+
+The client first confirms that the read-only policy refuses an unapproved
+annotation. During each of 60 UTC minutes, it then reads the seeded record
+and asks the local revocation authority to revoke that read's transaction.
+The CLI checks each signed acknowledgement. A missing or late observation,
+changed workload identity, unexpected response or failed cleanup fails the run.
+A fresh read at the end checks the seed and the empty note list. Pull request
+CI runs a one-minute regression on the original disposable fixture.
+
+The two retained JSON files contain a diagnostic receipt and summary.
+No credential is presented to the connector probe. No backend store is copied.
+The harness measures acknowledgements only. It cannot prove backend journal
+contents, time to refusal at the gateway, or a completed approved write.
+All ten claims remain open. No acceptance file is written.
