@@ -163,15 +163,21 @@ recomputes all ten checks and binds each index digest to the review. It
 requires the index result to equal the dashboard row. A dashboard pass or
 an opaque report alone cannot enter the signing flow. No URL is fetched.
 
-Each reviewer uses the **primary** builder's `BINARIES` and the immutable
-deployment manifest `DEPLOYMENT` (up to 32 MiB). The command verifies the
+Each reviewer uses the **primary** builder's `BINARIES`, the
+[deployment manifest](qualify-release-1a.md#the-deployment-manifest) `DEPLOYMENT`
+and the image inventory `IMAGES` that the manifest names. The inventory is the
+`distribution.json` of the installed build. [Verify the signature](verify-pre-release-1a.md)
+over that build first. The command verifies the
 independent signature over the primary digests and refuses missing,
 inconclusive, failed, library-only or integration-only claims. It checks
-the manifest digest against the reviewed candidate. The manifest itself is
-opaque. Check its artifact references and observed deployment against the
-five hashes, stock Envoy, backend, images and configuration. Authenticate
-the linked reports and compare conditions with the contract before signing.
-Reviewers must retain their reviewed records and evidence independently.
+the manifest digest against the reviewed candidate, the
+[cluster record](qualify-release-1a.md#the-cluster-record) against the manifest,
+and the five programs inside the deployed image against `BINARIES`. It cannot see
+the staged configuration, such as the policy bundle, the Registry and the adapter
+file. Check those, the backend and the running arguments against the reviewed
+inputs. Authenticate the linked reports and compare conditions with the contract
+before signing. Reviewers must retain their reviewed records and evidence
+independently.
 
 ```sh
 set -eu
@@ -179,7 +185,7 @@ review_candidate() {
   python3 -I "$POLICY/tools/traceability/release_candidate.py" "$1" \
     --tag "$TAG" --commit "$COMMIT" --binaries "$BINARIES" \
     --environment "$ENVIRONMENT" --deployment "$DEPLOYMENT" \
-    --trust "$TRUST" --proofs "$PROOFS"
+    --image-inventory "$IMAGES" --trust "$TRUST" --proofs "$PROOFS"
 }
 review_candidate review > "$OUT/review.json"
 ```

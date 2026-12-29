@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import revocation_capture as capture
-from test_qualify_1a import boundary, day, write
+from test_qualify_1a import boundary, day, deploy, write
 
 
 class RevocationCapture(unittest.TestCase):
@@ -23,10 +23,8 @@ class RevocationCapture(unittest.TestCase):
         self.end = 1_800_000_000_000
         self.start = self.end - capture.WINDOW
         self.enterContext(patch("time.time_ns", return_value=self.end * 1_000_000))
-        self.source.write_bytes(b"fixture")
-        info = self.cli("init", "--commit", "c"*40, "--environment", "fixture",
-                        "--deployment", self.source, "--deadline-ns", "200")
-        self.candidate = info["candidate"]
+        self.deployment = deploy(self.root)
+        self.candidate = self.start_series()["candidate"]
         self.roster = {"schema": "tatarus.drill-roster.v1", "scope": "measured",
                        "candidate": self.candidate, "effective_ms": self.start,
                        "roster": "fleet", "gateways": ["east", "west"]}
@@ -51,6 +49,11 @@ class RevocationCapture(unittest.TestCase):
         self.assertIs(data["release_authorized"], False)
         return data
 
+    def start_series(self, deployment="deployment", commit="b"*40, refusal=None):
+        return self.cli("init", "--commit", commit, "--environment", "fixture",
+                        "--deployment", self.root / deployment, "--image-inventory", self.root / "images",
+                        "--deadline-ns", "200", refusal=refusal)
+
     def submit(self, action, obj, refusal=None):
         pin = write(self.source, obj)
         result = self.cli(action, self.source, refusal=refusal)
@@ -61,6 +64,20 @@ class RevocationCapture(unittest.TestCase):
     def export(self, refusal=None):
         write(self.source, self.boundaries)
         return self.cli("export", "--output", self.output, "--boundary", self.source, refusal=refusal)
+
+    def test_a_series_starts_only_for_the_manifest_of_the_named_build(self):
+        self.assertEqual(self.candidate, {"commit": "b"*40, "environment": "fixture",
+                                          "deployment_sha256": self.deployment.sha256})
+        self.store = self.root / "other"
+        (self.root / "chart").write_text("apiVersion: v1\nkind: Service\n")
+        for deployment, commit, refusal in (
+                ("chart", "b"*40, "deployment manifest refused"),
+                ("images", "b"*40, "deployment manifest refused"),
+                ("deployment", "a"*40, "the deployment manifest is of another commit")):
+            with self.subTest(deployment=deployment, commit=commit):
+                self.start_series(deployment, commit, refusal)
+                self.assertFalse(self.store.exists())
+        self.start_series()
 
     def test_closed_minutes_gaps_duplicates_and_rollover(self):
         self.assertEqual(self.cli("status")["missing_minutes"], 43_200)

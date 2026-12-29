@@ -15,8 +15,11 @@ Use Python 3.12 with the [traceability dependencies](../../tools/ci/requirements
 and a reviewed checkout in `POLICY`. Set `PRIVATE` to an existing private
 directory on a persistent local filesystem with SQLite locking. Keep it
 outside the checkout and under a dedicated operator account. Use the full
-`COMMIT`, `ENVIRONMENT` and installed `DEPLOYMENT` manifest from the release
-request. Obtain `DEADLINE_NS` from the approved route configuration.
+`COMMIT` and the `ENVIRONMENT` from the release request. Set `DEPLOYMENT` to the
+[deployment manifest](qualify-release-1a.md#the-deployment-manifest) of the
+installed release and `IMAGES` to the image inventory of its build. `init`
+refuses any other file. Obtain `DEADLINE_NS` from the approved route
+configuration.
 
 ```sh
 set -eu
@@ -26,7 +29,8 @@ rc6() {
   python3 -I -B "$POLICY/tools/traceability/revocation_capture.py" "$state" "$@"
 }
 rc6 init --commit "$COMMIT" --environment "$ENVIRONMENT" \
-  --deployment "$DEPLOYMENT" --deadline-ns "$DEADLINE_NS"
+  --deployment "$DEPLOYMENT" --image-inventory "$IMAGES" \
+  --deadline-ns "$DEADLINE_NS"
 rc6 status
 ```
 

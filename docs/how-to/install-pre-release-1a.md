@@ -213,7 +213,7 @@ helm template r1a "$CHART" --namespace "$NAMESPACE" -f "$VALUES" \
   --set bootstrap.backend=true --set bootstrap.revocation=true \
   --set "bootstrap.notAfter=$BOOTSTRAP_UNTIL_MS" > "$BOOTSTRAP_MANIFEST"
 helm template r1a "$CHART" --namespace "$NAMESPACE" -f "$VALUES" \
-  --set bootstrap.backend=false --set bootstrap.revocation=false > "$DEPLOYMENT"
+  --set bootstrap.backend=false --set bootstrap.revocation=false > "$STEADY_MANIFEST"
 ```
 
 Follow [install, verify and recover](../../deploy/helm/tatarusgate/README.md#install-verify-and-recover)
@@ -223,8 +223,11 @@ both switches after provisioning. Never bootstrap a replacement volume
 to work around a missing journal. Plan for replacement Pod UIDs and
 coordinate new SVIDs before rolling out the steady-state manifest.
 
-Check the installed resources and image digests against the retained
-manifest. With the default `refreshWorkingCertificates: false`,
+Check the installed resources against the retained render. Then write the
+[deployment manifest](qualify-release-1a.md#the-deployment-manifest), which
+compares every container with the image inventory of the build. Its digest
+identifies this installation in each observation, so do this before you collect
+any. With the default `refreshWorkingCertificates: false`,
 [restage both inputs](../../deploy/helm/tatarusgate/README.md#refresh-working-certificates)
 after each six-hour rotation and every Token Service restart. Keep the
 Token Service running while restaging the files.

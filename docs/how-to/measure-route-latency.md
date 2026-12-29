@@ -42,8 +42,8 @@ plus signs and hyphens up to 128 characters.
 | Plan field | Value |
 | --- | --- |
 | `schema`, `scope` | `tatarus.route-plan.v2` and the reviewed scope |
-| `candidate` | [Acceptance identity](../traceability/acceptance.md) with the full 40-character Git `commit`, manifest `deployment_sha256` and `environment` name |
-| `baseline_sha256`, `collector_sha256` | Digests of the distinct baseline deployment manifest and the collector executable |
+| `candidate` | [Acceptance identity](../traceability/acceptance.md) with the full 40-character Git `commit`, the `deployment_sha256` of the [deployment manifest](qualify-release-1a.md#the-deployment-manifest) and the `environment` name |
+| `baseline_sha256`, `collector_sha256` | Digests of the reviewed file that describes the baseline deployment and of the collector executable |
 | `rig`, `versions` | Hardware profile name and a nonempty map of software names to exact versions |
 | `bundles` | Map each signed policy bundle SHA-256 to its nonnegative rule count |
 | `request_mix`, `workload_sha256` | Workload profile name and ordered schedule digest described below |
@@ -165,7 +165,8 @@ show the trace and window formats using fixtures only.
 
 Use the reviewed candidate and plan pins and the authenticated window digest.
 Set `TRACES` to the private directory containing the original traces and
-`BASELINE` to the installed baseline manifest. Choose a new output path.
+`BASELINE` to the reviewed file that describes the baseline. Choose a new output
+path.
 
 ```sh
 set -eu

@@ -18,10 +18,13 @@ from test_release_on_main import code_lines  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 RECIPE = ROOT / "deploy/distribution"
+sys.path.insert(0, str(ROOT / "tools/traceability"))
+import deployment_manifest  # noqa: E402
 
 COMMIT = "a" * 40
 VERSION = "0.1.0-pre.1a.1"
 PROGRAMS = ("tatarus-connector", "tatarus-extproc-server", "tatarus-tokend", "tatarus-wald", "tatarusctl")
+ENVOY = "docker.io/envoyproxy/envoy@sha256:" + "e" * 64
 
 
 def sha256(data):
@@ -150,7 +153,7 @@ class ImageInputs(unittest.TestCase):
 
 
 class BuildRecord(unittest.TestCase):
-    """manifest.py records what the finished image holds."""
+    """manifest.py records what the finished image holds and which containers run it."""
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -213,18 +216,25 @@ class BuildRecord(unittest.TestCase):
         (self.root / f"{name}.digest").write_text(manifest["digest"] + "\n")
         return manifest["digest"]
 
-    def record(self):
+    def record(self, envoy=ENVOY):
         (self.root / "distribution.json").unlink(missing_ok=True)
         result = subprocess.run(
             [sys.executable, "-I", RECIPE / "manifest.py", self.root, "--binary-source", COMMIT,
-             "--packaging-source", COMMIT], capture_output=True, text=True)
+             "--packaging-source", COMMIT, "--envoy-image", envoy], capture_output=True, text=True)
         self.assertEqual(result.returncode == 0, (self.root / "distribution.json").exists())
         return result.stderr
 
-    def test_the_record_lists_the_programs_of_the_image(self):
+    def test_the_cluster_check_reads_the_programs_and_every_container(self):
+        services = self.image()
         self.assertEqual(self.record(), "")
-        record = json.loads((self.root / "distribution.json").read_text())
-        self.assertEqual(record["programs"], {name: sha256(data) for name, data in self.programs.items()})
+        commit, chart, containers, programs = deployment_manifest.read_images(
+            (self.root / "distribution.json").read_bytes())
+        self.assertEqual((commit, chart), (COMMIT, sha256((self.root / f"tatarusgate-{VERSION}.tgz").read_bytes())))
+        self.assertEqual(programs, {name: sha256(data) for name, data in self.programs.items()})
+        self.assertEqual(containers["gateway"], {"stage-gateway": services, "gateway": "sha256:" + "e" * 64})
+        self.assertEqual(containers["wal-2"], {"stage-inputs": services, "wal": services})
+        self.assertEqual(sorted(containers),
+                         ["connector", "gateway", "processor", "revocation", "tokend", "wal-0", "wal-1", "wal-2"])
 
     def test_an_image_with_other_programs_has_no_record(self):
         payload = self.layers[1]
@@ -248,6 +258,11 @@ class BuildRecord(unittest.TestCase):
             with self.subTest(name):
                 self.image(damaged=name)
                 self.assertIn("OCI blob digest mismatch", self.record())
+
+    def test_the_envoy_image_needs_a_digest(self):
+        for envoy in ("", "docker.io/envoyproxy/envoy:v1.38.4", "envoy@sha256:" + "e" * 63):
+            with self.subTest(envoy=envoy):
+                self.assertIn("name the Envoy image by digest", self.record(envoy))
 
 
 class Workflow(unittest.TestCase):

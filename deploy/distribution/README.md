@@ -28,7 +28,7 @@ cd ../tatarusgate-engineering-1a
 sha256sum --check --strict SHA256SUMS
 ```
 
-An image is built only from programs that equal the candidate's `inventory.json`. The build then reads the programs back from the finished image. `distribution.json` records their digests as `programs`. The file also identifies the binary source and the packaging source. A clean build uses the same commit for both. Compare the manifest for the specific download you use. Linker, system libraries, Docker exporter and Helm packaging can affect checksums across builders. `build-info.json` in the native archive includes runtime dependencies derived from the ELF binaries. Cargo programs may display the workspace crate version `0.1.0`.
+An image is built only from programs that equal the candidate's `inventory.json`. The build then reads the programs back from the finished image. `distribution.json` records their digests as `programs`, and the image of every container of the chart as `containers`. A cluster is [checked against that list](../../docs/how-to/qualify-release-1a.md#the-cluster-record) before any observation counts, so install the chart and the image from one distribution. The file also identifies the binary source and the packaging source. A clean build uses the same commit for both. Compare the manifest for the specific download you use. Linker, system libraries, Docker exporter and Helm packaging can affect checksums across builders. `build-info.json` in the native archive includes runtime dependencies derived from the ELF binaries. Cargo programs may display the workspace crate version `0.1.0`.
 
 For an Actions download, unpack the workflow's ZIP first. Extract its tar archive to restore executable permissions, then verify the full bundle.
 
@@ -62,10 +62,11 @@ docker run --rm --pull=never --network=none --read-only --cap-drop=ALL \
   ghcr.io/aisecnomad/tatarusgate:0.1.0-pre.1a.1 --help
 ```
 
-For an offline containerd cluster, import the archive into the Kubernetes namespace on every eligible node. Make the chart's pinned stock Envoy image available to those nodes as well. Verify that the CRI resolves the service image by the digest shown in `image-values.yaml`. When using a private registry, set `images.services` to the verified digest reference in that registry.
+For an offline containerd cluster, import the archive into the Kubernetes namespace on every eligible node. `--base-name` gives the digest the repository name that the chart asks for. Make the chart's pinned stock Envoy image available to those nodes as well. Verify that the CRI resolves the service image by the digest shown in `image-values.yaml`. When using a private registry, copy the archive with a tool that keeps the manifest digest and set `images.services` to the reference in that registry. Pushing the image that Docker loaded can store another manifest, and the cluster check refuses its digest.
 
 ```sh
-sudo ctr -n k8s.io images import --digests tatarusgate-0.1.0-pre.1a.1-linux-amd64.oci.tar
+sudo ctr -n k8s.io images import --digests --base-name ghcr.io/aisecnomad/tatarusgate \
+  tatarusgate-0.1.0-pre.1a.1-linux-amd64.oci.tar
 ```
 
 Follow the chart's operator guide to prepare the nonsecret deployment values, image references, identity Secrets, signed policy envelopes, durable state and first-install bootstrap settings. The floor source in the download supplies the canonical bytes to verify during policy commissioning. It needs a signed envelope for the chosen trust roots before the processor accepts it. The chart supports verification and rollback against retained volumes. [Helm deployment and recovery](../helm/tatarusgate/README.md)

@@ -14,6 +14,22 @@ BUNDLE = f"nexus-tatarusgate-{VERSION}-linux-amd64"
 IMAGE = f"tatarusgate-{VERSION}-linux-amd64.oci"
 
 
+def containers(services, envoy):
+    """Every container of deploy/helm/tatarusgate, by workload, with the image it runs.
+
+    A cluster is qualified against this list. tools/helm/test_chart.py compares it
+    with the rendered chart, so a build whose chart has another container fails.
+    """
+    return {
+        "gateway": {"stage-gateway": services, "gateway": envoy},
+        "processor": {"stage-inputs": services, "processor": services},
+        "connector": {"stage-inputs": services, "stage-backend": services, "connector": services, "backend": services},
+        "tokend": {"stage-inputs": services, "tokend": services},
+        "revocation": {"stage-inputs": services, "revocation": services},
+        **{f"wal-{replica}": {"stage-inputs": services, "wal": services} for replica in range(3)},
+    }
+
+
 def artifact(path):
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"expected a regular release file at {path}")
@@ -57,10 +73,13 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--binary-source", required=True)
     parser.add_argument("--packaging-source", required=True)
+    parser.add_argument("--envoy-image", required=True, help="images.envoy of the packaged chart")
     args = parser.parse_args()
     for revision in (args.binary_source, args.packaging_source):
         if not re.fullmatch("[a-f0-9]{40}", revision):
             parser.error("source revisions must be full Git commit IDs")
+    if not re.fullmatch(r"[^\s@]+@sha256:[a-f0-9]{64}", args.envoy_image):
+        parser.error("name the Envoy image by digest")
     root = args.directory.resolve()
     tar = f"{BUNDLE}.tar.gz"
     names = [tar, "nexus-tatarusgate_0.1.0~pre.1a.1_amd64.deb", f"tatarusgate-{VERSION}.tgz",
@@ -103,6 +122,7 @@ def main():
         "platform": "linux/amd64", "target": build["target"], "debian_depends": build["debian_depends"],
         "binary_source_commit": args.binary_source, "packaging_source_commit": args.packaging_source,
         "oci_image": image, "image_config_digest": config_digest, "programs": build["sha256"],
+        "containers": containers(image, args.envoy_image),
         "base_image": labels.get("org.opencontainers.image.base.name", ""),
         "floor_sha256": build["asset_sha256"]["share/tatarusgate/policy/release-1a.cedar"],
         "files": files,

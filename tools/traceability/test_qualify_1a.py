@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import acceptance
+import deployment_manifest
 import qualify_1a as review
 import release_drills
 
@@ -85,22 +86,78 @@ def node(name, **changes):
                        "nodeInfo": {key: value for key, value in info.items() if value is not None}}}
 
 
-def pod(name, on, *, component="wal", phase="Running"):
+SERVICES = "registry.invalid/tatarusgate@sha256:" + "5" * 64
+ENVOY = "registry.invalid/envoy@sha256:" + "6" * 64
+ROOTS, ACCESS = "7" * 64, "8" * 64
+ADAPTERS = "security-adapters.json"
+IMAGES = {
+    "gateway": {"stage-gateway": SERVICES, "gateway": ENVOY},
+    "processor": {"stage-inputs": SERVICES, "processor": SERVICES},
+    "connector": {"stage-inputs": SERVICES, "stage-backend": SERVICES, "connector": SERVICES, "backend": SERVICES},
+    "tokend": {"stage-inputs": SERVICES, "tokend": SERVICES},
+    "revocation": {"stage-inputs": SERVICES, "revocation": SERVICES},
+    **{f"wal-{index}": {"stage-inputs": SERVICES, "wal": SERVICES} for index in range(3)},
+}
+
+
+def distribution(commit="b" * 40):
+    """What the checks read of the distribution.json that a build writes."""
+    programs = ("tatarus-connector", "tatarus-extproc-server", "tatarus-tokend", "tatarus-wald", "tatarusctl")
+    return {"version": "1", "binary_source_commit": commit, "packaging_source_commit": commit,
+            "files": {"tatarusgate-1.tgz": {"bytes": 1, "sha256": "9" * 64}}, "containers": IMAGES,
+            "programs": {name: hashlib.sha256(name.encode()).hexdigest() for name in programs}}
+
+
+def values(*, armed=False):
+    """What `helm get values --all -o json` prints, as far as the checks read it."""
+    return {"images": {"services": SERVICES, "envoy": ENVOY}, "trustRootsSha256": ROOTS,
+            "walAccess": {"version": 3, "sha256": ACCESS}, "securityAdaptersConfig": ADAPTERS if armed else "",
+            "evaluationAdapters": not armed, "storage": {"size": "1Gi"}, "inputRevision": "1",
+            "identitySecrets": {"processor": "processor-1"}, "configMaps": {"processor": "processor-1"},
+            "bootstrap": {"backend": False, "revocation": False, "notAfter": None}}
+
+
+def pod(workload, on, *, armed=False):
+    """One Pod of the release `gateway` as `kubectl get pods -o json` lists it."""
+    role, _, replica = workload.partition("-")
+    labels = {"app.kubernetes.io/name": "tatarusgate", "app.kubernetes.io/instance": "gateway",
+              "app.kubernetes.io/component": role}
+    if replica:
+        labels["tatarusgate.io/replica"] = replica
+    listed = [{"name": name, "image": image} for name, image in IMAGES.get(workload, {}).items()]
+    for container in listed:
+        if container["name"] in ("processor", "connector"):
+            container["args"] = ["serve", "--trust-roots-sha256", ROOTS]
+        if container["name"] == "processor":
+            container["args"] += ["--wal-access-version", "3", "--wal-access-sha256", ACCESS, *(
+                ["--security-adapters", "/run/tatarus/config/" + ADAPTERS] if armed else ["--evaluation-adapters"])]
+    staged = [container for container in listed if container["name"].startswith("stage-")]
+    served = [container for container in listed if container not in staged]
+    # A node reports the image it runs beside the image that was asked for.
+    running = [[{"name": container["name"], "imageID": container["image"]} for container in group]
+               for group in (staged, served)]
     return {"apiVersion": "v1", "kind": "Pod",
-            "metadata": {"name": name, "namespace": "gateway",
-                         "labels": {"app.kubernetes.io/component": component}},
-            "spec": {"nodeName": on}, "status": {"phase": phase}}
+            "metadata": {"name": f"gateway-{workload}-0", "namespace": "gateway", "labels": labels},
+            "spec": {"nodeName": on, "initContainers": staged, "containers": served},
+            "status": {"phase": "Running", "initContainerStatuses": running[0], "containerStatuses": running[1]}}
 
 
-def inventory(names=("north", "south", "west")):
+def inventory(names=("north", "south", "west"), *, armed=False):
     """Three machines, one log replica on each, and the other workloads beside them."""
     nodes = {"apiVersion": "v1", "kind": "List", "items": [node(name) for name in names]}
     pods = {"apiVersion": "v1", "kind": "List", "items": [
-        *(pod(f"gateway-wal-{index}", name) for index, name in enumerate(names)),
-        pod("gateway-processor-0", names[0], component="processor"),
-        pod("gateway-connector-0", names[0], component="connector"),
+        *(pod(f"wal-{index}", name) for index, name in enumerate(names)),
+        *(pod(name, names[0], armed=armed) for name in ("processor", "connector", "gateway", "tokend", "revocation")),
     ]}
     return nodes, pods
+
+
+def deploy(root, commit="b" * 40, *, armed=False):
+    """Write root/deployment and the root/images it names, and return them loaded."""
+    write(root / "images", distribution(commit))
+    (root / "deployment").write_bytes(deployment_manifest.describe(
+        (root / "images").read_bytes(), values(armed=armed), inventory()[0], "gateway", "gateway"))
+    return deployment_manifest.load(root / "deployment", root / "images")
 
 
 def stage_cluster(root, candidate, nodes=None, pods=None):
@@ -199,9 +256,8 @@ class Review(unittest.TestCase):
         self.enterContext(patch.object(release_drills, "DAYS", 1))
         self.enterContext(patch.object(release_drills, "MINUTES", 2))
         self.enterContext(patch.object(review, "floor_sha256_for_commit", return_value=review.read(review.FLOOR)[1]))
-        (self.root / "manifest").write_bytes(b"manifest")
-        self.identity = {"commit": "b" * 40, "environment": "lab",
-                         "deployment_sha256": hashlib.sha256(b"manifest").hexdigest()}
+        self.deployment = deploy(self.root)
+        self.identity = {"commit": "b" * 40, "environment": "lab", "deployment_sha256": self.deployment.sha256}
         self.gates = [{"id": key, "result": {
             "candidate": self.identity, "outcome": "pass", "level": "deployed",
             "conditions": "observed", "evidence": "https://example.org/" + key,
@@ -209,7 +265,7 @@ class Review(unittest.TestCase):
         stage(self.root, {"candidate": self.identity, "gates": self.gates})
 
     def check(self):
-        return review.collect(self.root, self.identity, self.gates, series=True)
+        return review.collect(self.root, self.identity, self.deployment, self.gates, series=True)
 
     def change(self, key, edit):
         index = read(self.root / key)
@@ -225,11 +281,12 @@ class Review(unittest.TestCase):
         self.assertEqual(len(result["reports_sha256"]), 10)
         self.assertEqual(result["cluster"], {
             "record_sha256": hashlib.sha256((self.root / "cluster").read_bytes()).hexdigest(),
-            "nodes": 3, "log_replica_nodes": 3})
+            "nodes": 3, "log_replica_nodes": 3, "containers": self.deployment.containers})
+        self.assertEqual(result["programs"], distribution()["programs"])
         self.assertEqual(result["measurements"]["RC-10"]["normal"]["p99_difference_ns"], 11)
         self.assertEqual(result["measurements"]["RC-6"]["connected_pairs"], 4)
-        args = ["--deployment", self.root / "manifest", "--environment", "lab",
-                "--commit", self.identity["commit"], "--proofs", self.root]
+        args = ["--deployment", self.root / "deployment", "--image-inventory", self.root / "images",
+                "--environment", "lab", "--commit", self.identity["commit"], "--proofs", self.root]
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(review.main([str(arg) for arg in args] + ["--include-series"]), 0)
@@ -305,6 +362,11 @@ class Review(unittest.TestCase):
                          ["max_p99_difference_ns", "max_paired_delta_p99_ns"])
         with self.assertRaisesRegex(ValueError, "RC-10"):
             self.check()
+
+    def test_the_manifest_and_the_images_must_be_of_the_candidate(self):
+        for change in ({"commit": "a" * 40}, {"deployment_sha256": "0" * 64}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "of another candidate"):
+                review.collect(self.root, self.identity | change, self.deployment)
 
     def test_parent_is_checked_separately_from_destination_policy(self):
         raw = read(self.root / "RC-3.capture")["observations"]

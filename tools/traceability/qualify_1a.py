@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
 import acceptance  # noqa: E402
 import cluster_record  # noqa: E402
+import deployment_manifest  # noqa: E402
 import release_drills  # noqa: E402
 import release_rebuild  # noqa: E402
 import route_latency  # noqa: E402
@@ -289,12 +290,16 @@ def inspect(proofs, claim, candidate, expected=None, series=False):
     return result, pin, observations(claim, data, candidate, proofs, series)
 
 
-def collect(proofs, candidate, claims=None, *, series=False, selected=acceptance.RELEASE_1A):
+def collect(proofs, candidate, deployment, claims=None, *, series=False, selected=acceptance.RELEASE_1A):
+    """Check the captures of one candidate. `deployment` is its loaded deployment manifest."""
     expected = {row["id"]: row["result"] for row in claims} if claims is not None else {}
-    # A claim is shown on the path only on separate machines. Decide that
-    # before reading any observation, for one claim as for all ten.
+    require(candidate["deployment_sha256"] == deployment.sha256 and candidate["commit"] == deployment.commit,
+            "the deployment manifest and its images are of another candidate")
+    # A claim is shown on the path only on separate machines that run the
+    # signed images. Decide that before reading any observation, for one claim
+    # as for all ten.
     try:
-        cluster = cluster_record.inspect(proofs, candidate, document)
+        cluster = cluster_record.inspect(proofs, candidate, deployment, document)
     except (ValueError, RecursionError, OverflowError) as error:
         raise ValueError(f"cluster inventory refused: {error}") from error
     results, pins, computed = {}, {}, {}
@@ -314,8 +319,8 @@ def collect(proofs, candidate, claims=None, *, series=False, selected=acceptance
                 "RC-9 differs from the reviewed operations")
         require({dispatch["annotation"], recovered} <= set(joined["approved"]),
                 "RC-9 lacks approval for a reviewed annotation")
-    return {"candidate": candidate, "cluster": cluster, "results": results, "reports_sha256": pins,
-            "measurements": computed, "release_authorized": False}
+    return {"candidate": candidate, "cluster": cluster, "programs": deployment.programs, "results": results,
+            "reports_sha256": pins, "measurements": computed, "release_authorized": False}
 
 
 def main(argv=None):
@@ -323,14 +328,16 @@ def main(argv=None):
     parser.add_argument("--commit", required=True)
     parser.add_argument("--environment", required=True)
     parser.add_argument("--deployment", type=Path, required=True)
+    parser.add_argument("--image-inventory", type=Path, required=True, help="distribution.json of the signed build")
     parser.add_argument("--proofs", type=Path, required=True)
     parser.add_argument("--claim", choices=acceptance.RELEASE_1A)
     parser.add_argument("--include-series", action="store_true")
     args = parser.parse_args(argv)
     try:
+        deployment = deployment_manifest.load(args.deployment, args.image_inventory)
         candidate = {"commit": args.commit, "environment": args.environment,
-                     "deployment_sha256": read(args.deployment)[1]}
-        report = collect(args.proofs, candidate, series=args.include_series,
+                     "deployment_sha256": deployment.sha256}
+        report = collect(args.proofs, candidate, deployment, series=args.include_series,
                          selected=(args.claim,) if args.claim else acceptance.RELEASE_1A)
     except (ValueError, OSError, RecursionError) as error:
         message = str(error) if isinstance(error, ValueError) else "missing or unreadable input"

@@ -38,6 +38,7 @@ Immutable once accepted. To change a decision, add a new record that supersedes 
 | [0032](0032-outcome-recovery-horizon.md) | An unresolved outcome may be a day late, and a replay is the same digest | Accepted |
 | [0033](0033-the-gateway-answers-discovery.md) | The gateway answers the MCP handshake and the tool list | Proposed |
 | [0034](0034-behaviour-limits-are-a-signed-route-setting.md) | Behaviour thresholds are a signed route setting | Proposed, deviation |
+| [0040](0040-one-build-and-one-deployment-manifest.md) | One build for every artifact, and one manifest for a deployment | Proposed |
 
 ## ADR-M001 — Language follows the plane
 

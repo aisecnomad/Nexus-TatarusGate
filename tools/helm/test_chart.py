@@ -7,6 +7,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,10 +19,15 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "ci"))
+sys.path.insert(0, str(ROOT / "tools" / "traceability"))
+sys.path.insert(0, str(ROOT / "deploy" / "distribution"))
 sys.path.insert(0, str(ROOT / "deploy" / "rehearsal" / "commission"))
+import cluster_record
+import deployment_manifest
 import engineering_distribution as distribution
 import kind_read
 from kind_read import verify_services
+import manifest as build_record
 
 CHART = ROOT / "deploy" / "helm" / "tatarusgate"
 FIXTURE = CHART / "ci" / "render-values.yaml"
@@ -617,6 +623,67 @@ class CompositeChartTests(unittest.TestCase):
             for container in spec["initContainers"] + spec["containers"]:
                 if container["name"] != "gateway":
                     self.assertEqual(container["image"], f"registry.invalid/tatarusgate/services@{digest}")
+
+    def deployed(self, overrides: dict) -> tuple[bytes, list[str], list[dict]]:
+        """Return the deployment manifest of a render, why its Pods are refused, and the render."""
+        documents = render(overrides)
+        values = deep_merge(yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8")),
+                            deep_merge(yaml.safe_load(FIXTURE.read_text(encoding="utf-8")), overrides))
+        inventory = json.dumps({
+            "version": build_record.VERSION, "binary_source_commit": "a" * 40, "packaging_source_commit": "a" * 40,
+            "files": {f"tatarusgate-{build_record.VERSION}.tgz": {"sha256": "c" * 64}},
+            "programs": {name: "d" * 64 for name in build_record.SERVICES},
+            "containers": build_record.containers(values["images"]["services"], values["images"]["envoy"]),
+        }).encode()
+        nodes = {"kind": "List", "items": [{"kind": "Node", "metadata": {"name": "node"}, "spec": {},
+                                            "status": {"nodeInfo": {"kubeletVersion": "v1.35.0"}}}]}
+        pods = []
+        for workload in by_kind(documents, "Deployment") + by_kind(documents, "StatefulSet"):
+            template = workload["spec"]["template"]
+            # Every Pod runs on the one node, which reports the image that the chart names.
+            status = {kind + "Statuses": [{"name": container["name"], "imageID": container["image"]}
+                                          for container in template["spec"][kind + "s"]]
+                      for kind in ("initContainer", "container")}
+            pods.append({"kind": "Pod", "spec": {**template["spec"], "nodeName": "node"},
+                         "status": {**status, "phase": "Running"}, "metadata": {
+                **template["metadata"], "name": workload["metadata"]["name"] + "-0", "namespace": "tatarus-system"}})
+        written = deployment_manifest.describe(inventory, values, nodes, "r1a", "tatarus-system")
+        refusals, _ = cluster_record.check_deployment(
+            nodes, {"kind": "List", "items": pods}, deployment_manifest.check(written, inventory))
+        return written, refusals, documents
+
+    def test_the_build_record_lists_every_container_of_the_chart(self) -> None:
+        manifests = set()
+        for overrides in ({}, {"securityAdaptersConfig": "security-adapters.json", "evaluationAdapters": False},
+                          {"refreshWorkingCertificates": True}):
+            with self.subTest(overrides=overrides):
+                written, refusals, _ = self.deployed(overrides)
+                self.assertEqual(refusals, [])
+                manifests.add(written)
+        self.assertEqual(len(manifests), 3)
+
+    def test_a_renewal_keeps_the_deployment_manifest(self) -> None:
+        roles = build_record.containers("", "").keys()
+        renewal = {
+            "identitySecrets": {role: f"{role}-identity-v2" for role in roles},
+            "configMaps": {role: f"{role}-config-v2" for role in roles - {"gateway"}},
+            "backendCredentialSecret": "backend-credential-v2", "backendSeedConfigMap": "backend-seed-v2",
+            "tokenKeyStoreSecret": "token-keys-v2", "envoyClientSecret": "envoy-client-v2", "inputRevision": "2",
+        }
+        before, _, documents = self.deployed({})
+        for name, value in renewal.items():
+            with self.subTest(name):
+                after, refusals, renewed = self.deployed({name: value})
+                self.assertEqual((after, refusals), (before, []))
+                if name != "backendSeedConfigMap":  # Mounted only while the backend is bootstrapped.
+                    self.assertNotEqual(renewed, documents)
+        # A new chart value that names a Secret or a ConfigMap has to be left out as well.
+        properties = set()
+        json.loads((CHART / "values.schema.json").read_text(encoding="utf-8"),
+                   object_hook=lambda item: properties.update(item.get("properties", ())) or item)
+        names = {name for name in properties if re.search("secret|configmap", name, re.IGNORECASE)}
+        self.assertEqual(names | {"inputRevision"}, deployment_manifest.RENEWED)
+        self.assertEqual(renewal.keys(), deployment_manifest.RENEWED)
 
     def test_bootstrap_not_after_renders_exact_unix_ms_when_enabled(self) -> None:
         docs = render(
