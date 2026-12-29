@@ -128,3 +128,37 @@ By default `evaluationAdapters` is `false` and `securityAdaptersConfig` is empty
 
 - **Armed security adapters:** Place your adapter configuration file (for example `security-adapters.json`) in ConfigMap `NAME-processor-config` — which `stage-inputs` copies to `/run/tatarus/config/` with mode `0400` owned by UID `10011` — and set `securityAdaptersConfig: security-adapters.json` and supply the required local sockets, sealing key and external peer access through a separately reviewed deployment overlay. Selecting the configuration file alone provides none of these resources.
 - **Isolated engineering evaluation:** Set `evaluationAdapters: true` (never combined with `securityAdaptersConfig`) when exercising the governed read pilot without OPA, OpenFGA, receipt spool, or Vault adapters.
+
+## Optional parts that need services of your own
+
+The approval verifier, the task-grant counter and the scheduled reconciliation are off by default. Even with all three, this chart cannot approve or carry out a write: `tatarus-tokend` and the processor have no network address where the verifier could deliver a ticket. A rendered Service or a successful TCP connection shows no human approval.
+
+### Approval verifier
+
+`approvalVerifier.enabled: true` installs the browser front end. Run a separately reviewed mTLS ticket service for it, such as the verifier's `desk` subcommand, and use an image built from this revision.
+
+- Set `approvalVerifier.origin` to the browser's HTTPS relying-party origin and provide its `tls.crt` and `tls.key` in `originSecret`.
+- Keep the workload certificate, key and CA in a separate `identitySecret`. Set `approvalVerifier.spiffeId` to exactly that identity and authorize it at the Desk for the ceremony role only. Take in tickets under another identity.
+- Set `approvalVerifier.deskService` to the Service name of the Desk and `deskSpiffeId` to its expected SPIFFE ID.
+- Under `externalDependencies.approvalDesk`, select the Desk's namespace by `kubernetes.io/metadata.name` and its Pods by `podLabels`. Its Service and its target use the same TCP `port`.
+- Set both `approvalVerifier.ingress` selectors for the browser proxy.
+
+After you rotate one of its Secrets, roll the workload with `inputRevision`. The readiness probe checks the listener only.
+
+### Task-grant counter
+
+`grantCounter.mode` chooses where the processor counts what a task grant has used up: `dir` in a private directory on its own volume, for a single writer, or `postgres` in a database that several processors share. The chart installs no signed annotation task and no annotation authority. The processor accepts only a task grant that fixes every argument to one value, so no call reaches the counter today and neither mode is evidence that a limit was enforced.
+
+For `postgres`, first apply [`grant_counter.sql`](../../../crates/tatarus-exchange-proof/sql/grant_counter.sql). Give the processor its own role with nothing but schema usage and execute on `debit_grant`. No service calls the counter of [`authenticator_counter.sql`](../../../crates/tatarus-exchange-proof/sql/authenticator_counter.sql) yet. If you install it, give it another role. A failed or uncertain transaction refuses the operation. The next request may reconnect, without replaying the transaction.
+
+### Scheduled reconciliation
+
+`reconciler.enabled: true` runs `tatarusctl reconcile-wal --auto-chain` as a CronJob. Before you enable it, mount separate witness, checkpoint and output claims. Create a `private` subdirectory on each, owned by UID 10017 with mode `0700`. For a supervised first run, mount those subpaths at `/var/lib/tatarus/witness`, `/var/lib/tatarus/checkpoints` and `/var/lib/tatarus/output`. Set `witness_dir` to `/var/lib/tatarus/witness` in the reviewed configuration and supply the separate read-only receipt stream, signing key and identity. Run once as UID 10017.
+
+```sh
+tatarusctl reconcile-wal --config /run/tatarus/config/reconciler.json \
+  --initialize --checkpoint-store /var/lib/tatarus/checkpoints \
+  --output /var/lib/tatarus/output/initial
+```
+
+Check the report, the retained checkpoint digest and the witness independently before you allow scheduled runs. If state is missing or inconsistent, stop and investigate. Do not reinitialize an existing deployment. The job has no time limit, and a run that hangs holds back every later one, so raise an alert when the newest report is older than two intervals.
