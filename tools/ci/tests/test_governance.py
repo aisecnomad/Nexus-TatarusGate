@@ -416,6 +416,7 @@ class TheGatesCannotBeWeakenedQuietly(unittest.TestCase):
             ("fetch_gitleaks.sh", "gitleaks.lock", "GITLEAKS_"),
             ("fetch_agentgateway.sh", "agentgateway.lock", "AGENTGATEWAY_"),
             ("fetch_slsa_verifier.sh", "slsa-verifier.lock", "SLSA_VERIFIER_"),
+            ("fetch_cosign.sh", "cosign.lock", "COSIGN_"),
         ):
             with self.subTest(script=script):
                 code = code_lines((ROOT / "tools" / "ci" / script).read_text(encoding="utf-8"))

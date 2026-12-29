@@ -1,0 +1,72 @@
+# Verify a signed Pre-Release 1a build
+
+The [signing workflow](../../.github/workflows/pre-release-1a-signatures.yml)
+builds the engineering distribution from `main`, rehearses it on a three-node
+cluster, and signs one checksum file that names every file it retains. It runs
+once a day and on demand.
+
+The signature proves origin: this repository, `main`, one commit, this workflow.
+**It approves no release.** The build stays unqualified, a signature meets none of
+the ten [release claims](../release-contract.md), and the
+[release verification](verify-release-distribution.md) refuses these files.
+
+## Download
+
+You need Linux amd64, Python 3.11 or later, a signed-in GitHub CLI and about
+1.5 GB of space. Work in your own clone of this repository. Take `RUN` from the
+workflow's page and `COMMIT` from the run.
+
+```sh
+RUN=...      # run ID
+COMMIT=...   # full commit SHA on main
+work=$(mktemp -d)
+gh run download "$RUN" --repo aisecnomad/Nexus-TatarusGate --dir "$work/downloads" \
+  --name "pre-release-1a-$COMMIT" --name "commissioned-engineering-$COMMIT"
+gh run download "$RUN" --repo aisecnomad/Nexus-TatarusGate --dir "$work/signatures" \
+  --name "pre-release-1a-signatures-$COMMIT"
+```
+
+## Verify
+
+```sh
+tools/ci/fetch_cosign.sh "$work/bin"
+python3 -I -B tools/ci/signed_distribution.py verify --commit "$COMMIT" \
+  --downloads "$work/downloads" --signatures "$work/signatures" --cosign "$work/bin/cosign"
+```
+
+It prints `verified <count> files built from <commit> on main`, or
+`signed distribution refused:` with the reason. Do not use a refused build.
+
+| It checks | So it refuses |
+| --- | --- |
+| The signature on `SHA256SUMS`, with this workflow's exact identity on `main` and your commit | A list signed by another workflow, branch, repository or commit, or changed after signing |
+| The [SLSA provenance](https://slsa.dev/spec/v0.2/provenance): builder, repository and its permanent ID, commit, workflow, and every file name with its digest | A build from a re-created repository, or two files under each other's names |
+| Every downloaded file against the signed list | A changed, missing or added file |
+
+To check the signature with standard tools only:
+
+```sh
+"$work/bin/cosign" verify-blob --bundle "$work/signatures/SHA256SUMS.sigstore.json" \
+  --certificate-identity https://github.com/aisecnomad/Nexus-TatarusGate/.github/workflows/pre-release-1a-signatures.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-repository aisecnomad/Nexus-TatarusGate \
+  --certificate-github-workflow-sha "$COMMIT" "$work/signatures/SHA256SUMS"
+(cd "$work/downloads" && sha256sum --check --strict --quiet "$work/signatures/SHA256SUMS")
+```
+
+Keep the identity exact, with no pattern. A copy of the workflow on another
+branch also gets a valid certificate, which differs only in its branch.
+
+**Without a network:** cosign normally fetches Sigstore's current trusted root.
+Add `--trusted-root FILE` to either command, with a `trusted_root.json` that you
+got from a channel you trust and not with the download.
+
+## What a signature does not tell you
+
+- That anyone reviewed the build. One person can merge to `main` and start the workflow.
+- That a deployment works. The rehearsal runs on one machine with short-lived test identities.
+- That the files are current. They expire after 14 days, while the two public
+  [transparency log](https://docs.sigstore.dev/logging/overview/) entries of each run stay.
+
+The records inside the build still say `unsigned-unqualified`, because they are
+written before the signature exists.

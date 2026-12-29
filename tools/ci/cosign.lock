@@ -1,0 +1,7 @@
+# cosign release that signs and verifies. The binary must hash to this value or
+# the job fails before it runs. The hash is the one the release lists in its
+# cosign_checksums.txt; update version and hash together, here and in every
+# place test_fetch_cosign.py compares.
+COSIGN_VERSION=3.1.6
+COSIGN_ASSET=cosign-linux-amd64
+COSIGN_SHA256=318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6

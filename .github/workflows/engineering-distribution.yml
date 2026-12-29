@@ -2,14 +2,13 @@ name: Pre-Release 1a engineering distribution
 
 # These are unsigned engineering artifacts, never a protected release. The
 # qualified distribution and SLSA workflows retain their independent gates.
+# pre-release-1a-signatures.yml runs this build every day and signs its output.
 # Both jobs run inside this workflow so Verified CI gates the per-service build,
 # unified distroless build, dual-image Trivy scan gate, composite Helm chart,
 # and live three-node Calico isolation + commissioned-read rehearsal.
 on:
   workflow_call:
   workflow_dispatch:
-  schedule:
-    - cron: '0 6 * * *'
 
 permissions:
   contents: read
