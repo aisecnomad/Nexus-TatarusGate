@@ -15,7 +15,7 @@
 
 [The Why](#the-why) · [The What](#the-what) · [Current gateway](#what-it-does-today) · [Quick Start](#quick-start) · [Architecture](#architecture-at-a-glance) · [Security Model](docs/security-model.md) · [Policy Guide](docs/policy-guide.md) · [Contributing](CONTRIBUTING.md)
 
-**Pre-Release 1a (in engineering).** Distributed artifacts are unsigned; **0 of 10** [release claims](docs/release-contract.md) are qualified on a deployment. [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md).
+**Pre-Release 1a (in engineering).** Distributed artifacts are unsigned. Production qualification remains **0 of 10** [release claims](docs/release-contract.md) shown on a deployment. Test-environment qualification is a separate count under [ADR 0035](docs/adr/0035-pre-release-1a-test-environment-qualification.md) and is also **0 of 10** until a reviewed run is recorded. [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md).
 
 </div>
 

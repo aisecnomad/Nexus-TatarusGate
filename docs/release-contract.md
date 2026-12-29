@@ -22,15 +22,18 @@ revocation tier and partition mode.
 
 ## How to read a claim
 
-Each claim has one of three states.
+Each claim has one of four states.
 
 | State | Meaning |
 |---|---|
-| Shown on the path | The falsifying test ran against a deployment of the path above and did not falsify the claim. The run, its revision and its conditions are recorded. |
+| Shown on the path | The falsifying test ran against a production deployment of the path above and did not falsify the claim. The run, its revision and its conditions are recorded. |
+| Shown in a test environment | The falsifying test ran under the named [test-environment profile](adr/0035-pre-release-1a-test-environment-qualification.md). This is not a production deployment. |
 | Shown in a library | An in-process test shows the property for a library. The complete deployment path still needs qualification. |
 | Not met | The code does not have the property today. The claim is listed so that the gap is visible. |
 
-**Progress is the number of claims shown on the path. Today that number is 0 of 10.**
+**Production progress is the number of claims shown on the path. Today that number is 0 of 10.**
+**Test-environment progress is the number of claims shown in a test environment. Today that number is 0 of 10.**
+A test-environment result is never counted as shown on the path.
 The [acceptance matrix](traceability/acceptance.json) has no deployment candidate or recorded
 results. [Check the measured observations](how-to/qualify-release-1a.md) before
 [registering a run](traceability/acceptance.md).

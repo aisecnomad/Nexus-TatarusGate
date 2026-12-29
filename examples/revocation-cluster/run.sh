@@ -71,7 +71,7 @@ docker exec -i "$cluster-control-plane" kubectl --kubeconfig=/etc/kubernetes/adm
 docker exec -i "$cluster-control-plane" kubectl --kubeconfig=/etc/kubernetes/admin.conf \
     get nodes -o json > "$scratch/nodes.json"
 if refusal=$(python3 -I -B "$fixture_dir/../../tools/traceability/cluster_record.py" \
-    --nodes "$scratch/nodes.json" 2>&1); then
+    --profile production --nodes "$scratch/nodes.json" 2>&1); then
     echo "The release qualifier accepted a kind cluster as a deployment" >&2
     exit 1
 fi

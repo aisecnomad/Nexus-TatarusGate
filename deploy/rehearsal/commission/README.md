@@ -76,8 +76,27 @@ To rebuild the source-only handoff, run the distribution builder or archive the 
 tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --format=%ct HEAD)" --mode=0644 \
   -cf - crates/tatarus-extproc-server/examples/commission_fixture.rs \
   deploy/rehearsal/commission/README.md deploy/rehearsal/commission/read_smoke.py \
-  deploy/rehearsal/commission/kind_read.py deploy/rehearsal/commission/calico.lock.json | gzip -n > engineering-fixture-source.tar.gz
+  deploy/rehearsal/commission/kind_read.py deploy/rehearsal/commission/qualify_kind.py \
+  deploy/rehearsal/commission/calico.lock.json | gzip -n > engineering-fixture-source.tar.gz
 tar -tzf engineering-fixture-source.tar.gz
 ```
 
 The archive is an overlay for the matching repository checkout. Its shared test helpers, crates and dependency lockfile come from that checkout.
+
+## Optional read diagnostics
+
+The manual [read diagnostics workflow](../../../.github/workflows/test-environment-qualification.yml)
+reuses the engineering build and scans. It deploys the same scanned distribution
+to a fresh cluster and runs [authenticated read diagnostics](qualify_kind.py).
+Choose 0 to 60 additional minutes of read observations. The original client
+Pod keeps the identity issued to it at commissioning.
+
+Only the commissioned receipt and diagnostic report belong in the diagnostics
+artifact. Raw inventories stay in the temporary working directory. The separate
+reproducibility job compares its own two sets of service binaries. It provides
+no evidence of builder independence or equality with the chart's service image.
+
+These checks leave all ten claims open. Read timings do not establish durable
+revocation times, paired route budgets or approved writes. Use the
+[qualification procedure](../../../docs/how-to/qualify-test-environment-1a.md)
+for claim evidence and independent review.

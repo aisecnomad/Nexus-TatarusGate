@@ -53,6 +53,7 @@ use tatarus_token_service::{SignedEntryCatalog, TokenService};
 use tatarus_trust::{NodeChain, Role, TrustRoots, VersionGuard};
 use tatarus_wal::{
     MtlsTransport, NodeSigner, ReplicaSpec, Replication, StatementKind, WalAccess, WalClient,
+    WalProfile,
 };
 use tokio::net::TcpListener;
 
@@ -370,6 +371,9 @@ pub struct Config {
     /// How fast each kind of caller may ask for mints.
     #[serde(default)]
     admission: AdmissionFiles,
+    /// ADR 0035 test-environment profile only. Production refuses this.
+    #[serde(default)]
+    test_environment_evaluation_custody: bool,
 }
 
 /// What `check-config` found: the checks `serve` makes, and what it would run on.
@@ -571,12 +575,19 @@ impl Config {
     fn signed_inputs(
         &self,
         now: tatarus_core::UnixMillis,
+        embedded_pilot: bool,
     ) -> Result<(TrustRoots, SignedEntryCatalog)> {
+        // Refuse an embedded-only profile before opening keys or recording versions.
+        ensure!(
+            !self.test_environment_evaluation_custody || embedded_pilot,
+            "test-environment evaluation custody requires the embedded approval pilot"
+        );
         let roots = TrustRoots::load(
             &read_policy_file(&self.trust_roots, "trust roots")?,
             &self.trust_roots_sha256,
         )
         .context("load the pinned trust roots")?;
+        WalProfile::for_deployment(&roots, self.test_environment_evaluation_custody)?;
         let catalog = SignedEntryCatalog::load_from_bytes(
             &read_policy_file(&self.entry_catalog, "entry catalog")?,
             &roots,
@@ -629,7 +640,7 @@ impl Config {
     /// The same as [`Config::verify`].
     pub fn check(&self) -> Result<Checked> {
         let now = SystemClock.now();
-        let (roots, catalog) = self.signed_inputs(now)?;
+        let (roots, catalog) = self.signed_inputs(now, false)?;
         self.check_versions(&roots, &catalog)?;
         Replica::new(
             &self.revocation.cluster,
@@ -658,7 +669,7 @@ impl Config {
 
     fn verify_for_start(&self, pilot: Option<&Registry>) -> Result<Verified> {
         let now = SystemClock.now();
-        let (roots, catalog) = self.signed_inputs(now)?;
+        let (roots, catalog) = self.signed_inputs(now, pilot.is_some())?;
         // Reject mismatched inputs before advancing the durable version state.
         if let Some(registry) = pilot {
             ensure!(
@@ -765,6 +776,12 @@ impl Config {
     /// The same errors as [`Self::start`].
     pub async fn start_with_session_checks(self, checks: SessionChecks) -> Result<Running> {
         self.start_inner(Startup::Daemon(Some(checks))).await
+    }
+
+    /// Whether the embedded pilot requires the processor's test-only custody opt-in.
+    #[must_use]
+    pub const fn test_environment_evaluation_custody(&self) -> bool {
+        self.test_environment_evaluation_custody
     }
 
     /// Require the embedded Token Service to use the processor's issuer
@@ -875,7 +892,9 @@ impl Config {
             )?;
         tracing::info!(records = restored, "pod bindings restored");
 
-        let node = Arc::new(verified.node);
+        let wal_profile =
+            WalProfile::for_deployment(&verified.roots, self.test_environment_evaluation_custody)?;
+        let node = Arc::new(verified.node.with_profile(wal_profile));
         let client = Client::new(identity.clone());
         let transport = Arc::new(MtlsTransport::new(client.clone()));
         let wal = self.receipt_wal.client(transport.clone())?;
@@ -958,7 +977,13 @@ impl Config {
         });
         let pump = match &self.intent_feed {
             None => None,
-            Some(feed) => Some(feed.pump(&verified.roots, transport, endpoint.clone(), clock)?),
+            Some(feed) => Some(feed.pump(
+                &verified.roots,
+                transport,
+                endpoint.clone(),
+                clock,
+                wal_profile,
+            )?),
         };
         Ok(Running {
             listener,
@@ -1016,6 +1041,7 @@ impl FeedFiles {
         transport: Arc<MtlsTransport>,
         endpoint: Arc<TokenEndpoint>,
         clock: Arc<dyn Clock>,
+        profile: WalProfile,
     ) -> Result<IntentPump> {
         let mut grants = WalAccess::new();
         for grant in &self.grants {
@@ -1024,7 +1050,7 @@ impl FeedFiles {
         Ok(IntentPump::new(
             transport,
             self.replica.replica()?,
-            tatarus_token_service::IntentFeed::new(roots.clone(), grants),
+            tatarus_token_service::IntentFeed::new(roots.clone(), grants).with_profile(profile),
             endpoint,
             clock,
             Duration::from_millis(self.poll_ms.unwrap_or(DEFAULT_FEED_POLL_MS)),

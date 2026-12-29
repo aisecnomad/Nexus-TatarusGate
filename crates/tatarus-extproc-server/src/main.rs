@@ -149,11 +149,20 @@ struct ServeArgs {
     #[arg(long, requires = "annotation_authority")]
     approval_rp_id: Option<String>,
     /// Isolated engineering only. Share process authority with the Token
-    /// Service for one supervised annotation. Both listeners must be loopback.
+    /// Service for one supervised annotation. Both listeners default to
+    /// loopback-only admission unless the test Pod listener is enabled.
     #[arg(long, requires_all = ["annotation_authority", "refresh_working_certificates",
         "envoy_client_certificate_chain", "envoy_client_private_key", "security_adapters"],
         conflicts_with = "evaluation_adapters")]
     engineering_approval_pilot: Option<PathBuf>,
+    /// Test-environment only (ADR 0035). Permit the approval pilot to listen
+    /// on a Pod address while the embedded Token Service stays on loopback.
+    #[arg(long, requires = "engineering_approval_pilot")]
+    test_environment_approval_listen: bool,
+    /// Test-environment only (ADR 0035). Accept evaluation custody for the
+    /// approved write. Production still refuses that custody.
+    #[arg(long, requires = "engineering_approval_pilot")]
+    test_environment_evaluation_custody: bool,
     /// The address to accept Envoy on.
     #[arg(long, default_value = "0.0.0.0:9443")]
     listen: SocketAddr,
@@ -414,11 +423,21 @@ async fn run(args: ServeArgs) -> Result<()> {
         SpiffeId::parse(&args.revocation_authority_id).context("--revocation-authority-id")?;
     let replication = replication(&args.wal_replicas, args.wal_quorum)?;
     let journal_dir = args.state_dir.join("dispatch-outcomes");
+    if args.test_environment_evaluation_custody {
+        eprintln!(
+            "tatarus-extproc-server: test-environment evaluation custody is enabled; \
+             production qualification still refuses this custody"
+        );
+    }
     let pilot_bind = args
         .engineering_approval_pilot
         .map(|directory| {
-            pilot::check_binds(args.listen, &args.token_service_address)
-                .map(|bind| (directory, bind))
+            pilot::check_binds_for(
+                args.listen,
+                &args.token_service_address,
+                args.test_environment_approval_listen,
+            )
+            .map(|bind| (directory, bind))
         })
         .transpose()?;
     let roots = Sha256Digest::from_hex(&args.trust_roots_sha256).context("--trust-roots-sha256")?;
@@ -482,6 +501,10 @@ async fn run(args: ServeArgs) -> Result<()> {
     // The signed state, every check of which runs before anything is served.
     let (inputs, mut loaded) =
         Inputs::open(paths, trust_domain.clone(), clock.now()).context("signed state")?;
+    let wal_profile = tatarus_wal::WalProfile::for_deployment(
+        &loaded.trust.roots,
+        args.test_environment_evaluation_custody,
+    )?;
     let mut pilot = if let Some((directory, bind)) = pilot_bind {
         let snapshot = inputs.reload_trust_staged(clock.now())?.registry;
         ensure!(
@@ -500,6 +523,7 @@ async fn run(args: ServeArgs) -> Result<()> {
                 &config.issuer,
                 roots,
                 registry,
+                wal_profile,
             ))
             .await?,
         )
@@ -544,6 +568,7 @@ async fn run(args: ServeArgs) -> Result<()> {
         clock.now(),
     )
     .context("node audit key")?;
+    let signer = signer.with_profile(wal_profile);
     check_node_identity(&signer, &identity.current()).context("node audit key")?;
     let node = signer.subject().clone();
     // Validate local outcome storage before starting background network tasks.

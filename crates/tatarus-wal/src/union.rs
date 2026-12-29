@@ -22,7 +22,7 @@ use crate::store::MAX_PAGE_RECORDS;
 use crate::wire::{HealthReport, ReadResponse};
 use crate::{
     Finding, MtlsTransport, ReceiptSummary, Replication, TransportError, UnverifiedRecord,
-    VerifiedRecord, WalAccess,
+    VerifiedRecord, WalAccess, WalProfile,
 };
 
 /// A failed scan never returns a partial union. Retry the whole read.
@@ -94,6 +94,7 @@ impl ReplicaUnion {
 
 /// Audit configuration from the trusted deployment, independent of returned pages.
 pub struct UnionReader<'a> {
+    profile: WalProfile,
     replication: Replication,
     roots: &'a TrustRoots,
     grants: &'a WalAccess,
@@ -114,7 +115,15 @@ impl<'a> UnionReader<'a> {
             roots,
             grants,
             max_copies,
+            profile: WalProfile::PRODUCTION,
         }
+    }
+
+    /// Pin this reader to an independent custody profile for the complete scan.
+    #[must_use]
+    pub fn with_profile(mut self, profile: WalProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     /// Read every configured replica over mTLS and verify each copy at `as_of`.
@@ -191,7 +200,7 @@ impl<'a> UnionReader<'a> {
             if prior.is_some_and(|p| p.position > head) {
                 return Err(UnionError::History(replica.identity.clone()));
             }
-            let mut prefix = Prefix::new(&replica.identity);
+            let mut prefix = Prefix::new(&replica.identity, self.profile);
             prefix.check(prior, &replica.identity)?;
             let mut after = 0;
             while after < head {
@@ -215,7 +224,7 @@ impl<'a> UnionReader<'a> {
                     prefix.check(prior, &replica.identity)?;
                     let record = wire.into_stored().map_err(|_| inconsistent())?.record;
                     let chain = record.chain().ok_or_else(inconsistent)?;
-                    match record.verify_historical_with_chain(chain, self.roots, as_of) {
+                    match record.verify_historical_for(chain, self.roots, as_of, self.profile) {
                         Ok(copy) => match verified.entry(copy.digest()) {
                             Entry::Vacant(slot) => {
                                 slot.insert(copy);

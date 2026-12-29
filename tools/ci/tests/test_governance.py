@@ -643,6 +643,10 @@ TRACEABILITY = (
             "        run: python tools/traceability/coverage.py --check",
         ],
         ["      - name: The tools' own tests", "        run: python -m unittest discover -s tools/traceability"],
+        [
+            "      - name: Test commissioned read diagnostics offline",
+            "        run: python -I -B -m unittest discover -s deploy/rehearsal/commission -p 'test_qualify*.py'",
+        ],
     ],
 )
 

@@ -7,6 +7,14 @@ branch policy and two detached maintainer signatures over the same review
 record. The preflight runs without publication credentials and leaves the
 deployment and dashboard unchanged.
 
+Choose `--profile production` for release qualification or
+[`--profile test-environment`](qualify-test-environment-1a.md) for a separate
+test review. Both the `review` and `verify` commands require the profile.
+It must match the [acceptance matrix](../traceability/acceptance.md), all ten
+claim states, the cluster record and the evidence. The signed record and
+verification output both identify the profile. Only a production review
+can proceed to service signing or release distribution.
+
 ## Prepare the inputs
 
 Use a clean Linux clone of the canonical repository for each builder
@@ -14,6 +22,8 @@ and each verifier. Fetch the protected tag and `origin/main` as described
 in the source verification guide. Run at that clone's root. Obtain `TAG`,
 the full 40-character `COMMIT` and the expected `ENVIRONMENT` from the
 protected release request. Keep the exact tag object unchanged.
+Both profiles use the existing tag checks. An untagged engineering build can
+run the observation checker before the owner authorizes a tagged review.
 
 Set `POLICY` to a separate, read-only, independently reviewed checkout
 containing the verification code, release pins, contract and acceptance
@@ -120,8 +130,10 @@ ssh-keygen -Y sign -n binary-rebuild-v1@tatarusgate -f "$BUILDER_SIGNER" "$OUT/b
 Keep the resulting `builder.sig` in `PROOFS`. Provision `TRUST` independently
 with `builder.pub`, `maintainer-1.pub` and `maintainer-2.pub`, each a dedicated
 OpenSSH Ed25519 key. Never read these pins from the artifact bundle. Check
-that the two reviewers are different people and the independent builder
-has separate administrators. Key inequality alone cannot establish either.
+that the two reviewers are different people. For production, confirm that
+the independent builder has separate administrators. A test-environment
+review may use a second clean build under the same administrator, with
+separate directories and cache. All three keys must still be distinct.
 
 ### Check the branch policy
 
@@ -176,6 +188,7 @@ Reviewers must retain their reviewed records and evidence independently.
 set -eu
 review_candidate() {
   python3 -I "$POLICY/tools/traceability/release_candidate.py" "$1" \
+    --profile production \
     --tag "$TAG" --commit "$COMMIT" --binaries "$BINARIES" \
     --environment "$ENVIRONMENT" --deployment "$DEPLOYMENT" \
     --trust "$TRUST" --proofs "$PROOFS"
@@ -183,6 +196,8 @@ review_candidate() {
 review_candidate review > "$OUT/review.json"
 ```
 
+For a test review, replace `--profile production` with `--profile test-environment`
+in the function. Check the recorded profile and all ten states before signing.
 After review, each maintainer signs the exact file independently.
 
 ```sh
@@ -192,7 +207,7 @@ ssh-keygen -Y sign -n candidate-review-v3@tatarusgate -f "$REVIEWER_SIGNER" "$OU
 Store the signatures as `maintainer-1.sig` and `maintainer-2.sig` under
 `PROOFS` according to the protected key assignments. The verification service
 runs the same shell function with its own inputs and `review_candidate verify`.
-Require success and a matching `record_sha256` for each retained review.
+Require success and matching `profile` and `record_sha256` for each retained review.
 The result identifies the exact hashes to use downstream. Never reread a
 mutable staging path for publication.
 

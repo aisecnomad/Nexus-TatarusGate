@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""Run authenticated read diagnostics on the commissioned three-node kind cluster.
+
+All ten qualification claims remain open. The only public outputs are the
+commissioned receipt and the diagnostic report.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+sys.path.insert(0, str(HERE))
+import kind_read as commission  # noqa: E402
+
+PROFILE = "test-environment"
+ENVIRONMENT = "kind-test-environment"
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def read_bounded(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"{path.name} is not a regular file")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{path.name} exceeds {limit} bytes")
+    return data
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def cluster_kube(kubeconfig, context):
+    return [
+        "kubectl",
+        "--kubeconfig",
+        str(kubeconfig),
+        "--context",
+        context,
+        "--request-timeout",
+        "30s",
+    ]
+
+
+def namespaced(kube):
+    return [*kube, "--namespace", commission.NAMESPACE]
+
+
+def save_inventory(kube, proofs, candidate):
+    nodes = commission.output(*kube, "get", "nodes", "-o", "json")
+    pods = commission.output(*namespaced(kube), "get", "pods", "-o", "json")
+    (proofs / "cluster.nodes").write_bytes(nodes)
+    (proofs / "cluster.pods").write_bytes(pods)
+    record = {
+        "schema": "tatarus.cluster-record.v1",
+        "candidate": candidate,
+        "scope": "measured",
+        "profile": PROFILE,
+        "nodes_sha256": sha256_bytes(nodes),
+        "pods_sha256": sha256_bytes(pods),
+    }
+    write_json(proofs / "cluster", record)
+    checked = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(REPO / "tools/traceability/cluster_record.py"),
+            "--profile",
+            PROFILE,
+            "--nodes",
+            str(proofs / "cluster.nodes"),
+            "--pods",
+            str(proofs / "cluster.pods"),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+        check=False,
+    )
+    return {"accepted": checked.returncode == 0}
+
+
+def smoke(kube, fixture, logical_uids, body_sha256):
+    """Use the commissioned MCP client and retain only its typed observation."""
+    issued = json.loads(read_bounded(fixture / "pod-uids.json", 1 << 20))
+    uid = logical_uids[commission.CHECKER]
+    if issued[commission.CHECKER] != uid:
+        raise RuntimeError("smoke client changed since identity issuance")
+    script = (HERE / "read_smoke.py").read_bytes()
+    command = [
+        *namespaced(kube), "exec", "-i", commission.CHECKER, "--",
+        "python3", "-I", "-B", "-",
+        "--secrets", "/identities",
+        "--token-host", commission.RELEASE + "-tokend",
+        "--gateway-host", commission.RELEASE + "-gateway",
+        "--pod-uid", uid,
+        "--record", "sample-1",
+        "--record-body-sha256", body_sha256,
+    ]
+    started = time.monotonic_ns()
+    result = subprocess.run(
+        command, input=script, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=45, check=False
+    )
+    elapsed = time.monotonic_ns() - started
+    try:
+        observation = commission.read_observation(json.loads(result.stdout))
+    except (ValueError, RecursionError):
+        observation = commission.read_observation({})
+    return {
+        "ok": (
+            result.returncode == 0
+            and observation["root_status"] == 200
+            and observation["gateway_status"] == 200
+            and observation["record_id_matched"] is True
+            and observation["record_content_matched"] is True
+        ),
+        "elapsed_ns": elapsed,
+        "observation": observation,
+    }
+
+
+def start_probe(kube, name, component, image):
+    """Test TCP reachability without mounting the caller's identities."""
+    command = namespaced(kube)
+    spec = commission.component_probe_pod(name, component, image)
+    commission.checked(
+        *command, "create", "-f", "-", input=json.dumps(spec).encode(), stdout=subprocess.DEVNULL
+    )
+    commission.checked(
+        *command, "--request-timeout=65s", "wait", "--for=jsonpath={.status.phase}=Running",
+        f"pod/{name}", "--timeout=60s", stdout=subprocess.DEVNULL, timeout=70,
+    )
+
+
+def delete_probe(kube, name):
+    commission.checked(
+        *namespaced(kube), "--request-timeout=80s", "delete", "pod", name,
+        "--ignore-not-found", "--wait=true", stdout=subprocess.DEVNULL, timeout=90,
+    )
+
+
+OPEN_CLAIMS = {
+    "RC-1": "No approved annotation, credential replay or backend arrival evidence.",
+    "RC-2": "No floor-denial or evaluation-error exercise.",
+    "RC-3": "No complete delegation or binding observations at each hop.",
+    "RC-4": "No task grant or approval ceremony on the read fixture.",
+    "RC-5": "No operation and request binding across all dispatch stages.",
+    "RC-6": "Read samples do not measure durable revocation or disconnected gateways.",
+    "RC-7": "No recovery exercise for an unrecorded write outcome.",
+    "RC-8": "No weaker publication probes against the installed floor.",
+    "RC-9": "No reconciliation of deployed WAL records and receipts.",
+    "RC-10": "No paired baseline, fixed budgets or dependency-failure arms.",
+}
+
+
+def read_succeeded(observation):
+    return (
+        observation["root_status"] == 200
+        and observation["gateway_status"] == 200
+        and observation["record_id_matched"] is True
+        and observation["record_content_matched"] is True
+    )
+
+
+def read_receipt(receipt, revision, manifest_sha, chart_sha):
+    """Export only bounded fields. Pod identities and private inputs stay local."""
+    read = commission.read_observation(receipt["read"])
+    isolation = {
+        key: receipt["network_isolation"].get(key) is True
+        for key in (
+            "caller_to_gateway_8443_allowed",
+            "caller_to_connector_8443_denied",
+            "gateway_to_connector_8443_allowed",
+            "connector_to_every_other_service_denied",
+        )
+    }
+    return {
+        "scope": "diagnostic",
+        "profile": PROFILE,
+        "source_commit": revision,
+        "distribution_sha256": manifest_sha,
+        "chart_sha256": chart_sha,
+        "success": receipt.get("success") is True and read_succeeded(read) and all(isolation.values()),
+        "read": read,
+        "network_isolation": isolation,
+        "release_authorized": False,
+    }
+
+
+def check_connectivity(kube, pods, image):
+    """Confirm a live connector with the gateway labels before and after the denied path."""
+    probe = commission.GATEWAY_PROBE
+    target = pods[commission.stateful_pod_name("connector")]["status"]["podIP"]
+    try:
+        start_probe(kube, probe, "gateway", image)
+        states = [
+            commission.tcp_probe(namespaced(kube), caller, target, 8443)
+            for caller in (probe, commission.CHECKER, probe)
+        ]
+        if states != ["open", "timeout", "open"]:
+            raise RuntimeError("connector isolation diagnostic failed")
+    finally:
+        delete_probe(kube, probe)
+
+
+def read_samples(kube, fixture, uids, minutes):
+    """Time one immediate smoke read and one after each requested minute."""
+    if not 0 <= minutes <= 60:
+        raise ValueError("sample minutes must be between 0 and 60")
+    seed = json.loads(read_bounded(fixture / "records.json", 1 << 20))
+    body_sha = sha256_bytes(seed[0]["body"].encode())
+    samples = []
+    start = time.monotonic_ns()
+    minute_ns = 60_000_000_000
+    for index in range(minutes + 1):
+        due = start + index * minute_ns
+        remaining = due - time.monotonic_ns()
+        if remaining > 0:
+            time.sleep(remaining / 1_000_000_000)
+        observed = time.monotonic_ns()
+        if observed >= due + minute_ns:
+            raise RuntimeError("missed a scheduled diagnostic read")
+        sample = smoke(kube, fixture, uids, body_sha)
+        read = commission.read_observation(sample["observation"])
+        if sample["ok"] is not True or not read_succeeded(read):
+            raise RuntimeError("commissioned read diagnostic failed")
+        # This includes kubectl exec, session setup and the read. It does not
+        # measure gateway overhead or record any revocation commit.
+        samples.append({"offset_ns": observed - start, "kubectl_exec_ns": sample["elapsed_ns"],
+                        "read": read})
+    return samples
+
+
+def exercise(kube, fixture, images, receipt, private, settings_path, minutes):
+    ns = namespaced(kube)
+    uids = json.loads(read_bounded(fixture / "pod-uids.json", 1 << 20))
+    observed, gateway = commission.observed_identities(ns)
+    if observed != uids:
+        raise RuntimeError("commissioned Pod identities changed")
+    pods = commission.snapshot(ns)
+    commission.verified_pods(pods, uids, gateway, images)
+    commission.service_ports(ns, pods, gateway)
+
+    # Bind the temporary inventory check to this installation. The distribution
+    # alone identifies neither the selected chart settings nor the running Pods.
+    deployment = {
+        "distribution_sha256": receipt["distribution_sha256"],
+        "chart_sha256": receipt["chart_sha256"],
+        "values_sha256": commission.digest(settings_path),
+        "pod_uids_sha256": commission.digest(fixture / "pod-uids.json"),
+    }
+    candidate = {
+        "commit": receipt["source_commit"],
+        "deployment_sha256": sha256_bytes(json.dumps(deployment, sort_keys=True).encode()),
+        "environment": ENVIRONMENT,
+    }
+    if save_inventory(kube, private, candidate)["accepted"] is not True:
+        raise RuntimeError("cluster inventory diagnostic failed")
+    check_connectivity(kube, pods, images["client"])
+    samples = read_samples(kube, fixture, uids, minutes)
+    final = commission.snapshot(ns)
+    commission.verified_pods(final, uids, gateway, images)
+    commission.service_ports(ns, final, gateway)
+    return {
+        "schema": "tatarus.test-environment-diagnostic.v1",
+        "scope": "diagnostic",
+        "profile": PROFILE,
+        "candidate": candidate,
+        "cluster_inventory_checked": True,
+        "connector_isolation_checked": True,
+        "read_samples": samples,
+        "claims": {name: {"status": "open", "reason": reason} for name, reason in OPEN_CLAIMS.items()},
+        "accepted_claims": 0,
+        "release_authorized": False,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run read-only kind diagnostics. No qualification is recorded.")
+    parser.add_argument("distribution", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--sample-minutes", type=int, default=0,
+                        help="additional minutes of smoke reads, from 0 to 60")
+    args = parser.parse_args()
+    if not 0 <= args.sample_minutes <= 60:
+        parser.error("--sample-minutes must be between 0 and 60")
+    os.umask(0o077)
+    os.environ["KIND_EXPERIMENTAL_PROVIDER"] = "docker"
+    revision = commission.output("git", "-C", str(REPO), "rev-parse", "--verify", "HEAD").decode().strip()
+    if commission.output("git", "-C", str(REPO), "status", "--porcelain"):
+        raise ValueError("run the diagnostic from a clean source revision")
+    args.output.mkdir(mode=0o700)
+    with tempfile.TemporaryDirectory(prefix="tatarus-kind-diagnostic-") as temporary:
+        private = Path(temporary)
+        chart, archive, service, manifest_sha = commission.packaged(
+            args.distribution.resolve(), revision, stage=private
+        )
+        images = {
+            "services": service,
+            "envoy": commission.public_image(commission.ENVOY),
+            "client": commission.public_image(commission.CLIENT),
+        }
+        fixture = private / "fixture"
+        fixture.mkdir(mode=0o700)
+        commission.fixtures("generate", fixture, service, images["client"])
+        roots = (fixture / "trust-root-sha256.txt").read_text(encoding="utf-8").strip()
+        wal_access = (fixture / "wal-access-sha256.txt").read_text(encoding="utf-8").strip()
+        settings = commission.values(service, images["envoy"], roots, wal_access)
+        values_path = private / "values.json"
+        values_path.write_text(json.dumps(settings), encoding="utf-8")
+        with commission.new_cluster(private) as (name, kubeconfig, calico_lock):
+            commission.import_images(name, archive, images)
+            context = "kind-" + name
+            kube = cluster_kube(kubeconfig, context)
+            ns = namespaced(kube)
+            commission.checked(*ns, "create", "namespace", commission.NAMESPACE)
+            # Commission this exact Pod once. Replacing it would invalidate
+            # the UID embedded in its short-lived credentials.
+            checker = commission.checker(images["client"])
+            checker["spec"]["containers"][0]["command"] = [
+                "python3", "-I", "-B", "-c", "import time; time.sleep(10800)"
+            ]
+            commission.checked(*ns, "create", "-f", "-", input=json.dumps(checker).encode())
+            commission.checked(
+                os.environ.get("HELM", "helm"), "install", commission.RELEASE, chart,
+                "--kubeconfig", kubeconfig, "--kube-context", context,
+                "--namespace", commission.NAMESPACE, "-f", values_path,
+                "--wait=hookOnly", "--timeout=2m",
+            )
+            result = commission.commission(ns, fixture, images, calico_lock)
+            receipt = read_receipt(result, revision, manifest_sha, commission.digest(chart))
+            write_json(args.output / "commissioned-read.json", receipt)
+            if not receipt["success"]:
+                raise SystemExit("the commissioned read diagnostic failed")
+            report = exercise(kube, fixture, images, receipt, private, values_path, args.sample_minutes)
+    # A failed diagnostic or cleanup never leaves a successful run report.
+    write_json(args.output / "run-report.json", report)
+    print("Read and isolation diagnostics passed. All ten claims remain open.")
+
+
+if __name__ == "__main__":
+    main()
