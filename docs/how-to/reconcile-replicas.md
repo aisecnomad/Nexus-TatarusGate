@@ -11,8 +11,9 @@ only copy outside that quorum.
 using the current clock. It does not retry backend operations or produce
 the execution receipts it consumes. Run it as a dedicated audit account,
 with reader access to every replica and a separately protected checkpoint
-witness directory. The chart does not schedule this command or give the
-gateway access to that witness.
+witness directory. The chart schedules this command only when
+`reconciler.enabled` is set, and the first run stays a supervised one with
+`--initialize`. The chart never gives the gateway access to that witness.
 
 The strict JSON configuration has the following fields. Unknown fields,
 duplicate JSON keys, missing inputs and changed signed membership fail.
@@ -20,7 +21,7 @@ duplicate JSON keys, missing inputs and changed signed membership fail.
 | Field | Required value |
 | --- | --- |
 | `identity` | `certificate_chain`, `private_key`, `trust_bundle` file paths and the enrolled reader's `spiffe_id`. |
-| `trust_roots`, `trust_roots_sha256` | Trusted root document path and its independently obtained `sha256:<64 lowercase hex>` digest. |
+| `trust_roots`, `trust_roots_sha256` | Trusted root document path and its independently obtained SHA-256 digest, written as 64 lowercase hex characters with no prefix. |
 | `access`, `deployment` | Signed WAL access document and the exact deployment it authorizes. |
 | `replicas` | Array of `host`, `port` and `identity` objects containing every replica in the signed membership, exactly once. A quorum subset is insufficient. |
 | `checkpoint_key` | Dedicated ES256 PKCS#8 LedgerCheckpoint private key, with owner-only access and one filesystem link. It must match an active pinned root. |
@@ -42,9 +43,11 @@ The receipt stream contains ordered events of the form
 `{"kind":"receipt","value":SignedReceipt}`. `NodeChain` and
 `SignedReceipt` denote their complete serialized objects, not strings.
 Register a valid node chain before its signed receipts. The reader checks
-signatures and certificate validity at the current time. Obtain this
-stream from the actual receipt producer and retain its collection record;
-a receipt fixture cannot close a deployment finding.
+a chain at the time it was issued and a receipt at the time it states. It
+refuses either one when it is dated more than 60 seconds ahead of the
+current clock. Obtain this stream from the actual receipt producer and
+retain its collection record; a receipt fixture cannot close a deployment
+finding.
 
 For the first scan only, establish the baseline under independent
 supervision. Set `CONFIG` to that protected configuration and `OUT` to a
@@ -59,7 +62,7 @@ retrieve the latest checkpoint payload pin from the independently
 retained witness and the corresponding signed checkpoint from the
 previous scan's artifacts. Never derive the expected pin from the
 checkpoint being checked. Pass the expected pin as 64 lowercase hex
-characters, without the `sha256:` prefix used inside the configuration.
+characters with no prefix, the form the configuration uses as well.
 
 ```sh
 tatarusctl reconcile-wal --config "$CONFIG" --output "$OUT" \
@@ -88,7 +91,7 @@ finding even when `checkpoint.json` exists.
 Schedule scans with an operator-owned supervisor, serialize access to
 the witness, alert on every nonzero exit and retain each generation in an
 independent evidence store. Choose a cadence and capacity from the actual
-log volume. Before certificate expiry or grant withdrawal, arrange the
+log volume. Before you withdraw a writer's grant or retire a root, arrange the
 reviewed archive and migration described below. There is no historical
 clock override, automatic re-baseline or automatic repair of missing
 records.
@@ -255,7 +258,7 @@ source and tests are in
 ## Embed the auditor
 
 Build `tatarus_wal::UnionReader::new(replication, &roots, &grants, max_copies)`.
-Use an authenticated `MtlsTransport`, a trusted certificate verification time and
+Use an authenticated `MtlsTransport`, the current time of a trusted clock and
 one absolute Tokio deadline. Size `max_copies` for the sum of log lengths, including
 duplicates. Bound memory using the auditor's available memory and the maximum record
 size: the reader refuses a copy larger than 64 KiB, the most a replica stores.
@@ -286,10 +289,12 @@ an approved annotation do not verify.
    appends enter the next scan.
 
 Re-signing the checkpoint preserves the prefix commitment. The next scan
-also verifies every writer certificate and grant at the new verification
-time. An expired certificate or retired grant can make an old record
-unverifiable even if its bytes are unchanged. Plan an independently
-verified archive and migration before the earliest expiry or withdrawal.
+also verifies every writer certificate, at the time its record states,
+and every grant against the current access document. The expiry of a
+certificate does not change the result. A retired grant, or a root that a
+new root document leaves out, makes an old record unverifiable even if
+its bytes are unchanged. Plan an independently verified archive and
+migration before the earliest withdrawal.
 Retain the last accepted checkpoint and investigate any regression. Never
 backdate a scan or replace an established baseline to clear an alert.
 

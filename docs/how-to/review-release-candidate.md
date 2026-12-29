@@ -122,7 +122,7 @@ using the dedicated builder identity. Refuse empty or failed output.
 
 ```sh
 set -eu
-python3 -I "$POLICY/tools/traceability/release_candidate.py" inventory \
+python3 -I -B "$POLICY/tools/traceability/release_candidate.py" inventory \
   --tag "$TAG" --commit "$COMMIT" --binaries "$BINARIES" > "$OUT/builder"
 ssh-keygen -Y sign -n binary-rebuild-v1@tatarusgate -f "$BUILDER_SIGNER" "$OUT/builder"
 ```
@@ -148,7 +148,7 @@ set -eu
 umask 077
 gh api --hostname github.com repos/aisecnomad/Nexus-TatarusGate/rulesets/28669761 \
   > "$OUT/main-ruleset.json"
-python3 -I "$POLICY/tools/ci/check_main_ruleset.py" "$OUT/main-ruleset.json"
+python3 -I -B "$POLICY/tools/ci/check_main_ruleset.py" "$OUT/main-ruleset.json"
 sha256sum "$OUT/main-ruleset.json"
 ```
 
@@ -187,7 +187,7 @@ Reviewers must retain their reviewed records and evidence independently.
 ```sh
 set -eu
 review_candidate() {
-  python3 -I "$POLICY/tools/traceability/release_candidate.py" "$1" \
+  python3 -I -B "$POLICY/tools/traceability/release_candidate.py" "$1" \
     --profile production \
     --tag "$TAG" --commit "$COMMIT" --binaries "$BINARIES" \
     --environment "$ENVIRONMENT" --deployment "$DEPLOYMENT" \

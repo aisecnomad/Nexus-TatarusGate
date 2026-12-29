@@ -52,7 +52,14 @@ Before starting the pilot, prepare the following.
 on a mint makes its receipt subject to the high-impact signing rule,
 even for an additive annotation. Evaluation custody produces
 `evaluation_key_custody`. Stop there unless the required signing keys
-and certified writer identities have been independently provisioned.
+and certified writer identities have been independently provisioned, or
+the run is under the [test-environment profile](how-to/qualify-test-environment-1a.md)
+with its custody setting on the processor, in `tokend.json`, on every WAL
+replica and in the configuration of every reader. A replica without the
+setting refuses these records. When that leaves no write quorum, the call
+fails with `record_unavailable` after the approver has confirmed it. When a
+quorum remains, the call succeeds and that replica lacks the records without
+a warning. A reader without the setting lists them as unverified.
 The [mint-log tests](../crates/tatarus-tokend/tests/mint_log.rs) exercise
 this refusal.
 

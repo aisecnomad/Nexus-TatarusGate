@@ -130,6 +130,14 @@ until the first stable release.
   and the gateway's writes then found no quorum.
 - A pipe in place of a workload's certificate, key or trust bundle file is
   refused at once. Before, the process waited for a writer without a deadline.
+- The Release 1a guides. The observation checker runs at the root of a clone
+  that holds the candidate commit, which the qualification guide now says.
+  The qualification, candidate review, rebuild and distribution commands run
+  Python with `-B` and no longer write bytecode into a checkout. The policy
+  advisor, relationship store and Vault guides describe `--security-adapters`.
+  The audit-reader guide gives the configuration's digest form that the
+  command accepts, and the WAL replica guide names the chart's
+  `walAccess` values.
 
 ## [Engineering checkpoint] - 2026-12-19
 

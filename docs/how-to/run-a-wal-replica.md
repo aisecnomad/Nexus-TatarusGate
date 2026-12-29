@@ -278,8 +278,8 @@ disk. A writer without this pin can accept mixed acknowledgements
    to their original expiry.
 4. Start all gateways with the new `--wal-access-version` and
    `--wal-access-sha256` (64 lowercase hex digits, without the `sha256:`
-   prefix). The engineering charts use `wal.accessVersion` and
-   `wal.accessSha256`. Check the rendered arguments and ensure no gateway
+   prefix). The chart takes them as `walAccess.version` and
+   `walAccess.sha256`. Check the rendered arguments and ensure no gateway
    with the prior pin is serving. Update other writers and readers from the
    same reviewed grants. Verify quorum with a fresh operation before opening
    ingress.

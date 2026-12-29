@@ -10,10 +10,13 @@ advisor can deny the call or hold it for approval. It can never permit one
 for it, how to hand the adapter to an Engine, and what each failure does to a
 call.
 
-It is evaluation grade, and **no shipped binary consults an advisor yet**: the
-`ext_proc` server builds its Engine with no advisor
-([OA1](../kernel/known-limits.md#tatarus-advisor-opa)). What follows is for an
-Engine you build yourself from the crates. Read `OA1` to `OA13` first.
+It is evaluation grade. `tatarus-extproc-server` starts this adapter from the
+`opa` section of the file that `--security-adapters` names, and its Engine
+then consults the advisor. Started with `--evaluation-adapters` instead, it
+consults none. CI runs the adapter against a live OPA, but no test runs the
+server with one ([OA1](../kernel/known-limits.md#tatarus-advisor-opa)). The
+Rust under [Hand it to an Engine](#hand-it-to-an-engine) is for an Engine you
+build yourself from the crates. Read `OA1` to `OA13` first.
 
 ## The contract
 

@@ -296,7 +296,7 @@ Run this after the private review on the same retained bytes.
 ```sh
 set -eu
 umask 077
-python3 -I "$POLICY/tools/traceability/release_distribution.py" review \
+python3 -I -B "$POLICY/tools/traceability/release_distribution.py" review \
   --tag "$TAG" --commit "$COMMIT" --binaries "$BINARIES" \
   --attachments "$ATTACHMENTS" --trust "$TRUST" --proofs "$PROOFS" \
   --deployment "$DEPLOYMENT" --environment "$ENVIRONMENT" > "$OUT/distribution.json"
@@ -328,7 +328,7 @@ and two distinct endorsements. It does not read a distributor's manifest.
 
 ```sh
 set -eu
-python3 -I "$POLICY/tools/traceability/release_distribution.py" verify \
+python3 -I -B "$POLICY/tools/traceability/release_distribution.py" verify \
   --tag "$TAG" --commit "$COMMIT" --binaries "$BINARIES" \
   --attachments "$ATTACHMENTS" --trust "$TRUST" --proofs "$PUBLIC_PROOFS" \
   --review-sha256 "$REVIEW_SHA256" > "$OUT/result.json"

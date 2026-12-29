@@ -61,7 +61,7 @@ kind or loopback runs are rehearsals unless the checker is invoked with
    ```sh
    kubectl get nodes -o json > "$PROOFS/cluster.nodes"
    kubectl get pods --namespace "$NAMESPACE" -o json > "$PROOFS/cluster.pods"
-   python3 -I tools/traceability/cluster_record.py \
+   python3 -I -B tools/traceability/cluster_record.py \
      --profile test-environment \
      --nodes "$PROOFS/cluster.nodes" --pods "$PROOFS/cluster.pods"
    ```
@@ -130,7 +130,7 @@ kind or loopback runs are rehearsals unless the checker is invoked with
 6. Run the checker. Discard incomplete output.
 
    ```sh
-   python3 -I tools/traceability/qualify_1a.py \
+   python3 -I -B tools/traceability/qualify_1a.py \
      --profile test-environment \
      --deployment "$DEPLOYMENT" --commit "$COMMIT" \
      --environment "$ENVIRONMENT" --proofs "$PROOFS" \

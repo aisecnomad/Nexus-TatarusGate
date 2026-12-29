@@ -10,11 +10,16 @@ HashiCorp Vault or OpenBao server (`RMP-058`). This page shows what the
 adapter sends, what Vault must have for it, how to configure and start the
 adapter, and what each failure does to a call.
 
-It is evaluation grade, and **no shipped binary fetches a credential yet**:
-nothing outside `tatarus-vault` calls the broker
-([VH1](../kernel/known-limits.md#tatarus-vault-hashicorp)). What follows is
-for a service you build yourself from the crates. Read `VH1` to `VH16`
-first.
+It is evaluation grade. `tatarus-extproc-server` starts this adapter and the
+broker from the `vault` section of the file that `--security-adapters` names,
+for read calls to the backends that section lists. It refuses a write call to
+one of those backends. The backend bindings come from that private file and
+not from signed configuration, and there is no live Vault or OpenBao
+deployment rig ([VH1](../kernel/known-limits.md#tatarus-vault-hashicorp)).
+Started with `--evaluation-adapters` instead, it starts no broker
+([OA1](../kernel/known-limits.md#tatarus-advisor-opa)). The Rust under
+[Configure and start the adapter](#configure-and-start-the-adapter) is for a
+service you build yourself from the crates. Read `VH1` to `VH17` first.
 
 ## What the adapter sends
 

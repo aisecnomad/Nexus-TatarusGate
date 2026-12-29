@@ -10,11 +10,16 @@ HTTP API of an OpenFGA server (`RMP-057`). This page shows what your
 authorization model must define, how to start OpenFGA for the adapter, how to
 hand the adapter to Gate 5, and what each failure does to a call.
 
-It is evaluation grade, and **no shipped binary asks a relationship store
-yet**: nothing outside `tatarus-relationship` runs Gate 5
-([RS1](../kernel/known-limits.md#tatarus-relationship-openfga)). What follows
-is for a service you build yourself from the crates. Read `RS1` to `RS11`
-first.
+It is evaluation grade. `tatarus-extproc-server` starts this adapter and the
+Gate 5 relationship gate from the `relationship` section of the file that
+`--security-adapters` names. It asks the store about calls on the routes that
+section lists. The route rules come from that private file and not from
+signed configuration, and no live OpenFGA sidecar runs on the deployed rig
+([RS1](../kernel/known-limits.md#tatarus-relationship-openfga)). Started with
+`--evaluation-adapters` instead, it asks no store
+([OA1](../kernel/known-limits.md#tatarus-advisor-opa)). The Rust under
+[Hand the adapter to Gate 5](#hand-the-adapter-to-gate-5) is for a service
+you build yourself from the crates. Read `RS1` to `RS11` first.
 
 ## The contract
 

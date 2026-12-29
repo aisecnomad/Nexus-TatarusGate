@@ -37,13 +37,18 @@ Use a separate, reviewed checkout for `POLICY`. Use the pinned traceability
 dependencies and Python 3.12. Set `COMMIT` to the full candidate revision and
 `DEPLOYMENT` to the immutable manifest actually installed. Set `ENVIRONMENT`
 from the release request. Authenticate the evidence before staging it under
-`PROOFS`. Run from a private directory.
+`PROOFS`. Run at the root of your own clone of the canonical repository, one
+that contains `COMMIT`. The checker reads the Cedar floor of that commit
+through Git in the working directory, and refuses RC-2 and RC-8 when Git
+cannot find it there. It cannot authenticate a clone that someone else
+supplied. Use a fresh private directory outside the clone for `OUT`. Do not
+run from `OUT`, and write nothing into the clone.
 
 ```sh
 set -eu
 umask 077
 check_observations() {
-  python3 -I "$POLICY/tools/traceability/qualify_1a.py" \
+  python3 -I -B "$POLICY/tools/traceability/qualify_1a.py" \
     --profile production \
     --deployment "$DEPLOYMENT" --commit "$COMMIT" --environment "$ENVIRONMENT" \
     --proofs "$PROOFS" "$@"
@@ -105,7 +110,7 @@ observed release is installed, and check it before collecting anything else.
 ```sh
 kubectl get nodes -o json > "$PROOFS/cluster.nodes"
 kubectl get pods --namespace "$NAMESPACE" -o json > "$PROOFS/cluster.pods"
-python3 -I "$POLICY/tools/traceability/cluster_record.py" \
+python3 -I -B "$POLICY/tools/traceability/cluster_record.py" \
   --profile production \
   --nodes "$PROOFS/cluster.nodes" --pods "$PROOFS/cluster.pods"
 ```
