@@ -132,7 +132,7 @@ def inventory(metadata: dict, messages: Path, executable: Path, lock: dict, comm
         (component(packages[p], kinds, locked, workspace) for p, kinds in units.items() if p != primary),
         key=lambda p: (p["name"], p["version"], p.get("purl", "")),
     )
-    return {
+    bom = {
         "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
         "metadata": {"component": subject, "properties": [
             {"name": "tatarus:commit", "value": commit},
@@ -145,6 +145,10 @@ def inventory(metadata: dict, messages: Path, executable: Path, lock: dict, comm
         }],
         "compositions": [{"aggregate": "incomplete"}],
     }
+    cyclonedx_validate.validate_bom(
+        bom, mode="service", expected_name=executable.name, expected_sha256=subject["hashes"][0]["content"],
+    )
+    return bom
 
 
 def prepare(args: argparse.Namespace) -> bytes:
@@ -170,9 +174,6 @@ def prepare(args: argparse.Namespace) -> bytes:
         staged.write_bytes(output)
         expected_sha = bom["metadata"]["component"]["hashes"][0]["content"]
         distribution.check_sbom(staged, args.service, expected_sha)
-        cyclonedx_validate.validate_bom(
-            bom, mode="service", expected_name=args.service, expected_sha256=expected_sha
-        )
         return output
 
 

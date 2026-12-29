@@ -1,322 +1,265 @@
-"""Unit and adversarial tests for tools/traceability/release_image_signing.py."""
+"""Exercise container approval with real Git, real local SSH signatures, and no OIDC."""
 
-from __future__ import annotations
-
-import hashlib
+import argparse
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
-import sys
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
-from unittest import mock
+from unittest.mock import patch
 
-HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
-import release_candidate as candidate  # noqa: E402
-import release_distribution as dist  # noqa: E402
-import release_gate as gate  # noqa: E402
-import release_image_signing as img  # noqa: E402
+import yaml
 
-COMMIT = "a" * 40
-TAG = "v0.1.0"
-TAG_OID = "b" * 40
-REVIEW_SHA = "c" * 64
-BASE_IMAGE = "gcr.io/distroless/cc-debian13:nonroot@sha256:" + "d" * 64
+import release_image_signing as img
+import test_release_signing as services
+from test_cyclonedx_validate import sample_service_bom
+
+package, candidate = img.package, img.candidate
+JOBS = yaml.safe_load((img.HERE.parents[1] / img.CONTAINER_WORKFLOW_ENTRY).read_text())["jobs"]
+SIGNER = JOBS["container-signatures"]["steps"][1]["run"].split("<<'PY'\n")[1].rsplit("\nPY", 1)[0]
 
 
-def _add_tar_bytes(archive: tarfile.TarFile, name: str, data: bytes) -> None:
-    info = tarfile.TarInfo(name=name)
-    info.size = len(data)
-    info.mode = 0o644
-    archive.addfile(info, io.BytesIO(data))
+def service_bom(name, binary):
+    bom = sample_service_bom()
+    app = bom["metadata"]["component"]
+    app.update({"name": name, "bom-ref": f"app:{name}@0.1.0",
+                "hashes": [{"alg": "SHA-256", "content": package.sha(binary)}]})
+    bom["dependencies"][0]["ref"] = app["bom-ref"]
+    return candidate.encode(bom)
 
 
-def _write_oci_archive(path: Path, payload: bytes) -> tuple[str, str]:
-    layer_hex = hashlib.sha256(payload).hexdigest()
-    config_bytes = json.dumps({"architecture": "amd64", "os": "linux"}, sort_keys=True).encode("utf-8")
-    config_hex = hashlib.sha256(config_bytes).hexdigest()
-    manifest_bytes = json.dumps(
-        {
-            "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "config": {
-                "mediaType": "application/vnd.oci.image.config.v1+json",
-                "digest": f"sha256:{config_hex}",
-                "size": len(config_bytes),
-            },
-            "layers": [
-                {
-                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-                    "digest": f"sha256:{layer_hex}",
-                    "size": len(payload),
-                }
-            ],
-        },
-        sort_keys=True,
-    ).encode("utf-8")
-    manifest_hex = hashlib.sha256(manifest_bytes).hexdigest()
-    index_bytes = json.dumps(
-        {
-            "schemaVersion": 2,
-            "manifests": [
-                {
-                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                    "digest": f"sha256:{manifest_hex}",
-                    "size": len(manifest_bytes),
-                }
-            ],
-        },
-        sort_keys=True,
-    ).encode("utf-8")
-    layout_bytes = json.dumps({"imageLayoutVersion": "1.0.0"}).encode("utf-8")
-    with tarfile.open(path, "w:") as archive:
-        _add_tar_bytes(archive, "oci-layout", layout_bytes)
-        _add_tar_bytes(archive, "index.json", index_bytes)
-        _add_tar_bytes(archive, f"blobs/sha256/{manifest_hex}", manifest_bytes)
-        _add_tar_bytes(archive, f"blobs/sha256/{config_hex}", config_bytes)
-        _add_tar_bytes(archive, f"blobs/sha256/{layer_hex}", payload)
-    return f"sha256:{manifest_hex}", f"sha256:{config_hex}"
+def write_oci(images, name, commit, binary, inventory):
+    epoch = 1700000000
+    layer = package.tar_bytes({
+        f"usr/local/bin/{name}": (binary, 0o555),
+        f"usr/share/tatarusgate/{name}.cdx.json": (inventory.read_bytes(), 0o444),
+    }, epoch)
+    config = {"architecture": "amd64", "os": "linux",
+              "rootfs": {"type": "layers", "diff_ids": ["sha256:" + package.sha(layer)]},
+              "config": {"User": "65532:65532", "Entrypoint": ["/usr/local/bin/" + name],
+                         "Labels": {"org.opencontainers.image.revision": commit}}}
+    manifest = [{"Config": "config.json", "Layers": ["layer.tar"], "RepoTags": ["test:latest"]}]
+    saved = images.parent / "docker.tar"
+    saved.write_bytes(package.tar_bytes({
+        "config.json": (candidate.encode(config), 0o644),
+        "manifest.json": (json.dumps(manifest).encode(), 0o644),
+        "layer.tar": (layer, 0o644),
+    }, epoch))
+    archive = images / f"{name}.oci.tar"
+    digest = package.docker_to_oci(saved, archive, epoch)
+    bom = package.image_sbom(inventory, name, digest, package.runtime_policy()["image"],
+                             b"libc6\t2.41-12\tamd64\nlibgcc-s1\t14.2.0\tamd64\n")
+    (images / f"{name}.cdx.json").write_bytes(candidate.encode(bom))
+    return archive
 
 
-def _write_container_sbom(path: Path, name: str, manifest_digest: str) -> None:
-    mhex = manifest_digest[7:]
-    app_ref = f"app:{name}@0.1.0"
-    ctr_ref = f"container:{name}@{mhex[:12]}"
-    bom = {
-        "bomFormat": "CycloneDX",
-        "specVersion": "1.6",
-        "version": 1,
-        "metadata": {
-            "component": {
-                "bom-ref": ctr_ref,
-                "type": "container",
-                "name": name,
-                "version": "0.1.0",
-                "hashes": [{"alg": "SHA-256", "content": mhex}],
-                "properties": [{"name": "tatarusgate:base-image", "value": BASE_IMAGE}],
-            }
-        },
-        "components": [
-            {
-                "bom-ref": app_ref,
-                "type": "application",
-                "name": name,
-                "version": "0.1.0",
-                "hashes": [{"alg": "SHA-256", "content": "e" * 64}],
-            },
-            {
-                "bom-ref": "pkg:deb/debian/libc6@2.41-12?arch=amd64",
-                "type": "library",
-                "name": "libc6",
-                "version": "2.41-12",
-                "purl": "pkg:deb/debian/libc6@2.41-12?arch=amd64",
-            },
-            {
-                "bom-ref": "pkg:deb/debian/libgcc-s1@14.2.0?arch=amd64",
-                "type": "library",
-                "name": "libgcc-s1",
-                "version": "14.2.0",
-                "purl": "pkg:deb/debian/libgcc-s1@14.2.0?arch=amd64",
-            },
-        ],
-        "dependencies": [
-            {
-                "ref": ctr_ref,
-                "dependsOn": [
-                    app_ref,
-                    "pkg:deb/debian/libc6@2.41-12?arch=amd64",
-                    "pkg:deb/debian/libgcc-s1@14.2.0?arch=amd64",
-                ],
-            }
-        ],
-    }
-    path.write_text(json.dumps(bom, sort_keys=True), encoding="utf-8")
+class ContainerApproval(unittest.TestCase):
+    def setUp(self):
+        # Use the same independent rebuild, qualification record, and approved Git inputs as service signing.
+        case = self.service = services.ServiceSigning()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        args = case.args
+        self.root = case.case.root
+        self.images = self.root / "images"
+        self.images.mkdir()
+        for name in candidate.BINARIES:
+            binary = (args.binaries / name).read_bytes()
+            inventory = args.inventories / f"{name}.cdx.json"
+            inventory.write_bytes(service_bom(name, binary))
+            (case.inputs / inventory.name).write_bytes(inventory.read_bytes())
+            write_oci(self.images, name, args.commit, binary, inventory)
+        case.request = img.signing.prepare(args)
+        (case.inputs / "request.json").write_bytes(case.request)
+        for role in img.signing.REVIEWERS:
+            case.approve(role, role)
+        self.approvals = Path("container-release-requests") / args.tag
+        self.approvals.mkdir(parents=True)
+        self.request = img.image_request(
+            self.images, tag=args.tag, commit=args.commit, review_sha256=case.review,
+            trust=args.trust, manifests=self.root / "manifests",
+        )
+        record = candidate.encode(self.request)
+        (self.approvals / img.REQUEST).write_bytes(record)
+        for role in img.signing.REVIEWERS:
+            self.sign(role, self.approvals, record, img.IMAGE_REQUEST_NAMESPACE)
+        self.case_args = argparse.Namespace(
+            commit=args.commit, tag=args.tag, input_commit=self.commit_inputs(), binaries=args.binaries,
+            images=self.images, output=args.output, trust=args.trust, request_sha256=package.sha(record),
+            service_request_sha256=package.sha(case.request),
+        )
+        self.enterContext(patch.dict(os.environ, {
+            "GITHUB_WORKFLOW_REF": f"{case.event['GITHUB_REPOSITORY']}/{img.CONTAINER_WORKFLOW_ENTRY}@refs/tags/{args.tag}",
+            "REQUEST_SHA256": self.case_args.request_sha256, "APPROVED_SHA256": self.case_args.request_sha256,
+            "APPROVED_TAG": args.tag,
+        }))
+
+    def commit_inputs(self):
+        self.service.case.git("add", "container-release-requests")
+        self.service.commit_inputs()
+        return self.service.args.input_commit
+
+    @staticmethod
+    def sign(role, directory, record, namespace):
+        signature = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", role, "-n", namespace],
+                                   input=record, check=True, capture_output=True).stdout
+        (directory / f"{role}.sig").write_bytes(signature)
+
+    def test_authorization_signer_and_verification(self):
+        args = self.case_args
+        img.authorize(args)
+        reviewed = args.output / "reviewed"
+        self.assertEqual((reviewed / img.REQUEST).read_bytes(), candidate.encode(self.request))
+        self.assertEqual((reviewed / "trusted_root.json").read_bytes(), b"independently provisioned root")
+        signatures = self.root / "bundles"
+
+        def sign(command, **kwargs):
+            self.assertEqual(command[1:5], ["sign-blob", "--yes", "--oidc-provider=github-actions", "--bundle"])
+            self.assertTrue(kwargs["check"])
+            bundle = {"mediaType": img.gate.BUNDLE_TYPE, "messageSignature": {"signature": "AAAA"},
+                      "test_digest": img.gate.sha256_file(Path(command[6]))}
+            Path(command[5]).write_bytes(candidate.encode(bundle))
+
+        reviewed.rename(self.root / "stage")
+        reviewed = self.root / "stage"
+        with patch("subprocess.run", side_effect=sign) as cosign:
+            exec(SIGNER, {})
+            self.assertEqual(cosign.call_count, 15)
+        (args.trust / "cosign-linux-amd64").write_bytes(b"cosign stand-in")
+        self.enterContext(patch.object(img.dist, "COSIGN_SHA256", package.sha(b"cosign stand-in")))
+        checked = []
+        real_run = img.rebuild.run
+
+        def run(label, *command, **kwargs):
+            if command[1] != "verify-blob":
+                return real_run(label, *command, **kwargs)
+            self.assertIn(f"https://github.com/{self.request['repository']}/{img.CONTAINER_WORKFLOW_ENTRY}@refs/tags/{args.tag}", command)
+            self.assertIn(args.commit, command)
+            self.assertIn("push", command)
+            bundle = command[command.index("--bundle") + 1]
+            self.assertEqual(img.dist.load_object(bundle)["test_digest"], img.gate.sha256_file(command[-1]))
+            checked.append(bundle.name)
+            return b""
+
+        self.enterContext(patch.object(img.rebuild, "run", side_effect=run))
+
+        def verify(proofs=None):
+            return img.verify_signed_archives(
+                reviewed / "images", signatures, args.trust, tag=args.tag, commit=args.commit,
+                approved=reviewed / img.REQUEST, request_sha256=args.request_sha256, proofs=proofs,
+            )
+
+        result = verify()
+        self.assertEqual(result["gate"], "awaiting-distribution-review")
+        self.assertFalse(result["multi_party_verified"])
+        self.assertCountEqual(checked, img.BUNDLES)
+        proofs = self.root / "endorsements"
+        proofs.mkdir()
+        for role in ("builder", "maintainer-1", "maintainer-2"):
+            self.sign(role, proofs, candidate.encode(result["distribution"]), img.IMAGE_REVIEW_NAMESPACE)
+        self.assertTrue(verify(proofs)["multi_party_verified"])
+        (args.trust / "maintainer-2.pub").write_bytes((args.trust / "builder.pub").read_bytes())
+        (proofs / "maintainer-2.sig").write_bytes((proofs / "builder.sig").read_bytes())
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            verify(proofs)
+        checked.clear()
+        (args.trust / "trusted_root.json").write_bytes(b"different trust root")
+        with self.assertRaisesRegex(ValueError, "protected approval"):
+            verify()
+        self.assertFalse(checked)
+
+    def test_signed_service_inputs_cannot_replace_container_authorization(self):
+        args = self.case_args
+        (self.approvals / "maintainer-2.sig").write_bytes((self.service.inputs / "maintainer-2.sig").read_bytes())
+        args.input_commit = self.commit_inputs()
+        with self.assertRaisesRegex(ValueError, "maintainer-2 signature"):
+            img.authorize(args)
+        self.assertFalse((args.output / "reviewed").exists())
+
+    def test_wrong_tag_context_service_digest_or_image_stops_before_signing(self):
+        args = self.case_args
+        with patch.dict(os.environ, {"GITHUB_WORKFLOW_REF": self.service.event["GITHUB_WORKFLOW_REF"]}):
+            with self.assertRaisesRegex(ValueError, "protected final tag"):
+                img.authorize(args)
+        with patch.object(args, "service_request_sha256", "0" * 64):
+            with self.assertRaisesRegex(ValueError, "signing request digest"):
+                img.authorize(args)
+        args.output = self.root / "other"
+        name = candidate.BINARIES[-1]
+        write_oci(self.images, name, args.commit, b"unreviewed service",
+                  self.service.args.inventories / f"{name}.cdx.json")
+        with self.assertRaisesRegex(ValueError, "lacks candidate files"):
+            img.authorize(args)
+        self.assertFalse((args.output / "reviewed").exists())
+
+    def test_all_subjects_checked_before_first_signature(self):
+        args = self.case_args
+        img.authorize(args)
+        (args.output / "reviewed").rename(self.root / "stage")
+        (self.root / "stage/manifests/tatarusctl.oci.manifest.json").write_bytes(b"changed")
+        with patch("subprocess.run") as cosign, self.assertRaisesRegex(SystemExit, "manifest"):
+            exec(SIGNER, {})
+        cosign.assert_not_called()
 
 
-def _write_bundle(path: Path) -> None:
-    path.write_text(
-        json.dumps({"mediaType": gate.BUNDLE_TYPE, "messageSignature": {"signature": "AAAA"}}),
-        encoding="utf-8",
-    )
+class ImageTests(unittest.TestCase):
+    def test_workflow_isolates_authority_and_never_extracts_an_archive_in_the_signer(self):
+        for name, job in JOBS.items():
+            self.assertEqual(job["permissions"], {"id-token": "write"} if name == "container-signatures"
+                             else {"contents": "read"})
+        signer = JOBS["container-signatures"]
+        self.assertEqual(signer["needs"], "container-authorization")
+        self.assertEqual(signer["environment"], "release-1a-signing")
+        self.assertNotIn("checkout", str(signer["steps"]))
+        self.assertNotIn("tarfile", SIGNER)
+        self.assertNotIn("--tag", str(JOBS["container-build"]["steps"]))
 
+    def test_oci_members_and_layers_checked_before_signing(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        inventory = root / "inventory"
+        inventory.write_bytes(service_bom("tatarusctl", b"service"))
+        path = write_oci(root, "tatarusctl", "a" * 40, b"service", inventory)
+        expected = package.inspect_oci(path, "tatarusctl", "a" * 40)
+        layer = json.loads(expected["manifest_bytes"])["layers"][0]["digest"][7:]
+        original = path.read_bytes()
+        with tarfile.open(path) as tar:
+            contents = {m.name: (tar.extractfile(m).read(), 0o644) for m in tar}
+        for name, reason in (("../escape", "unsafe path"), ("extra", "unexpected OCI members"),
+                             ("blobs/sha256/" + layer, "descriptor hash")):
+            with tarfile.open(path, "w") as tar:
+                for member, (data, _) in {**contents, name: (b"changed", 0o644)}.items():
+                    info = tarfile.TarInfo(member)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, reason):
+                package.inspect_oci(path, "tatarusctl", "a" * 40)
+        path.write_bytes(original)
+        with tarfile.open(path, "a") as tar:
+            info = tarfile.TarInfo("index.json")
+            info.size = 2
+            tar.addfile(info, io.BytesIO(b"{}"))
+        with self.assertRaisesRegex(ValueError, "duplicate OCI"):
+            package.inspect_oci(path, "tatarusctl", "a" * 40)
 
-class ReleaseImageSigningTests(unittest.TestCase):
-    def _stage_fixture(self, root: Path, services: tuple[str, ...] = ("tatarusctl",)) -> tuple[Path, Path, Path]:
-        images = root / "images"
-        sigs = root / "sigs"
-        trust = root / "trust"
-        images.mkdir()
-        sigs.mkdir()
-        trust.mkdir()
-        (trust / "trusted_root.json").write_text('{"mediaType":"root"}\n', encoding="utf-8")
-        (trust / "cosign-linux-amd64").write_bytes(b"fake-cosign")
-        for svc in services:
-            mdigest, _ = _write_oci_archive(images / f"{svc}.oci.tar", f"layer-{svc}".encode())
-            _write_container_sbom(images / f"{svc}.cdx.json", svc, mdigest)
-            for suffix in (".oci.tar.sigstore.json", ".oci.manifest.json.sigstore.json", ".cdx.json.sigstore.json"):
-                _write_bundle(sigs / f"{svc}{suffix}")
-        return images, sigs, trust
-
-    def test_inspect_oci_rejects_tampered_layer_or_path_traversal(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            good = root / "good.oci.tar"
-            mdigest, cdigest = _write_oci_archive(good, b"payload-bytes")
-            info = img.inspect_oci_archive(good)
-            self.assertEqual(info["manifest_digest"], mdigest)
-            self.assertEqual(info["image_config_digest"], cdigest)
-
-            # Tampered layer digest fails closed.
-            bad = root / "bad.oci.tar"
-            with tarfile.open(good, "r:") as src, tarfile.open(bad, "w:") as dst:
-                for member in src.getmembers():
-                    data = src.extractfile(member).read()
-                    if member.name.startswith("blobs/sha256/") and data == b"payload-bytes":
-                        data = b"tampered-byte"
-                    _add_tar_bytes(dst, member.name, data)
-            with self.assertRaisesRegex(ValueError, "layer blob digest mismatch"):
-                img.inspect_oci_archive(bad)
-
-            # Path traversal entry fails closed.
-            traversal = root / "traversal.oci.tar"
-            with tarfile.open(traversal, "w:") as dst:
-                _add_tar_bytes(dst, "../escape", b"nope")
-            with self.assertRaisesRegex(ValueError, "unsafe path"):
-                img.inspect_oci_archive(traversal)
-
-    def test_verify_signed_archives_and_multi_party_signatures(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            images, sigs, trust = self._stage_fixture(root)
-            proofs = root / "proofs"
-            proofs.mkdir()
-            for role in ("builder", "maintainer-1", "maintainer-2"):
-                key = root / f"{role}.key"
-                subprocess.run(
-                    ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
-                    check=True,
-                )
-                (trust / f"{role}.pub").write_bytes(Path(f"{key}.pub").read_bytes())
-
-            calls: list[tuple[str, ...]] = []
-            real_run = img.rebuild.run
-
-            def fake_run(label, *cmd, **kwargs):
-                if cmd and Path(str(cmd[0])).name == "cosign":
-                    calls.append(tuple(str(c) for c in cmd))
-                    return b""
-                return real_run(label, *cmd, **kwargs)
-
-            fake_cosign_sha = hashlib.sha256(b"fake-cosign").hexdigest()
-            with (
-                mock.patch.object(img.rebuild, "validate_source", return_value=TAG_OID),
-                mock.patch.object(dist, "COSIGN_SHA256", fake_cosign_sha),
-                mock.patch.object(img.rebuild, "run", side_effect=fake_run),
-            ):
-                unsigned_result = img.verify_signed_archives(
-                    images,
-                    sigs,
-                    trust,
-                    tag=TAG,
-                    commit=COMMIT,
-                    review_sha256=REVIEW_SHA,
-                    services=("tatarusctl",),
-                )
-                self.assertEqual(unsigned_result["gate"], "signed-container-distribution-only")
-                self.assertEqual(len(calls), 3)
-                for call in calls:
-                    self.assertIn("verify-blob", call)
-                    self.assertIn("--certificate-github-workflow-trigger", call)
-                    self.assertIn("push", call)
-
-                record_bytes = candidate.encode(unsigned_result["distribution"])
-                rec_file = root / "distribution.json"
-                rec_file.write_bytes(record_bytes)
-                for role in ("builder", "maintainer-1", "maintainer-2"):
-                    subprocess.run(
-                        [
-                            "ssh-keygen",
-                            "-q",
-                            "-Y",
-                            "sign",
-                            "-n",
-                            img.IMAGE_REVIEW_NAMESPACE,
-                            "-f",
-                            str(root / f"{role}.key"),
-                            str(rec_file),
-                        ],
-                        check=True,
-                    )
-                    (proofs / f"{role}.sig").write_bytes(Path(f"{rec_file}.sig").read_bytes())
-                    Path(f"{rec_file}.sig").unlink()
-
-                verified = img.verify_signed_archives(
-                    images,
-                    sigs,
-                    trust,
-                    tag=TAG,
-                    commit=COMMIT,
-                    review_sha256=REVIEW_SHA,
-                    proofs=proofs,
-                    services=("tatarusctl",),
-                )
-                self.assertTrue(verified["multi_party_verified"])
-                self.assertEqual(verified["record_sha256"], unsigned_result["record_sha256"])
-
-                # Reusing one maintainer key as builder must be refused.
-                (trust / "maintainer-2.pub").write_bytes((trust / "maintainer-1.pub").read_bytes())
-                (proofs / "maintainer-2.sig").write_bytes((proofs / "maintainer-1.sig").read_bytes())
-                with self.assertRaisesRegex(ValueError, "distinct"):
-                    img.verify_signed_archives(
-                        images,
-                        sigs,
-                        trust,
-                        tag=TAG,
-                        commit=COMMIT,
-                        review_sha256=REVIEW_SHA,
-                        proofs=proofs,
-                        services=("tatarusctl",),
-                    )
-
-    def test_verify_registry_requires_digest_pin_and_checks_attestation(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _, _, trust = self._stage_fixture(root)
-            fake_cosign_sha = hashlib.sha256(b"fake-cosign").hexdigest()
-            calls: list[tuple[str, ...]] = []
-
-            def fake_run(label, *cmd, workspace=None):
-                calls.append(tuple(str(c) for c in cmd))
-                return b""
-
-            with (
-                mock.patch.object(img.rebuild, "validate_source", return_value=TAG_OID),
-                mock.patch.object(dist, "COSIGN_SHA256", fake_cosign_sha),
-                mock.patch.object(img.rebuild, "run", side_effect=fake_run),
-            ):
-                with self.assertRaisesRegex(ValueError, "digest-pinned"):
-                    img.verify_registry_image(
-                        "ghcr.io/aisecnomad/tatarusctl:v0.1.0",
-                        trust,
-                        tag=TAG,
-                        commit=COMMIT,
-                    )
-                res = img.verify_registry_image(
-                    "ghcr.io/aisecnomad/tatarusctl@sha256:" + "f" * 64,
-                    trust,
-                    tag=TAG,
-                    commit=COMMIT,
-                )
-                self.assertEqual(res["gate"], "signed-registry-image-only")
-                self.assertTrue(res["sbom_attestation_verified"])
-                self.assertEqual(len(calls), 2)
-                self.assertIn("verify", calls[0])
-                self.assertIn("verify-attestation", calls[1])
-                self.assertIn("cyclonedx", calls[1])
+    def test_registry_requires_digest_and_pinned_attestation(self):
+        trust = Path(self.enterContext(TemporaryDirectory()))
+        (trust / "cosign-linux-amd64").write_bytes(b"cosign stand-in")
+        (trust / "trusted_root.json").write_bytes(b"root")
+        args = {"tag": "v0.1.0", "commit": "a" * 40}
+        with self.assertRaisesRegex(ValueError, "digest-pinned"):
+            img.verify_registry_image("ghcr.io/aisecnomad/tatarusctl:latest", trust, **args)
+        with (patch.object(img.rebuild, "validate_source", return_value="b" * 40),
+              patch.object(img.dist, "COSIGN_SHA256", package.sha(b"cosign stand-in")),
+              patch.object(img.rebuild, "run") as run):
+            result = img.verify_registry_image("ghcr.io/aisecnomad/tatarusctl@sha256:" + "f" * 64, trust, **args)
+        self.assertTrue(result["sbom_attestation_verified"])
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0].args[2], "verify")
+        self.assertEqual(run.call_args_list[1].args[2], "verify-attestation")
+        self.assertIn("cyclonedx", run.call_args_list[1].args)
 
 
 if __name__ == "__main__":

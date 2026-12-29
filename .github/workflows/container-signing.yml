@@ -21,7 +21,7 @@ jobs:
       github.repository_id == '1481738990' && github.repository_owner_id == '193167434' &&
       github.ref_name == vars.TATARUS_CONTAINER_TAG
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
@@ -31,17 +31,17 @@ jobs:
           fetch-depth: 0
       - name: Verify tagged commit is on main and install pinned Rust toolchain
         shell: bash
+        env:
+          APPROVED_TAG: ${{ vars.TATARUS_CONTAINER_TAG }}
         run: |
           set -euo pipefail
-          git fetch --no-tags --quiet origin main
+          [[ "$GITHUB_REF_NAME" == "$APPROVED_TAG" ]]
           tools/ci/release_on_main.sh "$GITHUB_SHA" true
           rustup_home="$RUNNER_TEMP/container-rustup"
           mkdir -m 0700 "$rustup_home"
           RUSTUP_HOME="$rustup_home" rustup toolchain install 1.100.0 --profile minimal --no-self-update
       - name: Build and package per-service OCI archives and CycloneDX container SBOMs
         shell: bash
-        env:
-          INPUT_COMMIT: ${{ vars.TATARUS_INPUT_COMMIT }}
         run: |
           set -euo pipefail
           umask 077
@@ -51,18 +51,17 @@ jobs:
           export RUSTUP_HOME="$RUNNER_TEMP/container-rustup"
           export CARGO_HOME="$RUNNER_TEMP/cargo-cache"
           mkdir -m 0700 "$CARGO_HOME"
-          cargo +1.100.0 fetch --locked
+          cargo +1.100.0 fetch --locked --target x86_64-unknown-linux-gnu
           "$RUNNER_TEMP/trace/bin/python" -I -B tools/traceability/build_candidate.py \
-            --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/build"
+            --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/build"
           "$RUNNER_TEMP/trace/bin/python" -I -B tools/traceability/package_candidate.py \
             --candidate "$RUNNER_TEMP/build/candidate" --output "$RUNNER_TEMP/dist" --images
           "$RUNNER_TEMP/trace/bin/python" -I -B tools/traceability/package_candidate.py \
             --verify "$RUNNER_TEMP/dist"
           mkdir -m 0700 "$RUNNER_TEMP/stage" "$RUNNER_TEMP/stage/images"
           cp "$RUNNER_TEMP/dist/images/"*.oci.tar "$RUNNER_TEMP/dist/images/"*.cdx.json "$RUNNER_TEMP/stage/images/"
-          git show "${INPUT_COMMIT}:release-requests/${GITHUB_REF_NAME}/container-request.json" > "$RUNNER_TEMP/stage/container-request.json"
-          git show "${INPUT_COMMIT}:release-requests/${GITHUB_REF_NAME}/trusted_root.json" > "$RUNNER_TEMP/stage/trusted_root.json"
-      - name: Upload unsigned container archives and request for protected signing
+          cp -R "$RUNNER_TEMP/build/candidate/binaries" "$RUNNER_TEMP/stage/binaries"
+      - name: Upload unsigned container archives and binaries for review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-containers
@@ -70,9 +69,59 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  container-authorization:
+    name: Verify approved services, images, trusted root and independent maintainer signatures
+    needs: container-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release-1a-signing
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.authorize.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-containers
+          path: ${{ runner.temp }}/unsigned
+      - name: Reconstruct both signing requests from the reviewed commit on main
+        id: authorize
+        shell: bash
+        env:
+          BUILDER: ${{ vars.TATARUS_BUILDER_PUBLIC_KEY }}
+          FIRST: ${{ vars.TATARUS_MAINTAINER_1_PUBLIC_KEY }}
+          SECOND: ${{ vars.TATARUS_MAINTAINER_2_PUBLIC_KEY }}
+          SERVICE_SHA256: ${{ vars.TATARUS_REQUEST_SHA256 }}
+          REQUEST_SHA256: ${{ vars.TATARUS_CONTAINER_REQUEST_SHA256 }}
+          INPUT_COMMIT: ${{ vars.TATARUS_INPUT_COMMIT }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$REQUEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          mkdir "$RUNNER_TEMP/trust"
+          printf '%s' "$BUILDER" > "$RUNNER_TEMP/trust/builder.pub"
+          printf '%s' "$FIRST" > "$RUNNER_TEMP/trust/maintainer-1.pub"
+          printf '%s' "$SECOND" > "$RUNNER_TEMP/trust/maintainer-2.pub"
+          python3 -I -B tools/traceability/release_image_signing.py authorize \
+            --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --input-commit "$INPUT_COMMIT" \
+            --service-request-sha256 "$SERVICE_SHA256" --request-sha256 "$REQUEST_SHA256" \
+            --trust "$RUNNER_TEMP/trust" --binaries "$RUNNER_TEMP/unsigned/binaries" \
+            --images "$RUNNER_TEMP/unsigned/images" --output "$RUNNER_TEMP/approved"
+          printf 'digest=%s\n' "$REQUEST_SHA256" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reviewed-containers
+          path: ${{ runner.temp }}/approved/reviewed
+          if-no-files-found: error
+          retention-days: 7
+
   container-signatures:
     name: Keyless Sigstore signing of OCI archives, manifests, and container SBOMs
-    needs: [container-build]
+    needs: container-authorization
     if: >-
       github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected &&
       github.repository_id == '1481738990' && github.repository_owner_id == '193167434' &&
@@ -87,11 +136,13 @@ jobs:
       # the protected container signing request before requesting the first signature.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: unsigned-containers
+          name: reviewed-containers
           path: ${{ runner.temp }}/stage
       - name: Verify all container digests and produce keyless Sigstore v0.3 bundles
         shell: bash
         env:
+          APPROVED_SHA256: ${{ needs.container-authorization.outputs.digest }}
+          APPROVED_TAG: ${{ vars.TATARUS_CONTAINER_TAG }}
           REQUEST_SHA256: ${{ vars.TATARUS_CONTAINER_REQUEST_SHA256 }}
         run: |
           set -euo pipefail
@@ -102,7 +153,7 @@ jobs:
           echo '318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  cosign' | sha256sum --check --strict
           chmod 0500 cosign
           python3 -I -S - <<'PY'
-          import hashlib, json, os, pathlib, stat, subprocess, tarfile, tempfile
+          import hashlib, json, os, pathlib, stat, subprocess, tempfile
 
           def unique(pairs):
               obj = {}
@@ -137,7 +188,9 @@ jobs:
           stage = root / "stage"
           bundles = root / "bundles"
           bundles.mkdir(mode=0o700)
-          expected_req = os.environ["REQUEST_SHA256"].strip()
+          expected_req = os.environ["APPROVED_SHA256"]
+          if stage.is_symlink() or expected_req != os.environ["REQUEST_SHA256"]:
+              raise SystemExit("protected approval changed before signing")
           with tempfile.TemporaryDirectory(dir=root) as tmp:
               work = pathlib.Path(tmp)
               req_copy = work / "container-request.json"
@@ -146,6 +199,19 @@ jobs:
               req = json.loads(req_copy.read_text(encoding="utf-8"), object_pairs_hook=unique)
               if req.get("schema") != "container-signing-request-v1@tatarusgate":
                   raise SystemExit("unexpected container signing request schema")
+              if (os.environ.get("GITHUB_REF_PROTECTED") != "true"
+                      or os.environ.get("GITHUB_EVENT_NAME") != "push"
+                      or os.environ.get("GITHUB_REF_TYPE") != "tag"
+                      or req["tag"] != os.environ["GITHUB_REF_NAME"]
+                      or req["tag"] != os.environ["APPROVED_TAG"]
+                      or req["commit"] != os.environ["GITHUB_SHA"]
+                      or req["commit"] != os.environ["GITHUB_WORKFLOW_SHA"]
+                      or req["repository"] != os.environ["GITHUB_REPOSITORY"]
+                      or req["repository_id"] != os.environ["GITHUB_REPOSITORY_ID"]
+                      or req["owner_id"] != os.environ["GITHUB_REPOSITORY_OWNER_ID"]):
+                  raise SystemExit("request differs from the protected tag push")
+              if snapshot(stage / "trusted_root.json", work / "trusted_root.json", 4 << 20) != req["trusted_root_sha256"]:
+                  raise SystemExit("trusted root changed")
               services = (
                   "tatarus-connector", "tatarus-extproc-server",
                   "tatarus-tokend", "tatarus-wald", "tatarusctl",
@@ -161,15 +227,10 @@ jobs:
                   sbom_copy = work / f"{svc}.cdx.json"
                   if snapshot(stage / "images" / f"{svc}.cdx.json", sbom_copy, 32 << 20) != spec["sbom_sha256"]:
                       raise SystemExit(f"{svc}.cdx.json digest mismatch")
-                  manifest_hex = spec["manifest_digest"].removeprefix("sha256:")
-                  with tarfile.open(oci_copy, "r:") as archive:
-                      mname = f"blobs/sha256/{manifest_hex}"
-                      member = archive.getmember(mname) if mname in archive.getnames() else archive.getmember("./" + mname)
-                      mbytes = archive.extractfile(member).read()
-                  if hashlib.sha256(mbytes).hexdigest() != manifest_hex:
-                      raise SystemExit(f"{svc} manifest blob digest mismatch")
                   manifest_copy = work / f"{svc}.oci.manifest.json"
-                  manifest_copy.write_bytes(mbytes)
+                  digest = snapshot(stage / "manifests" / manifest_copy.name, manifest_copy, 1 << 20)
+                  if "sha256:" + digest != spec["manifest_digest"]:
+                      raise SystemExit(f"{svc} manifest blob digest mismatch")
                   blobs.extend([oci_copy, manifest_copy, sbom_copy])
               for blob in blobs:
                   subprocess.run(
@@ -179,7 +240,7 @@ jobs:
                           "--bundle", str(bundles / (blob.name + ".sigstore.json")),
                           str(blob),
                       ],
-                      check=True,
+                      check=True, timeout=120,
                   )
           PY
       - name: Upload keyless container signature bundles
@@ -192,7 +253,7 @@ jobs:
 
   container-verification:
     name: Verify signed container archives, manifests, and CycloneDX SBOMs
-    needs: [container-build, container-signatures]
+    needs: [container-authorization, container-signatures]
     if: >-
       github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected &&
       github.repository_id == '1481738990' && github.repository_owner_id == '193167434' &&
@@ -208,7 +269,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: unsigned-containers
+          name: reviewed-containers
           path: ${{ runner.temp }}/stage
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -216,6 +277,8 @@ jobs:
           path: ${{ runner.temp }}/signatures
       - name: Verify all 15 keyless Sigstore bundles and container SBOMs offline
         shell: bash
+        env:
+          APPROVED_SHA256: ${{ needs.container-authorization.outputs.digest }}
         run: |
           set -euo pipefail
           umask 077
@@ -228,20 +291,21 @@ jobs:
           echo "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  $RUNNER_TEMP/trust/cosign-linux-amd64" \
             | sha256sum --check --strict
           chmod 0500 "$RUNNER_TEMP/trust/cosign-linux-amd64"
-          review_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["review_sha256"])' "$RUNNER_TEMP/stage/container-request.json")"
           python3 -I -B tools/traceability/release_image_signing.py verify-archive \
             --images "$RUNNER_TEMP/stage/images" \
             --signatures "$RUNNER_TEMP/signatures" \
             --trust "$RUNNER_TEMP/trust" \
             --tag "$GITHUB_REF_NAME" \
             --commit "$GITHUB_SHA" \
-            --review-sha256 "$review_sha" > "$RUNNER_TEMP/verified-containers.json"
+            --request "$RUNNER_TEMP/stage/container-request.json" \
+            --request-sha256 "$APPROVED_SHA256" > "$RUNNER_TEMP/verified-containers.json"
       - name: Upload verified container distribution awaiting maintainer endorsement
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: awaiting-container-distribution-review
           path: |
             ${{ runner.temp }}/stage/images
+            ${{ runner.temp }}/stage/container-request.json
             ${{ runner.temp }}/signatures
             ${{ runner.temp }}/verified-containers.json
           if-no-files-found: error

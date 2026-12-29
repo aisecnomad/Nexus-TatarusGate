@@ -178,6 +178,65 @@ workflow cannot validate administrative separation, independently attest
 the cluster, or establish that a reviewed inventory is complete.
 Container signing and release publication remain separate.
 
+## Authorize container signatures separately
+
+Keep `TATARUS_CONTAINER_TAG` unset during development. Container signing needs
+the same approved service request, production review, keys and Sigstore
+root as the preceding procedure. It does not publish images or authorize
+deployment. Each real run can create fifteen public transparency log entries.
+
+1. Before the protected tag push, each maintainer independently builds the
+   unsigned engineering candidate from the selected clean checkout with
+   `build_candidate.py --commit "$COMMIT"`. Omit `--tag` for this packaging
+   step. Use `package_candidate.py --images` and `--verify` as in the container
+   workflow. Compare the binaries and service inventories to the approved
+   service request. Keep exactly the five `NAME.oci.tar` and five
+   `NAME.cdx.json` files in `IMAGES`. Take `REVIEW_SHA256` from the verified
+   production service request. Review all OCI layers, runtime settings and
+   dependency inventories before signing.
+
+   ```sh
+   set -eu
+   umask 077
+   python3 -I -B "$POLICY/tools/traceability/release_image_signing.py" request \
+     --images "$IMAGES" --trust "$TRUST" --tag "$TAG" --commit "$COMMIT" \
+     --review-sha256 "$REVIEW_SHA256" > "$OUT/container-request.json"
+   sha256sum "$OUT/container-request.json"
+   ssh-keygen -Y sign -n container-signing-request-v1@tatarusgate \
+     -f "$REVIEWER_SIGNER" "$OUT/container-request.json"
+   ```
+
+2. Compare both digests independently. At the same `TATARUS_INPUT_COMMIT`
+   on `main`, put exactly `container-request.json`, `maintainer-1.sig` and
+   `maintainer-2.sig` in `container-release-requests/TAG/` with mode `100644`.
+   Leave the service request directory unchanged. Set
+   `TATARUS_CONTAINER_REQUEST_SHA256` in the protected `release-1a-signing`
+   environment to the agreed digest. Only after approval set the repository
+   variable `TATARUS_CONTAINER_TAG` to the exact final tag. The authorization
+   job rechecks the independent service build, both sets of maintainer
+   signatures, embedded service binaries and inventories, and the root.
+   Recheck the digest at the isolated signing job. Remove the repository
+   opt-in after the attempt.
+3. Retain only a successful `awaiting-container-distribution-review` artifact.
+   Use the independently obtained request digest and trusted root. `TRUST`
+   must also contain the pinned `cosign-linux-amd64` executable.
+
+   ```sh
+   python3 -I -B "$POLICY/tools/traceability/release_image_signing.py" verify-archive \
+     --images "$ARTIFACT/stage/images" --signatures "$ARTIFACT/signatures" \
+     --trust "$TRUST" --tag "$TAG" --commit "$COMMIT" \
+     --request "$ARTIFACT/stage/container-request.json" \
+     --request-sha256 "$CONTAINER_REQUEST_SHA256" > "$OUT/containers.json"
+   ```
+
+   The result remains `awaiting-distribution-review` until the builder and
+   both maintainers independently review and sign the canonical `distribution`
+   object (sorted keys, compact ASCII JSON, one trailing LF) under
+   `container-distribution-review-v1@tatarusgate`. Re-run with
+   `--proofs "$CONTAINER_PROOFS"` containing `builder.sig`, `maintainer-1.sig`
+   and `maintainer-2.sig`. Require `multi_party_verified` to be true and
+   compare `record_sha256` independently. Any changed input needs fresh review.
+
 ## Stage immutable inputs
 
 Put exactly the five service executables in `BINARIES`, up to 1 GiB each.

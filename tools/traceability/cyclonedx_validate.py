@@ -1,4 +1,4 @@
-"""Strict CycloneDX 1.6/1.7 schema and completeness validator (stdlib-only)."""
+"""Check the CycloneDX 1.6/1.7 fields and dependency graph used by the release inventory."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import re
 import stat
 import sys
 import tomllib
+from urllib.parse import quote
 
 MAX_SBOM_BYTES = 32 << 20
 
@@ -129,7 +130,7 @@ def _validate_hashes(hashes: object, label: str) -> list[tuple[str, str]]:
             raise ValueError(f"{label}.hashes entry must be an object")
         alg = entry.get("alg")
         content = entry.get("content")
-        if alg not in HASH_HEX_LENGTHS:
+        if not isinstance(alg, str) or alg not in HASH_HEX_LENGTHS:
             raise ValueError(f"{label} has unsupported hash algorithm {alg!r}")
         if not isinstance(content, str) or len(content) != HASH_HEX_LENGTHS[alg] or not HEX_RE.fullmatch(content):
             raise ValueError(f"{label} has invalid {alg} hex digest")
@@ -177,10 +178,10 @@ def _validate_component(comp: object, label: str, bom_refs: set[str]) -> tuple[s
     if not isinstance(comp, dict):
         raise ValueError(f"{label} must be an object")
     comp_type = comp.get("type")
-    if comp_type not in VALID_COMPONENT_TYPES:
+    if not isinstance(comp_type, str) or comp_type not in VALID_COMPONENT_TYPES:
         raise ValueError(f"{label}.type {comp_type!r} is not a valid CycloneDX component type")
     name = _nonempty_text(comp.get("name"), f"{label}.name")
-    if "version" in comp and comp["version"] is not None:
+    if "version" in comp:
         _nonempty_text(comp["version"], f"{label}.version")
     if "bom-ref" in comp:
         ref = _nonempty_text(comp["bom-ref"], f"{label}.bom-ref")
@@ -235,7 +236,7 @@ def validate_bom(
     if bom.get("bomFormat") != "CycloneDX":
         raise ValueError("bomFormat must be 'CycloneDX'")
     spec = bom.get("specVersion")
-    if spec not in VALID_SPEC_VERSIONS:
+    if not isinstance(spec, str) or spec not in VALID_SPEC_VERSIONS:
         raise ValueError(f"unsupported CycloneDX specVersion: {spec!r}")
     version = bom.get("version")
     if type(version) is not int or version < 1:
@@ -269,6 +270,7 @@ def validate_bom(
             raise ValueError(f"duplicate component entry: {cname}@{cver}")
         seen_identities.add(identity)
 
+    edges = {}
     if "dependencies" in bom:
         deps = bom["dependencies"]
         if not isinstance(deps, list):
@@ -286,8 +288,12 @@ def validate_bom(
             depends_on = dep.get("dependsOn", [])
             if not isinstance(depends_on, list):
                 raise ValueError(f"dependencies[{idx}].dependsOn must be a list")
+            edges[ref] = set()
             for target in depends_on:
                 tref = _nonempty_text(target, f"dependencies[{idx}].dependsOn[]")
+                if tref in edges[ref] or tref == ref:
+                    raise ValueError("repeated or self-referencing dependency")
+                edges[ref].add(tref)
                 if tref not in bom_refs:
                     raise ValueError(f"dependencies[{idx}] references unknown bom-ref {tref!r}")
 
@@ -296,7 +302,8 @@ def validate_bom(
         if not isinstance(comps, list):
             raise ValueError("compositions must be a list")
         for idx, entry in enumerate(comps):
-            if not isinstance(entry, dict) or entry.get("aggregate") not in VALID_AGGREGATES:
+            if (not isinstance(entry, dict) or not isinstance(entry.get("aggregate"), str)
+                    or entry["aggregate"] not in VALID_AGGREGATES):
                 raise ValueError(f"compositions[{idx}] has invalid aggregate value")
 
     subject_sha256 = _sha256_of(subject)
@@ -315,21 +322,6 @@ def validate_bom(
             raise ValueError("service SBOM subject must carry a unique SHA-256 hash")
         if not isinstance(subject.get("version"), str) or not subject["version"].strip():
             raise ValueError("service SBOM subject must carry a non-empty version")
-        locked = _load_cargo_lock(cargo_lock) if cargo_lock is not None else None
-        for idx, comp in enumerate(components):
-            purl = comp.get("purl", "")
-            props = _validate_properties(comp.get("properties", []), f"components[{idx}]")
-            if isinstance(purl, str) and purl.startswith("pkg:cargo/"):
-                digest = _sha256_of(comp)
-                if digest is None:
-                    raise ValueError(f"registry crate {comp['name']} missing SHA-256 checksum")
-                has_license = "licenses" in comp or "tatarus:cargo:license" in props
-                if require_license and not has_license:
-                    raise ValueError(f"registry crate {comp['name']} missing license declaration")
-                if locked is not None:
-                    key = (comp["name"], comp.get("version", ""))
-                    if locked.get(key) != digest:
-                        raise ValueError(f"registry crate {key[0]}@{key[1]} checksum disagrees with Cargo.lock")
     elif mode == "container":
         if subject_type != "container":
             raise ValueError("container SBOM subject must have type 'container'")
@@ -340,18 +332,62 @@ def validate_bom(
         if len(base_images) != 1 or not DIGEST_IMAGE_RE.fullmatch(base_images[0]):
             raise ValueError("container SBOM must declare exactly one digest-pinned tatarusgate:base-image")
         apps = [c for c in components if c.get("type") == "application"]
-        if not apps:
-            raise ValueError("container SBOM must include its application component")
-        deb_names = {
-            c["name"]
-            for c in components
-            if isinstance(c.get("purl"), str) and c["purl"].startswith("pkg:deb/debian/")
-        }
+        if (len(apps) != 1 or apps[0]["name"] != subject_name
+                or _sha256_of(apps[0]) is None or apps[0].get("version") != subject.get("version")):
+            raise ValueError("container SBOM must include its unique application and SHA-256")
+        deb_names = set()
+        for comp in components:
+            if not comp.get("purl", "").startswith("pkg:deb/debian/"):
+                continue
+            prefix = "pkg:deb/debian/" + quote(comp["name"], safe="") + "@" + quote(comp.get("version", ""), safe="")
+            if (comp["type"] != "library" or not comp.get("version") or comp["name"] in deb_names
+                    or comp["purl"] not in {prefix + "?arch=amd64", prefix + "?arch=all"}):
+                raise ValueError("Debian package identity differs from its purl")
+            deb_names.add(comp["name"])
         missing_deb = sorted(set(required_deb) - deb_names)
         if missing_deb:
             raise ValueError(f"container SBOM missing required Debian runtime packages: {', '.join(missing_deb)}")
     elif mode != "generic":
         raise ValueError(f"unknown validation mode: {mode!r}")
+
+    if mode in ("service", "container"):
+        locked = _load_cargo_lock(cargo_lock) if cargo_lock is not None else None
+        for idx, comp in enumerate(components):
+            purl = comp.get("purl", "")
+            if mode == "container" and (comp["type"] == "application" or purl.startswith("pkg:deb/debian/")):
+                continue
+            if comp["type"] != "library":
+                raise ValueError("expected a Cargo library")
+            props = _validate_properties(comp.get("properties", []), f"components[{idx}]")
+            if props.get("tatarus:cargo:workspace") == ["true"] and "purl" not in comp:
+                if comp.get("bom-ref") != f"workspace:{comp['name']}@{comp.get('version', '')}":
+                    raise ValueError("invalid workspace component identity")
+                continue
+            if purl != f"pkg:cargo/{comp['name']}@{comp.get('version', '')}":
+                raise ValueError("registry crate purl differs from package identity")
+            digest = _sha256_of(comp)
+            if digest is None:
+                raise ValueError(f"registry crate {comp['name']} missing SHA-256 checksum")
+            has_license = "licenses" in comp or "tatarus:cargo:license" in props
+            if require_license and not has_license:
+                raise ValueError(f"registry crate {comp['name']} missing license declaration")
+            if locked is not None:
+                key = (comp["name"], comp.get("version", ""))
+                if locked.get(key) != digest:
+                    raise ValueError(f"registry crate {key[0]}@{key[1]} checksum disagrees with Cargo.lock")
+        if len(bom_refs) != len(components) + 1 or subject.get("bom-ref") not in edges:
+            raise ValueError("release inventory needs a bom-ref for every component and a subject dependency graph")
+        pending = [subject["bom-ref"]]
+        reached = set()
+        while pending:
+            ref = pending.pop()
+            if ref not in reached:
+                reached.add(ref)
+                pending.extend(edges.get(ref, ()))
+        if reached != bom_refs:
+            raise ValueError("inventory includes components unreachable from the subject")
+        if any(not c.get("version") for c in (subject, *components)):
+            raise ValueError("release inventory needs versioned components")
 
     return {
         "valid": True,

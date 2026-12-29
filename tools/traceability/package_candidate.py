@@ -374,7 +374,19 @@ def image_sbom(binary_bom: Path, name: str, digest: str, base: str, packages: by
                           "hashes": [{"alg": "SHA-256", "content": manifest_hex}],
                           "properties": [{"name": "tatarusgate:base-image", "value": base}]}},
             "components": components,
-            "dependencies": [{"ref": container_ref, "dependsOn": dep_refs}]}
+            "dependencies": [{"ref": container_ref, "dependsOn": dep_refs}, *inventory.get("dependencies", [])]}
+
+
+def check_image_inventory(bom: dict, service_bom: dict, base: str) -> None:
+    """Bind the embedded application and its dependency graph to the reviewed inventory."""
+    props = bom["metadata"]["component"]["properties"]
+    if [entry["value"] for entry in props if entry["name"] == "tatarusgate:base-image"] != [base]:
+        raise ValueError("container base image differs from the pinned runtime")
+    service = [service_bom["metadata"]["component"], *service_bom["components"]]
+    if (bom["components"][:len(service)] != service
+            or any(not c.get("purl", "").startswith("pkg:deb/debian/") for c in bom["components"][len(service):])
+            or bom["dependencies"][1:] != service_bom.get("dependencies")):
+        raise ValueError("container inventory differs from the reviewed service inventory")
 
 
 def package(args: argparse.Namespace) -> dict:
@@ -588,19 +600,30 @@ def verify_docker(path: Path, expected: dict, service: str, commit: str, epoch: 
 def verify_oci(path: Path, expected: dict, service: str, commit: str,
                payload: dict[str, tuple[bytes, int]] | None = None) -> None:
     """Check the complete OCI descriptor graph without trusting archive paths."""
-    with tarfile.open(path, "r") as archive:
+    info = inspect_oci(path, service, commit, payload)
+    if any(info[key] != expected[key] for key in ("manifest_digest", "image_config_digest")):
+        raise ValueError("OCI descriptor differs from approved inventory")
+
+
+def inspect_oci(path: Path, service: str, commit: str,
+                payload: dict[str, tuple[bytes, int]] | None = None) -> dict:
+    """Return validated manifest bytes for signing, using the same checks as packaging."""
+    with tarfile.open(path, "r:") as archive:
         entries = members(archive)
         table = {entry.name: entry for entry in entries}
         if len(table) != len(entries):
             raise ValueError("duplicate OCI archive member")
-        if any(not entry.isfile() or entry.size > 2 << 30 for entry in table.values()):
+        if any(Path(name).is_absolute() or ".." in Path(name).parts for name in table):
+            raise ValueError("unsafe path in OCI archive")
+        if any(not entry.isfile() or entry.sparse is not None or not 0 < entry.size <= 2 << 30
+               for entry in table.values()):
             raise ValueError("invalid OCI archive member")
         visited = {"index.json", "oci-layout"}
 
-        def read(name: str) -> bytes:
+        def read(name: str, limit: int = 1 << 20) -> bytes:
             entry = table.get(name)
-            if entry is None:
-                raise ValueError("missing OCI member")
+            if entry is None or entry.size > limit:
+                raise ValueError("missing or oversized OCI member")
             stream = archive.extractfile(entry)
             if stream is None:
                 raise ValueError("invalid OCI member stream")
@@ -610,11 +633,12 @@ def verify_oci(path: Path, expected: dict, service: str, commit: str,
             if not isinstance(descriptor, dict):
                 raise ValueError("invalid OCI descriptor")
             digest = descriptor.get("digest", "")
-            if (descriptor.get("mediaType") != media or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
-                    or not isinstance(descriptor.get("size"), int)):
+            if (descriptor.get("mediaType") != media or not isinstance(digest, str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                    or type(descriptor.get("size")) is not int or "urls" in descriptor or "data" in descriptor):
                 raise ValueError("invalid OCI descriptor")
             name = "blobs/sha256/" + digest[7:]
-            data = read(name)
+            data = read(name, 2 << 30 if media.endswith("+gzip") else 1 << 20)
             if len(data) != descriptor["size"] or "sha256:" + sha(data) != digest:
                 raise ValueError("OCI descriptor hash mismatch")
             visited.add(name)
@@ -625,16 +649,17 @@ def verify_oci(path: Path, expected: dict, service: str, commit: str,
         index = json_object(read("index.json"))
         if (index.get("schemaVersion") != 2 or not isinstance(index.get("manifests"), list)
                 or len(index["manifests"]) != 1 or not isinstance(index["manifests"][0], dict)
-                or index["manifests"][0].get("digest") != expected["manifest_digest"]
+                or index.get("mediaType") != "application/vnd.oci.image.index.v1+json"
                 or index["manifests"][0].get("platform") != {"architecture": "amd64", "os": "linux"}):
             raise ValueError("unexpected OCI index")
-        manifest = json_object(blob(index["manifests"][0], "application/vnd.oci.image.manifest.v1+json"))
+        manifest_bytes = blob(index["manifests"][0], "application/vnd.oci.image.manifest.v1+json")
+        manifest = json_object(manifest_bytes)
         if (manifest.get("schemaVersion") != 2 or not isinstance(manifest.get("layers"), list)
+                or manifest.get("mediaType") != "application/vnd.oci.image.manifest.v1+json"
                 or not 1 <= len(manifest["layers"]) <= 128):
             raise ValueError("unexpected OCI manifest")
-        config = json_object(blob(manifest["config"], "application/vnd.oci.image.config.v1+json"))
+        config = json_object(blob(manifest.get("config"), "application/vnd.oci.image.config.v1+json"))
         if (not isinstance(config.get("config"), dict) or not isinstance(config["config"].get("Labels"), dict)
-                or manifest["config"]["digest"] != expected["image_config_digest"]
                 or config.get("architecture") != "amd64" or config.get("os") != "linux"
                 or config["config"].get("User") != "65532:65532"
                 or config["config"].get("Entrypoint") != ["/usr/local/bin/" + service]
@@ -664,6 +689,8 @@ def verify_oci(path: Path, expected: dict, service: str, commit: str,
             raise ValueError("OCI image lacks candidate files")
         if set(table) != visited:
             raise ValueError("unexpected OCI members")
+        return {"manifest_digest": index["manifests"][0]["digest"],
+                "image_config_digest": manifest["config"]["digest"], "manifest_bytes": manifest_bytes}
 
 
 def verify(root: Path) -> dict:
@@ -751,6 +778,7 @@ def verify(root: Path) -> dict:
             expected_name=name,
             expected_sha256=expected["manifest_digest"][7:],
         )
+        check_image_inventory(bom, json_object(bom_bytes), record["runtime"]["image"])
     with (root / archive_name).open("rb") as stream:
         check_tar(stream, payload, epoch)
     check_deb(root / deb_name, payload, version, epoch)

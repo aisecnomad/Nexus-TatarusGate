@@ -101,6 +101,7 @@ def sample_container_bom() -> dict:
             },
         ],
         "dependencies": [
+            *svc["dependencies"],
             {
                 "ref": "container:tatarusctl@" + DIGEST_C[:12],
                 "dependsOn": [
@@ -203,6 +204,32 @@ class CycloneDxValidateTests(unittest.TestCase):
         bad_purl["components"][0]["purl"] = "not-a-purl"
         with self.assertRaisesRegex(ValueError, "purl"):
             validator.validate_bom(bad_purl, mode="service")
+
+    def test_release_graph_and_package_identities_are_mandatory(self):
+        for key, value in (("type", []), ("version", None), ("purl", "pkg:cargo/other@1.0.230")):
+            bom = sample_service_bom()
+            bom["components"][0][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validator.validate_bom(bom, mode="service")
+        missing = sample_service_bom()
+        del missing["components"][0]["purl"]
+        with self.assertRaisesRegex(ValueError, "purl"):
+            validator.validate_bom(missing, mode="service")
+        for mode, sample in (("service", sample_service_bom), ("container", sample_container_bom)):
+            bom = sample()
+            del bom["dependencies"]
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "dependency graph"):
+                validator.validate_bom(bom, mode=mode)
+            bom = sample()
+            bom["dependencies"][0]["dependsOn"].pop()
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "unreachable"):
+                validator.validate_bom(bom, mode=mode)
+        for index, key, value in ((0, "name", "other"), (0, "hashes", []),
+                                  (-1, "purl", "pkg:deb/debian/other@14.2.0?arch=amd64")):
+            bom = sample_container_bom()
+            bom["components"][index][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validator.validate_bom(bom, mode="container")
 
     def test_file_loader_rejects_symlinks_duplicate_keys_and_nan(self) -> None:
         with TemporaryDirectory() as tmp:

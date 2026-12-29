@@ -20,6 +20,8 @@ HERE = Path(__file__).resolve().parent
 for folder in (HERE, HERE.parent / "ci"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
+import package_candidate as package  # noqa: E402
+import release_signing as signing  # noqa: E402
 import cyclonedx_validate  # noqa: E402
 import release_candidate as candidate  # noqa: E402
 import release_distribution as dist  # noqa: E402
@@ -30,93 +32,20 @@ IMAGE_REQUEST_NAMESPACE = "container-signing-request-v1@tatarusgate"
 IMAGE_REVIEW_NAMESPACE = "container-distribution-review-v1@tatarusgate"
 CONTAINER_WORKFLOW_ENTRY = ".github/workflows/container-signing.yml"
 DIGEST_REF_RE = re.compile(r"^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$")
-SHA256_PREFIX_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 MAX_ARCHIVE_BYTES = 1 << 30
-MAX_MANIFEST_BYTES = 1 << 20
+REQUEST = "container-request.json"
+INPUTS = {REQUEST: 32 << 10, **{role + ".sig": 4096 for role in signing.REVIEWERS}}
+IMAGE_FILES = {name + suffix: limit for name in candidate.BINARIES
+               for suffix, limit in ((".oci.tar", MAX_ARCHIVE_BYTES), (".cdx.json", 32 << 20))}
+BUNDLES = {name + suffix + ".sigstore.json" for name in candidate.BINARIES
+           for suffix in (".oci.tar", ".oci.manifest.json", ".cdx.json")}
 
 
-def _read_tar_member(archive: tarfile.TarFile, name: str, limit: int) -> bytes:
-    member = archive.getmember(name)
-    if not member.isfile() or member.issym() or member.islnk():
-        raise ValueError(f"OCI archive member {name!r} is not a regular file")
-    if member.size < 0 or member.size > limit:
-        raise ValueError(f"OCI archive member {name!r} exceeds {limit} bytes")
-    extracted = archive.extractfile(member)
-    if extracted is None:
-        raise ValueError(f"unable to read OCI archive member {name!r}")
-    data = extracted.read(limit + 1)
-    if len(data) != member.size or len(data) > limit:
-        raise ValueError(f"OCI archive member {name!r} length mismatch")
-    return data
-
-
-def inspect_oci_archive(path: Path) -> dict:
-    """Verify full OCI archive layout and return manifest/config/archive digests."""
-    with TemporaryDirectory() as tmp:
-        staged = Path(tmp) / "image.oci.tar"
-        rebuild.snapshot(path, staged, MAX_ARCHIVE_BYTES)
-        archive_sha256 = gate.sha256_file(staged)
-        with tarfile.open(staged, "r:") as archive:
-            names: set[str] = set()
-            for member in archive.getmembers():
-                if member.name.startswith("/") or ".." in Path(member.name).parts:
-                    raise ValueError(f"unsafe path in OCI archive: {member.name!r}")
-                if member.issym() or member.islnk():
-                    raise ValueError(f"link member refused in OCI archive: {member.name!r}")
-                names.add(member.name.lstrip("./"))
-            if "oci-layout" not in names or "index.json" not in names:
-                raise ValueError("OCI archive missing oci-layout or index.json")
-
-            def member_name(rel: str) -> str:
-                return rel if rel in {m.name for m in archive.getmembers()} else "./" + rel
-
-            layout = json.loads(_read_tar_member(archive, member_name("oci-layout"), 4096).decode("utf-8"))
-            if not isinstance(layout, dict) or layout.get("imageLayoutVersion") != "1.0.0":
-                raise ValueError("unsupported oci-layout version")
-
-            index = json.loads(_read_tar_member(archive, member_name("index.json"), MAX_MANIFEST_BYTES).decode("utf-8"))
-            manifests = index.get("manifests") if isinstance(index, dict) else None
-            if not isinstance(manifests, list) or len(manifests) != 1:
-                raise ValueError("expected exactly one manifest descriptor in index.json")
-            desc = manifests[0]
-            manifest_digest = desc.get("digest") if isinstance(desc, dict) else None
-            if not isinstance(manifest_digest, str) or not SHA256_PREFIX_RE.fullmatch(manifest_digest):
-                raise ValueError("invalid OCI manifest digest")
-            manifest_hex = manifest_digest[7:]
-            manifest_bytes = _read_tar_member(archive, member_name(f"blobs/sha256/{manifest_hex}"), MAX_MANIFEST_BYTES)
-            if hashlib.sha256(manifest_bytes).hexdigest() != manifest_hex:
-                raise ValueError("OCI manifest blob digest mismatch")
-            manifest = json.loads(manifest_bytes.decode("utf-8"))
-            if not isinstance(manifest, dict):
-                raise ValueError("invalid OCI manifest JSON")
-
-            config_desc = manifest.get("config")
-            config_digest = config_desc.get("digest") if isinstance(config_desc, dict) else None
-            if not isinstance(config_digest, str) or not SHA256_PREFIX_RE.fullmatch(config_digest):
-                raise ValueError("invalid OCI config digest")
-            config_hex = config_digest[7:]
-            config_bytes = _read_tar_member(archive, member_name(f"blobs/sha256/{config_hex}"), MAX_MANIFEST_BYTES)
-            if hashlib.sha256(config_bytes).hexdigest() != config_hex:
-                raise ValueError("OCI config blob digest mismatch")
-
-            layers = manifest.get("layers")
-            if not isinstance(layers, list) or not layers:
-                raise ValueError("OCI manifest has no layers")
-            for layer in layers:
-                ldigest = layer.get("digest") if isinstance(layer, dict) else None
-                if not isinstance(ldigest, str) or not SHA256_PREFIX_RE.fullmatch(ldigest):
-                    raise ValueError("invalid OCI layer digest")
-                lhex = ldigest[7:]
-                lbytes = _read_tar_member(archive, member_name(f"blobs/sha256/{lhex}"), MAX_ARCHIVE_BYTES)
-                if hashlib.sha256(lbytes).hexdigest() != lhex:
-                    raise ValueError(f"OCI layer blob digest mismatch for {ldigest}")
-
-    return {
-        "archive_sha256": archive_sha256,
-        "manifest_digest": manifest_digest,
-        "image_config_digest": config_digest,
-        "manifest_bytes": manifest_bytes,
-    }
+def snapshot_images(source: Path, target: Path) -> None:
+    signing.exact(source, set(IMAGE_FILES))
+    target.mkdir(mode=0o700)
+    for name, limit in IMAGE_FILES.items():
+        rebuild.snapshot(source / name, target / name, limit)
 
 
 def _prepare_cosign(trust: Path, root: Path) -> Path:
@@ -138,7 +67,6 @@ def _verify_blob_signature(
     repository: str,
     tag: str,
     commit: str,
-    workflow_entry: str,
 ) -> None:
     data = dist.load_object(bundle)
     if (
@@ -148,7 +76,7 @@ def _verify_blob_signature(
     ):
         raise ValueError(f"expected a Sigstore v0.3 blob signature for {blob.name}")
     ref = "refs/tags/" + tag
-    identity = f"https://github.com/{repository}/{workflow_entry}@{ref}"
+    identity = f"https://github.com/{repository}/{CONTAINER_WORKFLOW_ENTRY}@{ref}"
     rebuild.run(
         f"Sigstore blob verification for {blob.name}",
         cosign,
@@ -174,44 +102,42 @@ def _verify_blob_signature(
     )
 
 
-def build_image_request(
-    images_dir: Path,
-    *,
-    tag: str,
-    commit: str,
-    review_sha256: str,
-    trust: Path,
-    services: tuple[str, ...] = candidate.BINARIES,
+def image_request(
+    images: Path, *, tag: str, commit: str, review_sha256: str, trust: Path,
+    manifests: Path, reviewed: Path | None = None,
 ) -> dict:
-    """Build canonical container-signing-request-v1@tatarusgate after validating every OCI archive and SBOM."""
-    if not gate.SHA256_RE.fullmatch(review_sha256):
+    """Reconstruct the request from private copies. Signing also requires reviewed service bytes."""
+    if not isinstance(review_sha256, str) or not gate.SHA256_RE.fullmatch(review_sha256):
         raise ValueError("review_sha256 must be 64 lowercase hex characters")
     lock = gate.read_lock(rebuild.HERE / "release.lock")
     tag_oid = rebuild.validate_source(lock, tag, commit)
+    if rebuild.run("tag object", "git", "cat-file", "-t", tag_oid) != b"tag\n":
+        raise ValueError("expected an annotated release tag")
     trusted_root_sha256 = candidate.digest(trust / "trusted_root.json", 4 << 20)
-    if images_dir.is_symlink() or not images_dir.is_dir():
-        raise ValueError("images directory must be a real directory")
-    expected_files = {
-        name + suffix for name in services for suffix in (".oci.tar", ".cdx.json")
-    }
-    actual_files = {p.name for p in images_dir.iterdir()}
-    if not expected_files <= actual_files:
-        missing = sorted(expected_files - actual_files)
-        raise ValueError(f"missing required OCI archives or container SBOMs: {', '.join(missing)}")
-
-    entries: dict[str, dict[str, str]] = {}
-    for name in services:
-        info = inspect_oci_archive(images_dir / f"{name}.oci.tar")
-        sbom_path = images_dir / f"{name}.cdx.json"
-        bom, sbom_sha256 = cyclonedx_validate.load_sbom(sbom_path)
+    manifests.mkdir(mode=0o700)
+    entries = {}
+    base = package.runtime_policy()["image"]
+    for name in candidate.BINARIES:
+        payload = None
+        if reviewed is not None:
+            binary = (reviewed / "binaries" / name).read_bytes()
+            inventory = (reviewed / "inventories" / f"{name}.cdx.json").read_bytes()
+            payload = {f"usr/local/bin/{name}": (binary, 0o555),
+                       f"usr/share/tatarusgate/{name}.cdx.json": (inventory, 0o444)}
+        archive = images / f"{name}.oci.tar"
+        info = package.inspect_oci(archive, name, commit, payload)
+        (manifests / f"{name}.oci.manifest.json").write_bytes(info["manifest_bytes"])
+        bom, sbom_sha256 = cyclonedx_validate.load_sbom(images / f"{name}.cdx.json")
         cyclonedx_validate.validate_bom(
-            bom,
-            mode="container",
-            expected_name=name,
-            expected_sha256=info["manifest_digest"][7:],
+            bom, mode="container", expected_name=name, expected_sha256=info["manifest_digest"][7:],
         )
+        if reviewed is not None:
+            package.check_image_inventory(bom, package.json_object(inventory), base)
+        elif not any(p["name"] == "tatarusgate:base-image" and p["value"] == base
+                     for p in bom["metadata"]["component"]["properties"]):
+            raise ValueError("container base image differs from the pinned runtime")
         entries[name] = {
-            "archive_sha256": info["archive_sha256"],
+            "archive_sha256": gate.sha256_file(archive),
             "manifest_digest": info["manifest_digest"],
             "image_config_digest": info["image_config_digest"],
             "sbom_sha256": sbom_sha256,
@@ -221,78 +147,85 @@ def build_image_request(
         "repository": lock["RELEASE_SOURCE_REPOSITORY"],
         "repository_id": lock["RELEASE_SOURCE_REPOSITORY_ID"],
         "owner_id": lock["RELEASE_SOURCE_OWNER_ID"],
-        "tag": tag,
-        "tag_oid": tag_oid,
-        "commit": commit,
+        "tag": tag, "tag_oid": tag_oid, "commit": commit,
         "review_sha256": review_sha256,
         "trusted_root_sha256": trusted_root_sha256,
         "images": entries,
     }
 
 
-def verify_signed_archives(
-    images_dir: Path,
-    signatures_dir: Path,
-    trust: Path,
-    *,
-    tag: str,
-    commit: str,
-    review_sha256: str,
-    proofs: Path | None = None,
-    services: tuple[str, ...] = candidate.BINARIES,
-    workflow_entry: str = CONTAINER_WORKFLOW_ENTRY,
-) -> dict:
-    """Verify OCI archives, container CycloneDX SBOMs, keyless Cosign bundles, and optional multi-party endorsements."""
-    request = build_image_request(
-        images_dir,
-        tag=tag,
-        commit=commit,
-        review_sha256=review_sha256,
-        trust=trust,
-        services=services,
-    )
-    if signatures_dir.is_symlink() or not signatures_dir.is_dir():
-        raise ValueError("signatures directory must be a real directory")
+def approved_request(path: Path, digest: str, request: dict) -> bytes:
+    record = candidate.encode(request)
+    if hashlib.sha256(record).hexdigest() != digest or path.read_bytes() != record:
+        raise ValueError("container request differs from the protected approval")
+    return record
 
-    bundle_hashes: dict[str, str] = {}
+
+def authorize(args: argparse.Namespace) -> None:
+    """Stage only images containing independently rebuilt and production-reviewed services."""
+    lock = gate.read_lock(rebuild.HERE / "release.lock")
+    signing.check_protected_push(lock, args.tag, args.commit, CONTAINER_WORKFLOW_ENTRY)
+    args.output.mkdir(mode=0o700)
+    with TemporaryDirectory(dir=args.output) as directory:
+        private = Path(directory)
+        # This runs the same service gate, including the annotated tag, builder signature,
+        # exact public inventories and two independent maintainer approvals.
+        services = private / "services"
+        signing.authorize_services(argparse.Namespace(
+            tag=args.tag, commit=args.commit, input_commit=args.input_commit,
+            request_sha256=args.service_request_sha256, binaries=args.binaries,
+            trust=args.trust, output=services,
+        ))
+        reviewed = services / "reviewed"
+        service_request = dist.load_object(reviewed / "request.json")
+        approvals = private / "approvals"
+        approvals.mkdir()
+        signing.read_approved_tree(args.input_commit, args.tag, approvals, "container-release-requests", INPUTS)
+        staged = private / "staged"
+        staged.mkdir()
+        snapshot_images(args.images, staged / "images")
+        request = image_request(
+            staged / "images", tag=args.tag, commit=args.commit,
+            review_sha256=service_request["review_sha256"], trust=reviewed,
+            manifests=staged / "manifests", reviewed=reviewed,
+        )
+        record = approved_request(approvals / REQUEST, args.request_sha256, request)
+        for role in signing.REVIEWERS:
+            candidate.verify_role(role, args.trust, approvals, record, IMAGE_REQUEST_NAMESPACE)
+        (approvals / REQUEST).rename(staged / REQUEST)
+        (reviewed / "trusted_root.json").rename(staged / "trusted_root.json")
+        staged.rename(args.output / "reviewed")
+
+
+def verify_signed_archives(
+    images_dir: Path, signatures_dir: Path, trust: Path, *, tag: str, commit: str,
+    approved: Path, request_sha256: str, proofs: Path | None = None,
+) -> dict:
+    """Verify the protected request, OCI graph, inventories and all fifteen signatures."""
+    signing.exact(signatures_dir, BUNDLES)
+    bundle_hashes = {}
     with TemporaryDirectory() as directory:
         root = Path(directory).resolve()
+        rebuild.snapshot(approved, root / REQUEST, INPUTS[REQUEST])
+        if gate.sha256_file(root / REQUEST) != request_sha256:
+            raise ValueError("unexpected container request digest")
+        original = dist.load_object(root / REQUEST)
         cosign = _prepare_cosign(trust, root)
-        for name in services:
-            with TemporaryDirectory(dir=root) as staged_dir:
-                staged = Path(staged_dir)
-                oci_blob = staged / f"{name}.oci.tar"
-                rebuild.snapshot(images_dir / f"{name}.oci.tar", oci_blob, MAX_ARCHIVE_BYTES)
-                info = inspect_oci_archive(oci_blob)
-                if info["archive_sha256"] != request["images"][name]["archive_sha256"]:
-                    raise ValueError(f"{name}.oci.tar changed during verification")
-
-                manifest_blob = staged / f"{name}.oci.manifest.json"
-                manifest_blob.write_bytes(info["manifest_bytes"])
-
-                sbom_blob = staged / f"{name}.cdx.json"
-                rebuild.snapshot(images_dir / f"{name}.cdx.json", sbom_blob, 32 << 20)
-                if gate.sha256_file(sbom_blob) != request["images"][name]["sbom_sha256"]:
-                    raise ValueError(f"{name}.cdx.json changed during verification")
-
-                for blob, bundle_name in (
-                    (oci_blob, f"{name}.oci.tar.sigstore.json"),
-                    (manifest_blob, f"{name}.oci.manifest.json.sigstore.json"),
-                    (sbom_blob, f"{name}.cdx.json.sigstore.json"),
-                ):
-                    bundle = staged / bundle_name
-                    rebuild.snapshot(signatures_dir / bundle_name, bundle, gate.MAX_ENVELOPE_BYTES)
-                    bundle_hashes[bundle_name] = gate.sha256_file(bundle)
-                    _verify_blob_signature(
-                        cosign,
-                        root,
-                        blob,
-                        bundle,
-                        repository=request["repository"],
-                        tag=tag,
-                        commit=commit,
-                        workflow_entry=workflow_entry,
-                    )
+        snapshot_images(images_dir, root / "images")
+        request = image_request(
+            root / "images", tag=tag, commit=commit, review_sha256=original["review_sha256"],
+            trust=root, manifests=root / "manifests",
+        )
+        approved_request(root / REQUEST, request_sha256, request)
+        for name in candidate.BINARIES:
+            for blob in (root / "images" / f"{name}.oci.tar",
+                         root / "manifests" / f"{name}.oci.manifest.json",
+                         root / "images" / f"{name}.cdx.json"):
+                bundle = root / (blob.name + ".sigstore.json")
+                rebuild.snapshot(signatures_dir / bundle.name, bundle, gate.MAX_ENVELOPE_BYTES)
+                bundle_hashes[bundle.name] = gate.sha256_file(bundle)
+                _verify_blob_signature(cosign, root, blob, bundle, repository=request["repository"],
+                                       tag=tag, commit=commit)
 
     record_obj = {
         "schema": IMAGE_REVIEW_NAMESPACE,
@@ -309,7 +242,7 @@ def verify_signed_archives(
             keys.add(key)
 
     return {
-        "gate": "signed-container-distribution-only",
+        "gate": "signed-container-distribution-only" if proofs is not None else "awaiting-distribution-review",
         "record_sha256": hashlib.sha256(record).hexdigest(),
         "multi_party_verified": proofs is not None,
         "distribution": record_obj,
@@ -322,7 +255,6 @@ def verify_registry_image(
     *,
     tag: str,
     commit: str,
-    workflow_entry: str = CONTAINER_WORKFLOW_ENTRY,
     verify_sbom_attestation: bool = True,
 ) -> dict:
     """Verify a digest-pinned registry image and optional CycloneDX attestation with Cosign v3."""
@@ -332,7 +264,7 @@ def verify_registry_image(
     tag_oid = rebuild.validate_source(lock, tag, commit)
     repository = lock["RELEASE_SOURCE_REPOSITORY"]
     ref = "refs/tags/" + tag
-    identity = f"https://github.com/{repository}/{workflow_entry}@{ref}"
+    identity = f"https://github.com/{repository}/{CONTAINER_WORKFLOW_ENTRY}@{ref}"
     with TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         cosign = _prepare_cosign(trust, root)
@@ -393,13 +325,20 @@ def main(argv: list[str] | None = None) -> int:
     p_req.add_argument("--commit", required=True)
     p_req.add_argument("--review-sha256", required=True)
 
+    authorize_cmd = sub.add_parser("authorize")
+    for field in ("images", "binaries", "trust", "output"):
+        authorize_cmd.add_argument("--" + field, type=Path, required=True)
+    for field in ("tag", "commit", "input-commit", "service-request-sha256", "request-sha256"):
+        authorize_cmd.add_argument("--" + field, required=True)
+
     p_arch = sub.add_parser("verify-archive")
     p_arch.add_argument("--images", type=Path, required=True)
     p_arch.add_argument("--signatures", type=Path, required=True)
     p_arch.add_argument("--trust", type=Path, required=True)
     p_arch.add_argument("--tag", required=True)
     p_arch.add_argument("--commit", required=True)
-    p_arch.add_argument("--review-sha256", required=True)
+    p_arch.add_argument("--request", type=Path, required=True)
+    p_arch.add_argument("--request-sha256", required=True)
     p_arch.add_argument("--proofs", type=Path)
 
     p_reg = sub.add_parser("verify-registry")
@@ -412,14 +351,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.action == "request":
-            out = build_image_request(
-                args.images,
-                tag=args.tag,
-                commit=args.commit,
-                review_sha256=args.review_sha256,
-                trust=args.trust,
-            )
+            with TemporaryDirectory() as directory:
+                root = Path(directory)
+                snapshot_images(args.images, root / "images")
+                out = image_request(root / "images", tag=args.tag, commit=args.commit,
+                                    review_sha256=args.review_sha256, trust=args.trust,
+                                    manifests=root / "manifests")
             sys.stdout.buffer.write(candidate.encode(out))
+        elif args.action == "authorize":
+            authorize(args)
         elif args.action == "verify-archive":
             out = verify_signed_archives(
                 args.images,
@@ -427,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.trust,
                 tag=args.tag,
                 commit=args.commit,
-                review_sha256=args.review_sha256,
+                approved=args.request, request_sha256=args.request_sha256,
                 proofs=args.proofs,
             )
             sys.stdout.buffer.write(candidate.encode(out))
@@ -440,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_sbom_attestation=not args.skip_sbom_attestation,
             )
             sys.stdout.buffer.write(candidate.encode(out))
-    except (OSError, ValueError, tarfile.TarError, KeyError) as error:
+    except (OSError, ValueError, tarfile.TarError, KeyError, TypeError, RecursionError, EOFError) as error:
         print(f"container distribution refused: {error}", file=sys.stderr)
         return 1
     return 0
