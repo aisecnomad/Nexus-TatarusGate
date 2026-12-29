@@ -1,44 +1,152 @@
-"""Offline checks for the test-environment qualification driver."""
+"""Offline regression tests for the disposable kind diagnostics."""
 
-import hashlib
+from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 import sys
-import tempfile
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import qualify_kind  # noqa: E402
+import qualify_kind as diagnostic
+from qualify_kind import commission
 
 
-class StoreSnapshot(unittest.TestCase):
-    def test_parse_store_accepts_a_checksummed_snapshot(self):
-        payload = json.dumps(
-            {"records": {"sample-1": {"notes": []}}, "journal": [], "next_note": 1},
-            separators=(",", ":"),
-        ).encode()
-        parsed = qualify_kind.parse_store(hashlib.sha256(payload).digest() + payload)
-        self.assertEqual(parsed["record_ids"], ["sample-1"])
-        self.assertEqual(parsed["journal_entries"], 0)
-        self.assertEqual(parsed["notes"], {"sample-1": 0})
+class KindDiagnostics(unittest.TestCase):
+    def mock(self, module, name, **kwargs):
+        replacement = patch.object(module, name, **kwargs)
+        self.addCleanup(replacement.stop)
+        return replacement.start()
 
-    def test_parse_store_refuses_a_changed_checksum(self):
-        payload = b'{"records":{},"journal":[],"next_note":1}'
-        with self.assertRaisesRegex(ValueError, "checksum"):
-            qualify_kind.parse_store(b"\x00" * 32 + payload)
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.out = self.root / "public"
+        self.uids = {commission.CHECKER: "private-uid"}
+        self.read = {
+            "root_status": 200, "gateway_status": 200,
+            "record_id_matched": True, "record_content_matched": True,
+            "reason": "private-text", "body": "private-body",
+        }
+        self.receipt = {
+            "success": True,
+            "read": self.read,
+            "pods": self.uids,
+            "network_isolation": {
+                "caller_to_gateway_8443_allowed": True,
+                "caller_to_connector_8443_denied": True,
+                "gateway_to_connector_8443_allowed": True,
+                "connector_to_every_other_service_denied": True,
+                "probes": "private-data",
+            },
+        }
+        self.mock(commission, "output", side_effect=[b"a" * 40, b""])
+        chart = self.root / "chart"
+        chart.write_bytes(b"chart")
+        self.mock(commission, "packaged", return_value=(chart, "archive", "service", "b" * 64))
+        self.mock(commission, "public_image", return_value="image")
+        self.mock(commission, "fixtures", side_effect=self.populate)
+        self.cluster = self.mock(commission, "new_cluster", return_value=nullcontext(("cluster", "config", {})))
+        self.mock(commission, "import_images")
+        self.checked = self.mock(commission, "checked")
+        self.mock(commission, "commission", return_value=self.receipt)
+        self.observed = self.mock(commission, "observed_identities", return_value=(self.uids, "gateway"))
+        pods = {commission.stateful_pod_name("connector"): {"status": {"podIP": "192.0.2.1"}}}
+        self.mock(commission, "snapshot", return_value=pods)
+        self.verify = self.mock(commission, "verified_pods")
+        self.mock(commission, "service_ports")
+        self.inventory = self.mock(diagnostic, "save_inventory", return_value={"accepted": True, "raw": "private"})
+        self.start = self.mock(diagnostic, "start_probe")
+        self.delete = self.mock(diagnostic, "delete_probe")
+        self.tcp = self.mock(commission, "tcp_probe", side_effect=["open", "timeout", "open"])
+        sample = {"ok": True, "elapsed_ns": 123, "observation": self.read.copy()}
+        self.smoke = self.mock(diagnostic, "smoke", return_value=sample)
 
-    def test_read_bounded_refuses_symlinks_and_oversized_files(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            target = root / "target"
-            target.write_bytes(b"12345")
-            link = root / "link"
-            link.symlink_to(target)
-            with self.assertRaises(OSError):
-                qualify_kind.read_bounded(link, 16)
-            with self.assertRaisesRegex(ValueError, "exceeds"):
-                qualify_kind.read_bounded(target, 4)
-            self.assertEqual(qualify_kind.read_bounded(target, 5), b"12345")
+    def populate(self, mode, fixture, service, image):
+        (fixture / "records.json").write_text(json.dumps([{"body": "private-body"}]))
+        (fixture / "pod-uids.json").write_text(json.dumps(self.uids))
+        for name in ("trust-root-sha256.txt", "wal-access-sha256.txt"):
+            (fixture / name).write_text("c" * 64)
+
+    def run_cli(self, *args):
+        argv = ["qualify_kind.py", str(self.root), "--output", str(self.out), *args]
+        with patch.object(sys, "argv", argv), patch.dict(os.environ), patch.object(os, "umask"):
+            diagnostic.main()
+        return json.loads((self.out / "run-report.json").read_text())
+
+    def test_only_sanitized_diagnostics_and_all_claims_open(self):
+        report = self.run_cli()
+        self.assertEqual({p.name for p in self.out.iterdir()}, {"run-report.json", "commissioned-read.json"})
+        for path in self.out.iterdir():
+            self.assertNotIn("private", path.read_text())
+            record = json.loads(path.read_text())
+            self.assertEqual(record["scope"], "diagnostic")
+            self.assertEqual(record["profile"], "test-environment")
+            self.assertIs(record["release_authorized"], False)
+        self.assertEqual(report["accepted_claims"], 0)
+        self.assertEqual(set(report["claims"]), {f"RC-{n}" for n in range(1, 11)})
+        for claim in report["claims"].values():
+            self.assertEqual(claim["status"], "open")
+            self.assertTrue(claim["reason"])
+        self.assertEqual(len(report["read_samples"]), 1)
+        self.assertEqual(self.smoke.call_args.args[2], self.uids)
+        self.assertEqual(self.verify.call_count, 2)
+        self.assertEqual(self.start.call_args.args[1:], (commission.GATEWAY_PROBE, "gateway", "image"))
+        self.assertFalse(self.start.call_args.kwargs)
+        self.delete.assert_called_once()
+        self.assertEqual(self.checked.call_count, 3)  # namespace, original checker, chart
+        self.assertFalse(self.cluster.call_args.kwargs)
+        self.assertFalse(self.inventory.call_args.args[1].exists())
+
+    def test_changed_checker_fails_before_any_read(self):
+        self.observed.return_value = ({commission.CHECKER: "replacement"}, "gateway")
+        with self.assertRaisesRegex(RuntimeError, "identities changed"):
+            self.run_cli()
+        self.smoke.assert_not_called()
+        self.assertFalse((self.out / "run-report.json").exists())
+
+    def test_inventory_failure_blocks_probe(self):
+        self.inventory.return_value = {"accepted": False}
+        with self.assertRaisesRegex(RuntimeError, "inventory"):
+            self.run_cli()
+        self.start.assert_not_called()
+
+    def test_refusal_cannot_prove_isolation_and_probe_is_removed(self):
+        self.tcp.side_effect = ["open", "refused", "open"]
+        with self.assertRaisesRegex(RuntimeError, "isolation"):
+            self.run_cli()
+        self.delete.assert_called_once()
+        self.smoke.assert_not_called()
+
+    def test_failed_initial_read_blocks_exercise(self):
+        self.read["record_id_matched"] = False
+        with self.assertRaisesRegex(SystemExit, "read diagnostic failed"):
+            self.run_cli()
+        self.inventory.assert_not_called()
+
+    def test_bad_sample_blocks_success_report(self):
+        self.smoke.return_value["observation"]["record_content_matched"] = False
+        with self.assertRaisesRegex(RuntimeError, "read diagnostic failed"):
+            self.run_cli()
+        self.assertFalse((self.out / "run-report.json").exists())
+
+    def test_scheduled_reads_include_start_and_end(self):
+        clock = self.mock(diagnostic.time, "monotonic_ns", return_value=0)
+
+        def advance(seconds):
+            clock.return_value += int(seconds * 1_000_000_000)
+
+        self.mock(diagnostic.time, "sleep", side_effect=advance)
+        report = self.run_cli("--sample-minutes", "2")
+        self.assertEqual([s["offset_ns"] for s in report["read_samples"]], [0, 60_000_000_000, 120_000_000_000])
+
+    def test_invalid_duration_stops_before_cluster_creation(self):
+        for minutes in ("-1", "61"):
+            with self.subTest(minutes=minutes), self.assertRaises(SystemExit), patch.object(sys, "stderr"):
+                self.run_cli("--sample-minutes", minutes)
+        self.cluster.assert_not_called()
 
 
 if __name__ == "__main__":
