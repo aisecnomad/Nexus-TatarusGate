@@ -11,7 +11,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -1405,7 +1405,12 @@ fn read_bounded(path: &Path, part: IdentityPart) -> Result<Zeroizing<Vec<u8>>, I
         path: path.to_owned(),
         source,
     };
-    let file = File::open(path).map_err(read_error)?;
+    // Without `NONBLOCK` the open of a pipe waits for a writer, before any check runs.
+    let file = File::options()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+        .open(path)
+        .map_err(read_error)?;
     // The checks use the metadata of the open handle, so they describe the
     // file that is then read and not whatever the path names a moment later.
     let metadata = file.metadata().map_err(read_error)?;

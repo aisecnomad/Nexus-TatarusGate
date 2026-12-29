@@ -104,6 +104,8 @@ until the first stable release.
   asked for and not taken, and refuses its next read as overloaded. Before, a
   reader that took none of its pages could fill the memory of every replica,
   and the gateway's writes then found no quorum.
+- A pipe in place of a workload's certificate, key or trust bundle file is
+  refused at once. Before, the process waited for a writer without a deadline.
 
 ## [Engineering checkpoint] - 2026-12-19
 

@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
+use rustix::fs::{CWD, FileType, Mode, mknodat};
 use tatarus_core::ManualClock;
 use tatarus_devpki::{DevCa, IssuedIdentity};
 use tatarus_net::{
@@ -264,6 +265,33 @@ fn files_that_are_not_usable_identity_material_are_refused() {
             ..
         }
     ));
+
+    // A pipe where a file belongs is refused at once: nothing waits for a writer. The
+    // load runs on a thread of its own, so a wait fails the test instead of hanging it.
+    for part in [
+        IdentityPart::CertificateChain,
+        IdentityPart::PrivateKey,
+        IdentityPart::TrustBundle,
+    ] {
+        let files = Files::with(&issued, pki.ca.bundle_pem());
+        let path = match part {
+            IdentityPart::CertificateChain => &files.paths.certificate_chain,
+            IdentityPart::PrivateKey => &files.paths.private_key,
+            IdentityPart::TrustBundle => &files.paths.trust_bundle,
+        };
+        fs::remove_file(path).unwrap();
+        mknodat(CWD, path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        let (done, loaded) = std::sync::mpsc::channel();
+        let paths = files.paths.clone();
+        std::thread::spawn(move || done.send(WorkloadIdentity::from_files(&paths).err()));
+        let error = loaded
+            .recv_timeout(PATIENCE)
+            .unwrap_or_else(|_| panic!("a pipe at the {part} made the load wait"));
+        assert!(
+            matches!(&error, Some(IdentityError::NotAFile { part: p, .. }) if *p == part),
+            "{part}: {error:?}"
+        );
+    }
 
     // Empty or not PEM at all.
     for part in [
