@@ -149,7 +149,8 @@ struct ServeArgs {
     #[arg(long, requires = "annotation_authority")]
     approval_rp_id: Option<String>,
     /// Isolated engineering only. Share process authority with the Token
-    /// Service for one supervised annotation. Both listeners must be loopback.
+    /// Service for one supervised annotation. Both listeners default to
+    /// loopback-only admission unless the test Pod listener is enabled.
     #[arg(long, requires_all = ["annotation_authority", "refresh_working_certificates",
         "envoy_client_certificate_chain", "envoy_client_private_key", "security_adapters"],
         conflicts_with = "evaluation_adapters")]

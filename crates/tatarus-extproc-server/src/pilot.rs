@@ -47,16 +47,22 @@ pub(super) fn check_binds_for(
         .parse()
         .context("pilot requires a numeric Token Service address")?;
     let diagnostic = if test_environment_listen {
-        "pilot requires distinct listeners with nonzero ports and a loopback Token Service"
+        "pilot requires an explicit unicast listener, a distinct loopback Token Service and nonzero ports"
     } else {
         "pilot requires distinct loopback listeners with nonzero ports"
     };
+    // Opting in must not expose the pilot on every interface via --listen's default.
+    let ip = listen.ip().to_canonical();
+    let pod_address = test_environment_listen
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && ip != std::net::Ipv4Addr::BROADCAST;
     ensure!(
-        (listen.ip().is_loopback() || test_environment_listen)
+        (listen.ip().is_loopback() || pod_address)
             && bind.ip().is_loopback()
             && listen.port() != 0
             && bind.port() != 0
-            && listen != bind,
+            && (ip, listen.port()) != (bind.ip(), bind.port()),
         diagnostic
     );
     Ok(bind)
@@ -187,9 +193,29 @@ mod tests {
         }
         assert!(check_binds_for("0.0.0.0:9443".parse().unwrap(), "[::1]:9555", false).is_err());
         assert!(check_binds_for(listen, "[::1]:9555", false).is_ok());
-        assert!(check_binds_for("0.0.0.0:9443".parse().unwrap(), "[::1]:9555", true).is_ok());
+    }
+
+    #[test]
+    fn test_pilot_requires_an_explicit_listener_and_a_loopback_token_service() {
+        for address in [
+            "0.0.0.0:9443",
+            "[::]:9443",
+            "[::ffff:0.0.0.0]:9443",
+            "255.255.255.255:9443",
+            "224.0.0.1:9443",
+            "[ff02::1]:9443",
+            "10.1.2.3:0",
+            "[::ffff:127.0.0.1]:9555",
+        ] {
+            assert!(check_binds_for(address.parse().unwrap(), "127.0.0.1:9555", true).is_err());
+        }
+        for address in ["10.1.2.3:9443", "[fd00::1]:9443"] {
+            let listen = address.parse().unwrap();
+            assert!(check_binds_for(listen, "[::1]:9555", true).is_ok());
+            assert!(check_binds_for(listen, "[::1]:9555", false).is_err());
+        }
         let error =
-            check_binds_for("0.0.0.0:9443".parse().unwrap(), "0.0.0.0:9555", true).unwrap_err();
+            check_binds_for("10.1.2.3:9443".parse().unwrap(), "0.0.0.0:9555", true).unwrap_err();
         assert!(error.to_string().contains("loopback Token Service"));
     }
 }
