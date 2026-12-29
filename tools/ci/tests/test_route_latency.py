@@ -201,7 +201,7 @@ class RouteLatencyTests(unittest.TestCase):
                        digest(second.read_bytes()), "--commit", "a" * 40,
                        "--deployment-sha256", "b" * 64, "--environment", "lab", "--scope", "fixture"]
             argv = [str(first), str(second), *options]
-            result = subprocess.run([sys.executable, "-I", route_latency.__file__, *argv],
+            result = subprocess.run([sys.executable, "-I", "-B", route_latency.__file__, *argv],
                                     capture_output=True, text=True, check=True)
             self.assertEqual(json.loads(result.stdout)["capture_sha256"], digest(second.read_bytes()))
             for flag in options[::2]:

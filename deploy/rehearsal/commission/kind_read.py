@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Commission a newly created three-node kind + Calico cluster, verify NetworkPolicy isolation, and check one ordinary read."""
+"""Commission a newly created three-node kind + Calico cluster, verify NetworkPolicy isolation, check one ordinary read, and list its receipt log records as an enrolled audit reader."""
 
 import argparse
 from contextlib import contextmanager
@@ -12,6 +12,7 @@ import re
 import secrets
 import subprocess
 import tempfile
+import threading
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -28,7 +29,41 @@ CHECKER = f"{RELEASE}-smoke-client"
 GATEWAY_PROBE = f"{RELEASE}-gateway-network-probe"
 PROCESSOR_PROBE = f"{RELEASE}-processor-network-probe"
 CONNECTOR_PROBE = f"{RELEASE}-connector-network-probe"
+AUDITOR = f"{RELEASE}-auditor"
+AUDITOR_LABELS = {"tatarusgate.io/commission-auditor": "true"}
+# The auditor Pod's containers in the order they run, each with the image it uses.
+AUDITOR_CONTAINERS = (("wait", "client"), ("stage", "services"), ("export", "services"), ("reader", "client"))
 DOMAIN = "spiffe://drill.example/"
+# The smoke client calls the gateway under this identity.
+AGENT_IDENTITY = DOMAIN + "ns/finance/sa/refund-agent"
+PROCESSOR_IDENTITY = DOMAIN + "ns/gateway/sa/engine"
+TOKEN_SERVICE_IDENTITY = DOMAIN + "ns/tatarus-system/sa/token-service"
+WAL_IDENTITIES = tuple(DOMAIN + "ns/tatarus-system/sa/" + role for role in WALS)
+# The fixture's signed WAL access document names this deployment.
+WAL_DEPLOYMENT = "local-drill"
+EXPORT_SCHEMA = "tatarusgate/wal-export/v1"
+# The custody profile the audit reader's configuration selects, as the listing names it.
+EXPORT_PROFILE = "production"
+# How the fixture's trust roots say their keys are held.
+ROOT_CUSTODY = "evaluation"
+# The export command creates the last directory and writes records.json in it.
+EXPORT_PARENT = "/export/private"
+EXPORT_DIRECTORY = EXPORT_PARENT + "/wal"
+# One read leaves four records. A listing this large is not the rehearsal's.
+EXPORT_LIMIT = 1 << 20
+# The kinds one governed read writes, and how many records of each.
+READ_RECORDS = {"dispatch_intent": 1, "dispatch_outcome": 1, "mint_record": 2}
+# Every kind of statement a receipt log holds.
+STATEMENT_KINDS = (
+    "task_grant",
+    "dispatch_intent",
+    "dispatch_outcome",
+    "mint_record",
+    "approval_use",
+    "revocation_accepted",
+)
+HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+TRANSACTION = re.compile(r"del-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 READ_REASONS = (
     "stale_freshness",
@@ -283,6 +318,12 @@ def values(service, envoy, roots, wal_access, *, drill_timing=False):
         "namespaceLabels": {"kubernetes.io/metadata.name": NAMESPACE},
         "podLabels": {"tatarusgate.io/commission-caller": "true"},
     }
+    # The auditor Pod carries its own label and not the callers' one. The chart
+    # opens the three WAL replicas to it and nothing else.
+    reader = {
+        "namespaceLabels": {"kubernetes.io/metadata.name": NAMESPACE},
+        "podLabels": dict(AUDITOR_LABELS),
+    }
     return {
         "images": {"services": service, "envoy": envoy},
         "imagePullPolicy": "Never",
@@ -297,14 +338,14 @@ def values(service, envoy, roots, wal_access, *, drill_timing=False):
         "walAccess": {"version": 1, "sha256": wal_access},
         "evaluationAdapters": True,
         "identities": {
-            "agent": DOMAIN + "ns/finance/sa/refund-agent",
+            "agent": AGENT_IDENTITY,
             "gateway": DOMAIN + "ns/gateway/sa/envoy",
-            "processor": DOMAIN + "ns/gateway/sa/engine",
+            "processor": PROCESSOR_IDENTITY,
             "envoyClient": DOMAIN + "ns/gateway/sa/envoy-client",
             "connector": DOMAIN + "ns/finance/sa/records-connector",
-            "tokenService": DOMAIN + "ns/tatarus-system/sa/token-service",
+            "tokenService": TOKEN_SERVICE_IDENTITY,
             "revocation": DOMAIN + "ns/rehearsal/sa/authority",
-            "wal": [DOMAIN + "ns/tatarus-system/sa/" + r for r in WALS],
+            "wal": list(WAL_IDENTITIES),
         },
         "bootstrap": {
             "backend": True,
@@ -323,6 +364,7 @@ def values(service, envoy, roots, wal_access, *, drill_timing=False):
         },
         "client": selectors,
         "tokenEntry": selectors,
+        "walReader": reader,
     }
 
 
@@ -371,6 +413,176 @@ def checker(image):
                         ],
                     },
                 }
+            ],
+        },
+    }
+
+
+def auditor_policy():
+    """The one-shot audit Pod may contact cluster DNS and this release's WAL only."""
+    return {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": AUDITOR},
+        "spec": {
+            "podSelector": {"matchLabels": dict(AUDITOR_LABELS)},
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [],
+            "egress": [
+                {
+                    "to": [{
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                        "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+                    }],
+                    "ports": [{"protocol": protocol, "port": 53} for protocol in ("UDP", "TCP")],
+                },
+                {
+                    "to": [{"podSelector": {"matchLabels": {
+                        "app.kubernetes.io/name": "tatarusgate",
+                        "app.kubernetes.io/instance": RELEASE,
+                        "app.kubernetes.io/component": "wal",
+                    }}}],
+                    "ports": [{"protocol": "TCP", "port": 8443}],
+                },
+            ],
+        },
+    }
+
+
+def create_auditor(kube, service, client):
+    # The Helm release's egress rules select only its own workloads.
+    for resource in (auditor_policy(), auditor(service, client)):
+        checked(*kube, "create", "-f", "-", input=json.dumps(resource).encode())
+
+
+def auditor(service, client):
+    """Pod that lists the receipt log once, as the enrolled audit reader, when the harness releases it.
+
+    The Pod exists before identities are issued, so its UID can be bound into its SVID.
+    Its first init container holds the export back until the governed read is done.
+    """
+    # The loop ends once the marker exists and fails at its deadline. The two
+    # seconds let the command that made the marker end before its container does.
+    gate = (
+        "import os, sys, time\n"
+        "deadline = time.monotonic() + 1500\n"
+        "while time.monotonic() < deadline:\n"
+        "    if os.path.lexists('/gate/release'):\n"
+        "        time.sleep(2)\n"
+        "        sys.exit(0)\n"
+        "    time.sleep(1)\n"
+        "sys.exit(1)\n"
+    )
+
+    def container(name, image, command, limits, mounts):
+        return {
+            "name": name,
+            "image": image,
+            "imagePullPolicy": "Never",
+            "command": command,
+            "securityContext": {
+                "allowPrivilegeEscalation": False,
+                "readOnlyRootFilesystem": True,
+                "capabilities": {"drop": ["ALL"]},
+            },
+            "resources": {"limits": limits},
+            "volumeMounts": mounts,
+        }
+
+    python = ["python3", "-I", "-B", "-c"]
+    tatarusctl = "/usr/local/bin/tatarusctl"
+    small = {"cpu": "250m", "memory": "64Mi"}
+    large = {"cpu": "500m", "memory": "128Mi"}
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": AUDITOR, "labels": dict(AUDITOR_LABELS)},
+        "spec": {
+            "automountServiceAccountToken": False,
+            "restartPolicy": "Never",
+            "enableServiceLinks": False,
+            "nodeSelector": {"kubernetes.io/os": "linux", "kubernetes.io/arch": "amd64"},
+            # One account for every container. No container names another.
+            "securityContext": {
+                "runAsNonRoot": True,
+                "runAsUser": 65532,
+                "runAsGroup": 65532,
+                "fsGroup": 65532,
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+            "initContainers": [
+                # The harness runs its TCP probes here and creates the marker here.
+                container("wait", client, [*python, gate], small, [{"name": "gate", "mountPath": "/gate"}]),
+                # Copies the identity and the configuration, mode 0400, under the account
+                # that reads them, and creates the state directory and the parent of the listing.
+                container(
+                    "stage",
+                    service,
+                    [
+                        tatarusctl,
+                        "stage-runtime",
+                        "--copy-dir",
+                        "/source/identity:/work/identity",
+                        "--copy-dir",
+                        "/source/config:/work/config",
+                        "--mkdir",
+                        "0700:/var/lib/tatarus/private",
+                        "--mkdir",
+                        "0700:" + EXPORT_PARENT,
+                    ],
+                    large,
+                    [
+                        {"name": "identity-source", "mountPath": "/source/identity", "readOnly": True},
+                        {"name": "config-source", "mountPath": "/source/config", "readOnly": True},
+                        {"name": "inputs", "mountPath": "/work"},
+                        {"name": "state", "mountPath": "/var/lib/tatarus"},
+                        {"name": "result", "mountPath": "/export"},
+                    ],
+                ),
+            ],
+            "containers": [
+                # Runs once. restartPolicy Never keeps a failed export failed.
+                container(
+                    "export",
+                    service,
+                    [
+                        tatarusctl,
+                        "export-wal",
+                        "--config",
+                        "/run/tatarus/config/export.json",
+                        "--output",
+                        EXPORT_DIRECTORY,
+                    ],
+                    large,
+                    [
+                        {"name": "inputs", "mountPath": "/run/tatarus", "readOnly": True},
+                        {"name": "state", "mountPath": "/var/lib/tatarus"},
+                        {"name": "result", "mountPath": "/export"},
+                    ],
+                ),
+                # Holds no key. The harness reads the listing through it. It outlives the
+                # longest diagnostic run, which checks this Pod again an hour after the read.
+                container(
+                    "reader",
+                    client,
+                    [*python, "import time; time.sleep(10800)"],
+                    small,
+                    [{"name": "result", "mountPath": "/export", "readOnly": True}],
+                ),
+            ],
+            "volumes": [
+                {"name": "gate", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}},
+                {
+                    "name": "identity-source",
+                    "secret": {"secretName": RELEASE + "-auditor-identity", "defaultMode": 0o400},
+                },
+                {
+                    "name": "config-source",
+                    "configMap": {"name": RELEASE + "-auditor-config", "defaultMode": 0o400},
+                },
+                {"name": "inputs", "emptyDir": {"medium": "Memory", "sizeLimit": "4Mi"}},
+                {"name": "state", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}},
+                {"name": "result", "emptyDir": {"medium": "Memory", "sizeLimit": "4Mi"}},
             ],
         },
     }
@@ -505,7 +717,7 @@ def snapshot(kube):
 
 
 def observed_identities(kube):
-    expected_stateful = {CHECKER, *(stateful_pod_name(role) for role in STATEFUL_ROLES)}
+    expected_stateful = {CHECKER, AUDITOR, *(stateful_pod_name(role) for role in STATEFUL_ROLES)}
     deadline = time.monotonic() + 150
     while time.monotonic() < deadline:
         pods = snapshot(kube)
@@ -522,11 +734,105 @@ def observed_identities(kube):
                 logical_uids[name] = pods[name]["metadata"]["uid"]
             return logical_uids, gw_pod["metadata"]["name"]
         time.sleep(1)
-    raise RuntimeError("expected one gateway Deployment Pod, seven StatefulSet Pods, and one smoke client")
+    raise RuntimeError(
+        "expected one gateway Deployment Pod, seven StatefulSet Pods, one smoke client, and one auditor"
+    )
 
 
-def verified_pods(pods, logical_uids, gateway_pod_name, images):
-    expected_names = {CHECKER, gateway_pod_name, *(stateful_pod_name(r) for r in STATEFUL_ROLES)}
+def container_statuses(pod):
+    """Map each container of a Pod to its reported status, init containers included."""
+    status = pod.get("status", {})
+    return {
+        item["name"]: item
+        for key in ("initContainerStatuses", "containerStatuses")
+        for item in status.get(key) or []
+    }
+
+
+def ended(status):
+    """Return the exit code of a container that has ended, or None while it has not."""
+    report = ((status or {}).get("state") or {}).get("terminated")
+    return None if report is None else report.get("exitCode")
+
+
+def check_auditor_spec(pod, uid, images):
+    """Check the applied Pod before creating its Secret and at each observation."""
+    spec = pod["spec"]
+    account = spec.get("securityContext") or {}
+    planned = auditor(images["services"], images["client"])["spec"]
+    # The labels the chart's policies and the callers' selectors read. A label the
+    # platform adds under another prefix opens no path.
+    selected = {
+        key: value
+        for key, value in (pod["metadata"].get("labels") or {}).items()
+        if key.startswith(("tatarusgate.io/", "app.kubernetes.io/"))
+    }
+    if (
+        pod["metadata"]["uid"] != uid or pod["metadata"]["name"] != AUDITOR
+        # The label is the Pod's network path. It carries this one and no caller's.
+        or selected != AUDITOR_LABELS
+        or spec.get("automountServiceAccountToken") is not False
+        or spec.get("restartPolicy") != "Never"
+        or spec.get("enableServiceLinks") is not False
+        or any(account.get(key) != value for key, value in planned["securityContext"].items())
+        or account.get("supplementalGroups") or account.get("sysctls")
+        or any(spec.get(key) for key in ("hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace"))
+        or spec.get("volumes") != planned["volumes"]
+        or spec.get("ephemeralContainers")
+    ):
+        raise RuntimeError("auditor Pod identity or account changed")
+    # Compare security-sensitive fields, allowing Kubernetes to default resources,
+    # termination message paths and other unrelated fields.
+    for group in ("initContainers", "containers"):
+        declared = spec.get(group) or []
+        if len(declared) != len(planned[group]):
+            raise RuntimeError("unexpected containers: " + AUDITOR)
+        for container, expected in zip(declared, planned[group]):
+            if (any(container.get(key) != expected[key] for key in (
+                    "name", "image", "imagePullPolicy", "command", "volumeMounts", "securityContext"))
+                    or any(container.get(key) for key in (
+                        "args", "env", "envFrom", "volumeDevices", "lifecycle", "restartPolicy",
+                        "startupProbe", "readinessProbe", "livenessProbe"))):
+                raise RuntimeError("unexpected containers: " + AUDITOR)
+
+
+def verified_auditor(pod, uid, images, stage):
+    """Verify the waiting init container or the completed export, preserving failure diagnostics."""
+    check_auditor_spec(pod, uid, images)
+    spec = pod["spec"]
+    expected = {
+        "waiting": ("Pending", {"wait": "running", "stage": "waiting", "export": "waiting", "reader": "waiting"}),
+        "exported": ("Running", {"wait": "ended", "stage": "ended", "export": "ended", "reader": "running"}),
+        "failed": (None, {}),
+    }[stage]
+    statuses = container_statuses(pod)
+    if not set(statuses) <= {name for name, _ in AUDITOR_CONTAINERS}:
+        raise RuntimeError("unexpected containers: " + AUDITOR)
+    if expected[0] is not None and pod["status"].get("phase") != expected[0]:
+        raise RuntimeError("auditor Pod is not " + stage)
+    ids = {}
+    for name, source in AUDITOR_CONTAINERS:
+        actual = statuses.get(name) or {}
+        state = actual.get("state") or {}
+        wanted = expected[1].get(name)
+        if wanted is not None and (
+            (wanted == "waiting" and set(state) - {"waiting"})
+            or (wanted == "running" and set(state) != {"running"})
+            or (wanted == "ended" and (set(state) != {"terminated"} or ended(actual) != 0))
+        ):
+            raise RuntimeError("auditor Pod is not " + stage + ": " + name)
+        if set(state) & {"running", "terminated"}:
+            # A container that has run ran the pinned image, once.
+            if actual.get("imageID", "").split("@")[-1] != images[source].split("@")[-1] or actual.get("restartCount") != 0:
+                raise RuntimeError("container image or restart mismatch: " + AUDITOR + "/" + name)
+            ids[name] = images[source]
+    return {"uid": uid, "node": spec["nodeName"], "images": ids}
+
+
+def verified_pods(pods, logical_uids, gateway_pod_name, images, auditor_stage="exported"):
+    """Check every Pod's identity, readiness and images. A caller that comes after the
+    commissioned read finds the auditor as its export left it, so that is the default."""
+    expected_names = {CHECKER, AUDITOR, gateway_pod_name, *(stateful_pod_name(r) for r in STATEFUL_ROLES)}
     if set(pods) != expected_names:
         raise RuntimeError(f"Pod inventory changed: expected {sorted(expected_names)}, got {sorted(pods)}")
     receipt = {}
@@ -571,7 +877,22 @@ def verified_pods(pods, logical_uids, gateway_pod_name, images):
         receipt[role] = {"uid": logical_uids[logical_key], "node": pod["spec"]["nodeName"], "images": ids}
     if len({receipt[role]["node"] for role in WALS}) != 3:
         raise RuntimeError("WAL replicas did not occupy three distinct nodes")
+    receipt["auditor"] = verified_auditor(pods[AUDITOR], logical_uids[AUDITOR], images, auditor_stage)
     return receipt
+
+
+def await_auditor(kube):
+    """Wait, with a deadline, until the auditor Pod waits in its first init container."""
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline:
+        pod = json.loads(output(*kube, "get", "pod", AUDITOR, "-o", "json"))
+        waiting = container_statuses(pod).get("wait")
+        if ended(waiting) is not None or pod["status"].get("phase") in ("Failed", "Succeeded"):
+            break
+        if "running" in ((waiting or {}).get("state") or {}):
+            return
+        time.sleep(2)
+    raise RuntimeError("the auditor Pod did not reach its waiting init container")
 
 
 def verify_services(services, pods, gateway_name, release):
@@ -628,8 +949,11 @@ def service_ports(kube, pods, gateway_name):
     return verify_services(services, pods, gateway_name, RELEASE)
 
 
-def tcp_probe(kube, from_pod, host, port):
-    """Return one of 'open', 'timeout', 'refused', or 'error' for a live TCP connect."""
+def tcp_probe(kube, from_pod, host, port, container=None):
+    """Return one of 'open', 'timeout', 'refused', or 'error' for a live TCP connect.
+
+    `container` names the container to connect from, where the Pod's default one is not running.
+    """
     probe_code = (
         "import errno, socket, sys\n"
         "try:\n"
@@ -647,8 +971,9 @@ def tcp_probe(kube, from_pod, host, port):
         "    else:\n"
         "        print('TATARUS_TCP_RESULT=error')\n"
     )
+    source = [from_pod] if container is None else [from_pod, "-c", container]
     res = subprocess.run(
-        [*kube, "exec", from_pod, "--", "python3", "-I", "-B", "-c", probe_code, host, str(port)],
+        [*kube, "exec", *source, "--", "python3", "-I", "-B", "-c", probe_code, host, str(port)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         timeout=20,
@@ -661,7 +986,7 @@ def tcp_probe(kube, from_pod, host, port):
 
 
 def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
-    """Exercise live Calico L3/L4 NetworkPolicy across caller, gateway, processor, and connector pods."""
+    """Exercise live Calico L3/L4 NetworkPolicy across caller, auditor, gateway, processor, and connector pods."""
     ports = service_ports(kube, pods, gateway_pod_name)
     ips = {"gateway": pods[gateway_pod_name]["status"]["podIP"]}
     for role in STATEFUL_ROLES:
@@ -696,7 +1021,9 @@ def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
             )
 
         def expect(label, src_pod, target_role, expected_state):
-            state = tcp_probe(kube, src_pod, ips[target_role], ports[target_role])
+            # The auditor Pod waits in its first init container until the read is done.
+            container = "wait" if src_pod == AUDITOR else None
+            state = tcp_probe(kube, src_pod, ips[target_role], ports[target_role], container)
             observed[label] = state
             if state != expected_state:
                 raise RuntimeError(
@@ -716,10 +1043,15 @@ def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
         for wal in WALS:
             expect(f"processor_to_{wal}", PROCESSOR_PROBE, wal, "open")
         expect("connector_to_tokend", CONNECTOR_PROBE, "tokend", "open")
+        # The audit reader's own path: the three WAL replicas and nothing else.
+        for wal in WALS:
+            expect(f"auditor_to_{wal}", AUDITOR, wal, "open")
 
         # Negative isolation probes MUST time out (Calico DROP), never connect or ECONNREFUSED.
         for target in ("processor", "connector", "revocation", *WALS):
             expect(f"caller_to_{target}_denied", CHECKER, target, "timeout")
+        for target in ("gateway", "processor", "connector", "tokend", "revocation"):
+            expect(f"auditor_to_{target}_denied", AUDITOR, target, "timeout")
         for target in ("tokend", "revocation", *WALS):
             expect(f"gateway_to_{target}_denied", GATEWAY_PROBE, target, "timeout")
         expect("processor_to_gateway_denied", PROCESSOR_PROBE, "gateway", "timeout")
@@ -737,6 +1069,8 @@ def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
         for wal in WALS:
             expect(f"post_processor_to_{wal}", PROCESSOR_PROBE, wal, "open")
         expect("post_connector_to_tokend", CONNECTOR_PROBE, "tokend", "open")
+        for wal in WALS:
+            expect(f"post_auditor_to_{wal}", AUDITOR, wal, "open")
     finally:
         for probe_name, _ in probe_specs:
             checked(
@@ -770,6 +1104,8 @@ def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
         "processor_to_gateway_8443_denied": True,
         "connector_to_tokend_8443_allowed": True,
         "connector_to_every_other_service_denied": True,
+        "auditor_to_all_wal_8443_allowed": True,
+        "auditor_to_every_other_service_denied": True,
     }
 
 
@@ -787,6 +1123,370 @@ def read_observation(response):
         value = response.get(key)
         result[key] = value if type(value) is str and value in codes else None
     return result
+
+
+class ExportRefused(Exception):
+    """The audit reader's listing, or the run that made it, is not what one governed read leaves.
+
+    Every message is fixed text of this file. None carries a value that a listing holds.
+    `read_found` says whether the refused listing still held the read's records as one read leaves them.
+    """
+
+    def __init__(self, message, read_found=False):
+        super().__init__(message)
+        self.read_found = read_found
+
+
+def strict_json(raw):
+    """Parse UTF-8 JSON that names each member of an object once and whose numbers are integers."""
+
+    def members(pairs):
+        found = {}
+        for key, value in pairs:
+            if key in found:
+                raise ValueError("a member is named twice")
+            found[key] = value
+        return found
+
+    def refuse(_text):
+        raise ValueError("a number is not an integer")
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=members, parse_float=refuse, parse_constant=refuse)
+
+
+def listed_writer(writer):
+    """Whether a listing names a writer as the export does: its workload, and its pod or its key."""
+    return (
+        isinstance(writer, dict)
+        and len(writer) == 2
+        and isinstance(writer.get("workload"), str)
+        and (isinstance(writer.get("pod_uid"), str) or isinstance(writer.get("key_id"), str))
+    )
+
+
+def counted(listing):
+    """Count what a listing holds: its replicas, its verified records by kind, its unverified records.
+
+    The result names kinds of this file only. A record of any other kind counts as "other",
+    so that no text of a listing reaches the receipt. Returns an empty object for what
+    does not have the outline of a listing.
+    """
+    if not isinstance(listing, dict):
+        return {}
+    heads, records, unverified = (listing.get(key) for key in ("heads", "verified", "unverified"))
+    if not isinstance(heads, dict) or not isinstance(records, list) or not isinstance(unverified, list):
+        return {}
+    kinds = [record.get("kind") if isinstance(record, dict) else None for record in records]
+    counts = {name: sum(1 for kind in kinds if isinstance(kind, str) and kind == name) for name in STATEMENT_KINDS}
+    counts["other"] = len(kinds) - sum(counts.values())
+    return {
+        "replicas": len(heads),
+        "records": {name: count for name, count in counts.items() if count},
+        "unverified": len(unverified),
+    }
+
+
+def audit_export(raw, exit_code, access_sha256, roots_sha256, transaction):
+    """Check the audit reader's listing of one governed read and return what the receipt keeps.
+
+    The expectations follow the code that writes the records. The processor writes one
+    dispatch intent before the call, for the agent that made it, and one outcome after
+    it, under one node key. The Token Service writes one mint record for the root token
+    and one for the token of the call. The gateway answers `initialize` itself, so the
+    handshake before the call writes nothing. A read uses no task grant and no approval,
+    and the rehearsal revokes nothing. Each record names the replicas that hold it. A
+    replica numbers its records from 1, so its last position says that it holds no other.
+
+    The result holds counts and one digest. It holds no member of a record.
+    """
+    if len(raw) > EXPORT_LIMIT:
+        raise ExportRefused("the listing is larger than the listing of one read")
+    try:
+        listing = strict_json(raw)
+        # The export command writes RFC 8785 canonical JSON. For the members of a
+        # listing that is sorted names, no white space and integers.
+        canonical = json.dumps(listing, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    except (ValueError, RecursionError):
+        raise ExportRefused("the listing is not strict JSON") from None
+    if canonical != raw:
+        raise ExportRefused("the listing is not canonical JSON")
+    form = ExportRefused("the listing does not have the form of a WAL export")
+    if not isinstance(listing, dict) or set(listing) != {
+        "at", "custody", "deployment", "heads", "profile", "schema", "trust_roots_sha256", "unverified", "verified"
+    }:
+        raise form
+    heads, unverified, records = listing["heads"], listing["unverified"], listing["verified"]
+    if (
+        listing["schema"] != EXPORT_SCHEMA
+        or type(listing["at"]) is not int
+        or not isinstance(heads, dict)
+        or not isinstance(unverified, list)
+        or not isinstance(records, list)
+    ):
+        raise form
+    if listing["deployment"] != WAL_DEPLOYMENT:
+        raise ExportRefused("the listing is of another deployment")
+    if listing["trust_roots_sha256"] != roots_sha256 or listing["custody"] != ROOT_CUSTODY:
+        raise ExportRefused("the listing was verified under other trust roots than the commissioned ones")
+    # The fixture's replicas and its audit reader keep the strict custody profile.
+    if listing["profile"] != EXPORT_PROFILE:
+        raise ExportRefused("the listing was made under another custody profile")
+    if set(heads) != set(WAL_IDENTITIES):
+        raise ExportRefused("the listing does not report exactly the three replicas")
+    for identity, head in heads.items():
+        if (
+            not isinstance(head, dict)
+            or set(head)
+            != {"access_digest", "access_version", "conflicts_refused", "dropped_bytes_at_open", "last_position", "replica"}
+            or head["replica"] != identity
+            or any(type(head[key]) is not int for key in ("conflicts_refused", "dropped_bytes_at_open", "last_position"))
+        ):
+            raise form
+        if type(head["access_version"]) is not int or head["access_version"] != 1 or head["access_digest"] != access_sha256:
+            raise ExportRefused("a replica applies another access document than the commissioned one")
+        if head["conflicts_refused"] or head["dropped_bytes_at_open"]:
+            raise ExportRefused("a replica reports damage")
+    if unverified:
+        raise ExportRefused("the listing holds a record that did not verify")
+    digests = set()
+    found = {kind: [] for kind in READ_RECORDS}
+    for record in records:
+        if (
+            not isinstance(record, dict)
+            or set(record) != {"digest", "kind", "replicas", "statement", "writer"}
+            or not isinstance(record["digest"], str)
+            or not HEX64.match(record["digest"])
+            or not isinstance(record["kind"], str)
+            or not isinstance(record["replicas"], list)
+            or not all(isinstance(replica, str) for replica in record["replicas"])
+            or not isinstance(record["statement"], dict)
+            or not listed_writer(record["writer"])
+        ):
+            raise form
+        if record["digest"] in digests:
+            raise ExportRefused("the listing holds one digest twice")
+        digests.add(record["digest"])
+        if record["kind"] not in found:
+            raise ExportRefused("the listing holds a record of a kind that a read does not write")
+        found[record["kind"]].append(record)
+
+    if len(found["dispatch_intent"]) != 1:
+        raise ExportRefused("the listing does not hold exactly one dispatch intent")
+    intent = found["dispatch_intent"][0]
+    call = intent["statement"]
+    operation = call.get("operation_id")
+    if not isinstance(operation, str) or not operation or call.get("tool") != "get_record":
+        raise ExportRefused("the dispatch intent is not for the tool of the read")
+    if call.get("actor") != AGENT_IDENTITY:
+        raise ExportRefused("the dispatch intent does not name the agent of the read as its actor")
+    if not isinstance(transaction, str) or not TRANSACTION.fullmatch(transaction) or call.get("txn") != transaction:
+        raise ExportRefused("the dispatch intent does not match the authenticated read transaction")
+    if intent["writer"]["workload"] != PROCESSOR_IDENTITY or call.get("node") != PROCESSOR_IDENTITY:
+        raise ExportRefused("the dispatch intent was not written by the processor")
+
+    if len(found["dispatch_outcome"]) != 1:
+        raise ExportRefused("the listing does not hold exactly one dispatch outcome")
+    outcome = found["dispatch_outcome"][0]
+    end = outcome["statement"]
+    if end.get("operation_id") != operation:
+        raise ExportRefused("the dispatch outcome is for another operation than the intent")
+    # An outcome stands when the instance that signed the intent signed it.
+    if outcome["writer"] != intent["writer"] or end.get("node") != PROCESSOR_IDENTITY:
+        raise ExportRefused("the dispatch outcome was not written by the writer of the intent")
+    if end.get("outcome") != "committed" or end.get("response_withheld") is not False or "resolved_by" in end:
+        raise ExportRefused("the dispatch outcome is not that of a completed and delivered read")
+
+    mints = found["mint_record"]
+    if len(mints) != 2:
+        raise ExportRefused("the listing does not hold exactly two mint records")
+    for mint in mints:
+        token = mint["statement"]
+        if mint["writer"]["workload"] != TOKEN_SERVICE_IDENTITY or token.get("node") != TOKEN_SERVICE_IDENTITY:
+            raise ExportRefused("a mint record was not written by the Token Service")
+        if token.get("kind") != "exchange" or not isinstance(call.get("txn"), str) or token.get("txn") != call["txn"]:
+            raise ExportRefused("a mint record is not an exchange in the delegation tree of the read")
+    # The root token is minted before any operation exists. The token of the call names it.
+    root = [mint for mint in mints if "operation_id" not in mint["statement"]]
+    called = [mint for mint in mints if mint["statement"].get("operation_id") == operation]
+    if len(root) != 1 or len(called) != 1:
+        raise ExportRefused("the mint records are not one for the root token and one for the operation of the read")
+    token = called[0]["statement"]
+    if (
+        not isinstance(call.get("request_digest"), str)
+        or token.get("request_digest") != call["request_digest"]
+        or "sub" not in call
+        or token.get("sub") != call["sub"]
+    ):
+        raise ExportRefused("the mint record of the read names another request or subject than the intent")
+
+    # The listing holds the read. What is left is where it was found and how the command ended.
+    if any(record["replicas"] != sorted(WAL_IDENTITIES) for record in records):
+        raise ExportRefused("a replica does not hold every listed record", read_found=True)
+    if any(head["last_position"] != len(records) for head in heads.values()):
+        raise ExportRefused("a replica's last position is not the number of listed records", read_found=True)
+    if type(exit_code) is not int or exit_code != 0:
+        raise ExportRefused("the export command did not exit with code 0", read_found=True)
+    return {
+        "exit_code": exit_code,
+        **counted(listing),
+        "read_operation_found": True,
+        "records_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def export_confirms_read(observation):
+    """Whether the receipt's audit_export object says that the listing holds the read's records."""
+    return (
+        isinstance(observation, dict)
+        and set(observation) == {"refusal", "exit_code", "replicas", "records", "unverified",
+                                 "read_operation_found", "records_sha256"}
+        and observation.get("refusal") is None
+        and type(observation.get("exit_code")) is int
+        and observation["exit_code"] == 0
+        and type(observation["replicas"]) is int and observation["replicas"] == len(WALS)
+        and observation.get("records") == READ_RECORDS
+        and all(type(value) is int for value in observation["records"].values())
+        and type(observation["unverified"]) is int and observation["unverified"] == 0
+        and observation.get("read_operation_found") is True
+        and isinstance(observation.get("records_sha256"), str)
+        and HEX64.fullmatch(observation["records_sha256"]) is not None
+    )
+
+
+def bounded_output(command, limit, timeout):
+    """Run a command and return its exit code with at most `limit` + 1 bytes of its output.
+
+    The command is stopped at the deadline, and as soon as it has written more than the limit.
+    """
+    with subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    ) as process:
+        deadline = threading.Timer(timeout, process.kill)
+        deadline.start()
+        try:
+            data = process.stdout.read(limit + 1)
+            if len(data) > limit:
+                process.kill()
+            return process.wait(), data
+        finally:
+            deadline.cancel()
+
+
+def release_auditor(kube):
+    """Create the marker that ends the auditor's waiting init container."""
+    checked(
+        *kube,
+        "exec",
+        AUDITOR,
+        "-c",
+        "wait",
+        "--",
+        "python3",
+        "-I",
+        "-B",
+        "-c",
+        "open('/gate/release', 'x').close()",
+        stdout=subprocess.DEVNULL,
+        timeout=30,
+    )
+
+
+def export_exit_code(kube):
+    """Wait, with a deadline, for the auditor's export container to end and return its exit code.
+
+    The listing is read through the reader container, so the wait also ends only once that one runs.
+    """
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        pod = json.loads(output(*kube, "get", "pod", AUDITOR, "-o", "json"))
+        statuses = container_statuses(pod)
+        if any(ended(statuses.get(name)) not in (None, 0) for name in ("wait", "stage")):
+            raise ExportRefused("an init container of the auditor Pod failed")
+        reading = (statuses.get("reader") or {}).get("state") or {}
+        if "terminated" in reading:
+            raise ExportRefused("the reader container of the auditor Pod ended")
+        code = ended(statuses.get("export"))
+        if code is not None and type(code) is not int:
+            raise ExportRefused("the export container reported no exit code")
+        if code is not None and "running" in reading:
+            return code
+        if pod["status"].get("phase") in ("Failed", "Succeeded"):
+            raise ExportRefused("the auditor Pod ended without an export")
+        time.sleep(2)
+    raise ExportRefused("the export did not end, or its reader did not start, before the deadline")
+
+
+def read_export(kube):
+    """Return the bytes of the listing, read through the container that holds no key."""
+    code = (
+        "import os, stat, sys\n"
+        "fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)\n"
+        "if not stat.S_ISREG(os.fstat(fd).st_mode):\n"
+        "    sys.exit(3)\n"
+        "with os.fdopen(fd, 'rb') as listing:\n"
+        "    sys.stdout.buffer.write(listing.read(int(sys.argv[2]) + 1))\n"
+    )
+    status, raw = bounded_output(
+        [
+            *kube,
+            "exec",
+            AUDITOR,
+            "-c",
+            "reader",
+            "--",
+            "python3",
+            "-I",
+            "-B",
+            "-c",
+            code,
+            EXPORT_DIRECTORY + "/records.json",
+            str(EXPORT_LIMIT),
+        ],
+        EXPORT_LIMIT,
+        60,
+    )
+    if len(raw) > EXPORT_LIMIT:
+        raise ExportRefused("the listing is larger than the listing of one read")
+    if status != 0:
+        raise ExportRefused("the listing could not be read from the auditor Pod")
+    return raw
+
+
+def observe_export(kube, access_sha256, roots_sha256, transaction):
+    """Release the auditor after the read and return what the receipt keeps of its listing.
+
+    The listing stays in memory. A refusal is recorded and not raised, so that the receipt
+    and the sanitized diagnostics still appear. A refused listing leaves its counts, which
+    say what it held and name no record.
+    """
+    observation = {
+        "refusal": None,
+        "exit_code": None,
+        "replicas": None,
+        "records": None,
+        "unverified": None,
+        "read_operation_found": False,
+        "records_sha256": None,
+    }
+    raw = None
+    try:
+        release_auditor(kube)
+        observation["exit_code"] = export_exit_code(kube)
+        raw = read_export(kube)
+        observation["records_sha256"] = hashlib.sha256(raw).hexdigest()
+        observation.update(audit_export(raw, observation["exit_code"], access_sha256, roots_sha256, transaction))
+    except ExportRefused as refusal:
+        observation["refusal"] = str(refusal)
+        observation["read_operation_found"] = refusal.read_found
+        if raw is not None and len(raw) <= EXPORT_LIMIT:
+            try:
+                observation.update(counted(strict_json(raw)))
+            except (ValueError, RecursionError):
+                # What cannot be parsed is not counted. The refusal stands either way.
+                pass
+    except subprocess.SubprocessError:
+        observation["refusal"] = "a command against the auditor Pod failed"
+    return observation
 
 
 def import_images(name, archive, images):
@@ -826,6 +1526,7 @@ def import_images(name, archive, images):
 
 def commission(kube, fixture, images, calico_lock):
     logical_uids, gateway_pod_name = observed_identities(kube)
+    check_auditor_spec(snapshot(kube)[AUDITOR], logical_uids[AUDITOR], images)
     (fixture / "pod-uids.json").write_text(json.dumps(logical_uids), encoding="utf-8")
     fixtures("issue", fixture, images["services"], images["client"])
     certificates = fixture / "identities"
@@ -833,6 +1534,9 @@ def commission(kube, fixture, images, calico_lock):
         raise RuntimeError("identity generation incomplete")
     config = fixture / "inputs/configs"
     secret = fixture / "inputs/secrets"
+    # The auditor's Secret holds its SVID alone. The fixture gives it no other key.
+    create_files(kube, "secret", "auditor-identity",
+                 {name: certificates / "auditor" / name for name in ("ca.crt", "tls.crt", "tls.key")})
     for role in (*ROLES, "envoy-client"):
         material = files(certificates / role)
         if (secret / role).is_dir():
@@ -852,6 +1556,8 @@ def commission(kube, fixture, images, calico_lock):
     body = secrets.token_hex(32)
     seed.write_text(json.dumps([{"id": "sample-1", "body": body, "notes": []}]), encoding="utf-8")
     create_files(kube, "configmap", "backend-seed", {"records.json": seed})
+    create_files(kube, "configmap", "auditor-config",
+                 {name: config / "auditor" / name for name in ("access.json", "trust-roots.json", "export.json")})
     for role in ("tokend", "revocation", *WALS):
         create_files(kube, "configmap", role + "-config", files(config / role))
     wait_ready(kube, [CHECKER, *(stateful_pod_name(role) for role in ("tokend", "revocation", *WALS))])
@@ -873,7 +1579,8 @@ def commission(kube, fixture, images, calico_lock):
     ]
 
     def call(*flags):
-        result = subprocess.run([*command, *flags], input=script, stdout=subprocess.PIPE, timeout=45, check=False)
+        result = subprocess.run([*command, *flags], input=script, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=45, check=False)
         return result.returncode, result.stdout
 
     rc, contents = call("--keys")
@@ -884,13 +1591,19 @@ def commission(kube, fixture, images, calico_lock):
         create_files(kube, "configmap", role + "-config", files(config / role))
     all_pod_names = [CHECKER, gateway_pod_name, *(stateful_pod_name(r) for r in STATEFUL_ROLES)]
     wait_ready(kube, all_pod_names)
+    # The auditor is never Ready before the read: it waits in its first init container.
+    await_auditor(kube)
     current_pods = snapshot(kube)
-    verified = verified_pods(current_pods, logical_uids, gateway_pod_name, images)
+    verified = verified_pods(current_pods, logical_uids, gateway_pod_name, images, "waiting")
     isolation = verify_network_isolation(kube, current_pods, gateway_pod_name, images["client"])
     report = {
         "release_authorized": False,
         "observed_utc": datetime.now(timezone.utc).isoformat(),
-        "scope": "one authorized sample read and Calico NetworkPolicy isolation check on a disposable three-node kind cluster",
+        "scope": (
+            "one authorized sample read, Calico NetworkPolicy isolation check, and an enrolled audit reader's "
+            "listing of that read's receipt log records under evaluation custody, on a disposable three-node "
+            "kind cluster on one host"
+        ),
         "calico": calico_lock,
         "network_isolation": isolation,
         "pods": verified,
@@ -930,31 +1643,48 @@ def commission(kube, fixture, images, calico_lock):
         "sample-1",
         "--record-body-sha256",
         hashlib.sha256(body.encode()).hexdigest(),
+        "--report-transaction",
     )
-    response = json.loads(contents)
+    # Match the WAL export to this read, keeping the transaction in memory only.
+    response = strict_json(contents) if not rc else {}
     report["read"] = read_observation(response)
-    report["success"] = (
+    transaction = response.get("txn")
+    read_succeeded = (
         not rc
+        and isinstance(transaction, str) and TRANSACTION.fullmatch(transaction) is not None
         and report["read"]["gateway_status"] == 200
         and report["read"]["root_status"] == 200
         and report["read"]["record_id_matched"] is True
         and report["read"]["record_content_matched"] is True
     )
+    # The export runs only now, after the read, so its listing can hold the read's records.
+    # A read that failed leaves the auditor waiting and the export unrun.
+    report["audit_export"] = (
+        observe_export(
+            kube,
+            (fixture / "wal-access-sha256.txt").read_text(encoding="utf-8").strip(),
+            report["trust_roots_sha256"],
+            transaction,
+        )
+        if read_succeeded
+        else None
+    )
+    report["success"] = read_succeeded and export_confirms_read(report["audit_export"])
     if not report["success"]:
         import sys
-        scrub = re.compile(r"(Bearer\s+\S+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|[0-9a-f]{40,})")
-        for label, pod_name in (("gateway", gateway_pod_name), ("processor", stateful_pod_name("processor")), ("connector", stateful_pod_name("connector"))):
-            logs = subprocess.run(
-                [*kube, "logs", pod_name, "--all-containers=true", "--tail=40"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=15,
-                check=False,
-            )
-            text = scrub.sub("<redacted>", logs.stdout.decode("utf-8", errors="replace"))
-            print(f"--- sanitized {label} diagnostics ---\n{text[:4096]}", file=sys.stderr)
+        # Pod logs may contain credentials or record fields in arbitrary formats.
+        print("Audit export did not confirm the read." if read_succeeded else "Authenticated read failed.",
+              file=sys.stderr)
     final_pods = snapshot(kube)
-    verified_pods(final_pods, logical_uids, gateway_pod_name, images)
+    if report["audit_export"] is None:
+        auditor_stage = "waiting"
+    elif report["success"]:
+        auditor_stage = "exported"
+    else:
+        auditor_stage = "failed"
+    final = verified_pods(final_pods, logical_uids, gateway_pod_name, images, auditor_stage)
+    # The receipt names the image of each auditor container that ran.
+    report["pods"]["auditor"] = final["auditor"]
     service_ports(kube, final_pods, gateway_pod_name)
     return report
 
@@ -1003,6 +1733,9 @@ def main():
             ]
             checked(*kube, "create", "namespace", NAMESPACE)
             checked(*kube, "create", "-f", "-", input=json.dumps(checker(images["client"])).encode())
+            # Created before the chart, as the smoke client is, so that its UID exists
+            # when identities are issued. It starts once its Secret and ConfigMap exist.
+            create_auditor(kube, service, images["client"])
             checked(
                 os.environ.get("HELM", "helm"),
                 "install",
@@ -1040,8 +1773,11 @@ def main():
                 json.dump(receipt, out, indent=2)
                 out.write("\n")
     if not receipt["success"]:
-        raise SystemExit("the commissioned read failed; see the sanitized receipt")
-    print("Verified Calico NetworkPolicy isolation and the seeded record across all eight ready workloads.")
+        raise SystemExit("the commissioned read or its audit export failed; see the sanitized receipt")
+    print(
+        "Verified Calico NetworkPolicy isolation, the seeded record across all eight ready workloads, "
+        "and the read's signed records on all three receipt log replicas through the audit reader."
+    )
 
 
 if __name__ == "__main__":

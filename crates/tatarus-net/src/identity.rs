@@ -11,7 +11,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -1405,7 +1405,14 @@ fn read_bounded(path: &Path, part: IdentityPart) -> Result<Zeroizing<Vec<u8>>, I
         path: path.to_owned(),
         source,
     };
-    let file = File::open(path).map_err(read_error)?;
+    // Until fstat we cannot know whether this is a FIFO or even a terminal.
+    // Do not wait for a writer or acquire a controlling terminal on open.
+    let flags = rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOCTTY;
+    let file = File::options()
+        .read(true)
+        .custom_flags(flags.bits().cast_signed())
+        .open(path)
+        .map_err(read_error)?;
     // The checks use the metadata of the open handle, so they describe the
     // file that is then read and not whatever the path names a moment later.
     let metadata = file.metadata().map_err(read_error)?;
@@ -1440,7 +1447,12 @@ fn read_bounded(path: &Path, part: IdentityPart) -> Result<Zeroizing<Vec<u8>>, I
     let limit = u64::try_from(MAX_IDENTITY_FILE_BYTES)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    let mut contents = Zeroizing::new(Vec::new());
+    // A growing Vec can free old copies of the private key before zeroization.
+    let mut contents = Zeroizing::new(if part == IdentityPart::PrivateKey {
+        Vec::with_capacity(MAX_IDENTITY_FILE_BYTES.saturating_add(1))
+    } else {
+        Vec::new()
+    });
     file.take(limit)
         .read_to_end(&mut contents)
         .map_err(read_error)?;

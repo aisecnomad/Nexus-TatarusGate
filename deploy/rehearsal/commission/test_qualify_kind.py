@@ -34,11 +34,18 @@ class KindDiagnostics(unittest.TestCase):
             "success": True,
             "read": self.read,
             "pods": self.uids,
+            "audit_export": {
+                "refusal": None, "exit_code": 0, "replicas": 3,
+                "records": dict(commission.READ_RECORDS), "unverified": 0,
+                "read_operation_found": True, "records_sha256": "d" * 64,
+            },
             "network_isolation": {
                 "caller_to_gateway_8443_allowed": True,
                 "caller_to_connector_8443_denied": True,
                 "gateway_to_connector_8443_allowed": True,
                 "connector_to_every_other_service_denied": True,
+                "auditor_to_all_wal_8443_allowed": True,
+                "auditor_to_every_other_service_denied": True,
                 "probes": "private-data",
             },
         }
@@ -110,10 +117,18 @@ class KindDiagnostics(unittest.TestCase):
         self.assertEqual(len(report["read_samples"]), 1)
         self.assertEqual(self.smoke.call_args.args[2], self.uids)
         self.assertEqual(self.verify.call_count, 2)
+        receipt = json.loads((self.out / "commissioned-read.json").read_text())
+        self.assertIs(receipt["audit_export_confirmed"], True)
+        self.assertNotIn("audit_export", receipt)
         self.assertEqual(self.start.call_args.args[1:], (commission.GATEWAY_PROBE, "gateway", "image"))
         self.assertFalse(self.start.call_args.kwargs)
         self.delete.assert_called_once()
-        self.assertEqual(self.checked.call_count, 3)  # namespace, original checker, chart
+        self.assertNotIn("d" * 64, json.dumps(receipt))
+        self.assertEqual(self.checked.call_count, 5)  # namespace, checker, auditor policy, auditor, chart
+        created = [json.loads(call.kwargs["input"]) for call in self.checked.call_args_list[1:4]]
+        self.assertEqual(created[1], commission.auditor_policy())
+        self.assertEqual([created[0]["metadata"]["name"], created[2]["metadata"]["name"]],
+                         [commission.CHECKER, commission.AUDITOR])
         self.assertFalse(self.cluster.call_args.kwargs)
         self.assertFalse(self.inventory.call_args.args[1].exists())
 
@@ -150,6 +165,27 @@ class KindDiagnostics(unittest.TestCase):
 
     def test_failed_initial_read_blocks_exercise(self):
         self.read["record_id_matched"] = False
+        with self.assertRaisesRegex(SystemExit, "read diagnostic failed"):
+            self.run_cli()
+        self.inventory.assert_not_called()
+
+    def test_unconfirmed_audit_export_blocks_exercise(self):
+        refused = {**self.receipt["audit_export"], "refusal": "a replica reports damage"}
+        for export in (None, refused, {**self.receipt["audit_export"], "unverified": 1}):
+            with self.subTest(export=export):
+                self.receipt["audit_export"] = export
+                self.mock(commission, "output", side_effect=[b"a" * 40, b""])
+                self.out = self.root / ("public-" + str(len(list(self.root.iterdir()))))
+                with self.assertRaisesRegex(SystemExit, "read diagnostic failed"):
+                    self.run_cli()
+                receipt = json.loads((self.out / "commissioned-read.json").read_text())
+                self.assertIs(receipt["success"], False)
+                self.assertIs(receipt["audit_export_confirmed"], False)
+                self.assertFalse((self.out / "run-report.json").exists())
+        self.inventory.assert_not_called()
+
+    def test_an_unconfirmed_auditor_path_blocks_exercise(self):
+        del self.receipt["network_isolation"]["auditor_to_every_other_service_denied"]
         with self.assertRaisesRegex(SystemExit, "read diagnostic failed"):
             self.run_cli()
         self.inventory.assert_not_called()

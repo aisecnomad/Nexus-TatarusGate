@@ -15,8 +15,8 @@ For a source build, use [the distribution builder](../../deploy/distribution/REA
 | --- | --- |
 | Separate service images and `chart_fixture` | Unified OCI image and `commission_fixture` from one revision |
 | Deployment state initialized by Jobs | Time-bounded backend and revocation initialization with retained PVCs |
-| Synthetic Pod IDs | Observed UIDs for eight workloads and the smoke client |
-| Per-service cluster summary | `commissioned-read.json` for the seeded read and Calico checks |
+| Synthetic Pod IDs | Observed UIDs for eight workloads, the smoke client and the audit reader |
+| Per-service cluster summary | `commissioned-read.json` for the seeded read, the Calico checks and the audit reader's listing of that read's records |
 | Store persistence | The separate [backend replacement rehearsal](../../deploy/rehearsal/README.md) |
 
 The retired per-service container run and its read, refusal and restart

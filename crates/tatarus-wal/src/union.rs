@@ -10,15 +10,15 @@ mod checkpoint;
 use checkpoint::Prefix;
 pub use checkpoint::ReplicaCheckpoint;
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tatarus_core::{Sha256Digest, SpiffeId, UnixMillis};
 use tatarus_trust::TrustRoots;
 use tokio::time::Instant;
 
 use crate::reconcile::VerifiedRecords;
-use crate::store::MAX_PAGE_RECORDS;
+use crate::store::{MAX_PAGE_BYTES, MAX_PAGE_RECORDS, encode_entry};
 use crate::wire::{HealthReport, ReadResponse};
 use crate::{
     Finding, MtlsTransport, ReceiptSummary, Replication, TransportError, UnverifiedRecord,
@@ -36,9 +36,22 @@ pub enum UnionError {
         /// Transport failure or replica refusal.
         source: TransportError,
     },
-    /// Positions, the cursor, writer attribution or an envelope were inconsistent.
+    /// Positions, the cursor, writer attribution, an envelope or the size of a copy were
+    /// inconsistent.
     #[error("inconsistent Receipt WAL page from {0}")]
     Inconsistent(SpiffeId),
+    /// The replica did not apply the exact signed access document required by the auditor.
+    #[error(
+        "replica {replica} applies another access document (version {actual}) than the one given (version {expected})"
+    )]
+    Access {
+        /// Authenticated replica identity.
+        replica: SpiffeId,
+        /// Reported document version. The digest can differ even when versions agree.
+        actual: u64,
+        /// Required document version.
+        expected: u64,
+    },
     /// The checkpoint document, signing authority or replica membership is invalid.
     #[error("invalid Receipt WAL audit checkpoint")]
     Checkpoint,
@@ -62,6 +75,8 @@ pub struct ReplicaUnion {
     heads: BTreeMap<SpiffeId, HealthReport>,
     /// Distinct statements whose signatures, chains and writer grants passed.
     records: VerifiedRecords,
+    /// The replicas whose copy of a record in `records` verified, by the record's digest.
+    holders: BTreeMap<Sha256Digest, BTreeSet<SpiffeId>>,
     /// Invalid copies and ungranted writes. Never join these to an operation.
     unverified: Vec<UnverifiedRecord>,
 }
@@ -77,6 +92,13 @@ impl ReplicaUnion {
     #[must_use]
     pub fn records(&self) -> &VerifiedRecords {
         &self.records
+    }
+
+    /// The replicas whose copy of a record in [`Self::records`] verified. A write that was
+    /// interrupted or refused can leave a record on fewer replicas than the write quorum.
+    #[must_use]
+    pub fn holders(&self, digest: &Sha256Digest) -> Option<&BTreeSet<SpiffeId>> {
+        self.holders.get(digest)
     }
 
     /// Rejected evidence kept separate from verified statements.
@@ -98,11 +120,14 @@ pub struct UnionReader<'a> {
     replication: Replication,
     roots: &'a TrustRoots,
     grants: &'a WalAccess,
+    required_access: Option<(u64, Sha256Digest)>,
     max_copies: u64,
 }
 
 impl<'a> UnionReader<'a> {
     /// Choose a finite memory and verification budget, counting every replica copy.
+    /// A copy is at most [`MAX_ENTRY_BYTES`](crate::store::MAX_ENTRY_BYTES), the most a
+    /// replica stores.
     #[must_use]
     pub fn new(
         replication: Replication,
@@ -114,6 +139,7 @@ impl<'a> UnionReader<'a> {
             replication,
             roots,
             grants,
+            required_access: None,
             max_copies,
             profile: WalProfile::PRODUCTION,
         }
@@ -124,6 +150,28 @@ impl<'a> UnionReader<'a> {
     pub fn with_profile(mut self, profile: WalProfile) -> Self {
         self.profile = profile;
         self
+    }
+
+    /// Require the deployment's signed access document on every replica before
+    /// fetching records, and confirm it again after the last page. Both checks
+    /// share the original scan deadline. The inclusive scan heads stay fixed.
+    #[must_use]
+    pub fn require_access_document(mut self, version: u64, digest: Sha256Digest) -> Self {
+        self.required_access = Some((version, digest));
+        self
+    }
+
+    fn check_access(&self, head: &HealthReport) -> Result<(), UnionError> {
+        if let Some((expected, digest)) = self.required_access
+            && (head.access_version, head.access_digest) != (expected, digest)
+        {
+            return Err(UnionError::Access {
+                replica: head.replica.clone(),
+                actual: head.access_version,
+                expected,
+            });
+        }
+        Ok(())
     }
 
     /// Read every configured replica over mTLS and verify each copy at `as_of`.
@@ -178,6 +226,7 @@ impl<'a> UnionReader<'a> {
                     replica: replica.identity.clone(),
                     source,
                 })?;
+            self.check_access(&head)?;
             remaining = remaining
                 .checked_sub(head.last_position)
                 .ok_or(UnionError::Limit)?;
@@ -189,6 +238,7 @@ impl<'a> UnionReader<'a> {
         }
         let mut prefixes = BTreeMap::new();
         let mut verified: BTreeMap<Sha256Digest, VerifiedRecord> = BTreeMap::new();
+        let mut holders: BTreeMap<Sha256Digest, BTreeSet<SpiffeId>> = BTreeMap::new();
         let mut invalid = BTreeMap::new();
         for replica in self.replication.replicas() {
             let inconsistent = || UnionError::Inconsistent(replica.identity.clone());
@@ -203,6 +253,8 @@ impl<'a> UnionReader<'a> {
             let mut prefix = Prefix::new(&replica.identity, self.profile);
             prefix.check(prior, &replica.identity)?;
             let mut after = 0;
+            let mut observed_last = head;
+            let mut seen = BTreeSet::new();
             while after < head {
                 check_time(deadline)?;
                 let limit = usize::try_from(head.saturating_sub(after))
@@ -215,25 +267,43 @@ impl<'a> UnionReader<'a> {
                         replica: replica.identity.clone(),
                         source,
                     })?;
-                if !contiguous(&page, after, head, limit) {
+                if page.last_position < observed_last || !contiguous(&page, after, head, limit) {
                     return Err(inconsistent());
                 }
+                observed_last = page.last_position;
+                let mut remaining_bytes = MAX_PAGE_BYTES;
                 for wire in page.records {
                     check_time(deadline)?;
+                    // A replica stores no larger entry, so it has none to serve. The
+                    // record's signature does not cover its chain, and a chain with a
+                    // surplus signature verifies, so a replica could pad each copy.
+                    let size = encode_entry(&wire.envelope, &wire.node_chain)
+                        .map_err(|_| inconsistent())?
+                        .len();
+                    remaining_bytes = remaining_bytes.checked_sub(size).ok_or_else(inconsistent)?;
                     prefix.extend(&wire)?;
                     prefix.check(prior, &replica.identity)?;
                     let record = wire.into_stored().map_err(|_| inconsistent())?.record;
+                    // An idempotent append returns the original position. A
+                    // second position for that digest is never a stored retry.
+                    if !seen.insert(record.digest()) {
+                        return Err(inconsistent());
+                    }
                     let chain = record.chain().ok_or_else(inconsistent)?;
                     match record.verify_historical_for(chain, self.roots, as_of, self.profile) {
-                        Ok(copy) => match verified.entry(copy.digest()) {
-                            Entry::Vacant(slot) => {
-                                slot.insert(copy);
+                        Ok(copy) => {
+                            let holding = holders.entry(copy.digest()).or_default();
+                            holding.insert(replica.identity.clone());
+                            match verified.entry(copy.digest()) {
+                                Entry::Vacant(slot) => {
+                                    slot.insert(copy);
+                                }
+                                Entry::Occupied(slot) if slot.get().writer() != copy.writer() => {
+                                    return Err(inconsistent());
+                                }
+                                Entry::Occupied(_) => {}
                             }
-                            Entry::Occupied(slot) if slot.get().writer() != copy.writer() => {
-                                return Err(inconsistent());
-                            }
-                            Entry::Occupied(_) => {}
-                        },
+                        }
                         Err(error) => {
                             invalid
                                 .entry(record.digest())
@@ -243,16 +313,40 @@ impl<'a> UnionReader<'a> {
                 }
                 after = page.next_after;
             }
+            if self.required_access.is_some() && head != 0 {
+                check_time(deadline)?;
+                let last = transport
+                    .health(replica, deadline)
+                    .await
+                    .map_err(|source| UnionError::Transport {
+                        replica: replica.identity.clone(),
+                        source,
+                    })?;
+                self.check_access(&last)?;
+                let initial = heads.get_mut(&replica.identity).ok_or_else(inconsistent)?;
+                if last.last_position < observed_last
+                    || last.dropped_bytes_at_open != initial.dropped_bytes_at_open
+                    || last.conflicts_refused < initial.conflicts_refused
+                {
+                    return Err(inconsistent());
+                }
+                initial.conflicts_refused = last.conflicts_refused;
+            }
             prefixes.insert(replica.identity.clone(), prefix);
         }
         let (records, mut unverified) =
             VerifiedRecords::from_verified(verified.into_values(), self.grants);
+        // A write without a grant is no verified record, whoever holds a copy.
+        for ungranted in &unverified {
+            holders.remove(&ungranted.digest());
+        }
         unverified.extend(invalid.into_values());
         check_time(deadline)?;
         Ok(ReplicaUnion {
             prefixes,
             heads,
             records,
+            holders,
             unverified,
         })
     }

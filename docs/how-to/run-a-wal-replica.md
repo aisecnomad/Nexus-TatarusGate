@@ -134,6 +134,13 @@ bytes of the file. There is no command that signs one
 belongs in the key manager the ceremony chooses, and a command that read it
 from a file would be the custody decision made by accident.
 
+List a workload under `readers` only when it audits the log or reads it for
+the Token Service. A reader sees every record and shares the replica with the
+writers. A replica keeps at most four pages that one reader has asked for and
+not taken, over all its connections. It refuses the next read with
+`overloaded` (HTTP 429) until the reader takes one. Writes, health requests
+and the other readers go on.
+
 Give every replica of the deployment the same file. `deployment` is a name you
 choose for the log: 1 to 128 bytes of letters, digits and `. _ : / -`. A name
 outside that is reported as `version was refused`, because the name is the key
@@ -271,8 +278,8 @@ disk. A writer without this pin can accept mixed acknowledgements
    to their original expiry.
 4. Start all gateways with the new `--wal-access-version` and
    `--wal-access-sha256` (64 lowercase hex digits, without the `sha256:`
-   prefix). The engineering charts use `wal.accessVersion` and
-   `wal.accessSha256`. Check the rendered arguments and ensure no gateway
+   prefix). The chart takes them as `walAccess.version` and
+   `walAccess.sha256`. Check the rendered arguments and ensure no gateway
    with the prior pin is serving. Update other writers and readers from the
    same reviewed grants. Verify quorum with a fresh operation before opening
    ingress.

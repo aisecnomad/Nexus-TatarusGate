@@ -73,7 +73,7 @@ kind or loopback runs are rehearsals unless the checker is invoked with
    ```sh
    kubectl get nodes -o json > "$PROOFS/cluster.nodes"
    kubectl get pods --namespace "$NAMESPACE" -o json > "$PROOFS/cluster.pods"
-   python3 -I tools/traceability/cluster_record.py \
+   python3 -I -B tools/traceability/cluster_record.py \
      --profile test-environment \
      --nodes "$PROOFS/cluster.nodes" --pods "$PROOFS/cluster.pods"
    ```
@@ -111,6 +111,10 @@ kind or loopback runs are rehearsals unless the checker is invoked with
    | Each [WAL replica](run-a-wal-replica.md) | Set `test_environment_evaluation_custody` to `true` in its configuration. |
    | [Auditor](reconcile-replicas.md) | Set `test_environment_evaluation_custody` to `true` in the audit configuration. Check the reported profile and retain the test checkpoint separately. |
 
+   [`tatarusctl export-wal`](reconcile-replicas.md#list-the-verified-records)
+   takes the same member in its own configuration. It lists the records
+   that verify and names the profile in its listing.
+
    The flags default to off. The exception covers the WAL records needed
    for the annotation ceremony. It grants no permission to call a tool,
    leaves the platform floor in force and requires evaluation roots.
@@ -147,7 +151,7 @@ kind or loopback runs are rehearsals unless the checker is invoked with
 6. Run the checker. Discard incomplete output.
 
    ```sh
-   python3 -I tools/traceability/qualify_1a.py \
+   python3 -I -B tools/traceability/qualify_1a.py \
      --profile test-environment \
      --deployment "$DEPLOYMENT" --image-inventory "$IMAGES" --commit "$COMMIT" \
      --environment "$ENVIRONMENT" --proofs "$PROOFS" \

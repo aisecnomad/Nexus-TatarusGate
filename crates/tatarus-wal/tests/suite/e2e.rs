@@ -24,10 +24,12 @@ use tatarus_net::{
     ShutdownReport, WorkloadIdentity, read_limited_within,
 };
 use tatarus_trust::NodeChain;
-use tatarus_wal::server::MAX_STATEMENT_SKEW;
+use tatarus_wal::server::{MAX_STATEMENT_SKEW, MAX_UNREAD_PAGES};
 use tatarus_wal::statement::Resolution;
-use tatarus_wal::store::default_log_options;
-use tatarus_wal::wire::{AppendRequest, HEALTH_PATH, HealthReport, RECORDS_PATH};
+use tatarus_wal::store::{MAX_ENTRY_BYTES, default_log_options};
+use tatarus_wal::wire::{
+    AppendRequest, HEALTH_PATH, HealthReport, RECORDS_PATH, ReadResponse, WireRecord,
+};
 use tatarus_wal::{
     MtlsTransport, NodeSigner, ReplicaConfig, ReplicaSpec, Replication, Statement, StatementKind,
     Transport, TransportError, WalAccess, WalClient, WalError, WalProfile, WalRecord, WalStore,
@@ -209,6 +211,71 @@ impl Replica {
         assert!(self.running.is_none(), "the replica is stopped");
         self.offline.shutdown().await;
         self.run();
+    }
+
+    /// Answers as this stopped replica, under its identity and at its address, but with
+    /// `record` as the whole log. A replica that is compromised can do this.
+    async fn impersonate(&mut self, record: WireRecord) {
+        self.impersonate_page(vec![record], false).await;
+    }
+
+    /// Answer from a single supplied page, optionally changing the access
+    /// stamp as soon as a reader has requested that page.
+    async fn impersonate_page(&mut self, records: Vec<WireRecord>, rotate: bool) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        assert!(self.running.is_none(), "the replica is stopped");
+        self.offline.shutdown().await;
+        let last_position = records.last().unwrap().position;
+        let report = HealthReport {
+            replica: self.id.clone(),
+            last_position,
+            dropped_bytes_at_open: 0,
+            conflicts_refused: 0,
+            access_version: self.config.access_version,
+            access_digest: self.config.access_digest,
+        };
+        let health = canonical_bytes_of(&report).unwrap();
+        let rotated = canonical_bytes_of(&HealthReport {
+            access_version: 2,
+            ..report
+        })
+        .unwrap();
+        let read = Arc::new(AtomicBool::new(false));
+        let page = canonical_bytes_of(&ReadResponse {
+            next_after: last_position,
+            last_position,
+            records,
+        })
+        .unwrap();
+        let policy = ServerTlsPolicy {
+            allowed_trust_domains: std::iter::once(trust_domain()).collect(),
+            require_pod_uid: false,
+        };
+        let tls = tatarus_net::server_config(self.source.clone(), policy).unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(tatarus_net::serve(
+            self.clone_listener(),
+            tls,
+            self.config.limits,
+            move |request, _peer| {
+                let body = if request.uri().path() == HEALTH_PATH {
+                    if rotate && read.load(Ordering::SeqCst) {
+                        rotated.clone()
+                    } else {
+                        health.clone()
+                    }
+                } else {
+                    read.store(true, Ordering::SeqCst);
+                    page.clone()
+                };
+                async move { tatarus_net::json_response(StatusCode::OK, body) }
+            },
+            async move {
+                stopped.await.ok();
+            },
+        ));
+        self.running = Some(Running { stop, task });
     }
 
     fn spec(&self) -> ReplicaSpec {
@@ -1476,6 +1543,74 @@ async fn an_authorised_reader_pages_through_the_log_and_every_record_verifies() 
     );
 }
 
+/// A replica keeps a page in memory until its reader takes it, and no timeout ends that.
+#[tokio::test]
+async fn a_reader_that_takes_no_page_is_refused_and_holds_up_nobody_else() {
+    let access = default_access().allow_reader(token_service());
+    let cluster = Cluster::with(1, Pki::new(KeyCustody::Hardware), access).await;
+    let spec = cluster.replicas[0].spec();
+    let writer = cluster.transport(&engine(), None);
+    // Entries near the largest a replica stores, so that a page holds about a mebibyte.
+    for n in 1..=17 {
+        let record = cluster.intent(n);
+        let chain = padded_chain(&record, 45_000);
+        let large = record.with_chain(Arc::new(chain));
+        writer.append(&spec, &large, soon()).await.unwrap();
+    }
+
+    let client = Client::new(cluster.mesh.source(&auditor(), None));
+    let destination = Destination {
+        address: spec.address.clone(),
+        expected: ExpectedServer::Exact(spec.identity.clone()),
+    };
+    // The connection has room for a few pages that nobody reads. The replica keeps the rest.
+    let mut untaken = Vec::new();
+    let refusal = loop {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(RECORDS_PATH)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = client
+            .send_until(&destination, request, soon())
+            .await
+            .unwrap();
+        if response.status() != StatusCode::OK {
+            break response;
+        }
+        untaken.push(response);
+        assert!(
+            untaken.len() < 40,
+            "the replica keeps every page it is asked for"
+        );
+    };
+    assert_eq!(refusal.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(untaken.len() >= MAX_UNREAD_PAGES);
+
+    // Another reader still gets its page, and a writer its acknowledgement.
+    let other = cluster.transport(&token_service(), None);
+    let page = other.read_page(&spec, 0, 100, soon()).await.unwrap();
+    assert_eq!(page.last_position, 17);
+    writer
+        .append(&spec, &cluster.intent(18), soon())
+        .await
+        .unwrap();
+
+    // The reader is served again once it has given up what it did not take.
+    drop((untaken, refusal));
+    let reader = cluster.transport(&auditor(), None);
+    let started = Instant::now();
+    loop {
+        match reader.read_page(&spec, 17, 1, soon()).await {
+            Ok(page) => break assert_eq!(page.records.len(), 1),
+            Err(TransportError::Refused(Reason::Overloaded)) => {}
+            Err(error) => panic!("{error}"),
+        }
+        assert!(started.elapsed() < PATIENCE, "the pages are still held");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_workload_that_is_not_a_reader_cannot_read_records_or_health() {
     let cluster = Cluster::new(3).await;
@@ -1628,6 +1763,14 @@ async fn replica_union_verifies_each_copy_and_keeps_a_lone_intent() {
     assert_eq!(result.heads()[&replica_id(2)].last_position, 2);
     assert_eq!(result.records().intents.len(), 2);
     assert!(result.unverified().is_empty());
+    // Both intents verify. Which replicas hold each one tells them apart.
+    let every: BTreeSet<_> = (0..3).map(replica_id).collect();
+    assert_eq!(result.holders(&shared.digest()), Some(&every));
+    assert_eq!(
+        result.holders(&lone.digest()),
+        Some(&BTreeSet::from([replica_id(2)]))
+    );
+    assert_eq!(result.holders(&cluster.intent(3).digest()), None);
     let findings = result.reconcile(&tatarus_wal::ReceiptSummary::default(), NOW.plus(HOUR));
     assert_eq!(
         findings
@@ -1645,6 +1788,7 @@ async fn replica_union_verifies_each_copy_and_keeps_a_lone_intent() {
         .unwrap();
     assert!(denied.records().intents.is_empty());
     assert_eq!(denied.unverified().len(), 2);
+    assert_eq!(denied.holders(&shared.digest()), None, "nothing verified");
     assert!(
         denied
             .unverified()
@@ -1719,6 +1863,157 @@ async fn replica_union_requires_every_replica_and_retries_after_recovery() {
             .read(&reader, NOW, Instant::now())
             .await
             .is_err()
+    );
+}
+
+/// The chain of `record` with a surplus signature of `bytes` bytes. It still verifies.
+fn padded_chain(record: &WalRecord, bytes: usize) -> NodeChain {
+    let mut chain = record.chain().unwrap().as_ref().clone();
+    let stranger = SigningKey::generate(tatarus_crypto::SignatureAlgorithm::Ed25519).unwrap();
+    chain
+        .node_certificate
+        .signatures
+        .push(dsse::EnvelopeSignature {
+            keyid: stranger.public_key().key_id(),
+            sig: vec![0x5a; bytes],
+        });
+    chain
+}
+
+/// The signature of a record does not cover its certificate chain, and a chain with a
+/// surplus signature still verifies. A compromised replica could therefore pad every copy
+/// up to the page limit, and the reader would keep them all in memory.
+#[tokio::test]
+async fn replica_union_refuses_a_copy_larger_than_any_a_replica_stores() {
+    let mut cluster = Cluster::new(1).await;
+    let record = cluster.intent(1);
+    let padded = |bytes: usize| WireRecord {
+        position: 1,
+        envelope: record.envelope().clone(),
+        node_chain: padded_chain(&record, bytes),
+    };
+    // An append carries the members of a stored entry, so it has the same size.
+    let stored_size = |wire: &WireRecord| {
+        canonical_bytes_of(&AppendRequest {
+            envelope: wire.envelope.clone(),
+            node_chain: wire.node_chain.clone(),
+        })
+        .unwrap()
+        .len()
+    };
+    // Base64 writes three bytes as four characters.
+    let room = MAX_ENTRY_BYTES
+        .checked_sub(stored_size(&padded(0)))
+        .unwrap();
+    let most = room.div_euclid(4).checked_mul(3).unwrap();
+    let largest = padded(most);
+    let too_large = padded(most.checked_add(3).unwrap());
+    assert!(stored_size(&largest) <= MAX_ENTRY_BYTES);
+    assert!(stored_size(&too_large) > MAX_ENTRY_BYTES);
+
+    let access = default_access();
+    let roots = cluster.pki.roots.clone();
+    let transport = cluster.transport(&auditor(), None);
+    let reader = tatarus_wal::UnionReader::new(
+        Replication::single(cluster.replicas[0].spec()),
+        &roots,
+        &access,
+        1,
+    );
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0].impersonate(largest).await;
+    let union = reader.read(&transport, NOW, soon()).await.unwrap();
+    assert_eq!(union.records().intents.len(), 1);
+    assert!(union.unverified().is_empty());
+
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0].impersonate(too_large).await;
+    let refusal = reader.read(&transport, NOW, soon()).await;
+    assert!(
+        matches!(
+            &refusal,
+            Err(tatarus_wal::UnionError::Inconsistent(id)) if *id == cluster.replicas[0].id
+        ),
+        "{refusal:?}"
+    );
+}
+
+#[tokio::test]
+async fn pinned_union_refuses_repeated_positions_oversized_pages_and_changed_access() {
+    use tatarus_wal::{UnionError, UnionReader};
+
+    let mut cluster = Cluster::new(1).await;
+    let record = cluster.intent(1);
+    let wire = WireRecord {
+        position: 1,
+        envelope: record.envelope().clone(),
+        node_chain: record.chain().unwrap().as_ref().clone(),
+    };
+    let access = default_access();
+    let roots = cluster.pki.roots.clone();
+    let transport = cluster.transport(&auditor(), None);
+    let reader = UnionReader::new(
+        Replication::single(cluster.replicas[0].spec()),
+        &roots,
+        &access,
+        20,
+    )
+    .require_access_document(1, Sha256Digest::from_bytes([9; 32]));
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0]
+        .impersonate_page(
+            vec![
+                wire.clone(),
+                WireRecord {
+                    position: 2,
+                    ..wire.clone()
+                },
+            ],
+            false,
+        )
+        .await;
+    let refusal = reader.read(&transport, NOW, soon()).await;
+    assert!(
+        matches!(refusal, Err(UnionError::Inconsistent(_))),
+        "{refusal:?}"
+    );
+
+    // Each entry fits on its own, and the HTTP response is within its limit.
+    // Their aggregate exceeds the byte budget a replica uses to build a page.
+    let page: Vec<_> = (1..=20u8)
+        .map(|n| {
+            let record = cluster.intent(n);
+            let wire = WireRecord {
+                position: u64::from(n),
+                envelope: record.envelope().clone(),
+                node_chain: padded_chain(&record, 42_000),
+            };
+            assert!(canonical_bytes_of(&wire).unwrap().len() <= MAX_ENTRY_BYTES);
+            wire
+        })
+        .collect();
+    assert!(canonical_bytes_of(&page).unwrap().len() > tatarus_wal::store::MAX_PAGE_BYTES);
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0].impersonate_page(page, false).await;
+    let refusal = reader.read(&transport, NOW, soon()).await;
+    assert!(
+        matches!(refusal, Err(UnionError::Inconsistent(_))),
+        "{refusal:?}"
+    );
+
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0].impersonate_page(vec![wire], true).await;
+    let refusal = reader.read(&transport, NOW, soon()).await;
+    assert!(
+        matches!(
+            refusal,
+            Err(UnionError::Access {
+                actual: 2,
+                expected: 1,
+                ..
+            })
+        ),
+        "{refusal:?}"
     );
 }
 

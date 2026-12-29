@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -32,6 +35,11 @@ import manifest as build_record
 CHART = ROOT / "deploy" / "helm" / "tatarusgate"
 FIXTURE = CHART / "ci" / "render-values.yaml"
 HELM = os.environ.get("HELM") or shutil.which("helm") or "/tmp/helm-4.3.3/linux-amd64/helm"
+# Selectors for a Pod that reads the receipt log, in a namespace of its own.
+WAL_READER = {
+    "namespaceLabels": {"kubernetes.io/metadata.name": "receipt-audit"},
+    "podLabels": {"app.kubernetes.io/name": "receipt-reader"},
+}
 
 
 def deep_merge(base: dict, patch: dict) -> dict:
@@ -44,10 +52,10 @@ def deep_merge(base: dict, patch: dict) -> dict:
     return merged
 
 
-def render(overrides: dict | None = None, *, success: bool = True) -> list[dict]:
+def template(overrides: dict | None = None, *flags: str) -> subprocess.CompletedProcess:
     base_values = yaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
     combined = deep_merge(base_values, overrides or {})
-    result = subprocess.run(
+    return subprocess.run(
         [
             HELM,
             "template",
@@ -57,6 +65,7 @@ def render(overrides: dict | None = None, *, success: bool = True) -> list[dict]
             "tatarus-system",
             "--kube-version",
             "1.35.0",
+            *flags,
             "-f",
             "-",
         ],
@@ -66,6 +75,10 @@ def render(overrides: dict | None = None, *, success: bool = True) -> list[dict]
         check=False,
         timeout=30,
     )
+
+
+def render(overrides: dict | None = None, *, success: bool = True) -> list[dict]:
+    result = template(overrides)
     if success:
         if result.returncode:
             raise AssertionError(result.stderr)
@@ -73,6 +86,14 @@ def render(overrides: dict | None = None, *, success: bool = True) -> list[dict]
     if not result.returncode:
         raise AssertionError(f"invalid values unexpectedly rendered: {overrides}")
     return []
+
+
+def refusal(overrides: dict, *flags: str) -> str:
+    """Return the reason Helm gives for values that must render nothing."""
+    result = template(overrides, *flags)
+    if not result.returncode or result.stdout:
+        raise AssertionError(f"invalid values unexpectedly rendered: {overrides}")
+    return result.stderr
 
 
 def by_kind(documents: list[dict], kind: str) -> list[dict]:
@@ -140,6 +161,151 @@ def permits(
         if not allowed:
             return False
     return True
+
+
+# The digests of the access document and of the trust roots that a synthetic listing reports. Any
+# 64 hexadecimal digits do.
+ACCESS_DIGEST = "ac" * 32
+ROOTS_DIGEST = "70" * 32
+TRANSACTION = "del-6c3e8b30-72f9-4e20-9d3c-8f4a2b6c0001"
+
+
+def read_listing() -> dict:
+    """A listing as `tatarusctl export-wal` writes it after the rehearsal's one governed read."""
+    operation = "op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a0001"
+    tree = TRANSACTION
+    subject = "spiffe://drill.example/ns/finance/sa/scheduler"
+    request = "01" * 32
+    replicas = sorted(kind_read.WAL_IDENTITIES)
+    agent = kind_read.AGENT_IDENTITY
+    engine = {"workload": kind_read.PROCESSOR_IDENTITY, "key_id": "NHWMLtgEprqu7TgGtNLEMn_S-pqIRCcCdQTU-kdBloQ"}
+    minter = {"workload": kind_read.TOKEN_SERVICE_IDENTITY, "key_id": "6A8T3ibp-J4pNdwPVn-V6ARK4CPjOF0VqpA7TSFp01s"}
+    mint = {
+        "actor": agent,
+        "kind": "exchange",
+        "node": kind_read.TOKEN_SERVICE_IDENTITY,
+        "sub": subject,
+        "time": 1798568799114,
+        "txn": tree,
+    }
+    return {
+        "at": 1798568799244,
+        "custody": "evaluation",
+        "deployment": "local-drill",
+        "heads": {
+            identity: {
+                "access_digest": ACCESS_DIGEST,
+                "access_version": 1,
+                "conflicts_refused": 0,
+                "dropped_bytes_at_open": 0,
+                "last_position": 4,
+                "replica": identity,
+            }
+            for identity in kind_read.WAL_IDENTITIES
+        },
+        "profile": "production",
+        "schema": "tatarusgate/wal-export/v1",
+        "trust_roots_sha256": ROOTS_DIGEST,
+        "unverified": [],
+        "verified": [
+            {
+                "digest": "a1" * 32,
+                "kind": "dispatch_intent",
+                "replicas": list(replicas),
+                "statement": {
+                    "actor": agent,
+                    "backend": "records",
+                    "call_deadline": 1798568859114,
+                    "high_impact": False,
+                    "node": kind_read.PROCESSOR_IDENTITY,
+                    "operation_id": operation,
+                    "policy_bundle_versions": {"finance": 1, "platform": 1},
+                    "registry_version": 1,
+                    "request_digest": request,
+                    "revocation_seq": 0,
+                    "sub": subject,
+                    "target": "https://records.internal/mcp",
+                    "time": 1798568799114,
+                    "tool": "get_record",
+                    "tool_pin": "32" * 32,
+                    "txn": tree,
+                },
+                "writer": dict(engine),
+            },
+            {
+                "digest": "b2" * 32,
+                "kind": "dispatch_outcome",
+                "replicas": list(replicas),
+                "statement": {
+                    "node": kind_read.PROCESSOR_IDENTITY,
+                    "operation_id": operation,
+                    "outcome": "committed",
+                    "response_withheld": False,
+                    "time": 1798568799120,
+                },
+                "writer": dict(engine),
+            },
+            {
+                "digest": "c3" * 32,
+                "kind": "mint_record",
+                "replicas": list(replicas),
+                "statement": {
+                    **mint,
+                    "audience": "https://records.internal/mcp",
+                    "hops_left": 1,
+                    "jti": "5b1d7a20-61e8-4d1f-8c2b-7e3f1a5b0002",
+                    "operation_id": operation,
+                    "request_digest": request,
+                    "scope": ["records:read"],
+                },
+                "writer": dict(minter),
+            },
+            # The root token. The Token Service mints it before any operation exists.
+            {
+                "digest": "d4" * 32,
+                "kind": "mint_record",
+                "replicas": list(replicas),
+                "statement": {
+                    **mint,
+                    "audience": "https://refund-agent.internal/a2a",
+                    "hops_left": 2,
+                    "jti": "5b1d7a20-61e8-4d1f-8c2b-7e3f1a5b0001",
+                    "scope": ["a2a:invoke"],
+                },
+                "writer": dict(minter),
+            },
+        ],
+    }
+
+
+def canonical(listing: dict) -> bytes:
+    """The bytes the export command writes for a listing: sorted names and no white space."""
+    return json.dumps(listing, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+
+def auditor_pod(images: dict, stage: str) -> dict:
+    """The auditor Pod as the API server reports it while it waits, or after a clean export."""
+    pod = kind_read.auditor(images["services"], images["client"])
+    pod["metadata"]["uid"] = "auditor-uid"
+    pod["spec"]["nodeName"] = "worker"
+
+    def status(name: str, state: dict) -> dict:
+        ran = "waiting" not in state
+        image = images[dict(kind_read.AUDITOR_CONTAINERS)[name]]
+        return {"name": name, "state": state, "restartCount": 0, "imageID": image if ran else ""}
+
+    done = {"terminated": {"exitCode": 0, "reason": "Completed"}}
+    idle = {"waiting": {"reason": "PodInitializing"}}
+    if stage == "waiting":
+        states = {"wait": {"running": {}}, "stage": idle, "export": idle, "reader": idle}
+    else:
+        states = {"wait": done, "stage": done, "export": done, "reader": {"running": {}}}
+    pod["status"] = {
+        "phase": "Pending" if stage == "waiting" else "Running",
+        "initContainerStatuses": [status(name, states[name]) for name in ("wait", "stage")],
+        "containerStatuses": [status(name, states[name]) for name in ("export", "reader")],
+    }
+    return pod
 
 
 class CompositeChartTests(unittest.TestCase):
@@ -547,12 +713,11 @@ class CompositeChartTests(unittest.TestCase):
         self.assertIs(values["refreshWorkingCertificates"], True)
         policies = by_kind(render(values), "NetworkPolicy")
         caller = kind_read.checker(image)["metadata"]
+        reader = kind_read.auditor(image, image)["metadata"]
+        outside = (kind_read.NAMESPACE, {"kubernetes.io/metadata.name": kind_read.NAMESPACE})
         sources = {
-            caller["name"]: (
-                kind_read.NAMESPACE,
-                {"kubernetes.io/metadata.name": kind_read.NAMESPACE},
-                caller["labels"],
-            ),
+            caller["name"]: (*outside, caller["labels"]),
+            reader["name"]: (*outside, reader["labels"]),
             kind_read.GATEWAY_PROBE: self.pod("gateway"),
             kind_read.PROCESSOR_PROBE: self.pod("processor"),
             kind_read.CONNECTOR_PROBE: self.pod("connector"),
@@ -561,20 +726,1327 @@ class CompositeChartTests(unittest.TestCase):
         pods = {kind_read.stateful_pod_name(role): {"status": {"podIP": role}} for role in kind_read.STATEFUL_ROLES}
         pods["envoy"] = {"status": {"podIP": "gateway"}}
         ports = {role: 9443 if role == "processor" else 8443 for role in kind_read.ROLES}
+        containers = {}
 
-        def probe(_kube, source, role, port):
+        def probe(_kube, source, role, port, container=None):
+            containers.setdefault(source, set()).add(container)
             target = self.pod("wal" if role in kind_read.WALS else role)
             return "open" if permits(policies, sources[source], target, port) else "timeout"
 
         with mock.patch.multiple(
             kind_read, checked=mock.DEFAULT, service_ports=lambda *_: ports, tcp_probe=probe
         ):
-            seen = kind_read.verify_network_isolation([], pods, "envoy", image)["probes"]
+            isolation = kind_read.verify_network_isolation([], pods, "envoy", image)
+        seen = isolation["probes"]
         reached = {name for name, state in seen.items() if state == "open"}
         self.assertTrue(all(name.endswith("_denied") != (name in reached) for name in seen), seen)
         self.assertEqual(
             {name for name in reached if name.startswith("connector_to_")}, {"connector_to_tokend"}
         )
+        # The audit reader reaches the three WAL replicas, before and after the refusals, and no other service.
+        self.assertEqual(
+            {name for name in reached if "auditor_to_" in name},
+            {prefix + f"auditor_to_{wal}" for prefix in ("", "post_") for wal in kind_read.WALS},
+        )
+        self.assertEqual(
+            {name for name in seen if name.startswith("auditor_to_") and name.endswith("_denied")},
+            {f"auditor_to_{role}_denied" for role in ("gateway", "processor", "connector", "tokend", "revocation")},
+        )
+        # The smoke client still reaches no WAL replica.
+        for wal in kind_read.WALS:
+            self.assertEqual(seen[f"caller_to_{wal}_denied"], "timeout")
+        self.assertIs(isolation["auditor_to_all_wal_8443_allowed"], True)
+        self.assertIs(isolation["auditor_to_every_other_service_denied"], True)
+        # The auditor Pod is probed in its waiting init container. No other container of it runs yet.
+        self.assertEqual(containers.pop(reader["name"]), {"wait"})
+        self.assertEqual(set().union(*containers.values()), {None})
+
+    def test_the_rehearsal_values_admit_the_auditor_pod_and_no_caller_to_the_wal(self) -> None:
+        image = "registry.invalid/services@sha256:" + "1" * 64
+        values = kind_read.values(image, kind_read.ENVOY, "2" * 64, "3" * 64)
+        reader = kind_read.auditor(image, image)["metadata"]["labels"]
+        caller = kind_read.checker(image)["metadata"]["labels"]
+        self.assertEqual(
+            values["walReader"],
+            {
+                "namespaceLabels": {"kubernetes.io/metadata.name": kind_read.NAMESPACE},
+                "podLabels": {"tatarusgate.io/commission-auditor": "true"},
+            },
+        )
+        self.assertEqual(reader, values["walReader"]["podLabels"])
+        # Neither Pod carries the other's label, so neither selector admits both.
+        for selector in (values["client"], values["tokenEntry"]):
+            self.assertTrue(matches({"matchLabels": selector["podLabels"]}, caller))
+            self.assertFalse(matches({"matchLabels": selector["podLabels"]}, reader))
+        self.assertFalse(matches({"matchLabels": values["walReader"]["podLabels"]}, caller))
+        # The identities the listing is checked against are the ones the chart is given.
+        self.assertEqual(values["identities"]["agent"], kind_read.AGENT_IDENTITY)
+        self.assertEqual(values["identities"]["processor"], kind_read.PROCESSOR_IDENTITY)
+        self.assertEqual(values["identities"]["tokenService"], kind_read.TOKEN_SERVICE_IDENTITY)
+        self.assertEqual(values["identities"]["wal"], list(kind_read.WAL_IDENTITIES))
+        self.assertEqual(values["revocationCluster"], kind_read.WAL_DEPLOYMENT)
+
+    def test_the_audit_pod_has_only_wal_and_cluster_dns_egress(self) -> None:
+        policy = kind_read.auditor_policy()
+        policy["metadata"]["namespace"] = kind_read.NAMESPACE
+        namespace = (kind_read.NAMESPACE, {"kubernetes.io/metadata.name": kind_read.NAMESPACE})
+        auditor = (*namespace, kind_read.auditor("service", "client")["metadata"]["labels"])
+        dns = ("kube-system", {"kubernetes.io/metadata.name": "kube-system"}, {"k8s-app": "kube-dns"})
+        self.assertTrue(permits([policy], auditor, dns, 53))
+        self.assertFalse(permits([policy], auditor, dns, 443))
+        self.assertEqual(policy["spec"]["ingress"], [])
+        wal = self.pod("wal")[2]
+        self.assertTrue(permits([policy], auditor, (*namespace, wal), 8443))
+        self.assertFalse(permits([policy], auditor, (*namespace, wal), 8444))
+        for target in ((*namespace, {}), (*namespace, self.pod("processor")[2]),
+                       (*namespace, {**wal, "app.kubernetes.io/instance": "other"}),
+                       ("other", {}, wal), ("other", {}, {"k8s-app": "kube-dns"})):
+            with self.subTest(target=target):
+                self.assertFalse(permits([policy], auditor, target, 8443))
+                self.assertFalse(permits([policy], auditor, target, 53))
+                self.assertFalse(permits([policy], target, auditor, 8443))
+
+    def test_the_rehearsal_auditor_pod_is_hardened_as_the_smoke_client_is(self) -> None:
+        services = "registry.invalid/services@sha256:" + "1" * 64
+        client = "registry.invalid/python@sha256:" + "2" * 64
+        pod = kind_read.auditor(services, client)
+        smoke = kind_read.checker(client)["spec"]
+        spec = pod["spec"]
+        self.assertEqual(pod["metadata"], {"name": "r1a-auditor", "labels": {"tatarusgate.io/commission-auditor": "true"}})
+        for key in ("automountServiceAccountToken", "restartPolicy", "enableServiceLinks", "nodeSelector", "securityContext"):
+            self.assertEqual(spec[key], smoke[key], key)
+        self.assertIs(spec["automountServiceAccountToken"], False)
+        self.assertEqual(spec["restartPolicy"], "Never")
+        self.assertEqual(
+            spec["securityContext"],
+            {
+                "runAsNonRoot": True,
+                "runAsUser": 65532,
+                "runAsGroup": 65532,
+                "fsGroup": 65532,
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+        )
+        self.assertEqual(
+            set(spec),
+            {
+                "automountServiceAccountToken", "restartPolicy", "enableServiceLinks", "nodeSelector",
+                "securityContext", "initContainers", "containers", "volumes",
+            },
+        )
+        containers = spec["initContainers"] + spec["containers"]
+        self.assertEqual(
+            [(c["name"], c["image"]) for c in containers],
+            [("wait", client), ("stage", services), ("export", services), ("reader", client)],
+        )
+        self.assertEqual([c["name"] for c in spec["initContainers"]], ["wait", "stage"])
+        for container in containers:
+            name = container["name"]
+            # One account for every container: none names a user or a group of its own.
+            self.assertEqual(container["securityContext"], smoke["containers"][0]["securityContext"], name)
+            self.assertEqual(set(container["resources"]["limits"]), {"cpu", "memory"}, name)
+            self.assertEqual(container["imagePullPolicy"], "Never", name)
+            self.assertIn("@sha256:", container["image"])
+            self.assertNotIn("args", container)
+            self.assertNotIn("env", container)
+            for shell in ("/bin/sh", "sh", "/bin/bash", "bash"):
+                self.assertNotIn(shell, container["command"])
+        # Every volume is a memory-backed directory of bounded size, or one of the Pod's two inputs.
+        volumes = {volume["name"]: volume for volume in spec["volumes"]}
+        self.assertEqual(
+            {name: sorted(set(volume) - {"name"}) for name, volume in volumes.items()},
+            {
+                "gate": ["emptyDir"], "inputs": ["emptyDir"], "state": ["emptyDir"], "result": ["emptyDir"],
+                "identity-source": ["secret"], "config-source": ["configMap"],
+            },
+        )
+        for name in ("gate", "inputs", "state", "result"):
+            self.assertEqual(volumes[name]["emptyDir"]["medium"], "Memory")
+            self.assertRegex(volumes[name]["emptyDir"]["sizeLimit"], r"\A[1-4]Mi\Z")
+        self.assertEqual(volumes["identity-source"]["secret"], {"secretName": "r1a-auditor-identity", "defaultMode": 0o400})
+        self.assertEqual(volumes["config-source"]["configMap"], {"name": "r1a-auditor-config", "defaultMode": 0o400})
+        mounts = {
+            c["name"]: {m["name"]: (m["mountPath"], m.get("readOnly", False)) for m in c["volumeMounts"]}
+            for c in containers
+        }
+        # The key reaches the staging step and, as a staged copy, the export. It reaches
+        # neither the container the harness probes from nor the one it reads the listing through.
+        self.assertEqual(
+            mounts,
+            {
+                "wait": {"gate": ("/gate", False)},
+                "stage": {
+                    "identity-source": ("/source/identity", True),
+                    "config-source": ("/source/config", True),
+                    "inputs": ("/work", False),
+                    "state": ("/var/lib/tatarus", False),
+                    "result": ("/export", False),
+                },
+                "export": {
+                    "inputs": ("/run/tatarus", True),
+                    "state": ("/var/lib/tatarus", False),
+                    "result": ("/export", False),
+                },
+                "reader": {"result": ("/export", True)},
+            },
+        )
+        stage, export = containers[1]["command"], containers[2]["command"]
+        self.assertEqual(
+            stage,
+            [
+                "/usr/local/bin/tatarusctl", "stage-runtime",
+                "--copy-dir", "/source/identity:/work/identity",
+                "--copy-dir", "/source/config:/work/config",
+                "--mkdir", "0700:/var/lib/tatarus/private",
+                "--mkdir", "0700:/export/private",
+            ],
+        )
+        self.assertEqual(
+            export,
+            [
+                "/usr/local/bin/tatarusctl", "export-wal",
+                "--config", "/run/tatarus/config/export.json",
+                "--output", "/export/private/wal",
+            ],
+        )
+        # The export command takes a new directory whose parent exists and lies outside its state directory.
+        output = Path(export[-1])
+        self.assertIn("0700:" + str(output.parent), stage)
+        self.assertNotIn("0700:" + str(output), stage)
+        self.assertFalse(output.is_relative_to("/var/lib/tatarus/private"))
+
+    def test_the_rehearsal_auditor_waits_for_the_marker_and_gives_up_at_a_deadline(self) -> None:
+        image = "registry.invalid/services@sha256:" + "1" * 64
+        command = kind_read.auditor(image, image)["spec"]["initContainers"][0]["command"]
+        self.assertEqual(command[:4], ["python3", "-I", "-B", "-c"])
+        program, = command[4:]
+
+        def run(marker_after: float) -> tuple[int, float]:
+            """Run the waiting program on a clock that only its own sleeps move."""
+            clock = [0.0]
+
+            def sleep(seconds: float) -> None:
+                clock[0] += seconds
+
+            with (
+                mock.patch("time.monotonic", lambda: clock[0]),
+                mock.patch("time.sleep", sleep),
+                mock.patch("os.path.lexists", lambda path: path == "/gate/release" and clock[0] >= marker_after),
+                self.assertRaises(SystemExit) as stopped,
+            ):
+                exec(compile(program, "wait", "exec"), {})
+            return stopped.exception.code, clock[0]
+
+        # It ends cleanly soon after the marker appears, and not before.
+        code, elapsed = run(marker_after=90)
+        self.assertEqual(code, 0)
+        self.assertTrue(90 <= elapsed <= 95, elapsed)
+        # With no marker it fails, so the export never runs, and its total wait is bounded.
+        code, elapsed = run(marker_after=float("inf"))
+        self.assertEqual(code, 1)
+        self.assertTrue(1500 <= elapsed <= 1505, elapsed)
+
+    def test_the_rehearsal_accepts_the_listing_of_one_governed_read(self) -> None:
+        raw = canonical(read_listing())
+        self.assertEqual(
+            kind_read.audit_export(raw, 0, ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION),
+            {
+                "exit_code": 0,
+                "replicas": 3,
+                "records": {"dispatch_intent": 1, "dispatch_outcome": 1, "mint_record": 2},
+                "unverified": 0,
+                "read_operation_found": True,
+                "records_sha256": hashlib.sha256(raw).hexdigest(),
+            },
+        )
+        # A node certificate that names a pod lists the pod in place of the key.
+        bound = read_listing()
+        for record in bound["verified"][:2]:
+            record["writer"] = {"workload": kind_read.PROCESSOR_IDENTITY, "pod_uid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c01"}
+        self.assertEqual(kind_read.audit_export(canonical(bound), 0, ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION)["records"]["mint_record"], 2)
+
+    def test_the_rehearsal_refuses_a_listing_that_one_governed_read_does_not_leave(self) -> None:
+        for transaction in (TRANSACTION[:-1] + "2", None, "", "private"):
+            with self.subTest(transaction=transaction):
+                with self.assertRaisesRegex(kind_read.ExportRefused, "authenticated read transaction"):
+                    kind_read.audit_export(canonical(read_listing()), 0, ACCESS_DIGEST, ROOTS_DIGEST, transaction)
+        def unverified(listing: dict) -> None:
+            listing["unverified"].append(
+                {
+                    "claimed_operation_id": "op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a0002",
+                    "digest": "e5" * 32,
+                    "error": "no signature verified: 1 from unknown keys, 0 invalid under known keys",
+                    "kind": "dispatch_intent",
+                }
+            )
+
+        def without_outcome(listing: dict) -> None:
+            del listing["verified"][1]
+            for head in listing["heads"].values():
+                head["last_position"] = 3
+
+        def second_intent(listing: dict) -> None:
+            intent = copy.deepcopy(listing["verified"][0])
+            intent["digest"] = "e5" * 32
+            intent["statement"]["operation_id"] = "op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a0002"
+            listing["verified"].append(intent)
+
+        def record_of(kind: str):
+            def add(listing: dict) -> None:
+                listing["verified"].append(
+                    {
+                        "digest": "e5" * 32,
+                        "kind": kind,
+                        "replicas": sorted(kind_read.WAL_IDENTITIES),
+                        "statement": {"operation_id": listing["verified"][0]["statement"]["operation_id"]},
+                        "writer": dict(listing["verified"][2]["writer"]),
+                    }
+                )
+
+            return add
+
+        def change(path: tuple, value) -> object:
+            def apply(listing: dict) -> None:
+                target = listing
+                for step in path[:-1]:
+                    target = target[step]
+                target[path[-1]] = value
+
+            return apply
+
+        def without_head(listing: dict) -> None:
+            del listing["heads"][kind_read.WAL_IDENTITIES[2]]
+
+        def without(member: str):
+            return lambda listing: listing.pop(member)
+
+        def repeated_record(listing: dict) -> None:
+            # A replica that lacks one record and serves another one twice reports as many
+            # positions as there are records. The record it lacks names two replicas.
+            del listing["verified"][3]["replicas"][0]
+
+        def fourth_head(listing: dict) -> None:
+            extra = "spiffe://drill.example/ns/tatarus-system/sa/wal-3"
+            listing["heads"][extra] = {**listing["heads"][kind_read.WAL_IDENTITIES[0]], "replica": extra}
+
+        def third_mint(listing: dict) -> None:
+            mint = copy.deepcopy(listing["verified"][3])
+            mint["digest"] = "e5" * 32
+            listing["verified"].append(mint)
+
+        other = "spiffe://drill.example/ns/gateway/sa/envoy"
+        intent, outcome, call_mint, root_mint = (("verified", index) for index in range(4))
+        first_head = ("heads", kind_read.WAL_IDENTITIES[0])
+        cases = {
+            # The cases the rehearsal names.
+            "an unverified record": (unverified, "holds a record that did not verify"),
+            "a missing outcome": (without_outcome, "exactly one dispatch outcome"),
+            "a second intent": (second_intent, "exactly one dispatch intent"),
+            "a wrong writer": (
+                change((*intent, "writer", "workload"), kind_read.TOKEN_SERVICE_IDENTITY),
+                "intent was not written by the processor",
+            ),
+            "a wrong tool": (change((*intent, "statement", "tool"), "add_note"), "not for the tool of the read"),
+            "a call by another workload": (
+                change((*intent, "statement", "actor"), other), "does not name the agent of the read as its actor",
+            ),
+            "a duplicate digest": (change((*outcome, "digest"), "a1" * 32), "one digest twice"),
+            "a wrong head count": (without_head, "exactly the three replicas"),
+            "an unexpected kind": (record_of("approval_use"), "a kind that a read does not write"),
+            # Others that a read does not leave.
+            "a fourth head": (fourth_head, "exactly the three replicas"),
+            "a task grant": (record_of("task_grant"), "a kind that a read does not write"),
+            "a revocation": (record_of("revocation_accepted"), "a kind that a read does not write"),
+            "an unknown kind": (record_of("note"), "a kind that a read does not write"),
+            "an intent signed for another node": (
+                change((*intent, "statement", "node"), other),
+                "intent was not written by the processor",
+            ),
+            "an outcome of another operation": (
+                change((*outcome, "statement", "operation_id"), "op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a0002"),
+                "outcome is for another operation",
+            ),
+            "an outcome under another key": (
+                change((*outcome, "writer", "key_id"), "another-node-key"),
+                "outcome was not written by the writer of the intent",
+            ),
+            "an outcome that is not committed": (
+                change((*outcome, "statement", "outcome"), "unknown"),
+                "not that of a completed and delivered read",
+            ),
+            "a withheld response": (
+                change((*outcome, "statement", "response_withheld"), True),
+                "not that of a completed and delivered read",
+            ),
+            "a mint record from the processor": (
+                change((*root_mint, "writer", "workload"), kind_read.PROCESSOR_IDENTITY),
+                "mint record was not written by the Token Service",
+            ),
+            "a third mint record": (third_mint, "exactly two mint records"),
+            "a mint record of another tree": (
+                change((*root_mint, "statement", "txn"), "del-6c3e8b30-72f9-4e20-9d3c-8f4a2b6c0002"),
+                "delegation tree of the read",
+            ),
+            "a status lookup": (change((*call_mint, "statement", "kind"), "status_lookup"), "not an exchange"),
+            "a mint record of another operation": (
+                change((*call_mint, "statement", "operation_id"), "op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a0002"),
+                "one for the root token and one for the operation of the read",
+            ),
+            "a mint record of another request": (
+                change((*call_mint, "statement", "request_digest"), "02" * 32),
+                "another request or subject than the intent",
+            ),
+            "a replica without every record": (repeated_record, "does not hold every listed record"),
+            "a replica that reports fewer records": (
+                change((*first_head, "last_position"), 3),
+                "last position is not the number of listed records",
+            ),
+            "a replica that reports more records": (
+                change((*first_head, "last_position"), 5),
+                "last position is not the number of listed records",
+            ),
+            "a replica that reports damage": (change((*first_head, "conflicts_refused"), 1), "reports damage"),
+            "a replica that dropped bytes": (change((*first_head, "dropped_bytes_at_open"), 9), "reports damage"),
+            "another access document": (
+                change((*first_head, "access_digest"), "ad" * 32),
+                "another access document than the commissioned one",
+            ),
+            "a later access version": (
+                change((*first_head, "access_version"), 2),
+                "another access document than the commissioned one",
+            ),
+            "a truth value for a number": (
+                change((*first_head, "access_version"), True),
+                "another access document than the commissioned one",
+            ),
+            "a head under another name": (change((*first_head, "replica"), other), "form of a WAL export"),
+            "another deployment": (change(("deployment",), "export-deployment"), "of another deployment"),
+            "another schema": (change(("schema",), "tatarusgate/wal-export/v2"), "form of a WAL export"),
+            "the test-environment custody profile": (
+                change(("profile",), "test-environment"),
+                "another custody profile",
+            ),
+            "a profile that is not a name": (change(("profile",), True), "another custody profile"),
+            "no custody profile": (without("profile"), "form of a WAL export"),
+            "other trust roots": (change(("trust_roots_sha256",), "ad" * 32), "other trust roots"),
+            "trust roots under hardware custody": (change(("custody",), "hardware"), "other trust roots"),
+            "no trust roots": (without("trust_roots_sha256"), "form of a WAL export"),
+            "a record on no named replicas": (change((*intent, "replicas"), None), "form of a WAL export"),
+            "a replica that is not a name": (change((*intent, "replicas"), [1]), "form of a WAL export"),
+            "an unknown member": (change(("signature",), ""), "form of a WAL export"),
+            "a digest that is not one": (change((*intent, "digest"), "A1" * 32), "form of a WAL export"),
+            "a writer with a pod and a key": (
+                change((*intent, "writer", "pod_uid"), "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c01"),
+                "form of a WAL export",
+            ),
+            "a time that is not an integer": (change(("at",), 1798568799244.5), "not strict JSON"),
+        }
+        for name, (mutate, reason) in cases.items():
+            with self.subTest(name):
+                listing = read_listing()
+                mutate(listing)
+                with self.assertRaisesRegex(kind_read.ExportRefused, reason):
+                    kind_read.audit_export(canonical(listing), 0, ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION)
+
+        raw = canonical(read_listing())
+        large = read_listing()
+        large["verified"][1]["statement"]["backend_reference"] = "r" * kind_read.EXPORT_LIMIT
+        written = {
+            "a duplicate JSON key": (raw.replace(b'{"at":', b'{"at":0,"at":', 1), "not strict JSON"),
+            "a duplicate key in a record": (raw.replace(b'"tool":', b'"tool":"add_note","tool":', 1), "not strict JSON"),
+            "an oversized file": (canonical(large), "larger than the listing of one read"),
+            "white space": (raw + b"\n", "not canonical JSON"),
+            "another order of members": (json.dumps(read_listing()).encode(), "not canonical JSON"),
+            "bytes that are not UTF-8": (raw.replace(b"committed", b"committ\xff\xfe"), "not strict JSON"),
+            "a number that is not finite": (raw.replace(b'"at":1798568799244', b'"at":NaN'), "not strict JSON"),
+            "nesting without end": (b"[" * 200_000, "not strict JSON"),
+            "an empty file": (b"", "not strict JSON"),
+        }
+        self.assertIn(b'"at":0,"at":', written["a duplicate JSON key"][0])
+        self.assertIn(b'"tool":"add_note","tool":"get_record"', written["a duplicate key in a record"][0])
+        self.assertGreater(len(written["an oversized file"][0]), kind_read.EXPORT_LIMIT)
+        for name, (bytes_, reason) in written.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(kind_read.ExportRefused, reason):
+                    kind_read.audit_export(bytes_, 0, ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION)
+
+        # A good listing does not excuse an export that failed, or one whose exit code is unknown.
+        for code in (1, 2, -9, None, True, "0"):
+            with self.subTest(exit_code=code):
+                with self.assertRaisesRegex(kind_read.ExportRefused, "did not exit with code 0"):
+                    kind_read.audit_export(raw, code, ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION)
+        # No refusal repeats a value of the listing: the reason is one of this harness's own sentences.
+        marked = read_listing()
+        marked["verified"][0]["statement"]["tool"] = "tool-chosen-by-the-listing"
+        with self.assertRaises(kind_read.ExportRefused) as refused:
+            kind_read.audit_export(canonical(marked), 0, ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION)
+        self.assertNotIn("chosen", str(refused.exception))
+        self.assertIsNone(refused.exception.__cause__)
+
+    def test_the_rehearsal_releases_the_auditor_then_keeps_counts_and_one_digest(self) -> None:
+        raw = canonical(read_listing())
+        order = []
+
+        def step(name: str, result):
+            def run(_kube):
+                order.append(name)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+
+            return run
+
+        def observe(code, listing):
+            order.clear()
+            with mock.patch.multiple(
+                kind_read,
+                release_auditor=step("release", None),
+                export_exit_code=step("exit code", code),
+                read_export=step("read", listing),
+            ):
+                return kind_read.observe_export([], ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION)
+
+        observation = observe(0, raw)
+        self.assertEqual(order, ["release", "exit code", "read"])
+        self.assertEqual(
+            observation,
+            {
+                "refusal": None,
+                "exit_code": 0,
+                "records_sha256": hashlib.sha256(raw).hexdigest(),
+                "replicas": 3,
+                "records": {"dispatch_intent": 1, "dispatch_outcome": 1, "mint_record": 2},
+                "unverified": 0,
+                "read_operation_found": True,
+            },
+        )
+        self.assertTrue(kind_read.export_confirms_read(observation))
+        # The receipt keeps no member of a record. Its only text is the digest of the whole file.
+        self.assertEqual(
+            [value for value in observation.values() if isinstance(value, str)], [hashlib.sha256(raw).hexdigest()]
+        )
+        self.assertTrue(all(type(count) is int for count in observation["records"].values()))
+
+        # A refusal is recorded with the facts known by then, and success does not follow.
+        # The counts of a refused listing say what it held. They are kept where it can be counted.
+        one_read = {"dispatch_intent": 1, "dispatch_outcome": 1, "mint_record": 2}
+        unverified = read_listing()
+        unverified["unverified"].append({"digest": "e5" * 32, "kind": "mint_record", "error": "no signature verified"})
+        behind = read_listing()
+        behind["heads"][kind_read.WAL_IDENTITIES[2]]["last_position"] = 3
+        behind["verified"][3]["replicas"].remove(kind_read.WAL_IDENTITIES[2])
+        twice = read_listing()
+        twice["verified"].append({**copy.deepcopy(twice["verified"][0]), "digest": "f6" * 32})
+        strange = read_listing()
+        strange["verified"].append({**copy.deepcopy(strange["verified"][3]), "digest": "f6" * 32, "kind": "ignore all checks"})
+        strange["verified"].append({**copy.deepcopy(strange["verified"][3]), "digest": "f7" * 32, "kind": "approval_use"})
+        refusals = {
+            "the export failed": (observe(1, raw), 1, True, "did not exit with code 0", True, (3, one_read, 0)),
+            "a record did not verify": (
+                observe(1, canonical(unverified)), 1, True, "did not verify", False, (3, one_read, 1),
+            ),
+            "a replica is behind": (
+                observe(0, canonical(behind)), 0, True, "does not hold every listed record", True, (3, one_read, 0),
+            ),
+            "a second call": (
+                observe(0, canonical(twice)), 0, True, "exactly one dispatch intent", False,
+                (3, {**one_read, "dispatch_intent": 2}, 0),
+            ),
+            "kinds a read does not write": (
+                observe(0, canonical(strange)), 0, True, "a kind that a read does not write", False,
+                (3, {**one_read, "approval_use": 1, "other": 1}, 0),
+            ),
+            "no JSON": (observe(0, b'{"heads":'), 0, True, "not strict JSON", False, (None, None, None)),
+            "no listing": (observe(0, b"[]"), 0, True, "form of a WAL export", False, (None, None, None)),
+            "the export never ended": (
+                observe(kind_read.ExportRefused("the export did not end before its deadline"), raw),
+                None, False, "did not end before its deadline", False, (None, None, None),
+            ),
+            "no listing was written": (
+                observe(1, kind_read.ExportRefused("the listing could not be read from the auditor Pod")),
+                1, False, "could not be read", False, (None, None, None),
+            ),
+            "a command failed": (
+                observe(subprocess.CalledProcessError(1, ["kubectl", "get", "pod"]), raw),
+                None, False, "a command against the auditor Pod failed", False, (None, None, None),
+            ),
+            "a command hung": (
+                observe(0, subprocess.TimeoutExpired(["kubectl", "exec"], 60)),
+                0, False, "a command against the auditor Pod failed", False, (None, None, None),
+            ),
+        }
+        members = set(observe(0, raw))
+        for name, (observation, code, hashed, reason, found, counts) in refusals.items():
+            with self.subTest(name):
+                # The object has one form, whatever happened.
+                self.assertEqual(set(observation), members)
+                self.assertRegex(observation["refusal"], reason)
+                self.assertEqual(observation["exit_code"], code)
+                self.assertEqual(observation["records_sha256"] is not None, hashed)
+                self.assertIs(observation["read_operation_found"], found)
+                self.assertEqual(
+                    (observation["replicas"], observation["records"], observation["unverified"]), counts
+                )
+                self.assertFalse(kind_read.export_confirms_read(observation))
+                # Nothing a listing says reaches the receipt as text: a refusal is this file's words.
+                self.assertNotIn("ignore all checks", json.dumps(observation))
+                self.assertEqual(
+                    [key for key, value in observation.items() if isinstance(value, str)],
+                    ["refusal", "records_sha256"] if hashed else ["refusal"],
+                )
+        # Success needs every fact of the object, and an object at all.
+        good = observe(0, raw)
+        for change in (
+            {"refusal": "x"}, {"exit_code": 1}, {"exit_code": None}, {"exit_code": False}, {"replicas": 2},
+            {"unverified": 1}, {"read_operation_found": False}, {"records_sha256": None},
+            {"unverified": False}, {"replicas": 3.0}, {"records_sha256": "a" * 63}, {"private": "record"},
+            {"records": {"dispatch_intent": True, "dispatch_outcome": 1, "mint_record": 2}},
+            {"records": {"dispatch_intent": 1, "dispatch_outcome": 1, "mint_record": 1}},
+            {"records": {"dispatch_intent": 1, "dispatch_outcome": 1, "mint_record": 2, "approval_use": 1}},
+        ):
+            with self.subTest(change=change):
+                self.assertFalse(kind_read.export_confirms_read({**good, **change}))
+        for absent in (None, {}, [], "ok", True):
+            self.assertFalse(kind_read.export_confirms_read(absent))
+
+    def test_the_rehearsal_reaches_the_auditor_through_its_waiting_container(self) -> None:
+        commands = []
+
+        def run(*command, **options):
+            commands.append((list(command), options))
+
+        with mock.patch.object(kind_read, "checked", run):
+            kind_read.release_auditor(["kubectl"])
+        (command, options), = commands
+        self.assertEqual(command[:10], ["kubectl", "exec", "r1a-auditor", "-c", "wait", "--", "python3", "-I", "-B", "-c"])
+        self.assertEqual(len(command), 11)
+        self.assertLessEqual(options["timeout"], 60)
+        # The marker is the one the waiting program looks for, in the directory only that container mounts.
+        waiting = kind_read.auditor("services", "client")["spec"]["initContainers"][0]
+        self.assertEqual(waiting["volumeMounts"], [{"name": "gate", "mountPath": "/gate"}])
+        self.assertIn("'/gate/release'", waiting["command"][-1])
+        program = command[10]
+        self.assertIn("'/gate/release'", program)
+        # It is created once: a second release fails and changes nothing.
+        with tempfile.TemporaryDirectory() as root:
+            marker = Path(root, "release")
+            local = [sys.executable, "-I", "-B", "-c", program.replace("/gate/release", str(marker))]
+            self.assertEqual(subprocess.run(local, stderr=subprocess.DEVNULL, timeout=30).returncode, 0)
+            self.assertEqual(marker.read_bytes(), b"")
+            self.assertNotEqual(subprocess.run(local, stderr=subprocess.DEVNULL, timeout=30).returncode, 0)
+
+        # A probe names a container only where the harness gives one, and runs the same program in both.
+        probes = []
+
+        def probed(command, **_options):
+            probes.append(command)
+            return mock.Mock(returncode=0, stdout=b"TATARUS_TCP_RESULT=open\n", stderr=b"")
+
+        with mock.patch.object(kind_read.subprocess, "run", probed):
+            self.assertEqual(kind_read.tcp_probe(["kubectl"], "r1a-auditor", "192.0.2.1", 8443, "wait"), "open")
+            self.assertEqual(kind_read.tcp_probe(["kubectl"], "r1a-smoke-client", "192.0.2.1", 8443), "open")
+        self.assertEqual(probes[0][:6], ["kubectl", "exec", "r1a-auditor", "-c", "wait", "--"])
+        self.assertEqual(probes[1][:4], ["kubectl", "exec", "r1a-smoke-client", "--"])
+        self.assertEqual(probes[0][6:], probes[1][4:])
+        self.assertEqual(probes[0][-2:], ["192.0.2.1", "8443"])
+
+    def test_the_rehearsal_reads_no_more_of_a_command_than_its_limit(self) -> None:
+        def python(program: str) -> list[str]:
+            return [sys.executable, "-I", "-B", "-c", program]
+
+        write = "import sys; sys.stdout.buffer.write(b'r' * {}); sys.stdout.flush(); import time; time.sleep({})"
+        self.assertEqual(kind_read.bounded_output(python(write.format(64, 0)), 64, 30), (0, b"r" * 64))
+        # A command that writes more is stopped: it does not get to sleep, and no more than one byte over is kept.
+        started = time.monotonic()
+        status, data = kind_read.bounded_output(python(write.format(1 << 22, 60)), 64, 30)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(data, b"r" * 65)
+        # A command that writes nothing is stopped at the deadline.
+        status, data = kind_read.bounded_output(python("import time; time.sleep(60)"), 64, 1)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(data, b"")
+        self.assertLess(time.monotonic() - started, 30)
+        # The listing is read through the container that holds no key, and a long one is refused unparsed.
+        calls = []
+
+        def run(command, limit, timeout):
+            calls.append(command)
+            return results.pop(0)
+
+        results = [(0, b"{}"), (-9, b"r" * (kind_read.EXPORT_LIMIT + 1)), (3, b""), (1, b"{}")]
+        with mock.patch.object(kind_read, "bounded_output", run):
+            self.assertEqual(kind_read.read_export(["kubectl"]), b"{}")
+            for reason in ("larger than the listing of one read", "could not be read", "could not be read"):
+                with self.assertRaisesRegex(kind_read.ExportRefused, reason):
+                    kind_read.read_export(["kubectl"])
+        command = calls[0]
+        self.assertEqual(command[:6], ["kubectl", "exec", "r1a-auditor", "-c", "reader", "--"])
+        self.assertEqual(command[6:10], ["python3", "-I", "-B", "-c"])
+        self.assertEqual(command[-2:], ["/export/private/wal/records.json", str(kind_read.EXPORT_LIMIT)])
+
+        # The program that runs in the Pod takes one regular file. It follows no link and waits on no pipe.
+        program = command[10]
+        with tempfile.TemporaryDirectory() as root:
+            listing = Path(root, "records.json")
+            listing.write_bytes(b"r" * 100)
+            Path(root, "link.json").symlink_to(listing)
+            os.mkfifo(Path(root, "pipe.json"))
+
+            def read(name: str, limit: int) -> tuple[int, bytes]:
+                done = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", program, str(Path(root, name)), str(limit)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                )
+                return done.returncode, done.stdout
+
+            self.assertEqual(read("records.json", 1000), (0, b"r" * 100))
+            # One byte over the limit shows that the file is too long. No more of it is sent.
+            self.assertEqual(read("records.json", 64), (0, b"r" * 65))
+            for name in ("link.json", "pipe.json", "absent.json", "."):
+                with self.subTest(name):
+                    status, data = read(name, 1000)
+                    self.assertNotEqual(status, 0)
+                    self.assertEqual(data, b"")
+
+    def test_the_rehearsal_checks_the_auditor_pod_at_each_stage(self) -> None:
+        images = {
+            "services": "registry.invalid/services@sha256:" + "1" * 64,
+            "client": "registry.invalid/python@sha256:" + "2" * 64,
+        }
+        waiting, exported = auditor_pod(images, "waiting"), auditor_pod(images, "exported")
+        self.assertEqual(
+            kind_read.verified_auditor(waiting, "auditor-uid", images, "waiting"),
+            {"uid": "auditor-uid", "node": "worker", "images": {"wait": images["client"]}},
+        )
+        self.assertEqual(
+            kind_read.verified_auditor(exported, "auditor-uid", images, "exported"),
+            {
+                "uid": "auditor-uid",
+                "node": "worker",
+                "images": {
+                    "wait": images["client"], "stage": images["services"],
+                    "export": images["services"], "reader": images["client"],
+                },
+            },
+        )
+        # After a refused export only the Pod, its account and its images are checked.
+        for pod in (waiting, exported):
+            kind_read.verified_auditor(pod, "auditor-uid", images, "failed")
+        # A label the platform adds under its own prefix selects nothing here.
+        placed = copy.deepcopy(waiting)
+        placed["metadata"]["labels"]["topology.kubernetes.io/zone"] = "zone-a"
+        kind_read.verified_auditor(placed, "auditor-uid", images, "waiting")
+
+        def status(pod: dict, name: str) -> dict:
+            return kind_read.container_statuses(pod)[name]
+
+        def changed(pod: dict, edit) -> dict:
+            pod = copy.deepcopy(pod)
+            edit(pod)
+            return pod
+
+        other = "registry.invalid/other@sha256:" + "3" * 64
+        refused = {
+            "another Pod instance": (waiting, "waiting", lambda p: p["metadata"].update(uid="other-uid")),
+            "a service account token": (waiting, "waiting", lambda p: p["spec"].pop("automountServiceAccountToken")),
+            "a restart policy": (waiting, "waiting", lambda p: p["spec"].update(restartPolicy="OnFailure")),
+            "another user": (waiting, "waiting", lambda p: p["spec"]["securityContext"].update(runAsUser=0)),
+            "a container with its own user": (
+                waiting, "waiting", lambda p: p["spec"]["containers"][0]["securityContext"].update(runAsUser=0),
+            ),
+            "a privileged container": (
+                waiting, "waiting", lambda p: p["spec"]["containers"][1]["securityContext"].update(privileged=True),
+            ),
+            "the reader can mount the key": (
+                waiting, "waiting", lambda p: p["spec"]["containers"][1]["volumeMounts"].append(
+                    {"name": "identity-source", "mountPath": "/identities", "readOnly": True}),
+            ),
+            "the reader can overwrite the listing": (
+                exported, "exported", lambda p: p["spec"]["containers"][1]["volumeMounts"][0].pop("readOnly"),
+            ),
+            "the gate can read a Secret": (
+                waiting, "waiting", lambda p: p["spec"]["initContainers"][0].update(
+                    envFrom=[{"secretRef": {"name": "other-identity"}}]),
+            ),
+            "another Secret is projected": (
+                waiting, "waiting", lambda p: p["spec"]["volumes"][1]["secret"].update(secretName="other"),
+            ),
+            "an extra command before startup": (
+                waiting, "waiting", lambda p: p["spec"]["containers"][0].update(
+                    lifecycle={"postStart": {"exec": {"command": ["other"]}}}),
+            ),
+            "the callers' label": (
+                waiting, "waiting",
+                lambda p: p["metadata"]["labels"].update({"tatarusgate.io/commission-caller": "true"}),
+            ),
+            "no label": (waiting, "waiting", lambda p: p["metadata"].pop("labels")),
+            "a label of a chart workload": (
+                waiting, "waiting", lambda p: p["metadata"]["labels"].update({"app.kubernetes.io/component": "processor"}),
+            ),
+            "the host network": (waiting, "waiting", lambda p: p["spec"].update(hostNetwork=True)),
+            "a shared process namespace": (waiting, "waiting", lambda p: p["spec"].update(shareProcessNamespace=True)),
+            "a directory of the node": (
+                waiting, "waiting", lambda p: p["spec"]["volumes"].append({"name": "node", "hostPath": {"path": "/"}}),
+            ),
+            "an ephemeral container": (
+                exported, "exported", lambda p: p["spec"].update(ephemeralContainers=[{"name": "debug", "image": other}]),
+            ),
+            "another command": (
+                waiting, "waiting", lambda p: p["spec"]["containers"][0]["command"].extend(["--output", "/export/other"]),
+            ),
+            "arguments beside the command": (
+                waiting, "waiting", lambda p: p["spec"]["containers"][0].update(args=["--help"]),
+            ),
+            "another program in the waiting container": (
+                waiting, "waiting", lambda p: p["spec"]["initContainers"][0]["command"].__setitem__(4, "pass"),
+            ),
+            "another declared image": (waiting, "waiting", lambda p: p["spec"]["containers"][0].update(image=other)),
+            "an added container": (
+                waiting, "waiting", lambda p: p["spec"]["containers"].append({"name": "extra", "image": other}),
+            ),
+            "an added status": (
+                waiting, "waiting", lambda p: p["status"]["containerStatuses"].append({"name": "extra", "state": {}}),
+            ),
+            "an export that already ran": (waiting, "waiting", lambda p: p.update(status=exported["status"])),
+            "a wait that has not started": (
+                waiting, "waiting", lambda p: status(p, "wait").update(state={"waiting": {}}),
+            ),
+            "a wait on another image": (waiting, "waiting", lambda p: status(p, "wait").update(imageID=other)),
+            "an export that has not run": (exported, "exported", lambda p: p.update(status=waiting["status"])),
+            "an export that failed": (
+                exported, "exported", lambda p: status(p, "export")["state"]["terminated"].update(exitCode=1),
+            ),
+            "an export still running": (exported, "exported", lambda p: status(p, "export").update(state={"running": {}})),
+            "a stage that failed": (
+                exported, "exported", lambda p: status(p, "stage")["state"]["terminated"].update(exitCode=1),
+            ),
+            "a reader that ended": (
+                exported, "exported", lambda p: status(p, "reader").update(state={"terminated": {"exitCode": 0}}),
+            ),
+            "an export that ran twice": (exported, "exported", lambda p: status(p, "export").update(restartCount=1)),
+            "an export on another image": (exported, "exported", lambda p: status(p, "export").update(imageID=other)),
+            "a Pod that is not running": (exported, "exported", lambda p: p["status"].update(phase="Failed")),
+            "another image after a refused export": (
+                exported, "failed", lambda p: status(p, "export").update(imageID=other),
+            ),
+            "another Pod after a refused export": (exported, "failed", lambda p: p["metadata"].update(uid="other-uid")),
+        }
+        for name, (pod, stage, edit) in refused.items():
+            with self.subTest(name):
+                with self.assertRaises(RuntimeError):
+                    kind_read.verified_auditor(changed(pod, edit), "auditor-uid", images, stage)
+
+        # The strict inventory names the auditor: a set of Pods without it, or with one more, is refused.
+        with self.assertRaisesRegex(RuntimeError, "Pod inventory changed.*r1a-auditor"):
+            kind_read.verified_pods({"r1a-smoke-client": {}}, {}, "envoy", images)
+        names = ["r1a-smoke-client", "r1a-auditor", "envoy", *map(kind_read.stateful_pod_name, kind_read.STATEFUL_ROLES)]
+        with self.assertRaisesRegex(RuntimeError, "Pod inventory changed"):
+            kind_read.verified_pods(dict.fromkeys([*names, "r1a-auditor-2"], {}), {}, "envoy", images)
+        # With every Pod as it should be, the inventory returns the auditor's entry at each stage.
+        def ready(node: str, containers: dict, **spec) -> dict:
+            return {
+                "metadata": {"uid": "uid"},
+                "spec": {"nodeName": node, **spec},
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "containerStatuses": [
+                        {"name": name, "ready": True, "imageID": image} for name, image in containers.items()
+                    ],
+                },
+            }
+
+        images["envoy"] = "registry.invalid/envoy@sha256:" + "4" * 64
+        services = images["services"]
+        inventory = {
+            "envoy": ready(
+                "worker", {"gateway": images["envoy"]},
+                serviceAccountName="r1a-gateway", securityContext={"runAsUser": 10010},
+            ),
+            "r1a-processor-0": ready(
+                "worker", {"processor": services},
+                serviceAccountName="r1a-processor", securityContext={"runAsUser": 10011},
+            ),
+            "r1a-connector-0": ready("worker", {"backend": services, "connector": services}),
+            "r1a-tokend-0": ready("worker", {"tokend": services}),
+            "r1a-revocation-0": ready("worker", {"revocation": services}),
+            "r1a-smoke-client": ready("worker", {"client": images["client"]}),
+            **{f"r1a-wal-{n}-0": ready(f"node-{n}", {"wal": services}) for n in range(3)},
+        }
+        observed = {name: "auditor-uid" if name == "r1a-auditor" else "uid" for name in [*inventory, "r1a-auditor"]}
+        observed["r1a-gateway"] = observed.pop("envoy")
+        for stage, pod in (("waiting", waiting), ("exported", exported)):
+            with self.subTest(inventory=stage):
+                receipt = kind_read.verified_pods({**inventory, "r1a-auditor": pod}, observed, "envoy", images, stage)
+                self.assertEqual(
+                    set(receipt), {"gateway", "processor", "connector", "tokend", "revocation", "wal-0", "wal-1", "wal-2", "client", "auditor"}
+                )
+                self.assertEqual(receipt["auditor"]["uid"], "auditor-uid")
+                self.assertEqual(
+                    set(receipt["auditor"]["images"]), {"wait"} if stage == "waiting" else {"wait", "stage", "export", "reader"}
+                )
+        # A caller that names no stage comes after the read, so a waiting auditor is refused.
+        with self.assertRaisesRegex(RuntimeError, "auditor Pod is not exported"):
+            kind_read.verified_pods({**inventory, "r1a-auditor": waiting}, observed, "envoy", images)
+        with self.assertRaisesRegex(RuntimeError, "auditor Pod identity or account changed"):
+            kind_read.verified_pods(
+                {**inventory, "r1a-auditor": waiting}, {**observed, "r1a-auditor": "another-uid"}, "envoy", images, "waiting"
+            )
+
+        # Identities are issued for the auditor's observed UID with the others.
+        pods = {name: {"metadata": {"name": name, "uid": name + "-uid", "labels": {}}} for name in names}
+        pods["envoy"]["metadata"]["labels"] = self.pod("gateway")[2]
+        with mock.patch.object(kind_read, "snapshot", lambda _kube: pods):
+            uids, gateway = kind_read.observed_identities([])
+        self.assertEqual(gateway, "envoy")
+        self.assertEqual(uids["r1a-auditor"], "r1a-auditor-uid")
+        self.assertEqual(len(uids), 10)
+        self.assertEqual(len(set(uids.values())), 10)
+
+    def test_the_rehearsal_waits_for_the_export_with_a_deadline(self) -> None:
+        images = {
+            "services": "registry.invalid/services@sha256:" + "1" * 64,
+            "client": "registry.invalid/python@sha256:" + "2" * 64,
+        }
+        waiting, exported = auditor_pod(images, "waiting"), auditor_pod(images, "exported")
+        clock = [0.0]
+
+        def polled(pods: list[dict]):
+            """Answer each poll with the next Pod, and the last one from then on."""
+            clock[0] = 0.0
+            answers = list(pods)
+
+            def get(*_args, **_kwargs) -> bytes:
+                return json.dumps(answers.pop(0) if len(answers) > 1 else answers[0]).encode()
+
+            return mock.patch.multiple(
+                kind_read,
+                output=get,
+                time=mock.Mock(monotonic=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)),
+            )
+
+        def with_exit(pod: dict, name: str, code) -> dict:
+            pod = copy.deepcopy(pod)
+            kind_read.container_statuses(pod)[name]["state"] = {"terminated": {"exitCode": code}}
+            return pod
+
+        with polled([waiting, waiting, exported]):
+            self.assertEqual(kind_read.export_exit_code([]), 0)
+        self.assertEqual(clock[0], 4.0)
+        # A failed export is reported with its code. The listing may still say why.
+        with polled([with_exit(exported, "export", 1)]):
+            self.assertEqual(kind_read.export_exit_code([]), 1)
+        # The listing is read through the reader, so the wait goes on until that container runs.
+        unread = copy.deepcopy(exported)
+        kind_read.container_statuses(unread)["reader"]["state"] = {"waiting": {"reason": "ContainerCreating"}}
+        with polled([unread, unread, unread, exported]):
+            self.assertEqual(kind_read.export_exit_code([]), 0)
+        self.assertEqual(clock[0], 6.0)
+        failures = {
+            "an init container of the auditor Pod failed": [waiting, with_exit(waiting, "wait", 1)],
+            "an init container of the auditor Pod failed ": [with_exit(waiting, "stage", 1)],
+            "the reader container of the auditor Pod ended": [with_exit(exported, "reader", 0)],
+            "the export container reported no exit code": [with_exit(exported, "export", "0")],
+            "the auditor Pod ended without an export": [{**waiting, "status": {**waiting["status"], "phase": "Failed"}}],
+            "the export did not end, or its reader did not start, before the deadline": [unread],
+            "the export did not end, or its reader did not start, before the deadline ": [waiting],
+        }
+        for reason, pods in failures.items():
+            with self.subTest(reason), polled(pods):
+                with self.assertRaisesRegex(kind_read.ExportRefused, reason.strip()):
+                    kind_read.export_exit_code([])
+                self.assertLessEqual(clock[0], 182.0)
+        self.assertEqual(clock[0], 180.0)
+
+        # Before the probes the harness waits for the first init container, and not for ever.
+        idle = copy.deepcopy(waiting)
+        kind_read.container_statuses(idle)["wait"]["state"] = {"waiting": {"reason": "ContainerCreating"}}
+        with polled([idle, idle, waiting]):
+            kind_read.await_auditor([])
+        self.assertEqual(clock[0], 4.0)
+        for pods in ([idle], [with_exit(waiting, "wait", 1)], [with_exit(waiting, "wait", 0)]):
+            with polled(pods), self.assertRaisesRegex(RuntimeError, "did not reach its waiting init container"):
+                kind_read.await_auditor([])
+            self.assertLessEqual(clock[0], 242.0)
+
+    def test_a_mutated_auditor_blocks_credential_issuance(self) -> None:
+        images = {"services": "service", "client": "python"}
+        pod = auditor_pod(images, "waiting")
+        pod["spec"]["containers"][1]["volumeMounts"].append(
+            {"name": "identity-source", "mountPath": "/source", "readOnly": True})
+        uids = {kind_read.AUDITOR: pod["metadata"]["uid"]}
+        with tempfile.TemporaryDirectory() as root, mock.patch.multiple(
+            kind_read, observed_identities=lambda _: (uids, "envoy"),
+            snapshot=lambda _: {kind_read.AUDITOR: pod},
+            fixtures=mock.DEFAULT, create_files=mock.DEFAULT,
+        ) as patched:
+            with self.assertRaisesRegex(RuntimeError, "unexpected containers"):
+                kind_read.commission([], Path(root), images, {})
+            patched["fixtures"].assert_not_called()
+            patched["create_files"].assert_not_called()
+
+    def test_the_rehearsal_exports_only_after_a_read_that_succeeded(self) -> None:
+        images = {
+            "services": "registry.invalid/services@sha256:" + "1" * 64,
+            "client": "registry.invalid/python@sha256:" + "2" * 64,
+        }
+        good = {
+            "refusal": None, "exit_code": 0, "records_sha256": "5a" * 32, "replicas": 3,
+            "records": {"dispatch_intent": 1, "dispatch_outcome": 1, "mint_record": 2},
+            "unverified": 0, "read_operation_found": True,
+        }
+        refused = {
+            **good, "refusal": "the listing holds a record that did not verify", "exit_code": 1,
+            "unverified": 1, "read_operation_found": False,
+        }
+        read = {"root_status": 200, "gateway_status": 200, "record_id_matched": True, "record_content_matched": True,
+                "txn": TRANSACTION}
+
+        def commission(read_code: int, read_reply: dict, observation: dict | None):
+            events, stages = [], []
+
+            def run(command, **_kwargs):
+                self.assertNotIn("logs", command)
+                self.assertEqual(_kwargs["stderr"], subprocess.DEVNULL)
+                if "--keys" in command:
+                    return mock.Mock(returncode=0, stdout=b'[{"certificate": 1}]')
+                if "--health" in command:
+                    reply = {"catalog_version": 1, "revocation_current": True, "working_key_valid_secs": 7200}
+                    return mock.Mock(returncode=0, stdout=json.dumps(reply).encode())
+                events.append("read")
+                self.assertIn("--report-transaction", command)
+                return mock.Mock(returncode=read_code, stdout=json.dumps(read_reply).encode())
+
+            def observe(_kube, access, roots, transaction):
+                self.assertEqual(transaction, TRANSACTION)
+                events.append(f"export {access} {roots}")
+                return observation
+
+            def inventory(_pods, _uids, _gateway, _images, auditor_stage="waiting"):
+                stages.append(auditor_stage)
+                return {"auditor": {"stage": auditor_stage}}
+
+            def isolation(*_args):
+                events.append("isolation")
+                return {}
+
+            with tempfile.TemporaryDirectory() as root:
+                fixture = Path(root)
+                for directory in (
+                    *(f"identities/{role}" for role in (*kind_read.ROLES, "envoy-client", "auditor", "agent", "edge")),
+                    *(f"inputs/configs/{role}" for role in (*kind_read.STATEFUL_ROLES, "auditor")),
+                    "inputs/secrets/tokend-keystore",
+                ):
+                    (fixture / directory).mkdir(parents=True)
+                (fixture / "identities/ca-sha256.txt").write_text("ca\n")
+                (fixture / "trust-root-sha256.txt").write_text(ROOTS_DIGEST + "\n")
+                (fixture / "wal-access-sha256.txt").write_text(ACCESS_DIGEST + "\n")
+                uids = {name: name for name in ("r1a-smoke-client", "r1a-auditor")}
+                auditor = kind_read.auditor(images["services"], images["client"])
+                auditor["metadata"]["uid"] = uids[kind_read.AUDITOR]
+                with (
+                    mock.patch.multiple(
+                        kind_read,
+                        observed_identities=lambda _kube: (uids, "envoy"),
+                        fixtures=mock.DEFAULT,
+                        create_files=mock.DEFAULT,
+                        wait_ready=mock.DEFAULT,
+                        await_auditor=lambda _kube: events.append("auditor waits"),
+                        snapshot=lambda _kube: {kind_read.AUDITOR: auditor},
+                        verified_pods=inventory,
+                        verify_network_isolation=isolation,
+                        service_ports=mock.DEFAULT,
+                        observe_export=observe,
+                    ) as patched,
+                    mock.patch.object(kind_read.subprocess, "run", run),
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as shown,
+                ):
+                    report = kind_read.commission(["kubectl"], fixture, images, {})
+                created = [call.args[1:3] for call in patched["create_files"].call_args_list]
+                for call in patched["create_files"].call_args_list:
+                    if call.args[2] == "auditor-identity":
+                        self.assertEqual(set(call.args[3]), {"ca.crt", "tls.crt", "tls.key"})
+                    if call.args[2] == "auditor-config":
+                        self.assertEqual(set(call.args[3]), {"access.json", "trust-roots.json", "export.json"})
+            return report, events, stages, created, shown.getvalue()
+
+        export = f"export {ACCESS_DIGEST} {ROOTS_DIGEST}"
+        report, events, stages, created, shown = commission(0, read, good)
+        self.assertEqual(events, ["auditor waits", "isolation", "read", export])
+        self.assertEqual(stages, ["waiting", "exported"])
+        self.assertIs(report["success"], True)
+        self.assertIs(report["release_authorized"], False)
+        self.assertEqual(report["audit_export"], good)
+        self.assertNotIn(TRANSACTION, json.dumps(report))
+        self.assertEqual(report["pods"]["auditor"], {"stage": "exported"})
+        self.assertIn("audit reader", report["scope"])
+        self.assertIn("evaluation custody", report["scope"])
+        self.assertEqual(shown, "")
+        # The auditor's Secret holds its SVID and its ConfigMap the export configuration.
+        self.assertIn(("secret", "auditor-identity"), created)
+        self.assertIn(("configmap", "auditor-config"), created)
+
+        # A read that failed leaves the auditor waiting: no export runs, and nothing reports success.
+        for code, reply in ((1, read), (0, {**read, "gateway_status": 403}), (0, {**read, "txn": "other"}),
+                            (0, {**read, "txn": None}), (0, {**read, "record_content_matched": False})):
+            with self.subTest(code=code, reply=reply):
+                report, events, stages, _, shown = commission(code, reply, good)
+                self.assertEqual(events[:3], ["auditor waits", "isolation", "read"])
+                self.assertFalse([event for event in events if event.startswith("export")])
+                self.assertEqual(stages, ["waiting", "waiting"])
+                self.assertIs(report["success"], False)
+                self.assertIsNone(report["audit_export"])
+                self.assertIs(report["release_authorized"], False)
+
+        # A refused export fails the rehearsal without passing through Pod logs.
+        for observation in (refused, {**good, "exit_code": 1}, {}):
+            with self.subTest(observation=observation):
+                report, events, stages, _, shown = commission(0, read, observation)
+                self.assertIs(report["success"], False)
+                self.assertIs(report["release_authorized"], False)
+                self.assertEqual(report["audit_export"], observation)
+                self.assertEqual(events[3], export)
+                self.assertEqual(events[4:], [])
+                # The final inventory no longer expects a clean export of the auditor Pod.
+                self.assertEqual(stages, ["waiting", "failed"])
+                self.assertEqual(shown, "Audit export did not confirm the read.\n")
+
+    def test_wal_admits_only_the_processor_and_token_service_by_default(self) -> None:
+        policy, = (p for p in self.policies if p["metadata"]["name"] == "r1a-wal-traffic")
+        self.assertCountEqual(
+            policy["spec"]["ingress"],
+            [
+                {
+                    "from": [{"podSelector": {"matchLabels": self.pod(writer)[2]}}],
+                    "ports": [{"protocol": "TCP", "port": 8443}],
+                }
+                for writer in ("processor", "tokend")
+            ],
+        )
+        self.assertEqual(policy["spec"]["egress"], [])
+        for component in ("gateway", "processor", "connector", "tokend", "revocation", "wal"):
+            self.assertEqual(
+                permits(self.policies, self.pod(component), self.pod("wal"), 8443),
+                component in ("processor", "tokend"),
+                component,
+            )
+        reader = ("receipt-audit", WAL_READER["namespaceLabels"], WAL_READER["podLabels"])
+        self.assertFalse(permits(self.policies, reader, self.pod("wal"), 8443))
+
+    def test_wal_reader_is_opt_in_and_opens_only_the_wal_replicas(self) -> None:
+        with_reader = render({"walReader": WAL_READER})
+        self.assertEqual(len(with_reader), len(self.documents))
+        on, off = (
+            {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
+            for docs in (with_reader, self.documents)
+        )
+        self.assertEqual(on.keys(), off.keys())
+        wal = ("NetworkPolicy", "r1a-wal-traffic")
+        self.assertEqual({key for key in on if on[key] != off[key]}, {wal})
+
+        # One peer carries both selectors. Two peers would admit a match of either one.
+        from_reader = {
+            "from": [
+                {
+                    "namespaceSelector": {"matchLabels": WAL_READER["namespaceLabels"]},
+                    "podSelector": {"matchLabels": WAL_READER["podLabels"]},
+                }
+            ],
+            "ports": [{"protocol": "TCP", "port": 8443}],
+        }
+        self.assertNotIn(from_reader, off[wal]["spec"]["ingress"])
+        self.assertCountEqual(
+            on[wal]["spec"]["ingress"], [*off[wal]["spec"]["ingress"], from_reader]
+        )
+        # The rest of the policy is the default one: the same Pods, and still no egress.
+        self.assertEqual(
+            {**on[wal], "spec": {**on[wal]["spec"], "ingress": off[wal]["spec"]["ingress"]}},
+            off[wal],
+        )
+
+        policies = by_kind(with_reader, "NetworkPolicy")
+        namespace, namespace_labels, _ = self.pod("wal")
+        reader = ("receipt-audit", WAL_READER["namespaceLabels"], WAL_READER["podLabels"])
+        replicas = [
+            workload["spec"]["template"]["metadata"]["labels"]
+            for workload in self.statefulsets
+            if workload["metadata"]["name"].startswith("r1a-wal-")
+        ]
+        self.assertEqual(len(replicas), 3)
+        for labels in replicas:
+            self.assertTrue(permits(policies, reader, (namespace, namespace_labels, labels), 8443))
+        for target, port in (
+            ("gateway", 8443),
+            ("processor", 9443),
+            ("connector", 8443),
+            ("tokend", 8443),
+            ("revocation", 8443),
+            ("wal", 9443),
+        ):
+            self.assertFalse(permits(policies, reader, self.pod(target), port), f"{target}:{port}")
+
+        # A match of one selector alone is not admitted: the reader's namespace without the
+        # Pod labels, and the Pod labels in another namespace or in the release namespace.
+        for stranger in (
+            ("receipt-audit", WAL_READER["namespaceLabels"], {}),
+            ("agents", {"kubernetes.io/metadata.name": "agents"}, WAL_READER["podLabels"]),
+            (namespace, namespace_labels, WAL_READER["podLabels"]),
+        ):
+            self.assertFalse(permits(policies, stranger, self.pod("wal"), 8443), stranger)
+
+        # Selectors that match this release's own Pods give them nothing. A Pod with no
+        # egress to the replicas, such as Envoy, still has none.
+        own = {"namespaceLabels": namespace_labels, "podLabels": {"app.kubernetes.io/name": "tatarusgate"}}
+        inside = by_kind(render({"walReader": own, "refreshWorkingCertificates": True}), "NetworkPolicy")
+        for component in ("gateway", "connector", "revocation", "wal"):
+            self.assertFalse(permits(inside, self.pod(component), self.pod("wal"), 8443), component)
+
+    def test_wal_reader_with_one_selector_map_renders_nothing(self) -> None:
+        closed = {"namespaceLabels": {}, "podLabels": {}}
+        for alone in closed:
+            values = {"walReader": {**closed, alone: WAL_READER[alone]}}
+            with self.subTest(alone=alone):
+                # An empty selector matches every namespace or every Pod, so one map alone
+                # must not reach a rule. The schema refuses it, and so does the template.
+                reason = refusal(values)
+                self.assertIn("schema", reason)
+                self.assertIn("walReader", reason)
+                self.assertIn(
+                    "set both walReader namespaceLabels and podLabels",
+                    refusal(values, "--skip-schema-validation"),
+                )
+
+    def test_wal_reader_schema_refuses_what_the_client_schema_refuses(self) -> None:
+        both = {"namespaceLabels": {"role": "enrolled"}, "podLabels": {"app": "caller"}}
+        refused = [
+            {**both, "namespaceLabels": {}},
+            {**both, "podLabels": {}},
+            {**both, "podLabels": None},
+            {**both, "ipBlock": "0.0.0.0/0"},
+            {**both, "namespaceLabels": {"role": 1}},
+            {**both, "podLabels": ["caller"]},
+            "enrolled",
+        ]
+        for name in ("client", "walReader"):
+            render({name: both})
+            for selectors in refused:
+                with self.subTest(name=name, selectors=selectors):
+                    reason = refusal({name: selectors})
+                    self.assertIn("schema", reason)
+                    self.assertIn(name, reason)
+
+    def test_a_release_without_the_wal_reader_value_keeps_the_path_closed(self) -> None:
+        # `helm upgrade --reuse-values` hands the chart the values of an older release, which
+        # have no walReader. A null override removes the default in the same way.
+        self.assertEqual(render({"walReader": None}), self.documents)
+
+    def test_the_scheduled_reconciler_and_a_wal_reader_enter_by_separate_rules(self) -> None:
+        reconciler = {
+            "enabled": True,
+            "spiffeId": "spiffe://tatarus.example/ns/audit/sa/reconciler",
+            "witnessClaim": "reconciler-witness",
+            "checkpointStoreClaim": "reconciler-checkpoints",
+            "outputClaim": "reconciler-output",
+            "receiptStreamClaim": "reconciler-receipts",
+        }
+        namespace, namespace_labels, wal = self.pod("wal")
+        inside = (namespace, namespace_labels, {**wal, "app.kubernetes.io/component": "reconciler"})
+        outside = ("receipt-audit", WAL_READER["namespaceLabels"], WAL_READER["podLabels"])
+        for enabled, selectors in ((True, None), (False, WAL_READER), (True, WAL_READER)):
+            values = {"reconciler": {**reconciler, "enabled": enabled}, "walReader": selectors}
+            with self.subTest(enabled=enabled, selectors=selectors):
+                policies = by_kind(render(values), "NetworkPolicy")
+                self.assertEqual(permits(policies, outside, self.pod("wal"), 8443), selectors is not None)
+                if enabled:
+                    self.assertTrue(permits(policies, inside, self.pod("wal"), 8443))
+                rule, = (p for p in policies if p["metadata"]["name"] == "r1a-wal-traffic")
+                self.assertEqual(
+                    len(rule["spec"]["ingress"]), 2 + enabled + (selectors is not None)
+                )
+
+    def test_wal_reader_namespace_follows_the_rules_for_client_and_token_entry(self) -> None:
+        armed = {"evaluationAdapters": False, "securityAdaptersConfig": "security-adapters.json"}
+        name = "kubernetes.io/metadata.name"
+
+        def selectors(namespace_labels: dict) -> dict:
+            return {"namespaceLabels": namespace_labels, "podLabels": {"app": "caller"}}
+
+        refused = [
+            ({"walReader": selectors({"role": "audit"})}, "must name the caller namespace"),
+            ({"walReader": selectors({name: ""})}, "must name the caller namespace"),
+            ({"walReader": selectors({name: "tatarus-system"})}, "must not select the release namespace"),
+            (
+                {"walReader": selectors({name: "agents", "tier": "audit"}), "client": selectors({name: "agents"})},
+                "walReader and client must select distinct namespaces",
+            ),
+            (
+                {"walReader": selectors({name: "edges", "tier": "audit"}), "tokenEntry": selectors({name: "edges"})},
+                "walReader and tokenEntry must select distinct namespaces",
+            ),
+        ]
+        for overrides, reason in refused:
+            with self.subTest(overrides=overrides):
+                self.assertIn(reason, refusal({**armed, **overrides}))
+
+        # Three callers in three namespaces render. Each enters at its own component alone.
+        entries = {
+            "client": ("gateway", "agents"),
+            "tokenEntry": ("tokend", "enrolled-edges"),
+            "walReader": ("wal", "receipt-audit"),
+        }
+        admitted = {
+            key: {"namespaceLabels": {name: namespace}, "podLabels": {"tatarusgate.io/caller": key}}
+            for key, (_, namespace) in entries.items()
+        }
+        policies = by_kind(render({**armed, **admitted}), "NetworkPolicy")
+        for key, (entry, namespace) in entries.items():
+            source = (namespace, admitted[key]["namespaceLabels"], admitted[key]["podLabels"])
+            for component in ("gateway", "processor", "connector", "tokend", "revocation", "wal"):
+                port = 9443 if component == "processor" else 8443
+                self.assertEqual(
+                    permits(policies, source, self.pod(component), port),
+                    component == entry,
+                    f"{key} to {component}",
+                )
+
+        # Evaluation mode keeps the rehearsal's single namespace for every caller.
+        shared = selectors({name: "tatarus-system"})
+        render({"client": shared, "tokenEntry": shared, "walReader": shared})
+
+    def test_wal_replicas_require_distinct_nodes(self) -> None:
+        """Pin the placement that the cluster record check requires of a deployment.
+
+        Only a live cluster shows where the replicas run. A chart that stops
+        spreading them fails here.
+        """
+        key, value = cluster_record.REPLICA_LABEL
+        replicas = [
+            workload["spec"]["template"]
+            for workload in self.workloads
+            if workload["spec"]["template"]["metadata"]["labels"].get(key) == value
+        ]
+        self.assertEqual(len(replicas), cluster_record.REPLICAS)
+        for replica in replicas:
+            affinity = replica["spec"].get("affinity")
+            self.assertEqual(
+                affinity,
+                {
+                    "podAntiAffinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": [
+                            {
+                                "topologyKey": "kubernetes.io/hostname",
+                                "labelSelector": {"matchLabels": self.pod("wal")[2]},
+                            }
+                        ]
+                    }
+                },
+            )
+            term, = affinity["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+            # The term selects all three replicas, so no two of them share a node.
+            for other in replicas:
+                self.assertTrue(matches(term["labelSelector"], other["metadata"]["labels"]))
 
     def test_staged_certificate_refresh_replaces_only_consumer_inputs(self):
         replacements = {"processor": "processor-config-v2", "connector": "connector-config-v2"}
@@ -941,6 +2413,10 @@ class CompositeChartTests(unittest.TestCase):
 
         # Adversarial negative cases must fail closed.
         bad_opt_ins = [
+            {**overrides, "walReader": {
+                "namespaceLabels": {"kubernetes.io/metadata.name": "approval-ui"},
+                "podLabels": {"app": "auditor"},
+            }},
             *[{**overrides, "approvalVerifier": {**overrides["approvalVerifier"], field: value}}
               for field, value in (
                   ("origin", ""), ("origin", "https://bad.example/path"),
@@ -1184,10 +2660,11 @@ class CompositeChartTests(unittest.TestCase):
         self.assertTrue(permits(restricted, edge, self.pod("tokend"), 8443))
         self.assertFalse(permits(restricted, edge, self.pod("tokend"), 9444))
         for namespace in ("intake-ns", "ceremony-ns"):
-            with self.subTest(namespace=namespace):
-                render(deep_merge(ext_ceremony_cfg, {
-                    "tokenEntry": {**entry, "namespaceLabels": {"kubernetes.io/metadata.name": namespace}},
-                }), success=False)
+            for access in ("tokenEntry", "walReader"):
+                with self.subTest(namespace=namespace, access=access):
+                    render(deep_merge(ext_ceremony_cfg, {
+                        access: {**entry, "namespaceLabels": {"kubernetes.io/metadata.name": namespace}},
+                    }), success=False)
         for role in ("intakeCallers", "ceremonyCallers", "notifier"):
             for labels in ({"tier": "trusted"}, {"kubernetes.io/metadata.name": "tatarus-system"}):
                 with self.subTest(role=role, labels=labels):

@@ -45,24 +45,33 @@
 //!    operation from another instance of the workload.
 //!
 //! The answer is sent after the record is on disk.
+//!
+//! # What a reader can hold
+//!
+//! A replica keeps a page in memory until the reader has taken it, and no timeout covers an
+//! answer under way. Each reader may leave [`MAX_UNREAD_PAGES`] pages untaken. A further read
+//! is refused as overloaded, so a reader that takes none of its pages cannot fill the memory
+//! that writes and the other readers need.
 
+use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{Method, Request, Response};
+use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
-use tatarus_canon::parse_as;
+use tatarus_canon::{canonical_bytes_of, parse_as};
 use tatarus_core::limits::audit::OUTCOME_RECOVERY_HORIZON;
 use tatarus_core::{Clock, Reason, Refusal, Sha256Digest, SpiffeId, Stage, UnixMillis};
 use tatarus_net::{
-    BodyError, PeerIdentity, ServerLimits, ServerTls, ShutdownReport, read_limited_within,
-    strip_untrusted_headers,
+    BodyError, PeerIdentity, ServerLimits, ServerTls, ShutdownReport, json_response,
+    read_limited_within, strip_untrusted_headers,
 };
 use tatarus_trust::{TrustRoots, verify_node_chain};
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 pub use crate::access::WalAccess;
@@ -82,6 +91,11 @@ pub const MAX_STATEMENT_SKEW: Duration = Duration::from_secs(60);
 
 /// How many records a read returns when it does not say.
 const DEFAULT_READ_LIMIT: usize = 100;
+
+/// How many pages one reader may have asked for and not taken yet, over all its connections.
+/// The readers of this workspace ask for one page at a time. The rest is room for a second
+/// instance under the same identity.
+pub const MAX_UNREAD_PAGES: usize = 4;
 
 /// Everything a replica needs besides its store and its TLS configuration.
 #[derive(Debug, Clone)]
@@ -111,7 +125,7 @@ pub struct ReplicaConfig {
 }
 
 /// The grants and document stamp a running replica applies.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedAccess {
     /// Who may write and read.
     pub grants: WalAccess,
@@ -167,6 +181,39 @@ struct State {
     config: ReplicaConfig,
     publication: Arc<RwLock<PublishedAccess>>,
     dropped_bytes_at_open: u64,
+    /// The pages each reader may still ask for. Only an enrolled reader gets an entry.
+    unread: Mutex<ReaderPages>,
+}
+
+#[derive(Default)]
+struct ReaderPages(BTreeMap<SpiffeId, Arc<Semaphore>>);
+
+impl ReaderPages {
+    /// One of the reader's unread pages, or `None` when it holds them all.
+    fn take(&mut self, reader: &SpiffeId) -> Option<OwnedSemaphorePermit> {
+        // Access reloads can rotate the entire membership. Only readers still
+        // holding pages need a slot, even if their grant has since been removed.
+        self.0
+            .retain(|_, pages| pages.available_permits() < MAX_UNREAD_PAGES);
+        self.0
+            .entry(reader.clone())
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_UNREAD_PAGES)))
+            .clone()
+            .try_acquire_owned()
+            .ok()
+    }
+}
+
+/// The body of a page. It counts as unread until the transport drops its last byte.
+struct UnreadPage {
+    body: Vec<u8>,
+    _unread: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for UnreadPage {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
 }
 
 /// Serves the replica on `listener` until `shutdown` resolves.
@@ -196,6 +243,7 @@ where
         config,
         publication,
         dropped_bytes_at_open: opened.log.dropped_bytes,
+        unread: Mutex::default(),
     });
     let handler = move |request: Request<Incoming>, peer: Arc<PeerIdentity>| {
         let state = state.clone();
@@ -241,28 +289,22 @@ async fn handle(
                 tracing::debug!("refused a read from a workload that is not a reader");
                 return refuse(Reason::RouteForbidden, Stage::Admit);
             }
-            read(state, &request).await
+            read(state, &request, caller, &published).await
         }
         (&Method::GET, HEALTH_PATH) => {
             if !access.may_see_health(caller) {
                 return refuse(Reason::RouteForbidden, Stage::Admit);
             }
-            health(state)
+            health(state, &published)
         }
         _ => refuse(Reason::UnsupportedOperation, Stage::Validate),
     }
 }
 
-fn health(state: &State) -> Response<Full<Bytes>> {
+fn health(state: &State, published: &PublishedAccess) -> Response<Full<Bytes>> {
     if state.store.is_poisoned() {
         // A replica that cannot write is down: a load balancer and a
         // monitor must see that, and the quorum client counts it as such.
-        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
-    }
-    let Ok(published) = published(state) else {
-        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
-    };
-    if !published.current(state.config.clock.now()) {
         return refuse(Reason::RecordUnavailable, Stage::Dispatch);
     }
     ok_response(&HealthReport {
@@ -452,9 +494,23 @@ fn oldest_accepted(statement: &Statement) -> Duration {
     }
 }
 
-async fn read(state: &State, request: &Request<Incoming>) -> Response<Full<Bytes>> {
+async fn read(
+    state: &State,
+    request: &Request<Incoming>,
+    reader: &SpiffeId,
+    admitted: &PublishedAccess,
+) -> Response<Full<Bytes>> {
     let Some((after, limit)) = parse_read_query(request.uri().query()) else {
         return refuse(Reason::MalformedRequest, Stage::Validate);
+    };
+    let Some(unread) = state
+        .unread
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take(reader)
+    else {
+        tracing::debug!("refused a read from a reader that holds its share of unread pages");
+        return refuse(Reason::Overloaded, Stage::Admit);
     };
     let page = match state.store.read_after(after, limit).await {
         Ok(page) => page,
@@ -472,11 +528,26 @@ async fn read(state: &State, request: &Request<Incoming>) -> Response<Full<Bytes
             None => return refuse(Reason::RecordUnavailable, Stage::Dispatch),
         }
     }
-    ok_response(&ReadResponse {
+    let answer = ReadResponse {
         records,
         next_after: page.next_after,
         last_position: page.last_position,
-    })
+    };
+    let Ok(body) = canonical_bytes_of(&answer) else {
+        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
+    };
+    // Loading and encoding a page can outlive a grant or cross a reload.
+    // Never send a page under a different policy than the one admitting it.
+    if !published(state)
+        .is_ok_and(|current| &current == admitted && current.current(state.config.clock.now()))
+    {
+        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
+    }
+    let page = UnreadPage {
+        body,
+        _unread: unread,
+    };
+    json_response(StatusCode::OK, Bytes::from_owner(page))
 }
 
 /// Reads `after` and `limit` from a query string, and nothing else.
@@ -513,6 +584,25 @@ fn parse_read_query(query: Option<&str>) -> Option<(u64, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_limits_do_not_retain_a_history_of_retired_readers() {
+        let mut readers = ReaderPages::default();
+        let first = SpiffeId::parse("spiffe://wal.test/ns/audit/sa/first").unwrap();
+        let held: Vec<_> = (0..MAX_UNREAD_PAGES)
+            .map(|_| readers.take(&first).unwrap())
+            .collect();
+        for n in 0..100 {
+            let other =
+                SpiffeId::parse(&format!("spiffe://wal.test/ns/audit/sa/reader-{n}")).unwrap();
+            drop(readers.take(&other).unwrap());
+            assert_eq!(readers.0.len(), 2);
+        }
+        assert!(readers.take(&first).is_none());
+        drop(held);
+        assert!(readers.take(&first).is_some());
+        assert_eq!(readers.0.len(), 1);
+    }
 
     #[test]
     fn a_query_with_both_numbers_is_read() {

@@ -156,7 +156,9 @@ python3 -I -B deploy/rehearsal/commission/kind_read.py "$dist" \
 
 The runner requires the binary and packaging revisions in the engineering
 manifest to match the checkout. It creates a temporary cluster and observes
-a seeded read, Service bindings and selected NetworkPolicy outcomes.
+a seeded read, Service bindings and selected NetworkPolicy outcomes. An
+enrolled audit reader then lists that read's records from the three WAL
+replicas with `tatarusctl export-wal`, and the runner checks the listing.
 Compare `local-read.json` with the original `commissioned-read.json`.
 Expect different workload UIDs and trust material. Inspect
 `backend-recovery.json` separately for the store replacement test.

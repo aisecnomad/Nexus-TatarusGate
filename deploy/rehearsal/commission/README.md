@@ -9,13 +9,19 @@ python3 -I -B deploy/rehearsal/commission/kind_read.py /path/to/engineering-dist
   --report "$PWD/commissioned-read.json"
 ```
 
-The runner creates a disposable cluster with a control plane and two workers. It verifies the package hashes, imports the service image into each node and selects the Linux amd64 manifests from the pinned Envoy and Python image indexes. It obtains nine distinct Pod UIDs from Kubernetes (eight service Pods and the smoke client) before issuing SVIDs, stages the signed inputs, and queries the running Token Service over mTLS. The gateway and connector start with its published working certificates. The smoke client checks authenticated revocation health before minting one root for its agent and reading one randomly seeded record.
+The runner creates a disposable cluster with a control plane and two workers. It verifies the package hashes, imports the service image into each node and selects the Linux amd64 manifests from the pinned Envoy and Python image indexes. It obtains ten distinct Pod UIDs from Kubernetes (eight service Pods, the smoke client and the auditor) before issuing SVIDs, stages the signed inputs, and queries the running Token Service over mTLS. The gateway and connector start with its published working certificates. The smoke client checks authenticated revocation health before minting one root for its agent and reading one randomly seeded record.
 
-Before network checks and again after the read, the runner verifies each of the eight ClusterIP Services selects only its intended Pod and routes to the correct named TLS container port. Service selectors and port checks complement the live Calico checks. A successful check requires HTTP 200 from both root mint and gateway, the exact record ID and body hash, an empty notes list, the expected ready containers and image IDs, and three distinct WAL nodes. The receipt records the actual read attempt. A refusal fails the check. The private working directory and cluster are removed when the runner exits. Only the sanitized JSON receipt is intended for upload. A single kind host supplies all three nodes. The test measures application behavior under the installed CNI. Independent fault domains and NetworkPolicy enforcement require separate evidence.
+Before network checks and again after the read, the runner verifies each of the eight ClusterIP Services selects only its intended Pod and routes to the correct named TLS container port. Service selectors and port checks complement the live Calico checks. A successful check requires HTTP 200 from both root mint and gateway, the exact record ID and body hash, an empty notes list, the expected ready containers and image IDs, three distinct WAL nodes, and the audit reader's listing described below. The receipt records the actual read attempt. A refusal fails the check. The private working directory and cluster are removed when the runner exits. Only the sanitized JSON receipt is intended for upload. A single kind host supplies all three nodes. The test measures application behavior under the installed CNI. Independent fault domains and NetworkPolicy enforcement require separate evidence.
+
+After the read succeeds, the runner reads the deployed receipt log as an audit reader. A second Pod beside the smoke client, the auditor, exists before identities are issued, so its SVID names its Pod UID. Its identity is `spiffe://drill.example/ns/audit/sa/wal-reader`. The signed WAL access document enrols that identity as a reader and gives it no write grant. The Pod carries its own label, and the chart's `walReader` selectors open TCP 8443 on the three WAL replicas to that label. Until the read is done the Pod waits in an init container. From there the runner checks that each WAL replica accepts a connection and that the gateway, processor, connector, Token Service and revocation authority do not. The smoke client still reaches no WAL replica.
+
+The runner then releases the Pod. An init container copies the SVID and the configuration with `tatarusctl stage-runtime`, and one container runs `tatarusctl export-wal` once. The runner reads `records.json` through a separate container that holds no key, parses it strictly and compares it with what one read writes. The command exits 0. All three replicas answer, apply the commissioned access document and report no damage. No record is unverified. The listing holds one dispatch intent for `get_record` and one committed outcome for the same operation, both written by the processor. It holds the Token Service's two mint records, one for the root token and one for that operation. It holds no other record kind and no digest twice, and each replica reports as many records as the listing holds. Any other finding fails the check. The receipt keeps the replica count, the record counts by kind, the number of unverified records, the exit code, whether the read's records were found and the SHA-256 of `records.json`. It keeps no record. A refusal is recorded in fixed words with the counts the runner could take, and the runner prints the auditor Pod's log with the other sanitized diagnostics.
+
+This shows that an enrolled reader with its own identity and its own network path finds the read's signed records on all three replicas. It shows no more than that. The trust roots declare evaluation custody, and every key belongs to this one run. The rehearsal writes no receipts, so the listing joins no record to a receipt. One host supplies all three nodes. The listing is not signed. The step is an engineering observation and never the qualification of a release claim.
 
 ## Generate inputs manually
 
-From the matching repository checkout on Linux, the Cargo example below generates a fresh evaluation keystore, two synthetic reviewer identities, one platform-admin identity, signed read-only Registry and catalog, proved Cedar platform floor and team policy, WAL grants for three replicas, revocation reader policy and role configurations. It uses the workspace lockfile and the repository's signing and certificate APIs. The private trust roots, SVIDs and authority keys belong to that single exercise. Each new run uses an empty, owner-only output directory.
+From the matching repository checkout on Linux, the Cargo example below generates a fresh evaluation keystore, two synthetic reviewer identities, one platform-admin identity, signed read-only Registry and catalog, proved Cedar platform floor and team policy, WAL grants for three replicas with one enrolled audit reader, revocation reader policy and role configurations. It uses the workspace lockfile and the repository's signing and certificate APIs. The private trust roots, SVIDs and authority keys belong to that single exercise. Each new run uses an empty, owner-only output directory.
 
 Set the packaged service image and the caller image to the actual OCI manifest digests imported on the nodes. The caller image digest is 64 lowercase hexadecimal characters. Use the Helm release name and namespace for this run. The fixed workload trust domain is `drill.example`.
 
@@ -30,7 +36,7 @@ cargo run --locked -p tatarus-extproc-server --example commission_fixture -- gen
 cat "$FIXTURE_OUTPUT/trust-root-sha256.txt"
 ```
 
-The fixture writes files under `inputs/configs/<role>` and `inputs/secrets/<role>`. The chart consumes these as release-named ConfigMaps and Secrets according to its installation guide. Stage ordinary public resources only after checking the root pin. Stage sensitive files as Secrets. The read route is `records-v1`, issuer is `https://tokens.dev.example`, resource is `https://records.internal/mcp` and revocation cluster is `local-drill`. Use port 9443 for the processor and port 8443 for each other Service. Use the chart's role-specific Service names and the Kubernetes DNS suffix `svc.cluster.local`. The application audience and SVID names are fixed in the signed fixture.
+The fixture writes files under `inputs/configs/<role>` and `inputs/secrets/<role>`. The chart consumes these as release-named ConfigMaps and Secrets according to its installation guide. The files under `inputs/configs/auditor` are for no chart role. They are the configuration of `tatarusctl export-wal` for the audit reader, with the trust roots and the access document it names. Stage ordinary public resources only after checking the root pin. Stage sensitive files as Secrets. The read route is `records-v1`, issuer is `https://tokens.dev.example`, resource is `https://records.internal/mcp` and revocation cluster is `local-drill`. Use port 9443 for the processor and port 8443 for each other Service. Use the chart's role-specific Service names and the Kubernetes DNS suffix `svc.cluster.local`. The application audience and SVID names are fixed in the signed fixture.
 
 | Chart identity | SPIFFE path under `spiffe://drill.example` |
 | --- | --- |
@@ -44,8 +50,9 @@ The fixture writes files under `inputs/configs/<role>` and `inputs/secrets/<role
 | wal, one per ordinal | /ns/tatarus-system/sa/wal-0 through wal-2 |
 | smoke edge | /ns/tatarus-system/sa/gateway-edge |
 | smoke reader | /ns/rehearsal/sa/reader-0 |
+| audit reader | /ns/audit/sa/wal-reader |
 
-Arrange an authorized smoke-client Pod called `<release>-smoke-client`. After Kubernetes assigns Pod UIDs, record a JSON object with nine entries. Map each of the seven StatefulSet Pod names and the smoke-client Pod name to its actual `metadata.uid`. For the ninth entry, use the stable key `<release>-gateway` and the UID of the single running Envoy Deployment Pod with its generated name. An example of this mapping is [observed_identities](kind_read.py). Generate the SVIDs once per set of Pod instances.
+Arrange an authorized smoke-client Pod called `<release>-smoke-client` and an auditor Pod called `<release>-auditor`. After Kubernetes assigns Pod UIDs, record a JSON object with ten entries. Map each of the seven StatefulSet Pod names, the smoke-client Pod name and the auditor Pod name to its actual `metadata.uid`. For the tenth entry, use the stable key `<release>-gateway` and the UID of the single running Envoy Deployment Pod with its generated name. An example of this mapping is [observed_identities](kind_read.py). Generate the SVIDs once per set of Pod instances.
 
 ```bash
 export FIXTURE_POD_UIDS="$FIXTURE_OUTPUT/pod-uids.json"
@@ -70,6 +77,14 @@ python3 -I -B read_smoke.py --secrets "$IDENTITIES" --token-host "$FIXTURE_RELEA
 
 An authorized edge can mint a short-lived root for the actual agent SVID and Pod UID. The agent presents it for `get_record` on a seeded record through the gateway. A successful application check compares the returned record ID with the seed. Keep bearer tokens in memory. Record concrete response statuses, replica acknowledgements, identities and content digests separately from the generated inputs. Independent custody, production operator approval and release qualification require their own evidence.
 
+The audit reader lists the receipt log after the read. Give it a dedicated identity that has only the reader grant. Set the chart's `walReader` selectors to the namespace and the label of the auditor Pod. The rehearsal restricts auditor egress to cluster DNS and the release's WAL replicas. Check its image and mounts before issuing credentials. In that Pod, copy `identities/auditor` to `/run/tatarus/identity` and `inputs/configs/auditor` to `/run/tatarus/config`, and create the directory `/var/lib/tatarus/private`. The account that runs the command owns the copies and the directory, and no other account can read the key or enter the directory. The [auditor](kind_read.py) Pod makes them with `tatarusctl stage-runtime`. Then run the export once. Use a new output directory outside the state directory. Create its parent first, owned by the operator and protected from other writers.
+
+```bash
+tatarusctl export-wal --config /run/tatarus/config/export.json --output /export/private/wal
+```
+
+The command writes `records.json` in that directory. It exits 0 only when every record it read verified and no replica reports damage. The listing holds identifiers and digests and is not signed. Keep it with the same care as the generated inputs.
+
 To rebuild the source-only handoff, run the distribution builder or archive the five listed paths from the clean source checkout.
 
 ```bash
@@ -92,7 +107,11 @@ The manual [read diagnostics workflow](../../../.github/workflows/test-environme
 reuses the engineering build and scans. It deploys the same scanned distribution
 to a fresh cluster and runs [authenticated read diagnostics](qualify_kind.py).
 Choose 0 to 60 additional minutes of read observations. The original client
-Pod keeps the identity issued to it at commissioning.
+Pod keeps the identity issued to it at commissioning. The audit reader runs
+once, after the commissioned read. The rehearsal compares the listing with the
+authenticated transaction in memory. Only the resulting boolean
+`audit_export_confirmed` goes into the diagnostic receipt. On failure the
+runner reports a fixed message and keeps raw Pod logs out of the build log.
 
 Only the commissioned receipt and diagnostic report belong in the diagnostics
 artifact. Raw inventories stay in the temporary working directory. The separate

@@ -50,7 +50,7 @@ For the operator-authored JSON service configs, use paths under `/run/tatarus/id
 
 The default network policy admits no gateway clients. Set **both** `client.namespaceLabels` and `client.podLabels` to select the intended client. This opens only TCP 8443. Mutual TLS must also match the exact URI SAN configured in `identities.agent`. The other rules select the gateway, processor, connector, token, revocation and WAL workloads of this release. Review [the connector Pod's egress](#refresh-working-certificates) before upgrading. Name resolution permits TCP/UDP 53 to CoreDNS Pods labelled `k8s-app=kube-dns` in `kube-system`. Adapt the DNS or external-dependency policy to your deployment if it uses node-local DNS or a separately authorized store. Protect the workload namespaces against label spoofing.
 
-Unless `evaluationAdapters=true`, each non-empty `client.namespaceLabels` and `tokenEntry.namespaceLabels` must contain `kubernetes.io/metadata.name`, the namespace label that the API server sets and that cannot be relabelled. Any other namespace label can be added to an arbitrary namespace by whoever may label namespaces, so it does not name one namespace. The chart refuses a selector without it, a selector that names the release namespace, and a `client` and `tokenEntry` that name the same namespace, whatever other labels the two maps carry.
+Unless `evaluationAdapters=true`, each non-empty `client.namespaceLabels`, `tokenEntry.namespaceLabels` and `walReader.namespaceLabels` must contain `kubernetes.io/metadata.name`, the namespace label that the API server sets and that cannot be relabelled. Any other namespace label can be added to an arbitrary namespace by whoever may label namespaces, so it does not name one namespace. The chart refuses a selector without it, a selector that names the release namespace, and two of `client`, `tokenEntry` and `walReader` that name the same namespace, whatever other labels the maps carry.
 
 An independent edge initiator opens a delegation tree with `POST /v1/token/root` at `NAME-tokend:8443` (use `NAME-tokend.NAMESPACE.svc` across namespaces). To admit its Pod to the Token Service, set both selectors below in your values file. Empty maps are the default. Both selectors must match the same peer. If the edge namespace restricts egress, permit that connection there as well. The network policy controls TCP reachability. The Token Service separately requires a mutually authenticated workload identity with edge-initiator standing in its signed entry catalog. [Token Service admission](../../../docs/how-to/run-the-token-service.md)
 
@@ -59,6 +59,20 @@ tokenEntry:
   namespaceLabels: {kubernetes.io/metadata.name: enrolled-edges}
   podLabels: {app.kubernetes.io/name: authorized-edge}
 ```
+
+A WAL reader such as [`tatarusctl reconcile-wal` or `tatarusctl export-wal`](../../../docs/how-to/reconcile-replicas.md) reads the receipt log from every replica, at `NAME-wal-0:8443`, `NAME-wal-1:8443` and `NAME-wal-2:8443` (use `NAME-wal-N.NAMESPACE.svc` across namespaces). By default only the processor and the Token Service of this release can connect to the three replicas. The optional `reconciler` job runs inside the release and has a rule of its own. To admit the Pod of a reader that this chart does not run, set both selectors below in your values file. Empty maps are the default, and the chart refuses one map without the other. Both selectors must match the same peer. Keep the reader's namespace for readers alone, because whoever creates Pods in it can give them these labels. If the reader's namespace restricts egress, permit that connection there as well. The rule opens TCP 8443 on the three replicas and on no other workload.
+
+This rule only opens a network path. A replica still refuses a reader whose identity the signed WAL access document does not enrol. List the reader's SPIFFE ID under `readers` in that document. An enrolled reader sees every record, so enrol only an auditor you trust with the whole log. The same port accepts writes, so keep the key of every enrolled writer out of the reader's namespace. Enrolling a reader takes a higher version of the document, so `walAccess.version` and `walAccess.sha256` change with it. When no reader needs the path, empty both maps in the values file that sets them and upgrade with `--reset-values`. Helm merges maps, so empty maps in a later values file, or an upgrade with `--reuse-values`, leave the path open and report no error. Check that the `NAME-wal-traffic` NetworkPolicy no longer names the reader. [Access document](../../../docs/how-to/run-a-wal-replica.md#write-the-access-document) · [Change the grants](../../../docs/how-to/run-a-wal-replica.md#change-the-grants)
+
+```yaml
+walReader:
+  namespaceLabels: {kubernetes.io/metadata.name: receipt-audit}
+  podLabels: {app.kubernetes.io/name: receipt-reader}
+```
+
+Outside isolated evaluation, keep `walReader` separate from `approvalVerifier.ingress` too. The chart rejects a shared namespace even when the Pod labels differ. The chart controls ingress to the WAL replicas. Restrict the audit Pod's own egress to the three replicas and the DNS resolver in its namespace's NetworkPolicy. The disposable commissioning rehearsal installs that policy before creating its audit Pod.
+
+An older release has no `walReader` value. The chart reads a missing value as the two empty maps, so an upgrade with `--reuse-values` keeps the path closed.
 
 ## Install, verify and recover
 
@@ -158,7 +172,7 @@ Set `tokend.approvalDesk.enabled` to true and configure the [Token Service](../.
 - For a shared counter, configure `externalDependencies.postgres` with both selectors and the PostgreSQL port. Keep processor access off unless its grant writer also needs this database.
 - Configure `tokend.approvalDesk.intakeCallers` with both `namespaceLabels` and `podLabels`. The separate `allowProcessorIntake` switch grants network access only. Leave it off unless the processor needs that access.
 - For the chart's browser verifier, set `approvalVerifier.useTokendDesk` to true and leave the separate Desk service, identity and external selectors empty. For an external verifier, set both selectors in `tokend.approvalDesk.ceremonyCallers`.
-- In production, select each external caller namespace by `kubernetes.io/metadata.name`. Keep intake, ceremony, token entry and the release in distinct namespaces. Match the caller identities to their mTLS roles. Keep each ticket on one Token Service instance through redemption.
+- In production, select each external caller namespace by `kubernetes.io/metadata.name`. Keep intake, ceremony, token entry, WAL readers and the release in distinct namespaces. Match the caller identities to their mTLS roles. Keep each ticket on one Token Service instance through redemption.
 
 ### Task-grant counter
 

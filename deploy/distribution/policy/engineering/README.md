@@ -18,6 +18,6 @@ tatarusctl policy verify \
   --as-of-ms 1797517624805
 ```
 
-The verifier reports a platform bundle, version 1, with two fixture signers. The timestamp reproduces the check at 2026-12-17T14:27:04.805Z. The issuer validity window starts at that time, and the issuer and both signers expire at 2027-01-16T14:27:04.805Z. Omit `--as-of-ms` to verify against the current clock. `verification.json` records the pins and times for offline tooling.
+The verifier reports a platform bundle, version 1, with two fixture signers and, as `floor_sha256`, the digest of the Cedar source above. The timestamp reproduces the check at 2026-12-17T14:27:04.805Z. The issuer validity window starts at that time, and the issuer and both signers expire at 2027-01-16T14:27:04.805Z. Omit `--as-of-ms` to verify against the current clock. `verification.json` records the pins and times for offline tooling.
 
 For a deployment, commission independent trust roots and authorized policy signers, generate the schema from the signed Registry, and have those signers verify and sign the floor with the applicable team policies. Pin the deployment roots in the processor using an independent channel. The artifact here carries no team permits. Test verification does not establish maintainer release approval, deployment qualification or authorization for a workload. [Release 1a evidence](https://github.com/aisecnomad/Nexus-TatarusGate/blob/f935081e28c9c4a11650d9e62d6899223fa6d33e/docs/how-to/qualify-release-1a.md)

@@ -80,6 +80,31 @@ until the first stable release.
   Embedders must set the new `DeploymentConfig.caller_limits` field.
 - Community health files: CODE_OF_CONDUCT.md, GOVERNANCE.md, SUPPORT.md,
   pull request template, issue templates.
+- `tatarusctl export-wal` reads every Receipt WAL replica as an enrolled
+  reader and writes the records that verify to `records.json`. It signs
+  nothing and holds no checkpoint key, so it also runs under trust roots that
+  declare hardware custody. It reads under the strict custody profile unless
+  its configuration sets `test_environment_evaluation_custody`. The listing
+  names the profile, the digest and custody of the pinned trust roots, and the
+  replicas that hold each record. It is not a history check and updates no
+  acceptance record. See
+  [List the verified records](docs/how-to/reconcile-replicas.md#list-the-verified-records).
+- The Helm chart can admit enrolled WAL readers. Set both
+  `walReader.namespaceLabels` and `walReader.podLabels` to open TCP 8443 on
+  the three WAL replicas to the selected Pods and on no other workload. The
+  default, and a release whose values predate the setting, open no path.
+- The commissioned three-node rehearsal enrols an audit reader. It checks
+  that the reader reaches the three WAL replicas and no other service, and
+  that its listing holds the records of the sample read. The receipt of the
+  test-environment diagnostics, `commissioned-read.json`, carries the result as
+  `audit_export_confirmed`. The run remains a rehearsal and authorizes no
+  release.
+- `tatarusctl policy verify` prints `floor_sha256` for a platform bundle, the
+  SHA-256 of the Cedar floor that the bundle holds. An operator can compare the
+  installed floor with the reviewed source without unpacking the signed payload.
+- Known limits QL-5 to QL-17 record what the Release 1a qualification path
+  still lacks, each checked against the code
+  ([register](docs/kernel/known-limits.md#release-artifacts-and-qualification)).
 
 ### Fixed
 - The gateway now accepts complete, single-page `tools/list` responses with
@@ -89,6 +114,49 @@ until the first stable release.
 - A 2026-07-28 `tools/call` result from a tool server that leaves out
   `resultType` now reaches the caller as `complete`. Clients of that revision
   require the member and rejected the result without it.
+- `tools/ci/collect_route_latency.py` sends the `Mcp-Method` and `Mcp-Name`
+  headers that the gateway's MCP transport compares with each body.
+  `--authority` names the route's host, which the connector behind the gateway
+  requires. Before, the gateway refused every call the collector sent, so a
+  collection recorded only errors. The collector now refuses, before it
+  samples, a case that does not name a tool by a name the gateway accepts, or
+  does not declare MCP revision 2026-07-28 and its client capabilities.
+- The manual [read diagnostics](.github/workflows/test-environment-qualification.yml)
+  of the test environment pass the requested window as a string through both
+  workflows. The build accepts only one or two decimal digits from 0 to 60.
+  The workflow tests also check numeric inputs in other reusable workflows.
+- The reader behind `tatarusctl reconcile-wal` and `tatarusctl export-wal`
+  refuses a Receipt WAL copy larger than 64 KiB, the most a replica stores.
+  Before, a compromised replica could pad the certificate chain of each
+  record up to the 2 MiB page limit, and the reader kept one copy of each
+  record in memory.
+- A Receipt WAL replica keeps at most four pages that one enrolled reader has
+  asked for and not taken, and refuses its next read as overloaded. Before, a
+  reader that took none of its pages could fill the memory of every replica,
+  and the gateway's writes then found no quorum.
+- A pipe in place of a workload's certificate, key or trust bundle file is
+  refused at once. Before, the process waited for a writer without a deadline.
+- The publication check of the platform floor judges each call of a recorded
+  corpus by the previous and the candidate floor. Before, the engine denied a
+  call between real teams for want of a team bundle and read neither floor, so
+  the corpus could not reveal a weakened rule. The refusal now names the check
+  that found the rule: `probe`, `recorded_input` or `subsumption`. A recorded
+  call that either floor cannot judge prevents publication. Each approval
+  must cover its own rule ID unless a denial or an authorized exception applies. For
+  embedders of `tatarus-pap`, `FloorCounterexample` has a new field, `found_by`,
+  and `ProofError` a new variant, `RecordedInputNotJudged`.
+- The Release 1a guides. The observation checker runs at the root of a clone
+  that holds the candidate commit, which the qualification guide now says.
+  The qualification, candidate review, rebuild and distribution commands run
+  Python with `-B` and no longer write bytecode into a checkout. The policy
+  advisor, relationship store and Vault guides describe `--security-adapters`.
+  The audit-reader guide gives the configuration's digest form that the
+  command accepts, and the WAL replica guide names the chart's
+  `walAccess` values.
+- A unit test of the image scan check read the wall clock against a fixed
+  expiry date and would have failed the required `Verified CI` check for every
+  pull request from 2027-01-17. Its exception now expires relative to the
+  clock the test reads.
 
 ## [Engineering checkpoint] - 2026-12-19
 

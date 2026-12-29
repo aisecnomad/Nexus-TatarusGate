@@ -72,7 +72,7 @@ pub use bundle::{
 };
 pub use floor::RELEASE_1A_FLOOR;
 pub use proofs::{
-    ConfinementAxis, ConfinementCounterexample, FloorCounterexample, OutcomeSummary,
+    ConfinementAxis, ConfinementCounterexample, FloorCheck, FloorCounterexample, OutcomeSummary,
     PapLintFinding, PapLintKind, ProofError, ProofReport, TeamInventory, lint_bundle,
     prove_platform_bundle, prove_team_bundle,
 };

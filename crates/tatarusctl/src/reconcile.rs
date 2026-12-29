@@ -5,19 +5,25 @@
 //! Receipt production, external fencing and durable scheduling remain operator
 //! responsibilities. No input may request a historical verification clock.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
 use serde::{Deserialize, Serialize};
-use tatarus_audit_ledger::{AuditLedger, SignedReceipt, reconcile_replica_union};
+use tatarus_audit_ledger::{
+    AuditLedger, ReceiptEnvelopePayload, SignedReceipt, reconcile_replica_union,
+};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
-use tatarus_core::{Clock, KeyCustody, Sha256Digest, SpiffeId, SystemClock};
+use tatarus_core::{
+    Clock, Jti, KeyCustody, OperationId, Sha256Digest, SpiffeId, SystemClock, TicketId,
+};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
     DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, RootSigner, Secret,
@@ -26,13 +32,14 @@ use tatarus_crypto::{
 use tatarus_net::{Address, Client, IdentityPaths, IdentitySource};
 use tatarus_revocation_state::local_file;
 use tatarus_trust::{NodeChain, TrustRoots, VersionGuard};
+use tatarus_wal::reconcile::VerifiedRecords;
 use tatarus_wal::{
     MtlsTransport, ReplicaCheckpoint, ReplicaSpec, Replication, SignedAccess, UnionReader,
 };
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-const CONFIG_LIMIT: usize = 64 * 1024;
+pub(crate) const CONFIG_LIMIT: usize = 64 * 1024;
 const STREAM_LIMIT: usize = 16 * 1024 * 1024;
 const REPORT_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -87,19 +94,19 @@ pub(crate) struct Args {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Identity {
-    certificate_chain: PathBuf,
-    private_key: PathBuf,
-    trust_bundle: PathBuf,
-    spiffe_id: SpiffeId,
+pub(crate) struct Identity {
+    pub(crate) certificate_chain: PathBuf,
+    pub(crate) private_key: PathBuf,
+    pub(crate) trust_bundle: PathBuf,
+    pub(crate) spiffe_id: SpiffeId,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Peer {
-    host: String,
-    port: u16,
-    identity: SpiffeId,
+pub(crate) struct Peer {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) identity: SpiffeId,
 }
 
 #[derive(Deserialize)]
@@ -147,7 +154,7 @@ struct WitnessStore {
     previous: Option<Witness>,
 }
 
-fn private_directory(path: &Path) -> Result<()> {
+pub(crate) fn private_directory(path: &Path) -> Result<()> {
     let path: PathBuf = path.components().collect();
     let meta = fs::symlink_metadata(&path)?;
     ensure!(
@@ -159,7 +166,68 @@ fn private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
+/// Keep the checked parent open throughout the network scan. A path component
+/// can be redirected between checking it and publishing the private evidence.
+pub(crate) struct AuditOutput {
+    parent: File,
+    name: OsString,
+}
+
+impl AuditOutput {
+    pub(crate) fn new(path: &Path, canonical_parent: &Path) -> Result<Self> {
+        let name = path
+            .file_name()
+            .context("output needs a directory name")?
+            .to_owned();
+        let parent = File::from(open(
+            canonical_parent,
+            OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let meta = parent.metadata()?;
+        ensure!(
+            (meta.uid() == rustix::process::geteuid().as_raw() || meta.uid() == 0)
+                && meta.mode() & 0o022 == 0,
+            "output parent must be operator-controlled and protected from group and other writes"
+        );
+        Ok(Self { parent, name })
+    }
+
+    pub(crate) fn write_new(&self, files: &[(&str, &[u8])]) -> Result<()> {
+        mkdirat(&self.parent, &self.name, Mode::RWXU)
+            .context("cannot create the output directory")?;
+        let dir = File::from(openat(
+            &self.parent,
+            &self.name,
+            OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let meta = dir.metadata()?;
+        ensure!(
+            meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o077 == 0,
+            "output directory must be owner-only"
+        );
+        for &(name, bytes) in files {
+            ensure!(
+                Path::new(name).file_name() == Some(std::ffi::OsStr::new(name)),
+                "invalid artifact name"
+            );
+            let mut file = File::from(openat(
+                &dir,
+                name,
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?);
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        dir.sync_all()?;
+        self.parent.sync_all()?;
+        Ok(())
+    }
+}
+
+pub(crate) fn read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     let file = local_file::open_trusted_read(path)?;
     let mut bytes = Vec::new();
     file.take(u64::try_from(maximum)?.saturating_add(1))
@@ -168,7 +236,7 @@ fn read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn json<T: serde::de::DeserializeOwned>(path: &Path, maximum: usize) -> Result<T> {
+pub(crate) fn json<T: serde::de::DeserializeOwned>(path: &Path, maximum: usize) -> Result<T> {
     Ok(parse_as(
         &read(path, maximum)?,
         &Limits::new(maximum, 32, 1_000_000),
@@ -405,15 +473,102 @@ fn key(path: &Path, caller: SpiffeId) -> Result<CheckpointKey> {
     })
 }
 
+#[derive(Default)]
+struct ReceiptCounts {
+    operations: BTreeMap<OperationId, usize>,
+    tokens: BTreeMap<Jti, usize>,
+}
+
+fn count<K: Ord>(counts: &mut BTreeMap<K, usize>, key: K) {
+    let value = counts.entry(key).or_default();
+    *value = value.saturating_add(1);
+}
+
+/// Each reuse finding and its matching alert list all uses of the ticket
+/// for each distinct affected operation. The union already deduplicated
+/// records by digest. Count references without building the cross product.
+fn ticket_references<'a>(
+    approvals: impl IntoIterator<Item = (&'a TicketId, &'a OperationId)>,
+) -> usize {
+    let mut tickets: BTreeMap<_, (usize, BTreeSet<_>)> = BTreeMap::new();
+    for (ticket, operation) in approvals {
+        let (uses, operations) = tickets.entry(ticket).or_default();
+        *uses = uses.saturating_add(1);
+        operations.insert(operation);
+    }
+    tickets
+        .values()
+        .filter(|(uses, _)| *uses > 1)
+        .fold(0usize, |total, (uses, operations)| {
+            total.saturating_add(uses.saturating_mul(operations.len()).saturating_mul(2))
+        })
+}
+
+/// Bound the joins that can materialize quadratic lists of digest references
+/// before even the first byte of the report is encoded. Budget receipt
+/// mismatches conservatively, before the bridge decides which match.
+fn check_join_budget(
+    records: &VerifiedRecords,
+    receipts: &ReceiptCounts,
+    mut references: usize,
+    limit: usize,
+) -> Result<()> {
+    let mut grants = BTreeMap::new();
+    for grant in &records.task_grants {
+        count(&mut grants, &grant.statement().operation_id);
+    }
+    for intent in &records.intents {
+        let statement = intent.statement();
+        let candidates = grants
+            .get(&statement.operation_id)
+            .copied()
+            .unwrap_or_default();
+        if statement.task_grant_digest.is_some() && candidates > 1 {
+            // Competing grants produce one finding and one alert per intent.
+            references = references.saturating_add(candidates.saturating_add(1).saturating_mul(2));
+        }
+    }
+    for operation in records
+        .intents
+        .iter()
+        .map(|r| &r.statement().operation_id)
+        .chain(records.outcomes.iter().map(|r| &r.statement().operation_id))
+    {
+        references = references.saturating_add(
+            receipts
+                .operations
+                .get(operation)
+                .copied()
+                .unwrap_or_default(),
+        );
+    }
+    for mint in &records.mints {
+        references = references.saturating_add(
+            receipts
+                .tokens
+                .get(&mint.statement().jti)
+                .copied()
+                .unwrap_or_default(),
+        );
+    }
+    // Each referenced SHA-256 digest alone takes 64 hex characters.
+    ensure!(
+        references <= limit.div_euclid(64),
+        "reconciliation joins exceed the report budget"
+    );
+    Ok(())
+}
+
 fn receipt_ledger(
     path: &Path,
     identity: SpiffeId,
     roots: &TrustRoots,
     now: tatarus_core::UnixMillis,
-) -> Result<AuditLedger> {
+) -> Result<(AuditLedger, ReceiptCounts)> {
     let events: Vec<ReceiptEvent> = json(path, STREAM_LIMIT)?;
     ensure!(events.len() <= 10_000, "receipt stream exceeds event limit");
     let mut ledger = AuditLedger::new(identity);
+    let mut counts = ReceiptCounts::default();
     for event in events {
         match event {
             ReceiptEvent::Register(chain) => {
@@ -421,10 +576,19 @@ fn receipt_ledger(
             }
             ReceiptEvent::Receipt(receipt) => {
                 ledger.append_historical_receipt(&receipt, roots, now)?;
+                // Only count receipts the ledger accepted, using the same signed payload.
+                let payload: ReceiptEnvelopePayload =
+                    parse_as(&receipt.envelope.payload, &Limits::DEFAULT)?;
+                if let Some(operation) = payload.body.operation_id {
+                    count(&mut counts.operations, operation);
+                }
+                if let Some(token) = payload.body.minted_jti {
+                    count(&mut counts.tokens, token);
+                }
             }
         }
     }
-    Ok(ledger)
+    Ok((ledger, counts))
 }
 
 pub(crate) async fn run(args: Args) -> Result<()> {
@@ -460,7 +624,10 @@ pub(crate) async fn run(args: Args) -> Result<()> {
             );
         }
         let nonce = u64::from_be_bytes(tatarus_crypto::random::random_array()?);
-        args.output.join(format!("scan-{}-{nonce:016x}", now.0))
+        AuditOutput::new(
+            &args.output.join(format!("scan-{}-{nonce:016x}", now.0)),
+            &out_canonical,
+        )?
     } else {
         let output_parent = args
             .output
@@ -477,7 +644,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
                 "scan artifacts must be outside the checkpoint store directory"
             );
         }
-        args.output.clone()
+        AuditOutput::new(&args.output, &output_parent)?
     };
     ensure!(
         (1..=10_000).contains(&config.max_copies) && (1..=120_000).contains(&config.deadline_ms),
@@ -530,6 +697,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
     };
     let versions = VersionGuard::open(&config.witness_dir.join("access-versions.json"))?;
     let first = replicas.first().context("no replicas")?;
+    let applied = (access.version(), *access.digest());
     let grants = access.accept_for(&config.deployment, &first.identity, &versions)?;
     let identity = IdentitySource::from_files_pinned(
         IdentityPaths {
@@ -541,7 +709,9 @@ pub(crate) async fn run(args: Args) -> Result<()> {
     )?;
     ensure!(
         identity.current().spiffe_id() == &config.identity.spiffe_id
-            && grants.may_read(&config.identity.spiffe_id),
+            && grants.may_read(&config.identity.spiffe_id)
+            && !grants.is_writer(&config.identity.spiffe_id)
+            && !membership.contains(&config.identity.spiffe_id),
         "audit identity is not the enrolled reader"
     );
     let manager = key(&config.checkpoint_key, config.identity.spiffe_id.clone())?;
@@ -556,7 +726,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
             .any(|r| r.key == manager.key.public_key()),
         "checkpoint key is not an active pinned ledger root"
     );
-    let ledger = receipt_ledger(
+    let (ledger, receipts) = receipt_ledger(
         &config.receipt_stream,
         config.identity.spiffe_id.clone(),
         &roots,
@@ -583,8 +753,9 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         &roots,
         config.test_environment_evaluation_custody,
     )?;
-    let reader =
-        UnionReader::new(replication, &roots, &grants, config.max_copies).with_profile(profile);
+    let reader = UnionReader::new(replication, &roots, &grants, config.max_copies)
+        .with_profile(profile)
+        .require_access_document(applied.0, applied.1);
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(config.deadline_ms))
         .context("deadline overflow")?;
@@ -596,6 +767,12 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         }
         None => reader.read(&transport, now, deadline).await?,
     };
+    let records = union.records();
+    let references = ticket_references(records.approval_uses.iter().map(|approval| {
+        let statement = approval.statement();
+        (&statement.ticket_id, &statement.operation_id)
+    }));
+    check_join_budget(records, &receipts, references, REPORT_LIMIT)?;
     let report = reconcile_replica_union(&ledger, &union, now);
     let health_clean = union
         .heads()
@@ -634,15 +811,12 @@ pub(crate) async fn run(args: Args) -> Result<()> {
     );
     // Artifacts become durable before any independent pin advances. An interrupted
     // generation stays available for investigation and is never silently replaced.
-    fs::DirBuilder::new().mode(0o700).create(&run_output)?;
-    private_directory(&run_output)?;
-    crate::write_new(&run_output.join("report.json"), &encoded)?;
     let checkpoint_bytes = checkpoint.as_ref().map(canonical_bytes_of).transpose()?;
+    let mut files = vec![("report.json", encoded.as_slice())];
     if let Some(bytes) = checkpoint_bytes.as_deref() {
-        crate::write_new(&run_output.join("checkpoint.json"), bytes)?;
+        files.push(("checkpoint.json", bytes));
     }
-    File::open(&run_output)?.sync_all()?;
-    File::open(run_output.parent().context("output needs a parent")?)?.sync_all()?;
+    run_output.write_new(&files)?;
     if let Some(pin) = next_pin {
         if let Some(store) = &checkpoint_store {
             store.stage(
@@ -670,7 +844,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
     use tatarus_core::UnixMillis;
 
     fn private_tempdir() -> tempfile::TempDir {
@@ -685,6 +859,43 @@ mod tests {
             checkpoint: sha256(&[digest]),
             at: UnixMillis(at),
         }
+    }
+
+    #[test]
+    fn repeated_ticket_references_are_bounded_before_report_allocation() {
+        let ticket = TicketId::parse("apr-7d4f9c40-83a0-4f31-8e4d-9a5b3c7d0001").unwrap();
+        let first = OperationId::parse("op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a0001").unwrap();
+        let second = OperationId::parse("op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a0002").unwrap();
+        assert_eq!(ticket_references([(&ticket, &first)]), 0);
+        // Three distinct uses across two operations appear in both findings and alerts.
+        let refs = ticket_references([(&ticket, &first), (&ticket, &second), (&ticket, &first)]);
+        assert_eq!(refs, 12);
+        let records = VerifiedRecords::default();
+        let receipts = ReceiptCounts::default();
+        assert!(check_join_budget(&records, &receipts, refs, 768).is_ok());
+        assert!(check_join_budget(&records, &receipts, refs, 767).is_err());
+        assert!(check_join_budget(&records, &receipts, usize::MAX, REPORT_LIMIT).is_err());
+    }
+
+    #[test]
+    fn audit_output_pins_the_checked_parent_and_refuses_shared_writers_or_reuse() {
+        let trusted = private_tempdir();
+        let other = private_tempdir();
+        let links = private_tempdir();
+        let alias = links.path().join("parent");
+        symlink(trusted.path(), &alias).unwrap();
+        let output = AuditOutput::new(&alias.join("scan"), &alias.canonicalize().unwrap()).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(other.path(), &alias).unwrap();
+        output.write_new(&[("report.json", b"ok")]).unwrap();
+        assert_eq!(
+            fs::read(trusted.path().join("scan/report.json")).unwrap(),
+            b"ok"
+        );
+        assert!(!other.path().join("scan").exists());
+        assert!(output.write_new(&[("report.json", b"new")]).is_err());
+        fs::set_permissions(other.path(), fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(AuditOutput::new(&alias.join("scan"), &alias.canonicalize().unwrap()).is_err());
     }
 
     #[test]
@@ -973,6 +1184,8 @@ mod tests {
             .collect();
         let document =
             sign_access_document(1, "audit-deployment", &ids, &grants, &[&administrator]).unwrap();
+        let rotated =
+            sign_access_document(2, "audit-deployment", &ids, &grants, &[&administrator]).unwrap();
         let access = SignedAccess::load(&document, &roots, now).unwrap();
         let mut servers = Vec::new();
         for (n, id) in ids.into_iter().enumerate() {
@@ -1102,7 +1315,7 @@ mod tests {
             expected_identity: None,
             output: dir.path().join("next"),
             initialize: false,
-            previous_checkpoint: Some(first.join("checkpoint.json")),
+            previous_checkpoint: Some(latest.clone()),
             expected_checkpoint: Some(saved.checkpoint.to_hex()),
             auto_chain: false,
             checkpoint_store: None,
@@ -1136,8 +1349,26 @@ mod tests {
         let test_report: serde_json::Value =
             json(&rehearsal.join("report.json"), REPORT_LIMIT).unwrap();
         assert_eq!(test_report.get("profile").unwrap(), "test-environment");
+        // The new version has the same members and grants, but none of the
+        // replicas has loaded it. No checkpoint may be made from this read.
+        let pin_path = isolated.path().join("current.json");
+        let prior: Witness = json(&pin_path, 4096).unwrap();
+        fs::write(&access_file, rotated).unwrap();
+        let mut rotated_read = next();
+        rotated_read.previous_checkpoint = Some(rehearsal.join("checkpoint.json"));
+        rotated_read.expected_checkpoint = Some(prior.checkpoint.to_hex());
+        let error = run(rotated_read).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("applies another access document"),
+            "{error:#}"
+        );
+        assert_eq!(json::<Witness>(&pin_path, 4096).unwrap(), prior);
+        assert!(!dir.path().join("next").exists());
+        fs::write(&access_file, &document).unwrap();
         fs::write(&config_file, canonical_bytes_of(&config).unwrap()).unwrap();
-        let mut altered: Envelope = json(&first.join("checkpoint.json"), 128 * 1024).unwrap();
+        let mut altered: Envelope = json(&latest, 128 * 1024).unwrap();
         altered.payload.push(0);
         let altered_path = dir.path().join("altered-checkpoint.json");
         crate::write_new(&altered_path, &canonical_bytes_of(&altered).unwrap()).unwrap();
@@ -1163,7 +1394,14 @@ mod tests {
         let (stop, task) = servers.pop().unwrap();
         stop.send(()).unwrap();
         task.await.unwrap();
-        assert!(run(next()).await.is_err());
+        let error = run(next()).await.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(tatarus_wal::UnionError::Transport { .. })
+            ),
+            "{error:#}"
+        );
         assert!(!dir.path().join("next").exists());
         assert_eq!(
             json::<Witness>(&witness_dir.join("current.json"), 4096).unwrap(),

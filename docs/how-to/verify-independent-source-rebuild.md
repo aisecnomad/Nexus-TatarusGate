@@ -35,7 +35,7 @@ from the first pipeline.
 
 ```sh
 set -eu
-python3 -I "$POLICY/tools/ci/release_rebuild.py" build \
+python3 -I -B "$POLICY/tools/ci/release_rebuild.py" build \
   --tag "$TAG" --commit "$COMMIT" > "$OUT/rebuild.json"
 ssh-keygen -Y sign -n source-rebuild-v1@tatarusgate \
   -f "$SIGNER_PUBLIC_KEY" "$OUT/rebuild.json"
@@ -55,7 +55,7 @@ SHA-256-pinned SLSA verifier. A network failure stops verification.
 
 ```sh
 set -eu
-python3 -I "$POLICY/tools/ci/release_rebuild.py" verify \
+python3 -I -B "$POLICY/tools/ci/release_rebuild.py" verify \
   --tag "$TAG" --commit "$COMMIT" --artifact "$ARCHIVE" \
   --provenance "$PROVENANCE" --signature "$REBUILD_SIGNATURE" \
   --trusted-key "$BUILDER_PUBLIC_KEY"

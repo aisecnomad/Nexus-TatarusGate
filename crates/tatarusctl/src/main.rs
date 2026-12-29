@@ -6,6 +6,7 @@
     reason = "the CLI emits command results on stdout and operator diagnostics on stderr"
 )]
 
+mod export;
 mod network;
 mod policy;
 mod reconcile;
@@ -44,6 +45,8 @@ struct Args {
 enum Command {
     /// Read every authenticated WAL replica and reconcile signed receipt chains.
     ReconcileWal(reconcile::Args),
+    /// Read every authenticated WAL replica and list the records that verify. Signs nothing.
+    ExportWal(export::Args),
     /// Stage read-only runtime files and optional time-bounded first-start journal bootstrap.
     StageRuntime(stage::StageArgs),
     /// Verify that a path is a Unix domain socket (used by distroless readiness probes).
@@ -494,6 +497,7 @@ async fn main() -> Result<()> {
         }
         Command::Policy { action } => policy::run(action)?,
         Command::ReconcileWal(args) => reconcile::run(args).await?,
+        Command::ExportWal(args) => export::run(args).await?,
         Command::StageRuntime(args) => stage::run_stage(args)?,
         Command::CheckSocket { path } => stage::check_socket(&path)?,
     }

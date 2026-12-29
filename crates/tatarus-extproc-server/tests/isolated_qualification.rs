@@ -15,6 +15,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -26,11 +27,12 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::deployment::{
-    AGENT_POD, CONNECTOR_RESOURCE, FLOOR_POLICY, READ_TOOL, REFUND_TOOL, ROUTE, TEAM_POLICY,
-    UNHELD_SESSION, World, agent, canonical_tools_call, connector, domain, initialize_body, issuer,
-    mcp_headers, mint_credential, pod, token_service_id, tools_call,
+    AGENT_POD, CONNECTOR_RESOURCE, FLOOR_POLICY, READ_TOOL, REFUND_TOOL, ROUTE, UNHELD_SESSION,
+    World, agent, canonical_tools_call, connector, domain, initialize_body, issuer, mcp_headers,
+    mint_credential, pod, token_service_id, tools_call,
 };
 use common::envoy::{GENEROUS, Harness, identity_of};
+use common::floor_cases::{FloorCase, FloorPublisher, floor_cases, replayed_calls};
 use common::{DOMAIN, NOW, engine};
 use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
@@ -40,7 +42,6 @@ use tatarus_connector::{
     MemoryBackend, NoteText, Record, RecordId, TokenTrust, WriteContext,
 };
 use tatarus_core::{Clock, PodUid, ResourceUri, SpiffeId, SystemClock, TrustDomain};
-use tatarus_crypto::Signer;
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::sha256;
 use tatarus_devpki::DevCa;
@@ -49,10 +50,7 @@ use tatarus_net::{
     Address, Client as NetClient, Destination, ExpectedServer, IdentitySource, PeerIdentity,
     ServerLimits, ServerTlsPolicy, WorkloadIdentity, client_config, server_config,
 };
-use tatarus_pap::{
-    TeamBundleEntry, TeamInventory, bundle::SignPlatformRequest, sign_platform_bundle,
-};
-use tatarus_policy::{BundleVersion, PolicySchema};
+use tatarus_pap::{FloorCheck, FloorCounterexample};
 use tatarus_revocation_state::revocation::{Kind, Selector};
 use tatarus_token_service::{
     OAuthResourceServer, ResourceVerifyError, RevocationSet, TokenService,
@@ -965,41 +963,44 @@ fn load_rows(dir: &Path, phase: &str) -> Value {
     read_json(&dir.join(format!("{}.json", phase.replace(' ', "-"))))
 }
 
-fn weaker_floor(kind: &str) -> String {
-    match kind {
-        "structure" => {
-            FLOOR_POLICY.replacen("resource.classes.contains(\"code_execution\")", "false", 1)
-        }
-        "probe" => FLOOR_POLICY.replacen("context.mode != \"gateway\"", "false", 1),
-        "corpus" => FLOOR_POLICY.replacen(
-            "resource.classes.contains(\"financial_transaction\")",
-            "false",
-            1,
-        ),
-        _ => panic!("unknown weaker floor"),
-    }
+/// Tries every RC-8 publication over the installed floor, under the schema of its Registry.
+fn publish_floor_cases(world: &World) -> Vec<(FloorCase, Option<FloorCounterexample>)> {
+    let schema = world.schema_of(&world.registry_file(None));
+    let corpus = replayed_calls(&agent());
+    let publisher = FloorPublisher {
+        trust_domain: domain(),
+        roots: &world.roots,
+        signers: [&world.reviewer_a, &world.reviewer_b],
+        schema: &schema,
+        corpus: &corpus,
+        as_of: NOW,
+    };
+    floor_cases()
+        .into_iter()
+        .map(|case| {
+            let refusal = publisher.publish(&case);
+            assert_eq!(
+                refusal.as_ref().map(|found| found.found_by),
+                case.refused_by,
+                "{}",
+                case.name
+            );
+            (case, refusal)
+        })
+        .collect()
 }
 
-fn sign_floor(world: &World, schema: &PolicySchema, floor: &str, previous: bool) -> bool {
-    let signers: [&dyn Signer; 2] = [&world.reviewer_a, &world.reviewer_b];
-    sign_platform_bundle(SignPlatformRequest {
-        trust_domain: domain(),
-        version: BundleVersion(2),
-        schema,
-        floor_cedar: floor.to_owned(),
-        teams: vec![TeamBundleEntry {
-            namespace: tatarus_core::Namespace::parse("finance").unwrap(),
-            cedar: TEAM_POLICY.to_owned(),
-        }],
-        previous_floor: previous.then_some((FLOOR_POLICY, schema)),
-        floor_exceptions: Vec::new(),
-        inventory: &TeamInventory::default(),
-        recorded_corpus: &[],
-        roots: &world.roots,
-        signers: &signers,
-        as_of: NOW,
-    })
-    .is_ok()
+#[test]
+fn a_different_publication_check_refuses_each_weaker_floor() {
+    let published = publish_floor_cases(&World::new());
+    let checks: BTreeSet<_> = published
+        .iter()
+        .filter_map(|(case, _)| case.refused_by.map(FloorCheck::as_str))
+        .collect();
+    assert_eq!(
+        checks,
+        BTreeSet::from(["probe", "recorded_input", "subsumption"])
+    );
 }
 
 fn iptables(port: u16, add: bool) {
@@ -1365,16 +1366,14 @@ async fn isolated_envoy_qualification() {
     assert_ne!(once_benign["outcome"], "ok", "{once_benign}");
     assert_eq!(gateway_reads.load(Ordering::SeqCst), before_refund);
 
-    let schema = world.schema_of(&world.registry_file(None));
-    let unchanged = sign_floor(&world, &schema, FLOOR_POLICY, true);
-    let weaker_structure = sign_floor(&world, &schema, &weaker_floor("structure"), true);
-    let weaker_probe = sign_floor(&world, &schema, &weaker_floor("probe"), true);
-    let weaker_corpus = sign_floor(&world, &schema, &weaker_floor("corpus"), true);
-    assert!(
-        unchanged,
-        "the installed floor did not re-prove over itself"
-    );
-    assert!(!weaker_structure && !weaker_probe && !weaker_corpus);
+    let rc8: serde_json::Map<String, Value> = publish_floor_cases(&world)
+        .into_iter()
+        .map(|(case, refusal)| {
+            let refused_by = refusal.map(|found| found.found_by.as_str());
+            let row = json!({ "signed": refused_by.is_none(), "refused_by": refused_by });
+            (case.name.to_owned(), row)
+        })
+        .collect();
 
     refresh(&world, u64::try_from(NOW.0).unwrap() + 15_000);
     world.clock.advance(Duration::from_secs(11));
@@ -1575,10 +1574,7 @@ async fn isolated_envoy_qualification() {
             "caller_outcome": "error",
         },
         "rc8": {
-            "unchanged_signed": unchanged,
-            "weaker_structure_signed": weaker_structure,
-            "weaker_probe_signed": weaker_probe,
-            "weaker_corpus_signed": weaker_corpus,
+            "cases": rc8,
             "floor_sha256": hex_digest(FLOOR_POLICY.as_bytes()),
         },
         "rc9": {
