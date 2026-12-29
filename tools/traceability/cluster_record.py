@@ -8,6 +8,10 @@ collector saved from the cluster under test and refuses such a cluster.
     kubectl get nodes -o json > cluster.nodes
     kubectl get pods --namespace NAMESPACE -o json > cluster.pods
 
+For a deployment manifest it also records the image digest that every container
+of the release runs, and refuses a container that the build's image inventory
+does not list, or that runs anything else than the inventory says.
+
 It contacts no service. It cannot establish who saved the files or that they
 describe the cluster the observations came from. Virtual machines on one
 physical host each run their own kernel and pass.
@@ -20,6 +24,7 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 
@@ -32,6 +37,20 @@ SCHEMA = "tatarus.cluster-record.v1"
 # deploy/helm/tatarusgate/templates/workloads.yaml labels each log replica Pod.
 REPLICA_LABEL = ("app.kubernetes.io/component", "wal")
 REPLICAS = 3
+IMAGE = re.compile(r"[^\s@]+@(sha256:[0-9a-f]{64})")
+# A shared services image alone does not identify the program. These are the
+# commands and first arguments in the chart's workloads.yaml and tg.roleArgs.
+COMMANDS = {
+    "gateway": ("envoy", "-c"),
+    "processor": ("tatarus-extproc-server", "serve"),
+    "connector": ("tatarus-connector", "serve"),
+    "backend": ("tatarus-connector", "backend"),
+    "tokend": ("tatarus-tokend", "serve"),
+    "revocation": ("tatarusctl", "serve"),
+    "wal": ("tatarus-wald", "serve"),
+}
+PILOT = "--engineering-approval-pilot"
+TEST_OPTIONS = {PILOT, "--test-environment-approval-listen", "--test-environment-evaluation-custody"}
 # The standalone node check can omit Pods. Every supplied document, including
 # JSON null, must go through the Pod inventory validator.
 _PODS_OMITTED = object()
@@ -143,7 +162,166 @@ def check_replicas(document, nodes: set[str]) -> list[str]:
     return refusals
 
 
-def check(nodes, pods=_PODS_OMITTED, qualification: str = profile.PRODUCTION) -> dict:
+def kubelet_versions(document) -> list[str]:
+    versions = []
+    for node in listed(document, "Node"):
+        info = node["status"].get("nodeInfo")
+        require(isinstance(info, dict) and text(info.get("kubeletVersion")), "a Node reports no kubeletVersion")
+        versions.append(info["kubeletVersion"])
+    return versions
+
+
+def image_digest(reference) -> str | None:
+    """Return the digest in repository@sha256:... A tag alone can name other bytes tomorrow."""
+    match = IMAGE.fullmatch(reference) if isinstance(reference, str) else None
+    return match[1] if match else None
+
+
+def workload(pod: dict, release: str) -> str | None:
+    """Return which workload of the release a Pod belongs to, by the labels the chart sets."""
+    labels = pod["metadata"].get("labels", {})
+    require(isinstance(labels, dict) and all(isinstance(value, str) for value in labels.values()),
+            "malformed Pod labels in the inventory")
+    if (labels.get("app.kubernetes.io/name") != "tatarusgate"
+            or labels.get("app.kubernetes.io/instance") != release):
+        return None
+    role, replica = labels.get("app.kubernetes.io/component"), labels.get("tatarusgate.io/replica")
+    return role if replica is None else f"{role}-{replica}"
+
+
+def named(parent: dict, key: str) -> dict[str, dict]:
+    """Return the containers, or the container statuses, that a Pod lists under one key."""
+    items = parent.get(key)
+    if items is None:
+        items = []
+    require(isinstance(items, list) and all(isinstance(item, dict) and text(item.get("name")) for item in items),
+            "malformed containers in the inventory")
+    result = {item["name"]: item for item in items}
+    require(len(result) == len(items), "duplicate container name in the inventory")
+    return result
+
+
+def active(kind: str, container: dict, status: dict) -> bool:
+    """A Running Pod can still contain failed, unready or restarting containers."""
+    state = status.get("state")
+    if not isinstance(state, dict):
+        return False
+    if container["name"].startswith("stage-"):
+        terminated = state.get("terminated")
+        return (kind == "initContainer" and container.get("restartPolicy") is None
+                and state.keys() == {"terminated"} and isinstance(terminated, dict)
+                and type(terminated.get("exitCode")) is int and terminated["exitCode"] == 0)
+    return (kind == "container" and status.get("ready") is True
+            and state.keys() == {"running"} and isinstance(state["running"], dict))
+
+
+def containers(pod: dict) -> dict[str, dict]:
+    """Return every container of a Pod with the digest it names and the digest its node runs."""
+    found = {}
+    # Sidecars are init containers or regular ones. `kubectl debug` adds the third kind.
+    for kind in ("initContainer", "container", "ephemeralContainer"):
+        declared, reported = named(pod["spec"], kind + "s"), named(pod["status"], kind + "Statuses")
+        require(reported.keys() <= declared.keys() and not declared.keys() & found.keys(),
+                "a Pod's containers and their statuses disagree")
+        for name, container in declared.items():
+            status = reported.get(name, {})
+            found[name] = {"names": image_digest(container.get("image")),
+                           "runs": image_digest(status.get("imageID")),
+                           "active": active(kind, container, status),
+                           "command": container.get("command"),
+                           "args": container.get("args")}
+    return found
+
+
+def given(args: list[str], option: list[str]) -> bool:
+    """Whether a program is started with this option, once and with this value."""
+    names = {option[0]}
+    if option[0] in ("--security-adapters", "--evaluation-adapters"):
+        names = {"--security-adapters", "--evaluation-adapters"}
+    positions = [i for i, arg in enumerate(args) if arg.partition("=")[0] in names]
+    return len(positions) == 1 and args[positions[0]:positions[0] + len(option)] == option
+
+
+def check_command(name: str, container: str, image: dict, deployment, qualification: str) -> list[str]:
+    """Check the program, its mode and the options pinned by this deployment."""
+    refusals = []
+    binary, first = ("tatarusctl", "stage-runtime") if container.startswith("stage-") else COMMANDS[container]
+    args = image["args"]
+    # The chart passes literal arguments. Kubelet expands $(VAR) before
+    # exec, so an inventory containing it cannot identify the options.
+    if not isinstance(args, list) or not all(isinstance(arg, str) and "$(" not in arg for arg in args):
+        args = []
+    if image["command"] != [f"/usr/local/bin/{binary}"] or args[:1] != [first]:
+        refusals.append(f"{name}/{container} is not started with the chart's command")
+    flags = {arg.partition("=")[0] for arg in args}
+    if flags & TEST_OPTIONS and not (qualification == profile.TEST_ENVIRONMENT
+                                     and container == "processor" and deployment.adapters and PILOT in flags):
+        refusals.append(f"{name}/{container} uses approval pilot options outside an armed test environment")
+    timing = [arg for arg in args if arg.partition("=")[0] == "--drill-timing"]
+    if timing != (["--drill-timing"] if container == "revocation" and deployment.drill_timing else []):
+        refusals.append("revocation drill timing differs from the manifest")
+    refusals += [f"{name} is not started with the manifest's {option[0]}"
+                 for option in deployment.options.get(container, ()) if not given(args, option)]
+    return refusals
+
+
+def check_workload(name: str, running: dict[str, dict], deployment, qualification: str) -> list[str]:
+    """Return the reasons one Pod is refused. They name only what the chart itself names."""
+    refusals = []
+    images = deployment.containers[name]
+    if extra := len(running.keys() - images.keys()):
+        refusals.append(f"{name} has {extra} container(s) that the image inventory does not list")
+    for container, digest in images.items():
+        image = running.get(container)
+        if image is None:
+            refusals.append(f"{name}/{container} is missing")
+        elif None in (image["names"], image["runs"]):
+            refusals.append(f"{name}/{container} is not identified by an image digest")
+        elif not image["names"] == image["runs"] == digest:
+            refusals.append(f"{name}/{container} runs another image than the inventory lists")
+        elif not image["active"]:
+            expected = "a completed init container" if container.startswith("stage-") else "a ready running container"
+            refusals.append(f"{name}/{container} is not {expected}")
+        else:
+            refusals += check_command(name, container, image, deployment, qualification)
+    return refusals
+
+
+def check_deployment(nodes, pods, deployment, qualification: str = profile.PRODUCTION) -> tuple[list[str], dict]:
+    """Return the reasons this cluster is not the deployment, and the image every container runs.
+
+    `deployment` is what deployment_manifest.load returns.
+    """
+    qualification = profile.require_profile(qualification)
+    refusals = []
+    if other := sum(version != deployment.kubernetes_version for version in kubelet_versions(nodes)):
+        refusals.append(f"{other} node(s) run another Kubernetes version than the manifest names")
+    machines = [node["metadata"]["name"] for node in listed(nodes, "Node")]
+    found, extra, elsewhere = {}, 0, 0
+    # Another Pod in the namespace can mount the release's Secrets, so it is refused as well.
+    for pod in listed(pods, "Pod"):
+        name = workload(pod, deployment.release)
+        elsewhere += pod["metadata"].get("namespace") != deployment.namespace
+        if name not in deployment.containers or name in found:
+            extra += 1
+            continue
+        found[name] = containers(pod)
+        # A node still reports the images of a Pod that stopped.
+        if (pod["status"].get("phase") != "Running" or pod["spec"].get("nodeName") not in machines
+                or pod["metadata"].get("deletionTimestamp") is not None):
+            refusals.append(f"{name} is not Running on a listed node")
+    if elsewhere:
+        refusals.append(f"{elsewhere} Pod(s) are not in the namespace the manifest names")
+    if extra:
+        refusals.append(f"{extra} Pod(s) are more than the one Pod of each workload in the image inventory")
+    for name in deployment.containers:
+        refusals += (check_workload(name, found[name], deployment, qualification)
+                     if name in found else [f"{name} has no Pod"])
+    return refusals, {name: {container: image["runs"] for container, image in running.items()}
+                      for name, running in found.items()}
+
+
+def check(nodes, pods=_PODS_OMITTED, qualification: str = profile.PRODUCTION, deployment=None) -> dict:
     """Refuse with every reason at once, so one fix does not hide the next."""
     qualification = profile.require_profile(qualification)
     refusals, names = check_nodes(nodes, qualification)
@@ -151,11 +329,15 @@ def check(nodes, pods=_PODS_OMITTED, qualification: str = profile.PRODUCTION) ->
     if pods is not _PODS_OMITTED:
         refusals += check_replicas(pods, names)
         summary["log_replica_nodes"] = REPLICAS
+    if deployment is not None:
+        reasons, summary["containers"] = check_deployment(nodes, pods, deployment, qualification)
+        refusals += reasons
     require(not refusals, "; ".join(refusals))
     return summary
 
 
-def inspect(proofs: Path, candidate: dict, document, qualification: str = profile.PRODUCTION) -> dict:
+def inspect(proofs: Path, candidate: dict, deployment, document,
+            qualification: str = profile.PRODUCTION) -> dict:
     """Check the inventory that PROOFS/cluster commits to for this candidate.
 
     `document(path, pin=None)` returns the parsed JSON and its SHA-256, as
@@ -172,7 +354,7 @@ def inspect(proofs: Path, candidate: dict, document, qualification: str = profil
             "wrong cluster record for this deployment")
     nodes, _ = document(proofs / "cluster.nodes", index["nodes_sha256"])
     pods, _ = document(proofs / "cluster.pods", index["pods_sha256"])
-    return {"record_sha256": pin, **check(nodes, pods, qualification)}
+    return {"record_sha256": pin, **check(nodes, pods, qualification, deployment)}
 
 
 def members(pairs) -> dict:
@@ -183,13 +365,17 @@ def members(pairs) -> dict:
     return result
 
 
-def load(path: Path):
+def read(path: Path) -> bytes:
     """Read one bounded regular file, without following a final symlink or waiting on a pipe."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
     with os.fdopen(os.open(path, flags), "rb") as source:
         require(stat.S_ISREG(os.fstat(source.fileno()).st_mode), "expected a regular file")
         data = source.read(MAX_REPORT_BYTES + 1)
     require(len(data) <= MAX_REPORT_BYTES, "inventory exceeds 32 MiB")
+    return data
+
+
+def parse(data: bytes):
     return json.loads(
         data.decode("utf-8"),
         object_pairs_hook=members,
@@ -208,9 +394,9 @@ def main(argv=None) -> int:
     parser.add_argument("--profile", choices=profile.PROFILES, required=True)
     args = parser.parse_args(argv)
     try:
-        nodes = load(args.nodes)
+        nodes = parse(read(args.nodes))
         summary = (check(nodes, qualification=args.profile) if args.pods is None
-                   else check(nodes, load(args.pods), args.profile))
+                   else check(nodes, parse(read(args.pods)), args.profile))
     except (ValueError, OSError, RecursionError) as error:
         message = str(error) if isinstance(error, ValueError) else "missing or unreadable input"
         print("Cluster inventory refused:", message, file=sys.stderr)

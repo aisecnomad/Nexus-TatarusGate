@@ -191,6 +191,7 @@ def main() -> int:
         sub.add_argument("--commit", required=True)
         if action == "review":
             sub.add_argument("--deployment", type=Path, required=True)
+            sub.add_argument("--image-inventory", type=Path, required=True)
             sub.add_argument("--environment", required=True)
         else:
             sub.add_argument("--review-sha256", required=True)

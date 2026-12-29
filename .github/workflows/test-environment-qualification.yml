@@ -1,5 +1,5 @@
 # Run read diagnostics against the same distribution as the scanned rehearsal.
-# The separate reproducibility job compares its own five per-service builds.
+# The separate reproducibility job builds the five programs that its image holds.
 name: Test-environment read diagnostics
 
 on:

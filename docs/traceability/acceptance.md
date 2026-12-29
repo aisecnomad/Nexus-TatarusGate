@@ -29,7 +29,7 @@ in the evidence store.
 Only production passes count toward roadmap exits. The dashboard checks that every
 qualified state in the contract agrees with the profile and its recorded results.
 
-To record a run, set `candidate` to an object with the full Git `commit`, `deployment_sha256` of the immutable deployment manifest and `environment`. Key each entry in `results` by claim or exit ID. Include the same `candidate` object, `level` (library, integrated, deployed or independent), `conditions`, `outcome` (pass, fail or inconclusive), and an HTTPS `evidence` link. An independent result means an independent review of the named deployment. Never include credentials, personal data or signed access links.
+To record a run, set `candidate` to an object with the full Git `commit`, `deployment_sha256` of the immutable [deployment manifest](../how-to/qualify-release-1a.md#the-deployment-manifest) and `environment`. Key each entry in `results` by claim or exit ID. Include the same `candidate` object, `level` (library, integrated, deployed or independent), `conditions`, `outcome` (pass, fail or inconclusive), and an HTTPS `evidence` link. An independent result means an independent review of the named deployment. Never include credentials, personal data or signed access links.
 
 An optional top-level `tree` in `acceptance.json` pins the candidate commit’s Git tree. Use the full lowercase object ID from `git rev-parse --verify "${commit}^{tree}"`. Candidate review checks that pin against the selected commit in the local clone and includes it in the signed review. Keep the three fields in each `candidate` object unchanged.
 

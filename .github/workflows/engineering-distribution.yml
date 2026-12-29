@@ -6,6 +6,8 @@ name: Pre-Release 1a engineering distribution
 # Both jobs run inside this workflow so Verified CI gates the per-service build,
 # unified distroless build, dual-image Trivy scan gate, composite Helm chart,
 # and live three-node Calico isolation + commissioned-read rehearsal.
+# The rehearsal takes the five programs of the per-service build and compiles none
+# of them, so the image it runs holds the bytes that the first job retained.
 on:
   workflow_call:
     inputs:
@@ -176,6 +178,7 @@ jobs:
             ${{ runner.temp }}/distribution
             ${{ runner.temp }}/candidate-build/candidate/build.json
             ${{ runner.temp }}/candidate-build/candidate/inventory.json
+            ${{ runner.temp }}/candidate-build/candidate/binaries
             ${{ runner.temp }}/candidate-build/candidate/attachments
             ${{ runner.temp }}/chart
             ${{ runner.temp }}/engineering-build.json
@@ -198,6 +201,7 @@ jobs:
 
   commissioned-rehearsal:
     name: Distroless composite chart, Trivy gate, and Calico isolation rehearsal
+    needs: distribution
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
@@ -246,11 +250,18 @@ jobs:
           docker buildx inspect --bootstrap
           status=$(docker info --format '{{json .DriverStatus}}')
           [[ $status != *io.containerd.snapshotter.v1* ]]
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pre-release-1a-${{ github.sha }}
+          path: ${{ runner.temp }}/per-service
       - name: Build and verify the unified distroless distribution
         env:
           HELM: ${{ runner.temp }}/helm/helm
           CHART_PYTHON: ${{ runner.temp }}/chart-validation/bin/python
-        run: bash deploy/distribution/build.sh "$RUNNER_TEMP/engineering-distribution"
+        run: |
+          bash deploy/distribution/build.sh "$RUNNER_TEMP/engineering-distribution" \
+            "$RUNNER_TEMP/per-service/candidate-build/candidate"
+          rm -rf -- "$RUNNER_TEMP/per-service"
       - name: Scan unified distroless service and pinned Envoy images with zero suppressions
         run: |
           set -euo pipefail
@@ -269,6 +280,9 @@ jobs:
           envoy_amd64_digest=$(docker buildx imagetools inspect --raw "$envoy_ref" \
             | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else error("expected unique linux/amd64 Envoy manifest") end')
           envoy_amd64_ref="${envoy_repo}@${envoy_amd64_digest}"
+          jq -e --arg index "$envoy_ref" --arg child "$envoy_amd64_ref" \
+            '.envoy_index == $index and .containers.gateway.gateway == $child' \
+            "$RUNNER_TEMP/engineering-distribution/distribution.json" > /dev/null
           docker pull --platform linux/amd64 "$envoy_amd64_ref"
           envoy_config_digest=$(docker image inspect --format '{{.Id}}' "$envoy_amd64_ref")
           (

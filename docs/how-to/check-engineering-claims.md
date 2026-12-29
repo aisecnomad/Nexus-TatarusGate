@@ -82,19 +82,21 @@ report these as added latency on a deployed route. The synthetic tests in
 
 By default `checked_observations` is null. To check an independently
 authenticated, complete [observation set](qualify-release-1a.md) for this
-same commit, rerun with a new output path and all three inputs.
+same commit, rerun with a new output path and all four inputs.
 
 ```sh
 python3 -I -B tools/ci/engineering_claims.py "$out/claims-with-observations.json" \
   --revision "$revision" --envoy "$ENVOY" \
-  --deployment "$DEPLOYMENT" --environment "$ENVIRONMENT" --proofs "$PROOFS"
+  --deployment "$DEPLOYMENT" --image-inventory "$IMAGES" \
+  --environment "$ENVIRONMENT" --proofs "$PROOFS"
 ```
 
-The checker hashes the deployment manifest and calls the existing
+The checker reads the [deployment manifest](qualify-release-1a.md#the-deployment-manifest)
+with the image inventory it names, and calls the existing
 [qualifier](../../tools/traceability/qualify_1a.py) for all ten claims,
 including the joins across RC-5, RC-7 and RC-9. Only the candidate identity
 and validated observation index digests enter this section. Keep the report
 private. No local run can supply the missing observation files. Operators
-must still authenticate the evidence, confirm the installed artifact
-digests and obtain [independent candidate review](review-release-candidate.md).
+must still authenticate the evidence, verify the signature over the image
+inventory and obtain [independent candidate review](review-release-candidate.md).
 The report always records `release_authorized` as false.

@@ -35,6 +35,22 @@ install -d -m 0755 -- "$rootfs/usr/local/bin" "$rootfs/usr/share/doc/tatarusgate
 programs=(tatarus-connector tatarus-extproc-server tatarus-tokend tatarus-wald tatarusctl)
 for program in "${programs[@]}"; do
     install -m 0555 -- "$bin/$program" "$rootfs/usr/local/bin/$program"
+done
+# The release path signs the programs of a candidate build. Put no others in the
+# image: each staged copy has to match that build's inventory.
+jq -er --arg commit "$SOURCE_COMMIT" '
+    if .commit == $commit and (.sha256 | type) == "object"
+        and (.sha256 | keys) == ($ARGS.positional | sort)
+        and (.sha256 | all(type == "string" and test("^[0-9a-f]{64}$")))
+    then .sha256 | to_entries[] | "\(.value)  \(.key)"
+    else error("the candidate inventory does not list the five programs of this commit") end' \
+    "$bin/inventory.json" --args "${programs[@]}" > "$stage/programs.sha256"
+if ! (cd "$rootfs/usr/local/bin" && sha256sum --check --strict --quiet "$stage/programs.sha256"); then
+    echo "a program differs from the candidate inventory" >&2
+    exit 1
+fi
+# Only inspect dynamically linked programs after validating their bytes.
+for program in "${programs[@]}"; do
     deps=$(ldd "$rootfs/usr/local/bin/$program" 2>&1) || case "$deps" in
         *"not a dynamic executable"*|*"statically linked"*) ;;
         *) echo "$deps" >&2; exit 1 ;;

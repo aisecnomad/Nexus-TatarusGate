@@ -112,6 +112,8 @@ release or grants deployment approval.
    existing tag or sign an engineering run as a substitute.
 2. Each maintainer completes the inventory review above and independently
    reconstructs the signing request with the verified policy checkout.
+   `DEPLOYMENT` and `IMAGES` are the inputs of the
+   [candidate review](review-release-candidate.md#check-the-deployment-and-sign).
    `INVENTORIES` must contain only five completed `NAME.cdx.json` files.
    The request binds their exact bytes, the selected tag object and commit,
    the independent builder signature, all five service digests, the private
@@ -123,7 +125,8 @@ release or grants deployment approval.
    python3 -I -B "$POLICY/tools/traceability/release_signing.py" request \
      --tag "$TAG" --commit "$COMMIT" --binaries "$BINARIES" \
      --trust "$TRUST" --proofs "$PROOFS" --deployment "$DEPLOYMENT" \
-     --environment "$ENVIRONMENT" --inventories "$INVENTORIES" > "$OUT/request.json"
+     --image-inventory "$IMAGES" --environment "$ENVIRONMENT" \
+     --inventories "$INVENTORIES" > "$OUT/request.json"
    sha256sum "$OUT/request.json"
    ssh-keygen -Y sign -n service-signing-request-v1@tatarusgate \
      -f "$REVIEWER_SIGNER" "$OUT/request.json"
@@ -206,8 +209,8 @@ deployment. Each real run can create fifteen public transparency log entries.
      --candidate "$OUT/approved/candidate" --output "$OUT/dist" --images
    python3 -I -B "$POLICY/tools/traceability/package_candidate.py" --verify "$OUT/dist"
    mkdir "$OUT/images"
-   IMAGES="$OUT/images"
-   cp "$OUT/dist/images/"*.oci.tar "$OUT/dist/images/"*.cdx.json "$IMAGES/"
+   CONTAINERS="$OUT/images"
+   cp "$OUT/dist/images/"*.oci.tar "$OUT/dist/images/"*.cdx.json "$CONTAINERS/"
    ```
 
    Take `REVIEW_SHA256` from the verified production service request. Before
@@ -222,7 +225,7 @@ deployment. Each real run can create fifteen public transparency log entries.
    set -eu
    umask 077
    python3 -I -B "$POLICY/tools/traceability/release_image_signing.py" request \
-     --images "$IMAGES" --trust "$TRUST" --tag "$TAG" --commit "$COMMIT" \
+     --images "$CONTAINERS" --trust "$TRUST" --tag "$TAG" --commit "$COMMIT" \
      --review-sha256 "$REVIEW_SHA256" > "$OUT/container-request.json"
    sha256sum "$OUT/container-request.json"
    ssh-keygen -Y sign -n container-signing-request-v1@tatarusgate \
@@ -299,7 +302,8 @@ umask 077
 python3 -I "$POLICY/tools/traceability/release_distribution.py" review \
   --tag "$TAG" --commit "$COMMIT" --binaries "$BINARIES" \
   --attachments "$ATTACHMENTS" --trust "$TRUST" --proofs "$PROOFS" \
-  --deployment "$DEPLOYMENT" --environment "$ENVIRONMENT" > "$OUT/distribution.json"
+  --deployment "$DEPLOYMENT" --image-inventory "$IMAGES" \
+  --environment "$ENVIRONMENT" > "$OUT/distribution.json"
 ```
 
 Require success. Compare `review_sha256` with the verified candidate's

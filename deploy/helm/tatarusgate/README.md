@@ -21,7 +21,7 @@ Envoy uses its listener SVID when contacting the processor. The processor listen
 
 Use a dedicated namespace with restricted Pod Security admission, an enforcing NetworkPolicy-capable CNI and a ReadWriteOnce StorageClass. The chart creates a tokenless service account per workload and no Kubernetes API grants. Place three WAL replicas on three schedulable node hostnames. For a three-node test cluster with one tainted control-plane node, supply a narrow `wal.tolerations` entry for `node-role.kubernetes.io/control-plane:NoSchedule`. Different virtual nodes on one machine share a failure domain.
 
-Set `images.services` to the full registry reference and SHA-256 digest of your installed five-binary image. Use the unified [engineering distribution](../../distribution/README.md). The image needs all five programs under `/usr/local/bin`. The chart runs `tatarusctl stage-runtime` for staging and `tatarusctl check-socket` for backend readiness. Neither requires a shell. Individual per-service images lack the other programs. `images.envoy` defaults to the official stock Envoy 1.40.2 OCI index by digest. Preload by the same digest for an offline cluster. Set `trustRootsSha256` to the independently checked digest of the actual signed roots file. These values are also checked by the calling services where applicable.
+Set `images.services` to the full registry reference and SHA-256 digest of your installed five-binary image. Use the unified [engineering distribution](../../distribution/README.md). The image needs all five programs under `/usr/local/bin`. The chart runs `tatarusctl stage-runtime` for staging and `tatarusctl check-socket` for backend readiness. Neither requires a shell. Individual per-service images lack the other programs. `images.envoy` defaults to the official stock Envoy 1.40.2 OCI index by digest. For qualification, load the distribution’s `image-values.yaml` to select its exact Linux amd64 Envoy manifest. For an offline cluster, preload that same manifest. Set `trustRootsSha256` to the independently checked digest of the actual signed roots file. These values are also checked by the calling services where applicable.
 
 Configure `trustDomain`, `identities`, `issuer`, `resource`, `route` and `revocationCluster` to match the enrolled identities, signed Registry, entry catalog, floor and revocation documents. Enroll the connector in the Registry using a service DNS name routable to the connector on port 8443. Pin tool definitions and the connector SVID. The public resource URI must agree across the Registry, token catalog and connector. These are separate from the Kubernetes Service names.
 
@@ -126,7 +126,43 @@ Because the chart configures three receipt WAL replicas, you must set `walAccess
 
 By default `evaluationAdapters` is `false` and `securityAdaptersConfig` is empty, so rendering fails closed until you choose one mode explicitly:
 
-- **Armed security adapters:** Place your adapter configuration file (for example `security-adapters.json`) in ConfigMap `NAME-processor-config` — which `stage-inputs` copies to `/run/tatarus/config/` with mode `0400` owned by UID `10011` — and set `securityAdaptersConfig: security-adapters.json` and supply the required local sockets, sealing key and external peer access through a separately reviewed deployment overlay. Selecting the configuration file alone provides none of these resources.
+- **Armed security adapters:** Place your adapter configuration file (for example `security-adapters.json`) in ConfigMap `NAME-processor-config` — which `stage-inputs` copies to `/run/tatarus/config/` with mode `0400` owned by UID `10011` — and set `securityAdaptersConfig: security-adapters.json` and supply the required local sockets, sealing key and external peer access through a separately reviewed deployment overlay. Selecting the configuration file alone provides none of these resources. A [release qualification](../../../docs/how-to/qualify-release-1a.md#the-cluster-record) refuses the containers that such an overlay adds, so a deployment in this mode cannot be qualified yet.
 - **Isolated engineering evaluation:** Set `evaluationAdapters: true` (never combined with `securityAdaptersConfig`) when exercising the governed read pilot without OPA, OpenFGA, receipt spool, or Vault adapters.
 
 For an isolated revocation exercise, set `revocationDrillTiming: true` alongside `evaluationAdapters: true`. The revocation authority then logs the journal head and a local monotonic timestamp for each new durable kill. Timing is off by default. A commit timestamp alone cannot establish when a gateway stopped processing the transaction.
+
+## Optional parts that need services of your own
+
+The approval verifier, the task-grant counter and the scheduled reconciliation are off by default. Even with all three, this chart cannot approve or carry out a write: `tatarus-tokend` and the processor have no network address where the verifier could deliver a ticket. A rendered Service or a successful TCP connection shows no human approval.
+
+Keep the verifier and the reconciliation off in a deployment that you [qualify](../../../docs/how-to/qualify-release-1a.md#the-cluster-record). The checker refuses every Pod in the release namespace that the image inventory of the build does not list, including the finished Pod of a job.
+
+### Approval verifier
+
+`approvalVerifier.enabled: true` installs the browser front end. Run a separately reviewed mTLS ticket service for it, such as the verifier's `desk` subcommand, and use an image built from this revision.
+
+- Set `approvalVerifier.origin` to the browser's HTTPS relying-party origin and provide its `tls.crt` and `tls.key` in `originSecret`.
+- Keep the workload certificate, key and CA in a separate `identitySecret`. Set `approvalVerifier.spiffeId` to exactly that identity and authorize it at the Desk for the ceremony role only. Take in tickets under another identity.
+- Set `approvalVerifier.deskService` to the Service name of the Desk and `deskSpiffeId` to its expected SPIFFE ID.
+- Under `externalDependencies.approvalDesk`, select the Desk's namespace by `kubernetes.io/metadata.name` and its Pods by `podLabels`. Its Service and its target use the same TCP `port`.
+- Set both `approvalVerifier.ingress` selectors for the browser proxy.
+
+To rotate one of its Secrets, put the new material in a new Secret and name it in `identitySecret` or `originSecret`, which restarts only the verifier. The readiness probe checks the listener only.
+
+### Task-grant counter
+
+`grantCounter.mode` chooses where the processor counts what a task grant has used up: `dir` in a private directory on its own volume, for a single writer, or `postgres` in a database that several processors share. The chart installs no signed annotation task and no annotation authority. The processor accepts only a task grant that fixes every argument to one value, so no call reaches the counter today and neither mode is evidence that a limit was enforced.
+
+For `postgres`, first apply [`replay.sql`](../../../crates/tatarus-exchange-proof/sql/replay.sql) and then [`grant_counter.sql`](../../../crates/tatarus-exchange-proof/sql/grant_counter.sql) as the migration owner ([token proof replay](../../../docs/how-to/token-proof-replay.md)). Give the processor its own role with nothing but schema usage and execute on `debit_grant`. No service calls the counter of [`authenticator_counter.sql`](../../../crates/tatarus-exchange-proof/sql/authenticator_counter.sql) yet. If you install it, give it another role. A failed or uncertain transaction refuses the operation. The next request may reconnect, without replaying the transaction.
+
+### Scheduled reconciliation
+
+`reconciler.enabled: true` runs `tatarusctl reconcile-wal --auto-chain` as a CronJob. Before you enable it, mount separate witness, checkpoint and output claims. Create a `private` subdirectory on each, owned by UID 10017 with mode `0700`. For a supervised first run, mount those subpaths at `/var/lib/tatarus/witness`, `/var/lib/tatarus/checkpoints` and `/var/lib/tatarus/output`. Set `witness_dir` to `/var/lib/tatarus/witness` in the reviewed configuration and supply the separate read-only receipt stream, signing key and identity. Run once as UID 10017.
+
+```sh
+tatarusctl reconcile-wal --config /run/tatarus/config/reconciler.json \
+  --initialize --checkpoint-store /var/lib/tatarus/checkpoints \
+  --output /var/lib/tatarus/output/initial
+```
+
+Check the report, the retained checkpoint digest and the witness independently before you allow scheduled runs. If state is missing or inconsistent, stop and investigate. Do not reinitialize an existing deployment. The job has no time limit, and a run that hangs holds back every later one, so raise an alert when the newest report is older than two intervals.

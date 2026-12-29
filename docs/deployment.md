@@ -6,7 +6,7 @@
 | --- | --- |
 | [Composite Helm chart](../deploy/helm/tatarusgate/README.md) | The single consolidated Helm chart runs distroless stock Envoy in its own `Deployment` Pod separated from the `processor` StatefulSet, with distinct ServiceAccounts/UIDs, Calico NetworkPolicy enforcement, and time-bounded `bootstrap.notAfter` provisioning. |
 | [Per-service images](how-to/install-pre-release-1a.md) | The [engineering workflow](../.github/workflows/engineering-distribution.yml) builds per-service distroless images, Debian packages, dual-image Trivy scans, and packages `deploy/helm/tatarusgate`. |
-| [Commissioned build](../deploy/distribution/README.md) | Pairs the unified distroless [distribution](../deploy/distribution/README.md) with the [composite chart](../deploy/helm/tatarusgate/README.md) and runs the [three-node Calico isolation and read exercise](../deploy/rehearsal/commission/README.md) in `drill.example`. |
+| [Commissioned build](../deploy/distribution/README.md) | Pairs the unified distroless [distribution](../deploy/distribution/README.md) with the [composite chart](../deploy/helm/tatarusgate/README.md). Its image holds the five programs of the per-service build. Runs the [three-node Calico isolation and read exercise](../deploy/rehearsal/commission/README.md) in `drill.example`. |
 
 Use the matching chart, configuration and image digests from a single build. Supply identities, signed inputs and trust roots separately. The [engineering workflow](../.github/workflows/engineering-distribution.yml) also bundles a [floor verification example](../deploy/distribution/policy/engineering/README.md) for the separate `floor-verification.invalid` domain. Its public roots apply only to that offline check.
 

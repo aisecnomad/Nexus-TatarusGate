@@ -39,6 +39,7 @@ Immutable once accepted. To change a decision, add a new record that supersedes 
 | [0033](0033-the-gateway-answers-discovery.md) | The gateway answers the MCP handshake and the tool list | Proposed |
 | [0034](0034-behaviour-limits-are-a-signed-route-setting.md) | Behaviour thresholds are a signed route setting | Proposed, deviation |
 | [0035](0035-pre-release-1a-test-environment-qualification.md) | Pre-Release 1a has a named test-environment qualification profile | Accepted; amends 0027 |
+| [0040](0040-one-build-and-one-deployment-manifest.md) | One build for every artifact, and one manifest for a deployment | Proposed |
 
 ## ADR-M001 — Language follows the plane
 
