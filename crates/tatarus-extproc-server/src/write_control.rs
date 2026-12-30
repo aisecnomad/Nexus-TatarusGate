@@ -544,8 +544,10 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
     {
         let (mut parts, body) = request.into_parts();
         strip_untrusted_headers(&mut parts.headers, &[]);
-        if parts.uri.scheme().is_some()
-            || parts.uri.authority().is_some()
+        if parts
+            .uri
+            .scheme()
+            .is_some_and(|scheme| *scheme != http::uri::Scheme::HTTPS)
             || parts.uri.query().is_some()
         {
             return error_reply(StatusCode::NOT_FOUND, "no_such_route");

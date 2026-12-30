@@ -247,6 +247,7 @@ async fn approved_write_survives_a_backend_process_restart() {
     // for that instant before presenting the token to a wall-clock peer.
     let ready = world.clock.now();
     tokio::time::sleep(ready.since(SystemClock.now())).await;
+    world.renew_heartbeat();
     let result = client.send(&destination, call(), GENEROUS).await.unwrap();
     assert_eq!(result.status(), http::StatusCode::OK);
     let payload = result.into_body().collect().await.unwrap().to_bytes();

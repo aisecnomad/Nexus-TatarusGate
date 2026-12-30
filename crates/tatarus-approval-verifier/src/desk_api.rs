@@ -372,7 +372,11 @@ where
 /// strings, missing leading slashes, double slashes (`//`), and trailing
 /// slashes.
 pub(crate) fn parse_path_segments(uri: &http::Uri) -> Option<Vec<&str>> {
-    if uri.scheme().is_some() || uri.authority().is_some() || uri.query().is_some() {
+    if uri
+        .scheme()
+        .is_some_and(|scheme| *scheme != http::uri::Scheme::HTTPS)
+        || uri.query().is_some()
+    {
         return None;
     }
     let path = uri.path();
@@ -454,12 +458,26 @@ mod tests {
                 "page"
             ])
         );
+        let valid_h2 =
+            "https://127.0.0.1:8444/v1/tickets/apr-00000000-0000-4000-8000-000000000001/page"
+                .parse::<http::Uri>()
+                .unwrap();
+        assert_eq!(
+            parse_path_segments(&valid_h2),
+            Some(vec![
+                "v1",
+                "tickets",
+                "apr-00000000-0000-4000-8000-000000000001",
+                "page"
+            ])
+        );
         for bad in [
             "/",
             "/v1//tickets",
             "/v1/tickets/",
             "/v1/tickets?extra=1",
             "/v1/enrolments?",
+            "http://127.0.0.1:8444/v1/tickets",
         ] {
             let uri = bad.parse::<http::Uri>().unwrap();
             assert_eq!(parse_path_segments(&uri), None, "must reject {bad}");
