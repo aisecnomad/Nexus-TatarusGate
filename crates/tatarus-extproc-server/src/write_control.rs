@@ -1240,7 +1240,7 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             Some(fresh) => (fresh, None),
             None => (snapshot.proof.clone(), Some(&snapshot.open_token_hash)),
         };
-        if let Err(code) = validate_commit_proof(
+        let effective_ath = match validate_commit_proof(
             &effective_proof,
             peer,
             &snapshot.subject.target,
@@ -1248,8 +1248,9 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             expected_ath,
             self.deployment.now(),
         ) {
-            return error_reply(StatusCode::BAD_REQUEST, code);
-        }
+            Ok(ath) => ath,
+            Err(code) => return error_reply(StatusCode::BAD_REQUEST, code),
+        };
 
         // Atomically transition the pending ceremony to `Committing` so
         // concurrent commits cannot double-stage and duplicate opens remain
@@ -1345,6 +1346,7 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             // Registry digest and expiry remain live.
             let mut restored = consumed;
             restored.proof = effective_proof;
+            restored.open_token_hash = effective_ath;
             let mut restored_opt = Some(restored);
             let handled = self.deployment.with_live_registry(|live_registry, now| {
                 let mut guard = self
@@ -1635,7 +1637,7 @@ fn validate_commit_proof(
     body: &[u8],
     expected_ath: Option<&Sha256Digest>,
     now: UnixMillis,
-) -> Result<(), &'static str> {
+) -> Result<Sha256Digest, &'static str> {
     let Some(key) = peer.public_key() else {
         return Err("invalid_proof");
     };
@@ -1655,7 +1657,7 @@ fn validate_commit_proof_fields(
     body: &[u8],
     expected_ath: Option<&Sha256Digest>,
     now: UnixMillis,
-) -> Result<(), &'static str> {
+) -> Result<Sha256Digest, &'static str> {
     let expected_jwk = ProofPublicJwk::from_key(peer.key)?;
     let parts = split_compact(compact, MAX_PROOF_BYTES).map_err(|_| "invalid_proof")?;
     // Pin verification directly to the authenticated mTLS peer certificate's
@@ -1676,12 +1678,14 @@ fn validate_commit_proof_fields(
         parse_json_object(verified.payload()).map_err(|()| "invalid_proof")?;
     let expected_body_hash = b64url_encode(sha256(body).as_bytes());
     let ath_bytes = b64url_decode_strict(&claims.ath).map_err(|_| "invalid_proof")?;
+    let ath_array: [u8; 32] = ath_bytes.try_into().map_err(|_| "invalid_proof")?;
+    let parsed_ath = Sha256Digest::from_bytes(ath_array);
     let ath_matches = match expected_ath {
         Some(expected_token_hash) => {
             let expected_ath_b64 = b64url_encode(expected_token_hash.as_bytes());
             constant_time_eq(claims.ath.as_bytes(), expected_ath_b64.as_bytes())
         }
-        None => ath_bytes.len() == 32,
+        None => true,
     };
     if claims.htu != target.as_str()
         || claims.htm != "POST"
@@ -1702,7 +1706,7 @@ fn validate_commit_proof_fields(
     if issued < peer.cert_not_before || now >= expires_at {
         return Err("expired_proof");
     }
-    Ok(())
+    Ok(parsed_ath)
 }
 
 fn parse_prefixed_sha256(text: &str) -> Result<Sha256Digest, ()> {
@@ -1852,11 +1856,11 @@ mod tests {
         let valid = make_proof(&key, &leaf, target.as_str(), "POST", body, iat_secs);
         assert_eq!(
             validate_commit_proof_fields(&valid, &peer, &target, body, Some(&token_hash), now),
-            Ok(())
+            Ok(token_hash)
         );
         assert_eq!(
             validate_commit_proof_fields(&valid, &peer, &target, body, None, now),
-            Ok(())
+            Ok(token_hash)
         );
 
         // Self-signed proof using an ephemeral key with the peer's thumbprint MUST fail.

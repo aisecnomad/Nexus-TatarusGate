@@ -118,7 +118,7 @@ pub use counter::{
     PostgresAuthenticatorCounterConfig,
 };
 pub use desk::{BoxFuture, DeskError, TicketDesk};
-pub use desk_api::{ApprovalHandoff, DeskApi, HandoffRefused};
+pub use desk_api::{ApprovalHandoff, DeskApi, HandoffRefused, HandoffTicketState};
 pub use enrol::{
     ApproverEnrolment, AttestationError, AttestationOutcome, AttestationSubmission,
     ENROLMENT_GRANT_PAYLOAD_TYPE, EnrolError, EnrolmentDesk, EnrolmentGrant, EnrolmentLimits,

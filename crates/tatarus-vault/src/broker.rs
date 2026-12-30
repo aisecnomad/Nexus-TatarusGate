@@ -954,14 +954,18 @@ impl VaultBroker {
             Ok(cred) => {
                 self.promote_in_flight_proof(single_use, finalize_now);
                 // Only model routes record a single 60-second outage lease (`DEP-122`).
+                // Anchor `issued_at` and the 60-second ceiling at fetch start (`now`)
+                // so slow fetches never extend the lease and concurrent requests never
+                // see an `issued_at` in the future, while expiry checks below use
+                // post-fetch `effective_now`.
                 if allow_model_lease && route_kind == RouteKind::ModelProvider {
-                    let max_lease_end = effective_now.plus(MODEL_ROUTE_OUTAGE_LEASE);
+                    let max_lease_end = now.plus(MODEL_ROUTE_OUTAGE_LEASE);
                     let lease_expires_at = UnixMillis(cred.expires_at().0.min(max_lease_end.0));
                     let lease_cred = cred.clone_for_model_lease(cred.expires_at());
                     self.store_model_lease(
                         lease_key,
                         ModelLeaseEntry {
-                            issued_at: effective_now,
+                            issued_at: now,
                             credential: lease_cred,
                             lease_expires_at,
                         },
@@ -976,9 +980,11 @@ impl VaultBroker {
                 // 5. Outage handling:
                 //    - Tool routes ALWAYS fail closed 503 (`DEP-121`).
                 //    - Model routes continue on ONE existing 60-second lease
-                //      ONLY while `effective_now <= lease_expires_at` (`DEP-122`).
+                //      ONLY while `effective_now <= lease_expires_at` (`DEP-122`)
+                //      and the call proof has not expired.
                 if allow_model_lease
                     && route_kind == RouteKind::ModelProvider
+                    && effective_now < proof_expires_at
                     && matches!(err, VaultError::Unavailable | VaultError::Timeout)
                     && let Some(entry) = self.model_leases.get(&lease_key)
                 {
@@ -1327,6 +1333,66 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn post_fetch_lease_expiry_prevents_stale_model_lease_fallback() {
+        let t0 = UnixMillis(1_800_000_000_000);
+        let backend = test_backend();
+        let sref = test_ref();
+        let mut broker = VaultBroker::default();
+
+        // 1. Seed a 60-second model-route outage lease at t0.
+        let seed_proof = test_handle("hdl-seed-lease", t0.plus(Duration::from_secs(60)));
+        let mut seed_req = make_req(&backend, &sref, &seed_proof);
+        seed_req.route_kind = RouteKind::ModelProvider;
+        let pending = broker
+            .begin_release_internal(&seed_req, t0, true)
+            .expect("seed begin");
+        let seeded =
+            broker.finish_release(pending, ok_reply(t0.plus(Duration::from_secs(120))), t0);
+        assert!(matches!(
+            seeded,
+            ReleaseOutcome::Released {
+                served_from_model_lease: false,
+                ..
+            }
+        ));
+
+        // 2. If the proof itself expires during a slow vault fetch while the
+        //    model lease is still live, finish_release must fail closed rather
+        //    than serving the lease for an expired authorization proof.
+        let short_proof = test_handle("hdl-short-proof", t0.plus(Duration::from_secs(10)));
+        let mut short_req = make_req(&backend, &sref, &short_proof);
+        short_req.route_kind = RouteKind::ModelProvider;
+        let pending = broker
+            .begin_release_internal(&short_req, t0.plus(Duration::from_millis(9_900)), true)
+            .expect("short proof begin");
+        let outcome = broker.finish_release(
+            pending,
+            Err(VaultError::Timeout),
+            t0.plus(Duration::from_millis(10_100)),
+        );
+        assert!(matches!(outcome, ReleaseOutcome::Outage(_)));
+
+        // 3. Begin a third release 100ms before lease expiry (t0 + 59.9s) with
+        //    a still-valid proof, then finish after lease expiry (t0 + 60.2s)
+        //    with Timeout. The broker must evaluate lease expiry against
+        //    post-fetch finished_at and fail closed instead of serving the
+        //    expired model lease.
+        let before_expiry = t0.plus(Duration::from_millis(59_900));
+        let after_expiry = t0.plus(Duration::from_millis(60_200));
+        let slow_proof = test_handle(
+            "hdl-slow-lease",
+            before_expiry.plus(Duration::from_secs(30)),
+        );
+        let mut slow_req = make_req(&backend, &sref, &slow_proof);
+        slow_req.route_kind = RouteKind::ModelProvider;
+        let pending = broker
+            .begin_release_internal(&slow_req, before_expiry, true)
+            .expect("slow begin");
+        let outcome = broker.finish_release(pending, Err(VaultError::Timeout), after_expiry);
+        assert!(matches!(outcome, ReleaseOutcome::Outage(_)));
     }
 
     #[test]

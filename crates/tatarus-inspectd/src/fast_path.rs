@@ -726,14 +726,128 @@ const fn more_restrictive(
 
 /// Detects secret patterns whose mixed/uppercase prefixes (`AKIA`, `ASIA`,
 /// `-----BEGIN ... PRIVATE KEY-----`, `eyJ`) were lowercased by client
-/// normalization before reaching `inspectd`, ensuring they still stay local and
-/// never reach `upstream_classifier`.
+/// normalization or prefixed with JSON/URL escape delimiters (`\n`, `%3d`, etc.)
+/// before reaching `inspectd`, ensuring they stay local and never reach
+/// `upstream_classifier`.
 fn contains_normalized_secret(text: &str) -> bool {
-    if let Some(pos) = text.find("-----begin ")
-        && let Some(rest) = text.get(pos..)
-        && rest.contains("private key-----")
-    {
+    let lowered = text.to_ascii_lowercase();
+    if contains_normalized_secret_raw(&lowered) {
         return true;
+    }
+    if let Some(unescaped) = unescape_json_and_url_delimiters(&lowered) {
+        return contains_normalized_secret_raw(&unescaped);
+    }
+    false
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
+        b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
+        b'A'..=b'F' => Some(byte.saturating_sub(b'A').saturating_add(10)),
+        _ => None,
+    }
+}
+
+fn unescape_json_and_url_delimiters(text: &str) -> Option<String> {
+    if !text.as_bytes().iter().any(|&b| b == b'\\' || b == b'%') {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes.get(i).copied().unwrap_or(0);
+        if b == b'\\' {
+            let buf = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(text.len());
+                s.push_str(text.get(..i).unwrap_or(""));
+                s
+            });
+            if let Some(&next) = bytes.get(i.saturating_add(1)) {
+                if matches!(
+                    next,
+                    b'n' | b'r' | b't' | b'b' | b'f' | b'"' | b'\'' | b'\\' | b'/'
+                ) {
+                    buf.push(' ');
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                if next == b'u'
+                    && let (Some(&h0), Some(&h1), Some(&h2), Some(&h3)) = (
+                        bytes.get(i.saturating_add(2)),
+                        bytes.get(i.saturating_add(3)),
+                        bytes.get(i.saturating_add(4)),
+                        bytes.get(i.saturating_add(5)),
+                    )
+                    && h0 == b'0'
+                    && h1 == b'0'
+                    && let (Some(hi), Some(lo)) = (hex_nibble(h2), hex_nibble(h3))
+                {
+                    let ch = char::from((hi << 4) | lo);
+                    buf.push(if ch.is_ascii_alphanumeric() {
+                        ch.to_ascii_lowercase()
+                    } else {
+                        ' '
+                    });
+                    i = i.saturating_add(6);
+                    continue;
+                }
+            }
+            buf.push(' ');
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b'%'
+            && let (Some(&h0), Some(&h1)) = (
+                bytes.get(i.saturating_add(1)),
+                bytes.get(i.saturating_add(2)),
+            )
+            && let (Some(hi), Some(lo)) = (hex_nibble(h0), hex_nibble(h1))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded < 0x80 {
+                let buf = out.get_or_insert_with(|| {
+                    let mut s = String::with_capacity(text.len());
+                    s.push_str(text.get(..i).unwrap_or(""));
+                    s
+                });
+                let ch = char::from(decoded);
+                buf.push(if ch.is_ascii_alphanumeric() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    ' '
+                });
+                i = i.saturating_add(3);
+                continue;
+            }
+        }
+        if let Some(buf) = out.as_mut() {
+            let ch = text.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
+            buf.push(ch);
+            i = i.saturating_add(ch.len_utf8());
+        } else {
+            let step = text
+                .get(i..)
+                .and_then(|s| s.chars().next())
+                .map_or(1, char::len_utf8);
+            i = i.saturating_add(step);
+        }
+    }
+    out
+}
+
+fn contains_normalized_secret_raw(text: &str) -> bool {
+    for (pos, _) in text.match_indices("-----begin ") {
+        if let Some(rest) = text.get(pos..) {
+            let limit = rest.floor_char_boundary(64.min(rest.len()));
+            if rest
+                .get(..limit)
+                .is_some_and(|head| head.contains("private key-----"))
+            {
+                return true;
+            }
+        }
     }
 
     for prefix in ["akia", "asia"] {
@@ -1059,6 +1173,17 @@ mod tests {
         assert!(contains_normalized_secret(
             "token=eyjhbgcioijiuzi1niis.eyjzdwiioiixmjq1nje2in0.abcdefghijklmnopqrstuvwxyz1234"
         ));
+        assert!(contains_normalized_secret(
+            r#"{"log":"err\nakiaiosfodnn7example"}"#
+        ));
+        assert!(contains_normalized_secret("key%3dakiaiosfodnn7example"));
+        assert!(contains_normalized_secret(
+            "tok%3deyjhbGciOiJIUzI1NiIs.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXNpZ25hdHVyZQ"
+        ));
+        assert!(contains_normalized_secret(
+            "-----Begin RSA Private Key----- body -----End RSA Private Key-----"
+        ));
+        assert!(contains_normalized_secret("AkIaIOSFODNN7EXAMPLE"));
         assert!(!contains_normalized_secret(
             "asiatic trade policy and routine quarterly review notes"
         ));

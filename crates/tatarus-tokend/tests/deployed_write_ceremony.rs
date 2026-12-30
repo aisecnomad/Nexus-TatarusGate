@@ -1771,15 +1771,21 @@ impl ApprovalHandoff for EndpointHandoff {
             .map_err(|_| HandoffRefused)
     }
 
-    fn handed_off_state(&self, ticket: &TicketId, _now: UnixMillis) -> Option<StateWire> {
+    fn handed_off_state(
+        &self,
+        ticket: &TicketId,
+        _now: UnixMillis,
+    ) -> tatarus_approval_verifier::HandoffTicketState {
         use tatarus_approval::TicketState;
-        match self.endpoint.approval_ticket_state(ticket)? {
-            TicketState::Pending => Some(StateWire::Pending),
-            TicketState::Approved => Some(StateWire::Approved),
-            TicketState::Denied { .. } => Some(StateWire::Denied),
-            TicketState::Expired => Some(StateWire::Expired),
-            TicketState::Void(_) => Some(StateWire::Void),
-            TicketState::Redeemed { .. } => Some(StateWire::Redeemed),
+        use tatarus_approval_verifier::HandoffTicketState;
+        match self.endpoint.approval_ticket_state(ticket) {
+            Some(TicketState::Pending) => HandoffTicketState::Known(StateWire::Pending),
+            Some(TicketState::Approved) => HandoffTicketState::Known(StateWire::Approved),
+            Some(TicketState::Denied { .. }) => HandoffTicketState::Known(StateWire::Denied),
+            Some(TicketState::Expired) => HandoffTicketState::Known(StateWire::Expired),
+            Some(TicketState::Void(_)) => HandoffTicketState::Known(StateWire::Void),
+            Some(TicketState::Redeemed { .. }) => HandoffTicketState::Known(StateWire::Redeemed),
+            None => HandoffTicketState::EvictedOrUnavailable,
         }
     }
 }
