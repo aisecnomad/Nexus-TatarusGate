@@ -31,6 +31,15 @@ class Packaging(unittest.TestCase):
         with self.assertRaises(ValueError):
             packaging.container_template("gcr.io/distroless/cc-debian13:nonroot")
 
+    def test_packaged_dockerfile_substitutes_base_metadata_label(self):
+        base = packaging.runtime_policy()["image"]
+        self.build()
+        for name in packaging.candidate.BINARIES:
+            dockerfile = (self.output / "docker-contexts" / name / "Dockerfile").read_text()
+            self.assertNotIn("@BASE@", dockerfile)
+            self.assertIn(f'org.opencontainers.image.base.name="{base}"', dockerfile)
+        packaging.verify(self.output)
+
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.source = self.root / "candidate"
