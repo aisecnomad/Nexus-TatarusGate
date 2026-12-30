@@ -20,9 +20,9 @@
 //!   by `tatarusctl reconcile-wal` for RC-9) and `verify` subcommands.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -746,12 +746,13 @@ impl StoreState {
         }
 
         if self.journal_file.is_none() {
-            let file = OpenOptions::new()
-                .create_new(true)
-                .append(true)
-                .mode(0o600)
-                .open(&self.journal_path)
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let fd = open(
+                &self.journal_path,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::APPEND | OFlags::NOFOLLOW,
+                Mode::from_bits_truncate(0o600),
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let file = File::from(fd);
             let meta = file
                 .metadata()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -767,8 +768,14 @@ impl StoreState {
         // Sync the directory entry before writing bytes so a directory fsync
         // failure can never leave seq 1 on disk while self.bytes remains 0.
         if !self.dir_synced {
-            File::open(&self.dir_path)
-                .and_then(|dir| dir.sync_all())
+            let dir_fd = open(
+                &self.dir_path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            File::from(dir_fd)
+                .sync_all()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             self.dir_synced = true;
         }
@@ -1172,6 +1179,110 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     Ok(())
 }
 
+struct BoundedExportWriter<W> {
+    inner: W,
+    written: usize,
+    limit: usize,
+}
+
+impl<W: Write> Write for BoundedExportWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let Some(next) = self.written.checked_add(buf.len()) else {
+            return Err(std::io::Error::other("export byte count overflow"));
+        };
+        if next > self.limit {
+            return Err(std::io::Error::other(
+                "exported receipt stream exceeds byte limit",
+            ));
+        }
+        let wrote = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(wrote);
+        Ok(wrote)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn export_records_to_path(
+    records: &[ChainedLedgerRecord],
+    output: &Path,
+    max_export_bytes: usize,
+    max_export_events: usize,
+) -> Result<usize> {
+    let parent_dir = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|parent| {
+            open(
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map(File::from)
+            .with_context(|| format!("open export parent {}", parent.display()))
+        })
+        .transpose()?;
+
+    let out_fd = open(
+        output,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW,
+        Mode::from_bits_truncate(0o600),
+    )
+    .with_context(|| format!("create {}", output.display()))?;
+    let file = File::from(out_fd);
+
+    let write_result = (|| -> Result<usize> {
+        let mut count: usize = 0;
+        {
+            let mut writer = BoundedExportWriter {
+                inner: std::io::BufWriter::new(&file),
+                written: 0,
+                limit: max_export_bytes,
+            };
+            writer.write_all(b"[")?;
+            for record in records {
+                let event = match &record.event {
+                    LedgerEvent::Register(chain) => ExportReceiptEvent::Register(chain),
+                    LedgerEvent::Receipt(receipt) => ExportReceiptEvent::Receipt(receipt),
+                    LedgerEvent::Checkpoint(_)
+                    | LedgerEvent::CloseFlushed { .. }
+                    | LedgerEvent::ResumeFlushed { .. } => continue,
+                };
+                count = count.saturating_add(1);
+                ensure!(
+                    count <= max_export_events,
+                    "exported receipt stream exceeds reconcile-wal event limit ({max_export_events})"
+                );
+                if count > 1 {
+                    writer.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut writer, &event)?;
+            }
+            writer.write_all(b"]\n")?;
+            writer.flush()?;
+        }
+        file.sync_all()?;
+        if let Some(dir) = parent_dir {
+            dir.sync_all()?;
+        }
+        Ok(count)
+    })();
+
+    if let Err(err) = write_result {
+        drop(file);
+        drop(fs::remove_file(output));
+        return Err(err)
+            .with_context(|| format!("export receipt stream within {max_export_bytes} bytes"));
+    }
+
+    write_result
+}
+
 fn run_export(args: ExportArgs) -> Result<()> {
     let own_uid = PeerCredPolicy::current_process()?.uid;
     let roots = load_pinned_trust_roots(&args.trust_roots, &args.trust_roots_sha256)?;
@@ -1184,40 +1295,11 @@ fn run_export(args: ExportArgs) -> Result<()> {
         &roots,
         now,
     )?;
-    let mut events = Vec::new();
-    for record in &loaded.records {
-        match &record.event {
-            LedgerEvent::Register(chain) => events.push(ExportReceiptEvent::Register(chain)),
-            LedgerEvent::Receipt(receipt) => events.push(ExportReceiptEvent::Receipt(receipt)),
-            LedgerEvent::Checkpoint(_)
-            | LedgerEvent::CloseFlushed { .. }
-            | LedgerEvent::ResumeFlushed { .. } => {}
-        }
-    }
-    ensure!(
-        events.len() <= MAX_EXPORT_EVENTS,
-        "exported receipt stream exceeds reconcile-wal event limit ({MAX_EXPORT_EVENTS})"
-    );
-    let payload = serde_json::to_vec(&events)?;
-    ensure!(
-        payload.len().saturating_add(1) <= MAX_EXPORT_BYTES,
-        "exported receipt stream exceeds reconcile-wal byte limit ({MAX_EXPORT_BYTES})"
-    );
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&args.output)
-        .with_context(|| format!("create {}", args.output.display()))?;
-    file.write_all(&payload)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    if let Some(parent) = args.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        File::open(parent)?.sync_all()?;
-    }
+    let LoadedJournal { records, .. } = loaded;
+    let exported =
+        export_records_to_path(&records, &args.output, MAX_EXPORT_BYTES, MAX_EXPORT_EVENTS)?;
     eprintln!(
-        "tatarusctl: exported {} verified receipt stream events to {}",
-        events.len(),
+        "tatarusctl: exported {exported} verified receipt stream events to {}",
         args.output.display()
     );
     Ok(())
@@ -2000,5 +2082,35 @@ mod tests {
         assert_eq!(raw_export.lines().count(), 1); // compact single-line JSON array
         let arr: serde_json::Value = serde_json::from_str(&raw_export).unwrap();
         assert_eq!(arr.as_array().unwrap().len(), 3); // 1 register + 2 receipts
+
+        // Byte-limit failure removes the partially written file instead of leaving corrupt output.
+        let tiny_bytes_out = dir.path().join("tiny-bytes.json");
+        assert!(
+            export_records_to_path(&loaded.records, &tiny_bytes_out, 32, MAX_EXPORT_EVENTS)
+                .is_err()
+        );
+        assert!(!tiny_bytes_out.exists());
+
+        // Event-limit failure cleans up partial output cleanly too.
+        let tiny_events_out = dir.path().join("tiny-events.json");
+        assert!(
+            export_records_to_path(&loaded.records, &tiny_events_out, MAX_EXPORT_BYTES, 1).is_err()
+        );
+        assert!(!tiny_events_out.exists());
+
+        // Symlinked output parent directory is refused before creating any export.
+        let real_parent = dir.path().join("real-out");
+        fs::create_dir(&real_parent).unwrap();
+        let sym_parent = dir.path().join("sym-out");
+        std::os::unix::fs::symlink(&real_parent, &sym_parent).unwrap();
+        assert!(
+            export_records_to_path(
+                &loaded.records,
+                &sym_parent.join("stream.json"),
+                MAX_EXPORT_BYTES,
+                MAX_EXPORT_EVENTS,
+            )
+            .is_err()
+        );
     }
 }

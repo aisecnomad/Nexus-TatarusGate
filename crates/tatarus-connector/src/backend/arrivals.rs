@@ -397,7 +397,10 @@ impl DurableLog {
         // Sync the directory entry before writing bytes so a directory fsync
         // failure can never leave seq 1 on disk while self.bytes remains 0.
         if !self.dir_synced {
-            File::open(&self.dir_path)
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc_o_nofollow())
+                .open(&self.dir_path)
                 .and_then(|dir| dir.sync_all())
                 .map_err(|_| BackendError::Unavailable)?;
             self.dir_synced = true;
