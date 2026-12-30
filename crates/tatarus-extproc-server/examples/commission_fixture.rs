@@ -829,8 +829,6 @@ when {
 };
 "#;
 
-const FORBIDDEN_TOOL: &str = "run_script";
-
 struct Installed {
     output: std::path::PathBuf,
     roots: TrustRoots,
@@ -977,20 +975,18 @@ fn restage(case: &str) -> Result<()> {
         _ => anyhow::bail!("restage case must be permissive or evaluation"),
     };
     let backend = registry.backends.first_mut().context("registry backend")?;
-    let catalog_backend = catalog.backends.first_mut().context("catalog backend")?;
-    if case == "permissive"
-        && !backend
+    // The records backend serves get_record. A tool the backend does not serve
+    // is refused as unavailable before the floor is evaluated. Reclassify the
+    // served read so the team permit and the floor decide the same call.
+    if case == "permissive" {
+        let read = backend
             .tools
-            .iter()
-            .any(|tool| tool.name.as_str() == FORBIDDEN_TOOL)
-    {
-        let mut forbidden = tool(FORBIDDEN_TOOL, "records:read", Effect::ReadOnly)
+            .iter_mut()
+            .find(|tool| tool.name.as_str() == READ_TOOL)
+            .context("read tool")?;
+        *read = read
+            .clone()
             .with_action_classes(vec![ActionClass::CodeExecution]);
-        forbidden.record_argument = Some("record_id".to_owned());
-        backend.tools.push(forbidden);
-        catalog_backend
-            .high_impact_tools
-            .insert(ToolName::parse(FORBIDDEN_TOOL)?);
     }
     registry.version = registry
         .version
@@ -1063,8 +1059,8 @@ fn corpus(agent: &SpiffeId) -> Vec<DecisionInput> {
                 sub: Subject::parse("usr_0123456789abcdef").unwrap(),
                 scope: BTreeSet::from([scope(SELF_SCOPE)]),
                 tree: TaintView::Unknown,
-                input: json!({ "id": "sample-1" }),
-                arg_zones: json!({ "id": 1 }),
+                input: json!({ "record_id": "sample-1" }),
+                arg_zones: json!({ "record_id": 1 }),
                 task_grant: GrantContext::default(),
                 record_in_task_scope: false,
                 mode,

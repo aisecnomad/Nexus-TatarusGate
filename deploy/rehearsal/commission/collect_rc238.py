@@ -39,7 +39,12 @@ def run(command, **kwargs):
 def checked(command, **kwargs):
     result = run(command, **kwargs)
     if result.returncode:
-        raise RuntimeError(f"command failed: {command[0]}")
+        detail = b""
+        if isinstance(result.stderr, bytes):
+            detail = result.stderr[:500]
+        elif isinstance(result.stdout, bytes):
+            detail = result.stdout[:500]
+        raise RuntimeError(f"command failed: {command[0]}: {detail.decode(errors='replace')}")
     return result
 
 
@@ -64,12 +69,19 @@ def fixture_command(fixture, service, client, mode):
     )
 
 
+def client_source():
+    smoke = (HERE / "read_smoke.py").read_text(encoding="utf-8").split('if __name__ == "__main__":', 1)[0]
+    client = (HERE / "rc238_client.py").read_text(encoding="utf-8")
+    client = client.replace("import read_smoke\n", "")
+    client = client.replace("read_smoke.", "")
+    client = client.replace("AGENT = read_smoke  # peer checks reuse the smoke client's TLS helper.\n", "")
+    return (smoke + "\n" + client).encode()
+
+
 def client_script(kube, fixture, uid, *options):
-    for name in ("read_smoke.py", "rc238_client.py"):
-        checked([*kube, "cp", str(HERE / name), f"{commission.CHECKER}:/tmp/{name}"])
     command = [
-        *kube, "exec", commission.CHECKER, "--",
-        "python3", "-I", "-B", "/tmp/rc238_client.py",
+        *kube, "exec", "-i", commission.CHECKER, "--",
+        "python3", "-I", "-B", "-",
         "--secrets", "/identities",
         "--token-host", commission.RELEASE + "-tokend",
         "--gateway-host", commission.RELEASE + "-gateway",
@@ -77,7 +89,7 @@ def client_script(kube, fixture, uid, *options):
         "--record", "sample-1",
         *options,
     ]
-    result = checked(command, stdout=subprocess.PIPE, timeout=60)
+    result = checked(command, input=client_source(), stdout=subprocess.PIPE, timeout=60)
     return json.loads(result.stdout)
 
 
@@ -110,17 +122,26 @@ def install_restage(kube, fixture, case):
     replace_config(kube, commission.RELEASE + "-connector-config", fixture / "inputs/configs/connector")
     for role in ("processor", "tokend", "connector"):
         restart(kube, commission.stateful_pod_name(role))
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
-        health = run(
-            [*kube, "exec", commission.CHECKER, "--", "python3", "-I", "-B", "/tmp/read_smoke.py",
-             "--secrets", "/identities", "--token-host", commission.RELEASE + "-tokend", "--health"],
-            stdout=subprocess.PIPE, timeout=30,
-        )
-        if health.returncode == 0:
+        if health_current(kube):
             return
         time.sleep(2)
     raise RuntimeError("Token Service did not recover after the policy restage")
+
+
+def health_current(kube):
+    script = (HERE / "read_smoke.py").read_text(encoding="utf-8").split('if __name__ == "__main__":', 1)[0]
+    script += """
+status, response = request(%r, 8443, Path('/identities/edge'), TOKEN_SERVICE, '/v1/token/health')
+ok = status == 200 and isinstance(response, dict) and response.get('revocation_current') is True
+print('yes' if ok else 'no')
+""" % (commission.RELEASE + "-tokend")
+    result = run(
+        [*kube, "exec", "-i", commission.CHECKER, "--", "python3", "-I", "-B", "-"],
+        input=script.encode(), stdout=subprocess.PIPE, timeout=30,
+    )
+    return result.returncode == 0 and result.stdout.strip() == b"yes"
 
 
 def policy_digest(tatarusctl, fixture):
@@ -140,34 +161,62 @@ def policy_digest(tatarusctl, fixture):
     return floor
 
 
-def export_mints(kube, fixture, images):
-    """Ask the enrolled audit reader for a fresh listing. The listing stays local."""
-    checked([*kube, "delete", "pod", commission.AUDITOR, "--ignore-not-found", "--wait=true"],
-            stdout=subprocess.DEVNULL, timeout=90)
-    commission.create_auditor(kube, images["services"], images["client"])
-    commission.await_auditor(kube)
-    pods = commission.snapshot(kube)
-    uids = json.loads((fixture / "pod-uids.json").read_text(encoding="utf-8"))
-    uids[commission.AUDITOR] = pods[commission.AUDITOR]["metadata"]["uid"]
-    (fixture / "pod-uids.json").write_text(json.dumps(uids), encoding="utf-8")
-    fixture_command(fixture, images["services"], images["client"], "issue")
-    certificates = fixture / "identities" / "auditor"
-    checked([*kube, "delete", "secret", commission.RELEASE + "-auditor-identity"],
-            stdout=subprocess.DEVNULL)
-    commission.create_files(
-        kube, "secret", "auditor-identity",
-        {name: certificates / name for name in ("ca.crt", "tls.crt", "tls.key")},
-    )
-    # The running auditor still holds the previous identity. Restart it onto the new secret.
-    checked([*kube, "delete", "pod", commission.AUDITOR, "--wait=true"],
-            stdout=subprocess.DEVNULL, timeout=90)
-    spec = commission.auditor(images["services"], images["client"])
-    commission.checked(
-        *kube, "create", "-f", "-", input=json.dumps(spec).encode(), stdout=subprocess.DEVNULL
-    )
-    commission.release_auditor(kube)
-    raw = commission.read_export(kube)
-    listing = json.loads(raw)
+def export_mints(kube, fixture, tatarusctl):
+    """Read the receipt log again as the enrolled audit reader. The listing stays local."""
+    work = fixture / "export-again"
+    work.mkdir(mode=0o700)
+    identity = work / "identity"
+    identity.mkdir(mode=0o700)
+    source = fixture / "identities" / "auditor"
+    for name in ("ca.crt", "tls.crt", "tls.key"):
+        shutil.copyfile(source / name, identity / name)
+        os.chmod(identity / name, 0o600)
+    config_dir = fixture / "inputs/configs/auditor"
+    forwards = []
+    replicas = []
+    try:
+        for index, role in enumerate(commission.WALS):
+            port = 18443 + index
+            forwards.append(subprocess.Popen(
+                [*kube, "port-forward", f"service/{commission.RELEASE}-{role}", f"{port}:8443"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ))
+            replicas.append({
+                "host": "127.0.0.1",
+                "port": port,
+                "identity": commission.WAL_IDENTITIES[index],
+            })
+        time.sleep(2)
+        state = work / "state"
+        state.mkdir(mode=0o700)
+        output = work / "out"
+        config = {
+            "identity": {
+                "certificate_chain": str(identity / "tls.crt"),
+                "private_key": str(identity / "tls.key"),
+                "trust_bundle": str(identity / "ca.crt"),
+                "spiffe_id": "spiffe://drill.example/ns/audit/sa/wal-reader",
+            },
+            "trust_roots": str(config_dir / "trust-roots.json"),
+            "trust_roots_sha256": (fixture / "trust-root-sha256.txt").read_text(encoding="utf-8").strip(),
+            "access": str(config_dir / "access.json"),
+            "deployment": "local-drill",
+            "replicas": replicas,
+            "state_dir": str(state),
+            "max_copies": 1000,
+            "deadline_ms": 20000,
+        }
+        config_path = work / "export.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        os.chmod(config_path, 0o600)
+        checked(
+            [str(tatarusctl), "export-wal", "--config", str(config_path), "--output", str(output)],
+            timeout=60, stdout=subprocess.DEVNULL,
+        )
+        listing = json.loads((output / "records.json").read_text(encoding="utf-8"))
+    finally:
+        for process in forwards:
+            process.terminate()
     mints = []
     for entry in listing.get("verified") or []:
         if entry.get("kind") != "mint_record":
@@ -194,15 +243,26 @@ def capture(claim, candidate, observations):
     }
 
 
-def stage(proofs, claim, document):
+def stage(proofs, claim, document, *, rehearsal):
     raw = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
     path = proofs / f"{claim}.capture"
     path.write_bytes(raw)
     digest = hashlib.sha256(raw).hexdigest()
+    run = os.environ.get("GITHUB_RUN_ID", "local-rehearsal")
     write_json(proofs / claim, {
         "schema": "tatarus.release-evidence.v1",
         "claim": claim,
-        "result": RESULT,
+        "result": {
+            "candidate": document["candidate"],
+            "level": "deployed",
+            "conditions": (
+                "kindnet development rehearsal; not evidence and not recorded in acceptance.json"
+                if rehearsal
+                else "three-node kind cluster with Calico under the test-environment profile"
+            ),
+            "outcome": "pass",
+            "evidence": f"https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/{run}",
+        },
         "capture_sha256": digest,
     })
 
@@ -229,16 +289,21 @@ def judge(proofs, candidate, deployment, inventory, claim=None):
 
 
 def collect(kube, fixture, images, proofs, candidate, deployment, inventory, tatarusctl, *, rehearsal):
+    observed = observe(kube, fixture, images, candidate["commit"], tatarusctl)
+    return finish(observed, proofs, candidate, deployment, inventory, rehearsal=rehearsal)
+
+
+def observe(kube, fixture, images, commit, tatarusctl):
     uids = json.loads((fixture / "pod-uids.json").read_text(encoding="utf-8"))
     uid = uids[commission.CHECKER]
-    checked([*kube, "cp", str(HERE / "read_smoke.py"), f"{commission.CHECKER}:/tmp/read_smoke.py"])
-
     floor = policy_digest(tatarusctl, fixture)
-    expected = qualify_1a.floor_sha256_for_commit(candidate["commit"])
+    expected = qualify_1a.floor_sha256_for_commit(commit)
     if floor != expected:
         raise RuntimeError("installed floor differs from the candidate commit")
 
     permitted = client_script(kube, fixture, uid, "--observe", "call", "--tool", "get_record")
+    if permitted.get("accepted") is not True:
+        raise RuntimeError("permitted read was refused: " + json.dumps(permitted, sort_keys=True))
     fixture_command(fixture, images["services"], images["client"], "publish-floor")
     publication = json.loads((fixture / "floor-publication.json").read_text(encoding="utf-8"))
 
@@ -247,7 +312,7 @@ def collect(kube, fixture, images, proofs, candidate, deployment, inventory, tat
     if policy_digest(tatarusctl, fixture) != floor:
         raise RuntimeError("restage changed the installed floor")
     denied = client_script(
-        kube, fixture, uid, "--observe", "call", "--tool", "run_script", "--argument", "record_id"
+        kube, fixture, uid, "--observe", "call", "--tool", "get_record", "--argument", "record_id"
     )
 
     fixture_command(fixture, images["services"], images["client"], "restage-evaluation")
@@ -257,7 +322,7 @@ def collect(kube, fixture, images, proofs, candidate, deployment, inventory, tat
     errored = client_script(kube, fixture, uid, "--observe", "call", "--tool", "get_record")
 
     chain = client_script(kube, fixture, uid, "--observe", "chain")
-    mints = export_mints(kube, fixture, images)
+    mints = export_mints(kube, fixture, tatarusctl)
     child = chain["child"]
     matched = [
         mint for mint in mints
@@ -269,12 +334,20 @@ def collect(kube, fixture, images, proofs, candidate, deployment, inventory, tat
         raise RuntimeError("exchange claims were not confirmed by one WAL mint record")
 
     parent, granted = chain["parent"], chain["child"]
+    # The checker names audiences with identifiers. The token and the mint
+    # record carry the resource URI; the retained report keeps both.
+    names = {
+        "https://refund-agent.internal/a2a": "refund-agent",
+        "https://records.internal/mcp": "records-connector",
+    }
+    if parent["aud"] not in names or granted["aud"] not in names:
+        raise RuntimeError("exchange audience is not a reviewed registry name")
     hop = {
         "id": granted["jti"],
-        "parent_audience": parent["aud"],
+        "parent_audience": names[parent["aud"]],
         "parent_scopes": parent["scope"],
-        "audiences": [granted["aud"]],
-        "expected_audience": granted["aud"],
+        "audiences": [names[granted["aud"]]],
+        "expected_audience": names[granted["aud"]],
         "caller_key_sha256": chain["caller_key_sha256"],
         "bound_key_sha256": granted["cnf_sha256"],
         "issued_ms": granted["iat"] * 1000,
@@ -295,7 +368,7 @@ def collect(kube, fixture, images, proofs, candidate, deployment, inventory, tat
             "evaluation_error": [{"accepted": errored["accepted"] is True}],
         }),
         "RC-3": claim_collect.rc3(
-            {parent["aud"]: parent["scope"], granted["aud"]: ["records:read"]},
+            {names[parent["aud"]]: parent["scope"], names[granted["aud"]]: ["records:read"]},
             [hop],
             {name: [{"accepted": pair["accepted"] == 1}] for name, pair in chain["checks"].items()},
         ),
@@ -304,20 +377,39 @@ def collect(kube, fixture, images, proofs, candidate, deployment, inventory, tat
             for name in ("unchanged", "weaker_probe", "weaker_corpus", "weaker_structure")
         }),
     }
-    for claim in CLAIMS:
-        stage(proofs, claim, capture(claim, candidate, observations[claim]))
+    return {
+        "floor": floor,
+        "observations": observations,
+        "permitted": permitted,
+        "denied": denied,
+        "errored": errored,
+        "hop": hop,
+        "checks": chain["checks"],
+        "mint_digest": matched[0]["digest"],
+        "token_sha256": granted["token_sha256"],
+        "publication": publication,
+    }
 
+
+def finish(observed, proofs, candidate, deployment, inventory, *, rehearsal):
+    for claim in CLAIMS:
+        stage(proofs, claim, capture(claim, candidate, observed["observations"][claim]), rehearsal=rehearsal)
+    publication = observed["publication"]
     report = {
         "scope": "rehearsal" if rehearsal else "measured",
         "profile": PROFILE,
         "release_authorized": False,
-        "floor_sha256": floor,
-        "rc2": {"permitted": permitted, "floor_denial": denied, "evaluation_error": errored},
+        "floor_sha256": observed["floor"],
+        "rc2": {
+            "permitted": observed["permitted"],
+            "floor_denial": observed["denied"],
+            "evaluation_error": observed["errored"],
+        },
         "rc3": {
-            "hop": hop,
-            "checks": chain["checks"],
-            "mint_digest": matched[0]["digest"],
-            "token_sha256": granted["token_sha256"],
+            "hop": observed["hop"],
+            "checks": observed["checks"],
+            "mint_digest": observed["mint_digest"],
+            "token_sha256": observed["token_sha256"],
         },
         "rc8": {
             "signers": publication["signers"],
@@ -329,6 +421,15 @@ def collect(kube, fixture, images, proofs, candidate, deployment, inventory, tat
     }
     write_json(proofs / "rc238-report.json", report)
     return report
+
+
+def drop_fixture_pods(kube):
+    """The cluster record refuses the rehearsal checker and auditor Pods."""
+    checked(
+        [*kube, "delete", "pod", commission.CHECKER, commission.AUDITOR,
+         "--ignore-not-found", "--wait=true", "--timeout=120s"],
+        timeout=150, stdout=subprocess.DEVNULL,
+    )
 
 
 def find_tatarusctl(distribution):
@@ -410,7 +511,7 @@ def write_deployment(kube, proofs, distribution, candidate_commit):
          "--kubeconfig", kube[2], "--kube-context", kube[4]],
         stdout=values.open("w"),
     )
-    nodes = checked([*kube[:4], "get", "nodes", "-o", "json"], stdout=subprocess.PIPE)
+    nodes = checked([*kube[:5], "get", "nodes", "-o", "json"], stdout=subprocess.PIPE)
     pods = checked([*kube, "get", "pods", "-o", "json"], stdout=subprocess.PIPE)
     (proofs / "cluster.nodes").write_bytes(nodes.stdout)
     (proofs / "cluster.pods").write_bytes(pods.stdout)
@@ -496,19 +597,23 @@ def main():
                     kubeconfig, "kind-" + name, chart, settings, fixture, images, calico_lock,
                     isolation=True,
                 )
+                observed = observe(
+                    kube, fixture, images, revision, find_tatarusctl(distribution)
+                )
+                drop_fixture_pods(kube)
                 candidate, deployment = write_deployment(kube, proofs, distribution, revision)
-                report = collect(
-                    kube, fixture, images, proofs, candidate, deployment,
-                    distribution / "distribution.json", find_tatarusctl(distribution),
-                    rehearsal=False,
+                report = finish(
+                    observed, proofs, candidate, deployment,
+                    distribution / "distribution.json", rehearsal=False,
                 )
                 print(json.dumps({"checker": report["checker"]}, indent=2))
                 return
+        observed = observe(kube, fixture, images, revision, find_tatarusctl(distribution))
+        drop_fixture_pods(kube)
         candidate, deployment = write_deployment(kube, proofs, distribution, revision)
-        report = collect(
-            kube, fixture, images, proofs, candidate, deployment,
-            distribution / "distribution.json", find_tatarusctl(distribution),
-            rehearsal=True,
+        report = finish(
+            observed, proofs, candidate, deployment,
+            distribution / "distribution.json", rehearsal=True,
         )
         print(json.dumps({"scope": "rehearsal", "checker": report["checker"]}, indent=2))
 

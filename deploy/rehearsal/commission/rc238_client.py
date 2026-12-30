@@ -79,7 +79,7 @@ def mint_root(args, edge, agent):
     return token
 
 
-def exchange(args, identity, token, audience, scope, tool=None):
+def token_exchange(args, identity, token, audience, scope, tool=None):
     body = {
         "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
         "subject_token": token,
@@ -116,7 +116,11 @@ def renew(args, identity, token, audience):
 
 def call_tool(args, agent, token, tool, argument):
     target = (args.gateway_host, args.gateway_port, agent, read_smoke.GATEWAY, "/mcp")
-    headers = {"authorization": "Bearer " + token}
+    headers = {
+        "authorization": "Bearer " + token,
+        "accept": "application/json, text/event-stream",
+        "host": "records.internal",
+    }
     session = read_smoke.open_session(args, agent, headers)
     request = {
         "jsonrpc": "2.0",
@@ -124,7 +128,7 @@ def call_tool(args, agent, token, tool, argument):
         "method": "tools/call",
         "params": {"name": tool, "arguments": {argument: args.record}},
     }
-    status, raw, _ = read_smoke.exchange(*target, request, session)
+    status, raw, _ = exchange(*target, request, session)
     try:
         response = json.loads(raw, object_pairs_hook=read_smoke.unique_members)
     except ValueError:
@@ -140,7 +144,7 @@ def call_tool(args, agent, token, tool, argument):
 def observe_chain(args, edge, agent):
     root = mint_root(args, edge, agent)
     parent = claims_of(root)
-    status, child = exchange(
+    status, child = token_exchange(
         args, agent, root, "records-connector", ["records:read"], "get_record"
     )
     if status != 200 or child is None:
@@ -148,9 +152,9 @@ def observe_chain(args, edge, agent):
     granted = claims_of(child)
     refusals = {}
     attempts = {
-        "extra_audience": exchange(args, agent, root, "missing-backend", ["records:read"], "get_record"),
-        "wider_scope": exchange(args, agent, root, "records-connector", ["records:write"], "get_record"),
-        "wrong_key": exchange(args, edge, root, "records-connector", ["records:read"], "get_record"),
+        "extra_audience": token_exchange(args, agent, root, "missing-backend", ["records:read"], "get_record"),
+        "wider_scope": token_exchange(args, agent, root, "records-connector", ["records:write"], "get_record"),
+        "wrong_key": token_exchange(args, edge, root, "records-connector", ["records:read"], "get_record"),
     }
     renew_status, renewed = renew(args, agent, child, "records-connector")
     later = False
