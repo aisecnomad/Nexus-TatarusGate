@@ -61,7 +61,7 @@ tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EP
     deploy/rehearsal/commission/qualify_claims.py deploy/rehearsal/commission/claim_revocation.py \
     deploy/rehearsal/commission/claim_captures.py deploy/rehearsal/commission/claim_journal.py \
     deploy/rehearsal/commission/claim_collect.py deploy/rehearsal/commission/claim_write.py \
-    deploy/rehearsal/commission/calico.lock.json \
+    deploy/rehearsal/commission/claim_floor.py deploy/rehearsal/commission/calico.lock.json \
     | gzip -n > "$stage/out/engineering-fixture-source.tar.gz"
 chart=deploy/helm/tatarusgate
 HELM="$helm" bash deploy/helm/tatarusgate/ci/render-check.sh

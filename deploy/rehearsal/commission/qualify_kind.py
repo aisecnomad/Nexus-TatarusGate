@@ -365,7 +365,7 @@ def run(distribution, output, minutes=0, *, extra_checks=None, drill_timing=Fals
                 "--namespace", commission.NAMESPACE, "-f", values_path,
                 "--wait=hookOnly", "--timeout=2m",
             )
-            result = commission.commission(ns, fixture, images, calico_lock)
+            result = commission.commission(ns, fixture, images, calico_lock, revision, roots)
             receipt = read_receipt(result, revision, manifest_sha, commission.digest(chart))
             write_json(output / "commissioned-read.json", receipt)
             if not receipt["success"]:

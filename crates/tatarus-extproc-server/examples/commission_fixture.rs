@@ -11,7 +11,7 @@ mod common;
 use anyhow::{Context, Result, ensure};
 use common::deployment::{
     AGENT_NAME, AGENT_RESOURCE, CONNECTOR_NAME, CONNECTOR_RESOURCE, FLOOR_POLICY, READ_TOOL, ROUTE,
-    SELF_SCOPE, TEAM_POLICY, scope, tool,
+    SELF_SCOPE, floor_probe, rc2_team_policy, scope, tool,
 };
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -103,6 +103,7 @@ fn issuer() -> ResourceUri {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FixtureMode {
     Read,
+    FloorDenial,
     OfflineWrite,
 }
 
@@ -153,11 +154,17 @@ fn signed_catalog(
             agentic: Some(false),
             supported_scopes: scopes,
             cumulative_limits: std::collections::BTreeMap::new(),
-            read_only_tools: BTreeMap::from([(
-                tatarus_core::ToolName::parse(READ_TOOL).unwrap(),
-                scope("records:read"),
-            )]),
-            high_impact_tools: if write {
+            read_only_tools: if mode == FixtureMode::FloorDenial {
+                BTreeMap::new()
+            } else {
+                BTreeMap::from([(
+                    tatarus_core::ToolName::parse(READ_TOOL).unwrap(),
+                    scope("records:read"),
+                )])
+            },
+            high_impact_tools: if mode == FixtureMode::FloorDenial {
+                BTreeSet::from([tatarus_core::ToolName::parse(READ_TOOL).unwrap()])
+            } else if write {
                 BTreeSet::from([tatarus_core::ToolName::parse("annotate_record").unwrap()])
             } else {
                 BTreeSet::new()
@@ -267,7 +274,11 @@ impl Fixture {
             PersonId::parse("person:owner-1").unwrap(),
             review_due_at,
         ));
-        backend.tools = vec![tool(READ_TOOL, "records:read", Effect::ReadOnly)];
+        backend.tools = vec![if mode == FixtureMode::FloorDenial {
+            floor_probe()
+        } else {
+            tool(READ_TOOL, "records:read", Effect::ReadOnly)
+        }];
         if mode == FixtureMode::OfflineWrite {
             let mut annotation = tool("annotate_record", "records:write", Effect::Additive);
             annotation.definition = tatarus_canon::from_serde_json(
@@ -337,7 +348,7 @@ impl Fixture {
             floor_cedar: FLOOR_POLICY.to_owned(),
             teams: vec![TeamBundleEntry {
                 namespace: Namespace::parse("finance").unwrap(),
-                cedar: TEAM_POLICY.to_owned(),
+                cedar: rc2_team_policy(),
             }],
             previous_floor: None,
             floor_exceptions: Vec::new(),
@@ -349,6 +360,64 @@ impl Fixture {
         })
         .unwrap();
         envelope
+    }
+
+    /// Try each version 2 publication while the two ephemeral signers still
+    /// exist. Never persist a candidate, a counterexample or a private key.
+    fn check_publication(&self, bundle: &Envelope, schema: &PolicySchema) -> Result<Vec<u8>> {
+        use common::floor_cases::{FloorPublisher, floor_cases, replayed_calls};
+        use tatarus_pap::bundle::{PolicyBundleKind, verify_policy_bundle_envelope};
+
+        let as_of = now();
+        let (doc, _) = verify_policy_bundle_envelope(bundle, &self.roots, as_of)?;
+        let PolicyBundleKind::Platform {
+            floor_cedar,
+            teams,
+            floor_exceptions,
+        } = doc.kind
+        else {
+            anyhow::bail!("expected the initial platform policy");
+        };
+        ensure!(
+            doc.version == 1
+                && !doc.is_rollback
+                && doc.trust_domain == domain()
+                && doc.policy_schema == schema.text()
+                && floor_cedar == FLOOR_POLICY
+                && floor_exceptions.is_empty(),
+            "unexpected policy predecessor"
+        );
+        // This is a deterministic challenge corpus, never a field recording.
+        let mut corpus = replayed_calls(&agent());
+        for input in &mut corpus {
+            input.context.input = json!({"record_id": "sample-1"});
+            input.context.arg_zones = json!({"record_id": 1});
+        }
+        let publisher = FloorPublisher {
+            trust_domain: domain(),
+            roots: &self.roots,
+            signers: [&self.reviewer_a, &self.reviewer_b],
+            schema,
+            corpus: &corpus,
+            as_of,
+        };
+        let mut results = BTreeMap::new();
+        for case in floor_cases() {
+            let result = publisher.publish_over(&case, &floor_cedar, teams.clone());
+            let check = result.as_ref().map(|reason| reason.found_by);
+            ensure!(
+                check == case.refused_by,
+                "wrong publication outcome for {}",
+                case.name
+            );
+            results.insert(case.name, check.map_or("signed", |kind| kind.as_str()));
+        }
+        Ok(canonical_bytes_of(&json!({
+            "floor_sha256": sha256(floor_cedar.as_bytes()).to_hex(),
+            "bundle_sha256": sha256(&canonical_bytes_of(bundle)?).to_hex(),
+            "corpus": "synthetic",
+            "results": results,
+        }))?)
     }
 
     /// A chain that certifies `key` as the audit key of `subject`, from the
@@ -415,7 +484,7 @@ fn signed_access(fixture: &Fixture, cluster: &str, mode: FixtureMode) -> Result<
             [StatementKind::MintRecord, StatementKind::ApprovalUse],
         )
         .allow_reader(token_service_id());
-    if mode == FixtureMode::Read {
+    if mode != FixtureMode::OfflineWrite {
         access = access.allow_reader(auditor());
     }
     Ok(sign_access_document(
@@ -513,7 +582,8 @@ fn fixture_inputs() -> Result<(
     Ok((output, repo, digest, client_image))
 }
 
-fn generate_read_fixture() -> Result<()> {
+fn generate_read_fixture(mode: FixtureMode) -> Result<()> {
+    ensure!(mode != FixtureMode::OfflineWrite, "expected a read fixture");
     let release = std::env::var("FIXTURE_RELEASE").context("FIXTURE_RELEASE")?;
     let namespace = std::env::var("FIXTURE_NAMESPACE").context("FIXTURE_NAMESPACE")?;
     ensure!(
@@ -563,7 +633,7 @@ fn generate_read_fixture() -> Result<()> {
         "readers.dsse.json",
         &canonical_bytes_of(&rev_bytes).unwrap(),
     );
-    let data = signed_access(&fixture, cluster, FixtureMode::Read)?;
+    let data = signed_access(&fixture, cluster, mode)?;
     // Pin the verified payload common to all WAL replicas. The envelope
     // bytes include the signatures and have a different hash.
     let access = tatarus_wal::SignedAccess::load(&data, &fixture.roots, now())?;
@@ -611,7 +681,7 @@ fn generate_read_fixture() -> Result<()> {
         client_image,
         &fixture.roots,
         [&fixture.reviewer_a, &fixture.reviewer_b],
-        FixtureMode::Read,
+        mode,
     );
     let service = TokenService::new(
         token_service_id(),
@@ -731,12 +801,16 @@ fn generate_read_fixture() -> Result<()> {
         .unwrap(),
     );
     let address = format!("{release}-connector.{namespace}.svc.cluster.local:8443");
-    let registry = Fixture::registry_file(address, repo, digest, FixtureMode::Read);
+    let registry = Fixture::registry_file(address, repo, digest, mode);
     let signed = fixture.signed_registry(&registry);
     let guard = VersionGuard::open(&output.join("private/version-guard")).unwrap();
     let loaded = Registry::load(&signed, &fixture.roots, &guard, now()).unwrap();
     let schema = generate_policy_schema(&loaded).unwrap();
     let bundle = fixture.policy_bundle(&schema);
+    write(
+        output.join("publication-checks.json"),
+        &fixture.check_publication(&bundle, &schema)?,
+    );
     store("processor", "registry.json", &signed);
     store(
         "processor",
@@ -840,10 +914,12 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mode = args
         .next()
-        .context("use generate, generate-test-write or issue")?;
+        .context("use generate, generate-floor-denial, generate-test-write or issue")?;
     ensure!(args.next().is_none(), "expected exactly one mode");
     if mode == "generate" {
-        generate_read_fixture()
+        generate_read_fixture(FixtureMode::Read)
+    } else if mode == "generate-floor-denial" {
+        generate_read_fixture(FixtureMode::FloorDenial)
     } else if mode == "generate-test-write" {
         let (output, repo, digest, client_image) = fixture_inputs()?;
         generate_offline_write(&output, repo, digest, client_image)
@@ -851,7 +927,7 @@ fn main() -> Result<()> {
         issue_workload_identities()
     } else {
         anyhow::bail!(
-            "use generate for reads, generate-test-write for offline fixtures or issue for observed Pod identities"
+            "use generate or generate-floor-denial for reads, generate-test-write for offline fixtures or issue for observed Pod identities"
         )
     }
 }
@@ -864,6 +940,7 @@ fn audit_reader_has_only_the_read_rehearsal_grant() -> Result<()> {
     let replica = spiffe("tatarus-system", "wal-0");
     for (mode, deployment) in [
         (FixtureMode::Read, "local-drill"),
+        (FixtureMode::FloorDenial, "local-drill"),
         (FixtureMode::OfflineWrite, "offline-test-write"),
     ] {
         let signed = signed_access(&fixture, deployment, mode)?;
@@ -871,7 +948,10 @@ fn audit_reader_has_only_the_read_rehearsal_grant() -> Result<()> {
         assert!(!access.replicas().contains(&auditor()));
         let guard = VersionGuard::open(&directory.path().join("versions"))?;
         let grants = access.accept_for(deployment, &replica, &guard)?;
-        assert_eq!(grants.may_read(&auditor()), mode == FixtureMode::Read);
+        assert_eq!(
+            grants.may_read(&auditor()),
+            mode != FixtureMode::OfflineWrite
+        );
         assert!(!grants.is_writer(&auditor()));
         assert!(!grants.may_read(&agent()));
         assert!(!grants.may_read(&engine()));

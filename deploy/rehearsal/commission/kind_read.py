@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -86,6 +87,7 @@ STAGES = (
     "admit",
     "validate",
     "authorize",
+    "gate5",
     "inspect_request",
     "dispatch",
     "inspect_and_record",
@@ -1186,8 +1188,8 @@ def counted(listing):
     }
 
 
-def audit_export(raw, exit_code, access_sha256, roots_sha256, transaction):
-    """Check the audit reader's listing of one governed read and return what the receipt keeps.
+def audit_export(raw, exit_code, access_sha256, roots_sha256, transaction, *, denial_only=False):
+    """Check the audit reader's listing of one governed read or one isolated floor denial.
 
     The expectations follow the code that writes the records. The processor writes one
     dispatch intent before the call, for the agent that made it, and one outcome after
@@ -1197,6 +1199,7 @@ def audit_export(raw, exit_code, access_sha256, roots_sha256, transaction):
     and the rehearsal revokes nothing. Each record names the replicas that hold it. A
     replica numbers its records from 1, so its last position says that it holds no other.
 
+    In the separate denial installation only the root token may have been minted.
     The result holds counts and one digest. It holds no member of a record.
     """
     if len(raw) > EXPORT_LIMIT:
@@ -1270,6 +1273,65 @@ def audit_export(raw, exit_code, access_sha256, roots_sha256, transaction):
             raise ExportRefused("the listing holds a record of a kind that a read does not write")
         found[record["kind"]].append(record)
 
+    if denial_only:
+        _check_denied_records(records, transaction)
+    else:
+        _check_read_records(found, transaction)
+
+    # Each replica must account for exactly the records in this listing.
+    if any(record["replicas"] != sorted(WAL_IDENTITIES) for record in records):
+        raise ExportRefused("a replica does not hold every listed record", read_found=not denial_only)
+    if any(head["last_position"] != len(records) for head in heads.values()):
+        raise ExportRefused("a replica's last position is not the number of listed records", read_found=not denial_only)
+    if type(exit_code) is not int or exit_code != 0:
+        raise ExportRefused("the export command did not exit with code 0", read_found=not denial_only)
+    result = {
+        "exit_code": exit_code,
+        **counted(listing),
+        "read_operation_found": not denial_only,
+        "records_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    if denial_only:
+        result["root_mint_only"] = True
+    return result
+
+
+def _check_denied_records(records, transaction):
+    """Require the exact self-entry root issued for read_smoke.py, with no operation."""
+    if len(records) != 1 or records[0]["kind"] != "mint_record":
+        raise ExportRefused("a floor denial must leave exactly one root mint and no other records")
+    _check_root(records[0], transaction)
+
+
+def _check_root(mint, transaction):
+    writer = mint["writer"]
+    token = mint["statement"]
+    # The fixture issues a Token Service node certificate without a Pod UID.
+    if (
+        writer["workload"] != TOKEN_SERVICE_IDENTITY
+        or not re.fullmatch(r"[A-Za-z0-9_-]{43}", writer.get("key_id", ""))
+        or token.get("node") != TOKEN_SERVICE_IDENTITY
+    ):
+        raise ExportRefused("the root mint was not written by the commissioned Token Service")
+    if not isinstance(transaction, str) or not TRANSACTION.fullmatch(transaction) or token.get("txn") != transaction:
+        raise ExportRefused("the root mint does not match the authenticated transaction")
+    # MintRecord omits operation_id, request_digest and approval_h on a root.
+    if (
+        set(token) != {"actor", "audience", "hops_left", "jti", "kind", "node", "scope", "sub", "time", "txn"}
+        or token["kind"] != "exchange"
+        or token["actor"] != AGENT_IDENTITY
+        or token["sub"] != DOMAIN + "ns/finance/sa/scheduler"
+        or token["audience"] != "https://refund-agent.internal/a2a"
+        or token["scope"] != ["a2a:invoke"]
+        or type(token["hops_left"]) is not int or token["hops_left"] != 2
+        or not isinstance(token["jti"], str)
+        or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", token["jti"])
+        or type(token["time"]) is not int or token["time"] <= 0
+    ):
+        raise ExportRefused("the mint does not match the commissioned root request")
+
+
+def _check_read_records(found, transaction):
     if len(found["dispatch_intent"]) != 1:
         raise ExportRefused("the listing does not hold exactly one dispatch intent")
     intent = found["dispatch_intent"][0]
@@ -1319,19 +1381,41 @@ def audit_export(raw, exit_code, access_sha256, roots_sha256, transaction):
     ):
         raise ExportRefused("the mint record of the read names another request or subject than the intent")
 
-    # The listing holds the read. What is left is where it was found and how the command ended.
-    if any(record["replicas"] != sorted(WAL_IDENTITIES) for record in records):
-        raise ExportRefused("a replica does not hold every listed record", read_found=True)
-    if any(head["last_position"] != len(records) for head in heads.values()):
-        raise ExportRefused("a replica's last position is not the number of listed records", read_found=True)
-    if type(exit_code) is not int or exit_code != 0:
-        raise ExportRefused("the export command did not exit with code 0", read_found=True)
-    return {
-        "exit_code": exit_code,
-        **counted(listing),
-        "read_operation_found": True,
-        "records_sha256": hashlib.sha256(raw).hexdigest(),
-    }
+    # The signed mint records bind both audiences to this one tree. The
+    # Registry marks this connector non-agentic, so no agent hop is spent.
+    # A WAL timestamp does not establish token expiry or sender binding.
+    _check_root(root[0], transaction)
+    parent = root[0]["statement"]
+    if (
+        called[0]["writer"] != root[0]["writer"]
+        or token.get("actor") != parent["actor"] or token["sub"] != parent["sub"]
+        or token.get("audience") != "https://records.internal/mcp"
+        or call.get("target") != token["audience"] or token.get("scope") != ["records:read"]
+        or type(token.get("hops_left")) is not int or token["hops_left"] != parent["hops_left"]
+        or type(token.get("time")) is not int or not parent["time"] <= token["time"] < parent["time"] + 60_000
+        or not isinstance(token.get("jti"), str) or token["jti"] == parent["jti"]
+        or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", token["jti"])
+    ):
+        raise ExportRefused("the signed exchange does not match the commissioned delegation")
+
+
+def export_confirms_denial(observation):
+    """The independent reader saw only the root. The client must also verify the floor refusal."""
+    return (
+        isinstance(observation, dict)
+        and set(observation) == {"refusal", "exit_code", "replicas", "records", "unverified",
+                                 "read_operation_found", "root_mint_only", "records_sha256"}
+        and observation["refusal"] is None
+        and type(observation["exit_code"]) is int and observation["exit_code"] == 0
+        and type(observation["replicas"]) is int and observation["replicas"] == len(WALS)
+        and observation["records"] == {"mint_record": 1}
+        and type(observation["records"]["mint_record"]) is int
+        and type(observation["unverified"]) is int and observation["unverified"] == 0
+        and observation["read_operation_found"] is False
+        and observation["root_mint_only"] is True
+        and isinstance(observation["records_sha256"], str)
+        and HEX64.fullmatch(observation["records_sha256"]) is not None
+    )
 
 
 def export_confirms_read(observation):
@@ -1452,8 +1536,8 @@ def read_export(kube):
     return raw
 
 
-def observe_export(kube, access_sha256, roots_sha256, transaction):
-    """Release the auditor after the read and return what the receipt keeps of its listing.
+def observe_export(kube, access_sha256, roots_sha256, transaction, *, denial_only=False):
+    """Release the auditor after the call and return what the receipt keeps of its listing.
 
     The listing stays in memory. A refusal is recorded and not raised, so that the receipt
     and the sanitized diagnostics still appear. A refused listing leaves its counts, which
@@ -1468,16 +1552,20 @@ def observe_export(kube, access_sha256, roots_sha256, transaction):
         "read_operation_found": False,
         "records_sha256": None,
     }
+    if denial_only:
+        observation["root_mint_only"] = False
     raw = None
     try:
         release_auditor(kube)
         observation["exit_code"] = export_exit_code(kube)
         raw = read_export(kube)
         observation["records_sha256"] = hashlib.sha256(raw).hexdigest()
-        observation.update(audit_export(raw, observation["exit_code"], access_sha256, roots_sha256, transaction))
+        observation.update(audit_export(
+            raw, observation["exit_code"], access_sha256, roots_sha256, transaction, denial_only=denial_only
+        ))
     except ExportRefused as refusal:
         observation["refusal"] = str(refusal)
-        observation["read_operation_found"] = refusal.read_found
+        observation["read_operation_found"] = not denial_only and refusal.read_found
         if raw is not None and len(raw) <= EXPORT_LIMIT:
             try:
                 observation.update(counted(strict_json(raw)))
@@ -1524,7 +1612,26 @@ def import_images(name, archive, images):
                 raise RuntimeError("image missing on node: " + image)
 
 
-def commission(kube, fixture, images, calico_lock):
+def publication_observation(fixture, floor):
+    """Join the ephemeral publisher's diagnostics to the exact signed input and mounted floor."""
+    digest, _ = _snapshot_regular(fixture / "inputs/configs/processor/policy-bundle.json", limit=1 << 20)
+    _, raw = _snapshot_regular(fixture / "publication-checks.json", limit=4096)
+    expected = {
+        "bundle_sha256": digest,
+        "floor_sha256": floor["floor_sha256"],
+        "corpus": "synthetic",
+        "results": {"unchanged": "signed", "weaker_probe": "probe", "weaker_corpus": "recorded_input",
+                    "weaker_structure": "subsumption"},
+    }
+    if strict_json(raw) != expected:
+        raise RuntimeError("publication checks differ from the commissioned bundle or expected proof results")
+    return expected
+
+
+def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, denial_only=False):
+    sys.path.insert(0, str(HERE))
+    from claim_floor import verify_installed_floor
+
     logical_uids, gateway_pod_name = observed_identities(kube)
     check_auditor_spec(snapshot(kube)[AUDITOR], logical_uids[AUDITOR], images)
     (fixture / "pod-uids.json").write_text(json.dumps(logical_uids), encoding="utf-8")
@@ -1595,19 +1702,24 @@ def commission(kube, fixture, images, calico_lock):
     await_auditor(kube)
     current_pods = snapshot(kube)
     verified = verified_pods(current_pods, logical_uids, gateway_pod_name, images, "waiting")
+    floor = verify_installed_floor(kube, current_pods, logical_uids, images, revision, roots_sha256)
     isolation = verify_network_isolation(kube, current_pods, gateway_pod_name, images["client"])
     report = {
         "release_authorized": False,
         "observed_utc": datetime.now(timezone.utc).isoformat(),
         "scope": (
-            "one authorized sample read, Calico NetworkPolicy isolation check, and an enrolled audit reader's "
-            "listing of that read's receipt log records under evaluation custody, on a disposable three-node "
+            ("one classified read denied at authorization" if denial_only else
+             "a policy evaluation error and one authorized sample read")
+            + ", Calico NetworkPolicy isolation check, and an enrolled audit reader's "
+            "listing of the receipt log under evaluation custody, on a disposable three-node "
             "kind cluster on one host"
         ),
         "calico": calico_lock,
         "network_isolation": isolation,
         "pods": verified,
-        "trust_roots_sha256": (fixture / "trust-root-sha256.txt").read_text(encoding="utf-8").strip(),
+        "trust_roots_sha256": roots_sha256,
+        "installed_policy": floor,
+        "publication": publication_observation(fixture, floor),
         "working_certificates_sha256": hashlib.sha256(contents).hexdigest(),
     }
     deadline = time.monotonic() + 45
@@ -1641,39 +1753,44 @@ def commission(kube, fixture, images, calico_lock):
         logical_uids[CHECKER],
         "--record",
         "sample-1",
-        "--record-body-sha256",
-        hashlib.sha256(body.encode()).hexdigest(),
         "--report-transaction",
+        *(["--expect-floor-denial"] if denial_only else [
+            "--expect-evaluation-error", "--record-body-sha256", hashlib.sha256(body.encode()).hexdigest(),
+        ]),
     )
     # Match the WAL export to this read, keeping the transaction in memory only.
-    response = strict_json(contents) if not rc else {}
-    report["read"] = read_observation(response)
+    response = strict_json(contents) if not rc and len(contents) <= 4096 else {}
+    read = report["read"] = read_observation(response)
     transaction = response.get("txn")
-    read_succeeded = (
-        not rc
-        and isinstance(transaction, str) and TRANSACTION.fullmatch(transaction) is not None
-        and report["read"]["gateway_status"] == 200
-        and report["read"]["root_status"] == 200
-        and report["read"]["record_id_matched"] is True
-        and report["read"]["record_content_matched"] is True
-    )
-    # The export runs only now, after the read, so its listing can hold the read's records.
-    # A read that failed leaves the auditor waiting and the export unrun.
+    authenticated = (not rc and isinstance(transaction, str) and TRANSACTION.fullmatch(transaction) is not None
+                     and read["root_status"] == 200)
+    if denial_only:
+        expected = (authenticated and read["gateway_status"] == 403 and read["stage"] == "gate5"
+                    and read["reason"] == "policy_denied"
+                    and set(response) == {"root_status", "gateway_status", "txn", "reason", "stage"})
+        confirms = export_confirms_denial
+    else:
+        report["evaluation_error_refused"] = response.get("evaluation_error_refused") is True
+        expected = (authenticated and read["gateway_status"] == 200
+                    and read["record_id_matched"] is True and read["record_content_matched"] is True
+                    and report["evaluation_error_refused"])
+        confirms = export_confirms_read
+    # Never treat a failed call, stale token or missing reply as proof of a refusal.
     report["audit_export"] = (
         observe_export(
             kube,
             (fixture / "wal-access-sha256.txt").read_text(encoding="utf-8").strip(),
             report["trust_roots_sha256"],
             transaction,
+            denial_only=denial_only,
         )
-        if read_succeeded
+        if expected
         else None
     )
-    report["success"] = read_succeeded and export_confirms_read(report["audit_export"])
+    report["success"] = expected and confirms(report["audit_export"])
     if not report["success"]:
-        import sys
         # Pod logs may contain credentials or record fields in arbitrary formats.
-        print("Audit export did not confirm the read." if read_succeeded else "Authenticated read failed.",
+        print("Audit export did not confirm the read." if expected else "Authenticated read failed.",
               file=sys.stderr)
     final_pods = snapshot(kube)
     if report["audit_export"] is None:
@@ -1683,10 +1800,77 @@ def commission(kube, fixture, images, calico_lock):
     else:
         auditor_stage = "failed"
     final = verified_pods(final_pods, logical_uids, gateway_pod_name, images, auditor_stage)
+    if verify_installed_floor(kube, final_pods, logical_uids, images, revision, roots_sha256) != floor:
+        raise RuntimeError("installed policy changed during commission")
     # The receipt names the image of each auditor container that ran.
     report["pods"]["auditor"] = final["auditor"]
     service_ports(kube, final_pods, gateway_pod_name)
     return report
+
+
+def run_installation(private, chart, archive, images, revision, manifest_sha, *, denial_only, check_client):
+    """Commission one disposable installation. Never change a live Registry to trigger a denial."""
+    private.mkdir(mode=0o700)
+    service = images["services"]
+    fixture = private / "fixture"
+    fixture.mkdir(mode=0o700)
+    fixtures("generate-floor-denial" if denial_only else "generate", fixture, service, images["client"])
+    roots = (fixture / "trust-root-sha256.txt").read_text(encoding="utf-8").strip()
+    wal_access = (fixture / "wal-access-sha256.txt").read_text(encoding="utf-8").strip()
+    settings = private / "values.json"
+    config = values(service, images["envoy"], roots, wal_access, drill_timing=check_client)
+    settings.write_text(json.dumps(config), encoding="utf-8")
+    with new_cluster(private) as (name, kubeconfig, calico_lock):
+        import_images(name, archive, images)
+        context = "kind-" + name
+        kube = [
+            "kubectl",
+            "--kubeconfig",
+            str(kubeconfig),
+            "--context",
+            context,
+            "--namespace",
+            NAMESPACE,
+            "--request-timeout",
+            "30s",
+        ]
+        checked(*kube, "create", "namespace", NAMESPACE)
+        checked(*kube, "create", "-f", "-", input=json.dumps(checker(images["client"])).encode())
+        # Created before the chart, as the smoke client is, so that its UID exists
+        # when identities are issued. It starts once its Secret and ConfigMap exist.
+        create_auditor(kube, service, images["client"])
+        checked(
+            os.environ.get("HELM", "helm"),
+            "install",
+            RELEASE,
+            chart,
+            "--kubeconfig",
+            kubeconfig,
+            "--kube-context",
+            context,
+            "--namespace",
+            NAMESPACE,
+            "-f",
+            settings,
+            "--wait=hookOnly",
+            "--timeout=2m",
+        )
+        receipt = commission(kube, fixture, images, calico_lock, revision, roots, denial_only=denial_only)
+        receipt.update(source_commit=revision, distribution_sha256=manifest_sha,
+                       chart_sha256=digest(chart), service_image=service)
+        if receipt["success"] and check_client:
+            # Keep the original read receipt unchanged. This regression is
+            # confined to the disposable fixture and grants no claim credit.
+            import qualify_claims
+            import qualify_kind
+
+            uids, gateway = observed_identities(kube)
+            client = qualify_kind.cluster_kube(kubeconfig, context)
+            qualify_claims.exercise_claims(client, fixture, uids, minutes=1)
+            qualify_kind.read_samples(client, fixture, uids, 0)
+            verified_pods(snapshot(kube), uids, gateway, images)
+            print("Verified annotation refusal, timed transaction acknowledgement and a fresh read.")
+    return receipt
 
 
 def main():
@@ -1709,69 +1893,17 @@ def main():
             args.distribution.resolve(), revision, stage=private
         )
         images = {"services": service, "envoy": public_image(ENVOY), "client": public_image(CLIENT)}
-        fixture = private / "fixture"
-        fixture.mkdir(mode=0o700)
-        fixtures("generate", fixture, service, images["client"])
-        roots = (fixture / "trust-root-sha256.txt").read_text(encoding="utf-8").strip()
-        wal_access = (fixture / "wal-access-sha256.txt").read_text(encoding="utf-8").strip()
-        settings = private / "values.json"
-        config = values(service, images["envoy"], roots, wal_access, drill_timing=args.check_claim_client)
-        settings.write_text(json.dumps(config), encoding="utf-8")
-        with new_cluster(private) as (name, kubeconfig, calico_lock):
-            import_images(name, archive, images)
-            context = "kind-" + name
-            kube = [
-                "kubectl",
-                "--kubeconfig",
-                str(kubeconfig),
-                "--context",
-                context,
-                "--namespace",
-                NAMESPACE,
-                "--request-timeout",
-                "30s",
-            ]
-            checked(*kube, "create", "namespace", NAMESPACE)
-            checked(*kube, "create", "-f", "-", input=json.dumps(checker(images["client"])).encode())
-            # Created before the chart, as the smoke client is, so that its UID exists
-            # when identities are issued. It starts once its Secret and ConfigMap exist.
-            create_auditor(kube, service, images["client"])
-            checked(
-                os.environ.get("HELM", "helm"),
-                "install",
-                RELEASE,
-                chart,
-                "--kubeconfig",
-                kubeconfig,
-                "--kube-context",
-                context,
-                "--namespace",
-                NAMESPACE,
-                "-f",
-                settings,
-                "--wait=hookOnly",
-                "--timeout=2m",
-            )
-            receipt = commission(kube, fixture, images, calico_lock)
-            receipt.update(source_commit=revision, distribution_sha256=manifest_sha,
-                           chart_sha256=digest(chart), service_image=service)
-            if receipt["success"] and args.check_claim_client:
-                # Keep the original read receipt unchanged. This regression is
-                # confined to the disposable fixture and grants no claim credit.
-                import sys
-                sys.path.insert(0, str(HERE))
-                import qualify_claims
-                import qualify_kind
-
-                uids, gateway = observed_identities(kube)
-                client = qualify_kind.cluster_kube(kubeconfig, context)
-                qualify_claims.exercise_claims(client, fixture, uids, minutes=1)
-                qualify_kind.read_samples(client, fixture, uids, 0)
-                verified_pods(snapshot(kube), uids, gateway, images)
-                print("Verified annotation refusal, timed transaction acknowledgement and a fresh read.")
-            with args.report.open("x", encoding="utf-8") as out:
-                json.dump(receipt, out, indent=2)
-                out.write("\n")
+        inputs = (chart, archive, images, revision, manifest_sha)
+        receipt = run_installation(private / "read", *inputs, denial_only=False, check_client=args.check_claim_client)
+        if receipt["success"]:
+            denial = run_installation(private / "denial", *inputs, denial_only=True, check_client=False)
+            if denial["installed_policy"] != receipt["installed_policy"]:
+                raise RuntimeError("different signed floor in the denial control")
+            receipt["floor_denial_control"] = denial
+            receipt["success"] = denial["success"] is True
+        with args.report.open("x", encoding="utf-8") as out:
+            json.dump(receipt, out, indent=2)
+            out.write("\n")
     if not receipt["success"]:
         raise SystemExit("the commissioned read or its audit export failed; see the sanitized receipt")
     print(

@@ -260,8 +260,11 @@ For a negative case the event count must be zero.
   For each exchange provide a unique `id`, `parent_audience`, `parent_scopes`
   array, `audiences` array, `expected_audience`,
   `caller_key_sha256`, `bound_key_sha256`, `issued_ms`, `expires_ms`,
-  `parent_expires_ms`, and arrays `granted_scopes` and `permitted_scopes`.
+  `parent_issued_ms`, `parent_expires_ms`, and arrays `granted_scopes` and `permitted_scopes`.
   Derive the last array independently from the approved destination mapping.
+  Record the original issue time of every parent from its verified token.
+  Earlier captures without that field need a fresh measurement. A short
+  remaining lifetime at exchange cannot prove the original lifetime.
   Parent and child tokens each need nonempty scopes and a lifetime of at
   most 60 seconds. Use the reviewed grant for each destination. A child
   returning to an audience must stay within the latest scope held there,

@@ -305,6 +305,41 @@ pub fn tool(name: &str, scope_name: &str, effect: Effect) -> ToolEntry {
     tool_in_class(name, scope_name, effect, ActionClass::InternalRecord)
 }
 
+/// Replacement for the read entry in the RC-2 denial fixture. Keep the
+/// connector's real definition and pin, and the class the team permits.
+/// Only the extra classification should trip the shipped floor.
+pub fn floor_probe() -> ToolEntry {
+    tool(READ_TOOL, "records:read", Effect::ReadOnly).with_action_classes(vec![
+        ActionClass::InternalRecord,
+        ActionClass::CodeExecution,
+    ])
+}
+
+/// A valid, namespace-confined team rule that fails at evaluation only on
+/// the probe read. A dispatchable call has at least one hop remaining, so
+/// adding the largest signed Cedar integer overflows. The permit still
+/// matches, and the platform floor remains byte-for-byte unchanged.
+pub fn rc2_team_policy() -> String {
+    const PROBE: &str = r#"
+@id("finance.rc2-error")
+forbid (
+    principal is Tatarus::Agent,
+    action == Tatarus::Action::"tools/call",
+    resource is Tatarus::Tool
+)
+when {
+    principal.namespace == "finance" &&
+    resource.namespace == "finance" &&
+    resource.name == "get_record" &&
+    (if context.input has record_id then
+        context.input.record_id == "policy-error" &&
+        context.hops_left + 9223372036854775807 > 0
+    else true)
+};
+"#;
+    format!("{TEAM_POLICY}{PROBE}")
+}
+
 /// A tool whose input carries `argument`, a string, beside `id`: a Registry
 /// with it generates a wider Cedar schema than one without.
 pub fn tool_with_argument(
@@ -915,6 +950,16 @@ impl World {
     }
 
     pub fn bundle_with_floor(&self, schema: &PolicySchema, version: u64, floor: &str) -> Envelope {
+        self.bundle_with_team(schema, version, floor, TEAM_POLICY)
+    }
+
+    pub fn bundle_with_team(
+        &self,
+        schema: &PolicySchema,
+        version: u64,
+        floor: &str,
+        team: &str,
+    ) -> Envelope {
         let signers: [&dyn Signer; 2] = [&self.reviewer_a, &self.reviewer_b];
         let (envelope, _report, _signers) = sign_platform_bundle(SignPlatformRequest {
             trust_domain: domain(),
@@ -923,7 +968,7 @@ impl World {
             floor_cedar: floor.to_owned(),
             teams: vec![TeamBundleEntry {
                 namespace: Namespace::parse("finance").unwrap(),
-                cedar: TEAM_POLICY.to_owned(),
+                cedar: team.to_owned(),
             }],
             previous_floor: None,
             floor_exceptions: Vec::new(),

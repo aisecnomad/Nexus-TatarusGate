@@ -47,7 +47,7 @@ class Collectors(unittest.TestCase):
             "id": "first", "parent_scopes": ["lookup"], "parent_audience": "gateway",
             "audiences": ["connector"], "expected_audience": "connector",
             "caller_key_sha256": "f" * 64, "bound_key_sha256": "f" * 64,
-            "issued_ms": 1, "expires_ms": 60000, "parent_expires_ms": 60001,
+            "issued_ms": 1, "expires_ms": 60000, "parent_issued_ms": 1, "parent_expires_ms": 60001,
             "granted_scopes": ["read"], "permitted_scopes": ["read", "write"],
         }
         self.assertEqual(claim_collect.rc3(grants, [hop], checks)["root_scopes"], grants)

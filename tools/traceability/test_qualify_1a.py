@@ -214,7 +214,7 @@ def stage(root, dashboard, *, armed=False):
     hop = {"parent_audience": "gateway", "parent_scopes": ["lookup"],
            "id": "exchange", "audiences": ["connector"], "expected_audience": "connector",
            "caller_key_sha256": "f" * 64, "bound_key_sha256": "f" * 64, "issued_ms": 1,
-           "expires_ms": 60001, "parent_expires_ms": 60001, "granted_scopes": ["read"],
+           "expires_ms": 60001, "parent_issued_ms": 1, "parent_expires_ms": 60001, "granted_scopes": ["read"],
            "permitted_scopes": ["read", "annotate"]}
     data = {
         "RC-1": counts(["connector_read", "connector_annotation"],
@@ -544,6 +544,19 @@ class Review(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "of another candidate"):
                 review.collect(self.root, self.identity | change, self.deployment)
 
+    def test_parent_lifetime_is_measured_from_its_own_issue_time(self):
+        raw = read(self.root / "RC-3.capture")["observations"]
+        first = raw["hops"][0]
+        first.update(issued_ms=59_000, expires_ms=60_000)
+        review.delegation(raw)
+        for change in ({"parent_expires_ms": 60_002}, {"parent_issued_ms": 59_001},
+                       {"parent_issued_ms": True}, {"parent_issued_ms": 0}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "lifetime"):
+                review.delegation(raw | {"hops": [first | change]})
+        del first["parent_issued_ms"]
+        with self.assertRaises(ValueError):
+            review.delegation(raw)
+
     def test_parent_is_checked_separately_from_destination_policy(self):
         raw = read(self.root / "RC-3.capture")["observations"]
         first = raw["hops"][0]
@@ -556,7 +569,7 @@ class Review(unittest.TestCase):
             review.delegation(raw)
         next_hop["granted_scopes"] = ["read"]
         review.delegation(raw)
-        for mutation in ({"parent_audience": "gateway"}, {"parent_scopes": ["annotate"]}):
+        for mutation in ({"parent_audience": "gateway"}, {"parent_scopes": ["annotate"]}, {"parent_issued_ms": 2}):
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 review.delegation(raw | {"hops": [first, next_hop | mutation]})
         raw["root_scopes"]["connector"] = []
@@ -570,7 +583,7 @@ class Review(unittest.TestCase):
         back = dict(first, id="back", issued_ms=2, parent_audience="connector",
                     parent_scopes=["read"], expected_audience="gateway", audiences=["gateway"],
                     permitted_scopes=["lookup", "change"], granted_scopes=["lookup"])
-        again = dict(first, id="again", issued_ms=3)
+        again = dict(first, id="again", issued_ms=3, parent_issued_ms=2)
         raw["hops"].extend([back, again])
         review.delegation(raw)
         for index, wider in ((1, "change"), (2, "annotate")):
@@ -590,7 +603,8 @@ class Review(unittest.TestCase):
             hop = dict(first, id=f"hop{index}", issued_ms=index, callee_kind=kind,
                        expected_audience=destination, audiences=[destination])
             if hops:
-                hop.update(parent_audience=hops[-1]["expected_audience"], parent_scopes=["read"])
+                hop.update(parent_audience=hops[-1]["expected_audience"], parent_scopes=["read"],
+                           parent_issued_ms=hops[-1]["issued_ms"])
             hops.append(hop)
         for depth in (3, 4, 8):
             review.delegation(raw | {"hops": hops[:depth]})
