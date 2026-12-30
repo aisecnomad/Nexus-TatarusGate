@@ -476,7 +476,7 @@ jobs:
           [[ "$READ_DIAGNOSTICS" == false ]]
           python3 -I -B deploy/rehearsal/commission/qualify_claims.py \
             "$RUNNER_TEMP/engineering-distribution" \
-            --output "$RUNNER_TEMP/qualification" --drill-minutes 60
+            --output "$RUNNER_TEMP/qualification" --drill-minutes 60 --review-policy
 
       - name: Match the diagnostic window and build before retaining either report
         if: inputs.read_diagnostics || inputs.claim_diagnostics
@@ -518,6 +518,8 @@ jobs:
                  .record_id_matched == true and .record_content_matched == true))) and
             (if $mode == "true" then
                $minutes == "0" and $report.claim_diagnostics.annotation_refused == true and
+               $fresh.write_authority == {"grant_refused":true,"unknown_ticket_refused":true} and
+               $report.claim_diagnostics.write_authority == $fresh.write_authority and
                $build.evaluation_error_refused == true and
                $build.installed_policy.floor_sha256 == $fresh.floor_sha256 and
                ($fresh.floor_sha256 | test("^[0-9a-f]{64}$")) and
@@ -530,6 +532,24 @@ jobs:
                ($report.installation | .profile == "test-environment" and .nodes == 3 and .log_replica_nodes == 3 and
                  .workloads == 8 and .containers == 18 and (.deployment_sha256 | test("^[0-9a-f]{64}$")) and
                  .deployment_sha256 == $report.candidate.deployment_sha256) and
+               ($report.policy_review |
+                 .schema == "tatarus.test-environment-review.v1" and
+                 .profile == "test-environment" and .release_authorized == false and
+                 .candidate == $report.candidate and .installation == $report.installation and
+                 .conformance.commit == $sha and .conformance.image == $build.service_image and
+                 [.checks[].claim] == ["RC-2","RC-3"] and
+                 .checks[0].observations.floor_sha256 == $fresh.floor_sha256 and
+                 .checks[0].cluster == .checks[1].cluster and
+                 (.checks[0].cluster.record_sha256 | test("^[0-9a-f]{64}$")) and
+                 all(.checks[]; .candidate == $report.candidate and .profile == $report.profile and
+                   .release_authorized == false and .index.claim == .claim and
+                   .index.result.candidate == $report.candidate and .index.result.level == "deployed" and
+                   .index.result.outcome == "pass" and .index.capture_sha256 == .capture_sha256 and
+                   (.capture_sha256 | test("^[0-9a-f]{64}$")) and
+                   $report.claims[.claim].evidence_check == "requires-joint-review") and
+                 (.publication_rehearsal | .claim == "RC-8" and .accepted == false and
+                   .release_authorized == false and .scope == "rehearsal" and .custody == "same-host" and
+                   .review.floor_sha256 == $fresh.floor_sha256)) and
                ($report.claims | to_entries | all(.[];
                  .value.evidence_check == "missing-index" or .value.evidence_check == "requires-joint-review" or
                  (.key == "RC-9" and .value.evidence_check == "receipt-adapters-disabled"))) and
@@ -558,15 +578,20 @@ jobs:
           jq -ce '{
             commit: .candidate.commit, profile, accepted_claims, release_authorized,
             evidence: (.claims | map_values(.evidence_check)),
+            deployed_checks: [.policy_review.checks[] | {claim, capture_sha256}],
+            publication_accepted: .policy_review.publication_rehearsal.accepted,
             installation: (.installation | {deployment_sha256,nodes,log_replica_nodes,workloads,containers}),
             acknowledgements: .claim_diagnostics.revocation.acknowledgements,
+            write_authority: .claim_diagnostics.write_authority,
             gateway: .claim_diagnostics.gateway_after_ack,
             wal: (.claim_diagnostics.wal_failover | {replicas_exercised,reads_during_pause,reads_after_resume})
           }' "$report"
           jq -r '
             "## Release 1a cluster checks",
             "The inventory matched all 18 containers across eight workloads on three kind nodes.",
-            "A separate installation checked the classified denial. The publication corpus was synthetic.",
+            "RC-2 and RC-3 passed the deployment checker on this installation. Independent acceptance is pending.",
+            "RC-8 used same-host test signers to replay measured policy decisions and remains a rehearsal.",
+            "The processor denied the agent permission to issue a grant and rejected an unknown ticket before and after the drill. No human approved a write.",
             (.claim_diagnostics.gateway_after_ack |
               "After 60 revocation acknowledgements, the gateway returned HTTP 401 for " +
               "\(.unauthorized) probes, served \(.allowed) verified reads and gave \(.other) other responses."),
