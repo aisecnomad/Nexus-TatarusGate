@@ -79,7 +79,7 @@ def digests(root: Path) -> dict[str, str]:
 def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit("usage: commissioned_digests.py RUNNER_TEMP")
-    print(json.dumps(digests(Path(sys.argv[1])), separators=(",", ":")))
+    print(json.dumps(digests(Path(sys.argv[1])), separators=(",", ":"), sort_keys=True))
 
 
 if __name__ == "__main__":
