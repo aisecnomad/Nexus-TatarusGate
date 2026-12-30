@@ -581,9 +581,8 @@ impl World {
         Self::new_at(NOW)
     }
 
-    /// Generate Registry, catalog and policy inputs at an explicit time.
-    /// The scripted WAL transport retains its fixed test clock; exporters create
-    /// their own current transport identities instead of using that harness.
+    /// Generate Registry, catalog, policy and WAL inputs at one explicit time.
+    /// Subprocess tests use a recent issue time for peers running SystemClock.
     pub fn new_at(now: UnixMillis) -> Self {
         let dir = TempDir::new().unwrap();
         let clock = Arc::new(ManualClock::new(now));
@@ -670,8 +669,8 @@ impl World {
             .unwrap();
 
         // The WAL replicas and the node that signs for this gateway.
-        let pki = Pki::new(KeyCustody::Hardware);
-        let replicas = Replicas::new(vec![Mode::Ack, Mode::Ack, Mode::Ack]);
+        let pki = Pki::new_at(KeyCustody::Hardware, now);
+        let replicas = Replicas::new_at(vec![Mode::Ack, Mode::Ack, Mode::Ack], now);
 
         // Transport identities: the agent's certificate names its pod.
         let ca = DevCa::generate(&domain()).unwrap();

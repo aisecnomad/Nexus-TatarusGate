@@ -45,6 +45,19 @@ matching cluster, deployment and program identities. Keep results for
 different installations separate. The runner leaves release authorization
 false. The complete qualification still requires the following procedure.
 
+## Interpret the write pilot receipt
+
+After the RC-8 publication exercise, the distribution job runs an
+[isolated write pilot](../../deploy/rehearsal/commission/README.md#run-the-isolated-write-pilot)
+in a separate Pod on the same cluster. Check that `approved-write-pilot.json`
+and `policy-review.json` agree on the candidate and connector. The test
+uses the packaged connector and backend, synthetic identities, a simulated
+WebAuthn client and in-process WAL transport. It exercises a real commit
+to a disposable record store, replay refusal, process recovery and retraction.
+Keep that receipt separate from deployed claim captures. The commissioned
+read service stays read-only. A formal annotation requires the chart route,
+the human ceremony and the independent observations below.
+
 ## Ordered steps
 
 1. Build the candidate twice from clean checkouts in different directories.

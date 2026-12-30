@@ -154,6 +154,8 @@ FIXTURES = (
     "deploy/rehearsal/commission/test_claim_failover.py",
     "deploy/rehearsal/commission/test_claim_session.py",
     "deploy/rehearsal/commission/test_qualify_revocation.py",
+    "deploy/rehearsal/commission/test_write_image.py",
+    "deploy/rehearsal/commission/test_write_pilot.py",
 )
 
 
