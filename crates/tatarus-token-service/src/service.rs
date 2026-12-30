@@ -785,7 +785,7 @@ impl TokenService {
         txn: &Txn,
         sub: &Subject,
     ) -> Result<Option<PodBinding>, MintError> {
-        let violation = || MintError::StateIsolationViolation {
+        let violation = |isolation| MintError::StateIsolationViolation {
             isolation,
             pod_uid: pod_uid.clone(),
         };
@@ -793,12 +793,24 @@ impl TokenService {
         let wanted = match isolation {
             StateIsolation::PerTxnPod => PodBindingState::PerTxn(txn.clone()),
             StateIsolation::SingleUser => PodBindingState::SingleUser(sub.clone()),
-            StateIsolation::PerRequest | StateIsolation::SharedMutable => return Ok(None),
+            StateIsolation::PerRequest | StateIsolation::SharedMutable => {
+                // A new catalog changes how an unbound pod can serve. It cannot
+                // clear state that this pod kept under its earlier declaration.
+                return match self.pod_isolation.get(&key) {
+                    Some(PodBindingState::PerTxn(held)) if held != txn => {
+                        Err(violation(StateIsolation::PerTxnPod))
+                    }
+                    Some(PodBindingState::SingleUser(held)) if held != sub => {
+                        Err(violation(StateIsolation::SingleUser))
+                    }
+                    _ => Ok(None),
+                };
+            }
         };
         match self.pod_isolation.get(&key) {
             None => Ok(Some((key, wanted))),
             Some(held) if *held == wanted => Ok(None),
-            Some(_) => Err(violation()),
+            Some(_) => Err(violation(isolation)),
         }
     }
 

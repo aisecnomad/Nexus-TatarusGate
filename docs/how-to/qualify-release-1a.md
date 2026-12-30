@@ -301,8 +301,13 @@ For a negative case the event count must be zero.
   type, named `detected_intent` through `detected_receipt`. Separately account
   for legitimate pre-dispatch refusals and all other operations.
 * **RC-10** uses the [paired route format](measure-route-latency.md).
-  Place the exact reviewed plan in `RC-10.plan` and the original measured
-  capture in `RC-10.capture`. The checker recomputes both p99 measures for
+  Place the exact reviewed plan in `RC-10.plan`, its measured v2 capture in
+  `RC-10.capture`, and the independently reviewed post-run inventory in
+  `RC-10.sources`. Keep the inventory's pinned arm or trace files and raw
+  monitor records beside it. The capture binds the inventory digest, and
+  the checker reconstructs the submitted samples before accepting them. An
+  older compact capture remains usable for offline comparison.
+  The checker recomputes both p99 measures for
   every condition and checks the [v2 plan budgets](measure-route-latency.md#set-the-route-budgets).
   At least 100 normal-load requests must succeed on the same attempts in
   both arms. The plan must hold one condition for [each dependency of the

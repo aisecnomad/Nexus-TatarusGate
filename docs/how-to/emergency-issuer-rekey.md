@@ -48,9 +48,10 @@ identifier on the revocation stream, is not built. Record both gaps against
    ([TD14](../kernel/known-limits.md#tatarus-tokend)). The only way to replace
    a suspect key sooner is the restart of each Token Service node in step 5.
    The new process generates a new working key and publishes only that key's
-   certificate, and the restart empties live trees and cumulative limits, so
-   every tree must start again
-   ([TD1](../kernel/known-limits.md#tatarus-tokend)).
+   certificate. The restart ends live trees and their local budgets. Shared
+   cumulative reservations remain on the original PostgreSQL writer. Follow
+   [Start a new tree after a restart](run-the-token-service.md#start-a-new-tree-after-a-restart)
+   when issuance resumes.
    `TokenService::rotate_working_key` and `retire_superseded_working_keys` are
    library calls. `tatarus-tokend` calls the first only from its timer, and
    nothing outside the tests calls the second, so neither can be asked for on

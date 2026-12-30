@@ -1,6 +1,8 @@
 """Pinned HTTPS collection, including refusal, queueing and retention boundaries."""
 
 import base64
+from copy import deepcopy
+from datetime import datetime, timezone
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
@@ -19,6 +21,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import collect_route_latency as collector
+from route_latency import BUDGETED_PLAN
 from test_route_latency import fixture
 
 
@@ -263,10 +266,80 @@ class InputsTests(unittest.TestCase):
         self.assertEqual(result["runs"], self.capture["runs"])
         for changed in (entries[:-1], entries + [entries[0]],
                         [{**entries[0], "file": "../arm.json"}, *entries[1:]],
+                        [{**entries[0], "sha256": None}, *entries[1:]],
                         [{**entries[0], "sha256": "0" * 64}, *entries[1:]]):
             manifest_pin = write_json(manifest, {"schema": "tatarus.route-arms.v1", "arms": changed})
             with self.subTest(changed=changed), self.assertRaises((ValueError, OSError)):
                 collector.assemble(self.plan, pin, manifest, manifest_pin)
+
+    def test_witnessed_assembly_requires_healthy_and_outage_coverage_for_both_arms(self):
+        pin, entries, manifest, legacy_pin = self.arms()
+        qualification_plan = {**self.plan, "scope": "measured", "profile": "test-environment",
+                              "schema": BUDGETED_PLAN}
+        with self.assertRaisesRegex(ValueError, "observed windows"):
+            collector.assemble(qualification_plan, pin, manifest, legacy_pin)
+        for entry in entries:
+            arm = json.loads((self.root / entry["file"]).read_bytes())
+            condition, side = arm["condition"], arm["arm"]
+            name = f"{condition}-{side}.monitor"
+            raw = f"Synthetic monitor for {condition} on {side}\n".encode()
+            (self.root / name).write_bytes(raw)
+            entry["window"] = {"arm": side, "condition": condition,
+                               "unavailable": [] if condition == "normal" else [condition],
+                               "from_utc": "2026-12-16T23:59:30Z", "through_utc": "2026-12-17T00:00:01Z",
+                               "evidence_file": name, "evidence_sha256": collector.sha(raw)}
+            # The observer records the completed outage after collection.
+            arm["collection"]["fault_evidence_sha256"] = None
+            entry["sha256"] = write_json(self.root / entry["file"], arm)
+
+        def assemble(rows):
+            manifest_pin = write_json(manifest, {"schema": "tatarus.route-arms.v2", "arms": rows})
+            return collector.assemble(self.plan, pin, manifest, manifest_pin)
+
+        self.assertEqual(assemble(entries)["runs"], self.capture["runs"])
+        for change in ({"from_utc": "2026-12-17T00:00:00.001Z"},
+                       {"through_utc": "2026-12-17T00:00:00.999Z"}, {"from_utc": "2026-12-17"},
+                       {"evidence_file": "../monitor"}, {"evidence_sha256": "a" * 64},
+                       {"arm": "baseline"}, {"condition": "normal"}, {"unavailable": []},
+                       {"unavailable": ["mint", "wal"]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                altered = deepcopy(entries)
+                altered[-1]["window"].update(change)
+                assemble(altered)
+        with self.assertRaises(ValueError):
+            assemble([{**entries[0], "window": entries[-1]["window"]}, *entries[1:]])
+
+        # Even with external coverage, the timestamps must fit the observed
+        # drain and cannot be replaced with a short interval after the fact.
+        entry = next(row for row in entries if row["file"] == "mint-gateway.json")
+        arm = json.loads((self.root / entry["file"]).read_bytes())
+        arm["collection"]["finished_at"] = "2026-12-17T00:00:00.010Z"
+        entry["sha256"] = write_json(self.root / entry["file"], arm)
+        with self.assertRaisesRegex(ValueError, "measured duration"):
+            assemble(entries)
+
+    def test_observer_must_cover_cache_expiry_before_a_revocation_or_openfga_outage(self):
+        raw = self.root / "monitor"
+        raw.write_bytes(b"test monitor")
+        start = collector.utc_stamp("2026-12-17T00:00:10Z")
+        end = collector.utc_stamp("2026-12-17T00:01:10Z")
+        for condition in ("revocation", "openfga"):
+            arm = {"arm": "baseline", "condition": condition}
+            window = {**arm, "unavailable": [condition], "from_utc": "2026-12-17T00:00:05Z",
+                      "through_utc": end.isoformat(), "evidence_file": raw.name,
+                      "evidence_sha256": collector.sha(raw.read_bytes())}
+            with self.subTest(condition=condition), self.assertRaisesRegex(ValueError, "cache expiry"):
+                collector.check_window(window, self.root, arm, start, end)
+            collector.check_window({**window, "from_utc": "2026-12-17T00:00:04.999999Z"},
+                                   self.root, arm, start, end)
+
+    def test_collection_observes_the_full_offered_window_with_an_early_final_offer(self):
+        plan = {**self.plan, "window_ms": 40, "warmup_ms": 0}
+        rows = [{"attempt": 1, "offset_ns": 0, "case_sha256": "case"}]
+        start = time.monotonic_ns()
+        samples, _ = collector.collect(plan, rows, {"case": BODY}, lambda _: "ok")
+        self.assertGreaterEqual(time.monotonic_ns() - start, plan["window_ms"] * 1_000_000)
+        self.assertEqual(samples[0]["outcome"], "ok")
 
     def test_queueing_and_all_failures_are_measured(self):
         plan = {**self.plan, "concurrency": 1, "warmup_ms": 0}
@@ -366,7 +439,7 @@ class HttpsTests(unittest.TestCase):
                 refused = refusal(self.headers, arrivals[-1]) if resource is not None else None
                 time.sleep(delay)
                 try:
-                    self.send_response(refused or status)
+                    self.send_response(refused or (status() if callable(status) else status))
                     self.send_header("Content-Length", str(len(response_body)))
                     self.end_headers()
                     if chunk_delay:
@@ -408,6 +481,68 @@ class HttpsTests(unittest.TestCase):
         return collector.HttpsCaller(url, self.root / "ca.pem", self.root / "client.pem",
                                      self.root / "client.key", pin or self.peer_pin, timeout,
                                      authority=authority)
+
+    def test_cli_pairs_a_healthy_and_failed_dependency_after_observation(self):
+        # This is an HTTPS fixture, with a switchable gateway response. Exercise
+        # actual requests and the p99 floor without recording deployment evidence.
+        condition = "normal"
+        urls = {"baseline": self.server(), "gateway": self.server(
+            status=lambda: 403 if condition == "connector" else 200)}
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        root = Path(work.name)
+        case_pin = collector.sha(BODY)
+        (root / f"{case_pin}.json").write_bytes(BODY)
+        rows = [{"attempt": i + 1, "offset_ns": i * 1_000_000, "case_sha256": case_pin}
+                for i in range(100)]
+        workload = "".join(f'{r["attempt"]} {r["offset_ns"]} {case_pin}\n' for r in rows)
+        schedule_pin = write_json(root / "schedule", {"schema": "tatarus.route-schedule.v1", "samples": rows})
+        for side in urls:
+            (root / side).write_bytes(side.encode())
+        limits = {"max_gateway_p99_ns": 10**10, "max_p99_difference_ns": 10**10,
+                  "max_paired_delta_p99_ns": 10**10, "max_baseline_errors": 0,
+                  "max_gateway_errors": 0, "min_paired_successes": 100}
+        plan, _ = fixture()
+        plan.update(schema=BUDGETED_PLAN, profile="test-environment", attempts=100,
+                    window_ms=100, concurrency=2, dependencies=["connector"],
+                    baseline_sha256=collector.sha(b"baseline"), workload_sha256=collector.sha(workload.encode()),
+                    collector_sha256=collector.sha(Path(collector.__file__).read_bytes()),
+                    budgets={"normal": limits, "connector": {**limits, "min_paired_successes": 0}})
+        plan["candidate"]["deployment_sha256"] = collector.sha(b"gateway")
+        plan_pin = write_json(root / "plan", plan)
+
+        def cli(output, *args):
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(collector.main(["--plan", str(root / "plan"), "--plan-sha256", plan_pin,
+                                                 "--output", str(root / output), *args]), 0)
+
+        entries = []
+        for condition in ("normal", "connector"):
+            unavailable = [] if condition == "normal" else [condition]
+            for side, url in urls.items():
+                name = f"{condition}-{side}.json"
+                start = datetime.now(timezone.utc).isoformat()
+                cli(name, "collect", "--schedule", str(root / "schedule"), "--schedule-sha256", schedule_pin,
+                    "--case-dir", str(root), "--arm", side, "--condition", condition,
+                    "--deployment-manifest", str(root / side), "--endpoint", url,
+                    "--ca", str(self.root / "ca.pem"), "--certificate", str(self.root / "client.pem"),
+                    "--key", str(self.root / "client.key"), "--server-leaf-sha256", self.peer_pin,
+                    "--timeout-ms", "3000")
+                end = datetime.now(timezone.utc).isoformat()
+                raw_name = name + ".monitor"
+                evidence_pin = write_json(root / raw_name, {"fixture_state": unavailable,
+                                                             "from_utc": start, "through_utc": end})
+                entries.append({"file": name, "sha256": collector.sha((root / name).read_bytes()),
+                                "window": {"arm": side, "condition": condition, "unavailable": unavailable,
+                                           "from_utc": start, "through_utc": end, "evidence_file": raw_name,
+                                           "evidence_sha256": evidence_pin}})
+        manifest_pin = write_json(root / "manifest", {"schema": "tatarus.route-arms.v2", "arms": entries})
+        cli("capture", "assemble", "--arms", str(root / "manifest"), "--arms-sha256", manifest_pin)
+        report = collector.compare(plan, json.loads((root / "capture").read_bytes()), plan_pin)
+        self.assertEqual(report["runs"]["normal"]["paired_successes"], 100)
+        self.assertEqual(report["runs"]["connector"]["gateway"]["denied"], 100)
+        self.assertEqual(report["runs"]["connector"]["baseline"]["successes"], 100)
+        self.assertFalse(report["release_authorized"])
 
     def test_headers_agree_with_the_body_as_a_gateway_requires(self):
         url = self.server(resource="records.internal")

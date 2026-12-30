@@ -2010,6 +2010,7 @@ def run_installation(private, chart, archive, images, revision, manifest_sha, *,
             # Keep the original read receipt unchanged. This regression is
             # confined to the disposable fixture and grants no claim credit.
             import claim_installation
+            import claim_failover
             import qualify_claims
             import qualify_kind
 
@@ -2020,7 +2021,7 @@ def run_installation(private, chart, archive, images, revision, manifest_sha, *,
                          "environment": qualify_kind.ENVIRONMENT}
             if not qualify_kind.save_inventory(client, private, candidate)["accepted"]:
                 raise RuntimeError("cluster inventory diagnostic failed")
-            checks = qualify_claims.exercise_claims(client, fixture, uids, minutes=1)
+            checks = qualify_claims.exercise_claims(client, fixture, uids, minutes=1, measure_latency=True)
             wal_diag = checks["wal_failover"]
             gw_diag = checks["gateway_after_ack"]
             if (wal_diag["reads_during_pause"] != wal_diag["replicas_exercised"]
@@ -2037,11 +2038,24 @@ def run_installation(private, chart, archive, images, revision, manifest_sha, *,
             outcomes = after.pop("evidence_checks")
             if before != after or set(outcomes) != set(qualify_kind.OPEN_CLAIMS):
                 raise RuntimeError("deployment changed or claim checks incomplete")
+            if checks["write_authority"] != receipt["write_authority"]:
+                raise RuntimeError("write authority refusals changed during claim checks")
+            # The commissioning receipt and original-Pod evidence are finalized before
+            # deliberately replacing the Token Service process on the same private volume.
+            receipt["token_service_restart"] = claim_failover.token_service_restart(client, fixture, uids)
+            receipt["read_latency"] = checks["wal_failover"].pop("read_latency")
+            receipt["read_latency"]["deployment_sha256"] = candidate["deployment_sha256"]
             print("Verified the installed workloads and ran all ten evidence checks.")
             print(json.dumps({"write_authority": checks["write_authority"],
+                              "token_service_restart": receipt["token_service_restart"],
                               "gateway_after_ack": checks["gateway_after_ack"],
-                              "wal_failover": checks["wal_failover"]}, sort_keys=True))
+                              "wal_failover": checks["wal_failover"],
+                              "read_latency": {condition: {"p99_ns": sample["p99_ns"], "successes": sample["successes"]}
+                                               for condition, sample in receipt["read_latency"]["conditions"].items()}},
+                             sort_keys=True))
         if receipt["success"] and write_envoy is not None:
+            if review is None:
+                raise RuntimeError("write pilot requires policy review metadata")
             import write_pilot
 
             receipt["approved_write_pilot"] = write_pilot.run(kube, fixture, archive, service, write_envoy, review)

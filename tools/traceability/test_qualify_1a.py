@@ -93,10 +93,37 @@ def route(root, candidate, qualification="production", *, armed=False):
         return {"baseline": {"deployment_sha256": "c" * 64, "samples": samples},
                 "gateway": {"deployment_sha256": candidate["deployment_sha256"], "samples": gateway}}
 
-    return {"schema": "tatarus.route-capture.v1", "scope": "measured",
-            "plan_sha256": write(root / "RC-10.plan", plan), "candidate": candidate,
-            "runs": {**{name: pair("ok") for name in ("normal", *served)},
-                     **{name: pair("timeout") for name in refused}}}
+    capture = {"schema": review.route_latency.WITNESSED_CAPTURE, "scope": "measured",
+               "plan_sha256": write(root / "RC-10.plan", plan), "candidate": candidate,
+               "runs": {**{name: pair("ok") for name in ("normal", *served)},
+                        **{name: pair("timeout") for name in refused}}}
+    route_sources(root, plan, capture)
+    return capture
+
+
+def route_sources(root, plan, capture):
+    """Temporary caller observations used only by tests of the actual qualification parser."""
+    windows = {"schema": "tatarus.route-windows.v1", "plan_sha256": capture["plan_sha256"],
+               "scope": capture["scope"], "runs": {}}
+    start = 10_000_000_000
+    for condition, pair in capture["runs"].items():
+        for arm, result in pair.items():
+            run = f"{condition}-{arm}"
+            raw = []
+            for row in result["samples"]:
+                sample = row.copy()
+                sample["started_ns"] = start + sample["offset_ns"]
+                sample["finished_ns"] = sample["started_ns"] + sample.pop("elapsed_ns")
+                raw.append(sample)
+            identity = {"condition": condition, "arm": arm, "deployment_sha256": result["deployment_sha256"]}
+            trace = {**identity, "schema": "tatarus.route-arm.v1", "scope": capture["scope"],
+                     "plan_sha256": capture["plan_sha256"], "run_id": run, "start_ns": start,
+                     "collector_sha256": plan["collector_sha256"], "samples": raw}
+            absent = [] if condition == "normal" else [condition]
+            windows["runs"][run] = {**identity, "from_ns": 1, "through_ns": start + 1_000_000_000,
+                                    "unavailable": absent, "trace_sha256": write(root / f"{run}.trace", trace),
+                                    "evidence_sha256": write(root / f"{run}.monitor", {"fixture": absent})}
+    capture["sources_sha256"] = write(root / "RC-10.sources", windows)
 
 
 def node(name, **changes):
@@ -406,8 +433,7 @@ class Review(unittest.TestCase):
         plan = read(path)
         for selected, other in (("production", "test-environment"), ("test-environment", "production")):
             with self.subTest(profile=selected):
-                pin = write(path, plan | {"profile": selected})
-                self.change("RC-10", lambda capture: capture.update(plan_sha256=pin))
+                self.change_route(lambda current, runs: current.update(profile=selected))
                 review.inspect(self.root, "RC-10", self.identity, qualification=selected)
                 with self.assertRaisesRegex(ValueError, "profile"):
                     review.inspect(self.root, "RC-10", self.identity, qualification=other)
@@ -443,6 +469,53 @@ class Review(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "RC-10"):
             self.check()
 
+    def test_release_review_replays_sources_even_when_compact_route_meets_every_budget(self):
+        def change_one_observation(capture):
+            capture["runs"]["normal"]["gateway"]["samples"][0]["elapsed_ns"] = 1501
+
+        def legacy_capture(capture):
+            del capture["sources_sha256"]
+            capture["schema"] = "tatarus.route-capture.v1"
+
+        self.change("RC-10", change_one_observation)
+        with self.assertRaisesRegex(ValueError, "monitored arm records"):
+            review.inspect(self.root, "RC-10", self.identity)
+        self.stage()
+        self.change("RC-10", legacy_capture)
+        with self.assertRaisesRegex(ValueError, "observed route sources"):
+            review.inspect(self.root, "RC-10", self.identity)
+        self.stage()
+        monitor = self.root / "normal-gateway.monitor"
+        monitor.write_bytes(monitor.read_bytes() + b" ")
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            review.inspect(self.root, "RC-10", self.identity)
+
+    def test_qualification_reopens_https_arm_files_and_their_post_run_monitors(self):
+        capture = read(self.root / "RC-10.capture")
+        entries = []
+        for condition, pair in capture["runs"].items():
+            for side, observation in pair.items():
+                name = f"{condition}-{side}"
+                monitor = self.root / f"{name}.monitor"
+                timing = {"started_at": "2026-12-17T00:00:10Z", "finished_at": "2026-12-17T00:00:11Z",
+                          "warmup_attempts": 0, "endpoint_sha256": "b" * 64, "server_leaf_sha256": "e" * 64,
+                          "protocol": "https-mtls-http1.1-fresh-connection", "fault_evidence_sha256": None,
+                          "python_version": "3.12.0", "release_authorized": False}
+                arm = {"schema": "tatarus.route-arm.v1", "plan_sha256": capture["plan_sha256"], "arm": side,
+                       "condition": condition, "observation": observation, "collection": timing}
+                entries.append({"file": name, "sha256": write(self.root / name, arm),
+                                "window": {"arm": side, "condition": condition,
+                                           "unavailable": [] if condition == "normal" else [condition],
+                                           "from_utc": "2026-12-17T00:00:00Z", "through_utc": timing["finished_at"],
+                                           "evidence_file": monitor.name,
+                                           "evidence_sha256": hashlib.sha256(monitor.read_bytes()).hexdigest()}})
+        pin = write(self.root / "RC-10.sources", {"schema": "tatarus.route-arms.v2", "arms": entries})
+        self.change("RC-10", lambda capture: capture.update(sources_sha256=pin))
+        self.assertEqual(review.inspect(self.root, "RC-10", self.identity)[2]["normal"]["paired_successes"], 100)
+        (self.root / "revocation-gateway.monitor").write_bytes(b"altered fixture observations")
+        with self.assertRaisesRegex(ValueError, "monitor evidence"):
+            review.inspect(self.root, "RC-10", self.identity)
+
     def test_route_outage_budget_miss_is_reported_and_refuses_review(self):
         # A smaller baseline p99 alone can make the measured added p99 excessive.
         def change(capture):
@@ -467,6 +540,7 @@ class Review(unittest.TestCase):
         def change(capture):
             edit(plan, capture["runs"])
             capture["plan_sha256"] = write(self.root / "RC-10.plan", plan)
+            route_sources(self.root, plan, capture)
 
         self.change("RC-10", change)
 

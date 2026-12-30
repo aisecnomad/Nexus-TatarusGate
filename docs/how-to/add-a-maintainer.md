@@ -1,9 +1,8 @@
 # How to add the second maintainer
 
 The `main` [ruleset](../governance/branch-protection.md) requires a pull request, a strict
-`Verified CI` gate, CodeQL and resolved review threads, but today requires
-**zero approving reviews** — a documented, deliberate gap while the repository
-has one maintainer. [SECURITY.md](../../SECURITY.md) keeps two `main` review settings on the
+`Verified CI` gate, CodeQL and resolved review threads. The pre-activation
+ruleset requires **zero approving reviews**. [SECURITY.md](../../SECURITY.md) keeps two `main` review settings on the
 list of controls that must be in place before any release publication: one
 approving review per pull request, and approval of the most recent push. The
 committed baseline that carries both is
@@ -35,8 +34,9 @@ A successful plan cannot be used as evidence of live enforcement.
 - The second maintainer has accepted an invitation with at least **Write**
   permission and has demonstrated the repository's own custody expectations
   (commit identity, 2FA on the GitHub account).
-- You run this on the repository owner's account, with the `gh` CLI
-  authenticated (`gh auth status` shows the owner).
+- You run this on the repository owner's account. Its `gh` credential needs
+  repository **Administration: write** to update the ruleset. An integration
+  authenticated as the owner may still return HTTP 403 for that operation.
 - Announce the change ahead of time in the coordination ledger (issue
   [#1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1)) so there is a record before any
   settings change.
@@ -55,7 +55,22 @@ From a clean checkout of `main`:
      --jq '{enforcement, bypass_actors, review: [.rules[] | select(.type == "pull_request") | .parameters]}'
    ```
 
-2. **Turn on the gate.** The script exports the current ruleset to a
+2. **Preview the change with the independent maintainer's login.** Replace
+   the placeholder with the accepted collaborator's GitHub login.
+
+   ```bash
+   export REVIEWER=SECOND_MAINTAINER_LOGIN
+   tools/governance/apply-review-gate.sh --plan
+   ```
+
+   The plan lists the matching account on stderr and prints the proposed
+   ruleset JSON on stdout. It reads every page of direct collaborators and
+   verifies that the named account can push, has type `User`, and differs
+   from the authenticated operator. Confirm separately who controls that
+   account. The plan makes only read requests to GitHub.
+
+3. **Turn on the gate.** Keep `REVIEWER` exported. The script checks its
+   current access again and exports the current ruleset to a
    snapshot first — keep that file; it is the rollback path.
 
    ```bash
@@ -80,12 +95,12 @@ From a clean checkout of `main`:
    `docs/governance/recommended-ruleset.json` and passes
    `tools/ci/check_main_ruleset.py`, the checker that page prescribes.
 
-3. **Spot-check in the UI.** `Settings → Rules → Rulesets → main` should show
+4. **Spot-check in the UI.** `Settings → Rules → Rulesets → main` should show
    one approving review, stale-review dismissal, last-push approval, thread
    resolution, CodeQL, code quality, Copilot review, and the strict
    `Verified CI` required check.
 
-4. **Prove the gate with a pull request.** Open a trivial PR (this runbook or
+5. **Prove the gate with a pull request.** Open a trivial PR (this runbook or
    a typo). It must not be mergeable until the second maintainer approves the
    most recent push and `Verified CI` is green on an up-to-date head.
 
