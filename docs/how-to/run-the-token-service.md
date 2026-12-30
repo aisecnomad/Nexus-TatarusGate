@@ -244,9 +244,14 @@ PIN file. Keep the PIN out of arguments, values and ConfigMaps.
 The process verifies hardware roots and the node certificate, checks the
 public point, signs a fresh challenge and verifies the result before use.
 Every signature is verified against the pinned public key. A missing or
-incompatible device cannot trigger a file fallback. Processor reload reopens
-the selected source and rotates the same verified key into the WAL and receipt
-spool. An unsuccessful reload retains the last verified key.
+incompatible device cannot trigger a file fallback. Processor reload opens
+one verified signer for the WAL and receipt spool. The spool processes its
+rotation asynchronously. Confirm that both writers use the new key before
+retiring the old one. PKCS#11 signing is synchronous and can block before
+the WAL append deadline begins. Configure finite vendor I/O timeouts and
+test device loss under load. Use a separate
+[hardware checkpoint signer](reconcile-replicas.md#run-the-packaged-auditor)
+for the auditor.
 
 Exercise both services on the intended device under load before enabling
 writes. Check that loss of the device prevents an unrecorded dispatch, then

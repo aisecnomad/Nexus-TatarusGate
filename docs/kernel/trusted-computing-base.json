@@ -225,6 +225,7 @@
       "tatarus-core",
       "tatarus-crypto",
       "tatarus-idp-events",
+      "tatarus-keymanager-pkcs11",
       "tatarus-net",
       "tatarus-pap",
       "tatarus-policy",
@@ -522,7 +523,8 @@
       "linked_by": [
         "tatarus-devproxy",
         "tatarus-extproc-server",
-        "tatarus-tokend"
+        "tatarus-tokend",
+        "tatarusctl"
       ]
     },
     "tatarus-legal-hold": {

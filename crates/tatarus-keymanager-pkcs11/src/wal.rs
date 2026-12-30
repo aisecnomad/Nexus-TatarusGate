@@ -15,6 +15,7 @@ use tatarus_crypto::{PublicKey, SignError, SignatureAlgorithm, Signer, random::r
 
 use crate::manager::{
     Pkcs11Error, SessionMode, find_optional, find_private, open_session, refuse_extractable,
+    validate_label,
 };
 
 /// Select one existing Ed25519 key pair on an authenticated hardware slot.
@@ -68,20 +69,7 @@ impl Pkcs11WalSigner {
         if expected.algorithm() != SignatureAlgorithm::Ed25519 {
             return Err(Pkcs11Error::KeyMismatch);
         }
-        // cryptoki decodes CK_TOKEN_INFO's label with from_utf8_lossy.
-        // Never select a token through a replacement for invalid bytes.
-        if config.token_label.contains(char::REPLACEMENT_CHARACTER) {
-            return Err(Pkcs11Error::InvalidLabel);
-        }
-        for (label, limit) in [(&config.token_label, 32), (&config.key_label, 128)] {
-            if label.is_empty()
-                || label.len() > limit
-                || label.trim() != label
-                || label.chars().any(char::is_control)
-            {
-                return Err(Pkcs11Error::InvalidLabel);
-            }
-        }
+        validate_label(&config.key_label, 128)?;
         let (pkcs11, session, custody) = open_session(
             &config.module,
             &config.token_label,

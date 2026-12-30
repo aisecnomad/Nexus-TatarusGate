@@ -3615,6 +3615,7 @@ dependencies = [
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-devpki",
+ "tatarus-keymanager-pkcs11",
  "tatarus-net",
  "tatarus-pap",
  "tatarus-policy",

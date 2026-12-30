@@ -33,7 +33,8 @@ duplicate JSON keys, missing inputs and changed signed membership fail.
 | `trust_roots`, `trust_roots_sha256` | Trusted root document path and its independently obtained SHA-256 digest, written as 64 lowercase hex characters with no prefix. |
 | `access`, `deployment` | Signed WAL access document and the exact deployment it authorizes. |
 | `replicas` | Array of `host`, `port` and `identity` objects containing every replica in the signed membership, exactly once. A quorum subset is insufficient. |
-| `checkpoint_key` | Dedicated ES256 PKCS#8 LedgerCheckpoint private key, with owner-only access and one filesystem link. It must match an active pinned root. |
+| `checkpoint_key` | Evaluation roots only. Dedicated ES256 PKCS#8 LedgerCheckpoint private key, with owner-only access and one filesystem link. |
+| `checkpoint_pkcs11` | Hardware roots only. An object containing the trusted absolute `module` path, exact `token_label` and private `pin_file` path. |
 | `witness_dir` | Pre-created owner-only directory, normally mode `0700`, retained independently of WAL data and scan output. Protect it from deletion, rollback and substitution. |
 | `receipt_stream` | Protected JSON array of signed receipt events described below, at most 16 MiB and 10,000 events. |
 | `max_copies` | Between 1 and 10,000, counting all replica copies, including duplicates. Exceeding the bound fails the scan. |
@@ -41,11 +42,20 @@ duplicate JSON keys, missing inputs and changed signed membership fail.
 | `test_environment_evaluation_custody` | Defaults to `false`. Only the [test-environment approval pilot](qualify-test-environment-1a.md) uses `true`. Use a separate witness directory and check the profile in the report. A production checkpoint cannot continue a test history. |
 
 The configuration and trusted files must be owned by the audit account
-and protected from group or other writes. The file-backed signing key is
-**evaluation custody**: this command refuses trust roots that declare
-hardware custody. Use an independently reviewed key-manager integration
-through the library API below when that custody is required. The command
-cannot turn a key file into an HSM-backed signer.
+and protected from group or other writes. Configure exactly one checkpoint
+source. The auditor checks its public key against the active pinned ledger
+roots and verifies the resulting signature before advancing the witness.
+
+For hardware custody, provision a dedicated P-256 signing pair labelled
+`tatarus.root.ledger_checkpoint` in a separate partition for the audit
+identity. Verify hardware generation, non-exportability and the public
+key independently. The vendor module must report a hardware slot and
+hardware ECDSA signing. Install the reviewed module and configure finite
+provider timeouts. The reader uses a read-only session. It cannot provision
+keys through this interface or sign under any other root class. It refuses
+a software slot and never falls back to a key file. A hardware-backed
+checkpoint still requires independent review of the actual receipt stream,
+membership, backend effects and witness history.
 
 The receipt stream contains ordered events of the form
 `{"kind":"register","value":NodeChain}` and

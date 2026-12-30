@@ -1,5 +1,5 @@
 # Diagnostics only. No claim is awarded and no release authority is granted.
-name: Test-environment claim qualification
+name: Test-environment claim diagnostics
 
 on:
   workflow_dispatch:

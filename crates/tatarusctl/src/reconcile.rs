@@ -27,7 +27,7 @@ use tatarus_core::{
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
     DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, RootSigner, Secret,
-    SignatureAlgorithm, SigningKey, sha256,
+    SignatureAlgorithm, Signer, SigningKey, sha256,
 };
 use tatarus_net::{Address, Client, IdentityPaths, IdentitySource};
 use tatarus_revocation_state::local_file;
@@ -119,7 +119,9 @@ struct Config {
     deployment: String,
     replicas: Vec<Peer>,
     /// Dedicated ES256 PKCS#8 LedgerCheckpoint key, never other root keys.
-    checkpoint_key: PathBuf,
+    checkpoint_key: Option<PathBuf>,
+    /// Dedicated hardware checkpoint signer. The PIN never appears in the configuration.
+    checkpoint_pkcs11: Option<CheckpointToken>,
     witness_dir: PathBuf,
     receipt_stream: PathBuf,
     max_copies: u64,
@@ -421,6 +423,40 @@ impl CheckpointStore {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointToken {
+    module: PathBuf,
+    token_label: String,
+    pin_file: PathBuf,
+}
+
+fn checkpoint_manager(
+    custody: KeyCustody,
+    file: Option<&Path>,
+    token: Option<&CheckpointToken>,
+    caller: SpiffeId,
+) -> Result<Box<dyn KeyManager>> {
+    match (custody, file, token) {
+        (KeyCustody::Evaluation, Some(path), None) => Ok(Box::new(key(path, caller)?)),
+        (KeyCustody::Hardware, None, Some(settings)) => {
+            let manager = tatarus_keymanager_pkcs11::Pkcs11CheckpointKey::open(
+                &settings.module,
+                &settings.token_label,
+                &settings.pin_file,
+                caller,
+            )
+            .context("open the hardware ledger checkpoint key")?;
+            ensure!(
+                manager.custody() == custody,
+                "unexpected checkpoint key custody"
+            );
+            Ok(Box::new(manager))
+        }
+        _ => anyhow::bail!("select exactly one checkpoint key matching the pinned root custody"),
+    }
+}
+
 /// This evaluation-custody manager has only the dedicated checkpoint key.
 struct CheckpointKey {
     key: SigningKey,
@@ -668,10 +704,10 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         &read(&config.trust_roots, 1024 * 1024)?,
         &config.trust_roots_sha256,
     )?;
-    ensure!(
-        roots.custody() == KeyCustody::Evaluation,
-        "a file-backed checkpoint key cannot satisfy hardware-custody trust roots"
-    );
+    let profile = tatarus_wal::WalProfile::for_deployment(
+        &roots,
+        config.test_environment_evaluation_custody,
+    )?;
     let access = SignedAccess::load(&read(&config.access, 512 * 1024)?, &roots, now)?;
     let membership: BTreeSet<_> = config.replicas.iter().map(|r| r.identity.clone()).collect();
     ensure!(
@@ -705,7 +741,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
             private_key: config.identity.private_key,
             trust_bundle: config.identity.trust_bundle,
         },
-        clock,
+        Arc::clone(&clock),
     )?;
     ensure!(
         identity.current().spiffe_id() == &config.identity.spiffe_id
@@ -714,16 +750,25 @@ pub(crate) async fn run(args: Args) -> Result<()> {
             && !membership.contains(&config.identity.spiffe_id),
         "audit identity is not the enrolled reader"
     );
-    let manager = key(&config.checkpoint_key, config.identity.spiffe_id.clone())?;
+    let manager = checkpoint_manager(
+        roots.custody(),
+        config.checkpoint_key.as_deref(),
+        config.checkpoint_pkcs11.as_ref(),
+        config.identity.spiffe_id.clone(),
+    )?;
     let signer = RootSigner::new(
-        &manager,
+        manager.as_ref(),
         RootKeyClass::LedgerCheckpoint,
         &config.identity.spiffe_id,
     )?;
-    ensure!(
+    let checkpoint_key = signer.public_key();
+    let active_at = |at| {
         roots
-            .roots_for(RootKeyClass::LedgerCheckpoint, now)
-            .any(|r| r.key == manager.key.public_key()),
+            .roots_for(RootKeyClass::LedgerCheckpoint, at)
+            .any(|r| r.key == checkpoint_key)
+    };
+    ensure!(
+        active_at(now),
         "checkpoint key is not an active pinned ledger root"
     );
     let (ledger, receipts) = receipt_ledger(
@@ -749,10 +794,6 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         _ => anyhow::bail!("previous checkpoint and independent pin are required"),
     };
     let transport = MtlsTransport::new(Client::new(identity));
-    let profile = tatarus_wal::WalProfile::for_deployment(
-        &roots,
-        config.test_environment_evaluation_custody,
-    )?;
     let reader = UnionReader::new(replication, &roots, &grants, config.max_copies)
         .with_profile(profile)
         .require_access_document(applied.0, applied.1);
@@ -780,7 +821,18 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         .all(|head| head.dropped_bytes_at_open == 0 && head.conflicts_refused == 0);
     let clean = report.is_clean() && health_clean;
     let checkpoint = if union.unverified().is_empty() {
-        Some(union.sign_checkpoint(&signer)?)
+        let signing = clock.now();
+        ensure!(
+            signing >= now && active_at(signing),
+            "checkpoint root or clock changed during scan"
+        );
+        let signed = union.sign_checkpoint(&signer)?;
+        // Check the actual signature before publishing or advancing either store.
+        // The independent prior pin was already checked before the scan.
+        let completed = clock.now();
+        ensure!(completed >= signing, "clock moved backwards while signing");
+        ReplicaCheckpoint::verify(&signed, sha256(&signed.payload), &roots, completed)?;
+        Some(signed)
     } else {
         None
     };
@@ -1088,6 +1140,41 @@ mod tests {
         crate::write_new(&file, br#"{"checkpoint":"x","checkpoint":"y","at":1}"#).unwrap();
         assert!(json::<Witness>(&file, 4096).is_err());
         assert!(read(&file, 2).is_err());
+    }
+
+    #[test]
+    fn checkpoint_sources_are_exclusive_and_must_match_custody() {
+        let caller = SpiffeId::parse("spiffe://example.test/ns/audit/sa/reader").unwrap();
+        let file = Some(Path::new("must-not-be-opened"));
+        let spec = CheckpointToken {
+            module: "absent".into(),
+            token_label: "checkpoint".into(),
+            pin_file: "absent".into(),
+        };
+        for (custody, path, token) in [
+            (KeyCustody::Evaluation, None, None),
+            (KeyCustody::Hardware, None, None),
+            (KeyCustody::Hardware, file, None),
+            (KeyCustody::Evaluation, None, Some(&spec)),
+            (KeyCustody::Evaluation, file, Some(&spec)),
+            (KeyCustody::Hardware, file, Some(&spec)),
+        ] {
+            let error = checkpoint_manager(custody, path, token, caller.clone())
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("exactly one checkpoint key"));
+        }
+        let error = checkpoint_manager(KeyCustody::Hardware, None, Some(&spec), caller)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("hardware ledger checkpoint"));
+        assert!(
+            serde_json::from_value::<CheckpointToken>(serde_json::json!({
+                "module":"/trusted/lib.so","token_label":"ledger","pin_file":"/private/pin",
+                "pin":"forbidden"
+            }))
+            .is_err()
+        );
     }
 
     #[test]

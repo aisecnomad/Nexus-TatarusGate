@@ -76,7 +76,7 @@ The boundary is written where the build reads it, and this tool checks each part
 | `tatarus-inference` | `tatarus-inspectd` |
 | `tatarus-inspectd` | `tatarus-inspectd` |
 | `tatarus-inspection` | `tatarus-connector`, `tatarus-devproxy`, `tatarus-engined`, `tatarus-extproc-server`, `tatarus-inspectd`, `tatarus-tokend` |
-| `tatarus-keymanager-pkcs11` | `tatarus-devproxy`, `tatarus-extproc-server`, `tatarus-tokend` |
+| `tatarus-keymanager-pkcs11` | `tatarus-devproxy`, `tatarus-extproc-server`, `tatarus-tokend`, `tatarusctl` |
 | `tatarus-mcp` | `tatarus-connector`, `tatarus-devproxy`, `tatarus-engined`, `tatarus-extproc-server`, `tatarus-tokend` |
 | `tatarus-middleware` | `tatarus-hook` |
 | `tatarus-net` | `tatarus-approval-verifier`, `tatarus-connector`, `tatarus-devproxy`, `tatarus-engined`, `tatarus-extproc-server`, `tatarus-inspectd`, `tatarus-sidecar`, `tatarus-tokend`, `tatarus-wald`, `tatarusctl` |
