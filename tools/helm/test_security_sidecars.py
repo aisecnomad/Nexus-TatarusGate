@@ -41,10 +41,16 @@ def named(items: list[dict]) -> dict[str, dict]:
 class SecuritySidecars(unittest.TestCase):
     def test_default_chart_does_not_add_security_processes_or_mounts(self):
         pod = processor(chart.render())
+        self.assertEqual(pod["securityContext"]["fsGroup"], 10011)
         self.assertEqual(set(named(pod["containers"])), {"processor"})
         self.assertEqual(set(named(pod["initContainers"])), {"stage-inputs"})
         self.assertFalse({"opa-socket", "ledger-socket", "ledger-data", "ledger-head"}
                          & named(pod["volumes"]).keys())
+        runtime = named(named(pod["containers"])["processor"]["volumeMounts"])["state"]
+        self.assertEqual(runtime, {"name": "state", "mountPath": "/var/lib/tatarus/private",
+                                   "subPath": "private"})
+        staged = named(named(pod["initContainers"])["stage-inputs"]["volumeMounts"])["state"]
+        self.assertEqual(staged, {"name": "state", "mountPath": "/var/lib/tatarus"})
 
     def test_armed_processor_resumes_accounting_without_automatic_reinitialization(self):
         pod = processor(chart.render({"evaluationAdapters": False,
@@ -54,6 +60,10 @@ class SecuritySidecars(unittest.TestCase):
                          "/var/lib/tatarus/private/accounting")
         self.assertNotIn("--initialize-accounting", args)
         self.assertNotIn("--evaluation-adapters", args)
+        self.assertEqual(pod["securityContext"]["fsGroup"], 10011)
+        state = named(named(pod["containers"])["processor"]["volumeMounts"])["state"]
+        self.assertEqual((state["mountPath"], state["subPath"]),
+                         ("/var/lib/tatarus/private", "private"))
         staging = named(pod["initContainers"])["stage-inputs"]["args"]
         self.assertIn("0700:/var/lib/tatarus/private/accounting", staging)
         # Budget configuration must not accidentally control unrelated role
@@ -68,6 +78,9 @@ class SecuritySidecars(unittest.TestCase):
             "runAsUser", pod["securityContext"]["runAsUser"])
             for name, value in containers.items()}
         self.assertEqual(uids, {"processor": 10011, "opa": 10016, "ledger": 10017})
+        # Kubelet applies this group and setgid to each volume root before
+        # staging. The private socket children inherit the shared group.
+        self.assertEqual(pod["securityContext"]["fsGroup"], 12001)
         self.assertEqual(pod["securityContext"]["supplementalGroups"], [12001])
         self.assertFalse(pod["automountServiceAccountToken"])
         for name in ("opa", "ledger"):
@@ -79,13 +92,17 @@ class SecuritySidecars(unittest.TestCase):
         init = named(pod["initContainers"])
         self.assertEqual(init["stage-opa"]["securityContext"]["runAsUser"], 10016)
         self.assertEqual(init["stage-ledger"]["securityContext"]["runAsUser"], 10017)
+        for name in ("stage-opa", "stage-ledger"):
+            self.assertEqual(init[name]["securityContext"]["runAsGroup"], 12001)
 
     def test_processor_can_connect_but_cannot_replace_sidecar_sockets_or_read_keys(self):
         containers = named(processor(chart.render(armed()))["containers"])
         mounts = {name: named(value["volumeMounts"]) for name, value in containers.items()}
-        for volume, destination in (("opa-socket", "/run/opa"), ("ledger-socket", "/run/ledger")):
+        for volume, destination in (("opa-socket", "/run/opa/private"),
+                                    ("ledger-socket", "/run/ledger/private")):
             self.assertTrue(mounts["processor"][volume]["readOnly"])
             self.assertEqual(mounts["processor"][volume]["mountPath"], destination)
+            self.assertEqual(mounts["processor"][volume]["subPath"], "private")
         self.assertFalse({"opa-private", "opa-source", "ledger-private", "ledger-source",
                           "ledger-secret", "ledger-data", "ledger-head"}
                          & mounts["processor"].keys())
@@ -94,6 +111,14 @@ class SecuritySidecars(unittest.TestCase):
                          {"ledger-private", "ledger-socket", "ledger-data", "ledger-head"})
         self.assertFalse(mounts["opa"]["opa-socket"].get("readOnly", False))
         self.assertFalse(mounts["ledger"]["ledger-socket"].get("readOnly", False))
+        for role, volume, destination in (
+            ("opa", "opa-socket", "/run/opa/private"),
+            ("ledger", "ledger-socket", "/run/ledger/private"),
+            ("ledger", "ledger-data", "/var/lib/ledger/data/private"),
+            ("ledger", "ledger-head", "/var/lib/ledger/head/private"),
+        ):
+            self.assertEqual(mounts[role][volume], {"name": volume,
+                "mountPath": destination, "subPath": "private"})
 
     def test_sidecar_inputs_are_staged_private_and_state_heads_are_independent(self):
         pod = processor(chart.render(armed()))
@@ -115,6 +140,14 @@ class SecuritySidecars(unittest.TestCase):
         self.assertIn("0700:/var/lib/ledger/head/private", ledger["args"])
         self.assertIn("0750:/run/ledger/private", ledger["args"])
         self.assertIn("0750:/run/opa/private", init["stage-opa"]["args"])
+        for role, volume, destination in (
+            ("stage-opa", "opa-socket", "/run/opa"),
+            ("stage-ledger", "ledger-socket", "/run/ledger"),
+            ("stage-ledger", "ledger-data", "/var/lib/ledger/data"),
+            ("stage-ledger", "ledger-head", "/var/lib/ledger/head"),
+        ):
+            mount = named(init[role]["volumeMounts"])[volume]
+            self.assertEqual(mount, {"name": volume, "mountPath": destination})
         for container in (named(pod["containers"])["opa"], named(pod["containers"])["ledger"]):
             inputs = next(mount for mount in container["volumeMounts"] if mount["mountPath"] == "/run/tatarus")
             self.assertTrue(inputs["readOnly"])

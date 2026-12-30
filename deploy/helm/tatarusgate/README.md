@@ -25,6 +25,16 @@ resets the accounting file. Follow the [one-time full-configuration ceremony](..
 before ordinary resume. The deployment collector refuses `--initialize-accounting`
 during evidence collection. One persistent local journal does not enable replicas.
 
+Only the staging init container mounts the processor's whole state claim. It
+creates or repairs the owned `private` directory as mode `0700`; the serving
+processor mounts that `subPath` directly at `/var/lib/tatarus/private`. The
+filesystem ancestors of this bind mount come from the read-only image, rather
+than the group-writable PVC root that Kubernetes prepares for `fsGroup`.
+Existing state stays at the same location on the claim. Staging refuses a
+symlink or a private directory owned by another UID; it does not change
+ownership, erase state or reset accounting. Correct ownership offline before
+starting a restored claim.
+
 `securitySidecars.enabled=true` adds OPA and the durable receiver without exposing
 either on TCP. Supply its verified `opaImage` by digest, distinct `opaConfigMap`,
 `ledgerConfigMap` and `ledgerSecret`, and independently protected `ledgerDataClaim`
@@ -34,6 +44,39 @@ files under their own UIDs. See [receipt receiver commissioning](../../../docs/h
 for hardware custody, roster, explicit initialization, capacity planning and export.
 The default ledger memory limit is3GiB; review the configured reservation and
 runtime headroom before installation.
+
+Sidecar Pods use `fsGroup: 12001`. Kubelet's setgid volume roots let the staged
+socket directories inherit that shared group. OPA owns its `private` socket
+directory as UID `10016`, and the ledger owns its socket directory as UID
+`10017`, each mode `0750`. Their runtime mounts, including the processor's
+read-only peer mounts, expose only this `private` subpath. The ledger similarly
+mounts the `private` subpath of each journal claim at the existing
+`/var/lib/ledger/data/private` and `/var/lib/ledger/head/private` paths, owned by
+UID `10017` with mode `0700`. These writable state and socket volume roots are
+visible only during staging.
+This layout keeps writable `fsGroup` roots out of the runtime paths checked by
+the accounting and receiver guards. Keep the image's `/run` and `/var/lib`
+ancestors owned by root with no group/world write permission; unsafe images or
+incorrectly provisioned private children fail closed. Pods without security
+sidecars retain their existing filesystem group.
+
+Before mounting an existing initialized claim, fence its old writer and have
+the storage administrator provision the claim root offline with the planned
+filesystem group and setgid/group access, for example GID `12001` and mode
+`2770` for a sidecar Pod. This is particularly necessary when enabling sidecars
+on a processor previously using `fsGroup: 10011`. Preserve the private children's
+documented UIDs, directory modes and original owner-only file modes, including
+`0600` journal files. The root must already satisfy `OnRootMismatch` so kubelet
+does not recursively change these files on the next mount. Ordinary Pod staging
+does not repair journal file modes, change ownership or initialize/reset stores;
+altered files must cause startup refusal and reviewed offline recovery.
+
+CSI drivers that delegate filesystem-group handling can ignore
+`fsGroupChangePolicy`. Verify the actual driver's ownership, setgid and mount
+behavior, including that private file modes survive replacement, during live
+qualification. The chart's policy and subpath layout do not guarantee that a
+storage driver preserves those invariants. Do not grant init containers root
+or extra capabilities to work around a driver that changes private state.
 
 When the scheduled reconciler is enabled, its witness, checkpoint-store, output
 and receipt-stream claims must all be distinct from both ledger claims. The

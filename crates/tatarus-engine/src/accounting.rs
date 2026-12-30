@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use tatarus_core::Sha256Digest;
 use tatarus_crypto::sha256;
@@ -30,8 +30,10 @@ pub enum AccountingError {
     /// The journal's bounded size has been reached.
     #[error("accounting journal exceeds its 64 MiB bound")]
     Size,
-    /// Files or the directory are not private, regular, single-link, owned files.
-    #[error("accounting journal requires a private owned directory and single-link files")]
+    /// Files are unsafe, or the directory and its ancestors are not protected.
+    #[error(
+        "accounting journal requires a private owned directory, protected ancestors and single-link files"
+    )]
     Permissions,
     /// Initialization was repeated or another writer holds the journal.
     #[error("accounting journal is already initialized or in use")]
@@ -67,12 +69,13 @@ impl LocalAccounting {
         initialize: bool,
         engine: &mut DecisionEngine,
     ) -> Result<Self, AccountingError> {
-        let directory_file = open_directory(directory)?;
-        let lock = open_file(&directory.join(LOCK), initialize, false)?;
+        let directory = absolute_directory(directory)?;
+        let directory_file = open_directory(&directory)?;
+        let lock = open_file(&directory_file, LOCK, initialize, false)?;
         check_file(&lock)?;
         lock.try_lock().map_err(|_| AccountingError::InUse)?;
         let mut journal = Self {
-            directory: directory.to_owned(),
+            directory,
             directory_file,
             lock,
             committed: None,
@@ -83,12 +86,14 @@ impl LocalAccounting {
             // requires recovery and cannot silently create fresh allowances.
             journal.lock.sync_all()?;
             journal.directory_file.sync_all()?;
-            if directory.join(STATE).try_exists()? || directory.join(TEMP).try_exists()? {
+            if file_exists(&journal.directory_file, STATE)?
+                || file_exists(&journal.directory_file, TEMP)?
+            {
                 return Err(AccountingError::InUse);
             }
             journal.persist(engine)?;
         } else {
-            let mut file = open_file(&directory.join(STATE), false, true)?;
+            let mut file = open_file(&journal.directory_file, STATE, false, true)?;
             check_file(&file)?;
             let limit = u64::try_from(MAX_BYTES).map_err(|_| AccountingError::Size)?;
             if file.metadata()?.len() > limit {
@@ -118,19 +123,30 @@ impl LocalAccounting {
             journal.digest = Some(digest);
             journal.committed = Some(file);
         }
+        journal.check_current()?;
         Ok(journal)
+    }
+
+    fn check_directory_and_lock(&self) -> Result<(), AccountingError> {
+        let current = open_directory(&self.directory)?;
+        check_identity(&current, &self.directory_file)?;
+        check_same_file(&self.directory_file, LOCK, &self.lock)?;
+        check_file(&self.lock)
+    }
+
+    fn check_current(&self) -> Result<(), AccountingError> {
+        self.check_directory_and_lock()?;
+        if let Some(committed) = &self.committed {
+            check_same_file(&self.directory_file, STATE, committed)?;
+            check_file(committed)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn persist(&mut self, engine: &DecisionEngine) -> Result<(), AccountingError> {
         // A removed or replaced marker fences even the process that still
-        // holds the old inode's lock. The private directory is trusted.
-        check_same_file(&self.directory.join(LOCK), &self.lock)?;
-        check_same_file(&self.directory, &self.directory_file)?;
-        check_file(&self.lock)?;
-        if let Some(committed) = &self.committed {
-            check_same_file(&self.directory.join(STATE), committed)?;
-            check_file(committed)?;
-        }
+        // holds the old inode's lock. Recheck the full directory chain too.
+        self.check_current()?;
         let state = engine.accounting_snapshot()?;
         let mut output = BoundedBytes(Vec::new());
         serde_json::to_writer(&mut output, &state).map_err(|_| AccountingError::Size)?;
@@ -138,25 +154,52 @@ impl LocalAccounting {
         if self.digest == Some(digest) {
             return Ok(());
         }
-        let path = self.directory.join(TEMP);
         // The previous process may have died before rename. Its incomplete
         // temporary file grants no authority and the committed file wins.
-        if path.try_exists()? {
-            let old = open_file(&path, false, true)?;
+        if file_exists(&self.directory_file, TEMP)? {
+            let old = open_file(&self.directory_file, TEMP, false, true)?;
             check_file(&old)?;
-            std::fs::remove_file(&path)?;
+            remove_file(&self.directory_file, TEMP)?;
         }
-        let mut next = open_file(&path, true, false)?;
+        let mut next = open_file(&self.directory_file, TEMP, true, false)?;
         check_file(&next)?;
         writeln!(next, "{}", digest.to_hex())?;
         next.write_all(&output.0)?;
         next.sync_all()?;
-        std::fs::rename(path, self.directory.join(STATE))?;
+        self.check_current()?;
+        check_same_file(&self.directory_file, TEMP, &next)?;
+        replace_file(&self.directory_file, TEMP, STATE)?;
         self.directory_file.sync_all()?;
+        self.check_directory_and_lock()?;
+        check_same_file(&self.directory_file, STATE, &next)?;
         self.digest = Some(digest);
         self.committed = Some(next);
         Ok(())
     }
+}
+
+fn absolute_directory(path: &Path) -> Result<PathBuf, AccountingError> {
+    // Resolve relative input once without following symlinks or accepting
+    // traversal. Later changes to the process's cwd cannot redirect commits.
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Err(AccountingError::Permissions);
+    }
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::RootDir | Component::Normal(_) => normalized.push(part.as_os_str()),
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::ParentDir => {
+                return Err(AccountingError::Permissions);
+            }
+        }
+    }
+    Ok(normalized)
 }
 
 struct BoundedBytes(Vec<u8>);
@@ -176,7 +219,12 @@ impl Write for BoundedBytes {
 }
 
 #[cfg(unix)]
-fn open_file(path: &Path, create: bool, read_only: bool) -> Result<File, AccountingError> {
+fn open_file(
+    directory: &File,
+    name: &str,
+    create: bool,
+    read_only: bool,
+) -> Result<File, AccountingError> {
     use rustix::fs::{Mode, OFlags};
     let mut flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     flags |= if read_only {
@@ -187,7 +235,7 @@ fn open_file(path: &Path, create: bool, read_only: bool) -> Result<File, Account
     if create {
         flags |= OFlags::CREATE | OFlags::EXCL;
     }
-    rustix::fs::open(path, flags, Mode::from_raw_mode(0o600))
+    rustix::fs::openat(directory, name, flags, Mode::from_raw_mode(0o600))
         .map(File::from)
         .map_err(|error| {
             if create && error == rustix::io::Errno::EXIST {
@@ -202,19 +250,63 @@ fn open_file(path: &Path, create: bool, read_only: bool) -> Result<File, Account
 fn open_directory(path: &Path) -> Result<File, AccountingError> {
     use rustix::fs::{Mode, OFlags};
     use std::os::unix::fs::MetadataExt;
-    let file = File::from(
-        rustix::fs::open(
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(std::io::Error::from)?,
-    );
+    if !path.is_absolute() {
+        return Err(AccountingError::Permissions);
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut file =
+        File::from(rustix::fs::open("/", flags, Mode::empty()).map_err(std::io::Error::from)?);
+    let owner = rustix::process::geteuid().as_raw();
+    for part in path.components() {
+        match part {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                let meta = file.metadata()?;
+                // A root-owned sticky directory (such as /tmp) protects
+                // the following root/euid-owned entry against replacement
+                // by other accounts. Every child is checked in turn.
+                let sticky_root = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
+                if (meta.uid() != 0 && meta.uid() != owner)
+                    || (meta.mode() & 0o022 != 0 && !sticky_root)
+                {
+                    return Err(AccountingError::Permissions);
+                }
+                file = File::from(
+                    rustix::fs::openat(&file, name, flags, Mode::empty())
+                        .map_err(std::io::Error::from)?,
+                );
+            }
+            Component::Prefix(_) | Component::CurDir | Component::ParentDir => {
+                return Err(AccountingError::Permissions);
+            }
+        }
+    }
     let meta = file.metadata()?;
-    if meta.mode() & 0o077 != 0 || meta.uid() != rustix::process::geteuid().as_raw() {
+    if meta.mode() & 0o077 != 0 || meta.uid() != owner {
         return Err(AccountingError::Permissions);
     }
     Ok(file)
+}
+
+#[cfg(unix)]
+fn file_exists(directory: &File, name: &str) -> Result<bool, AccountingError> {
+    match rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(error) => Err(AccountingError::Io(error.into())),
+    }
+}
+
+#[cfg(unix)]
+fn remove_file(directory: &File, name: &str) -> Result<(), AccountingError> {
+    rustix::fs::unlinkat(directory, name, rustix::fs::AtFlags::empty())
+        .map_err(|error| AccountingError::Io(error.into()))
+}
+
+#[cfg(unix)]
+fn replace_file(directory: &File, from: &str, to: &str) -> Result<(), AccountingError> {
+    rustix::fs::renameat(directory, from, directory, to)
+        .map_err(|error| AccountingError::Io(error.into()))
 }
 
 #[cfg(unix)]
@@ -232,23 +324,25 @@ fn check_file(file: &File) -> Result<(), AccountingError> {
 }
 
 #[cfg(unix)]
-fn check_same_file(path: &Path, file: &File) -> Result<(), AccountingError> {
+fn check_identity(current: &File, held: &File) -> Result<(), AccountingError> {
     use std::os::unix::fs::MetadataExt;
-    let current = std::fs::symlink_metadata(path)?;
-    let held = file.metadata()?;
-    if current.dev() != held.dev()
-        || current.ino() != held.ino()
-        || current.file_type().is_symlink()
-        || current.mode() & 0o077 != 0
-        || current.uid() != rustix::process::geteuid().as_raw()
-    {
+    let current = current.metadata()?;
+    let held = held.metadata()?;
+    if current.dev() != held.dev() || current.ino() != held.ino() {
         return Err(AccountingError::Permissions);
     }
     Ok(())
 }
 
+#[cfg(unix)]
+fn check_same_file(directory: &File, name: &str, file: &File) -> Result<(), AccountingError> {
+    let current = open_file(directory, name, false, true)?;
+    check_file(&current)?;
+    check_identity(&current, file)
+}
+
 #[cfg(not(unix))]
-fn open_file(_: &Path, _: bool, _: bool) -> Result<File, AccountingError> {
+fn open_file(_: &File, _: &str, _: bool, _: bool) -> Result<File, AccountingError> {
     Err(AccountingError::Permissions)
 }
 #[cfg(not(unix))]
@@ -260,6 +354,22 @@ fn check_file(_: &File) -> Result<(), AccountingError> {
     Err(AccountingError::Permissions)
 }
 #[cfg(not(unix))]
-fn check_same_file(_: &Path, _: &File) -> Result<(), AccountingError> {
+fn check_identity(_: &File, _: &File) -> Result<(), AccountingError> {
+    Err(AccountingError::Permissions)
+}
+#[cfg(not(unix))]
+fn check_same_file(_: &File, _: &str, _: &File) -> Result<(), AccountingError> {
+    Err(AccountingError::Permissions)
+}
+#[cfg(not(unix))]
+fn file_exists(_: &File, _: &str) -> Result<bool, AccountingError> {
+    Err(AccountingError::Permissions)
+}
+#[cfg(not(unix))]
+fn remove_file(_: &File, _: &str) -> Result<(), AccountingError> {
+    Err(AccountingError::Permissions)
+}
+#[cfg(not(unix))]
+fn replace_file(_: &File, _: &str, _: &str) -> Result<(), AccountingError> {
     Err(AccountingError::Permissions)
 }

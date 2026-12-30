@@ -179,7 +179,7 @@ spec:
         # Lets this UID create its state directory. Private keys are copied
         # after that adjustment, mode 0400, owned by the UID that opens them.
         # The process does not open the group-readable projection.
-        fsGroup: {{ $gid }}
+        fsGroup: {{ ternary 12001 $gid $security }}
         fsGroupChangePolicy: OnRootMismatch
         {{- if $security }}
         supplementalGroups: [12001]
@@ -361,11 +361,13 @@ spec:
           volumeMounts:
             - {name: inputs, mountPath: /run/tatarus, readOnly: true}
             {{- if $security }}
-            - {name: opa-socket, mountPath: /run/opa, readOnly: true}
-            - {name: ledger-socket, mountPath: /run/ledger, readOnly: true}
+            - {name: opa-socket, mountPath: /run/opa/private, subPath: private, readOnly: true}
+            - {name: ledger-socket, mountPath: /run/ledger/private, subPath: private, readOnly: true}
             {{- end }}
             {{- if $connector }}
             - {name: socket, mountPath: /run/backend, readOnly: true}
+            {{- else if $processor }}
+            - {name: state, mountPath: /var/lib/tatarus/private, subPath: private}
             {{- else }}
             - {name: state, mountPath: /var/lib/tatarus}
             {{- end }}
@@ -382,7 +384,7 @@ spec:
           resources: {{ $root.Values.resources | toJson }}
           volumeMounts:
             - {name: opa-private, mountPath: /run/tatarus, readOnly: true}
-            - {name: opa-socket, mountPath: /run/opa}
+            - {name: opa-socket, mountPath: /run/opa/private, subPath: private}
         - name: ledger
           image: {{ $root.Values.images.services | quote }}
           imagePullPolicy: {{ $root.Values.imagePullPolicy }}
@@ -398,9 +400,9 @@ spec:
             periodSeconds: 5
           volumeMounts:
             - {name: ledger-private, mountPath: /run/tatarus, readOnly: true}
-            - {name: ledger-socket, mountPath: /run/ledger}
-            - {name: ledger-data, mountPath: /var/lib/ledger/data}
-            - {name: ledger-head, mountPath: /var/lib/ledger/head}
+            - {name: ledger-socket, mountPath: /run/ledger/private, subPath: private}
+            - {name: ledger-data, mountPath: /var/lib/ledger/data/private, subPath: private}
+            - {name: ledger-head, mountPath: /var/lib/ledger/head/private, subPath: private}
         {{- end }}
         {{- if $connector }}
         - name: backend

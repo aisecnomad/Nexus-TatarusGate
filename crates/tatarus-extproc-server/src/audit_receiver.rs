@@ -7,6 +7,7 @@
 //! The only listener is a Unix socket restricted to one configured processor UID.
 
 mod config;
+mod directories;
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -227,6 +228,9 @@ impl Receiver<'_> {
         ensure_journal_frame_capacity(&self.journal, self.max_journal_bytes, pending)?;
         self.journal
             .countersign_pending_checkpoints(self.manager, self.clock.now())?;
+        if !(self.identity_valid)(self.clock.now()) {
+            return Err(Refusal::Unavailable);
+        }
         Ok(())
     }
 
@@ -338,7 +342,7 @@ impl Receiver<'_> {
             ensure_journal_frame_capacity(&self.journal, self.max_journal_bytes, frames)?;
         }
         for entry in message.entries {
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline || !(self.identity_valid)(self.clock.now()) {
                 return Err(Refusal::Unavailable);
             }
             match entry {
@@ -355,6 +359,9 @@ impl Receiver<'_> {
             }
         }
         if message.operation == Operation::CloseFlushed {
+            if !(self.identity_valid)(self.clock.now()) {
+                return Err(Refusal::Unavailable);
+            }
             self.journal.close_stream_flushed(&message.stream)?;
         }
         // Reading head also refuses after an ambiguous persistence failure.
@@ -461,8 +468,10 @@ pub async fn run(args: Args) -> Result<()> {
                 loaded.file.minimum_head.is_none(),
                 "initialization must not replace an existing minimum head"
             );
+            loaded.directories.check()?;
             let mut journal = DurableAuditLedger::create(loaded.journal_config())?;
             loaded.register(&mut journal)?;
+            loaded.directories.check()?;
             let mut bytes = canonical_bytes_of(&journal.head()?)?;
             bytes.push(b'\n');
             std::io::stdout().lock().write_all(&bytes)?;
@@ -476,8 +485,10 @@ pub async fn run(args: Args) -> Result<()> {
                 .file
                 .minimum_head
                 .context("head inspection requires an independently retained minimum_head")?;
+            loaded.directories.check()?;
             let journal = DurableAuditLedger::open(loaded.journal_config(), minimum)?;
             let mut bytes = canonical_bytes_of(&journal.head()?)?;
+            loaded.directories.check()?;
             bytes.push(b'\n');
             std::io::stdout().lock().write_all(&bytes)?;
             Ok(())
@@ -486,13 +497,11 @@ pub async fn run(args: Args) -> Result<()> {
 }
 
 fn export(config: &std::path::Path, output: &std::path::Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
     let loaded = Loaded::load(config, false)?;
     let minimum = loaded
         .file
         .minimum_head
         .context("export requires an independently retained minimum_head")?;
-    let journal = DurableAuditLedger::open(loaded.journal_config(), minimum)?;
     let parent = output.parent().context("export has no parent directory")?;
     ensure!(
         output.is_absolute()
@@ -502,33 +511,18 @@ fn export(config: &std::path::Path, output: &std::path::Path) -> Result<()> {
                 .any(|p| matches!(p, std::path::Component::ParentDir)),
         "export requires an absolute new file path without traversal"
     );
-    let metadata = std::fs::symlink_metadata(parent)?;
-    ensure!(
-        metadata.is_dir()
-            && metadata.uid() == rustix::process::geteuid().as_raw()
-            && metadata.mode() & 0o077 == 0,
-        "export directory must be owner-private"
-    );
-    let suffix = Sha256Digest::from_bytes(tatarus_crypto::random::random_array()?).to_hex();
-    let staged = parent.join(format!(".receipt-export-{suffix}"));
-    let mut file = std::fs::File::from(rustix::fs::open(
-        &staged,
-        rustix::fs::OFlags::WRONLY
-            | rustix::fs::OFlags::CREATE
-            | rustix::fs::OFlags::EXCL
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::from_raw_mode(0o600),
-    )?);
-    journal.write_receipt_stream(&mut file)?;
-    file.sync_all()?;
-    // Publish with an exclusive link; rename would overwrite a concurrently
-    // created destination. A failed export leaves only its private staged file.
-    std::fs::hard_link(&staged, output)?;
-    std::fs::File::open(parent)?.sync_all()?;
-    std::fs::remove_file(staged)?;
-    std::fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    let directory = directories::Directory::open(parent, directories::Access::Private)?;
+    loaded.directories.check()?;
+    let journal = DurableAuditLedger::open(loaded.journal_config(), minimum)?;
+    directory.publish(
+        output.file_name().context("export has no filename")?,
+        |file| {
+            loaded.directories.check()?;
+            journal.write_receipt_stream(file)?;
+            loaded.directories.check()?;
+            Ok(())
+        },
+    )
 }
 
 async fn serve(path: std::path::PathBuf) -> Result<()> {
@@ -539,6 +533,7 @@ async fn serve(path: std::path::PathBuf) -> Result<()> {
         .context("live audit identity unavailable")?
         .clone();
     let actor_identity = Arc::clone(&identity);
+    let directories = Arc::clone(&loaded.directories);
     let minimum = loaded
         .file
         .minimum_head
@@ -557,6 +552,10 @@ async fn serve(path: std::path::PathBuf) -> Result<()> {
                 let _sent = ready.send(Err(anyhow::anyhow!("live audit custody is unavailable")));
                 return;
             };
+            if let Err(error) = loaded.directories.check() {
+                let _sent = ready.send(Err(error));
+                return;
+            }
             let opened = DurableAuditLedger::open(loaded.journal_config(), minimum);
             let journal = match opened {
                 Ok(mut journal) => match loaded.register(&mut journal) {
@@ -580,7 +579,9 @@ async fn serve(path: std::path::PathBuf) -> Result<()> {
                 manager,
                 clock: &SystemClock,
                 max_journal_bytes: loaded.file.max_journal_bytes,
-                identity_valid: &|now| actor_identity.valid_at(now),
+                identity_valid: &|now| {
+                    loaded.directories.check().is_ok() && actor_identity.valid_at(now)
+                },
             };
             let Some(mut next_retry) = Instant::now().checked_add(Duration::from_secs(10)) else {
                 tracing::error!("audit retry clock is unavailable");
@@ -613,7 +614,9 @@ async fn serve(path: std::path::PathBuf) -> Result<()> {
     started
         .await
         .context("audit writer stopped during startup")??;
+    directories.check()?;
     let listener = UdsListener::bind(&socket, SocketMode::OwnerAndGroup)?;
+    directories.check()?;
     let reloader = identity.source().spawn_reloader(Duration::from_secs(1));
     let worker = Worker {
         jobs,
@@ -1297,6 +1300,32 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_held_state_directory_withholds_acknowledgements_and_retries() {
+        let f = Fixture::new();
+        let directory =
+            directories::Directory::open(f.data.path(), directories::Access::Private).unwrap();
+        let journal = DurableAuditLedger::create(f.config()).unwrap();
+        let mut receiver = f.receiver(journal);
+        let valid = |_| directory.check().is_ok();
+        receiver.identity_valid = &valid;
+        let request = message(Operation::Position, None, vec![]);
+        assert!(apply(&mut receiver, &request).is_ok());
+        let before = receiver.journal.head().unwrap();
+        fs::rename(f.data.path(), f.head.path().join("detached-data")).unwrap();
+        fs::create_dir(f.data.path()).unwrap();
+        fs::set_permissions(f.data.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(
+            apply(&mut receiver, &request),
+            Err(Refusal::Unavailable)
+        ));
+        assert!(matches!(
+            receiver.retry_pending(),
+            Err(Refusal::Unavailable)
+        ));
+        assert_eq!(receiver.journal.head().unwrap(), before);
+    }
+
+    #[test]
     fn hardware_recovery_countersigns_already_acknowledged_pending_evidence() {
         let f = Fixture::new();
         let (_, signer, enrolled) = f.world.enrol_node("processor", T0);
@@ -1435,6 +1464,20 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert!(export(&path, &output).is_err());
         assert_eq!(fs::read(&output).unwrap(), original);
+        let exposed = f.head.path().join("exposed");
+        let private = exposed.join("private");
+        fs::create_dir(&exposed).unwrap();
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&exposed, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        let refused = private.join("receipts.json");
+        assert!(export(&path, &refused).is_err());
+        assert!(!refused.exists());
+        fs::set_permissions(&exposed, fs::Permissions::from_mode(0o700)).unwrap();
+        let alias = f.head.path().join("alias");
+        std::os::unix::fs::symlink(&private, &alias).unwrap();
+        assert!(export(&path, &alias.join("receipts.json")).is_err());
+        assert!(!refused.exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

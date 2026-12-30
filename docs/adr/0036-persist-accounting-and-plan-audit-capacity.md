@@ -19,17 +19,22 @@ requirements of the release contract.
    operations and replay tombstones commit before authority is returned. An
    ambiguous write withholds the result and latches the engine unavailable.
    Recovery retains uncertain charges. One stable lock fences one local writer.
+   Protected ancestry is checked at startup and around commits; journal file
+   operations and directory synchronization use the same held directory handle.
 2. The service image exposes a separate `audit-ledger` process mode using the
    existing encrypted audit journal and checkpoint key manager. Its Unix listener
    admits only the configured processor UID, confines entries to a deployment-owned
    historical roster, and acknowledges only durable state. Current enrolments
    verify at current time; offline recovery verifies original admissions at their
    recorded times. Original signed receipt export is private, authenticated and
-   non-overwriting.
+   non-overwriting. Held directory chains are checked before work and durable
+   acknowledgements; export publication uses its held parent handle.
 3. The chart can deploy the OPA advisor and ledger under distinct UIDs beside
    the processor. Socket mounts are read-only in the processor; keys and ledger
    volumes are not mounted there. OPA's independently verified image digest and
    every init/container role must appear in the build's image inventory.
+   Runtime private-subdirectory bind mounts keep writable `fsGroup` volume roots
+   outside protected accounting, ledger and socket path ancestry.
 4. Revocation history uses an explicit validated reservation when defaults are
    insufficient. Every authority, retained replica and consumer uses its selected
    budget during admission and replay. No kill is removed, generation reset,
@@ -82,7 +87,7 @@ their required deployment evidence remain unchanged.
 - [Revocation history plans](../how-to/size-revocation-history.md)
 - [Complete WAL reconciliation and capacity plans](../how-to/reconcile-replicas.md)
 - `tatarus-engine` `shared_engine` tests cover restart, abrupt exit, writer
-  fencing, storage failure, corruption and concurrent admission.
+  fencing, storage failure, corruption, unsafe ancestors and concurrent admission.
 - `tatarus-extproc-server` `audit_receiver` tests cover durable positions,
   lost replies, partial admission, malformed/cross-stream inputs, hardware
   recovery and historical export.

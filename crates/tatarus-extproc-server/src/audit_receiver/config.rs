@@ -15,6 +15,7 @@ use tatarus_keymanager_pkcs11::Pkcs11CheckpointKey;
 use tatarus_net::{IdentityPaths, IdentitySource};
 use tatarus_trust::{NodeChain, TrustRoots, WorkingKeyClass, verify_node_chain};
 
+use super::directories::{Access, Directory};
 use crate::files::{read_private, read_seed};
 
 const LIMITS: Limits = Limits::new(4 * 1024 * 1024, 24, 65_536);
@@ -288,9 +289,21 @@ pub(super) struct Loaded {
     pub(super) members: BTreeSet<NodeInstanceId>,
     pub(super) manager: Option<Pkcs11CheckpointKey>,
     pub(super) identity: Option<Arc<LiveIdentity>>,
+    pub(super) directories: Arc<Directories>,
     roots: TrustRoots,
     key: Secret<32>,
     limits: ReplicaLimits,
+}
+
+pub(super) struct Directories(Vec<Directory>);
+
+impl Directories {
+    pub(super) fn check(&self) -> Result<()> {
+        for directory in &self.0 {
+            directory.check()?;
+        }
+        Ok(())
+    }
 }
 
 fn absolute(path: &Path) -> bool {
@@ -384,13 +397,10 @@ impl Loaded {
             );
         }
         use std::os::unix::fs::MetadataExt as _;
-        for directory in [&file.data_dir, &file.head_dir] {
-            let metadata = std::fs::symlink_metadata(directory)?;
-            ensure!(
-                metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0,
-                "audit state directories must be real owner-private directories"
-            );
-        }
+        let mut directories = vec![
+            Directory::open(&file.data_dir, Access::Private)?,
+            Directory::open(&file.head_dir, Access::Private)?,
+        ];
         // Enforce the declared input ceiling before journal replay allocates
         // decoded state, including offline export and a reduced capacity plan.
         match std::fs::symlink_metadata(file.data_dir.join("audit.log")) {
@@ -412,11 +422,8 @@ impl Loaded {
             "audit data and independent head directories must be disjoint"
         );
         let parent = file.socket.parent().context("audit socket has no parent")?;
-        let socket_meta = std::fs::symlink_metadata(parent)?;
-        ensure!(
-            socket_meta.is_dir() && socket_meta.uid() == uid && socket_meta.mode() & 0o022 == 0,
-            "audit socket directory must be owned by the receiver and not writable by peers"
-        );
+        directories.push(Directory::open(parent, Access::Socket)?);
+        let directories = Arc::new(Directories(directories));
         let roots = TrustRoots::load(
             &read_private(&file.trust_roots, 1024 * 1024)?,
             &file.trust_roots_sha256,
@@ -507,11 +514,13 @@ impl Loaded {
             None
         };
         let limits = ReplicaLimits::new(file.max_receipts, file.max_checkpoints, 3, 65_536)?;
+        directories.check()?;
         Ok(Self {
             file,
             members,
             manager,
             identity,
+            directories,
             roots,
             key,
             limits,
@@ -532,11 +541,13 @@ impl Loaded {
     }
 
     pub(super) fn register(&self, journal: &mut DurableAuditLedger<'_>) -> Result<()> {
+        self.directories.check()?;
         ensure!(
             journal.head()?.bytes <= self.file.max_journal_bytes,
             "audit journal exceeds its configured byte budget"
         );
         for entry in &self.file.enrolments {
+            self.directories.check()?;
             let frames = super::pending_checkpoint_count(journal, &self.members)?
                 .checked_add(1)
                 .context("audit enrolment frame count overflow")?;
@@ -546,6 +557,7 @@ impl Loaded {
                 )?;
             journal.register_node_chain(entry.chain.clone(), SystemClock.now())?;
         }
+        self.directories.check()?;
         ensure!(
             journal.head()?.bytes <= self.file.max_journal_bytes,
             "audit enrolment exceeds journal budget"
@@ -560,7 +572,7 @@ mod tests {
 
     use std::fs::{self, OpenOptions};
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     use std::time::Duration;
 
     use tatarus_canon::canonical_bytes_of;
@@ -578,6 +590,13 @@ mod tests {
         pem: PemIdentity,
     }
 
+    fn private_directory() -> TempDir {
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
     fn write_private(path: &Path, bytes: &[u8]) {
         let mut file = OpenOptions::new()
             .write(true)
@@ -591,7 +610,7 @@ mod tests {
 
     impl Files {
         fn new() -> Self {
-            let directory = TempDir::new().unwrap();
+            let directory = private_directory();
             let domain = TrustDomain::parse("receiver.test").unwrap();
             let ca = DevCa::generate(&domain).unwrap();
             let expected =
@@ -805,8 +824,8 @@ mod tests {
 
         let files = Files::new();
         let world = AuditTestWorld::new();
-        let data = TempDir::new().unwrap();
-        let head = TempDir::new().unwrap();
+        let data = private_directory();
+        let head = private_directory();
         let wrong_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
         let stream = NodeInstanceId::new(spiffe("processor"), Some(default_pod_uid()));
         let chain = issue_node_certificate(

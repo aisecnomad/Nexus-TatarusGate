@@ -25,7 +25,7 @@ Prepare a private configuration with schema `tatarusgate/audit-receiver/v1`:
 
 | Member | Source and meaning |
 |---|---|
-| `socket` | Absolute socket path, such as `/run/ledger/private/ledger.sock`; parent owned by receiver, no group/other write permission. |
+| `socket` | Absolute socket path, such as `/run/ledger/private/ledger.sock`; parent owned by receiver, no group/other write permission. Every path component must be a real protected directory as described below. |
 | `processor_uid` | Exact kernel UID allowed to deliver; root, nobody and the receiver UID are refused. |
 | `identity`, `partition` | Ledger SPIFFE identity and stable enrolment-partition name. |
 | `workload_identity` | Live commands require `{"certificate_chain": "/absolute/tls.crt", "private_key": "/absolute/tls.key", "trust_bundle": "/absolute/ca.crt", "trust_bundle_sha256": "<64 lowercase hexadecimal characters>"}`. The independently reviewed digest covers the exact CA PEM file bytes. The verified SVID must name `identity`. |
@@ -51,6 +51,14 @@ checkpoint work until a valid renewal is loaded. Keep the private configuration 
 keys mode 0400 or 0600 and state directories 0700. The socket directory may be 0750
 with a shared traversal group. Access-control lists and privileged administrators
 remain part of the deployment's file-custody boundary.
+The data, head and socket paths must have root-owned or receiver-owned ancestors
+without group or other write permission. Symlinks in any component are refused.
+A root-owned sticky shared directory such as `/tmp` is permitted only with
+root-owned or receiver-owned descendants; each descendant is checked separately.
+The receiver holds every directory inode and checks its links and permissions
+before journal operations, checkpoint retries and acknowledgements. Replacing a
+directory, including a protected directory beneath it, withholds acknowledgements
+and requires the operator to restore and inspect the retained state before resume.
 The chart copies projected Secret material into private files during Pod
 initialization. Updating the source Secret alone does not change those copies:
 update `inputRevision` to restage them through a controlled Pod replacement before
@@ -153,6 +161,9 @@ the original signed enrolments and receipts in the array format accepted by
 `tatarusctl reconcile-wal`. It preserves every historical rotation and removes
 only exact already-admitted recovery overlaps. The final file is published
 exclusively after all verification and file synchronization succeed.
+Its parent directory has the same protected-ancestry rules as the state
+directories. Creation, exclusive publication, cleanup and directory synchronization
+use its held directory handle. A replaced ancestor refuses publication.
 
 ```sh
 tatarus-extproc-server audit-ledger export \

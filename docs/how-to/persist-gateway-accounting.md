@@ -16,16 +16,26 @@ may still use in-memory accounting; an embedded host opts in with
 ## Provision the directory
 
 Stop the processor and provision a dedicated directory on persistent storage.
-It must be owned by the processor's effective UID with mode `0700`. Its
-ancestors must be protected against replacement by other accounts. The
-filesystem must support exclusive file locks, atomic replacement, file sync
-and directory sync. Retain the same directory across process and Pod
+It must be owned by the processor's effective UID with mode `0700`. Every
+ancestor must be a real directory owned by root or the processor's effective
+UID, with no group or other write permissions. A root-owned sticky directory,
+such as `/tmp`, is permitted when its next component is also owned by root or
+the processor. Symlink components and `..` traversal are refused. Relative
+input is resolved to a stable absolute path once at startup. These checks run
+at startup and around each accounting commit; making an ancestor writable
+later fences the Engine until recovery. The filesystem must support exclusive
+file locks, atomic replacement, file sync and directory sync. Retain the same
+directory across process and Pod
 replacement. An ephemeral directory does not provide restart recovery.
 
 The processor creates `accounting.lock` and `accounting.json` as private,
-single-link regular files. The lock is held for the process's lifetime and
-is separate from the snapshot file that is atomically replaced. Do not
-delete or replace either file to make another process start. Keep one
+single-link regular files. File opens, cleanup and snapshot replacement use
+the held directory descriptor, so writes and directory sync address the same
+directory inode even if its pathname changes. Directory, lock and snapshot
+replacement is checked before a decision leaves the Engine. The lock is held
+for the process's lifetime and is separate from the snapshot file that is
+atomically replaced. Do not delete or replace either file to make another
+process start. Keep one
 processor instance; distinct volumes would give replicas independent limits.
 
 The snapshot is bounded to 64 MiB. Its checksum detects corruption. It does
@@ -122,5 +132,6 @@ cargo test --locked -p tatarus-extproc-server --test service_binary accounting
 ```
 
 These checks exercise restart, abrupt process exit, unresolved reservations,
-concurrent admissions, corrupt state, writer fencing and failed writes. They
+concurrent admissions, corrupt state, unsafe directory ancestors, directory
+and file replacement, writer fencing and failed writes. They
 do not qualify a production filesystem, latency budget or multi-host failover.
