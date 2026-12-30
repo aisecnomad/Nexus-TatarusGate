@@ -120,7 +120,7 @@ def commissioned_client(kube, fixture, logical_uids, *options):
     )
     elapsed = time.monotonic_ns() - started
     try:
-        payload = json.loads(result.stdout) if len(result.stdout) <= 4096 else None
+        payload = commission.strict_json(result.stdout) if len(result.stdout) <= 4096 else None
     except (ValueError, RecursionError):
         payload = None
     if result.returncode != 0 or not isinstance(payload, dict):
@@ -171,7 +171,7 @@ OPEN_CLAIMS = {
     "RC-1": "No approved annotation, credential replay or backend arrival evidence.",
     "RC-2": "No reviewed floor denial and evaluation error on this deployment.",
     "RC-3": "No complete delegation or binding observations at each hop.",
-    "RC-4": "No task grant or approval ceremony on the read fixture.",
+    "RC-4": "No human-approved task grant or successful annotation.",
     "RC-5": "No operation and request binding across all dispatch stages.",
     "RC-6": "Missing independent dispatch, mint and arrival times, stale and never-verified cases.",
     "RC-7": "No recovery exercise for an unrecorded write outcome.",
@@ -273,7 +273,7 @@ def exercise(kube, fixture, images, receipt, private, settings_path, minutes, *,
         raise RuntimeError("commissioned Pod identities changed")
     pods = commission.snapshot(ns)
     commission.verified_pods(pods, uids, gateway, images)
-    commission.service_ports(ns, pods, gateway)
+    commission.service_ports(ns, pods, gateway, authority=extra_checks is not None)
 
     # Bind the temporary inventory check to this installation. The distribution
     # alone identifies neither the selected chart settings nor the running Pods.
@@ -302,7 +302,7 @@ def exercise(kube, fixture, images, receipt, private, settings_path, minutes, *,
         read_samples(kube, fixture, uids, 0)
     final = commission.snapshot(ns)
     commission.verified_pods(final, uids, gateway, images)
-    commission.service_ports(ns, final, gateway)
+    commission.service_ports(ns, final, gateway, authority=extra_checks is not None)
     report = {
         "schema": "tatarus.test-environment-diagnostic.v1",
         "scope": "diagnostic",
@@ -320,7 +320,7 @@ def exercise(kube, fixture, images, receipt, private, settings_path, minutes, *,
     return report
 
 
-def run(distribution, output, minutes=0, *, extra_checks=None, drill_timing=False):
+def run(distribution, output, minutes=0, *, extra_checks=None, drill_timing=False, review_policy=False):
     """Commission a disposable installation shared by both diagnostic drivers."""
     os.umask(0o077)
     os.environ["KIND_EXPERIMENTAL_PROVIDER"] = "docker"
@@ -340,10 +340,17 @@ def run(distribution, output, minutes=0, *, extra_checks=None, drill_timing=Fals
         }
         fixture = private / "fixture"
         fixture.mkdir(mode=0o700)
-        commission.fixtures("generate", fixture, service, images["client"])
-        roots = (fixture / "trust-root-sha256.txt").read_text(encoding="utf-8").strip()
-        wal_access = (fixture / "wal-access-sha256.txt").read_text(encoding="utf-8").strip()
-        settings = commission.values(service, images["envoy"], roots, wal_access, drill_timing=drill_timing)
+        authority = extra_checks is not None
+        policy = None
+        if review_policy:
+            if not authority:
+                raise ValueError("policy measurements require the claim driver")
+            import claim_policy
+
+            policy = claim_policy.InstalledReview(distribution.resolve(), revision, service,
+                                                  commission.digest(chart), manifest_sha)
+        roots, settings = commission.prepare_installation(fixture, images, authority=authority,
+                                                          drill_timing=drill_timing, review=policy)
         values_path = private / "values.json"
         values_path.write_text(json.dumps(settings), encoding="utf-8")
         with commission.new_cluster(private) as (name, kubeconfig, calico_lock):
@@ -370,10 +377,11 @@ def run(distribution, output, minutes=0, *, extra_checks=None, drill_timing=Fals
                 "--namespace", commission.NAMESPACE, "-f", values_path,
                 "--wait=hookOnly", "--timeout=2m",
             )
-            result = commission.commission(ns, fixture, images, calico_lock, revision, roots)
+            result = commission.commission(ns, fixture, images, calico_lock, revision, roots, authority=authority, review=policy)
             receipt = read_receipt(result, revision, manifest_sha, commission.digest(chart))
             if extra_checks is not None:
                 receipt["floor_sha256"] = result["installed_policy"]["floor_sha256"]
+                receipt["write_authority"] = commission.confirmed_refusals(result.get("write_authority"))
             write_json(output / "commissioned-read.json", receipt)
             if not receipt["success"]:
                 raise SystemExit("the commissioned read diagnostic failed")
@@ -385,13 +393,22 @@ def run(distribution, output, minutes=0, *, extra_checks=None, drill_timing=Fals
             report = exercise(kube, fixture, images, receipt, private, values_path, minutes,
                               extra_checks=extra_checks, installation=installation)
             if installation is not None:
-                after = claim_installation.run(kube, fixture, distribution, receipt, candidate=report["candidate"])
+                after = claim_installation.run(kube, fixture, distribution, receipt,
+                                               candidate=report["candidate"], policy=policy)
                 outcomes = after.pop("evidence_checks")
                 if after != installation or set(outcomes) != set(report["claims"]):
                     raise RuntimeError("deployment changed or claim checks incomplete")
                 report["installation"] = installation
                 for claim, outcome in outcomes.items():
                     report["claims"][claim]["evidence_check"] = outcome
+                if policy is not None:
+                    measured = json.loads(policy.public_report())
+                    for check in measured["checks"]:
+                        row = report["claims"][check["claim"]]
+                        if row["evidence_check"] != "requires-joint-review":
+                            raise RuntimeError("measured claim missing from final inventory review")
+                        row["reason"] = "Deployed check passed. Independent acceptance review is pending."
+                    report["policy_review"] = measured
     # A failed diagnostic or cleanup never leaves a successful run report.
     write_json(output / "run-report.json", report)
 
