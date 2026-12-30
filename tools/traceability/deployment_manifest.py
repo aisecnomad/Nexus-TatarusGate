@@ -219,6 +219,8 @@ def main(argv=None) -> int:
                         help="helm get values RELEASE --namespace NAMESPACE --all -o json")
     parser.add_argument("--nodes", type=Path, required=True, help="kubectl get nodes -o json")
     parser.add_argument("--pods", type=Path, required=True, help="kubectl get pods --namespace NAMESPACE -o json")
+    parser.add_argument("--expected-manifest", type=Path,
+                        help="refuse if the installed deployment is no longer the pinned candidate")
     parser.add_argument("--release", required=True)
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--profile", choices=profile.PROFILES, default=profile.PRODUCTION,
@@ -232,6 +234,9 @@ def main(argv=None) -> int:
         # Do not describe a cluster that runs something else.
         refusals, _ = cluster_record.check_deployment(nodes, pods, check(manifest, inventory), args.profile)
         require(not refusals, "; ".join(refusals))
+        if args.expected_manifest is not None:
+            require(manifest == cluster_record.read(args.expected_manifest),
+                    "deployment candidate changed since the pinned manifest")
     except (ValueError, OSError, RecursionError) as error:
         message = str(error) if isinstance(error, ValueError) else "missing or unreadable input"
         print("Deployment manifest refused:", message, file=sys.stderr)

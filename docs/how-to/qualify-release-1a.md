@@ -223,21 +223,41 @@ python3 -I "$POLICY/tools/traceability/deployment_manifest.py" \
 
 The command writes a manifest only when the cluster runs what the manifest says.
 Discard the empty file of a refused run. The same deployment always gives the same
-bytes. After the last observation, save new inventories and values outside
-`PROOFS`, write the manifest from them and compare the two files.
+bytes. After each input renewal and after the last observation, collect fresh
+Node, Pod and Helm-values inventories outside `PROOFS`. Run the same command with
+`--expected-manifest "$DEPLOYMENT"` and the fresh input paths. It refuses a
+changed candidate before printing the new manifest. Compare its output byte for
+byte with `$DEPLOYMENT` and retain the inventories and comparison result.
 
-The manifest leaves out the values that name Secrets and ConfigMaps, and
-`inputRevision`. A renewal of certificates, keys or staged files replaces only
-those, so it keeps the candidate. The chart takes no secret as a value. Any
-other change of a value, the chart, an image or the Kubernetes version makes
-another candidate, and captures of the former one no longer count for it. For
-RC-6, choose a WAL access document that stays valid for the whole 30 days: its
-digest is part of the manifest.
+```sh
+helm get values "$RELEASE" --namespace "$NAMESPACE" --all -o json > "$OUT/values-renewed.json"
+kubectl get nodes -o json > "$OUT/nodes-renewed.json"
+kubectl get pods --namespace "$NAMESPACE" -o json > "$OUT/pods-renewed.json"
+python3 -I "$POLICY/tools/traceability/deployment_manifest.py" \
+  --profile production --image-inventory "$IMAGES" \
+  --values "$OUT/values-renewed.json" --nodes "$OUT/nodes-renewed.json" \
+  --pods "$OUT/pods-renewed.json" --release "$RELEASE" --namespace "$NAMESPACE" \
+  --expected-manifest "$DEPLOYMENT" > "$OUT/deployment-renewed.json"
+cmp "$DEPLOYMENT" "$OUT/deployment-renewed.json"
+```
+
+The candidate manifest is the logical `tatarus.deployment-manifest.v1` file
+written above, not a rendered Kubernetes Pod template. It leaves out the
+values that name Secrets and ConfigMaps, and `inputRevision`. A renewal of
+certificates, keys or staged files that replaces only those can keep the same
+candidate even when the chart renders replacement Pods. The chart takes no
+secret as a value. Any other change of a value, the chart, an image or the
+Kubernetes version makes another candidate, and captures of the former one no
+longer count for it. For RC-6, choose a WAL access document that stays valid
+for the whole 30 days: its digest is part of the manifest.
 
 A cluster does not show which chart archive it was installed from. The manifest
 takes `chart_sha256` from the build, and the checker compares what the cluster
 does show. The contents of the staged Secrets and ConfigMaps, such as the policy
-bundle and the adapter configuration, are not covered. Review them separately.
+bundle and the adapter configuration, are not covered. Before each renewal,
+review the old and new input digests and signer identities, and retain that
+evidence with the capture series. A matching candidate digest does not authorize
+an unreviewed change to staged policy, trust roots, audit keys or adapters.
 
 ## Observation fields
 

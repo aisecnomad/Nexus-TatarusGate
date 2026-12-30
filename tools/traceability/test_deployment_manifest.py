@@ -339,6 +339,28 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(deployment.sha256, hashlib.sha256(out.encode()).hexdigest())
         cluster.check(self.inputs["nodes"], self.inputs["pods"], deployment=deployment)
 
+    def test_a_restaged_cluster_matches_the_pinned_candidate(self):
+        initial, pinned, error = self.run_cli()
+        self.assertEqual((initial, error), (0, ""))
+        (self.root / "deployment").write_text(pinned)
+        self.inputs["values"].update({
+            "configMaps": {"processor": "processor-config-v2", "connector": "connector-config-v2"},
+            "identitySecrets": {"processor": "processor-identity-v2", "tokend": "tokend-identity-v2"},
+            "inputRevision": "2",
+        })
+        for item in self.inputs["pods"]["items"]:
+            item["metadata"]["name"] += "-replacement"
+        self.assertEqual(self.run_cli("--expected-manifest", str(self.root / "deployment")), (0, pinned, ""))
+
+        self.inputs["values"]["trustRootsSha256"] = "a" * 64
+        for item in self.inputs["pods"]["items"]:
+            for container in item["spec"]["containers"]:
+                if container["name"] in ("processor", "connector"):
+                    container["args"] = ["a" * 64 if arg == ROOTS else arg for arg in container["args"]]
+        status, out, error = self.run_cli("--expected-manifest", str(self.root / "deployment"))
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("deployment candidate changed since the pinned manifest", error)
+
     def test_it_describes_no_cluster_that_runs_something_else(self):
         self.inputs["values"]["walAccess"]["version"] = 4
         self.inputs["pods"]["items"].pop()

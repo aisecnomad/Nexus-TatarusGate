@@ -334,6 +334,35 @@ class Review(unittest.TestCase):
             self.assertEqual(out.getvalue(), "")
             self.assertEqual(review.main([str(arg) for arg in args] + ["--claim", "RC-7"]), 0)
 
+    def test_replaced_inputs_and_pods_keep_the_drill_candidate(self):
+        """The qualification flow keeps one candidate across replacement Pods."""
+        images = (self.root / "images").read_bytes()
+        nodes, pods = inventory(armed=True)
+        renewed = values(armed=True) | {
+            "configMaps": {"processor": "processor-config-v2", "connector": "connector-config-v2",
+                           "tokend": "tokend-config-v2"},
+            "identitySecrets": {"processor": "processor-identity-v2", "tokend": "tokend-identity-v2",
+                                "wal-0": "wal-0-identity-v2"},
+            "inputRevision": "2",
+        }
+        # Replacement Pod identities and names are visible to the cluster
+        # checker, while the reviewed candidate's program and authority pins
+        # remain fixed across the capture series.
+        for index, item in enumerate(pods["items"]):
+            item["metadata"]["name"] += "-replacement"
+            item["metadata"]["uid"] = f"replacement-{index}"
+        after = deployment_manifest.describe(images, renewed, nodes, "gateway", "gateway")
+        self.assertEqual(after, (self.root / "deployment").read_bytes())
+        stage_cluster(self.root, self.identity, nodes, pods)
+        self.assertEqual(self.check()["measurements"]["RC-6"]["drills"], 2)
+
+        changed = deployment_manifest.describe(images, renewed | {"trustRootsSha256": "a" * 64},
+                                               nodes, "gateway", "gateway")
+        self.assertNotEqual(after, changed)
+        with self.assertRaisesRegex(ValueError, "of another candidate"):
+            review.collect(self.root, self.identity, deployment_manifest.check(changed, images),
+                           self.gates, series=True)
+
     def test_each_claim_requires_substantive_evidence_even_with_fresh_hashes(self):
         for key, edit in (
             ("RC-1", lambda x: x["proxy"].update(accepted=1)),
