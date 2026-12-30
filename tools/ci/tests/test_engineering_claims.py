@@ -33,6 +33,26 @@ class EngineeringClaims(unittest.TestCase):
         for claim in ("RC-7", "RC-10"):
             self.assertIn(checks.FAILOVER, checks.CASES[claim])
 
+    def test_multiservice_approval_cases_are_local_and_bound_to_their_claims(self):
+        from evidence import group_tests
+
+        expected = {
+            "deployed_write_path_end_to_end_across_separate_mtls_services": {4, 5, 7, 9},
+            "deployed_write_path_adversarial_security_boundaries": {2, 3, 4, 5},
+            "delayed_approval_accepts_fresh_commit_proof_after_initial_proof_expires": {4, 5},
+            "registry_reload_during_open_does_not_prune_newer_ceremony": {4},
+            "pending_capacity_reservation_releases_on_desk_error_and_cancellation": {4},
+            "store::a_reopen_waits_for_a_lock_a_descriptor_that_outlived_the_store_still_holds": {7},
+        }
+        package, target = "tatarus-extproc-server", "deployed_write_path"
+        groups = group_tests([{"tests": names} for names in checks.CASES.values()])
+        self.assertCountEqual(groups[package, target], expected.keys())
+        for case, numbers in expected.items():
+            full_name = f"{package}::{target}::{case}"
+            self.assertEqual({claim for claim, names in checks.CASES.items() if full_name in names},
+                             {f"RC-{n}" for n in numbers}, case)
+        self.assertIn("human-approved", checks.DEPLOYMENT["RC-4"])
+
     @patch.object(checks, "command")
     def test_revision_and_clean_checkout_are_mandatory(self, command):
         revision = "a" * 40
@@ -69,6 +89,20 @@ class EngineeringClaims(unittest.TestCase):
             self.assertIn("--exact", args)
             self.assertIn("--include-ignored", args)
             self.assertEqual(args[-len(names):], names)
+
+    @patch.object(checks, "digest", return_value="1" * 64)
+    @patch.object(checks.subprocess, "run")
+    def test_approval_harness_failure_does_not_log_response_or_count_as_envoy(self, run, _digest):
+        key = ("tatarus-extproc-server", "deployed_write_path")
+        name = "deployed_write_path_end_to_end_across_separate_mtls_services"
+        run.return_value = subprocess.CompletedProcess([], 101, "private-response", "private-error")
+        with patch.dict(checks.os.environ, clear=True), contextlib.redirect_stderr(StringIO()) as logged, \
+                self.assertRaisesRegex(ValueError, "deployed_write_path.*exit 101") as error:
+            checks.run_cases({key: [name]}, {key: Path("/test")}, Path("/envoy"),
+                             Path("/output"), Mock(return_value=True))
+        self.assertNotIn("private", str(error.exception) + logged.getvalue())
+        self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+        self.assertNotIn("TATARUS_PILOT_REPORT", run.call_args.kwargs["env"])
 
     @patch.object(checks.subprocess, "run")
     def test_fixture_suite_must_run_and_cannot_skip(self, run):

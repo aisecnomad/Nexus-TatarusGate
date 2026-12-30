@@ -22,6 +22,12 @@ READ, WRITE, TIMING = [EXCHANGE + case for case in isolated_pilot.CASES]
 RECOVERY = EXCHANGE + "approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome"
 CEREMONY = "tatarus-tokend::deployed_write_ceremony::"
 FAILOVER = CEREMONY + "replication::an_authenticated_read_survives_each_single_wal_failure_but_not_loss_of_quorum"
+# Despite the Rust target's name, its separate mTLS services use loopback
+# and a test authenticator. They establish no human approval on a cluster.
+WRITE_PATH = "tatarus-extproc-server::deployed_write_path::"
+APPROVED_WRITE = WRITE_PATH + "deployed_write_path_end_to_end_across_separate_mtls_services"
+WRITE_BOUNDARIES = WRITE_PATH + "deployed_write_path_adversarial_security_boundaries"
+DELAYED_APPROVAL = WRITE_PATH + "delayed_approval_accepts_fresh_commit_proof_after_initial_proof_expires"
 
 # Use the same package::test-target::case IDs as the evidence register.
 # Several claims examine different properties of the same pilot transaction.
@@ -44,6 +50,7 @@ CASES = {
         EXCHANGE + "floor_controls::team_permit_dispatches_once",
         EXCHANGE + "floor_controls::shipped_floor_overrides_team_permit_without_dispatch",
         EXCHANGE + "floor_controls::evaluation_error_overrides_team_permit_without_dispatch",
+        WRITE_BOUNDARIES,  # A Cedar denial opens no approval ticket.
     ),
     "RC-3": (
         "tatarus-token::exchange_rules::exactly_one_canonical_resource_the_tree_may_reach",
@@ -57,6 +64,7 @@ CASES = {
         EXCHANGE + "the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it",
         EXCHANGE + "after_the_gateways_certificate_is_renewed_the_next_token_is_bound_to_the_new_one",
         EXCHANGE + "a_call_whose_forwarded_certificate_names_no_pod_gets_no_exchange",
+        WRITE_BOUNDARIES,  # The opening caller must be the bound workload and Pod.
     ),
     "RC-4": (
         "tatarus-engine::task_grants::a_trusted_destination_still_needs_explicit_authority",
@@ -65,6 +73,9 @@ CASES = {
         EXCHANGE + "live::exact_task_requires_all_roles_and_the_same_authenticated_actor_and_body",
         CEREMONY + "hosted_approval_desk_runs_mtls_ceremony_hands_off_in_process_and_enforces_sign_count",
         CEREMONY + "annotation::hosted_annotation_hands_off_the_exact_request_and_stops_at_evaluation_custody",
+        APPROVED_WRITE, WRITE_BOUNDARIES, DELAYED_APPROVAL,
+        WRITE_PATH + "registry_reload_during_open_does_not_prune_newer_ceremony",
+        WRITE_PATH + "pending_capacity_reservation_releases_on_desk_error_and_cancellation",
     ),
     "RC-5": (
         "tatarus-engine::task_grants::dispatch_binds_the_exact_final_message_and_the_registry_audience",
@@ -73,6 +84,7 @@ CASES = {
         EXCHANGE + "approved::an_approved_write_joins_the_signed_grant_intent_mint_and_resource_commit",
         EXCHANGE + "approved::dispatch_rechecks_the_approved_route_at_the_review_boundary",
         EXCHANGE + "approved::annotation_requires_the_exact_signed_task_private_files_and_current_sender",
+        APPROVED_WRITE, WRITE_BOUNDARIES, DELAYED_APPROVAL,
         READ, WRITE,
     ),
     "RC-6": (
@@ -96,6 +108,8 @@ CASES = {
         "tatarus-tokend::config_verify::intent_feeds_use_only_the_checked_receipt_wal_topology",
         "tatarus-token-service::cumulative_limits::a_quorum_mint_requires_independent_replicas_to_release_the_amount",
         "tatarus-token-service::cumulative_limits::a_signed_status_check_after_an_inconclusive_resend_releases_both_debits",
+        WRITE_PATH + "store::a_reopen_waits_for_a_lock_a_descriptor_that_outlived_the_store_still_holds",
+        APPROVED_WRITE,
         WRITE, RECOVERY, FAILOVER,
     ),
     "RC-8": (
@@ -108,7 +122,7 @@ CASES = {
         "tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions",
     ),
     "RC-9": (
-        WRITE, RECOVERY,
+        WRITE, RECOVERY, APPROVED_WRITE,
         "tatarus-tokend::config_verify::a_node_key_from_a_file_is_refused_under_a_chain_that_claims_hardware_custody",
         "tatarus-tokend::config_verify::the_wal_requires_one_explicit_key_source_and_never_falls_back",
         "tatarus-tokend::config_verify::hardware_signer_settings_fail_closed_before_any_module_load",
@@ -125,7 +139,8 @@ DEPLOYMENT = {
     "RC-1": "Verify connector-only reachability from each actual workload and proxy position.",
     "RC-2": "Bind the installed signed floor to permits, floor denials and evaluation errors on the route.",
     "RC-3": "Record the audience, scopes, parent and child expiries and caller key at every live hop.",
-    "RC-4": "Exercise an out-of-grant proposer and benign inspectors against deployed task authority.",
+    "RC-4": "Observe a human-approved annotation and verify that out-of-grant requests and benign "
+            "inspector verdicts cannot grant authority on the deployment.",
     "RC-5": "Match read and annotation bytes, operation and destination at every stage through the backend.",
     "RC-6": "Measure kills, mint, dispatch, arrival and disconnected boundaries for 60 consecutive UTC minutes "
             "in the test environment or 30 rolling days in production.",
@@ -154,6 +169,8 @@ FIXTURES = (
     "deploy/rehearsal/commission/test_claim_failover.py",
     "deploy/rehearsal/commission/test_claim_session.py",
     "deploy/rehearsal/commission/test_qualify_revocation.py",
+    "deploy/rehearsal/commission/test_qualify_claim_client.py",
+    "deploy/rehearsal/commission/test_qualify_claims.py",
     "deploy/rehearsal/commission/test_write_image.py",
     "deploy/rehearsal/commission/test_write_pilot.py",
 )
@@ -202,11 +219,11 @@ def run_cases(groups, paths, envoy, report, passed_exactly):
             env.update(TATARUS_ENVOY_BIN=str(envoy), TATARUS_PILOT_REPORT=str(report))
         result = subprocess.run(
             [binary, "--exact", "--include-ignored", "--color", "never", "--test-threads=1", *names],
-            cwd=ROOT / "crates" / package, env=env, text=True, stdout=subprocess.PIPE,
+            cwd=ROOT / "crates" / package, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         if result.returncode or not passed_exactly(result.stdout, names):
-            sys.stderr.write(result.stdout)
-            raise ValueError(f"{key} did not report exactly the requested passes")
+            # Assertion failures can echo raw HTTP responses or approval material.
+            raise ValueError(f"{key} did not report exactly the requested passes (exit {result.returncode})")
         require(digest(binary) == hashes[key], f"{key} changed during the run")
         if key + "::" == EXCHANGE:
             timings = isolated_pilot.validate(result.stdout + "\n" + report.read_text(encoding="utf-8"))
