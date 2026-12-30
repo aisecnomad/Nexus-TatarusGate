@@ -114,7 +114,7 @@ def assess(proofs, candidate, deployment):
     return outcomes
 
 
-def _snapshot(kube, fixture, distribution, receipt, *, before_read=False, candidate=None):
+def _snapshot(kube, fixture, distribution, receipt, *, before_read=False, candidate=None, policy=None):
     """Check identity, real Helm values, placement and every live and staging container."""
     try:
         stage = "context and build"
@@ -145,13 +145,20 @@ def _snapshot(kube, fixture, distribution, receipt, *, before_read=False, candid
         pods = _document([*namespaced(command), "get", "pods", "-o", "json"], cluster.MAX_REPORT_BYTES)
         summary = cluster.check(nodes, pods, PROFILE, deployment)
         stage = "Pod UID validation"
-        _identities(pods, fixture, check_restarts=before_read)
+        _identities(pods, fixture, check_restarts=before_read or policy is not None)
         result = {"profile": PROFILE, "deployment_sha256": deployment.sha256, "nodes": summary["nodes"],
                   "log_replica_nodes": summary["log_replica_nodes"], "workloads": len(summary["containers"]),
                   "containers": sum(map(len, summary["containers"].values()))}
         if candidate is not None:
             stage = "evidence review"
-            result["evidence_checks"] = assess(fixture.parent, candidate, deployment)
+            proofs = fixture.parent
+            if policy is not None:
+                if (candidate != policy.candidate or deployment != policy.deployment or result != policy.before
+                        or policy.proofs != fixture.parent / "qualification"):
+                    raise ValueError
+                policy.recheck()
+                proofs = policy.proofs
+            result["evidence_checks"] = assess(proofs, candidate, deployment)
         return result, deployment
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         pass
@@ -164,6 +171,6 @@ def snapshot(kube, fixture, distribution, build):
     return _snapshot(kube, fixture, distribution, build, before_read=True)
 
 
-def run(kube, fixture, distribution, receipt, *, candidate=None):
+def run(kube, fixture, distribution, receipt, *, candidate=None, policy=None):
     """Validate the post-read receipt and the live deployment together."""
-    return _snapshot(kube, fixture, distribution, receipt, candidate=candidate)[0]
+    return _snapshot(kube, fixture, distribution, receipt, candidate=candidate, policy=policy)[0]
