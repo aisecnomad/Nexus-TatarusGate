@@ -975,36 +975,63 @@ fn approvals_satisfy_holds_in_registry(
         eligible_by_rule.insert(hold.rule.as_str(), candidates);
     }
 
-    // Enforce `distinct_person_across_rules: true`: find a disjoint assignment
-    // of distinct canonical people satisfying every required slot across all
-    // holding rules.
-    let mut slots: Vec<&std::collections::BTreeSet<String>> = Vec::new();
+    assign_holds(holds, &eligible_by_rule)
+}
+
+fn assign_holds(
+    holds: &[tatarus_approval::HoldingRule],
+    eligible_by_rule: &BTreeMap<&str, std::collections::BTreeSet<String>>,
+) -> bool {
+    // Enforce `distinct_person_across_rules: true` using polynomial augmenting-path
+    // bipartite matching (matching `tatarus-approval`'s `Ticket` check). Only
+    // `Approvers::Group` holds compete across rules; `SelfUser` holds are exempt
+    // because the requesting user must satisfy every `SelfUser` hold.
+    let mut seats: Vec<&std::collections::BTreeSet<String>> = Vec::new();
     for hold in holds {
         let Some(candidates) = eligible_by_rule.get(hold.rule.as_str()) else {
             return false;
         };
-        for _ in 0..hold.approver_count.get() {
-            slots.push(candidates);
+        let needed = usize::from(hold.approver_count.get());
+        if candidates.len() < needed {
+            return false;
         }
+        if matches!(hold.approvers, tatarus_policy::Approvers::SelfUser) {
+            continue;
+        }
+        seats.extend(std::iter::repeat_n(candidates, needed));
     }
-    slots.sort_by_key(|c| c.len());
-    let mut used: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    assign_distinct_people(&slots, &mut used)
+    every_seat_gets_a_different_person(&seats)
 }
 
-fn assign_distinct_people<'a>(
-    slots: &[&'a std::collections::BTreeSet<String>],
-    used: &mut std::collections::BTreeSet<&'a str>,
+fn every_seat_gets_a_different_person(seats: &[&std::collections::BTreeSet<String>]) -> bool {
+    let mut holder: BTreeMap<&str, usize> = BTreeMap::new();
+    (0..seats.len()).all(|seat| {
+        let mut tried: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        seat_by_augmenting_path(seat, seats, &mut holder, &mut tried)
+    })
+}
+
+fn seat_by_augmenting_path<'a>(
+    seat: usize,
+    seats: &[&'a std::collections::BTreeSet<String>],
+    holder: &mut BTreeMap<&'a str, usize>,
+    tried: &mut std::collections::BTreeSet<&'a str>,
 ) -> bool {
-    let Some((first, rest)) = slots.split_first() else {
-        return true;
+    let Some(people) = seats.get(seat) else {
+        return false;
     };
-    for candidate in *first {
-        if used.insert(candidate.as_str()) {
-            if assign_distinct_people(rest, used) {
-                return true;
-            }
-            used.remove(candidate.as_str());
+    for person in *people {
+        let key = person.as_str();
+        if !tried.insert(key) {
+            continue;
+        }
+        let free = match holder.get(key).copied() {
+            None => true,
+            Some(other) => seat_by_augmenting_path(other, seats, holder, tried),
+        };
+        if free {
+            holder.insert(key, seat);
+            return true;
         }
     }
     false
@@ -1063,37 +1090,104 @@ pub(crate) struct CeremonyRevocationCheck<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
-    use super::assign_distinct_people;
+    use tatarus_approval::{ApproverCount, CodeMode, HoldingRule};
+    use tatarus_core::{GroupName, RuleId};
+    use tatarus_policy::Approvers;
+
+    use super::{assign_holds, every_seat_gets_a_different_person};
+
+    fn group_hold(rule: &str, count: ApproverCount) -> HoldingRule {
+        HoldingRule {
+            rule: RuleId::parse(rule).unwrap(),
+            approvers: Approvers::Group {
+                group: GroupName::parse("finance-approvers").unwrap(),
+                rota: GroupName::parse("finance-oncall").unwrap(),
+            },
+            approver_count: count,
+            code_mode: CodeMode::Compare,
+        }
+    }
+
+    fn self_hold(rule: &str) -> HoldingRule {
+        HoldingRule {
+            rule: RuleId::parse(rule).unwrap(),
+            approvers: Approvers::SelfUser,
+            approver_count: ApproverCount::One,
+            code_mode: CodeMode::Compare,
+        }
+    }
 
     #[test]
-    fn assign_distinct_people_requires_disjoint_bipartite_assignment() {
+    fn bipartite_matcher_requires_disjoint_assignment_in_polynomial_time() {
         let a_or_b = BTreeSet::from(["person:a".to_owned(), "person:b".to_owned()]);
         let only_a = BTreeSet::from(["person:a".to_owned()]);
         let b_or_c = BTreeSet::from(["person:b".to_owned(), "person:c".to_owned()]);
 
-        // Greedy-trap ordering: first slot lists {a, b}, second slot only {a} ->
-        // backtracking assigns b -> slot 0 and a -> slot 1.
-        let mut used = BTreeSet::new();
-        assert!(assign_distinct_people(&[&a_or_b, &only_a], &mut used));
+        assert!(every_seat_gets_a_different_person(&[&a_or_b, &only_a]));
+        assert!(!every_seat_gets_a_different_person(&[&only_a, &only_a]));
+        assert!(every_seat_gets_a_different_person(&[
+            &a_or_b, &only_a, &b_or_c
+        ]));
+        assert!(!every_seat_gets_a_different_person(&[
+            &a_or_b, &a_or_b, &only_a
+        ]));
 
-        // Same single person on two distinct rules cannot satisfy two disjoint slots.
-        let mut used = BTreeSet::new();
-        assert!(!assign_distinct_people(&[&only_a, &only_a], &mut used));
+        // Hall-violating instance: 14 one-approver rules sharing the same 13
+        // candidates would trigger billions of calls with naive backtracking.
+        let thirteen: BTreeSet<String> = (0..13).map(|i| format!("person:p{i:02}")).collect();
+        let fourteen_seats = vec![&thirteen; 14];
+        assert!(!every_seat_gets_a_different_person(&fourteen_seats));
+    }
 
-        // Three slots across {a, b}, {a}, {b, c} -> a, b, c satisfies all three.
-        let mut used = BTreeSet::new();
-        assert!(assign_distinct_people(
-            &[&a_or_b, &only_a, &b_or_c],
-            &mut used
+    #[test]
+    fn self_user_holds_are_exempt_from_cross_rule_uniqueness() {
+        let alice = BTreeSet::from(["person:alice".to_owned()]);
+        let a_or_b = BTreeSet::from(["person:a".to_owned(), "person:b".to_owned()]);
+        let only_a = BTreeSet::from(["person:a".to_owned()]);
+        let abc = BTreeSet::from([
+            "person:a".to_owned(),
+            "person:b".to_owned(),
+            "person:c".to_owned(),
+        ]);
+
+        // Two SelfUser holds satisfied by the same single user must succeed.
+        let two_self = [self_hold("finance::self-1"), self_hold("finance::self-2")];
+        let self_map = BTreeMap::from([
+            ("finance::self-1", alice.clone()),
+            ("finance::self-2", alice),
+        ]);
+        assert!(assign_holds(&two_self, &self_map));
+
+        // Two Group holds with only one shared person must still fail.
+        let two_group = [
+            group_hold("finance::grp-1", ApproverCount::One),
+            group_hold("finance::grp-2", ApproverCount::One),
+        ];
+        assert!(!assign_holds(
+            &two_group,
+            &BTreeMap::from([
+                ("finance::grp-1", only_a.clone()),
+                ("finance::grp-2", only_a.clone()),
+            ])
         ));
 
-        // Three slots across {a, b}, {a, b}, {a} -> only 2 distinct people total -> false.
-        let mut used = BTreeSet::new();
-        assert!(!assign_distinct_people(
-            &[&a_or_b, &a_or_b, &only_a],
-            &mut used
+        // Two-approver Group hold + one-approver Group hold require 3 distinct people.
+        let two_and_one = [
+            group_hold("finance::grp-1", ApproverCount::Two),
+            group_hold("finance::grp-2", ApproverCount::One),
+        ];
+        assert!(!assign_holds(
+            &two_and_one,
+            &BTreeMap::from([
+                ("finance::grp-1", a_or_b),
+                ("finance::grp-2", only_a.clone()),
+            ])
+        ));
+        assert!(assign_holds(
+            &two_and_one,
+            &BTreeMap::from([("finance::grp-1", abc), ("finance::grp-2", only_a)])
         ));
     }
 }
