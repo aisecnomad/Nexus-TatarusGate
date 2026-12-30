@@ -52,10 +52,34 @@ impl PostgresGrantCounterConfig {
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = read_private(path, MAX_CONFIG_BYTES).map_err(|err| err.to_string())?;
         let config: Self = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
-        if config.database.trim().is_empty() || config.writer.trim().is_empty() {
-            return Err("postgres grant counter requires non-empty database and writer".to_owned());
-        }
+        config.validate()?;
         Ok(config)
+    }
+
+    /// Validate routing address and identifier syntax before connecting.
+    ///
+    /// # Errors
+    /// Refuses zero ports, unspecified/multicast IPs, or empty/malformed
+    /// database and writer role names.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.address.port() == 0
+            || self.address.ip().is_unspecified()
+            || self.address.ip().is_multicast()
+        {
+            return Err(
+                "grant counter postgres config requires a concrete address and port".to_owned(),
+            );
+        }
+        for name in [&self.database, &self.writer] {
+            if !(1..=63).contains(&name.len())
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            {
+                return Err("invalid grant counter postgres database or writer name".to_owned());
+            }
+        }
+        Ok(())
     }
 
     async fn open(&self, source: &Arc<IdentitySource>) -> Result<PostgresReplay, GrantDebitError> {
@@ -345,5 +369,53 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         assert!(PostgresGrantCounterConfig::load(&path).is_err());
+    }
+
+    #[test]
+    fn config_validate_rejects_invalid_addresses_and_identifiers() {
+        let identity = SpiffeId::parse("spiffe://tatarus.example/ns/db/sa/pg").unwrap();
+        let make = |addr: &str, database: &str, writer: &str| PostgresGrantCounterConfig {
+            address: addr.parse().unwrap(),
+            identity: identity.clone(),
+            database: database.to_owned(),
+            writer: writer.to_owned(),
+        };
+
+        assert!(
+            make("127.0.0.1:5432", "tatarus_proof", "grant_writer-1")
+                .validate()
+                .is_ok()
+        );
+
+        for bad_addr in [
+            "127.0.0.1:0",
+            "0.0.0.0:5432",
+            "[::]:5432",
+            "224.0.0.1:5432",
+            "[ff02::1]:5432",
+        ] {
+            assert!(
+                make(bad_addr, "tatarus_proof", "grant_writer")
+                    .validate()
+                    .is_err(),
+                "expected address {bad_addr} to be rejected"
+            );
+        }
+
+        let too_long = "a".repeat(64);
+        for bad_ident in ["", " ", "db;drop", "role name", "a.b", too_long.as_str()] {
+            assert!(
+                make("127.0.0.1:5432", bad_ident, "grant_writer")
+                    .validate()
+                    .is_err(),
+                "expected database {bad_ident:?} to be rejected"
+            );
+            assert!(
+                make("127.0.0.1:5432", "tatarus_proof", bad_ident)
+                    .validate()
+                    .is_err(),
+                "expected writer {bad_ident:?} to be rejected"
+            );
+        }
     }
 }

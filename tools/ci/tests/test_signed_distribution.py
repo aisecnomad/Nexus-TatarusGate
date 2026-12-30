@@ -336,6 +336,7 @@ class SignedDistributionTests(unittest.TestCase):
         self.addCleanup(os.environ.pop, "SIGNED_DISTRIBUTION_SECRET")
         repository = "aisecnomad/Nexus-TatarusGate"
         root, bundle = self.root / "trusted_root.json", self.root / "bundle"
+        root.write_bytes(b'{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1"}')
         for cosign, call, identity, rest in (
             (signed.Cosign(program), lambda c: c.signature(self.expected, self.root / "sums", bundle),
              f"https://github.com/{repository}/.github/workflows/pre-release-1a-signatures.yml@refs/heads/main",
@@ -345,12 +346,14 @@ class SignedDistributionTests(unittest.TestCase):
              ".github/workflows/generator_generic_slsa3.yml@refs/tags/v2.1.0",
              ["--bundle", str(bundle), "--type", "slsaprovenance02", "--digest", "0" * 64, "--digestAlg", "sha256"]),
         ):
+            self.addCleanup(cosign.close)
+            self.assertNotEqual(cosign.program, program.resolve())
             call(cosign)
             arguments, environment = json.loads((self.root / "log").read_text())
             with self.subTest(command=arguments[0]):
                 self.assertNotIn("SIGNED_DISTRIBUTION_SECRET", environment)
                 self.assertNotEqual(environment["HOME"], os.environ.get("HOME"))
-                offline = ["--trusted-root", str(root.resolve())] if cosign.trusted_root else []
+                offline = ["--trusted-root", str(cosign.trusted_root)] if cosign.trusted_root else []
                 self.assertEqual(arguments[1:], [
                     *offline, "--certificate-identity", identity,
                     "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",

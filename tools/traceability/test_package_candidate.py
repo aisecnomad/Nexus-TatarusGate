@@ -41,9 +41,18 @@ class Packaging(unittest.TestCase):
             inventory["sha256"][name] = packaging.sha(binary)
             (self.source / "binaries" / name).write_bytes(binary)
             bom = {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
-                   "metadata": {"component": {"type": "application", "name": name,
-                                  "hashes": [{"alg": "SHA-256", "content": packaging.sha(binary)}]}},
-                   "components": [{"type": "library", "name": "test-dependency", "version": "1.0"}]}
+                   "metadata": {"component": {
+                       "bom-ref": f"app:{name}@0.1.0", "type": "application", "name": name, "version": "0.1.0",
+                       "hashes": [{"alg": "SHA-256", "content": packaging.sha(binary)}],
+                   }},
+                   "components": [{
+                       "bom-ref": "pkg:cargo/test-dependency@1.0", "type": "library",
+                       "name": "test-dependency", "version": "1.0",
+                       "purl": "pkg:cargo/test-dependency@1.0",
+                       "hashes": [{"alg": "SHA-256", "content": "b" * 64}],
+                       "licenses": [{"expression": "MIT"}],
+                   }],
+                   "dependencies": [{"ref": f"app:{name}@0.1.0", "dependsOn": ["pkg:cargo/test-dependency@1.0"]}]}
             data = packaging.candidate.encode(bom)
             sboms[name] = packaging.sha(data)
             (self.source / "attachments" / (name + ".cdx.json")).write_bytes(data)
@@ -479,6 +488,72 @@ class Packaging(unittest.TestCase):
         self.assertEqual(captured["invocation"], ["docker", "--host", "unix:///var/run/docker.sock", "info"])
         self.assertFalse(any(k.startswith("DOCKER_") for k in captured["env"]))
 
+    def test_oci_rejects_env_injection_preload_and_unexpected_app_layer_files(self):
+        # 1. Dangerous Env / WorkingDir / extra config keys
+        for mutator_name, cfg_patch in (
+            ("ld_preload", {"Env": ["LD_PRELOAD=/tmp/evil.so"]}),
+            ("ld_library_path", {"Env": ["LD_LIBRARY_PATH=/tmp"]}),
+            ("evil_path", {"Env": ["PATH=/tmp:/usr/bin"]}),
+            ("evil_ssl_cert", {"Env": ["SSL_CERT_FILE=/tmp/ca.pem"]}),
+            ("bad_workdir", {"WorkingDir": "/tmp"}),
+            ("healthcheck", {"Healthcheck": {"Test": ["CMD", "/bin/sh"]}}),
+            ("args_escaped", {"ArgsEscaped": True}),
+        ):
+            with self.subTest(config=mutator_name):
+                saved, _ = self.docker_archive()
+                with tarfile.open(saved) as tar:
+                    files = {m.name: (tar.extractfile(m).read(), 0o644) for m in tar}
+                cfg = json.loads(files["config.json"][0])
+                cfg["config"].update(cfg_patch)
+                files["config.json"] = (json.dumps(cfg).encode(), 0o644)
+                saved.write_bytes(packaging.tar_bytes(files, 1700000000))
+                target = self.root / f"bad-{mutator_name}.oci.tar"
+                packaging.docker_to_oci(saved, target, 1700000000)
+                with self.assertRaisesRegex(ValueError, "runtime configuration"):
+                    packaging.inspect_oci(target, "tatarusctl", "a" * 40)
+
+        # 2. Benign distroless Env passes
+        saved, _ = self.docker_archive()
+        with tarfile.open(saved) as tar:
+            files = {m.name: (tar.extractfile(m).read(), 0o644) for m in tar}
+        cfg = json.loads(files["config.json"][0])
+        cfg["config"]["Env"] = [
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+        ]
+        cfg["config"]["WorkingDir"] = "/"
+        files["config.json"] = (json.dumps(cfg).encode(), 0o644)
+        saved.write_bytes(packaging.tar_bytes(files, 1700000000))
+        ok_target = self.root / "ok-env.oci.tar"
+        packaging.docker_to_oci(saved, ok_target, 1700000000)
+        packaging.inspect_oci(ok_target, "tatarusctl", "a" * 40)
+
+        # 3. /etc/ld.so.preload in any layer is forbidden
+        preload_layer = packaging.tar_bytes({"etc/ld.so.preload": (b"/tmp/evil.so\n", 0o644)}, 1700000000)
+        with self.assertRaisesRegex(ValueError, "preload"):
+            packaging.check_image_layer(preload_layer, {}, set())
+
+        # 4. Extra unreviewed file in application layer is refused when payload is checked
+        saved, _ = self.docker_archive()
+        with tarfile.open(saved) as tar:
+            files = {m.name: (tar.extractfile(m).read(), 0o644) for m in tar}
+        trojan_layer = packaging.tar_bytes({
+            "usr/local/bin/tatarusctl": (b"executable", 0o555),
+            "usr/local/bin/backdoor": (b"evil", 0o555),
+        }, 1700000000)
+        files["layer.tar"] = (trojan_layer, 0o644)
+        cfg = json.loads(files["config.json"][0])
+        cfg["rootfs"]["diff_ids"][1] = "sha256:" + packaging.sha(trojan_layer)
+        files["config.json"] = (json.dumps(cfg).encode(), 0o644)
+        saved.write_bytes(packaging.tar_bytes(files, 1700000000))
+        trojan_target = self.root / "trojan.oci.tar"
+        packaging.docker_to_oci(saved, trojan_target, 1700000000)
+        with self.assertRaisesRegex(ValueError, "unexpected file in OCI application layer"):
+            packaging.inspect_oci(
+                trojan_target, "tatarusctl", "a" * 40, {"usr/local/bin/tatarusctl": (b"executable", 0o555)}
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
+

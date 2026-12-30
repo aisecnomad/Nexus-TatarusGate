@@ -163,6 +163,29 @@ class Sessions(unittest.TestCase):
             self.monitor()
         self.spawn.assert_not_called()
 
+    def test_close_kills_and_reaps_child_even_when_stdin_close_fails(self):
+        self.program = (
+            "import json, time\n"
+            f"print(json.dumps({{'txn': {TXN!r}}}), flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        monitor = self.monitor()
+        monitor.__enter__()
+        monitor.read()
+        child = self.children[-1]
+        real_stdin_close = child.stdin.close
+
+        def broken_stdin_close():
+            real_stdin_close()
+            raise OSError("broken pipe")
+
+        child.stdin.close = broken_stdin_close
+        with self.assertRaisesRegex(RuntimeError, "^" + session.REFUSED + "$"):
+            monitor.__exit__(None, None, None)
+        self.assertIsNotNone(child.poll())
+        self.assertTrue(child.stdout.closed and child.stdin.closed)
+
 
 if __name__ == "__main__":
     unittest.main()
+

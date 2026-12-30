@@ -42,6 +42,9 @@ spec:
       serviceAccountName: {{ $gwName }}
       automountServiceAccountToken: false
       enableServiceLinks: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
       nodeSelector:
         kubernetes.io/os: linux
         kubernetes.io/arch: amd64
@@ -166,6 +169,9 @@ spec:
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: false
       enableServiceLinks: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
       nodeSelector:
         kubernetes.io/os: linux
         kubernetes.io/arch: amd64

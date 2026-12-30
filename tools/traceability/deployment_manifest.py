@@ -276,6 +276,32 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
                 "invalid processor WAL signing configuration name")
         options["processor"].append(["--node-pkcs11", "/run/tatarus/config/" + signer] if signer
                                     else ["--node-key", "/run/tatarus/identity/node.key"])
+    gc_mode = ""
+    if "grantCounter" in values:
+        gc = values["grantCounter"]
+        require(isinstance(gc, dict), "invalid grantCounter configuration")
+        gc_mode = gc.get("mode", "")
+        require(isinstance(gc_mode, str) and gc_mode in ("", "dir", "postgres"),
+                "grantCounter.mode must be empty, dir or postgres")
+        if gc_mode == "dir":
+            options["processor"].append(["--grant-counter-dir", "/var/lib/tatarus/private/grant-counters"])
+        elif gc_mode == "postgres":
+            pg_cfg = gc.get("postgresConfig", "")
+            require(isinstance(pg_cfg, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", pg_cfg)),
+                    "grantCounter.postgresConfig must be a non-hidden regular file name")
+            options["processor"].append(["--grant-counter-postgres", "/run/tatarus/config/" + pg_cfg])
+    proc_cfg = values.get("processor")
+    if proc_cfg is not None:
+        require(isinstance(proc_cfg, dict), "invalid processor configuration")
+        wa = proc_cfg.get("writeAuthority")
+        if wa is not None:
+            require(isinstance(wa, dict), "invalid processor.writeAuthority configuration")
+            wa_enabled = wa.get("enabled", False)
+            require(isinstance(wa_enabled, bool), "processor.writeAuthority.enabled must be boolean")
+            if wa_enabled and not evaluation:
+                require(bool(adapters), "processor.writeAuthority requires armed security adapters")
+                require(gc_mode in ("dir", "postgres"),
+                        "processor.writeAuthority requires a durable grantCounter.mode (dir or postgres)")
     if enabled:
         options["tokend"].append(["--expected-desk-port", str(port)])
     try:

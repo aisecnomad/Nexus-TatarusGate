@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -590,14 +591,72 @@ RUNTIME_LIBRARIES = ("libc.so.6", "libgcc_s.so.1")
 RUNTIME_PATHS = {f"{prefix}/x86_64-linux-gnu/{lib}" for prefix in ("lib", "usr/lib") for lib in RUNTIME_LIBRARIES}
 
 
+ALLOWED_OCI_CONFIG_KEYS = frozenset({
+    "User", "Entrypoint", "Cmd", "Env", "WorkingDir", "Labels", "ArgsEscaped",
+})
+ALLOWED_OCI_PATH_DIRS = frozenset({
+    "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin",
+})
+
+
+def _validate_oci_runtime_config(cfg: dict, service: str, commit: str) -> None:
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("Labels"), dict):
+        raise ValueError("unexpected OCI runtime configuration")
+    if not set(cfg) <= ALLOWED_OCI_CONFIG_KEYS:
+        raise ValueError("unexpected OCI runtime configuration")
+    if cfg.get("ArgsEscaped") not in (None, False):
+        raise ValueError("unexpected OCI runtime configuration")
+    if (cfg.get("User") != "65532:65532"
+            or cfg.get("Entrypoint") != ["/usr/local/bin/" + service]
+            or cfg.get("Cmd") not in (None, [])
+            or cfg.get("WorkingDir") not in (None, "", "/")
+            or cfg["Labels"].get("org.opencontainers.image.revision") != commit
+            or cfg["Labels"].get("org.opencontainers.image.base.name") != runtime_policy()["image"]):
+        raise ValueError("unexpected OCI runtime configuration")
+    env = cfg.get("Env")
+    if env is not None:
+        if not isinstance(env, list):
+            raise ValueError("unexpected OCI runtime configuration")
+        seen_keys: set[str] = set()
+        for entry in env:
+            if not isinstance(entry, str) or "=" not in entry:
+                raise ValueError("unexpected OCI runtime configuration")
+            key, _, val = entry.partition("=")
+            if key in seen_keys:
+                raise ValueError("unexpected OCI runtime configuration")
+            seen_keys.add(key)
+            if key == "PATH":
+                parts = val.split(":")
+                if not parts or any(part not in ALLOWED_OCI_PATH_DIRS for part in parts):
+                    raise ValueError("unexpected OCI runtime configuration")
+            elif key == "SSL_CERT_FILE":
+                if val != "/etc/ssl/certs/ca-certificates.crt":
+                    raise ValueError("unexpected OCI runtime configuration")
+            elif key == "LANG":
+                if val not in ("C.UTF-8", "C", "POSIX"):
+                    raise ValueError("unexpected OCI runtime configuration")
+            elif key == "HOME":
+                if val not in ("/home/nonroot", "/nonexistent", "/"):
+                    raise ValueError("unexpected OCI runtime configuration")
+            else:
+                raise ValueError("unexpected OCI runtime configuration")
+
+
 def check_image_layer(data: bytes, expected: dict[str, tuple[bytes, int]], seen: set[str],
-                      positions: dict[str, int] | None = None, layer: int = 0, app: str | None = None) -> None:
+                      positions: dict[str, int] | None = None, layer: int = 0, app: str | None = None,
+                      entries_out: list[tuple[str, bool]] | None = None) -> None:
     """Track the packaged paths through the OCI filesystem overlay."""
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
         for entry in members(archive, 65536):
+            if entry.isdev() or entry.isfifo():
+                raise ValueError("unsafe OCI layer device or FIFO entry")
             path = str(Path(entry.name))
             if Path(path).is_absolute() or ".." in Path(path).parts:
                 raise ValueError("unsafe OCI layer path")
+            if path == "etc/ld.so.preload":
+                raise ValueError("forbidden dynamic-linker preload file in OCI image")
+            if entries_out is not None:
+                entries_out.append((path, entry.isdir()))
             parent, name = str(Path(path).parent), Path(path).name
             if name.startswith(".wh."):
                 opaque = name == ".wh..wh..opq"
@@ -737,14 +796,9 @@ def inspect_oci(path: Path, service: str, commit: str,
                 or not 1 <= len(manifest["layers"]) <= 128):
             raise ValueError("unexpected OCI manifest")
         config = json_object(blob(manifest.get("config"), "application/vnd.oci.image.config.v1+json"))
-        if (not isinstance(config.get("config"), dict) or not isinstance(config["config"].get("Labels"), dict)
-                or config.get("architecture") != "amd64" or config.get("os") != "linux"
-                or config["config"].get("User") != "65532:65532"
-                or config["config"].get("Entrypoint") != ["/usr/local/bin/" + service]
-                or config["config"].get("Cmd") not in (None, [])
-                or config["config"]["Labels"].get("org.opencontainers.image.revision") != commit
-                or config["config"]["Labels"].get("org.opencontainers.image.base.name") != runtime_policy()["image"]):
+        if config.get("architecture") != "amd64" or config.get("os") != "linux":
             raise ValueError("unexpected OCI runtime configuration")
+        _validate_oci_runtime_config(config.get("config"), service, commit)
         if not isinstance(config.get("rootfs"), dict):
             raise ValueError("invalid image root filesystem metadata")
         diff_ids = config["rootfs"].get("diff_ids")
@@ -752,6 +806,7 @@ def inspect_oci(path: Path, service: str, commit: str,
             raise ValueError("OCI layer count differs")
         seen = set()
         positions = {}
+        layer_entries: list[list[tuple[str, bool]]] = []
         for number, (descriptor, expected_diff) in enumerate(zip(manifest["layers"], diff_ids, strict=True)):
             layer = blob(descriptor, "application/vnd.oci.image.layer.v1.tar+gzip")
             digest, length = hashlib.sha256(), 0
@@ -763,14 +818,27 @@ def inspect_oci(path: Path, service: str, commit: str,
                         raise ValueError("OCI layer exceeds limit")
             if "sha256:" + digest.hexdigest() != expected_diff:
                 raise ValueError("OCI uncompressed layer differs")
-            check_image_layer(layer, payload or {}, seen, positions, number, "usr/local/bin/" + service)
+            entries_here: list[tuple[str, bool]] = []
+            check_image_layer(
+                layer, payload or {}, seen, positions, number, "usr/local/bin/" + service, entries_here
+            )
+            layer_entries.append(entries_here)
         app_layer = positions.get("usr/local/bin/" + service, -1)
         present = {Path(path).name for path, number in positions.items()
                    if path in RUNTIME_PATHS and number < app_layer}
         if present != set(RUNTIME_LIBRARIES):
             raise ValueError("OCI image lacks the required runtime libraries below the service layer")
-        if payload is not None and seen != set(payload):
-            raise ValueError("OCI image lacks candidate files")
+        if payload is not None:
+            if seen != set(payload):
+                raise ValueError("OCI image lacks candidate files")
+            allowed_dirs = parent_directories(payload) | {"."}
+            for number in range(app_layer, len(layer_entries)):
+                for entry_path, is_dir in layer_entries[number]:
+                    if is_dir:
+                        if entry_path not in allowed_dirs:
+                            raise ValueError(f"unexpected directory in OCI application layer: {entry_path}")
+                    elif entry_path not in payload:
+                        raise ValueError(f"unexpected file in OCI application layer: {entry_path}")
         if set(table) != visited:
             raise ValueError("unexpected OCI members")
         return {"manifest_digest": index["manifests"][0]["digest"],
@@ -778,8 +846,31 @@ def inspect_oci(path: Path, service: str, commit: str,
                 "diff_ids": diff_ids}
 
 
+def _snapshot_tree(source: Path, dest: Path) -> None:
+    """Copy a validated regular directory tree into a private staging directory without following symlinks."""
+    dest.mkdir(mode=0o700, exist_ok=True)
+    for item in sorted(source.iterdir()):
+        target = dest / item.name
+        info = item.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("distribution cannot contain symlinks")
+        if stat.S_ISDIR(info.st_mode):
+            _snapshot_tree(item, target)
+        elif stat.S_ISREG(info.st_mode):
+            builder.rebuild.snapshot(item, target, 2 << 30)
+        else:
+            raise ValueError("distribution must contain only regular files and directories")
+
+
 def verify(root: Path) -> dict:
     regular_tree(root)
+    with TemporaryDirectory() as stage_dir:
+        staged = Path(stage_dir) / "distribution"
+        _snapshot_tree(root, staged)
+        return _verify_snapshot(staged)
+
+
+def _verify_snapshot(root: Path) -> dict:
     record = distribution.load_object(root / "distribution.json")
     if (set(record) != {"schema", "status", "commit", "target", "version", "source_date_epoch",
                        "build", "runtime", "images", "sha256"}

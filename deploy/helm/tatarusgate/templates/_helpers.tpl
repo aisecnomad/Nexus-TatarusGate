@@ -105,13 +105,14 @@ needs a namespace that admits no gateway client and no edge initiator. */ -}}
 {{- if and (not (and ($av.enabled | default false) ($av.useTokendDesk | default false))) (empty $tdCeremonyNs) }}{{ fail "tokend.approvalDesk requires approvalVerifier.useTokendDesk=true (with approvalVerifier.enabled=true) or non-empty ceremonyCallers" }}{{ end -}}
 {{- if not .Values.evaluationAdapters -}}
 {{- /* Pod labels are mutable and NetworkPolicy rules are additive. A Desk
-caller namespace must not also be allowed to reach the token listener. */ -}}
-{{- $reserved := list .Release.Namespace (get .Values.tokenEntry.namespaceLabels "kubernetes.io/metadata.name") (get ($walReader.namespaceLabels | default dict) "kubernetes.io/metadata.name") -}}
+caller namespace must not also be allowed to reach the gateway, token listener,
+or WAL reader. */ -}}
+{{- $reserved := list .Release.Namespace (get .Values.client.namespaceLabels "kubernetes.io/metadata.name") (get .Values.tokenEntry.namespaceLabels "kubernetes.io/metadata.name") (get ($walReader.namespaceLabels | default dict) "kubernetes.io/metadata.name") -}}
 {{- range $role, $labels := dict "intakeCallers" $tdIntakeNs "ceremonyCallers" $tdCeremonyNs -}}
 {{- if $labels -}}
 {{- $ns := get $labels "kubernetes.io/metadata.name" -}}
 {{- if or (not (kindIs "string" $ns)) (empty $ns) }}{{ fail (printf "tokend.approvalDesk.%s.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" $role) }}{{ end -}}
-{{- if has $ns $reserved }}{{ fail "tokend.approvalDesk intakeCallers, ceremonyCallers, tokenEntry, walReader and the release must have distinct namespaces" }}{{ end -}}
+{{- if has $ns $reserved }}{{ fail "tokend.approvalDesk intakeCallers, ceremonyCallers, client, tokenEntry, walReader and the release must have distinct namespaces" }}{{ end -}}
 {{- $reserved = append $reserved $ns -}}
 {{- end -}}
 {{- end -}}
@@ -127,14 +128,18 @@ caller namespace must not also be allowed to reach the token listener. */ -}}
 {{- $infraIds = append $infraIds $avId -}}
 {{- $avSecret := $av.identitySecret | default (printf "%s-approval-verifier-identity" .Release.Name) -}}
 {{- $originSecret := $av.originSecret | default (printf "%s-approval-verifier-origin" .Release.Name) -}}
-{{- if empty $av.origin }}{{ fail "approvalVerifier.origin requires the HTTPS relying-party origin" }}{{ end -}}
+{{- $avOrigin := $av.origin | default "" -}}
+{{- if or (empty $avOrigin) (not (regexMatch "^https://[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?$" $avOrigin)) }}{{ fail "approvalVerifier.origin requires a valid HTTPS relying-party origin" }}{{ end -}}
+{{- $avPort := int ($av.port | default 8443) -}}
+{{- if or (lt $avPort 1024) (gt $avPort 65535) }}{{ fail "approvalVerifier.port must be in 1024..65535" }}{{ end -}}
 {{- $desk := .Values.externalDependencies.approvalDesk | default dict -}}
 {{- if ($av.useTokendDesk | default false) -}}
 {{- if not ($td.enabled | default false) }}{{ fail "approvalVerifier.useTokendDesk requires tokend.approvalDesk.enabled=true" }}{{ end -}}
 {{- if or (not (empty ($av.deskService | default ""))) (not (empty ($av.deskSpiffeId | default ""))) (not (empty ($desk.namespaceLabels | default dict))) (not (empty ($desk.podLabels | default dict))) }}{{ fail "approvalVerifier.useTokendDesk cannot be combined with deskService, deskSpiffeId, or externalDependencies.approvalDesk" }}{{ end -}}
 {{- else -}}
 {{- $ns := get ($desk.namespaceLabels | default dict) "kubernetes.io/metadata.name" | default "" -}}
-{{- if or (empty $av.deskService) (empty $desk.podLabels) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $ns)) (eq $ns .Release.Namespace) }}{{ fail "select a remote Desk service and its pods in a separate namespace" }}{{ end -}}
+{{- $deskSvc := $av.deskService | default "" -}}
+{{- if or (empty $deskSvc) (gt (len $deskSvc) 63) (not (regexMatch "^[a-z]([-a-z0-9]*[a-z0-9])?$" $deskSvc)) (empty $desk.podLabels) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $ns)) (eq $ns .Release.Namespace) }}{{ fail "select a remote Desk service and its pods in a separate namespace" }}{{ end -}}
 {{- $deskId := $av.deskSpiffeId | default "" -}}
 {{- if or (has $deskId $ids) (not (hasPrefix (printf "spiffe://%s/" .Values.trustDomain) $deskId)) }}{{ fail "approvalVerifier.deskSpiffeId must be a distinct SPIFFE ID inside trustDomain" }}{{ end -}}
 {{- $ids = append $ids $deskId -}}
@@ -177,12 +182,14 @@ caller namespace must not also be allowed to reach the token listener. */ -}}
 {{- $proc := .Values.processor | default dict -}}
 {{- $wa := $proc.writeAuthority | default dict -}}
 {{- if $wa.enabled -}}
+{{- if and (not .Values.evaluationAdapters) (eq .Values.securityAdaptersConfig "") }}{{ fail "processor.writeAuthority requires armed securityAdaptersConfig" }}{{ end -}}
+{{- if and (not .Values.evaluationAdapters) (not (has ($gc.mode | default "") (list "dir" "postgres"))) }}{{ fail "processor.writeAuthority requires durable grantCounter.mode (dir or postgres)" }}{{ end -}}
 {{- if not ($td.enabled | default false) }}{{ fail "processor.writeAuthority requires tokend.approvalDesk.enabled=true" }}{{ end -}}
 {{- if not $allowProcIntake }}{{ fail "processor.writeAuthority requires tokend.approvalDesk.allowProcessorIntake=true" }}{{ end -}}
 {{- $waPort := int ($wa.port | default 9444) -}}
 {{- if or (lt $waPort 1024) (gt $waPort 65535) (eq $waPort 9443) }}{{ fail "processor.writeAuthority.port must be in 1024..65535 and distinct from processor port 9443" }}{{ end -}}
 {{- $waOrigin := $wa.approvalOrigin | default "" -}}
-{{- if or (empty $waOrigin) (not (regexMatch "^https://[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]{1,5})?$" $waOrigin)) }}{{ fail "processor.writeAuthority.approvalOrigin requires the HTTPS relying-party origin" }}{{ end -}}
+{{- if or (empty $waOrigin) (not (regexMatch "^https://[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?$" $waOrigin)) }}{{ fail "processor.writeAuthority.approvalOrigin requires the HTTPS relying-party origin" }}{{ end -}}
 {{- $waRpId := $wa.approvalRpId | default "" -}}
 {{- if or (empty $waRpId) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $waRpId)) }}{{ fail "processor.writeAuthority.approvalRpId requires the relying-party host" }}{{ end -}}
 {{- $waHost := trimPrefix "https://" $waOrigin | splitList ":" | first -}}
@@ -216,19 +223,22 @@ caller namespace must not also be allowed to reach the token listener. */ -}}
 {{- $waReserved := list .Release.Namespace (get .Values.tokenEntry.namespaceLabels "kubernetes.io/metadata.name") (get ($walReader.namespaceLabels | default dict) "kubernetes.io/metadata.name") (get $tdIntakeNs "kubernetes.io/metadata.name") (get $tdCeremonyNs "kubernetes.io/metadata.name") -}}
 {{- if and ($av.enabled | default false) (not (empty $avIngNs)) }}{{- $waReserved = append $waReserved $avIngNs -}}{{- end -}}
 {{- $waTgNsName := get $waTgNs "kubernetes.io/metadata.name" -}}
-{{- if or (not (kindIs "string" $waTgNsName)) (empty $waTgNsName) }}{{ fail "processor.writeAuthority.taskGrantCallers.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" }}{{ end -}}
-{{- if or (has $waTgNsName $waReserved) (eq $waTgNsName (get .Values.client.namespaceLabels "kubernetes.io/metadata.name")) }}{{ fail "processor.writeAuthority.taskGrantCallers must select a distinct namespace from the release, client, tokenEntry, walReader and approvalDesk callers" }}{{ end -}}
+{{- if or (not (kindIs "string" $waTgNsName)) (empty $waTgNsName) }}{{ fail "processor.writeAuthority.taskGrantCallers.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name" }}{{ end -}}
+{{- if or (has $waTgNsName $waReserved) (eq $waTgNsName (get .Values.client.namespaceLabels "kubernetes.io/metadata.name")) }}{{ fail "processor.writeAuthority.taskGrantCallers must select a distinct namespace from the release, client, tokenEntry, walReader, approvalVerifier.ingress and approvalDesk callers" }}{{ end -}}
 {{- $waWcNsName := get $waWcNs "kubernetes.io/metadata.name" -}}
-{{- if or (not (kindIs "string" $waWcNsName)) (empty $waWcNsName) }}{{ fail "processor.writeAuthority.writeCeremonyCallers.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" }}{{ end -}}
-{{- if has $waWcNsName $waReserved }}{{ fail "processor.writeAuthority.writeCeremonyCallers must select a distinct namespace from the release, tokenEntry, walReader and approvalDesk callers" }}{{ end -}}
+{{- if or (not (kindIs "string" $waWcNsName)) (empty $waWcNsName) }}{{ fail "processor.writeAuthority.writeCeremonyCallers.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name" }}{{ end -}}
+{{- if has $waWcNsName $waReserved }}{{ fail "processor.writeAuthority.writeCeremonyCallers must select a distinct namespace from the release, tokenEntry, walReader, approvalVerifier.ingress and approvalDesk callers" }}{{ end -}}
 {{- if eq $waTgNsName $waWcNsName }}{{ fail "processor.writeAuthority.taskGrantCallers and writeCeremonyCallers must select distinct namespaces" }}{{ end -}}
-{{- end -}}
 {{- end -}}
 {{- $ext := .Values.externalDependencies | default dict -}}
 {{- range $depName, $dep := $ext -}}
 {{- $nsLabels := $dep.namespaceLabels | default dict -}}
 {{- $podLabels := $dep.podLabels | default dict -}}
 {{- if ne (empty $nsLabels) (empty $podLabels) }}{{ fail (printf "set both externalDependencies.%s.namespaceLabels and podLabels" $depName) }}{{ end -}}
+{{- if and (hasKey $dep "port") (not (kindIs "invalid" $dep.port)) -}}
+{{- $depPort := int $dep.port -}}
+{{- if or (lt $depPort 1) (gt $depPort 65535) }}{{ fail (printf "externalDependencies.%s.port must be in 1..65535" $depName) }}{{ end -}}
+{{- end -}}
 {{- if and (not $.Values.evaluationAdapters) (not (empty $nsLabels)) -}}
 {{- $depNs := get $nsLabels "kubernetes.io/metadata.name" -}}
 {{- if or (not (kindIs "string" $depNs)) (empty $depNs) }}{{ fail (printf "externalDependencies.%s.namespaceLabels must set kubernetes.io/metadata.name unless evaluationAdapters=true" $depName) }}{{ end -}}

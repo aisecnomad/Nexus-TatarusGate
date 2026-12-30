@@ -87,13 +87,20 @@ class LiveReads:
         self._txn = None
         if child is None:
             return
+        failed = False
+        for stream in (child.stdin, child.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    failed = True
         try:
-            child.stdin.close()
-            child.stdout.close()
             if child.poll() is None:
                 child.kill()
             child.wait(timeout=2)
         except (OSError, subprocess.SubprocessError):
+            failed = True
+        if failed:
             raise RuntimeError(REFUSED) from None
 
     def read(self):

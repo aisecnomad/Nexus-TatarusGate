@@ -243,6 +243,8 @@ def given(args: list[str], option: list[str]) -> bool:
         names = {"--security-adapters", "--evaluation-adapters"}
     if option[0] in ("--node-key", "--node-pkcs11"):
         names = {"--node-key", "--node-pkcs11"}
+    if option[0] in ("--grant-counter-dir", "--grant-counter-postgres"):
+        names = {"--grant-counter-dir", "--grant-counter-postgres"}
     positions = [i for i, arg in enumerate(args) if arg.partition("=")[0] in names]
     return len(positions) == 1 and args[positions[0]:positions[0] + len(option)] == option
 
@@ -293,6 +295,9 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
             refusals.append(f"{name}/{container} declares write authority outside the manifest")
     if "--expected-desk-port" in flags and not any(opt[0] == "--expected-desk-port" for opt in options):
         refusals.append(f"{name}/{container} declares an approval Desk outside the manifest")
+    for sensitive in ("--write-authority-listen", "--grant-counter-dir", "--grant-counter-postgres"):
+        if sensitive in flags and not any(opt[0] == sensitive for opt in options):
+            refusals.append(f"{name}/{container} declares {sensitive} outside the manifest")
     refusals += [f"{name} is not started with the manifest's {option[0]}"
                  for option in options if option[0] not in CALLER_FLAGS and not given(args, option)]
     return refusals

@@ -2983,6 +2983,7 @@ class CompositeChartTests(unittest.TestCase):
         base = {
             "evaluationAdapters": False,
             "securityAdaptersConfig": "security-adapters.json",
+            "grantCounter": {"mode": "dir"},
             "processor": {
                 "writeAuthority": {
                     "enabled": True,
@@ -3091,6 +3092,8 @@ class CompositeChartTests(unittest.TestCase):
             "podLabels": {},
         }
         bad_cases = [
+            deep_merge(base, {"evaluationAdapters": True, "securityAdaptersConfig": ""}),
+            deep_merge(base, {"grantCounter": {"mode": ""}}),
             deep_merge(base, {"tokend": {"approvalDesk": {"enabled": False}}}),
             deep_merge(base, {"tokend": {"approvalDesk": {"allowProcessorIntake": False}}}),
             deep_merge(base, {"processor": {"writeAuthority": {"port": 9443}}}),
@@ -3108,7 +3111,12 @@ class CompositeChartTests(unittest.TestCase):
             missing_tg_callers,
             missing_wc_callers,
             deep_merge(base, {"processor": {"writeAuthority": {"taskGrantCallers": {"namespaceLabels": {"kubernetes.io/metadata.name": "tatarus-system"}, "podLabels": {"app": "task-grant-issuer"}}}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"taskGrantCallers": {"namespaceLabels": {"kubernetes.io/metadata.name": "approval-ui"}, "podLabels": {"app": "task-grant-issuer"}}}}}),
             deep_merge(base, {"processor": {"writeAuthority": {"writeCeremonyCallers": {"namespaceLabels": {"kubernetes.io/metadata.name": "grants-ns"}, "podLabels": {"app": "agent"}}}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"writeCeremonyCallers": {"namespaceLabels": {"kubernetes.io/metadata.name": "approval-ui"}, "podLabels": {"app": "agent"}}}}}),
+            deep_merge(base, {
+                "client": {"namespaceLabels": {"kubernetes.io/metadata.name": "approval-ui"}, "podLabels": {"app": "client"}}
+            }),
             deep_merge(base, {
                 "walReader": {
                     "namespaceLabels": {"kubernetes.io/metadata.name": "grants-ns"},
@@ -3159,6 +3167,14 @@ class CompositeChartTests(unittest.TestCase):
         for bad in bad_cases:
             with self.subTest(bad=bad):
                 render(bad, success=False)
+        # Template guards must still enforce origin/port validation when --skip-schema-validation is passed.
+        for skip_bad in (
+            deep_merge(base, {"approvalVerifier": {"origin": "http://approve.example.org"}}),
+            deep_merge(base, {"approvalVerifier": {"port": 80}}),
+            deep_merge(base, {"externalDependencies": {"notifier": {"port": 70000}}}),
+        ):
+            with self.subTest(skip_schema=skip_bad):
+                refusal(skip_bad, "--skip-schema-validation")
 
 
 def main(argv: list[str] | None = None) -> int:

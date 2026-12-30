@@ -854,6 +854,54 @@ def validate_flow_triggers(
             validate_flow_triggers(path, v, ln, errors)
 
 
+def _unquote_yaml_scalar(value: str) -> str:
+    val = value.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1]
+    return val
+
+
+def _validate_job_container_image(
+    path: Path, line_no: int, field: str, image: Any, errors: list[str]
+) -> None:
+    if not isinstance(image, str) or not image.strip():
+        errors.append(
+            f"{path}:{line_no}: {field} must be a single-line string pinned by @sha256:<64-hex>"
+        )
+        return
+    if "${{" in image or not DOCKERFILE_IMAGE_PIN_RE.fullmatch(image):
+        errors.append(
+            f"{path}:{line_no}: {field} `{image}` is not pinned by a full @sha256:<64-hex> digest"
+        )
+
+
+def _validate_flow_container(
+    path: Path, node: Any, line_no: int, field: str, errors: list[str]
+) -> None:
+    if isinstance(node, str):
+        _validate_job_container_image(path, line_no, field, node, errors)
+        return
+    if not (isinstance(node, tuple) and node[0] == "map"):
+        errors.append(f"{path}:{line_no}: {field} must specify a digest-pinned image")
+        return
+    imgs = [(v, ln) for k, v, ln in node[1] if k.lower() == "image"]
+    if len(imgs) != 1:
+        errors.append(f"{path}:{line_no}: {field} must declare exactly one `image:` key")
+        return
+    img_val, img_ln = imgs[0]
+    _validate_job_container_image(path, img_ln, f"{field}.image", img_val, errors)
+
+
+def _validate_flow_services(
+    path: Path, node: Any, line_no: int, errors: list[str]
+) -> None:
+    if not (isinstance(node, tuple) and node[0] == "map"):
+        errors.append(f"{path}:{line_no}: job `services:` must be a mapping")
+        return
+    for svc_name, svc_val, svc_ln in node[1]:
+        _validate_flow_container(path, svc_val, svc_ln, f"job service `{svc_name}`", errors)
+
+
 def validate_flow_ast(
     path: Path,
     node: Any,
@@ -867,6 +915,14 @@ def validate_flow_ast(
 ) -> bool:
     """Validate parsed flow YAML AST recursively. Returns True if top-level `permissions` seen."""
     seen_top_permissions = False
+    if context == "container":
+        line_no = node[1][0][2] if (isinstance(node, tuple) and node[0] == "map" and node[1]) else 1
+        _validate_flow_container(path, node, line_no, "job `container:`", errors)
+        return False
+    if context == "services":
+        line_no = node[1][0][2] if (isinstance(node, tuple) and node[0] == "map" and node[1]) else 1
+        _validate_flow_services(path, node, line_no, errors)
+        return False
     if isinstance(node, tuple) and node[0] == "seq":
         for item, _ in node[1]:
             if context == "on":
@@ -928,6 +984,12 @@ def validate_flow_ast(
                 warnings=warnings,
                 root=root,
             )
+            continue
+        if context == "job" and kl == "container":
+            _validate_flow_container(path, v, ln, "job `container:`", errors)
+            continue
+        if context == "job" and kl == "services":
+            _validate_flow_services(path, v, ln, errors)
             continue
         if kl == "steps":
             validate_flow_ast(
@@ -1213,7 +1275,7 @@ def _check_dockerfile_from_pins(
         )
         return
     try:
-        raw_lines = resolved.read_text(encoding="utf-8").splitlines()
+        raw_lines = _split_yaml_lines(resolved.read_text(encoding="utf-8"))
     except OSError:
         errors.append(f"{where}: unable to read local Docker action Dockerfile `{image}`")
         return
@@ -1341,7 +1403,7 @@ def _check_action_manifest_docker_image(
 ) -> None:
     """Ensure local Docker action manifests pin both `docker://` images and local Dockerfile `FROM` images by sha256 digest (`R2-L8`, `CA-H1`)."""
     try:
-        manifest_lines = manifest_path.read_text(encoding="utf-8").splitlines()
+        manifest_lines = _split_yaml_lines(manifest_path.read_text(encoding="utf-8"))
     except OSError:
         errors.append(f"{manifest_path}: unable to read local action manifest")
         return
@@ -1373,7 +1435,7 @@ def _check_action_manifest_docker_image(
         code = decoded_lines[idx]
         line_no = idx + 1
         masked = mask_quoted_and_expressions(code)
-        flow_start = _find_flow_start(masked)
+        flow_start = _find_flow_start(masked, code)
         if flow_start != -1:
             extracted = extract_flow_spans(decoded_lines, is_yaml, idx, flow_start)
             if extracted is None:
@@ -1416,24 +1478,230 @@ def _check_action_manifest_docker_image(
         idx += 1
 
 
-def _find_flow_start(masked: str) -> int:
+def _find_flow_start(masked: str, code: str | None = None) -> int:
     """Return the index of a YAML flow collection (`{` or `[`) only when it starts a YAML value (`R2-H9`)."""
-    stripped = masked.lstrip(" ")
-    lead = len(masked) - len(stripped)
-    if not stripped:
+    raw = masked if code is None else code
+    n = len(raw)
+    pos = 0
+    while pos < n and raw[pos] == " ":
+        pos += 1
+    while pos < n and raw[pos] == "-":
+        if pos + 1 >= n or raw[pos + 1] not in (" ", "\t"):
+            break
+        pos += 1
+        while pos < n and raw[pos] in (" ", "\t"):
+            pos += 1
+    if pos >= n:
         return -1
-    if stripped[0] in ("{", "["):
-        return lead
-    if stripped.startswith("-"):
-        after_dash = stripped[1:]
-        if after_dash and after_dash[0] in (" ", "\t"):
-            val = after_dash.lstrip(" \t")
-            if val and val[0] in ("{", "["):
-                return lead + 1 + (len(after_dash) - len(val))
-    m = re.search(r":[ \t]*(?=[{\[])", masked)
-    if m is not None:
-        return m.end()
+    if raw[pos] in ("{", "["):
+        return pos
+    # Locate the line's first mapping separator (`:`). A quoted/expression key
+    # is masked to spaces in `masked` and may be immediately followed by `:`
+    # without intervening whitespace; an unquoted key requires whitespace (or
+    # end-of-line) after `:` in block context.
+    if masked[pos] == " ":
+        k = pos
+        while k < n and masked[k] in (" ", "\t"):
+            k += 1
+        if k >= n or masked[k] != ":":
+            return -1
+        colon_pos = k
+    else:
+        m = re.search(r":(?=[ \t]|$)", masked[pos:])
+        if m is None:
+            return -1
+        colon_pos = pos + m.start()
+    val_pos = colon_pos + 1
+    while val_pos < n and raw[val_pos] in (" ", "\t"):
+        val_pos += 1
+    if val_pos < n and raw[val_pos] in ("{", "["):
+        return val_pos
     return -1
+
+
+def _check_block_container_mapping(
+    path: Path,
+    lines: list[str],
+    decoded_lines: list[str],
+    is_yaml: list[bool],
+    start_idx: int,
+    parent_indent: int,
+    field: str,
+    errors: list[str],
+) -> int:
+    """Validate a block mapping under `container:` or `services.<name>:` for a single digest-pinned `image:`."""
+    n = len(decoded_lines)
+    j = start_idx + 1
+    child_indent: int | None = None
+    images: list[tuple[str, int]] = []
+    while j < n:
+        if not is_yaml[j]:
+            j += 1
+            continue
+        sub_raw = lines[j]
+        sub_code = decoded_lines[j]
+        if not sub_code.strip():
+            j += 1
+            continue
+        sub_indent = len(sub_raw) - len(sub_raw.lstrip(" "))
+        if sub_indent <= parent_indent:
+            break
+        if child_indent is None or sub_indent < child_indent:
+            child_indent = sub_indent
+        if sub_indent == child_indent:
+            if BARE_OR_MULTILINE_IMAGE_RE.match(sub_code):
+                errors.append(
+                    f"{path}:{j + 1}: multiline or empty `image:` in {field} is forbidden"
+                )
+                images.append(("", j + 1))
+            else:
+                im = RUNS_IMAGE_RE.match(sub_code)
+                if im:
+                    images.append((im.group("image"), j + 1))
+                elif IMAGE_ANY_RE.match(sub_code):
+                    errors.append(
+                        f"{path}:{j + 1}: unrecognized or multiline `image:` in {field}"
+                    )
+                    images.append(("", j + 1))
+        j += 1
+    if not images:
+        errors.append(f"{path}:{start_idx + 1}: {field} must declare a digest-pinned `image:`")
+    elif len(images) > 1:
+        errors.append(f"{path}:{start_idx + 1}: {field} must declare only one `image:` key")
+    elif images[0][0]:
+        _validate_job_container_image(path, images[0][1], f"{field}.image", images[0][0], errors)
+    return j
+
+
+def _check_job_containers_and_services(
+    path: Path,
+    lines: list[str],
+    decoded_lines: list[str],
+    is_yaml: list[bool],
+    errors: list[str],
+) -> None:
+    """Enforce @sha256 digest pinning on block-style `jobs.<id>.container` and `jobs.<id>.services`."""
+    in_jobs = False
+    job_indent: int | None = None
+    job_field_indent: int | None = None
+    current_job: str | None = None
+    idx = 0
+    n = len(decoded_lines)
+    while idx < n:
+        if not is_yaml[idx]:
+            idx += 1
+            continue
+        raw_line = lines[idx]
+        code = decoded_lines[idx]
+        if not code.strip():
+            idx += 1
+            continue
+        line_indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if line_indent == 0 and JOBS_KEY_RE.match(code):
+            in_jobs = True
+            job_indent = None
+            job_field_indent = None
+            current_job = None
+            idx += 1
+            continue
+        if in_jobs and line_indent == 0:
+            in_jobs = False
+            job_indent = None
+            job_field_indent = None
+            current_job = None
+            idx += 1
+            continue
+        if not in_jobs or line_indent == 0:
+            idx += 1
+            continue
+        km = MAPPING_KEY_RE.match(code)
+        if km:
+            key_name = km.group("name")
+            rest = km.group("rest").strip()
+            if job_indent is None or line_indent <= job_indent:
+                job_indent = line_indent
+                current_job = key_name
+                job_field_indent = None
+                idx += 1
+                continue
+            if current_job is not None and (job_field_indent is None or line_indent <= job_field_indent):
+                job_field_indent = line_indent
+                key_lower = key_name.lower()
+                if key_lower == "container":
+                    if rest.startswith(("{", "[")):
+                        idx += 1
+                        continue
+                    if not rest:
+                        idx = _check_block_container_mapping(
+                            path, lines, decoded_lines, is_yaml, idx, line_indent, "job `container:`", errors
+                        )
+                        continue
+                    if rest[0] in ("|", ">"):
+                        errors.append(
+                            f"{path}:{idx + 1}: multiline `container:` in job `{current_job}` is forbidden"
+                        )
+                        idx += 1
+                        continue
+                    _validate_job_container_image(
+                        path, idx + 1, "job `container:`", _unquote_yaml_scalar(rest), errors
+                    )
+                    idx += 1
+                    continue
+                if key_lower == "services":
+                    if rest.startswith(("{", "[")):
+                        idx += 1
+                        continue
+                    if rest:
+                        errors.append(
+                            f"{path}:{idx + 1}: job `services:` must be a mapping of service definitions"
+                        )
+                        idx += 1
+                        continue
+                    j = idx + 1
+                    svc_indent: int | None = None
+                    while j < n:
+                        if not is_yaml[j]:
+                            j += 1
+                            continue
+                        sub_raw = lines[j]
+                        sub_code = decoded_lines[j]
+                        if not sub_code.strip():
+                            j += 1
+                            continue
+                        sub_indent = len(sub_raw) - len(sub_raw.lstrip(" "))
+                        if sub_indent <= line_indent:
+                            break
+                        if svc_indent is None or sub_indent < svc_indent:
+                            svc_indent = sub_indent
+                        if sub_indent == svc_indent:
+                            sm = MAPPING_KEY_RE.match(sub_code)
+                            if sm:
+                                svc_name = sm.group("name")
+                                svc_rest = sm.group("rest").strip()
+                                if svc_rest.startswith(("{", "[")):
+                                    j += 1
+                                    continue
+                                if svc_rest:
+                                    errors.append(
+                                        f"{path}:{j + 1}: job service `{svc_name}` must be a mapping with a digest-pinned `image:`"
+                                    )
+                                    j += 1
+                                    continue
+                                j = _check_block_container_mapping(
+                                    path,
+                                    lines,
+                                    decoded_lines,
+                                    is_yaml,
+                                    j,
+                                    sub_indent,
+                                    f"job service `{svc_name}`",
+                                    errors,
+                                )
+                                continue
+                        j += 1
+                    idx = j
+                    continue
+        idx += 1
 
 
 def validate_uses_ref(
@@ -1490,13 +1758,21 @@ def validate_uses_ref(
     return action
 
 
+def _split_yaml_lines(text: str) -> list[str]:
+    """Split strictly on YAML 1.2 line breaks (CRLF, CR, LF), never U+2028/U+2029/U+0085/U+001C."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized.endswith("\n"):
+        normalized = normalized[:-1]
+    return normalized.split("\n") if normalized else []
+
+
 def check_file(
     path: Path, *, is_action: bool = False, root: Path | None = None
 ) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
     text = path.read_text(encoding="utf-8")
-    lines = text.splitlines()
+    lines = _split_yaml_lines(text)
     is_yaml = yaml_code_mask(lines)
     decoded_lines = [
         scan_double_quoted_keys_and_decode(path, idx + 1, strip_yaml_comment(line), errors)
@@ -1507,6 +1783,7 @@ def check_file(
 
     if not is_action:
         check_permissions(path, lines, decoded_lines, is_yaml, errors)
+        _check_job_containers_and_services(path, lines, decoded_lines, is_yaml, errors)
     else:
         _check_action_manifest_docker_image(path, errors, root=root)
 
@@ -1534,7 +1811,10 @@ def check_file(
     in_on = False
     in_jobs = False
     job_indent: int | None = None
+    job_field_indent: int | None = None
     current_job: str | None = None
+    current_job_field: str | None = None
+    service_entry_indent: int | None = None
     idx = 0
     n = len(lines)
 
@@ -1557,12 +1837,16 @@ def check_file(
             if line_indent == 0 and JOBS_KEY_RE.match(code):
                 in_jobs = True
                 job_indent = None
+                job_field_indent = None
                 current_job = None
+                current_job_field = None
                 in_on = False
             elif in_jobs and line_indent == 0:
                 in_jobs = False
                 job_indent = None
+                job_field_indent = None
                 current_job = None
+                current_job_field = None
 
             is_on_header = line_indent == 0 and ON_KEY_RE.match(code) is not None
             if is_on_header:
@@ -1573,10 +1857,17 @@ def check_file(
             if in_jobs and not PERM_KEY_RE.match(code):
                 km = MAPPING_KEY_RE.match(code)
                 if km and line_indent > 0:
-                    if job_indent is None:
+                    if job_indent is None or line_indent <= job_indent:
                         job_indent = line_indent
-                    if line_indent == job_indent:
                         current_job = km.group("name")
+                        job_field_indent = None
+                        current_job_field = None
+                    elif job_field_indent is None or line_indent <= job_field_indent:
+                        job_field_indent = line_indent
+                        current_job_field = km.group("name").lower()
+                        service_entry_indent = None
+                    elif current_job_field == "services" and (service_entry_indent is None or line_indent <= service_entry_indent):
+                        service_entry_indent = line_indent
 
             if in_on or is_on_header:
                 for tm in FORBIDDEN_TRIGGER_RE.finditer(code):
@@ -1590,7 +1881,7 @@ def check_file(
         # Parse and recursively check any flow collection (`{...}` or `[...]`) outside `run:`.
         if not is_run_line:
             masked = mask_quoted_and_expressions(code)
-            flow_pos = _find_flow_start(masked)
+            flow_pos = _find_flow_start(masked, code)
             if flow_pos != -1:
                 extracted = extract_flow_spans(decoded_lines, is_yaml, idx, flow_pos)
                 if extracted is not None:
@@ -1600,11 +1891,12 @@ def check_file(
                         flow_ctx = "other"
                         flow_job = current_job
                         flow_is_top = False
+                        km_flow = MAPPING_KEY_RE.match(code)
                         if not is_action and (is_on_header or in_on):
                             flow_ctx = "on"
                         elif not is_action and line_indent == 0 and JOBS_KEY_RE.match(code):
                             flow_ctx = "jobs"
-                        elif not is_action and in_jobs and job_indent == line_indent and MAPPING_KEY_RE.match(code):
+                        elif not is_action and in_jobs and job_indent == line_indent and km_flow:
                             flow_ctx = "job"
                             flow_job = current_job
                         elif not is_action and PERM_KEY_RE.match(code):
@@ -1612,6 +1904,24 @@ def check_file(
                             flow_is_top = not in_jobs and line_indent == 0
                             if flow_is_top:
                                 flow_job = None
+                        elif (
+                            not is_action
+                            and in_jobs
+                            and job_field_indent is not None
+                            and line_indent == job_field_indent
+                            and km_flow
+                            and km_flow.group("name").lower() in ("container", "services")
+                        ):
+                            flow_ctx = km_flow.group("name").lower()
+                        elif (
+                            not is_action
+                            and in_jobs
+                            and current_job_field == "services"
+                            and service_entry_indent is not None
+                            and line_indent == service_entry_indent
+                            and km_flow
+                        ):
+                            flow_ctx = "container"
                         elif isinstance(parsed_flow, tuple) and parsed_flow[0] == "map":
                             flow_ctx = "step"
                         if flow_ctx == "permissions":
