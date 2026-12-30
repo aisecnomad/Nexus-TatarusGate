@@ -131,6 +131,30 @@ class SignedDistributionTests(unittest.TestCase):
             str(path.relative_to(self.downloads)) for path in self.downloads.rglob("*") if path.is_file()))
         self.assertIn(f"{BUILD}/{signed.RECORD}", listed)
 
+    def test_stage_refuses_a_checksum_list_larger_than_verify_accepts(self):
+        # verify copies SHA256SUMS through MAX_SUMS_BYTES. stage must refuse first.
+        record = (self.downloads / BUILD / signed.RECORD).stat().st_size
+        receipt = (self.downloads / COMMISSIONED / signed.REHEARSAL).stat().st_size
+        listed = len(self.stage())
+        cap = max(record, receipt) + 1
+        self.assertLess(cap, listed)
+        with mock.patch.object(signed, "MAX_SUMS_BYTES", cap):
+            self.refused("checksum list exceeds", self.stage)
+
+    def test_stage_refuses_a_scan_or_recovery_file_the_receipt_does_not_bind(self):
+        scan = self.write(f"{COMMISSIONED}/commissioned-scans/summary.json", '{"clean":true}')
+        recovery = self.write(f"{COMMISSIONED}/backend-recovery.json", '{"recovered":true}')
+        self.rehearsed(commissioned_sha256={
+            "commissioned-scans/summary.json": signed.sha256(scan),
+            "backend-recovery.json": signed.sha256(recovery),
+        })
+        signed.stage(self.downloads, COMMIT, self.expected.repository, RUN)
+        scan.write_text('{"clean":false}')
+        self.refused("commissioned file differs from the rehearsal receipt", self.stage)
+        self.rehearsed()
+        self.refused("commissioned file differs from the rehearsal receipt", self.stage)
+        signed.stage(self.downloads, COMMIT, self.expected.repository, RUN, require_companions=False)
+
     def test_a_build_that_differs_from_its_record_is_not_listed(self):
         archive = f"{BUILD}/chart/chart-0.1.0+build.tgz"
         self.write(archive, "changed")
@@ -447,6 +471,10 @@ class SigningWorkflowTests(unittest.TestCase):
         self.assertEqual(order, sorted(order))
         self.assertEqual(order[-1], len(steps) - 1)
         self.assertIn(f"      provenance-name: {signed.PROVENANCE}", job_lines(self.code, "provenance"))
+        signature = "\n".join(job_lines(self.code, "signature"))
+        self.assertNotIn("pre-release-1a-signatures-${{ github.sha }}", signature)
+        self.assertIn("unverified-engineering-signature", signature)
+        self.assertIn("name: unverified-engineering-signature", "\n".join(job_lines(self.code, "verify")))
 
     def test_one_daily_build_serves_both(self):
         engineering = code_lines((ROOT / ".github/workflows/engineering-distribution.yml").read_text(encoding="utf-8"))
@@ -482,6 +510,10 @@ class SigningWorkflowTests(unittest.TestCase):
                 self.assertEqual(output.read_text(), f"sha256={pin}\n")
                 receipt = root / signed.REHEARSAL
                 receipt.write_text(json.dumps({"success": case != "failed rehearsal", "source_commit": COMMIT}))
+                (root / "backend-recovery.json").write_text("{}")
+                scans = root / "commissioned-scans"
+                scans.mkdir()
+                (scans / "summary.json").write_text("{}")
                 if case == "changed archive":
                     archive.write_bytes(b"changed")
                 if case == "changed input":
@@ -492,7 +524,11 @@ class SigningWorkflowTests(unittest.TestCase):
                 data = json.loads(receipt.read_bytes())
                 if case == "ok":
                     self.assertEqual(data, {"archive_sha256": pin, "source_commit": COMMIT,
-                                            "run_id": RUN, "success": True})
+                                            "run_id": RUN, "success": True,
+                                            "commissioned_sha256": {
+                                                "backend-recovery.json": signed.sha256(root / "backend-recovery.json"),
+                                                "commissioned-scans/summary.json": signed.sha256(scans / "summary.json"),
+                                            }})
                 else:
                     self.assertNotIn("archive_sha256", data)
 

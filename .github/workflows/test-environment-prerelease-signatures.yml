@@ -129,7 +129,7 @@ jobs:
           name: unverified-test-environment-signature
           path: ${{ runner.temp }}/signed
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   verify:
     name: Verify both signatures and all distribution files

@@ -23,6 +23,14 @@ def runtime_layer():
 
 
 class Packaging(unittest.TestCase):
+    def test_container_template_names_the_locked_runtime_digest(self):
+        base = packaging.runtime_policy()["image"]
+        template = packaging.container_template(base)
+        self.assertEqual(template.splitlines()[1], "FROM " + base)
+        self.assertIn("@sha256:", base)
+        with self.assertRaises(ValueError):
+            packaging.container_template("gcr.io/distroless/cc-debian13:nonroot")
+
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.source = self.root / "candidate"

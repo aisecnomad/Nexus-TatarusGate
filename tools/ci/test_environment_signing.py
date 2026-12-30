@@ -115,7 +115,7 @@ def verify(candidate: signed.Expected, run: str, downloads: Path, signatures: Pa
         if (home / STATEMENT).read_bytes() != statement(candidate, run, sums):
             raise signed.Refused("signed statement does not match this candidate and checksum list")
     check_directory(downloads)
-    if signed.stage(downloads, candidate.commit, candidate.repository, run) != sums:
+    if signed.stage(downloads, candidate.commit, candidate.repository, run, require_companions=False) != sums:
         raise signed.Refused(f"the downloaded build differs from the signed {signed.SUMS}")
 
 

@@ -5,6 +5,10 @@ builds the engineering distribution from `main`, rehearses it on a three-node
 cluster, and signs one checksum file that names every file it retains. It runs
 once a day and on demand.
 
+The signing job keeps an unverified handoff for one day. The documented signature artifact is published only after the verify job checks the signature, the provenance, and every retained file. Download `pre-release-1a-signatures-$COMMIT`, not the handoff.
+
+A signature published before the rehearsal receipt bound the scan and recovery files remains verifiable: verification checks the signed checksum list, and it checks the receipt binding only when that field is present. A new signature requires the receipt binding. Staging also refuses a checksum list larger than the verifier accepts.
+
 The signature proves origin: this repository, `main`, one commit, this workflow.
 **It approves no release.** The build stays unqualified, a signature meets none of
 the ten [release claims](../release-contract.md), and the

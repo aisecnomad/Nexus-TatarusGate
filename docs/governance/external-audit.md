@@ -180,7 +180,7 @@ Facts of the current model, so they are not rediscovered:
 | OSSF Scorecard `Contributors` | One human account commits | M1 |
 | OSSF Scorecard `Maintained` | Reported low in the published results of 2026-12-19 despite daily commits; re-read the next scan before treating it as a fact | Verify the next published scan |
 | OSSF Scorecard `CII-Best-Practices` | No badge is claimed | Claim the OpenSSF Best Practices badge, then its Silver tier, with this page as evidence |
-| OSSF Scorecard `Pinned-Dependencies` (2 alerts) | Structural, accepted: the SLSA generator requires a `vX.Y.Z` tag ref and refuses a commit SHA, and the container template's `@BASE@` is a placeholder that [`runtime.lock.json`](../../packaging/container/runtime.lock.json) resolves to a digest-pinned image at materialisation | Both documented; see [security policy](../../SECURITY.md#dependencies-and-workflow-permissions) and [tools/ci](../../tools/ci/README.md) |
+| OSSF Scorecard `Pinned-Dependencies` | The SLSA generator alert remains structural: v2.1.0 requires a `vX.Y.Z` tag ref and refuses a commit SHA, including `f7dd8c54c2067bafc12ca7a55595d5ee9b75204a`. The container template now names that same digest-pinned runtime as [`runtime.lock.json`](../../packaging/container/runtime.lock.json), and packaging refuses a template that differs from the lock. | See [security policy](../../SECURITY.md#dependencies-and-workflow-permissions) and [tools/ci](../../tools/ci/README.md) |
 | OSSF Scorecard `Signed-Releases` | No release is published; the signal is not applicable until one is | H2, H4, H6 above |
 
 ## Register

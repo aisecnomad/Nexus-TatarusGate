@@ -1,6 +1,6 @@
 # Security Policy
 
-> **Pre-Release 1a.** No release artefact has been published: there is no container image, package, Helm chart, or prebuilt binary. The Git tags `v0.1.0-rc.1` and `v0.1.0` mark engineering prereleases of the source tree only (SemVer 0.x, no stability promise) and exercise the provenance workflow; they are not Release 1a and carry no deployment qualification. Build the CLI from source with `cargo run --locked -p tatarusctl`. A documented control is not a shipped control until its acceptance evidence is linked in the [Release 1a contract](docs/release-contract.md). Production qualification is **0 of 10** claims shown on the path. A test-environment result, if later recorded, is not production evidence ([ADR 0035](docs/adr/0035-pre-release-1a-test-environment-qualification.md)).
+> **Pre-Release 1a.** GitHub prereleases [`v0.1.0-pre.1a.1`](https://github.com/aisecnomad/Nexus-TatarusGate/releases/tag/v0.1.0-pre.1a.1) and [`v0.1.0-pre.1a.2`](https://github.com/aisecnomad/Nexus-TatarusGate/releases/tag/v0.1.0-pre.1a.2) publish a Linux amd64 binary archive, a Debian package, and a single-host evaluation bundle. Those files are prereleases. They are not a production release, they carry no deployment qualification, and their signatures use a disposable evaluation key. There is still no production-signed container image, package, Helm chart, or prebuilt binary. The Git tags `v0.1.0-rc.1` and `v0.1.0` mark engineering source tags only (SemVer 0.x, no stability promise) and exercise the provenance workflow; they are not Release 1a. Build the CLI from source with `cargo run --locked -p tatarusctl`. A documented control is not a shipped control until its acceptance evidence is linked in the [Release 1a contract](docs/release-contract.md). Production qualification is **0 of 10** claims shown on the path, and test-environment qualification is **0 of 10**. A test-environment result, if later recorded, is not production evidence ([ADR 0035](docs/adr/0035-pre-release-1a-test-environment-qualification.md)).
 
 ---
 
@@ -62,7 +62,7 @@ Good-faith security research is welcome when it meets every condition below:
 
 ## What a release has to meet
 
-Before the first release publishes, every requirement below must be closed and verified:
+Every requirement below must be closed and verified before the first production release. The GitHub prereleases above do not close these requirements:
 
 | Requirement | Status today | Evidence / open gap |
 |-------------|-------------|---------------------|
