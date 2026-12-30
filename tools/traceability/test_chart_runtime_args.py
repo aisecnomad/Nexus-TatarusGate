@@ -148,6 +148,10 @@ class ExpectedRuntimeArgs(unittest.TestCase):
         bad_adapters["securityAdaptersConfig"] = ["unexpected"]
         with self.assertRaisesRegex(ValueError, "securityAdaptersConfig"):
             chart_runtime_args.expected("processor", "processor", bad_adapters, "r1a")
+        bad_version = copy.deepcopy(values)
+        bad_version["walAccess"]["version"] = 0
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            chart_runtime_args.expected("processor", "processor", bad_version, "r1a")
 
 
 if __name__ == "__main__":

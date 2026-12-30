@@ -23,8 +23,8 @@ def _text(value, name: str) -> str:
 
 
 def _number(value, name: str) -> str:
-    if type(value) is not int:
-        raise ValueError(f"{name} must be an integer")
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
     return str(value)
 
 

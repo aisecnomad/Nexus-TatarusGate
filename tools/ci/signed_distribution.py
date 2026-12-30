@@ -174,7 +174,7 @@ def check_record(downloads: Path, found: dict[str, str], commit: str, repository
                 or not all(isinstance(name, str) and isinstance(digest, str)
                            for name, digest in recorded_companions.items())):
             raise Refused("commissioned file differs from the rehearsal receipt")
-    elif recorded_companions is not None:
+    elif "commissioned_sha256" in receipt:
         if (not isinstance(recorded_companions, dict) or recorded_companions != companions
                 or not all(isinstance(name, str) and isinstance(digest, str)
                            for name, digest in recorded_companions.items())):

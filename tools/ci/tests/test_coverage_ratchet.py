@@ -297,11 +297,15 @@ class TestWorkflowWiring(unittest.TestCase):
             )
         self.assertIn("\npermissions:\n  contents: read\n", measure)
         self.assertNotIn("pull_request_target:", self.code)
+        dynamic_refs = re.findall(r"ref:\s*\$\{\{[^}]*\}\}", self.code)
+        self.assertTrue(dynamic_refs)
+        for expr in dynamic_refs:
+            self.assertEqual(expr, "ref: ${{ env.COVERAGE_POLICY_REF }}")
         self.assertIn(
             "working-directory: policy\n        run: bash tools/ci/fetch_cargo_llvm_cov.sh",
             measure,
         )
-        self.assertIn("needs: measure", compare)
+        self.assertIn("needs: [plan, measure_reference, measure]", compare)
         self.assertNotIn("path: candidate", compare)
         self.assertNotIn("llvm-cov --workspace", compare)
         self.assertIn("working-directory: policy", compare)
@@ -309,6 +313,10 @@ class TestWorkflowWiring(unittest.TestCase):
             'coverage_ratchet.py --current "$RUNNER_TEMP/coverage/current/coverage-full.json"',
             compare,
         )
+        _, ref_and_rest = measure.split("\n  measure_reference:\n")
+        measure_ref, _ = ref_and_rest.split("\n  measure:\n")
+        self.assertNotIn("path: candidate", measure_ref)
+        self.assertIn("path: reference", measure_ref)
 
     def test_measures_the_pinned_reference_and_keeps_both_exports(self):
         refs = re.findall(r"^          ref: ([a-f0-9]{40})$", self.code, flags=re.M)
@@ -321,7 +329,7 @@ class TestWorkflowWiring(unittest.TestCase):
         self.assertIn("--reference-commit", self.code)
         self.assertEqual(self.code.count("llvm-cov --workspace --locked --json"), 2)
         self.assertIn("path: coverage-full.json", self.code)
-        self.assertIn("steps.plan.outputs.reference_commit != ''", self.code)
+        self.assertIn("needs.plan.outputs.reference_commit != ''", self.code)
         self.assertIn("path: coverage-reference.json", self.code)
 
     def test_refuses_symlinked_inputs_and_summary(self):

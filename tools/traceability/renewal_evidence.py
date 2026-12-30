@@ -325,7 +325,7 @@ def verify(bundle, candidate, deployment, image_inventory: bytes, start_ms: int,
     states = bundle["states"]
     require(isinstance(states, list) and 1 <= len(states) <= MAX_STATES,
             "missing or excessive renewal snapshots")
-    previous_ms, previous_inputs, previous_names = None, None, None
+    previous_ms, previous_inputs, previous_names, previous_sources = None, None, None, None
     seen_uids: dict[str, set[str]] = {}
     now_ms = time.time_ns() // 1_000_000
     reviewed = {}
@@ -373,14 +373,15 @@ def verify(bundle, candidate, deployment, image_inventory: bytes, start_ms: int,
                 "changed staged inputs reused a review record")
         reviewed[record] = fingerprint
         if previous_inputs is not None:
-            for key in references:
-                if (inputs[key], names[key]) != (previous_inputs.get(key), previous_names.get(key)):
+            for key in references | set(previous_inputs):
+                if (inputs.get(key), names.get(key)) != (previous_inputs.get(key), previous_names.get(key)):
+                    affected = sources.get(key) or previous_sources.get(key, ())
                     require(all(uids[role] not in seen_uids.get(role, set())
-                                for role, _, _, _ in sources[key]),
+                                for role, _, _, _ in affected),
                             "changed staged input did not replace its consuming Pod")
         for role, uid in uids.items():
             seen_uids.setdefault(role, set()).add(uid)
-        previous_inputs, previous_names = inputs, names
+        previous_inputs, previous_names, previous_sources = inputs, names, sources
     require(previous_ms >= end_ms, "no deployment snapshot after the drill series")
     require((final_nodes is None) == (final_pods is None),
             "incomplete final cluster comparison")
