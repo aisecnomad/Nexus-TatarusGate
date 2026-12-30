@@ -2048,6 +2048,9 @@ def run_installation(private, chart, archive, images, revision, manifest_sha, *,
                               "token_service_restart": receipt["token_service_restart"],
                               "gateway_after_ack": checks["gateway_after_ack"],
                               "wal_failover": checks["wal_failover"],
+                              "read_schedule": {name: receipt["read_latency"][name] for name in
+                                                ("spacing_ns", "concurrency", "paused_batches_per_replica",
+                                                 "samples_per_pause")},
                               "read_latency": {condition: {"p99_ns": sample["p99_ns"], "successes": sample["successes"]}
                                                for condition, sample in receipt["read_latency"]["conditions"].items()}},
                              sort_keys=True))

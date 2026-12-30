@@ -185,6 +185,15 @@ class ClaimClient(unittest.TestCase):
         self.assertTrue(all(call[5]["agent_pod_uid"] == "checker-uid" for call in roots))
         self.assertNotIn(TXN, json.dumps(result))
 
+    def test_paused_batch_has_a_fixed_count_and_requires_the_latency_mode(self):
+        self.invoke(*READ, "--paused-batch", fails=True)
+        self.assertFalse(self.calls)
+        self.flow *= 20
+        with (patch.object(client, "LATENCY_CONCURRENCY", 1), patch.object(client, "LATENCY_SPACING_NS", 0)):
+            result = self.invoke(*READ, "--sample-read-latency", "--paused-batch")
+        self.assertEqual([outcome for _, outcome in result["samples"]], ["ok"] * 20)
+        self.assertEqual(sum(call[4] == "/v1/token/root" for call in self.calls), 20)
+
     def test_elapsed_time_starts_at_the_offer_even_when_one_worker_is_busy(self):
         now = 1000
 
@@ -209,10 +218,11 @@ class ClaimClient(unittest.TestCase):
 
     def test_latency_spacing_respects_gateway_discovery_limit_and_timeout(self):
         # Each fresh MCP handshake consumes 2 DiscoveryLimiter slots (`initialize`
-        # and `notifications/initialized`); reserve 4 slots for failover probes.
+        # and `notifications/initialized`). Also budget for both control reads
+        # in each of three 20-sample pause cycles crossing a minute.
         window_ns = 60 * 1_000_000_000
         sessions_per_window = (window_ns // client.LATENCY_SPACING_NS) + 1
-        self.assertLessEqual(sessions_per_window * 2 + 4, 120)
+        self.assertLessEqual((sessions_per_window + 3 * 2) * 2, 120)
         batch_secs = ((client.LATENCY_ATTEMPTS - 1) * client.LATENCY_SPACING_NS) / 1_000_000_000
         self.assertLessEqual(batch_secs + 10, 180)
 

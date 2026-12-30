@@ -215,6 +215,11 @@ class Failover(unittest.TestCase):
             self.assertEqual((kube, fixture, uids), (self.kube, self.fixture, self.uids))
             if "--sample-read-latency" in options:
                 states.append(set(self.paused))
+                if self.paused:
+                    self.assertIn("--paused-batch", options)
+                    start = (len(states) - 2) % 5 * 20
+                    return {"samples": rows[start:start+20]}, 500
+                self.assertNotIn("--paused-batch", options)
                 self.assertEqual(options[options.index("--record-body-sha256") + 1],
                                  failover.diagnostic.sha256_bytes(b"secret"))
                 return {"samples": rows}, 500
@@ -222,7 +227,16 @@ class Failover(unittest.TestCase):
 
         self.client.side_effect = observe
         result = failover.run(self.kube, self.fixture, self.uids, measure_latency=True)
-        self.assertEqual(states, [set(), *[{task} for task in self.tasks.values()]])
+        self.assertEqual(states, [set(), *[{task} for task in self.tasks.values() for _ in range(5)]])
+        self.assertEqual(result["read_latency"]["paused_batches_per_replica"], 5)
+        self.assertEqual(result["read_latency"]["samples_per_pause"], 20)
+        self.assertEqual(result["reads_during_pause"], 3)
+        self.assertEqual(result["reads_after_resume"], 3)
+        self.assertEqual(self.changes, [(op, task) for task in self.tasks.values()
+                                       for _ in range(5) for op in ("pause", "resume")])
+        for task in self.tasks.values():
+            self.assertEqual([state for ident, state in self.probes if ident == task],
+                             [False] + [True, True, False] * 5)
         conditions = result["read_latency"]["conditions"]
         self.assertEqual(set(conditions), {"normal", "wal-0", "wal-1", "wal-2"})
         for observed in conditions.values():
@@ -231,25 +245,61 @@ class Failover(unittest.TestCase):
         self.assertNotIn("private", json.dumps(result))
         self.assertNotIn("secret", json.dumps(result))
 
+    def test_one_failed_read_in_a_later_batch_fails_that_replica(self):
+        observed = 0
+
+        def observe(*args, **kwargs):
+            nonlocal observed
+            if "--sample-read-latency" in args:
+                count = 20 if "--paused-batch" in args else 100
+                return {"samples": [[1, "ok"] for _ in range(count)]}, 1
+            observed += 1
+            return (None, 1) if observed in (7, 28) else self.private
+
+        self.client.side_effect = observe
+        result = failover.run(self.kube, self.fixture, self.uids, measure_latency=True)
+        self.assertEqual(observed, 30)
+        self.assertEqual(result["reads_during_pause"], 2)
+        self.assertEqual(result["reads_after_resume"], 2)
+        self.assertFalse(self.paused)
+
+    def test_second_paused_tls_probe_remains_mandatory_after_sampling(self):
+        def missing(command, *args):
+            answer = self.command(command, *args)
+            if self.paused and "reader" in command and self.client.call_count == 3:
+                return 1, b"private"
+            return answer
+
+        self.output.side_effect = missing
+        self.client.side_effect = [({"samples": [[1, "ok"]] * 100}, 1), self.private,
+                                   ({"samples": [[1, "ok"]] * 20}, 1)]
+        with self.assertRaisesRegex(RuntimeError, "paused TLS probe after reads$") as caught:
+            failover.run(self.kube, self.fixture, self.uids, measure_latency=True)
+        self.assertIsNone(caught.exception.__context__)
+        self.assertFalse(self.paused)
+        self.assertEqual(self.changes, [("pause", "a" * 64), ("resume", "a" * 64)])
+
     def test_post_batch_faults_identify_only_the_public_phase_and_always_resume(self):
         rows = [[1, "ok"] for _ in range(100)]
         cases = (
-            ("peer", None, "peer state after reads"),
-            ("probe", (1, b"connect-timeout\n"), "paused service after reads (TCP connect timed out)"),
-            ("probe", (1, b"connect-error\n"), "paused service after reads (DNS or TCP connection failed)"),
-            ("probe", (0, b"connect-timeout\n"), "paused service after reads"),
-            ("probe", (1, b"timeout\n"), "paused service after reads"),
-            ("probe", (1, b"private"), "paused service after reads"),
-            ("probe", (0, b"handshake\n"), "paused service after reads"),
+            ("peer", None, "other replica states after reads"),
+            ("probe", (1, b"connect-timeout\n"), "paused TLS probe after reads (TCP connect timed out)"),
+            ("probe", (1, b"connect-error\n"), "paused TLS probe after reads (DNS or TCP connection failed)"),
+            ("probe", (0, b"connect-timeout\n"), "paused TLS probe after reads"),
+            ("probe", (1, b"timeout\n"), "paused TLS probe after reads"),
+            ("probe", (1, b"private"), "paused TLS probe after reads"),
+            ("probe", (0, b"handshake\n"), "paused TLS probe after reads"),
         )
         for fault, response, stage in cases:
             with self.subTest(fault=fault, stage=stage, response=response):
                 self.client.reset_mock()
-                self.client.side_effect = [({"samples": rows}, 1), self.private, ({"samples": rows}, 1)]
+                paused = ({"samples": rows[:20]}, 1)
+                self.client.side_effect = [({"samples": rows}, 1), self.private, paused, self.private,
+                                           self.private, paused]
 
                 def check(command, *args, fault=fault, response=response):
                     result = self.command(command, *args)
-                    if self.client.call_count == 3 and self.paused:
+                    if self.client.call_count == 6 and self.paused:
                         if fault == "peer" and command[-1] == "list":
                             raise RuntimeError("private")
                         if fault == "probe" and "reader" in command:
@@ -259,22 +309,23 @@ class Failover(unittest.TestCase):
                 self.output.side_effect = check
                 with self.assertRaises(RuntimeError) as caught:
                     failover.run(self.kube, self.fixture, self.uids, measure_latency=True)
-                self.assertEqual(str(caught.exception), f"WAL failover diagnostic failed during wal-0 {stage}")
+                expected = f"WAL failover diagnostic failed during wal-0 batch 2/5 {stage}"
+                self.assertEqual(str(caught.exception), expected)
                 self.assertIsNone(caught.exception.__context__)
                 self.assertFalse(self.paused)
                 self.assertEqual(self.changes[-2:], [("pause", "a" * 64), ("resume", "a" * 64)])
 
     def test_incomplete_or_unsanitized_sample_aborts_and_resumes_the_paused_wal(self):
         rows = [[1, "ok"] for _ in range(100)]
-        for bad in ({"samples": rows[:-1]}, {"samples": rows, "bearer": "private"},
-                    {"samples": [*rows[:-1], [True, "ok"]]}, {"samples": [*rows[:-1], [1, "private"]]},
+        for bad in ({"samples": rows[:19]}, {"samples": rows[:20], "bearer": "private"},
+                    {"samples": [*rows[:19], [True, "ok"]]}, {"samples": [*rows[:19], [1, "private"]]},
                     subprocess.TimeoutExpired("private", 180)):
             self.client.side_effect = [({"samples": rows}, 1), self.private,
                                        bad if isinstance(bad, Exception) else (bad, 1)]
             with self.subTest(payload=type(bad)), self.assertRaises(RuntimeError) as caught:
                 failover.run(self.kube, self.fixture, self.uids, measure_latency=True)
             suffix = " (command timed out)" if isinstance(bad, subprocess.TimeoutExpired) else ""
-            expected = "WAL failover diagnostic failed during wal-0 paused read latency"
+            expected = "WAL failover diagnostic failed during wal-0 batch 1/5 read latency during verified pause"
             self.assertEqual(str(caught.exception), expected + suffix)
             self.assertIsNone(caught.exception.__context__)
             self.assertFalse(self.paused)

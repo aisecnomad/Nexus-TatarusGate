@@ -293,6 +293,7 @@ def after_ack(args, agent, headers, call, txn, deadline):
 # Spacing arrivals at 1150 ms (~52.2 sessions/min = ~104.3 discovery calls/min) stays strictly
 # under the gateway's DiscoveryLimiter (120/min) with headroom for failover pause/resume probes.
 LATENCY_ATTEMPTS = 100
+PAUSED_BATCH_SIZE = 20
 LATENCY_CONCURRENCY = 4
 LATENCY_SPACING_NS = 1_150_000_000
 
@@ -315,11 +316,11 @@ def sample_read(args, due):
     return [time.monotonic_ns() - due, outcome]
 
 
-def sample_reads(args):
+def sample_reads(args, *, paused=False):
     with ThreadPoolExecutor(max_workers=LATENCY_CONCURRENCY) as pool:
         start = time.monotonic_ns()
         futures = []
-        for attempt in range(LATENCY_ATTEMPTS):
+        for attempt in range(PAUSED_BATCH_SIZE if paused else LATENCY_ATTEMPTS):
             due = start + attempt * LATENCY_SPACING_NS
             while (remaining := due - time.monotonic_ns()) > 0:
                 time.sleep(remaining / 1_000_000_000)
@@ -340,6 +341,8 @@ def main():
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--sample-read-latency", action="store_true",
                            help="measure 100 independently authorized reads in the commissioned fixture")
+    parser.add_argument("--paused-batch", action="store_true",
+                        help="measure one 20-read batch of the paused-WAL diagnostic")
     operation.add_argument("--keys", action="store_true", help="Return only the public working certificates")
     operation.add_argument("--health", action="store_true", help="Verify the engineering Token Service's health")
     operation.add_argument("--authority-check", action="store_true",
@@ -373,13 +376,15 @@ def main():
             parser.error("--record-body-sha256 requires exactly 64 hexadecimal characters")
     if not (args.keys or args.health or args.authority_check or (args.pod_uid and args.gateway_host)):
         parser.error("an MCP call requires --pod-uid and --gateway-host")
+    if args.paused_batch and not args.sample_read_latency:
+        parser.error("--paused-batch requires --sample-read-latency")
     if args.sample_read_latency:
         if not args.record_body_sha256 or args.expect_evaluation_error or args.expect_floor_denial or args.after_ack:
             parser.error("latency sampling requires only the commissioned read, Pod UID and seed digest")
         # Use the existing verification path. It refuses malformed grants, handshakes and records
         # before reporting success and keeps every credential inside the checker.
         args.report_transaction = True
-        print(json.dumps({"samples": sample_reads(args)}, separators=(",", ":")))
+        print(json.dumps({"samples": sample_reads(args, paused=args.paused_batch)}, separators=(",", ":")))
         return
     result = run(args)
     if result is not None:
