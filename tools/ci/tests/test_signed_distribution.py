@@ -74,9 +74,14 @@ class SignedDistributionTests(unittest.TestCase):
 
     def rehearsed(self, **changes):
         archive = self.downloads / COMMISSIONED / signed.PACKED
+        root = self.downloads / COMMISSIONED
+        companions = {str(path.relative_to(root)): signed.sha256(path)
+                      for path in root.rglob("*") if path.is_file()
+                      and path.name not in (signed.REHEARSAL, signed.PACKED)}
         self.write(f"{COMMISSIONED}/{signed.REHEARSAL}",
                    json.dumps({"source_commit": COMMIT, "success": True, "run_id": RUN,
-                               "archive_sha256": signed.sha256(archive), **changes}))
+                               "archive_sha256": signed.sha256(archive),
+                               "commissioned_sha256": companions, **changes}))
 
     def record(self, **changes):
         root = self.downloads / BUILD
@@ -151,9 +156,13 @@ class SignedDistributionTests(unittest.TestCase):
         signed.stage(self.downloads, COMMIT, self.expected.repository, RUN)
         scan.write_text('{"clean":false}')
         self.refused("commissioned file differs from the rehearsal receipt", self.stage)
-        self.rehearsed()
+        self.rehearsed(commissioned_sha256=None)
         self.refused("commissioned file differs from the rehearsal receipt", self.stage)
         signed.stage(self.downloads, COMMIT, self.expected.repository, RUN, require_companions=False)
+
+    def test_stage_requires_the_receipt_binding_even_when_no_companion_file_is_present(self):
+        self.rehearsed(commissioned_sha256=None)
+        self.refused("commissioned file differs from the rehearsal receipt", self.stage)
 
     def test_a_build_that_differs_from_its_record_is_not_listed(self):
         archive = f"{BUILD}/chart/chart-0.1.0+build.tgz"

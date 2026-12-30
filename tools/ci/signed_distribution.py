@@ -147,12 +147,10 @@ def check_record(downloads: Path, found: dict[str, str], commit: str, repository
     companions = {name.removeprefix(commissioned): value for name, value in found.items()
                   if name.startswith(commissioned) and name not in (commissioned + REHEARSAL, commissioned + PACKED)}
     recorded_companions = receipt.get("commissioned_sha256")
-    # New signatures bind scan and recovery files in the receipt. A receipt
-    # published before that field existed stays verifiable: the signed list
-    # still covers every downloaded file.
-    if recorded_companions is None and not companions:
-        pass
-    elif require_companions or recorded_companions is not None:
+    # New signatures bind scan and recovery files in the receipt, including an
+    # explicit empty map when those files are absent. A receipt published before
+    # that field existed stays verifiable: the signed list still covers every file.
+    if require_companions or recorded_companions is not None:
         if (not isinstance(recorded_companions, dict) or recorded_companions != companions
                 or not all(isinstance(name, str) and isinstance(digest, str)
                            for name, digest in recorded_companions.items())):

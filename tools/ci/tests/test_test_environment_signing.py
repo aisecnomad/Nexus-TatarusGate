@@ -56,6 +56,7 @@ class OriginTests(unittest.TestCase):
         self.receipt.write_text(json.dumps({
             "source_commit": COMMIT, "run_id": RUN, "success": True,
             "archive_sha256": signed.sha256(self.archive),
+            "commissioned_sha256": {},
         }))
         self.binary = build / "binary"
         self.binary.write_bytes(b"build")
@@ -180,6 +181,10 @@ class OriginTests(unittest.TestCase):
 
     def test_signed_list_must_cover_the_complete_download(self):
         (self.archive.parent / "extra").write_text("new")
+        self.call(self.verify, "commissioned file differs from the rehearsal receipt")
+        receipt = json.loads(self.receipt.read_text())
+        del receipt["commissioned_sha256"]
+        self.receipt.write_text(json.dumps(receipt))
         self.call(self.verify, "differs from the signed SHA256SUMS")
 
     def test_even_consistently_signed_bytes_need_a_valid_build_record_and_receipt(self):
