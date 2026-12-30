@@ -9,6 +9,7 @@
 mod export;
 mod network;
 mod policy;
+mod receipt_ledger;
 mod reconcile;
 mod stage;
 mod transport;
@@ -191,6 +192,11 @@ enum Command {
     Policy {
         #[command(subcommand)]
         action: policy::PolicyCommand,
+    },
+    /// Authenticated local Unix-socket Audit Ledger receiver (`serve`, `export`, `verify`).
+    ReceiptLedger {
+        #[command(subcommand)]
+        action: receipt_ledger::Subcommand,
     },
 }
 
@@ -496,6 +502,7 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&head)?);
         }
         Command::Policy { action } => policy::run(action)?,
+        Command::ReceiptLedger { action } => receipt_ledger::run(action).await?,
         Command::ReconcileWal(args) => reconcile::run(args).await?,
         Command::ExportWal(args) => export::run(args).await?,
         Command::StageRuntime(args) => stage::run_stage(args)?,
