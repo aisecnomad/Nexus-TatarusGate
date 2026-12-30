@@ -371,8 +371,11 @@ impl ReplayStore for MemoryReplayStore {
         nonce: &Jti,
         expires_at: UnixMillis,
     ) -> Result<(), ReplayError> {
-        let now = self.clock.now();
         let mut ledger = self.live.lock().map_err(|_| ReplayError::Unavailable)?;
+        // Sample the clock while holding the ledger lock (matching
+        // `admit_federated`) so concurrent threads cannot be descheduled
+        // between sampling and locking and trigger a false backward-clock step.
+        let now = self.clock.now();
         // Never prune or admit after a backward clock step or at/past expiry:
         // a step back after eviction could otherwise reopen a consumed nonce.
         if now < ledger.latest || now >= expires_at {
