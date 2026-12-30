@@ -164,7 +164,12 @@ class ProcessBounds(unittest.TestCase):
         deadline = time.monotonic() + 1
         while time.monotonic() < deadline:
             path = Path("/proc") / str(child) / "stat"
-            if not path.exists() or path.read_text().split()[2] == "Z":
+            try:
+                state = path.read_text().split()[2]
+            except (FileNotFoundError, ProcessLookupError):
+                # The process was reaped between polls: it did not survive cleanup.
+                break
+            if state == "Z":
                 break
             time.sleep(0.01)
         else:
