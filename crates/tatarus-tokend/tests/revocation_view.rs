@@ -111,7 +111,7 @@ fn a_heartbeat_for_the_head_clears_mints_against_the_list_as_it_is() {
 fn an_entry_withdraws_the_proof_until_a_heartbeat_covers_it() {
     let mut rig = Rig::new();
     rig.heartbeat();
-    assert!(rig.view.current().is_ok());
+    let before = rig.view.current().unwrap();
 
     rig.kill(Kill::operator(
         selector(Kind::User, SCHEDULER),
@@ -125,6 +125,7 @@ fn an_entry_withdraws_the_proof_until_a_heartbeat_covers_it() {
     );
 
     rig.heartbeat();
+    assert_eq!(*before, RevocationSet::new());
     let subject = Subject::parse(SCHEDULER).unwrap();
     assert_eq!(
         *rig.view.current().unwrap(),
