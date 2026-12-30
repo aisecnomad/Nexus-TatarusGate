@@ -170,8 +170,10 @@ struct ServeArgs {
     /// on a Pod address while the embedded Token Service stays on loopback.
     #[arg(long, requires = "engineering_approval_pilot")]
     test_environment_approval_listen: bool,
-    /// Test-environment only (ADR 0035). Accept evaluation custody for the
-    /// approved write. Production still refuses that custody.
+    /// Test-environment profile (ADR 0035). Accept evaluation custody for
+    /// the approved write. Refused under hardware-custody trust roots; an
+    /// evaluation-custody deployment can enable it, and its records are
+    /// profile-marked and cannot merge into a production history.
     #[arg(long, requires = "engineering_approval_pilot")]
     test_environment_evaluation_custody: bool,
     /// The address to accept Envoy on.
@@ -437,7 +439,7 @@ async fn run(args: ServeArgs) -> Result<()> {
     if args.test_environment_evaluation_custody {
         eprintln!(
             "tatarus-extproc-server: test-environment evaluation custody is enabled; \
-             production qualification still refuses this custody"
+             records are profile-marked and production qualification refuses them"
         );
     }
     let pilot_bind = args
