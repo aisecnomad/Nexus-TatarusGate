@@ -976,8 +976,10 @@ fn restage(case: &str) -> Result<()> {
         "evaluation" => EVALUATION_TEAM,
         _ => anyhow::bail!("restage case must be permissive or evaluation"),
     };
+    let backend = registry.backends.first_mut().context("registry backend")?;
+    let catalog_backend = catalog.backends.first_mut().context("catalog backend")?;
     if case == "permissive"
-        && !registry.backends[0]
+        && !backend
             .tools
             .iter()
             .any(|tool| tool.name.as_str() == FORBIDDEN_TOOL)
@@ -985,19 +987,23 @@ fn restage(case: &str) -> Result<()> {
         let mut forbidden = tool(FORBIDDEN_TOOL, "records:read", Effect::ReadOnly)
             .with_action_classes(vec![ActionClass::CodeExecution]);
         forbidden.record_argument = Some("record_id".to_owned());
-        registry.backends[0].tools.push(forbidden);
-        catalog.backends[0]
+        backend.tools.push(forbidden);
+        catalog_backend
             .high_impact_tools
             .insert(ToolName::parse(FORBIDDEN_TOOL)?);
     }
-    registry.version += 1;
+    registry.version = registry
+        .version
+        .checked_add(1)
+        .context("registry version")?;
     registry.generated_at = now();
-    catalog.version += 1;
+    catalog.version = catalog.version.checked_add(1).context("catalog version")?;
+    let next_policy = policy.version.checked_add(1).context("policy version")?;
     let schema = schema_of(&installed, &registry)?;
     let policy_bytes = sign_policy(
         &installed,
         &schema,
-        policy.version + 1,
+        next_policy,
         floor_cedar,
         team,
         Some(floor_cedar),
@@ -1007,7 +1013,7 @@ fn restage(case: &str) -> Result<()> {
         sign_minimal_entry_catalog(&catalog, &installed.roots, &installed.signers(), 2, now())?;
     let versions = canonical_bytes_of(&json!({
         "registry_version": registry.version,
-        "policy_bundle_versions": {"platform": policy.version + 1, "finance": policy.version + 1},
+        "policy_bundle_versions": {"platform": next_policy, "finance": next_policy},
     }))?;
     let dir = output.join("restage").join(case);
     fs::create_dir_all(&dir)?;
@@ -1127,7 +1133,7 @@ fn publish_floor() -> Result<()> {
     for (name, floor, expected) in cases {
         let signed = sign_platform_bundle(SignPlatformRequest {
             trust_domain: domain(),
-            version: BundleVersion(policy.version + 1),
+            version: BundleVersion(policy.version.checked_add(1).context("policy version")?),
             schema: &schema,
             floor_cedar: floor,
             teams: vec![TeamBundleEntry {
