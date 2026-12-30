@@ -47,6 +47,18 @@ def disconnected(row):
         require(count(row[field], 0) and row[field] == 0, "disconnected node admitted new work")
 
 
+def boundary_observations(receipt, candidate, qualification, start, end):
+    """Bind the measured v2 receipt to this review and its half-open UTC window."""
+    fields(receipt, {"schema", "scope", "candidate", "profile", "observed_ms", "boundary"})
+    require(receipt["schema"] == "tatarus.drill-boundary.v2"
+            and receipt["scope"] == "measured" and receipt["candidate"] == candidate,
+            "expected measurements for this deployment in a v2 boundary receipt")
+    require(receipt["profile"] == qualification, "boundary profile differs from the review")
+    observed = receipt["observed_ms"]
+    require(count(observed) and start <= observed < end, "boundary observations outside selected window")
+    return receipt["boundary"]
+
+
 def read_boundary(probes, roster):
     """Require positive controls and explicit freshness refusals on every gateway."""
     fields(probes, roster)
@@ -108,7 +120,7 @@ def evaluate(manifest, candidate, load_day, *, include_series=False,
     """Use actual last dispatch for RC-6. First denial is an additional REV-097 measure."""
     qualification = profile.require_profile(qualification)
     days_needed, minutes = profile.drill_window(qualification)
-    fields(manifest, {"start_ms", "deadline_ns", "days", "boundary", "profile"})
+    fields(manifest, {"start_ms", "deadline_ns", "days", "boundary_receipt", "profile"})
     require(manifest["profile"] == qualification, "drill series profile differs from the review")
     start, deadline = manifest["start_ms"], manifest["deadline_ns"]
     days = manifest["days"]
@@ -119,9 +131,10 @@ def evaluate(manifest, candidate, load_day, *, include_series=False,
     if short_run:
         require(start % MINUTE_MS == 0, "test window must start on a UTC minute")
     now = time.time_ns() // 1_000_000
-    require(start + days_needed * minutes * MINUTE_MS <= now, "incomplete drill window")
+    end = start + days_needed * minutes * MINUTE_MS
+    require(end <= now, "incomplete drill window")
     # Exercise the two boundaries separately, even if all nodes stayed connected.
-    boundary = manifest["boundary"]
+    boundary = boundary_observations(manifest["boundary_receipt"], candidate, qualification, start, end)
     fields(boundary, {"stale", "unverified", "read_probes"})
     for state in ("stale", "unverified"):
         case = boundary[state]
