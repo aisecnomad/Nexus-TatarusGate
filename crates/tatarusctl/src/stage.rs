@@ -3,8 +3,10 @@
 
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{Mode, OFlags};
@@ -115,6 +117,15 @@ pub(crate) fn check_socket(path: &Path) -> Result<()> {
         "{} is not a Unix domain socket",
         path.display()
     );
+    Ok(())
+}
+
+/// Require the local service listener as well as its Unix socket peers to be up.
+pub(crate) fn check_tcp_loopback(port: u16) -> Result<()> {
+    ensure!(port != 0, "loopback TCP port must be nonzero");
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&address, Duration::from_millis(500))
+        .with_context(|| format!("connect to loopback TCP listener {address}"))?;
     Ok(())
 }
 

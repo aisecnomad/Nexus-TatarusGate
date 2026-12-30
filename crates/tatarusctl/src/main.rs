@@ -49,10 +49,13 @@ enum Command {
     ExportWal(export::Args),
     /// Stage read-only runtime files and optional time-bounded first-start journal bootstrap.
     StageRuntime(stage::StageArgs),
-    /// Verify that every path is a Unix domain socket (used by distroless readiness probes).
+    /// Verify Unix sockets and optionally a local TCP listener for readiness.
     CheckSocket {
         #[arg(long = "path", required = true)]
         paths: Vec<PathBuf>,
+        /// Require a TCP listener on 127.0.0.1 at this port.
+        #[arg(long)]
+        tcp_loopback_port: Option<u16>,
     },
     /// Print the verified AWS-LC module version and startup self-test status.
     #[cfg(feature = "fips")]
@@ -499,9 +502,15 @@ async fn main() -> Result<()> {
         Command::ReconcileWal(args) => reconcile::run(args).await?,
         Command::ExportWal(args) => export::run(args).await?,
         Command::StageRuntime(args) => stage::run_stage(args)?,
-        Command::CheckSocket { paths } => {
+        Command::CheckSocket {
+            paths,
+            tcp_loopback_port,
+        } => {
             for path in paths {
                 stage::check_socket(&path)?;
+            }
+            if let Some(port) = tcp_loopback_port {
+                stage::check_tcp_loopback(port)?;
             }
         }
     }
@@ -521,16 +530,24 @@ mod cli_tests {
             "/run/opa.sock",
             "--path",
             "/run/ledger.sock",
+            "--tcp-loopback-port",
+            "9443",
         ])
         .unwrap();
         match args.command {
-            Command::CheckSocket { paths } => assert_eq!(
+            Command::CheckSocket {
                 paths,
-                [
-                    PathBuf::from("/run/opa.sock"),
-                    PathBuf::from("/run/ledger.sock")
-                ]
-            ),
+                tcp_loopback_port,
+            } => {
+                assert_eq!(
+                    paths,
+                    [
+                        PathBuf::from("/run/opa.sock"),
+                        PathBuf::from("/run/ledger.sock")
+                    ]
+                );
+                assert_eq!(tcp_loopback_port, Some(9443));
+            }
             _ => panic!("expected check-socket"),
         }
         assert!(Args::try_parse_from(["tatarusctl", "check-socket"]).is_err());

@@ -342,7 +342,10 @@ spec:
                 - /run/tatarus-opa/opa/opa.sock
                 - --path
                 - /run/tatarus-ledger/ledger/receiver.sock
+                - --tcp-loopback-port
+                - "9443"
             periodSeconds: 5
+            timeoutSeconds: 2
           {{- else }}
           readinessProbe: {tcpSocket: {port: tls}, periodSeconds: 5}
           {{- end }}

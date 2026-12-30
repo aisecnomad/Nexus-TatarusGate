@@ -422,7 +422,8 @@ class CompositeChartTests(unittest.TestCase):
         probe = containers["processor"]["readinessProbe"]["exec"]["command"]
         self.assertEqual(probe, ["/usr/local/bin/tatarusctl", "check-socket", "--path",
                                  "/run/tatarus-opa/opa/opa.sock", "--path",
-                                 "/run/tatarus-ledger/ledger/receiver.sock"])
+                                 "/run/tatarus-ledger/ledger/receiver.sock", "--tcp-loopback-port", "9443"])
+        self.assertEqual(containers["processor"]["readinessProbe"]["timeoutSeconds"], 2)
         for name in ("opa", "receipt-ledger"):
             self.assertEqual(containers[name]["readinessProbe"]["exec"]["command"],
                              ARMED_PEERS["opa" if name == "opa" else "receiptLedger"]["readinessCommand"])
