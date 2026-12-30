@@ -30,6 +30,13 @@ tg.validate holds it to the rules for client and tokenEntry. */ -}}
 {{- $hasTdCeremonyCallers := and $tdEnabled (not (empty ($tdCeremony.namespaceLabels | default dict))) (not (empty ($tdCeremony.podLabels | default dict))) -}}
 {{- $av := .Values.approvalVerifier | default dict -}}
 {{- $avUsesTokendDesk := and $tdEnabled ($av.enabled | default false) ($av.useTokendDesk | default false) -}}
+{{- $wa := (.Values.processor | default dict).writeAuthority | default dict -}}
+{{- $waEnabled := $wa.enabled | default false -}}
+{{- $waPort := int ($wa.port | default 9444) -}}
+{{- $waTg := $wa.taskGrantCallers | default dict -}}
+{{- $hasWaTgCallers := and $waEnabled (not (empty ($waTg.namespaceLabels | default dict))) (not (empty ($waTg.podLabels | default dict))) -}}
+{{- $waWc := $wa.writeCeremonyCallers | default dict -}}
+{{- $hasWaWcCallers := and $waEnabled (not (empty ($waWc.namespaceLabels | default dict))) (not (empty ($waWc.podLabels | default dict))) -}}
 {{- range $component, $destinations := $edges }}
 {{- $caller := get $callers $component | default dict }}
 {{- $componentPort := get $ports $component }}
@@ -43,6 +50,7 @@ tg.validate holds it to the rules for client and tokenEntry. */ -}}
 {{- if $avUsesTokendDesk }}{{- $tokendDeskInternalSources = append $tokendDeskInternalSources "approval-verifier" -}}{{- end -}}
 {{- end -}}
 {{- $hasTokendDeskIngress := and (eq $component "tokend") (or (not (empty $tokendDeskInternalSources)) $hasTdIntakeCallers $hasTdCeremonyCallers) -}}
+{{- $hasProcWriteIngress := and (eq $component "processor") (or $hasWaTgCallers $hasWaWcCallers) -}}
 {{- $extEgress := list -}}
 {{- if eq $component "processor" -}}
 {{- $fga := $ext.openfga | default dict -}}
@@ -71,7 +79,7 @@ spec:
   podSelector:
     matchLabels: {{ include "tg.labels" (dict "root" $root "component" $component) | nindent 6 }}
   policyTypes: [Ingress, Egress]
-  ingress:{{ if and (not $hasExternalIngress) (not $hasInternalIngress) (not $hasTokendDeskIngress) }} []{{ end }}
+  ingress:{{ if and (not $hasExternalIngress) (not $hasInternalIngress) (not $hasTokendDeskIngress) (not $hasProcWriteIngress) }} []{{ end }}
     {{- if $hasExternalIngress }}
     - from:
         - namespaceSelector:
@@ -124,6 +132,22 @@ spec:
           podSelector:
             matchLabels: {{ $tdCeremony.podLabels | toJson }}
       ports: [{protocol: TCP, port: {{ $tdPort }}}]
+    {{- end }}
+    {{- if and (eq $component "processor") $hasWaTgCallers }}
+    - from:
+        - namespaceSelector:
+            matchLabels: {{ $waTg.namespaceLabels | toJson }}
+          podSelector:
+            matchLabels: {{ $waTg.podLabels | toJson }}
+      ports: [{protocol: TCP, port: {{ $waPort }}}]
+    {{- end }}
+    {{- if and (eq $component "processor") $hasWaWcCallers }}
+    - from:
+        - namespaceSelector:
+            matchLabels: {{ $waWc.namespaceLabels | toJson }}
+          podSelector:
+            matchLabels: {{ $waWc.podLabels | toJson }}
+      ports: [{protocol: TCP, port: {{ $waPort }}}]
     {{- end }}
   egress:{{ if not $hasAnyEgress }} []{{ end }}
     {{- if $hasAnyEgress }}

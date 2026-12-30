@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use tatarus_core::Clock;
 
 use crate::advisor::PolicyAdvisorPort;
-use crate::engine::{DecisionEngine, EngineCallRequest, EvaluationOutput};
+use crate::engine::{ApprovalAssessment, DecisionEngine, EngineCallRequest, EvaluationOutput};
 
 /// A panic interrupted a change to the engine. Its budget and its open
 /// operations can no longer be trusted, so the caller must refuse the call.
@@ -78,5 +78,22 @@ impl SharedEngine {
         let evaluation = self.with(|engine| engine.begin(req))?;
         let judgement = evaluation.judge(req, advisor, clock.now());
         self.with(|engine| engine.commit(req, judgement, clock.now()))
+    }
+
+    /// Assesses a call through Gate 4, Cedar, and any configured advisor
+    /// without reserving budgets, debiting grant counters, or opening an
+    /// operation. Used by the processor's write-authority control plane to
+    /// derive exact holding rules and `policy_version` from live policy.
+    ///
+    /// # Errors
+    /// [`EnginePoisoned`] when the engine's state cannot be trusted.
+    pub fn assess_for_approval(
+        &self,
+        req: &EngineCallRequest<'_>,
+        advisor: &mut dyn PolicyAdvisorPort,
+        clock: &dyn Clock,
+    ) -> Result<ApprovalAssessment, EnginePoisoned> {
+        let evaluation = self.with(|engine| engine.begin(req))?;
+        Ok(evaluation.assess_for_approval(req, advisor, clock.now()))
     }
 }

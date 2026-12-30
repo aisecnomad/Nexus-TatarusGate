@@ -2757,6 +2757,7 @@ dependencies = [
  "serde_json",
  "tatarus-advisor-opa",
  "tatarus-approval",
+ "tatarus-approval-verifier",
  "tatarus-audit-ledger",
  "tatarus-canon",
  "tatarus-connector",
