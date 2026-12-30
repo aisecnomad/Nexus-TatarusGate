@@ -464,6 +464,7 @@ jobs:
               .proposal.claim == .claim and .proposal.candidate == $candidate and
               .proposal.profile == "test-environment" and .proposal.release_authorized == false and
               .proposal.capture_sha256 == .capture_sha256 and
+              (.proposal_sha256 | test("^[0-9a-f]{64}$")) and
               (has("index") | not))
           ' "$file" >/dev/null
           # The bounded public report excludes tokens, private inventories
@@ -614,9 +615,11 @@ jobs:
                    .proposal.schema == "tatarus.machine-proposal.v1" and
                    .proposal.producer == "ci-collector" and .proposal.status == "proposed" and
                    .proposal.claim == .claim and .proposal.candidate == $report.candidate and
+                   .proposal.profile == $report.profile and .proposal.release_authorized == false and
                    .proposal.capture_sha256 == .capture_sha256 and
                    (has("index") | not) and
                    (.capture_sha256 | test("^[0-9a-f]{64}$")) and
+                   (.proposal_sha256 | test("^[0-9a-f]{64}$")) and
                    $report.claims[.claim].evidence_check == "missing-index") and
                  (.publication_rehearsal | .claim == "RC-8" and .accepted == false and
                    .release_authorized == false and .scope == "rehearsal" and .custody == "same-host" and

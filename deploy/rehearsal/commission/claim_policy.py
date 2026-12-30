@@ -144,6 +144,8 @@ class InstalledReview:
             record, _ = claim_review.checker.document(self.proofs / "cluster", report["cluster"]["record_sha256"])
             if (proposal != report["proposal"] or proposal["capture_sha256"] != report["capture_sha256"]
                     or proposal.get("schema") != claim_review.PROPOSAL_SCHEMA
+                    or proposal.get("claim") != claim or proposal.get("profile") != claim_review.PROFILE
+                    or proposal.get("candidate") != self.candidate
                     or proposal.get("producer") != "ci-collector" or proposal.get("status") != "proposed"
                     or proposal.get("claim") != claim
                     or proposal.get("profile") != claim_review.PROFILE

@@ -119,7 +119,7 @@ def recheck_capture(proofs, candidate, deployment, claim, observations, capture_
     """Re-run the claim checker on the published capture without writing a reviewer index."""
     try:
         _check_private_proofs(proofs)
-        checker.require(claim in CLAIMS, REFUSED)
+        checker.require(claim in CLAIMS and not os.path.lexists(proofs / claim), REFUSED)
         with TemporaryDirectory(dir=proofs) as directory:
             pending = Path(directory)
             for name in ("cluster", "cluster.nodes", "cluster.pods"):
