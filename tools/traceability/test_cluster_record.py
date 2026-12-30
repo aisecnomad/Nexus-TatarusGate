@@ -415,13 +415,18 @@ class Containers(unittest.TestCase):
                 cluster.check(nodes, pods, deployment=armed)
             self.assertIn(f"processor is not started with the manifest's {expected_flag}", str(caught.exception))
 
-        # Unexpected OPA override flags fail closed.
-        nodes, pods = inventory(armed=True)
-        proc = next(p for p in pods["items"] if p["metadata"]["name"] == "gateway-processor-0")
-        opa = next(c for c in proc["spec"]["containers"] if c["name"] == "opa")
-        opa["args"].append("--set=decision_logs.console=true")
-        with self.assertRaisesRegex(ValueError, "opa passes unexpected override flags"):
-            cluster.check(nodes, pods, deployment=armed)
+        # Unexpected OPA override flags (including short aliases and extra positional files) fail closed.
+        for extra_args in (
+            ["--set=decision_logs.console=true"],
+            ["-a", ":8181"],
+            ["/evil/allow.rego"],
+        ):
+            nodes, pods = inventory(armed=True)
+            proc = next(p for p in pods["items"] if p["metadata"]["name"] == "gateway-processor-0")
+            opa = next(c for c in proc["spec"]["containers"] if c["name"] == "opa")
+            opa["args"].extend(extra_args)
+            with self.assertRaisesRegex(ValueError, "opa passes unexpected override flags"):
+                cluster.check(nodes, pods, deployment=armed)
 
         # receipt-ledger must keep `serve` directly after `receipt-ledger`.
         nodes, pods = inventory(armed=True)

@@ -630,6 +630,72 @@ async fn handoff_reserves_the_id_until_expiry_even_under_capacity_pressure() {
     desk.intake(other).unwrap();
 }
 
+struct LiveStateHandoff {
+    state: std::sync::Mutex<tatarus_approval_verifier::HandoffTicketState>,
+}
+
+impl ApprovalHandoff for LiveStateHandoff {
+    fn accept(&self, _ticket: Ticket) -> Result<(), HandoffRefused> {
+        Ok(())
+    }
+
+    fn handed_off_state(
+        &self,
+        _ticket: &TicketId,
+        _now: tatarus_core::UnixMillis,
+    ) -> tatarus_approval_verifier::HandoffTicketState {
+        *self.state.lock().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn handed_off_status_fails_closed_when_recipient_evicts_ticket() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = Arc::new(new_desk(
+        &world,
+        &clock,
+        DeskLimits::default(),
+        Arc::new(SharedCounterFixture::default()),
+    ));
+    let api = DeskApi::new(
+        desk.clone(),
+        Arc::new(OkNotifier),
+        BTreeSet::new(),
+        BTreeSet::new(),
+    );
+    let handoff = Arc::new(LiveStateHandoff {
+        state: std::sync::Mutex::new(tatarus_approval_verifier::HandoffTicketState::Known(
+            StateWire::Approved,
+        )),
+    });
+    assert!(api.attach_handoff(handoff.clone()));
+
+    let intake = single_approval(&world, TICKET_ID);
+    let tid = TicketId::parse(TICKET_ID).unwrap();
+    let (receipt, _) = desk.intake(intake).unwrap();
+    submit_once(
+        &desk,
+        &clock,
+        &world,
+        &tid,
+        "person:alice",
+        Some(&receipt.notice.code),
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(desk.status(&tid).unwrap().state, StateWire::Approved);
+
+    *handoff.state.lock().unwrap() =
+        tatarus_approval_verifier::HandoffTicketState::Known(StateWire::Redeemed);
+    assert_eq!(desk.status(&tid).unwrap().state, StateWire::Redeemed);
+
+    *handoff.state.lock().unwrap() =
+        tatarus_approval_verifier::HandoffTicketState::EvictedOrUnavailable;
+    assert!(desk.status(&tid).is_none());
+}
+
 async fn start_api_server(
     transport: &Transport,
     api: Arc<DeskApi>,

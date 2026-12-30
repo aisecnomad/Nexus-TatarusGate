@@ -584,29 +584,35 @@ impl MemoryBackend {
         if self.clock.now() >= evidence.expires_at {
             return Err(BackendError::Expired);
         }
-        let pending_arrival = if let Some(attr) = attribution {
+        let mut pending_and_arrivals = if let Some(attr) = attribution {
             // Drain any previously committed arrivals before reserving capacity
             // and committing the next mutation so arrival ordering stays intact.
             self.flush_pending_arrivals(&mut state)?;
             if state.pending_arrivals.len() >= MAX_PENDING_ARRIVALS {
                 return Err(BackendError::Full);
             }
-            // Check arrival log capacity before committing the record mutation
-            // so a full arrival journal refuses pre-commit cleanly.
-            self.lock_arrivals()
-                .check_capacity_for(state.pending_arrivals.len().saturating_add(1))?;
+            // Hold the arrival lock across capacity check, snapshot commit, and
+            // arrival append (preserving `state -> arrivals` lock order) so
+            // concurrent reads cannot exhaust arrival headroom mid-commit.
+            let arrivals = self.lock_arrivals();
+            arrivals.check_capacity_for(state.pending_arrivals.len().saturating_add(1))?;
             let (secs, subsec_ns, arrived_at_ms) = self.now_wall_time();
-            Some(PendingArrival {
-                arrived_at_unix_secs: secs,
-                arrived_at_subsec_ns: subsec_ns,
-                arrived_at_ms,
-                record: id.clone(),
-                attribution: attr.clone(),
-            })
+            Some((
+                PendingArrival {
+                    arrived_at_unix_secs: secs,
+                    arrived_at_subsec_ns: subsec_ns,
+                    arrived_at_ms,
+                    record: id.clone(),
+                    attribution: attr.clone(),
+                },
+                arrivals,
+            ))
         } else {
             None
         };
-        let had_attribution = pending_arrival.is_some();
+        let pending_for_snapshot = pending_and_arrivals
+            .as_ref()
+            .map(|(pending, _)| pending.clone());
         // All fallible validation precedes the only state change, under
         // the same lock as the version and independent replay checks.
         // Persist any attribution metadata atomically inside the snapshot so a
@@ -620,7 +626,7 @@ impl MemoryBackend {
                 retracted: false,
             });
             state.records.insert(id.clone(), updated);
-            if let Some(pending) = pending_arrival {
+            if let Some(pending) = pending_for_snapshot {
                 state.pending_arrivals.push(pending);
             }
             Ok(Annotation {
@@ -629,12 +635,27 @@ impl MemoryBackend {
                 replayed: false,
             })
         })?;
-        if had_attribution {
+        if let Some((pending, mut arrivals)) = pending_and_arrivals.take() {
             // The record mutation and pending arrival are already durable. If
-            // persisting to arrivals.v1.jsonl fails now, report OutcomeUnknown
-            // (never Unavailable) so retry, /commits, or restart recovers it.
-            self.flush_pending_arrivals(&mut state)
+            // persisting to arrivals.v1.jsonl or clearing the outbox fails now,
+            // report OutcomeUnknown (never Unavailable) so retry, /commits, or
+            // restart recovers it idempotently.
+            arrivals
+                .record(
+                    pending.arrived_at_unix_secs,
+                    pending.arrived_at_subsec_ns,
+                    pending.arrived_at_ms,
+                    ArrivalKind::Annotation,
+                    pending.record,
+                    pending.attribution,
+                )
                 .map_err(|_| BackendError::OutcomeUnknown)?;
+            drop(arrivals);
+            self.change(&mut state, None, |candidate| {
+                candidate.pending_arrivals.clear();
+                Ok(())
+            })
+            .map_err(|_| BackendError::OutcomeUnknown)?;
         }
         Ok(annotation)
     }

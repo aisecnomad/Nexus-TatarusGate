@@ -47,12 +47,14 @@ use tatarus_approval_verifier::wire::{
 use tatarus_canon::to_serde_json;
 use tatarus_core::limits::{delegation::TOKEN_MAX_TTL, freshness::MAX_CLOCK_SKEW};
 use tatarus_core::{
-    BackendName, Jti, Namespace, PodUid, ResourceUri, RouteId, RuleId, Sha256Digest,
+    BackendName, Jti, Namespace, PersonId, PodUid, ResourceUri, RouteId, RuleId, Sha256Digest,
     SignedTaskGrant, SpiffeId, TicketId, UnixMillis,
 };
 use tatarus_crypto::jws::{b64url_encode, split_compact, verify_compact_pinned};
 use tatarus_crypto::random::random_array;
-use tatarus_crypto::{PublicKey, SignatureAlgorithm, constant_time_eq, sha256};
+use tatarus_crypto::{
+    PublicKey, SignatureAlgorithm, b64url_decode_strict, constant_time_eq, sha256,
+};
 use tatarus_net::{
     Address, Client, Destination, ExpectedServer, IdentitySource, PeerIdentity, json_response,
     read_limited, strip_untrusted_headers,
@@ -660,7 +662,7 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
                 peer,
                 &assessed.target,
                 &mcp_body,
-                &subject_token_hash,
+                Some(&subject_token_hash),
                 assessed.now,
             )
         {
@@ -985,14 +987,17 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
 
         // If the caller supplied an explicit proof in the `/commit` body,
         // validate its cryptographic binding and freshness immediately without
-        // consuming the ceremony so a malformed proof fails fast.
+        // consuming the ceremony so a malformed proof fails fast. Fresh
+        // commit-time proofs may bind a renewed 60 s delegation token (`ath`)
+        // for ceremonies that waited longer than `TOKEN_MAX_TTL`; Gate 7 checks
+        // exact live `ath` equality when the MCP call arrives.
         if let Some(fresh) = &commit_req.proof
             && let Err(code) = validate_commit_proof(
                 fresh,
                 peer,
                 &snapshot.subject.target,
                 &snapshot.body,
-                &snapshot.subject_token_hash,
+                None,
                 self.deployment.now(),
             )
         {
@@ -1097,21 +1102,27 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
 
         // Select the commit-time proof if provided, otherwise fall back to the
         // proof supplied at ceremony open. Validate pinned SVID signature,
-        // leaf-certificate thumbprint, target, canonical body hash, exact `ath`,
-        // and 60-second validity window BEFORE consuming the pending ceremony so
-        // an expired open-time proof can be refreshed on retry without losing
-        // the human approval.
-        let effective_proof = commit_req.proof.unwrap_or_else(|| snapshot.proof.clone());
-        if let Err(code) = validate_commit_proof(
+        // leaf-certificate thumbprint, target, canonical body hash, `ath`
+        // (exact against open-time token when reusing `snapshot.proof`, or any
+        // well-formed 32-byte digest when refreshing for a renewed token), and
+        // 60-second validity window BEFORE consuming the pending ceremony so an
+        // expired open-time proof can be refreshed on retry without losing the
+        // human approval.
+        let (effective_proof, expected_token_hash) = match commit_req.proof {
+            Some(fresh) => (fresh, None),
+            None => (snapshot.proof.clone(), Some(&snapshot.subject_token_hash)),
+        };
+        let effective_ath = match validate_commit_proof(
             &effective_proof,
             peer,
             &snapshot.subject.target,
             &snapshot.body,
-            &snapshot.subject_token_hash,
+            expected_token_hash,
             self.deployment.now(),
         ) {
-            return error_reply(StatusCode::BAD_REQUEST, code);
-        }
+            Ok(ath) => ath,
+            Err(code) => return error_reply(StatusCode::BAD_REQUEST, code),
+        };
 
         // Atomically transition the pending ceremony to `Committing` so
         // concurrent commits cannot double-stage while transient staging
@@ -1179,6 +1190,7 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             if matches!(guard.get(&ticket_id), Some(CeremonySlot::Committing { .. })) {
                 if restore_live {
                     consumed.proof = effective_proof;
+                    consumed.subject_token_hash = effective_ath;
                     guard.insert(ticket_id.clone(), CeremonySlot::Pending(Box::new(consumed)));
                 } else {
                     guard.remove(&ticket_id);
@@ -1379,18 +1391,19 @@ struct ProofClaims {
 /// Verifies compact JWS framing, signature pinned to the mTLS peer certificate
 /// SPKI public key, `dpop+jwt` / `ES256` / exact `jwk` header invariants,
 /// leaf-certificate thumbprint, target (`htu`), HTTP method (`htm`), SHA-256
-/// body hash, exact SHA-256 token hash (`ath`), nonce syntax (`jti`), and
-/// freshness against `TOKEN_MAX_TTL` and the peer certificate validity window.
-/// The Token Service repeats full forwarded-SVID SPKI pinning, exact `ath`,
-/// and single-use `jti` consumption at Gate 7.
+/// body hash, canonical 32-byte `ath` (pinned to `expected_token_hash` when
+/// supplied, e.g. at `/open` or when reusing the open-time proof), nonce syntax
+/// (`jti`), and freshness against `TOKEN_MAX_TTL` and the peer certificate
+/// validity window. The Token Service repeats full forwarded-SVID SPKI pinning,
+/// exact live `ath`, and single-use `jti` consumption at Gate 7.
 fn validate_commit_proof(
     compact: &str,
     peer: &PeerIdentity,
     target: &ResourceUri,
     body: &[u8],
-    expected_token_hash: &Sha256Digest,
+    expected_token_hash: Option<&Sha256Digest>,
     now: UnixMillis,
-) -> Result<(), &'static str> {
+) -> Result<Sha256Digest, &'static str> {
     let Some(peer_key) = peer.public_key() else {
         return Err("invalid_proof");
     };
@@ -1416,9 +1429,9 @@ fn validate_commit_proof_fields(
     cert_not_after: UnixMillis,
     target: &ResourceUri,
     body: &[u8],
-    expected_token_hash: &Sha256Digest,
+    expected_token_hash: Option<&Sha256Digest>,
     now: UnixMillis,
-) -> Result<(), &'static str> {
+) -> Result<Sha256Digest, &'static str> {
     if peer_key.algorithm() != SignatureAlgorithm::Es256 {
         return Err("invalid_proof");
     }
@@ -1439,14 +1452,21 @@ fn validate_commit_proof_fields(
 
     let claims: ProofClaims =
         parse_json_object(verified.payload()).map_err(|()| "invalid_proof")?;
+    let ath_bytes = b64url_decode_strict(&claims.ath).map_err(|_| "invalid_proof")?;
+    let ath_array: [u8; 32] = ath_bytes.try_into().map_err(|_| "invalid_proof")?;
+    let parsed_ath = Sha256Digest::from_bytes(ath_array);
     let expected_body_hash = b64url_encode(sha256(body).as_bytes());
-    let expected_ath = b64url_encode(expected_token_hash.as_bytes());
     if claims.htu != target.as_str()
         || claims.htm != "POST"
-        || !constant_time_eq(claims.ath.as_bytes(), expected_ath.as_bytes())
         || !constant_time_eq(claims.body_hash.as_bytes(), expected_body_hash.as_bytes())
     {
         return Err("invalid_proof");
+    }
+    if let Some(expected_token_hash) = expected_token_hash {
+        let expected_ath = b64url_encode(expected_token_hash.as_bytes());
+        if !constant_time_eq(claims.ath.as_bytes(), expected_ath.as_bytes()) {
+            return Err("invalid_proof");
+        }
     }
 
     if claims.iat < 0 || claims.iat.checked_mul(1000).is_none() {
@@ -1460,7 +1480,7 @@ fn validate_commit_proof_fields(
     if issued < cert_not_before || now >= expires_at {
         return Err("expired_proof");
     }
-    Ok(())
+    Ok(parsed_ath)
 }
 
 fn parse_prefixed_sha256(text: &str) -> Result<Sha256Digest, ()> {
@@ -1480,8 +1500,14 @@ fn approvals_satisfy_rules(
     let mut group_rules_by_person: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
     let mut any_rule_by_person: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
     for approval in recorded {
+        if PersonId::parse(&approval.person).is_err() {
+            return false;
+        }
         let person = approval.person.to_ascii_lowercase();
         let rule = approval.rule.as_str();
+        if !required.iter().any(|(r, _)| r.as_str() == rule) {
+            return false;
+        }
         let is_self = self_user_rules.iter().any(|r| r.as_str() == rule);
         // Mirror Ticket::record_assertion_inner: only Group holds compete
         // across rules; a SelfUser person may satisfy multiple SelfUser holds,
@@ -1628,10 +1654,45 @@ mod tests {
                 cert_na,
                 &target,
                 body,
-                &token_hash,
+                Some(&token_hash),
                 now,
             ),
-            Ok(())
+            Ok(token_hash)
+        );
+
+        // A renewed commit-time proof (expected_token_hash = None) accepts any
+        // well-formed 32-byte base64url `ath` so >60s ceremonies can refresh
+        // their 60s delegation token before Gate 7 checks live `ath` equality.
+        assert_eq!(
+            validate_commit_proof_fields(
+                &valid, &peer_pub, &leaf, cert_nb, cert_na, &target, body, None, now,
+            ),
+            Ok(token_hash)
+        );
+
+        // Even with expected_token_hash = None, a malformed or short `ath` is rejected.
+        let bad_ath_header = serde_json::to_vec(&serde_json::json!({
+            "typ": "dpop+jwt",
+            "alg": "ES256",
+            "jwk": serde_json::from_str::<serde_json::Value>(&peer_pub.to_jwk()).unwrap(),
+            "x5t#S256": b64url_encode(leaf.as_bytes()),
+        }))
+        .unwrap();
+        let bad_ath_payload = serde_json::to_vec(&serde_json::json!({
+            "htu": target.as_str(),
+            "htm": "POST",
+            "ath": b64url_encode(b"too-short"),
+            "body_hash": b64url_encode(sha256(body).as_bytes()),
+            "iat": iat_secs,
+            "jti": Jti::from_random([0x22; 16]),
+        }))
+        .unwrap();
+        let bad_ath = sign_compact(&bad_ath_header, &bad_ath_payload, &key).unwrap();
+        assert_eq!(
+            validate_commit_proof_fields(
+                &bad_ath, &peer_pub, &leaf, cert_nb, cert_na, &target, body, None, now,
+            ),
+            Err("invalid_proof")
         );
 
         // Forged JWK signed by a different key is rejected even with matching leaf thumbprint.
@@ -1645,13 +1706,13 @@ mod tests {
                 cert_na,
                 &target,
                 body,
-                &token_hash,
+                Some(&token_hash),
                 now,
             ),
             Err("invalid_proof")
         );
 
-        // Mismatched delegation token hash (`ath`) is rejected.
+        // Mismatched delegation token hash (`ath`) is rejected when pinned.
         let wrong_token_hash = sha256(b"other-delegation-token");
         assert_eq!(
             validate_commit_proof_fields(
@@ -1662,7 +1723,7 @@ mod tests {
                 cert_na,
                 &target,
                 body,
-                &wrong_token_hash,
+                Some(&wrong_token_hash),
                 now,
             ),
             Err("invalid_proof")
@@ -1678,7 +1739,7 @@ mod tests {
                 cert_na,
                 &target,
                 body,
-                &token_hash,
+                Some(&token_hash),
                 now.plus(Duration::from_secs(61)),
             ),
             Err("expired_proof")
@@ -1695,7 +1756,7 @@ mod tests {
                 cert_na,
                 &target,
                 body,
-                &token_hash,
+                Some(&token_hash),
                 now,
             ),
             Err("expired_proof")
@@ -1711,7 +1772,7 @@ mod tests {
                 cert_na,
                 &target,
                 b"tampered",
-                &token_hash,
+                Some(&token_hash),
                 now,
             ),
             Err("invalid_proof")
@@ -1726,7 +1787,7 @@ mod tests {
                 cert_na,
                 &other_target,
                 body,
-                &token_hash,
+                Some(&token_hash),
                 now,
             ),
             Err("invalid_proof")
@@ -1741,7 +1802,7 @@ mod tests {
                 cert_na,
                 &target,
                 body,
-                &token_hash,
+                Some(&token_hash),
                 now,
             ),
             Err("invalid_proof")
@@ -1755,7 +1816,7 @@ mod tests {
                 cert_na,
                 &target,
                 body,
-                &token_hash,
+                Some(&token_hash),
                 now,
             ),
             Err("invalid_proof")
@@ -1819,6 +1880,29 @@ mod tests {
             &required,
             &empty_self,
             &missing_rule
+        ));
+
+        // Malformed person IDs and unexpected rules are rejected fail-closed.
+        let invalid_person = vec![
+            entry(r1.as_str(), "person:a"),
+            entry(r2.as_str(), "person:b"),
+            entry(r2.as_str(), "bad person"),
+        ];
+        assert!(!approvals_satisfy_rules(
+            &required,
+            &empty_self,
+            &invalid_person
+        ));
+        let unknown_rule = vec![
+            entry(r1.as_str(), "person:a"),
+            entry(r2.as_str(), "person:b"),
+            entry(r2.as_str(), "person:c"),
+            entry("finance::unrequested-rule", "person:d"),
+        ];
+        assert!(!approvals_satisfy_rules(
+            &required,
+            &empty_self,
+            &unknown_rule
         ));
 
         let satisfied = vec![

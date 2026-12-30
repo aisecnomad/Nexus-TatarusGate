@@ -44,6 +44,20 @@ const MAX_CEREMONY_BYTES: usize = 32 * 1024;
 #[error("approved ticket handoff refused")]
 pub struct HandoffRefused;
 
+/// Post-handoff lifecycle state reported by an [`ApprovalHandoff`] recipient.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffTicketState {
+    /// The recipient does not track post-handoff lifecycle transitions; the
+    /// desk may return its cached post-handoff status until ticket expiry.
+    Unsupported,
+    /// The recipient still holds the ticket in this exact lifecycle state.
+    Known(StateWire),
+    /// The recipient tracks post-handoff tickets, but this ticket was evicted
+    /// (for example after terminal redemption/voiding under capacity pressure)
+    /// or the recipient state lock is unavailable. Callers must fail closed.
+    EvictedOrUnavailable,
+}
+
 /// In-process recipient for a fully approved [`Ticket`] hosted inside the
 /// Token Service (`APR-007`, `APR-009`). Approved tickets never cross a network
 /// serialization boundary.
@@ -58,8 +72,8 @@ pub trait ApprovalHandoff: Send + Sync {
     /// Reports the current lifecycle state of a previously handed-off ticket
     /// when the recipient tracks post-handoff transitions such as redemption or
     /// voiding.
-    fn handed_off_state(&self, _ticket: &TicketId, _now: UnixMillis) -> Option<StateWire> {
-        None
+    fn handed_off_state(&self, _ticket: &TicketId, _now: UnixMillis) -> HandoffTicketState {
+        HandoffTicketState::Unsupported
     }
 }
 

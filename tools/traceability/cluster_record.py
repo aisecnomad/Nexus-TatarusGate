@@ -266,11 +266,24 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
     if container == "receipt-ledger" and args[:2] != ["receipt-ledger", "serve"]:
         refusals.append(f"{name}/{container} is not started with the chart's subcommand")
     flags = {arg.partition("=")[0] for arg in args}
-    if container == "opa" and (flags & {
-        "--config-file", "-c", "--set", "--set-file", "--bundle", "-b",
-        "--diagnostic-addr", "--authentication", "--authorization",
-    }):
-        refusals.append(f"{name}/opa passes unexpected override flags")
+    if container == "opa":
+        allowed_opa_args = {
+            "run",
+            "--server",
+            "--addr=unix:///run/opa/private/opa.sock",
+            "--unix-socket-perm=660",
+            "--skip-version-check",
+            "/run/opa/policy",
+        }
+        # Allow manifest option verification below to emit the exact `--addr=`
+        # mismatch error, while rejecting any extra/duplicate/override flags
+        # (including short aliases like `-a :8181` or extra positional files).
+        unexpected_opa = [
+            arg for arg in args
+            if arg not in allowed_opa_args and not arg.startswith("--addr=")
+        ]
+        if unexpected_opa or len(args) != len(set(args)) or len(args) > len(allowed_opa_args):
+            refusals.append(f"{name}/opa passes unexpected override flags")
     if flags & TEST_OPTIONS and not (qualification == profile.TEST_ENVIRONMENT
                                      and container == "processor" and deployment.adapters and PILOT in flags):
         refusals.append(f"{name}/{container} uses approval pilot options outside an armed test environment")

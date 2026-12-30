@@ -375,10 +375,16 @@ impl LocalDesk {
             }
         };
         let mut status = cached??;
-        if let Some(handoff) = self.handoff.get()
-            && let Some(live_state) = handoff.handed_off_state(ticket, now)
-        {
-            status.state = live_state;
+        if let Some(handoff) = self.handoff.get() {
+            match handoff.handed_off_state(ticket, now) {
+                crate::desk_api::HandoffTicketState::Unsupported => {}
+                crate::desk_api::HandoffTicketState::Known(live_state) => {
+                    status.state = live_state;
+                }
+                crate::desk_api::HandoffTicketState::EvictedOrUnavailable => {
+                    return None;
+                }
+            }
         }
         Some(status)
     }

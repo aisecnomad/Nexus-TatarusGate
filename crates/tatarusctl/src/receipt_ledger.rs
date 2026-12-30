@@ -499,10 +499,13 @@ fn open_verified_journal_records(
     let mut expected_prev = Sha256Digest::from_bytes([0u8; 32]);
     let mut total_bytes: u64 = 0;
     let mut line_buf = Vec::new();
+    let max_line_read = u64::try_from(MAX_JOURNAL_LINE_BYTES.saturating_add(2)).unwrap_or(u64::MAX);
 
     loop {
         line_buf.clear();
-        let read = reader.read_until(b'\n', &mut line_buf)?;
+        let read = (&mut reader)
+            .take(max_line_read)
+            .read_until(b'\n', &mut line_buf)?;
         if read == 0 {
             break;
         }
@@ -511,7 +514,7 @@ fn open_verified_journal_records(
             .context("ledger byte count overflow")?;
         ensure!(total_bytes <= max_bytes, "ledger exceeds --max-bytes");
         let Some(raw) = line_buf.strip_suffix(b"\n") else {
-            bail!("truncated final line in ledger journal");
+            bail!("truncated or oversized line in ledger journal");
         };
         ensure!(
             !raw.is_empty() && raw.len() <= MAX_JOURNAL_LINE_BYTES,

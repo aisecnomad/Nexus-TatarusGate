@@ -1,7 +1,6 @@
 """Distribution boundary, deterministic archive and OCI subject regression tests."""
 import argparse
 import gzip
-import hashlib
 import io
 import json
 import os

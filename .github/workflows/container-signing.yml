@@ -36,6 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF_NAME" == "$APPROVED_TAG" ]]
+          git fetch --no-tags --quiet origin main
           tools/ci/release_on_main.sh "$GITHUB_SHA" true
           rustup_home="$RUNNER_TEMP/container-rustup"
           mkdir -m 0700 "$rustup_home"
@@ -89,6 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          git fetch --no-tags --quiet origin main
           mkdir "$RUNNER_TEMP/trust"
           printf '%s' "$BUILDER" > "$RUNNER_TEMP/trust/builder.pub"
           printf '%s' "$FIRST" > "$RUNNER_TEMP/trust/maintainer-1.pub"
@@ -171,6 +173,7 @@ jobs:
           set -euo pipefail
           umask 077
           [[ "$REQUEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          git fetch --no-tags --quiet origin main
           mkdir "$RUNNER_TEMP/trust"
           printf '%s' "$BUILDER" > "$RUNNER_TEMP/trust/builder.pub"
           printf '%s' "$FIRST" > "$RUNNER_TEMP/trust/maintainer-1.pub"

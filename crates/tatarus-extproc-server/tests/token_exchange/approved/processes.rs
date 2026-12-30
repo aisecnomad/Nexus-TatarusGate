@@ -241,13 +241,15 @@ async fn approved_write_survives_a_backend_process_restart() {
     )
     .await;
     let client = tatarus_net::Client::new(pilot.workload);
+    world.renew_heartbeat();
     let session = gateway_session(&client, &destination, &pilot.root.compact_jws).await;
     let call = || request_in(&session, &pilot.body, &pilot.root.compact_jws);
-    // The signing fixture advances its own minimum reading interval. Wait
-    // for that instant before presenting the token to a wall-clock peer.
+    // The signing fixture advances its own minimum reading interval. Renew the
+    // heartbeat before computing `ready` so `world.clock` does not lead wall time
+    // and the monotonic freshness window stays well below 5 seconds.
+    world.renew_heartbeat();
     let ready = world.clock.now();
     tokio::time::sleep(ready.since(SystemClock.now())).await;
-    world.renew_heartbeat();
     let result = client.send(&destination, call(), GENEROUS).await.unwrap();
     assert_eq!(result.status(), http::StatusCode::OK);
     let payload = result.into_body().collect().await.unwrap().to_bytes();

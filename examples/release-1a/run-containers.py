@@ -411,9 +411,9 @@ done
                         with socket.create_connection(("127.0.0.1", port), timeout=1):
                             pass
                     return
-                except OSError:
+                except OSError as error:
                     if time.monotonic() >= deadline:
-                        raise ValueError("listeners did not become available")
+                        raise ValueError("listeners did not become available") from error
                     time.sleep(0.2)
 
         def observe_outcome_journal(label):
