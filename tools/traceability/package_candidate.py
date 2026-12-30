@@ -604,7 +604,7 @@ def _validate_oci_runtime_config(cfg: dict, service: str, commit: str) -> None:
         raise ValueError("unexpected OCI runtime configuration")
     if not set(cfg) <= ALLOWED_OCI_CONFIG_KEYS:
         raise ValueError("unexpected OCI runtime configuration")
-    if cfg.get("ArgsEscaped") not in (None, False):
+    if cfg.get("ArgsEscaped") is not None and type(cfg.get("ArgsEscaped")) is not bool:
         raise ValueError("unexpected OCI runtime configuration")
     if (cfg.get("User") != "65532:65532"
             or cfg.get("Entrypoint") != ["/usr/local/bin/" + service]
