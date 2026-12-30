@@ -16,10 +16,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{Harness, T0, World, catalog_doc, root_body};
+use common::{Harness, T0, World, catalog_doc, exchange_body, name, refusal, root_body, spiffe};
 use http::{Method, StatusCode};
-use tatarus_crypto::sha256;
-use tatarus_tokend::wire::{HEALTH_PATH, ROOT_PATH};
+use tatarus_core::{Reason, ResourceUri, Subject};
+use tatarus_crypto::{SignatureAlgorithm, sha256};
+use tatarus_registry::StateIsolation;
+use tatarus_token_service::{MinimalEntryCatalogDoc, TokenService};
+use tatarus_tokend::wire::{EXCHANGE_PATH, HEALTH_PATH, ROOT_PATH, TokenResponse};
 use tatarus_tokend::{
     AdmissionLimits, EndpointParts, POD_BINDINGS_DIR, PodBindingJournal, PodBindingJournalError,
     TokenEndpoint,
@@ -61,11 +64,18 @@ async fn restarted_over(journal: PathBuf) -> (World, u64) {
 }
 
 async fn start_with(make: impl FnOnce(EndpointParts) -> TokenEndpoint) -> World {
+    start_catalog(catalog_doc(), make).await
+}
+
+async fn start_catalog(
+    catalog: MinimalEntryCatalogDoc,
+    make: impl FnOnce(EndpointParts) -> TokenEndpoint,
+) -> World {
     World::over(
         Harness::start_with_parts(
             Duration::from_secs(5),
             AdmissionLimits::default(),
-            catalog_doc(),
+            catalog,
             false,
             None,
             T0,
@@ -73,6 +83,127 @@ async fn start_with(make: impl FnOnce(EndpointParts) -> TokenEndpoint) -> World 
         )
         .await,
     )
+}
+
+#[tokio::test]
+async fn fresh_authorization_restores_exchange_on_a_replacement_pod() {
+    // Keep the issuer roots, issuer key manager, and signed catalog across restart.
+    // Only the service's working key and volatile authorization state are new.
+    let mut catalog = None;
+    let first = start_with(|parts| {
+        catalog = Some(parts.service.catalog().clone());
+        TokenEndpoint::new(parts)
+    })
+    .await;
+    let old = first.root().await;
+    let disk = journal_as_on_disk(&first.harness);
+    let journal = disk.path().join(POD_BINDINGS_DIR);
+    let issuer = first.harness.server_id.clone();
+    let keys = first.harness.keys.clone();
+    let roots = first.harness.roots.clone();
+    drop(first);
+    let restarted = start_with(|mut parts| {
+        parts.service = TokenService::new(
+            issuer,
+            ResourceUri::parse("https://tokens.tatarus.internal").unwrap(),
+            SignatureAlgorithm::Es256,
+            keys.as_ref(),
+            catalog.unwrap(),
+            T0,
+        )
+        .unwrap();
+        parts.roots = roots;
+        parts.key_manager = keys;
+        (parts.bindings, _) = PodBindingJournal::open(&journal, &mut parts.service).unwrap();
+        TokenEndpoint::new(parts)
+    })
+    .await;
+    let (status, response) = restarted
+        .harness
+        .post(
+            &restarted.specialist,
+            EXCHANGE_PATH,
+            &exchange_body(old.access_token, None),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refusal(&response).reason, Reason::InvalidToken);
+    assert!(restarted.harness.records().is_empty());
+
+    let replacement_pod = restarted
+        .harness
+        .workload(&spiffe("finance", "planner-agent"), common::pod(4));
+    let replacement = root_body(replacement_pod.thumbprint, 4);
+    let audience = ResourceUri::parse("https://specialist.internal/a2a").unwrap();
+    let fresh = restarted
+        .harness
+        .token_client(&restarted.edge)
+        .mint_root(
+            &replacement,
+            &audience,
+            tokio::time::Instant::now()
+                .checked_add(common::PATIENCE)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(fresh.txn, old.txn);
+    let (status, response) = restarted
+        .harness
+        .post(
+            &restarted.specialist,
+            EXCHANGE_PATH,
+            &exchange_body(fresh.token().to_owned(), None),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    let child: TokenResponse = serde_json::from_slice(&response).unwrap();
+    assert_eq!(child.txn, fresh.txn);
+    assert_eq!(child.scope, "payments:refund");
+    assert_eq!(restarted.harness.records().len(), 2);
+}
+
+#[tokio::test]
+async fn journalled_pods_keep_their_original_isolation_under_a_new_catalog() {
+    let first = World::start().await;
+    first.root().await; // Bind planner pod 1 to its tree.
+    first.self_root().await; // Bind specialist pod 2 to its originating subject.
+    let disk = journal_as_on_disk(&first.harness);
+    let mut catalog = catalog_doc();
+    catalog.version = 2;
+    for agent in &mut catalog.agents {
+        agent.state_isolation = Some(if agent.name == name("planner-agent") {
+            StateIsolation::PerRequest
+        } else {
+            StateIsolation::SharedMutable
+        });
+    }
+    let restarted = start_catalog(catalog, |mut parts| {
+        (parts.bindings, _) =
+            PodBindingJournal::open(&disk.path().join(POD_BINDINGS_DIR), &mut parts.service)
+                .unwrap();
+        TokenEndpoint::new(parts)
+    })
+    .await;
+    assert_eq!(root_status(&restarted, 1).await, StatusCode::FORBIDDEN);
+    restarted.root_on(4).await;
+
+    restarted.self_root().await; // The same subject can open a fresh tree on its pod.
+    let mut other = root_body(restarted.specialist.thumbprint, 2);
+    other.entry_agent = name("specialist-agent");
+    other.sub = Subject::Service(spiffe("finance", "other-scheduler"));
+    let (status, response) = restarted
+        .harness
+        .post(&restarted.edge, ROOT_PATH, &other)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(refusal(&response).reason, Reason::RouteForbidden);
+    assert_eq!(restarted.harness.records().len(), 2);
 }
 
 async fn root_status(world: &World, planner_pod: u32) -> StatusCode {

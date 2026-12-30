@@ -53,6 +53,44 @@ async fn real_answer(world: &World) -> Value {
 }
 
 #[tokio::test]
+async fn root_client_checks_the_requested_destination_key_and_limits() {
+    let world = World::start().await;
+    let reply = world.root().await;
+    let scripted = world
+        .harness
+        .scripted(Canned::json(
+            StatusCode::OK,
+            serde_json::to_vec(&reply).unwrap(),
+        ))
+        .await;
+    let client = TokenServiceClient::new(
+        world.edge.client.clone(),
+        scripted.address.clone(),
+        world.harness.server_id.clone(),
+    );
+    let request = root_body(tatarus_crypto::sha256(b"planner"), 1);
+    let mut other_key = request.clone();
+    other_key.agent_cnf = ConfirmationBody::X5tS256(world.edge.thumbprint);
+    let mut fewer_hops = request.clone();
+    fewer_hops.requested_hops = Some(0);
+    let mut shorter_tree = request.clone();
+    shorter_tree.requested_tree_ttl_secs = Some(1);
+    let other_audience = tatarus_core::ResourceUri::parse("https://other.internal/tool").unwrap();
+    for (body, audience) in [
+        (&request, &other_audience),
+        (&other_key, &reply.audience),
+        (&fewer_hops, &reply.audience),
+        (&shorter_tree, &reply.audience),
+    ] {
+        assert!(matches!(
+            client.mint_root(body, audience, soon()).await,
+            Err(CallError::Protocol(AnswerFault::Body))
+        ));
+    }
+    assert_eq!(scripted.requests(), 4);
+}
+
+#[tokio::test]
 async fn a_token_comes_back_with_its_audience_its_key_and_its_scope_checked() {
     let world = World::start().await;
     let request = exchange_request(&world).await;
