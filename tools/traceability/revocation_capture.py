@@ -281,7 +281,7 @@ def stage(path, data):
 def export(db, plan, window, boundary, output):
     require(window["complete_population"], "missing or failed minutes, check status")
     source, boundary_pin = review.document(boundary)
-    measured(source, plan, "tatarus.drill-boundary.v1", {"observed_ms", "boundary"})
+    measured(source, plan, "tatarus.drill-boundary.v2", {"observed_ms", "boundary"})
     start = window["start_ms"]
     require(count(source["observed_ms"]) and start <= source["observed_ms"] < window["end_exclusive_ms"],
             "boundary observations outside selected window")

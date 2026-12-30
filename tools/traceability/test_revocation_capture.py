@@ -37,7 +37,7 @@ class RevocationCapture(unittest.TestCase):
         self.row = day(self.candidate, self.start, 1)["drills"][0]
         self.receipt = {"profile": profile, "schema": "tatarus.drill-minute.v1", "scope": "measured",
                         "candidate": self.candidate, "deadline_ns": 200, "drill": self.row}
-        self.boundaries = {"profile": profile, "schema": "tatarus.drill-boundary.v1", "scope": "measured",
+        self.boundaries = {"profile": profile, "schema": "tatarus.drill-boundary.v2", "scope": "measured",
                            "candidate": self.candidate, "observed_ms": self.start, "boundary": boundary()}
         self.submit("roster", self.roster)
 
@@ -402,6 +402,13 @@ class RevocationCapture(unittest.TestCase):
         self.boundaries["profile"] = "production"
         self.export("profile differs")
         self.boundaries["profile"] = "test-environment"
+        self.boundaries["schema"] = "tatarus.drill-boundary.v1"
+        self.export("expected measurements")
+        self.boundaries["schema"] = "tatarus.drill-boundary.v2"
+        self.boundaries["boundary"]["read_probes"]["west"]["stale"]["new"]["stale_freshness"] = 0
+        self.export("fail closed on freshness")
+        self.assertFalse(self.output.exists())
+        self.boundaries["boundary"] = boundary()
         self.boundaries["boundary"]["stale"]["age_ms"] = 5001
         self.export("five-second boundary")
         self.assertFalse(self.output.exists())

@@ -45,8 +45,15 @@ def day(candidate, start, minutes):
 
 def boundary():
     values = {"writes": 0, "high_impact": 0, "delegations": 0, "new_trees": 0}
-    return {"stale": dict(values, state="stale", age_ms=5000, existing_reads=1),
-            "unverified": dict(values, state="unverified", age_ms=None, existing_reads=0)}
+    def probe(age, allowed):
+        result = dict(attempts=1, accepted=int(allowed), stale_freshness=int(not allowed))
+        return {"age_ms": age, "existing": result, "new": result.copy()}
+
+    probes = {name: {"control": probe(4999, True), "stale": probe(5000, False),
+                     "unverified": probe(None, False)} for name in ("east", "west")}
+    return {"stale": dict(values, state="stale", age_ms=5000, existing_reads=0),
+            "unverified": dict(values, state="unverified", age_ms=None, existing_reads=0),
+            "read_probes": probes}
 
 
 def route(root, candidate, qualification="production", *, armed=False):
@@ -638,7 +645,7 @@ class Review(unittest.TestCase):
         report = self.check()["measurements"]["RC-6"]
         self.assertEqual(report["connected_pairs"], 2)
         self.assertEqual(report["other_pairs"], {"stale": 1, "unverified": 1})
-        self.change("RC-6", lambda entry: entry["boundary"]["stale"].update(existing_reads=0))
+        self.change("RC-6", lambda entry: entry["boundary"]["stale"].update(existing_reads=1))
         with self.assertRaisesRegex(ValueError, "RC-6"):
             self.check()
 
@@ -742,6 +749,38 @@ class TestEnvironmentSeries(unittest.TestCase):
         row["roster"] = "partial"
         row["gateways"] = {"west": row["gateways"]["east"]}
         with self.assertRaisesRegex(ValueError, "connected sample per gateway"):
+            self.evaluate()
+
+    def test_each_read_probe_needs_a_real_outcome_for_each_observed_gateway(self):
+        self.assertEqual(self.evaluate()["read_boundary_gateways"], 2)
+        for change in (
+            lambda b: b.pop("read_probes"),
+            lambda b: b["read_probes"].pop("west"),
+            lambda b: b["read_probes"].update(other=b["read_probes"]["west"]),
+            lambda b: b["read_probes"]["east"]["stale"].update(age_ms=5000.0),
+            lambda b: b["read_probes"]["west"]["control"].update(age_ms=4998),
+            lambda b: b["read_probes"]["west"]["unverified"].update(age_ms=0),
+            lambda b: b["stale"].update(existing_reads=1),
+        ):
+            self.manifest["boundary"] = boundary()
+            change(self.manifest["boundary"])
+            with self.assertRaises(ValueError):
+                self.evaluate()
+        for state in ("stale", "unverified", "control"):
+            for tree in ("existing", "new"):
+                for values in (dict(attempts=0, accepted=0, stale_freshness=0),
+                               dict(attempts=True), dict(attempts=2),
+                               dict(accepted=0, stale_freshness=0),
+                               dict(accepted=1, stale_freshness=1),
+                               dict(accepted=int(state != "control"), stale_freshness=int(state == "control"))):
+                    self.manifest["boundary"] = boundary()
+                    self.manifest["boundary"]["read_probes"]["west"][state][tree].update(values)
+                    with self.subTest(state=state, tree=tree, values=values), self.assertRaises(ValueError):
+                        self.evaluate()
+
+    def test_stale_reads_anywhere_in_the_fleet_invalidate_the_window(self):
+        self.data["drills"][9]["gateways"]["west"] = boundary()["stale"] | {"existing_reads": 1}
+        with self.assertRaisesRegex(ValueError, "admitted new work"):
             self.evaluate()
 
     def test_requires_consecutive_utc_minutes_and_both_boundary_checks(self):

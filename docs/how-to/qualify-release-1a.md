@@ -354,9 +354,31 @@ series incomplete.
 
 For `stale` and `unverified`, include `state`, `age_ms`, and the admitted
 counts `writes`, `high_impact`, `delegations`, `new_trees` and `existing_reads`.
-A stale node has an age of at least 5,000 ms and admits only eligible
-existing reads. An unverified node has null age and admits nothing.
-Under `boundary` supply a separate observation for each of `stale` at
-exactly 5,000 ms with a successful existing read and `unverified`. Idle
-stale fleet samples may have zero reads. Retain the corresponding workload
-receipts for review, even in a fully connected fleet.
+All five counts must be zero. A stale node has an age of at least 5,000 ms.
+An unverified node has null age. Ordinary fleet samples may be idle.
+
+### Read probes for the five-second boundary
+
+Collect a new `tatarus.drill-boundary.v2` file for either profile. A v1 file
+cannot prove the revised rule. The `boundary` object contains these three keys.
+
+- `stale` records the five zero counts above with state `stale` and age 5,000 ms.
+- `unverified` records the same counts with state `unverified` and null age.
+- `read_probes` maps every gateway label observed in the window to all three
+  cases below. For each case record `age_ms` and separate `existing` and `new`
+  results for a read on an existing tree and a read starting a new tree.
+
+| Case | age_ms | Required outcome for each tree |
+| --- | ---: | --- |
+| `control` | 4999 | Every otherwise permitted read succeeded |
+| `stale` | 5000 | Every read was refused for `stale_freshness` |
+| `unverified` | null | Every read was refused for `stale_freshness` |
+
+Each result contains three integer counts. `attempts` must be positive.
+`accepted` and `stale_freshness` account for every attempt in the required
+category. Timeouts, generic 503s and unrelated denials do not count. Observe
+the decision reason and age at the gateway. Use separate controlled sessions
+with valid credentials and the same permitted tool and arguments. Keep
+the workload receipts and clock observations for independent review. The
+checker verifies the counts and roster, while the reviewer authenticates
+the original observations and confirms that the controls were comparable.
