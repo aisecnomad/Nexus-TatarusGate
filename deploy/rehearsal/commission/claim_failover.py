@@ -189,9 +189,16 @@ def run(kube, fixture, uids, *, measure_latency=False):
             node, task = target
             stage = "task identity before pause"
             _require(target == _target(ns, nodes, uids, role) and _state(target) == "RUNNING")
+            paused_or_ambiguous = True
             try:
                 stage = "pause"
-                _tasks(node, "pause", task)
+                try:
+                    _tasks(node, "pause", task)
+                except subprocess.TimeoutExpired:
+                    raise
+                except Exception:
+                    paused_or_ambiguous = _state(target) != "RUNNING"
+                    raise
                 stage = "paused service"
                 _check(ns, role, target, True)
                 _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
@@ -203,11 +210,13 @@ def run(kube, fixture, uids, *, measure_latency=False):
                 _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
                 _check(ns, role, target, True)
             finally:
-                # A timed-out pause can have taken effect. Always attempt to resume
-                # the same task, even when there was no acknowledgement.
-                previous, stage = stage, "resume"
-                _tasks(node, "resume", task)
-                stage = previous
+                # A timed-out or ambiguous pause can have taken effect. Always
+                # attempt to resume unless pause failed synchronously and CRI
+                # confirms the task is still RUNNING.
+                if paused_or_ambiguous:
+                    previous, stage = stage, "resume"
+                    _tasks(node, "resume", task)
+                    stage = previous
             stage = "restored service"
             _check(ns, role, target, False)
             _require(target == _target(ns, nodes, uids, role))

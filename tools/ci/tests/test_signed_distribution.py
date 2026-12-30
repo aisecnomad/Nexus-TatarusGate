@@ -361,6 +361,24 @@ class SignedDistributionTests(unittest.TestCase):
                     "--certificate-github-workflow-ref", "refs/heads/main",
                     "--certificate-github-workflow-sha", COMMIT, *rest])
 
+        # Post-init TOCTOU defense: mutating the binary after Cosign() construction
+        # must be caught before exec when snapshotting into the private home.
+        cosign_live = signed.Cosign(program)
+        program.write_text("#!/bin/sh\nexit 0\n")
+        self.refused("unrecognised cosign executable",
+                     cosign_live.signature, self.expected, self.root / "sums", bundle)
+
+        # Duplicate JSON keys or non-standard constants in build records are refused.
+        record_path = self.downloads / BUILD / signed.RECORD
+        valid_record = record_path.read_text()
+        for malformed in (
+            '{"source":{"repository":"other/repo","commit":"' + "0" * 40 + '"},' + valid_record[1:],
+            valid_record[:-1] + ',"extra":NaN}',
+        ):
+            record_path.write_text(malformed)
+            self.refused("not a build record", self.stage)
+        record_path.write_text(valid_record)
+
 
 class SigningWorkflowTests(unittest.TestCase):
     def setUp(self):

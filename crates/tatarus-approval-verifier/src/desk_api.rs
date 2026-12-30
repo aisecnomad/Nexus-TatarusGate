@@ -23,7 +23,7 @@ use http_body_util::Full;
 use hyper::body::Body;
 use serde::de::DeserializeOwned;
 use tatarus_approval::Ticket;
-use tatarus_core::{RuleId, SpiffeId, TicketId};
+use tatarus_core::{RuleId, SpiffeId, TicketId, UnixMillis};
 use tatarus_net::{PeerIdentity, json_response, read_limited, strip_untrusted_headers};
 
 use crate::desk::{DeskError, TicketDesk};
@@ -31,7 +31,7 @@ use crate::enrol_api::EnrolmentApi;
 use crate::local::{IntakeError, LocalDesk, PendingIntake};
 use crate::notify::Notifier;
 use crate::wire::{
-    AssertionSubmission, ChallengeRequest, ErrorWire, PaymentTicketIntake, TicketIntake,
+    AssertionSubmission, ChallengeRequest, ErrorWire, PaymentTicketIntake, StateWire, TicketIntake,
 };
 
 /// The largest intake document: 64 arguments of a few kilobytes each.
@@ -54,6 +54,13 @@ pub trait ApprovalHandoff: Send + Sync {
     /// # Errors
     /// Returns [`HandoffRefused`] when the Token Service cannot hold the ticket.
     fn accept(&self, ticket: Ticket) -> Result<(), HandoffRefused>;
+
+    /// Reports the current lifecycle state of a previously handed-off ticket
+    /// when the recipient tracks post-handoff transitions such as redemption or
+    /// voiding.
+    fn handed_off_state(&self, _ticket: &TicketId, _now: UnixMillis) -> Option<StateWire> {
+        None
+    }
 }
 
 /// The desk's API.

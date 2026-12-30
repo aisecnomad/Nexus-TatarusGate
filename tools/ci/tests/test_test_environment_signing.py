@@ -85,8 +85,10 @@ class OriginTests(unittest.TestCase):
         path.with_name(path.name + ".sigstore.json").write_text(signed.sha256(path))
 
     def cosign(self, command, **kwargs):
-        self.assertEqual(Path(command[0]).name, "cosign")
-        self.assertNotEqual(Path(command[0]), self.program.resolve())
+        copied_program = Path(command[0])
+        self.assertNotEqual(copied_program, self.program.resolve())
+        self.assertEqual(copied_program.name, "cosign")
+        self.assertEqual(copied_program.read_bytes(), b"stand-in")
         self.assertEqual(command[1], "verify-blob")
         for flag, value in (
             ("--certificate-identity", f"https://github.com/{self.pinned.repository}/{WORKFLOW}@{REF}"),
@@ -237,6 +239,8 @@ class OriginTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.call([str(alias / path.relative_to(self.root)) if arg == str(path) else arg for arg in argv],
                           "plain directory")
+        dotted = str(self.downloads / ".." / self.downloads.name)
+        self.call([dotted if arg == str(self.downloads) else arg for arg in self.verify], "plain directory")
 
     def test_unpinned_program_is_not_invoked(self):
         self.program.write_bytes(b"different")

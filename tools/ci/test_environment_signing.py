@@ -76,6 +76,8 @@ def statement(candidate: signed.Expected, run: str, sums: bytes) -> bytes:
 
 def check_directory(directory: Path) -> None:
     """O_NOFOLLOW on individual files does not protect their parent directories."""
+    if ".." in directory.parts:
+        raise signed.Refused(f"{directory} is not a plain directory")
     directory = directory.absolute()
     for part in (*reversed(directory.parents), directory):
         if not stat.S_ISDIR(part.lstat().st_mode):

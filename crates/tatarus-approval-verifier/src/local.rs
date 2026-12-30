@@ -362,11 +362,25 @@ impl LocalDesk {
     /// A ticket's state for the intake caller.
     #[must_use]
     pub fn status(&self, ticket: &TicketId) -> Option<TicketStatus> {
-        let inner = self.lock();
         let now = self.clock.now();
-        if let Some((expires, status)) = inner.handed_off.get(ticket) {
-            return status.as_ref().filter(|_| now < *expires).cloned();
+        let cached = {
+            let inner = self.lock();
+            if let Some((expires, status)) = inner.handed_off.get(ticket) {
+                Some(status.as_ref().filter(|_| now < *expires).cloned())
+            } else {
+                None
+            }
+        };
+        if let Some(cached) = cached {
+            let mut status = cached?;
+            if let Some(handoff) = self.handoff.get()
+                && let Some(live_state) = handoff.handed_off_state(ticket, now)
+            {
+                status.state = live_state;
+            }
+            return Some(status);
         }
+        let inner = self.lock();
         inner
             .tickets
             .get(ticket)
