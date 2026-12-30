@@ -10,7 +10,7 @@ python3 -I -B deploy/rehearsal/commission/kind_read.py /path/to/engineering-dist
 ```
 
 The runner creates two disposable installations in sequence, each with a control plane and two workers.
-The first uses a read-only Registry. The second gives the same pinned read the additional
+By default the first uses a read-only Registry. The second gives the same pinned read the additional
 `code_execution` classification. There is no code execution handler. Both installations
 use the same service image, chart, team policy and reviewed platform floor. Each gets
 fresh evaluation keys, Pod identities and storage. The runner verifies the processor's
@@ -202,10 +202,40 @@ The Helm rehearsal remains read-only.
   checks a separately collected measurement against its reviewed digest,
   candidate, deployment manifest and test-environment cluster. Supply the
   verified build’s `distribution.json` as the image inventory. The temporary
-  read diagnostic has an extra checker Pod and only checks topology, so its
-  inventory cannot qualify a release. Use a private directory outside
+  read diagnostic keeps both observers outside the release namespace.
+  Use a private directory outside
   the checkout with the pinned cluster files and any required day file or
   route plan. Staging creates one new capture and returns its digest. It
   never writes a pass index. The complete review still needs independent
   evidence, the cross-claim checks in `qualify_1a.py` and the
   [qualification procedure](../../../docs/how-to/qualify-test-environment-1a.md).
+
+## Review RC-2 and RC-3 on the installed candidate
+
+On a PR or push the distribution workflow also supplies
+`--qualification-report "$RUNNER_TEMP/policy-review.json"`. This mode binds
+its evidence link to the GitHub Actions run, attempt and checked-out commit.
+It first tests connector conformance from that checkout. Only the first
+installation enables `testEnvironmentDelegationCheck` and admits a classified
+annotation definition to the Registry for the denial control. The Token
+Service catalog remains read-only and no connector write task is issued.
+
+On one installation and session the gateway must deny the annotation at
+gate 5, refuse a policy evaluation error and permit the seeded read. The
+auditor must find exactly the read's four verified records across all three
+replicas. The separate classified-read installation is a regression check.
+Its results never enter either claim.
+
+The client reads the lifetime and sender of the root accepted by the
+gateway. After a real spend the connector checks the signed child with
+one verifier input changed at a time. It requires the precise error for an
+unrelated audience, extra required scope, a clock past expiry, and a
+different sender. It emits one bounded observation without bearer bytes.
+The runner checks both certificate digests against the issued leaves and
+joins the token IDs and times to the audited mints.
+
+The runner checks the full installation before and after the calls and
+runs the test-environment checker on each claim in order. Only the public
+summary and digests leave the private working directory. Recheck the
+candidate, build, installation pins and control outcomes before recording
+a result. The diagnostic workflow and the full release gate stay separate.

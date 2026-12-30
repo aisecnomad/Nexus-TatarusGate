@@ -29,7 +29,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -42,7 +42,9 @@ use tatarus_connector::uds::{BackendCredential, UdsBackend, serve_backend};
 use tatarus_connector::{
     Authorizer, Connector, DecisionVersions, MemoryBackend, Record, TokenTrust,
 };
-use tatarus_core::{Clock, ResourceUri, Sha256Digest, SpiffeId, SystemClock, TrustDomain};
+use tatarus_core::{
+    Clock, KeyCustody, ResourceUri, Sha256Digest, SpiffeId, SystemClock, TrustDomain,
+};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_net::{
     Address, Client, IdentityPaths, IdentitySource, PeerCredPolicy, ServerLimits, ServerTlsPolicy,
@@ -97,6 +99,10 @@ enum Command {
 
 #[derive(clap::Args)]
 struct ServeArgs {
+    /// Check the first verified read with a different audience, scope, time
+    /// and sender key. Emit one redacted observation under evaluation roots.
+    #[arg(long)]
+    test_environment_delegation_check: bool,
     /// Trusted directory with one independently authorized annotation and three public pins.
     /// Without it this pilot serves reads only.
     #[arg(long)]
@@ -238,6 +244,7 @@ fn init_backend(directory: &Path, seed: Option<&Path>) -> Result<()> {
 
 /// The files `serve` can reload while it runs.
 struct TrustFiles {
+    test_environment_delegation_check: bool,
     trust_roots: PathBuf,
     trust_roots_sha256: Sha256Digest,
     entry_catalog: PathBuf,
@@ -286,6 +293,10 @@ impl TrustFiles {
         let roots =
             TrustRoots::load(&roots_bytes, &self.trust_roots_sha256).context("trust roots")?;
         ensure!(
+            !self.test_environment_delegation_check || roots.custody() == KeyCustody::Evaluation,
+            "--test-environment-delegation-check requires evaluation trust roots"
+        );
+        ensure!(
             roots.trust_domain() == trust_domain,
             "the trust roots belong to {}, not --trust-domain {trust_domain}",
             roots.trust_domain()
@@ -319,6 +330,7 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
     let issuer = ResourceUri::parse(&args.issuer).context("--issuer")?;
     let token_service = SpiffeId::parse(&args.token_service).context("--token-service")?;
     let files = TrustFiles {
+        test_environment_delegation_check: args.test_environment_delegation_check,
         trust_roots: args.trust_roots,
         trust_roots_sha256: Sha256Digest::from_hex(&args.trust_roots_sha256)
             .context("--trust-roots-sha256")?,
@@ -403,6 +415,20 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
         trust,
     )
     .with_replay_capacity(args.replay_capacity);
+    let authorizer = if args.test_environment_delegation_check {
+        authorizer
+            .with_test_environment_delegation_check(token_service.clone(), |observation| {
+                // A missing observation leaves the diagnostic inconclusive.
+                // A broken log reader must never affect a request's verdict.
+                let _logged = writeln!(
+                    std::io::stderr().lock(),
+                    "TATARUS_DELEGATION_V1 {observation}"
+                );
+            })
+            .context("delegation check requires evaluation custody")?
+    } else {
+        authorizer
+    };
     let connector = Arc::new(
         Connector::new(authorizer, Arc::new(backend), clock.clone())
             .context("connector")?

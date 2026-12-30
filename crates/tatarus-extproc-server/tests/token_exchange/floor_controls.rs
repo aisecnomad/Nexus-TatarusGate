@@ -18,20 +18,32 @@ struct ReadInventory;
 impl ToolInventory for ReadInventory {
     fn list(&self, _: &BackendEntry) -> Result<Vec<Value>, InventoryUnavailable> {
         let read = tatarus_connector::tools::Tool::GetRecord.definition();
-        Ok(vec![from_serde_json(&read).unwrap()])
+        let annotation = tatarus_connector::tools::Tool::AnnotateRecord.definition();
+        Ok(vec![
+            from_serde_json(&read).unwrap(),
+            from_serde_json(&annotation).unwrap(),
+        ])
     }
 }
 
-fn signed_inputs(world: &World, working: &[Envelope], classified: bool) -> Loaded {
+fn signed_inputs(world: &World, working: &[Envelope], classified: bool, combined: bool) -> Loaded {
     let mut file = world.registry_file(Some(600));
     file.agents[0].grants[0].scopes = vec![scope("records:read")];
     let backend = &mut file.backends[0];
-    *backend = backend.clone().without_commit_authorization();
+    if !combined {
+        *backend = backend.clone().without_commit_authorization();
+    }
     backend
         .tools
         .retain(|entry| entry.name.as_str() == READ_TOOL);
     if classified {
         backend.tools = vec![floor_probe()];
+    }
+    if combined {
+        backend
+            .tools
+            .push(common::deployment::classified_annotation());
+        file.agents[0].grants[0].scopes.push(scope("records:write"));
     }
     let bundle =
         world.bundle_with_team(&world.schema_of(&file), 1, FLOOR_POLICY, &rc2_team_policy());
@@ -63,6 +75,7 @@ enum Probe {
     Permit,
     FloorDenial,
     EvaluationError,
+    ClassifiedAnnotation,
 }
 
 async fn exercise(probe: Probe) {
@@ -94,7 +107,8 @@ async fn exercise(probe: Probe) {
     let peer = gateway_peer(&ca, &world, source.clone()).await;
     let harness = gateway(&world, ca, source, &tokens.address, working.clone()).await;
     world.registry_version = world.registry_version.checked_add(1).unwrap();
-    let loaded = signed_inputs(&world, &working, classified);
+    let combined = matches!(probe, Probe::ClassifiedAnnotation);
+    let loaded = signed_inputs(&world, &working, classified, combined);
     harness.gateway.replace_trust(loaded.trust).unwrap();
     harness.gateway.replace_engine(DecisionEngine::new(
         loaded.policy,
@@ -123,18 +137,18 @@ async fn exercise(probe: Probe) {
     .unwrap();
 
     let (id, refusal) = match probe {
+        Probe::ClassifiedAnnotation => ("sample-1", Some("policy_denied")),
         Probe::Permit => ("sample-1", None),
         Probe::FloorDenial => ("sample-1", Some("policy_denied")),
         Probe::EvaluationError => ("policy-error", Some("policy_error")),
     };
     let mut envoy = harness.envoy().await;
-    let (stream, reply) = submit_body(
-        &mut envoy,
-        &world,
-        &minted.compact_jws,
-        &tools_call(READ_TOOL, id, 1),
-    )
-    .await;
+    let body = if combined {
+        br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"annotate_record","arguments":{"record_id":"sample-1","note":"qualify","idempotency_key":"qualify-1"}}}"#.to_vec()
+    } else {
+        tools_call(READ_TOOL, id, 1)
+    };
+    let (stream, reply) = submit_body(&mut envoy, &world, &minted.compact_jws, &body).await;
     if let Some(EnvoyResponse::ImmediateResponse(denied)) = &reply.response {
         assert_eq!(denied.status.as_ref().map(|s| s.code), Some(403));
         let message: serde_json::Value = serde_json::from_slice(&denied.body).unwrap();
@@ -192,4 +206,9 @@ async fn shipped_floor_overrides_team_permit_without_dispatch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn evaluation_error_overrides_team_permit_without_dispatch() {
     Box::pin(exercise(Probe::EvaluationError)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn installed_floor_refuses_classified_annotation_at_the_policy_gate() {
+    Box::pin(exercise(Probe::ClassifiedAnnotation)).await;
 }

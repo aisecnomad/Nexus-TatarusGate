@@ -104,6 +104,7 @@ fn issuer() -> ResourceUri {
 enum FixtureMode {
     Read,
     FloorDenial,
+    PolicyReview(Sha256Digest),
     OfflineWrite,
 }
 
@@ -279,6 +280,22 @@ impl Fixture {
         } else {
             tool(READ_TOOL, "records:read", Effect::ReadOnly)
         }];
+        if let FixtureMode::PolicyReview(conformance_report) = mode {
+            // Only the isolated negative control exercises the write definition.
+            // Gate 4 needs the same revision's reviewed connector checks. Neither
+            // the catalog nor the backend grants a write in this installation.
+            backend = backend.with_commit_authorization(tatarus_registry::CommitAuthorization {
+                verifies_approval: true,
+                checks_version: true,
+                records_operation_and_approval: true,
+                conformance_report,
+                image_digest,
+                review_due_at,
+            });
+            backend
+                .tools
+                .push(common::deployment::classified_annotation());
+        }
         if mode == FixtureMode::OfflineWrite {
             let mut annotation = tool("annotate_record", "records:write", Effect::Additive);
             annotation.definition = tatarus_canon::from_serde_json(
@@ -302,7 +319,10 @@ impl Fixture {
         .with_state_isolation(StateIsolation::SingleUser);
         agent_entry.grants = vec![Grant {
             backend: BackendName::parse(CONNECTOR_NAME).unwrap(),
-            scopes: if mode == FixtureMode::OfflineWrite {
+            scopes: if matches!(
+                mode,
+                FixtureMode::OfflineWrite | FixtureMode::PolicyReview(_)
+            ) {
                 vec![scope("records:read"), scope("records:write")]
             } else {
                 vec![scope("records:read")]
@@ -921,12 +941,19 @@ fn issue_workload_identities() -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let mode = args
-        .next()
-        .context("use generate, generate-floor-denial, generate-test-write or issue")?;
+    let mode = args.next().context(
+        "use generate, generate-floor-denial, generate-policy-review, generate-test-write or issue",
+    )?;
     ensure!(args.next().is_none(), "expected exactly one mode");
     if mode == "generate" {
         generate_read_fixture(FixtureMode::Read)
+    } else if mode == "generate-policy-review" {
+        let pin = Sha256Digest::from_hex(&std::env::var("FIXTURE_CONFORMANCE_SHA256")?)?;
+        ensure!(
+            pin != Sha256Digest::from_bytes([0; 32]),
+            "missing conformance pin"
+        );
+        generate_read_fixture(FixtureMode::PolicyReview(pin))
     } else if mode == "generate-floor-denial" {
         generate_read_fixture(FixtureMode::FloorDenial)
     } else if mode == "generate-test-write" {

@@ -35,6 +35,16 @@ are fixed before measurement.
 kind or loopback runs are rehearsals unless the checker is invoked with
 `--profile test-environment` and the captures come from that cluster.
 
+## Review individual policy and delegation results
+
+The [commissioning runner](../../deploy/rehearsal/commission/README.md)
+uses the test-environment checker for RC-2 and then RC-3 during distribution
+CI. Review the public `policy-review.json` for the exact run and candidate.
+Check the installed floor against the candidate, both index digests and the
+matching cluster, deployment and program identities. Keep results for
+different installations separate. The runner leaves release authorization
+false. The complete qualification still requires the following procedure.
+
 ## Ordered steps
 
 1. Build the candidate twice from clean checkouts in different directories.
@@ -63,9 +73,9 @@ kind or loopback runs are rehearsals unless the checker is invoked with
    Run every client in a namespace other than the release's, and name that
    namespace in the chart's `client` and `tokenEntry` selectors. Apply
    `$DIST/image-values.yaml` to select the service and Envoy Linux amd64
-   manifests named by `IMAGES`. The diagnostic fixture keeps its own checker
-   Pod in the release namespace. Its inventory therefore cannot serve as
-   qualification evidence.
+   manifests named by `IMAGES`. The fixture runs its checker and auditor
+   in `commissioned-observers`. The release inventory must contain exactly
+   the eight installed workloads.
 
 4. Save the cluster inventory and check it under the test-environment
    profile.

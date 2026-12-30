@@ -337,6 +337,18 @@ class CompositeChartTests(unittest.TestCase):
             },
         )
 
+    def test_delegation_checks_are_opt_in_and_confined_to_the_evaluation_connector(self) -> None:
+        def enabled(documents):
+            return [c["name"] for d in documents if d["kind"] in ("StatefulSet", "Deployment")
+                    for c in d["spec"]["template"]["spec"]["containers"]
+                    for arg in c.get("args", []) if arg == "--test-environment-delegation-check"]
+
+        flag = {"testEnvironmentDelegationCheck": True}
+        self.assertEqual(enabled(self.documents), [])
+        self.assertEqual(enabled(render(flag)), ["connector"])
+        self.assertIn("requires an isolated evaluation deployment",
+                      refusal({**flag, "evaluationAdapters": False, "securityAdaptersConfig": "security.json"}))
+
     def test_single_chart_isolated_envoy_deployment_and_distroless_workloads(self) -> None:
         self.assertFalse((ROOT / "charts" / "tatarusgate").exists())
         self.assertFalse((ROOT / "deploy" / "helm" / "commissioned-tatarusgate").exists())

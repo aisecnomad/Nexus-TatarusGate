@@ -47,6 +47,8 @@ use tatarus_trust::TrustRoots;
 use crate::backend::WriteContext;
 use crate::tools::Tool;
 
+mod delegation;
+
 /// How long after a token's `exp` its `jti` is still remembered, to cover
 /// clock skew between the Token Service and this process.
 const REPLAY_GRACE_SECS: i64 = 60;
@@ -468,6 +470,7 @@ pub struct Authorizer {
     loaded: RwLock<Arc<Loaded>>,
     replay: Mutex<ReplayCache>,
     replay_capacity: usize,
+    delegation_check: Option<delegation::Check>,
 }
 
 impl Authorizer {
@@ -489,6 +492,7 @@ impl Authorizer {
             loaded: RwLock::new(Arc::new(loaded)),
             replay: Mutex::new(ReplayCache::default()),
             replay_capacity: Self::DEFAULT_REPLAY_CAPACITY,
+            delegation_check: None,
         }
     }
 
@@ -712,12 +716,18 @@ impl Authorizer {
         let authorized = loaded.trust.check_operation(claims, tool, &scope, body)?;
         let is_write = authorized.write.is_some();
         let until = UnixMillis::from_secs(claims.exp.saturating_add(REPLAY_GRACE_SECS));
+        let observation = self
+            .delegation_check
+            .as_ref()
+            .filter(|_| tool == Tool::GetRecord)
+            .and_then(|check| check.observe(&loaded, token, claims, peer, now));
         Ok(PendingAuth {
             authorized,
             is_write,
             jti: claims.jti.clone(),
             body,
             until,
+            observation,
         })
     }
 
@@ -753,6 +763,9 @@ impl Authorizer {
             }
             pending.authorized.resolve_only = true;
         }
+        if let (Some(check), Some(observation)) = (&self.delegation_check, pending.observation) {
+            check.publish(&observation);
+        }
         Ok(pending.authorized)
     }
 
@@ -778,6 +791,7 @@ pub(crate) struct PendingAuth {
     jti: Jti,
     body: Sha256Digest,
     until: UnixMillis,
+    observation: Option<String>,
 }
 
 /// The bearer token in `Authorization`, if the header is exactly one

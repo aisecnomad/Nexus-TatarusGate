@@ -265,6 +265,23 @@ class Check(unittest.TestCase):
         # Without --all, Helm prints null for a release that was installed with the defaults.
         self.assertEqual(self.refused(manifest.describe(images, None, inventory()[0], "gateway", "gateway")), partial)
 
+    def test_connector_probe_is_pinned_once_and_test_only(self):
+        for changes in ({"testEnvironmentDelegationCheck": 1},
+                        {"testEnvironmentDelegationCheck": True,
+                         "evaluationAdapters": False, "securityAdaptersConfig": "a"}):
+            self.assertIn("delegation check requires", self.refused(describe(**changes)))
+        deployment = manifest.check(describe(testEnvironmentDelegationCheck=True), encoded(distribution()))
+        nodes, pods = inventory()
+        args = next(c["args"] for p in pods["items"] for c in p["spec"]["containers"]
+                    if c["name"] == "connector")
+        flag = "--test-environment-delegation-check"
+        for supplied in ([], [flag + "=true"], [flag, flag], [flag]):
+            trial = copy.deepcopy(args) + supplied
+            call = {"args": trial, "command": ["/usr/local/bin/tatarus-connector"]}
+            errors = cluster.check_command("connector", "connector", call, deployment, "test-environment")
+            self.assertEqual(bool(errors), supplied != [flag], errors)
+            self.assertTrue(cluster.check_command("connector", "connector", call, deployment, "production"))
+
     def test_drill_timing_requires_an_explicit_evaluation_setting_and_the_corresponding_flag(self):
         for changes in ({"revocationDrillTiming": 1}, {"revocationDrillTiming": "false"},
                         {"revocationDrillTiming": True, "evaluationAdapters": False, "securityAdaptersConfig": "a"}):

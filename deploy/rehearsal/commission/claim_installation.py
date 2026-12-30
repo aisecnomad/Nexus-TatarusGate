@@ -110,17 +110,18 @@ def assess(proofs, candidate, deployment):
     return outcomes
 
 
-def run(kube, fixture, distribution, receipt, *, candidate=None):
+def _snapshot(kube, fixture, distribution, receipt, *, before_read=False, candidate=None):
     """Check identity, real Helm values, placement and every live and staging container."""
     try:
         stage = "context and build"
         command = _context(kube, fixture)
         inventory = read_bounded(distribution / "distribution.json", 1 << 20)
-        if (receipt["success"] is not True or receipt["release_authorized"] is not False
-                or sha256_bytes(inventory) != receipt["distribution_sha256"]
+        if not before_read and (receipt["success"] is not True or receipt["release_authorized"] is not False):
+            raise ValueError
+        if (sha256_bytes(inventory) != receipt["distribution_sha256"]
                 or manifest.read_images(inventory)[:2] != (receipt["source_commit"], receipt["chart_sha256"])):
             raise ValueError
-        if "profile" in receipt or receipt["scope"] == "diagnostic":
+        if not before_read and ("profile" in receipt or receipt["scope"] == "diagnostic"):
             if receipt["profile"] != PROFILE or receipt["scope"] != "diagnostic":
                 raise ValueError
         elif receipt["service_image"] != cluster.parse(inventory)["oci_image"]:
@@ -147,7 +148,18 @@ def run(kube, fixture, distribution, receipt, *, candidate=None):
         if candidate is not None:
             stage = "evidence review"
             result["evidence_checks"] = assess(fixture.parent, candidate, deployment)
-        return result
+        return result, deployment
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         pass
     raise RuntimeError(f"{REFUSED} during {stage}")
+
+def snapshot(kube, fixture, distribution, build):
+    """Pin the exact installed build before issuing any call. No result is inferred."""
+    if set(build) != {"source_commit", "service_image", "chart_sha256", "distribution_sha256"}:
+        raise RuntimeError(REFUSED)
+    return _snapshot(kube, fixture, distribution, build, before_read=True)
+
+
+def run(kube, fixture, distribution, receipt, *, candidate=None):
+    """Validate the post-read receipt and the live deployment together."""
+    return _snapshot(kube, fixture, distribution, receipt, candidate=candidate)[0]
