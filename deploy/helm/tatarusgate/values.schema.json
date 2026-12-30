@@ -169,6 +169,26 @@
         "ingress": {"$ref": "#/definitions/callerSelectors"}
       }
     },
+    "processor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "writeAuthority": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "port": {"type": "integer", "minimum": 1024, "maximum": 65535},
+            "approvalOrigin": {"type": "string", "pattern": "^$|^https://[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]{1,5})?$"},
+            "approvalRpId": {"type": "string", "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"},
+            "taskGrantSpiffeIds": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/definitions/spiffeId"}},
+            "writeCeremonySpiffeIds": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/definitions/spiffeId"}},
+            "taskGrantCallers": {"$ref": "#/definitions/callerSelectors"},
+            "writeCeremonyCallers": {"$ref": "#/definitions/callerSelectors"}
+          }
+        }
+      }
+    },
     "tokend": {
       "type": "object",
       "additionalProperties": false,

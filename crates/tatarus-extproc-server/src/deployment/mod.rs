@@ -102,6 +102,7 @@ use tokio::runtime::Handle;
 
 use crate::gateway::{CallParts, Gateway, RouteSettings};
 use crate::peer::PresentedPeer;
+pub(crate) use authority::{CeremonyAssessError, CeremonyRevocationCheck};
 pub use exchange::{CallExchange, ExchangeSource, ServicePort, TokenServiceExchange};
 pub use grant_counter::{PostgresGrantCounter, PostgresGrantCounterConfig};
 pub use inventory::{InventoryUnavailable, MtlsInventory, ToolInventory};

@@ -2924,6 +2924,148 @@ class CompositeChartTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 render(bad, success=False)
 
+    def test_processor_write_authority_opt_in_boundaries(self) -> None:
+        digest = "ghcr.io/aisecnomad/tatarus-approval-verifier@sha256:" + "c" * 64
+        base = {
+            "evaluationAdapters": False,
+            "securityAdaptersConfig": "security-adapters.json",
+            "processor": {
+                "writeAuthority": {
+                    "enabled": True,
+                    "port": 9444,
+                    "approvalOrigin": "https://approve.example.org",
+                    "approvalRpId": "approve.example.org",
+                    "taskGrantSpiffeIds": [
+                        "spiffe://tatarus.example/ns/grants/sa/issuer",
+                    ],
+                    "writeCeremonySpiffeIds": [
+                        "spiffe://tatarus.example/ns/agents/sa/agent",
+                    ],
+                    "taskGrantCallers": {
+                        "namespaceLabels": {"kubernetes.io/metadata.name": "grants-ns"},
+                        "podLabels": {"app": "task-grant-issuer"},
+                    },
+                    "writeCeremonyCallers": {
+                        "namespaceLabels": {"kubernetes.io/metadata.name": "agents-ns"},
+                        "podLabels": {"app": "agent"},
+                    },
+                },
+            },
+            "tokend": {
+                "approvalDesk": {
+                    "enabled": True,
+                    "port": 8444,
+                    "allowProcessorIntake": True,
+                }
+            },
+            "approvalVerifier": {
+                "enabled": True,
+                "image": digest,
+                "spiffeId": "spiffe://tatarus.example/ns/approvals/sa/verifier",
+                "origin": "https://approve.example.org",
+                "useTokendDesk": True,
+                "ingress": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "approval-ui"},
+                    "podLabels": {"app.kubernetes.io/name": "approval-ingress"},
+                },
+            },
+            "externalDependencies": {
+                "notifier": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "notifier-ns"},
+                    "podLabels": {"app": "approval-notifier"},
+                    "port": 8443,
+                }
+            },
+        }
+        docs = render(base)
+        by_key: dict[tuple[str, str], dict] = {
+            (doc["kind"], doc["metadata"]["name"]): doc for doc in docs
+        }
+        policies = by_kind(docs, "NetworkPolicy")
+
+        proc_svc = by_key[("Service", "r1a-processor")]
+        self.assertEqual(
+            {(p["name"], p["port"], p["targetPort"]) for p in proc_svc["spec"]["ports"]},
+            {("tls", 9443, "tls"), ("write-authority", 9444, "write-authority")},
+        )
+
+        proc_container = by_key[("StatefulSet", "r1a-processor")]["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(
+            {(p["name"], p["containerPort"]) for p in proc_container["ports"]},
+            {("tls", 9443), ("write-authority", 9444)},
+        )
+        args = proc_container["args"]
+        self.assertEqual(args[args.index("--write-authority-listen") + 1], "0.0.0.0:9444")
+        self.assertEqual(args[args.index("--approval-desk-address") + 1], "r1a-tokend:8444")
+        self.assertEqual(args[args.index("--approval-origin") + 1], "https://approve.example.org")
+        self.assertEqual(args[args.index("--approval-rp-id") + 1], "approve.example.org")
+        self.assertEqual(
+            args[args.index("--task-grant-caller") + 1],
+            "spiffe://tatarus.example/ns/grants/sa/issuer",
+        )
+        self.assertEqual(
+            args[args.index("--write-ceremony-caller") + 1],
+            "spiffe://tatarus.example/ns/agents/sa/agent",
+        )
+
+        grant_caller = ("grants-ns", {"kubernetes.io/metadata.name": "grants-ns"}, {"app": "task-grant-issuer"})
+        agent_caller = ("agents-ns", {"kubernetes.io/metadata.name": "agents-ns"}, {"app": "agent"})
+        self.assertTrue(permits(policies, grant_caller, self.pod("processor"), 9444))
+        self.assertFalse(permits(policies, grant_caller, self.pod("processor"), 9443))
+        self.assertTrue(permits(policies, agent_caller, self.pod("processor"), 9444))
+        self.assertFalse(permits(policies, agent_caller, self.pod("processor"), 9443))
+        self.assertTrue(permits(policies, self.pod("gateway"), self.pod("processor"), 9443))
+        self.assertFalse(permits(policies, self.pod("gateway"), self.pod("processor"), 9444))
+        self.assertTrue(permits(policies, self.pod("processor"), self.pod("tokend"), 8444))
+        for denied_src in ("connector", "tokend", "revocation", "wal", "approval-verifier"):
+            self.assertFalse(
+                permits(policies, self.pod(denied_src), self.pod("processor"), 9444),
+                f"{denied_src} must not reach processor write-authority port 9444",
+            )
+        for policy in policies:
+            self.assertEqual(set(policy["spec"]["policyTypes"]), {"Ingress", "Egress"})
+            self.assertNotIn("ipBlock", str(policy["spec"]))
+
+        missing_tg_callers = copy.deepcopy(base)
+        missing_tg_callers["processor"]["writeAuthority"]["taskGrantCallers"] = {
+            "namespaceLabels": {},
+            "podLabels": {},
+        }
+        missing_wc_callers = copy.deepcopy(base)
+        missing_wc_callers["processor"]["writeAuthority"]["writeCeremonyCallers"] = {
+            "namespaceLabels": {},
+            "podLabels": {},
+        }
+        bad_cases = [
+            deep_merge(base, {"tokend": {"approvalDesk": {"enabled": False}}}),
+            deep_merge(base, {"tokend": {"approvalDesk": {"allowProcessorIntake": False}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"port": 9443}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"approvalOrigin": "http://approve.example.org"}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"approvalRpId": "other.example.org"}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"approvalOrigin": "https://other.example.org", "approvalRpId": "other.example.org"}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"taskGrantSpiffeIds": []}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"writeCeremonySpiffeIds": []}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"taskGrantSpiffeIds": ["spiffe://foreign.example/ns/grants/sa/issuer"]}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"taskGrantSpiffeIds": ["spiffe://tatarus.example/ns/agents/sa/agent"]}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"taskGrantSpiffeIds": ["spiffe://tatarus.example/ns/gateway/sa/envoy"]}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"writeCeremonySpiffeIds": ["spiffe://tatarus.example/ns/gateway/sa/envoy"]}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"writeCeremonySpiffeIds": ["spiffe://tatarus.example/ns/approvals/sa/verifier"]}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"writeCeremonySpiffeIds": ["spiffe://tatarus.example/ns/grants/sa/issuer"]}}}),
+            missing_tg_callers,
+            missing_wc_callers,
+            deep_merge(base, {"processor": {"writeAuthority": {"taskGrantCallers": {"namespaceLabels": {"kubernetes.io/metadata.name": "tatarus-system"}, "podLabels": {"app": "task-grant-issuer"}}}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"writeCeremonyCallers": {"namespaceLabels": {"kubernetes.io/metadata.name": "grants-ns"}, "podLabels": {"app": "agent"}}}}}),
+            deep_merge(base, {
+                "walReader": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "grants-ns"},
+                    "podLabels": {"app": "wal-reader"},
+                }
+            }),
+        ]
+        for bad in bad_cases:
+            with self.subTest(bad=bad):
+                render(bad, success=False)
+
 
 def main(argv: list[str] | None = None) -> int:
     global HELM
