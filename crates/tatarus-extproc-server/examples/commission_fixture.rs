@@ -843,7 +843,10 @@ fn generate_read_fixture(mode: FixtureMode) -> Result<()> {
         "request_timeout_ms":2000
     });
     if matches!(mode, FixtureMode::PolicyReview(_)) {
-        token_config["test_environment_delegation_check"] = json!(true);
+        token_config
+            .as_object_mut()
+            .context("expected a Token Service configuration object")?
+            .insert("test_environment_delegation_check".to_owned(), json!(true));
     }
     store(
         "tokend",
