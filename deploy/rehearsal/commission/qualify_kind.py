@@ -367,12 +367,18 @@ def run(distribution, output, minutes=0, *, extra_checks=None, drill_timing=Fals
             )
             result = commission.commission(ns, fixture, images, calico_lock)
             receipt = read_receipt(result, revision, manifest_sha, commission.digest(chart))
-            write_json(output / "commissioned-read.json", receipt)
             if not receipt["success"]:
+                # A refused read leaves its success: false receipt as the
+                # diagnostic record; it proves no claim.
+                write_json(output / "commissioned-read.json", receipt)
                 raise SystemExit("the commissioned read diagnostic failed")
             report = exercise(kube, fixture, images, receipt, private, values_path, minutes, extra_checks=extra_checks)
-    # A failed diagnostic or cleanup never leaves a successful run report.
+    # A failed diagnostic or cleanup never leaves a successful-looking
+    # receipt or run report: both are published only once the whole
+    # exercise has completed.
+    write_json(output / "commissioned-read.json", receipt)
     write_json(output / "run-report.json", report)
+    print("Read and isolation diagnostics passed. All ten claims remain open.")
 
 
 def main():
@@ -385,7 +391,6 @@ def main():
     if not 0 <= args.sample_minutes <= 60:
         parser.error("--sample-minutes must be between 0 and 60")
     run(args.distribution, args.output, args.sample_minutes)
-    print("Read and isolation diagnostics passed. All ten claims remain open.")
 
 
 if __name__ == "__main__":
