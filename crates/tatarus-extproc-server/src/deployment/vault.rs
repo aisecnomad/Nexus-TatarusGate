@@ -388,17 +388,33 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
             std::time::Duration::from_millis(remaining_ms).min(tatarus_vault::VAULT_DEADLINE);
         let raw_reply = vault.fetch_short_lived_credential(pending.secret_ref(), fetch_deadline);
         drop(vault);
-        let raw_reply = if self.clock.now() >= pending.proof_expires_at() {
-            Err(VaultError::Timeout)
-        } else {
-            raw_reply
-        };
-        let outcome = {
-            let mut broker = self.broker.lock().map_err(|_| PortFailure::Unavailable)?;
-            broker.finish_release(pending, raw_reply)
-        };
-        map_release_outcome(outcome, request, token)
+        let expired = self.clock.now() >= pending.proof_expires_at();
+        let mut broker = self.broker.lock().map_err(|_| PortFailure::Unavailable)?;
+        finalize_vault_reply(&mut broker, pending, raw_reply, expired, request, token)
     }
+}
+
+fn finalize_vault_reply(
+    broker: &mut VaultBroker,
+    pending: tatarus_vault::PendingVaultRelease,
+    raw_reply: Result<tatarus_vault::RawVaultReply, VaultError>,
+    expired: bool,
+    request: &TokenExchangeRequest<'_>,
+    token: &TokenFacts,
+) -> Port<ExchangedCredential> {
+    if expired {
+        match raw_reply {
+            Err(err @ (VaultError::SecretNotFound | VaultError::NonCompliantCredential(_))) => {
+                // Preserve explicit refusals so cached model leases are
+                // invalidated even after the proof deadline has passed.
+                let _ = broker.finish_release(pending, Err(err));
+            }
+            _ => broker.abort_release(pending),
+        }
+        return Err(PortFailure::DeadlineExceeded);
+    }
+    let outcome = broker.finish_release(pending, raw_reply);
+    map_release_outcome(outcome, request, token)
 }
 
 fn map_release_outcome(
@@ -606,5 +622,204 @@ mod tests {
             intent.call_deadline
         );
         assert_eq!(check(&intent, now), (None, Some(ReleaseFault::Consumed)));
+    }
+
+    #[test]
+    fn expired_release_denies_without_lease_fallback_and_preserves_refusal_invalidation() {
+        use std::time::Duration;
+        use tatarus_vault::{CredentialError, CredentialKind, ExternalVaultKind, RawVaultReply};
+
+        let now = UnixMillis::from_secs(1_800_000_000);
+        let backend = BackendName::parse("model-provider").unwrap();
+        let audience = ResourceUri::parse("https://model.acme.internal/v1/chat").unwrap();
+        let secret_ref =
+            VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, "acme", "models/api-key")
+                .unwrap()
+                .with_bound_backend(backend.clone());
+        let resolved = Target {
+            audience: Some(audience.clone()),
+            kind: TargetKind::Model,
+            classes: ActionClasses::from_recorded(Some(&[])),
+            effect: Effect::ReadOnly,
+        };
+        let operation = OperationId::parse("op-00000000-0000-4000-8000-000000000099").unwrap();
+        let txn = Txn::parse("del-00000000-0000-4000-8000-000000000099").unwrap();
+        let subject = Subject::parse("usr_0123456789abcdef").unwrap();
+        let token = TokenFacts::new(txn, subject.clone())
+            .with_actor(SpiffeId::parse("spiffe://acme.internal/ns/agents/sa/caller").unwrap());
+        let request = TokenExchangeRequest {
+            operation: &operation,
+            request_digest: &Sha256Digest::from_bytes([1; 32]),
+            policy_version: Sha256Digest::from_bytes([2; 32]),
+            registry_version: 1,
+            target: &resolved,
+            audience: &audience,
+            caller: None,
+            subject_token: None,
+            token: Some(&token),
+            sender_cnf_thumbprint: &Sha256Digest::from_bytes([3; 32]),
+            hops_left: 1,
+            trace_id: &TraceId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+        };
+        let mut broker = VaultBroker::default();
+        let intent_for = |id: &str| AcknowledgedIntent {
+            operation: OperationId::parse(id).unwrap(),
+            backend: backend.clone(),
+            tool: ToolName::parse("chat").unwrap(),
+            target: audience.clone(),
+            actor: SpiffeId::parse("spiffe://acme.internal/ns/agents/sa/caller").unwrap(),
+            txn: token.txn.clone(),
+            subject: subject.clone(),
+            resolved: resolved.clone(),
+            request_digest: Sha256Digest::from_bytes([1; 32]),
+            registry_version: 1,
+            policy_version: Some(Sha256Digest::from_bytes([2; 32])),
+            intent_digest: Sha256Digest::from_bytes([4; 32]),
+            approval_h: None,
+            call_deadline: now.plus(Duration::from_secs(30)),
+        };
+        let authority = GatewayReleaseAuthority::new(
+            Arc::new(ManualClock::new(now)),
+            "acme",
+            [backend.clone()],
+        )
+        .unwrap();
+        authority.set_oracle(|_, _| Ok(false)).unwrap();
+        let mut seq = 0u64;
+        let mut begin = |broker: &mut VaultBroker| {
+            seq += 1;
+            let op_id = format!("op-00000000-0000-4000-8000-{seq:012x}");
+            let intent = intent_for(&op_id);
+            let grant = authority
+                .authorize(ReleaseGrant {
+                    operation: intent.operation.clone(),
+                    subject: intent.subject.clone(),
+                    backend: intent.backend.clone(),
+                    request_digest: intent.request_digest,
+                })
+                .unwrap();
+            let caller = Caller::Workload {
+                id: intent.actor.clone(),
+                instance: None,
+            };
+            let req = TokenExchangeRequest {
+                operation: &intent.operation,
+                caller: Some(&caller),
+                ..request
+            };
+            let verifier = GatewayProofVerifier {
+                authority: &authority,
+                intent: &intent,
+                request: &req,
+                token: &token,
+                tenant_id: "acme",
+                backend: &backend,
+                fault: Cell::new(None),
+            };
+            let verified =
+                VerifiedReleaseProof::verify(&verifier, &grant, now).expect("valid proof");
+            let release_req = VerifiedCredentialReleaseRequest {
+                caller_role: CallerRole::from_authenticated_egress(Some(EnforcementMode::Gateway)),
+                route_kind: RouteKind::ModelProvider,
+                target_backend: &backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&secret_ref),
+                proof: Some(&verified),
+                required_approval_digest: None,
+                action_digest: None,
+            };
+            broker.begin_release_verified(&release_req, now).unwrap()
+        };
+        let ok_reply = || {
+            Ok(RawVaultReply {
+                header_name: "authorization".to_owned(),
+                header_prefix: "Bearer".to_owned(),
+                secret: "model-ephemeral-token".to_owned(),
+                kind: CredentialKind::ShortLivedAccessToken,
+                expires_at: now.plus(Duration::from_secs(120)),
+                elapsed: Duration::from_millis(5),
+            })
+        };
+
+        // 1. Seed a valid cached model lease.
+        let p = begin(&mut broker);
+        assert!(finalize_vault_reply(&mut broker, p, ok_reply(), false, &request, &token).is_ok());
+
+        // 2. Confirm cached lease serves unexpired transient outage.
+        let p = begin(&mut broker);
+        assert!(
+            finalize_vault_reply(
+                &mut broker,
+                p,
+                Err(VaultError::Unavailable),
+                false,
+                &request,
+                &token,
+            )
+            .is_ok()
+        );
+
+        // 3. Proof expiry MUST return DeadlineExceeded without serving the cached lease.
+        let p = begin(&mut broker);
+        assert!(matches!(
+            finalize_vault_reply(&mut broker, p, ok_reply(), true, &request, &token),
+            Err(PortFailure::DeadlineExceeded)
+        ));
+
+        // 4. Expired SecretNotFound MUST return DeadlineExceeded AND invalidate the cached lease.
+        let p = begin(&mut broker);
+        assert!(matches!(
+            finalize_vault_reply(
+                &mut broker,
+                p,
+                Err(VaultError::SecretNotFound),
+                true,
+                &request,
+                &token,
+            ),
+            Err(PortFailure::DeadlineExceeded)
+        ));
+        let p = begin(&mut broker);
+        assert!(matches!(
+            finalize_vault_reply(
+                &mut broker,
+                p,
+                Err(VaultError::Unavailable),
+                false,
+                &request,
+                &token,
+            ),
+            Err(PortFailure::Unavailable)
+        ));
+
+        // 5. Re-seed lease, then expired NonCompliantCredential MUST also invalidate it.
+        let p = begin(&mut broker);
+        assert!(finalize_vault_reply(&mut broker, p, ok_reply(), false, &request, &token).is_ok());
+        let p = begin(&mut broker);
+        assert!(matches!(
+            finalize_vault_reply(
+                &mut broker,
+                p,
+                Err(VaultError::NonCompliantCredential(
+                    CredentialError::ForbiddenCredentialKind
+                )),
+                true,
+                &request,
+                &token,
+            ),
+            Err(PortFailure::DeadlineExceeded)
+        ));
+        let p = begin(&mut broker);
+        assert!(matches!(
+            finalize_vault_reply(
+                &mut broker,
+                p,
+                Err(VaultError::Unavailable),
+                false,
+                &request,
+                &token,
+            ),
+            Err(PortFailure::Unavailable)
+        ));
     }
 }
