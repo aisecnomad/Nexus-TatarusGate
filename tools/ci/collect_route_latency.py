@@ -15,7 +15,7 @@ derives both headers from the reviewed case and never from an argument.
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import http.client
 import json
@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from reference_rig import hex_value, object_members, read_measurement, require
-from route_latency import compare, fields, summarize, validate_plan
+from route_latency import WITNESSED_CAPTURE, compare, fields, profiled_plan, summarize, validate_plan
 
 MAX_ATTEMPTS = 10_000
 MAX_CONCURRENCY = 32
@@ -361,6 +361,11 @@ def collect(plan, rows, cases, call, *, bearers=None):
 
     with ThreadPoolExecutor(max_workers=plan["concurrency"]) as pool:
         samples = list(pool.map(attempt, rows))
+    # The last scheduled offer can precede the end of the planned interval.
+    # Keep the deployment under observation through both the window and drain.
+    remaining = start + plan["window_ms"] * 1_000_000 - time.monotonic_ns()
+    if remaining > 0:
+        time.sleep(remaining / 1_000_000_000)
     return samples, warm_count
 
 
@@ -381,19 +386,52 @@ def write_new(path, value):
     return sha(payload)
 
 
+def utc_stamp(value):
+    require(isinstance(value, str) and len(value) <= 64, "invalid observation time")
+    stamp = datetime.fromisoformat(value)
+    require(stamp.utcoffset() == timedelta(0), "observation time must be UTC")
+    return stamp
+
+
+def sibling(directory, name):
+    require(isinstance(name, str) and Path(name).name == name and name not in ("", ".", ".."),
+            "expected a sibling file")
+    return directory / name
+
+
+def check_window(window, directory, arm, started, finished):
+    fields(window, {"arm", "condition", "unavailable", "from_utc", "through_utc",
+                    "evidence_file", "evidence_sha256"})
+    condition = arm["condition"]
+    require(window["arm"] == arm["arm"] and window["condition"] == condition
+            and window["unavailable"] == ([] if condition == "normal" else [condition]),
+            "observed arm or dependency state differs from collection")
+    first = utc_stamp(window["from_utc"])
+    require(first <= started <= finished <= utc_stamp(window["through_utc"]),
+            "monitoring does not cover warmup, offered window and drain")
+    if condition in ("revocation", "openfga"):
+        require(started - first > timedelta(seconds=5), "unobserved cache expiry before warmup")
+    require(hex_value(window["evidence_sha256"], 64), "missing monitor evidence pin")
+    raw = bounded_file(sibling(directory, window["evidence_file"]), 32 * 1024 * 1024)
+    require(raw and sha(raw) == window["evidence_sha256"], "monitor evidence missing or changed")
+
+
 def assemble(plan, plan_pin, manifest_path, manifest_pin):
     manifest, _ = read_measurement(manifest_path, manifest_pin)
     fields(manifest, {"schema", "arms"})
-    require(manifest["schema"] == "tatarus.route-arms.v1"
-            and isinstance(manifest["arms"], list), "invalid arm manifest")
+    witnessed = manifest["schema"] == "tatarus.route-arms.v2"
+    require((witnessed or manifest["schema"] == "tatarus.route-arms.v1")
+            and isinstance(manifest["arms"], list)
+            and len(manifest["arms"]) == 2 * (1 + len(plan["dependencies"])), "invalid arm manifest")
+    require(witnessed or plan["scope"] != "measured" or not profiled_plan(plan),
+            "measured qualification requires observed windows")
     runs = {condition: {} for condition in ("normal", *plan["dependencies"])}
     endpoints = {}
+    arm_durations = {}
     for entry in manifest["arms"]:
-        fields(entry, {"file", "sha256"})
-        name = entry["file"]
-        require(isinstance(name, str) and Path(name).name == name and name not in ("", ".", ".."),
-                "arm must be a sibling file")
-        arm, _ = read_measurement(manifest_path.parent / name, entry["sha256"])
+        fields(entry, {"file", "sha256", "window"} if witnessed else {"file", "sha256"})
+        require(hex_value(entry["sha256"], 64), "missing arm digest")
+        arm, _ = read_measurement(sibling(manifest_path.parent, entry["file"]), entry["sha256"])
         fields(arm, {"schema", "plan_sha256", "condition", "arm", "observation", "collection"})
         require(arm["schema"] == ARM_SCHEMA and arm["plan_sha256"] == plan_pin,
                 "arm differs from plan")
@@ -412,25 +450,31 @@ def assemble(plan, plan_pin, manifest_path, manifest_pin):
                 and isinstance(info["python_version"], str)
                 and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", info["python_version"]),
                 "invalid collector runtime or warmup count")
-        stamps = []
-        for key in ("started_at", "finished_at"):
-            require(isinstance(info[key], str) and len(info[key]) <= 64, "invalid collection time")
-            stamp = datetime.fromisoformat(info[key])
-            require(stamp.utcoffset() is not None and stamp.utcoffset().total_seconds() == 0,
-                    "collection time must be UTC")
-            stamps.append(stamp)
-        require(stamps[1] >= stamps[0], "collection time runs backwards")
+        started, finished = utc_stamp(info["started_at"]), utc_stamp(info["finished_at"])
+        require(finished >= started, "collection time runs backwards")
+        if witnessed:
+            check_window(entry["window"], manifest_path.parent, arm, started, finished)
+            arm_durations[condition, side] = finished - started
         peer = (info["endpoint_sha256"], info["server_leaf_sha256"])
         require(side not in endpoints or endpoints[side] == peer,
                 "endpoint or authenticated peer changed between conditions")
         endpoints[side] = peer
-        require((condition == "normal" and info["fault_evidence_sha256"] is None)
+        require(((condition == "normal" or witnessed) and info["fault_evidence_sha256"] is None)
                 or (condition != "normal" and hex_value(info["fault_evidence_sha256"], 64)),
                 "missing failure-condition evidence pin")
         runs[condition][side] = arm["observation"]
     capture = {"schema": "tatarus.route-capture.v1", "scope": plan["scope"],
                "candidate": plan["candidate"], "plan_sha256": plan_pin, "runs": runs}
-    compare(plan, capture, plan_pin)
+    if witnessed:
+        capture.update(schema=WITNESSED_CAPTURE, sources_sha256=manifest_pin)
+    report = compare(plan, capture, plan_pin)
+    for (condition, side), wall_time in arm_durations.items():
+        # UTC stamps are truncated to microseconds. The sampled duration uses
+        # the monotonic clock, and includes pending calls after the offer window.
+        measured_ns = report["runs"][condition][side]["duration_ns"]
+        require(wall_time >= timedelta(milliseconds=plan["warmup_ms"],
+                                       microseconds=measured_ns // 1_000),
+                "collection times cannot contain the planned warmup and measured duration")
     return capture
 
 
@@ -481,7 +525,8 @@ def main(argv=None):
             if args.condition == "normal":
                 require(args.fault_evidence is None and args.fault_evidence_sha256 is None,
                         "normal run cannot declare fault evidence")
-            else:
+            elif (not profiled_plan(plan) or args.fault_evidence is not None
+                  or args.fault_evidence_sha256 is not None):
                 require(args.fault_evidence is not None
                         and hex_value(args.fault_evidence_sha256, 64), "fault evidence required")
                 fault_pin = sha(bounded_file(args.fault_evidence, 32 * 1024 * 1024))
