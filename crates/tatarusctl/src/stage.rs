@@ -129,7 +129,11 @@ pub(crate) fn check_socket(path: &Path) -> Result<()> {
                         path.display()
                     );
                 }
-                _ => bail!("socket path {} must be canonical", path.display()),
+                std::path::Component::Prefix(_)
+                | std::path::Component::CurDir
+                | std::path::Component::ParentDir => {
+                    bail!("socket path {} must be canonical", path.display())
+                }
             }
         }
     }

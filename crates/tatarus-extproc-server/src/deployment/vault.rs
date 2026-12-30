@@ -389,17 +389,26 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
         let raw_reply = vault.fetch_short_lived_credential(pending.secret_ref(), fetch_deadline);
         drop(vault);
         let finish_now = self.clock.now();
-        let expired = finish_now >= pending.proof_expires_at();
-        let outcome = {
-            let mut broker = self.broker.lock().map_err(|_| PortFailure::Unavailable)?;
-            broker.finish_release(pending, raw_reply, finish_now)
-        };
-        let mapped = map_release_outcome(outcome, request, token);
-        if expired && matches!(mapped, Err(PortFailure::Unavailable)) {
-            return Err(PortFailure::DeadlineExceeded);
-        }
-        mapped
+        let mut broker = self.broker.lock().map_err(|_| PortFailure::Unavailable)?;
+        finalize_vault_reply(&mut broker, pending, raw_reply, finish_now, request, token)
     }
+}
+
+fn finalize_vault_reply(
+    broker: &mut VaultBroker,
+    pending: tatarus_vault::PendingRelease,
+    raw_reply: std::result::Result<tatarus_vault::RawVaultReply, tatarus_vault::VaultError>,
+    finish_now: UnixMillis,
+    request: &TokenExchangeRequest<'_>,
+    token: &TokenFacts,
+) -> Port<ExchangedCredential> {
+    let expired = finish_now >= pending.proof_expires_at();
+    let outcome = broker.finish_release(pending, raw_reply, finish_now);
+    let mapped = map_release_outcome(outcome, request, token);
+    if expired && matches!(mapped, Err(PortFailure::Unavailable)) {
+        return Err(PortFailure::DeadlineExceeded);
+    }
+    mapped
 }
 
 fn map_release_outcome(
@@ -726,9 +735,11 @@ mod tests {
             })
         };
 
+        let expired_now = now.plus(Duration::from_secs(30));
+
         // 1. Seed a valid cached model lease.
         let p = begin(&mut broker);
-        assert!(finalize_vault_reply(&mut broker, p, ok_reply(), false, &request, &token).is_ok());
+        assert!(finalize_vault_reply(&mut broker, p, ok_reply(), now, &request, &token).is_ok());
 
         // 2. Confirm cached lease serves unexpired transient outage.
         let p = begin(&mut broker);
@@ -737,7 +748,7 @@ mod tests {
                 &mut broker,
                 p,
                 Err(VaultError::Unavailable),
-                false,
+                now,
                 &request,
                 &token,
             )
@@ -747,7 +758,7 @@ mod tests {
         // 3. Proof expiry MUST return DeadlineExceeded without serving the cached lease.
         let p = begin(&mut broker);
         assert!(matches!(
-            finalize_vault_reply(&mut broker, p, ok_reply(), true, &request, &token),
+            finalize_vault_reply(&mut broker, p, ok_reply(), expired_now, &request, &token),
             Err(PortFailure::DeadlineExceeded)
         ));
 
@@ -758,7 +769,7 @@ mod tests {
                 &mut broker,
                 p,
                 Err(VaultError::SecretNotFound),
-                true,
+                expired_now,
                 &request,
                 &token,
             ),
@@ -770,7 +781,7 @@ mod tests {
                 &mut broker,
                 p,
                 Err(VaultError::Unavailable),
-                false,
+                now,
                 &request,
                 &token,
             ),
@@ -779,7 +790,7 @@ mod tests {
 
         // 5. Re-seed lease, then expired NonCompliantCredential MUST also invalidate it.
         let p = begin(&mut broker);
-        assert!(finalize_vault_reply(&mut broker, p, ok_reply(), false, &request, &token).is_ok());
+        assert!(finalize_vault_reply(&mut broker, p, ok_reply(), now, &request, &token).is_ok());
         let p = begin(&mut broker);
         assert!(matches!(
             finalize_vault_reply(
@@ -788,7 +799,7 @@ mod tests {
                 Err(VaultError::NonCompliantCredential(
                     CredentialError::ForbiddenCredentialKind
                 )),
-                true,
+                expired_now,
                 &request,
                 &token,
             ),
@@ -800,7 +811,7 @@ mod tests {
                 &mut broker,
                 p,
                 Err(VaultError::Unavailable),
-                false,
+                now,
                 &request,
                 &token,
             ),
@@ -810,7 +821,7 @@ mod tests {
         // 6. Re-seed lease, then expired Ok(non-compliant RefreshToken) MUST return
         //    DeadlineExceeded AND still invalidate the cached lease.
         let p = begin(&mut broker);
-        assert!(finalize_vault_reply(&mut broker, p, ok_reply(), false, &request, &token).is_ok());
+        assert!(finalize_vault_reply(&mut broker, p, ok_reply(), now, &request, &token).is_ok());
         let p = begin(&mut broker);
         let refresh_reply = Ok(RawVaultReply {
             header_name: "authorization".to_owned(),
@@ -821,7 +832,7 @@ mod tests {
             elapsed: Duration::from_millis(5),
         });
         assert!(matches!(
-            finalize_vault_reply(&mut broker, p, refresh_reply, true, &request, &token),
+            finalize_vault_reply(&mut broker, p, refresh_reply, expired_now, &request, &token),
             Err(PortFailure::DeadlineExceeded)
         ));
         let p = begin(&mut broker);
@@ -830,7 +841,7 @@ mod tests {
                 &mut broker,
                 p,
                 Err(VaultError::Unavailable),
-                false,
+                now,
                 &request,
                 &token,
             ),
