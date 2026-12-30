@@ -368,6 +368,11 @@ pub(crate) fn open_session(
     }
     let pin = read_pin_file(pin_file)?;
     let module = check_module(module)?;
+    // PKCS#11 `C_Initialize` is not thread-safe in modules such as SoftHSMv2
+    // because internal locking is bootstrapped inside `C_Initialize` itself.
+    // Serialize module initialization, slot discovery, session open, login,
+    // and process-wide PIN verification under one process mutex.
+    let mut ledger = pin_ledger()?.lock().map_err(|_| Pkcs11Error::Token)?;
     let pkcs11 = Pkcs11::new(&module).map_err(|_| Pkcs11Error::Token)?;
     match pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
         Ok(()) => {}
@@ -442,7 +447,6 @@ pub(crate) fn open_session(
     }
     .map_err(|_| Pkcs11Error::Token)?;
     let pin_text = std::str::from_utf8(&pin).map_err(|_| Pkcs11Error::Token)?;
-    let mut ledger = pin_ledger()?.lock().map_err(|_| Pkcs11Error::Token)?;
     match session.login(
         UserType::User,
         Some(&AuthPin::new(pin_text.to_owned().into_boxed_str())),
