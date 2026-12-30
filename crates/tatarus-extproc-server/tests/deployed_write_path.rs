@@ -77,9 +77,7 @@ use tatarus_net::{
 use tatarus_registry::{ApproverEntry, Credential, CredentialId, Registry, RegistryFile};
 use tatarus_token_service::{MintedToken, OAuthResourceServer, RevocationSet};
 use tatarus_tokend::mintlog::BoxFuture;
-use tatarus_tokend::{
-    EndpointParts, MintLog, MintLogUnavailable, RevocationSource, StaleRevocation, TokenEndpoint,
-};
+use tatarus_tokend::{EndpointParts, MintLog, MintLogUnavailable, TokenEndpoint};
 use tatarus_trust::VersionGuard;
 use tatarus_wal::StatementKind;
 use tatarus_wal::outbox::OutcomeJournal;
@@ -133,14 +131,6 @@ fn notifier_id() -> SpiffeId {
 
 fn other_agent_id() -> SpiffeId {
     spiffe("finance", "other-agent")
-}
-
-struct NothingRevoked;
-
-impl RevocationSource for NothingRevoked {
-    fn current(&self) -> Result<Arc<RevocationSet>, StaleRevocation> {
-        Ok(Arc::new(RevocationSet::new()))
-    }
 }
 
 struct MintRecords {
@@ -656,7 +646,7 @@ impl MultiServiceCluster {
             bindings,
             service,
             roots: Arc::new(world.roots.clone()),
-            revocation: Arc::new(NothingRevoked),
+            revocation: world.mint_view.clone(),
             log: mint_records.clone(),
             key_manager: world.km.clone(),
             clock: world.clock.clone(),
