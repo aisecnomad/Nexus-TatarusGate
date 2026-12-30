@@ -226,7 +226,7 @@ def run(kube, fixture, uids, *, measure_latency=False):
                 "reads_during_pause": served, "reads_after_resume": recovered}
         if measure_latency:
             result["read_latency"] = {
-                "profile": "fresh-root-session-seeded-read", "concurrency": 4, "spacing_ns": 250_000_000,
+                "profile": "fresh-root-session-seeded-read", "concurrency": 4, "spacing_ns": 1_150_000_000,
                 "conditions": measurements,
             }
         return result

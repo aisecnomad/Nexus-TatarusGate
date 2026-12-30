@@ -289,9 +289,12 @@ def after_ack(args, agent, headers, call, txn, deadline):
 
 # Fixed before collection. Each arrival gets its own root, MCP session and seeded read.
 # Latency starts at the scheduled offer, so a saturated worker pool cannot hide queueing.
+# Each fresh MCP handshake sends 2 discovery calls (`initialize` + `notifications/initialized`).
+# Spacing arrivals at 1150 ms (~52.2 sessions/min = ~104.3 discovery calls/min) stays strictly
+# under the gateway's DiscoveryLimiter (120/min) with headroom for failover pause/resume probes.
 LATENCY_ATTEMPTS = 100
 LATENCY_CONCURRENCY = 4
-LATENCY_SPACING_NS = 250_000_000
+LATENCY_SPACING_NS = 1_150_000_000
 
 
 def sample_read(args, due):

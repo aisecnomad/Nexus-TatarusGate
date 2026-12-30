@@ -207,6 +207,15 @@ class ClaimClient(unittest.TestCase):
             self.assertEqual(client.sample_read(None, 100), [delay, "timeout"])
         read.assert_not_called()
 
+    def test_latency_spacing_respects_gateway_discovery_limit_and_timeout(self):
+        # Each fresh MCP handshake consumes 2 DiscoveryLimiter slots (`initialize`
+        # and `notifications/initialized`); reserve 4 slots for failover probes.
+        window_ns = 60 * 1_000_000_000
+        sessions_per_window = (window_ns // client.LATENCY_SPACING_NS) + 1
+        self.assertLessEqual(sessions_per_window * 2 + 4, 120)
+        batch_secs = ((client.LATENCY_ATTEMPTS - 1) * client.LATENCY_SPACING_NS) / 1_000_000_000
+        self.assertLessEqual(batch_secs + 10, 180)
+
     def test_denial_requires_the_exact_policy_response(self):
         flags = (REPORT, "--expect-floor-denial")
         self.invoke(*flags, fails=True)

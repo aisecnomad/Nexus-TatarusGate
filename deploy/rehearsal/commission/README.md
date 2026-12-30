@@ -97,7 +97,8 @@ The chart defaults to manual refresh. [Restage both files](../../helm/tatarusgat
 The pull-request rehearsal also measures reads from the commissioned checker Pod.
 Its `commissioned-read.json` artifact contains `read_latency` for healthy operation
 and for each WAL replica paused in turn. Each condition offers 100 reads, one
-every 250 ms, with four workers. Each read obtains a fresh root, negotiates an
+every 1150 ms (staying under the gateway's 120 discovery requests/min per caller
+limit for fresh MCP handshakes), with four workers. Each read obtains a fresh root, negotiates an
 MCP session, calls the tool and checks the seeded record. Latencies start at
 the scheduled offer and include queueing, DNS, TLS and response verification
 inside the Pod. Each ordered sample contains elapsed nanoseconds and a terminal
