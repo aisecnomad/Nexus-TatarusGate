@@ -1,4 +1,4 @@
-"""SECURITY.md must not claim a release that does not exist."""
+"""SECURITY.md distinguishes evaluation artifacts from production releases."""
 
 import json
 import unittest
@@ -8,12 +8,31 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class SecurityPolicy(unittest.TestCase):
-    def test_no_release_is_claimed_as_signed(self):
+    def test_published_evaluation_artifacts_use_a_disposable_key(self):
         body = (ROOT / "SECURITY.md").read_text()
-        self.assertIn("No release artefact has been published", body)
+        evaluation = body.split("\n---\n", 1)[0]
+        self.assertIn("**Pre-Release 1a.**", evaluation)
+        self.assertIn("Linux amd64 binary archive, Debian package", evaluation)
+        self.assertIn("single-host evaluation bundle", evaluation)
+        self.assertIn("disposable test key", evaluation)
         self.assertNotIn("Every TatarusGate release is", body)
         self.assertNotIn("tatarusgate.dev", body)
         self.assertIn("security/advisories/new", body)
+
+    def test_production_publication_requires_provenance_and_approval(self):
+        body = (ROOT / "SECURITY.md").read_text()
+        release = body.partition("\n## What a release has to meet\n")[2].split("\n## ", 1)[0]
+        self.assertIn("before the first production release", release)
+        self.assertIn("SLSA source-archive provenance", release)
+        publication = body.partition("\n## What publication still requires\n")[2]
+        publication = publication.split("\n---\n", 1)[0]
+        self.assertIn("remain open for production publication", publication)
+        self.assertIn("independent second builder", publication)
+        self.assertIn("Two-maintainer approval", publication)
+        self.assertIn(
+            "Keyless Sigstore signatures on production binaries and container images", publication
+        )
+        self.assertIn("signed CycloneDX SBOM", publication)
 
     def test_scope_covers_the_code_built_from_source(self):
         body = (ROOT / "SECURITY.md").read_text()

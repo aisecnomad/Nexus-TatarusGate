@@ -4,6 +4,8 @@
 >
 > Test-environment qualification and production qualification each stand at **0 of 10**. The contract defines the evidence each deployment must provide. [Release 1a contract](docs/release-contract.md) · [Test-environment profile](docs/adr/0035-pre-release-1a-test-environment-qualification.md)
 
+To build and inspect the CLI from a reviewed checkout, run `cargo run --locked -p tatarusctl -- --help`.
+
 ---
 
 ## Reporting a vulnerability
