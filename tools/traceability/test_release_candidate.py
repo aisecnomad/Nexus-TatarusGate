@@ -163,6 +163,7 @@ class Review(unittest.TestCase):
                 if claim == "RC-6":
                     pin = write(self.root / "RC-6.00", day(identity, 60_000, 60))
                     capture["observations"].update(profile=qualification, start_ms=60_000, days=[pin])
+                    capture["observations"].pop("renewals_sha256")
             index = self.root / claim
             write(index, read(index) | {"capture_sha256": write(path, capture)})
         with self.assertRaisesRegex(ValueError, "cluster inventory"):

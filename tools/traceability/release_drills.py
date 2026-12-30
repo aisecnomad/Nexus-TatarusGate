@@ -86,16 +86,21 @@ def evaluate(manifest, candidate, load_day, *, include_series=False,
     """Use actual last dispatch for RC-6. First denial is an additional REV-097 measure."""
     qualification = profile.require_profile(qualification)
     days_needed, minutes = profile.drill_window(qualification)
-    fields(manifest, {"start_ms", "deadline_ns", "days", "boundary", "profile"})
-    require(manifest["profile"] == qualification, "drill series profile differs from the review")
+    require(isinstance(manifest, dict) and manifest.get("profile") == qualification,
+            "drill series profile differs from the review")
+    expected = {"start_ms", "deadline_ns", "days", "boundary", "profile"}
+    if qualification == profile.PRODUCTION:
+        expected.add("renewals_sha256")
+    fields(manifest, expected)
+    if qualification == profile.PRODUCTION:
+        require(hex_value(manifest["renewals_sha256"], 64), "missing renewal evidence pin")
     start, deadline = manifest["start_ms"], manifest["deadline_ns"]
     days = manifest["days"]
     require(count(start) and count(deadline) and isinstance(days, list)
             and len(days) == days_needed and all(hex_value(d, 64) for d in days)
             and len(set(days)) == days_needed, "missing or duplicate drill day")
     short_run = qualification == profile.TEST_ENVIRONMENT
-    if short_run:
-        require(start % MINUTE_MS == 0, "test window must start on a UTC minute")
+    require(start % MINUTE_MS == 0, "drill window must start on a UTC minute")
     now = time.time_ns() // 1_000_000
     require(start + days_needed * minutes * MINUTE_MS <= now, "incomplete drill window")
     # Exercise the two boundaries separately, even if all nodes stayed connected.

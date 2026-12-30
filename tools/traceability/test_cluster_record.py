@@ -539,7 +539,8 @@ class Qualifier(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wrong cluster record"):
             review.collect(self.root, self.identity, self.deployment, self.gates)
         write(self.root / "cluster", index)
-        self.assertEqual(review.collect(self.root, self.identity, self.deployment, self.gates)["cluster"]["nodes"], 3)
+        self.assertEqual(review.collect(self.root, self.identity, self.deployment, self.gates,
+                                        image_inventory=(self.root / "images").read_bytes())["cluster"]["nodes"], 3)
 
 
 class CommandLine(unittest.TestCase):

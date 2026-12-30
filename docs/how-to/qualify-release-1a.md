@@ -336,11 +336,20 @@ For a negative case the event count must be zero.
 ## RC-6 drill series
 
 For the selected rolling 30 days, include `profile` set to `production`,
-`start_ms` (UTC epoch), `deadline_ns` for the route, `boundary` and `days`.
-The last field is a list
-of 30 ordered daily file digests for `RC-6.00` through `RC-6.29`. Each daily
-file contains `schema` equal to `tatarus.drill-day.v1`, `scope` equal to
-`measured`, the same `candidate`, `rosters` mapping inventory names to arrays
+`start_ms` (UTC epoch), `deadline_ns` for the route, `boundary`, `days` and
+`renewals_sha256`. The last field pins the canonical `RC-6.renewals` artifact
+described in the [collector guide](collect-revocation-evidence.md#export-for-independent-review).
+The observation checker refuses a production series without it and verifies
+each reported deployment snapshot against the pinned candidate. Existing
+production captures without this artifact require recollection; a matching
+hash cannot establish the source or independence of the review record.
+The final snapshot follows the last drill and matches the accepted cluster
+inventory. Each snapshot covers chart default and explicit staged sources,
+their Pod mounts, and the stage copy arguments. A changed source requires a
+replacement consuming Pod and a distinct review record.
+`days` is a list of 30 ordered daily file digests for `RC-6.00` through
+`RC-6.29`. Each daily file contains `schema` equal to `tatarus.drill-day.v1`,
+`scope` equal to `measured`, the same `candidate`, `rosters` mapping inventory names to arrays
 of gateway labels, and `drills` with one row per successive minute. Verify
 the roster in force against signed inventory for each drill.
 

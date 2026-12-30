@@ -224,8 +224,44 @@ After importing the last closed minute, use a new destination and the
 separately authenticated heartbeat boundary file. Repeat the export to
 a fresh location for a later rolling window.
 
+Production also requires `REVIEWED_RENEWALS`, a canonical UTF-8 JSON file no
+larger than 32 MiB with schema `tatarus.renewal-evidence.v1`, the exact
+`candidate`, `scope: "measured"`, `profile: "production"` and an ordered
+`states` array of at most 512 objects. Each state has `observed_ms`, the
+`values`, `nodes` and `pods` inventories collected at that time,
+`staged_inputs`, and `review`. The first observation is no more than one minute
+before the first drill. Gaps between observations may not exceed six hours;
+the final observation must follow the last drill, occur within six hours of
+the window end, and cannot be in the future. Keep the source inventories
+and their independently authenticated provenance with the review record.
+The file uses sorted JSON keys, no extra whitespace and one final LF, as
+`renewal_evidence.encode` writes it. Duplicate members and non-finite numbers
+are refused.
+
+`staged_inputs` maps **each** active Secret or ConfigMap source, including
+chart default names omitted from Helm values, to the SHA-256 of its reviewed
+staged input; for example,
+`identitySecrets.processor` and `configMaps.processor` are separate keys.
+`inputRevision` is a restart marker and has no input digest. Each `review`
+object has `reviewer` and `record_sha256`, the digest of a separately retained
+review record. A changed input digest or source name needs a distinct review
+record. The tool checks these bindings, the relevant Pod volume mounts and
+stage copy arguments, and requires a new consuming Pod UID after a source
+change. It also checks that each reported deployment matches the candidate.
+The last snapshot must exactly match the final hash-pinned Node and
+Pod inventories in the cluster record. It does not authenticate the reviewer,
+the cluster inventory or the input contents. An independent reviewer must
+verify the source records and signatures. Include only names and digests for
+Secrets: never place a credential or key in this file, Helm values or Pod
+inventories.
+
 ```sh
-rc6 export --boundary "$REVIEWED_BOUNDARY" --output "$PRIVATE/rc6-window-$PROFILE"
+if [ "$PROFILE" = production ]; then
+  rc6 export --boundary "$REVIEWED_BOUNDARY" --output "$PRIVATE/rc6-window-$PROFILE" \
+    --renewals "$REVIEWED_RENEWALS" --deployment "$DEPLOYMENT" --image-inventory "$IMAGES"
+else
+  rc6 export --boundary "$REVIEWED_BOUNDARY" --output "$PRIVATE/rc6-window-$PROFILE"
+fi
 ```
 
 The command runs the release evaluator before publishing `RC-6.capture`
@@ -233,8 +269,8 @@ and its ordered data files. The capture and its `observations` both record
 the profile. Both profiles enforce the mint and arrival bounds, both
 heartbeat cases and a dispatch p99 strictly below one second.
 
-- Production publishes `RC-6.00` through `RC-6.29`, counts disconnected
-  gateways and computes the p99 across all connected pairs.
+- Production publishes `RC-6.00` through `RC-6.29` and `RC-6.renewals`, counts
+  disconnected gateways and computes the p99 across all connected pairs.
 - The test environment publishes one file, `RC-6.00`. Every gateway must
   have a connected sample in all 60 minutes. The p99 for each gateway is
   its slowest sample. The result reports `supports_thirty_day_claim: false`.
