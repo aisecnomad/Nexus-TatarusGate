@@ -110,8 +110,10 @@ class InstalledReview:
                     "denied at gate 5 and evaluation error denied at gate 5. Only one signed dispatch on all replicas.")
         delegation = claim_delegation.collect(kube, fixture, response["parent"], self.records, response["txn"])
         self._check("RC-3", delegation,
-                    "One verified root and connector exchange. The deployed verifier checked the accepted credential "
-                    "against another audience, wider scope, time after expiry and a different sender.")
+                    "One verified root and connector exchange. The issuer rejected a second audience, wider scope "
+                    "and a later expiry on unsigned copies of that exchange. The connector rejected a wrong key.")
+        receipt["deployment_sha256"] = self.deployment.sha256
+        self.audit = receipt["audit_export"]
         self.records = None
         # No approval for RC-8 is inferred from the same-host test keys.
         import claim_publication
@@ -133,6 +135,7 @@ class InstalledReview:
             raise RuntimeError("missing publication rehearsal")
         report = {"schema": "tatarus.test-environment-review.v1", "candidate": self.candidate,
                   "profile": claim_review.PROFILE, "release_authorized": False, "checks": self.reports,
+                  "installation": self.before, "audit_export": self.audit,
                   "publication_rehearsal": self.publication,
                   "conformance": self.conformance, "programs": self.deployment.programs,
                   "source_conformance_sha256": self.conformance_pin}

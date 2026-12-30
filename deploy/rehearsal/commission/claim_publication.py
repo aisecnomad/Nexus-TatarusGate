@@ -50,7 +50,7 @@ def verify_result(data, floor, predecessor, corpus_pin, successor, people):
     require(type(data["version"]) is int and data["version"] == 2 and data["release_authorized"] is False
             and data["floor_sha256"] == floor and data["current_sha256"] == predecessor
             and data["corpus_sha256"] == corpus_pin and data["envelope_sha256"] == successor
-            and sorted(data["signers"]) == people and data["refusals"].keys() == REASONS.keys())
+            and isinstance(data["signers"], list) and sorted(data["signers"]) == people and data["refusals"].keys() == REASONS.keys())
     for case, reason in REASONS.items():
         result = data["refusals"][case]
         require(result.keys() == {"refused_by", "candidate_sha256", "rule", "previous", "candidate", "description"}
@@ -58,6 +58,16 @@ def verify_result(data, floor, predecessor, corpus_pin, successor, people):
                 and all(isinstance(s, str) and 0 < len(s) <= 512 and s.isascii() and s.isprintable()
                         for s in result.values()))
     require(len({r["candidate_sha256"] for r in data["refusals"].values()} | {floor}) == 4)
+
+
+def public_review(reviewed):
+    """Only retain case identifiers and digests. The CLI witnesses can name workloads."""
+    results = {}
+    for name, row in reviewed["refusals"].items():
+        details = json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+        results[name] = {"refused_by": row["refused_by"], "candidate_sha256": row["candidate_sha256"],
+                         "witness_sha256": hashlib.sha256(details).hexdigest()}
+    return {**reviewed, "refusals": results}
 
 
 def exercise(directory, fixture, distribution, deployment, receipt, predecessor, corpus):
@@ -96,7 +106,7 @@ def exercise(directory, fixture, distribution, deployment, receipt, predecessor,
     reviewed = run(["review", "--successor", successor], successor, people)
     require(reviewed == second and first["refusals"] == second["refusals"])
     return {"claim": "RC-8", "scope": "rehearsal", "custody": "same-host", "corpus": corpus,
-            "proposal_sha256": first["envelope_sha256"], "review": reviewed,
+            "proposal_sha256": first["envelope_sha256"], "review": public_review(reviewed),
             "accepted": False, "release_authorized": False}
 
 

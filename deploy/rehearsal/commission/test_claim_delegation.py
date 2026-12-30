@@ -7,7 +7,7 @@ import ssl
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 import claim_delegation as evidence
 import kind_read as commission
@@ -87,6 +87,25 @@ class Delegation(unittest.TestCase):
                                  "later_expiry": "expired_or_invalid_window", "wrong_key": "sender_constraint_mismatch"}}
         self.command = self.enterContext(patch.object(commission, "bounded_output"))
         self.command.return_value = (0, b"private log detail\n" + line(self.child))
+        self.issued = {"txn_sha256": hashed(TXN), "jti_sha256": hashed(CHILD_ID),
+                       "checks": evidence.ISSUER_CONTROLS.copy()}
+        self.command.side_effect = lambda args, *_: self.issuer_reply() if args[-2] == "tokend" else DEFAULT
+
+    def issuer_reply(self):
+        return 0, evidence.ISSUANCE + b" " + json.dumps(self.issued).encode() + b"\n"
+
+    def test_issuer_requires_all_three_actual_expansions_for_the_same_token(self):
+        original = self.issued
+        for change in ({"txn_sha256": hashed("other")}, {"jti_sha256": hashed(ROOT_ID)}, {"extra": "private"},
+                       {"checks": evidence.CONTROLS}, {"checks": {}},
+                       {"checks": {**evidence.ISSUER_CONTROLS, "later_expiry": "expired_or_invalid_window"}}):
+            self.issued = {**original, **change}
+            self.refused()
+        self.issued = original
+        good = self.issuer_reply()[1]
+        for reply in ((1, good), (0, good[:-1]), (0, good * 2), (0, b"")):
+            with patch.object(self, "issuer_reply", return_value=reply):
+                self.refused()
 
     def collect(self):
         return evidence.collect(self.kube, self.fixture, self.parent, self.records, TXN)
@@ -97,7 +116,9 @@ class Delegation(unittest.TestCase):
 
     def test_one_verified_read_emits_public_hop_and_explicit_refusal_counts(self):
         data = self.collect()
-        self.command.assert_called_once_with(
+        self.command.assert_any_call(
+            [*self.kube, "logs", "r1a-tokend-0", "-c", "tokend", "--tail=-1"], evidence.LOG_LIMIT, 30)
+        self.command.assert_any_call(
             [*self.kube, "logs", "r1a-connector-0", "-c", "connector", "--tail=-1"], evidence.LOG_LIMIT, 30)
         self.assertEqual(data["root_scopes"], {"refund-agent": ["a2a:invoke"], "records-connector": ["records:read"]})
         self.assertEqual(data["checks"], {case: {"attempts": 1, "accepted": 0} for case in evidence.CONTROLS})

@@ -818,7 +818,7 @@ fn generate_read_fixture(mode: FixtureMode) -> Result<()> {
         "export.json",
         &canonical_bytes_of(&export_config).unwrap(),
     );
-    let token_config = json!({
+    let mut token_config = json!({
         "bind":"0.0.0.0:8443", "identity":identity,
         "trust_roots":"/run/tatarus/config/trust-roots.json", "trust_roots_sha256":pin,
         "issuer":issuer(), "entry_catalog":"/run/tatarus/config/catalog.json",
@@ -842,6 +842,9 @@ fn generate_read_fixture(mode: FixtureMode) -> Result<()> {
         },
         "request_timeout_ms":2000
     });
+    if matches!(mode, FixtureMode::PolicyReview(_)) {
+        token_config["test_environment_delegation_check"] = json!(true);
+    }
     store(
         "tokend",
         "tokend.json",

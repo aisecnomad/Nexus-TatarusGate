@@ -910,6 +910,10 @@ def verified_pods(pods, logical_uids, gateway_pod_name, images, auditor_stage="e
         ids = {}
         for container, reference in expected.items():
             actual = containers[container]
+            # A restarted process could lose the log of an earlier attempt
+            # without the Pod UID changing. Never infer a single run from it.
+            if type(actual.get("restartCount")) is not int or actual["restartCount"] != 0:
+                raise RuntimeError("container restarted during commissioning: " + actual_name + "/" + container)
             if not actual["ready"] or actual["imageID"].split("@")[-1] != reference.split("@")[-1]:
                 raise RuntimeError("container image or readiness mismatch: " + actual_name + "/" + container)
             ids[container] = reference
@@ -918,6 +922,10 @@ def verified_pods(pods, logical_uids, gateway_pod_name, images, auditor_stage="e
         raise RuntimeError("WAL replicas did not occupy three distinct nodes")
     receipt["auditor"] = verified_auditor(pods[AUDITOR], logical_uids[AUDITOR], images, auditor_stage)
     return receipt
+
+
+def public_pods(verified):
+    return {role: {"images": info["images"]} for role, info in verified.items()}
 
 
 def await_auditor(kube):
@@ -1983,6 +1991,11 @@ def main():
                 raise RuntimeError("different signed floor in the denial control")
             receipt["floor_denial_control"] = denial
             receipt["success"] = denial["success"] is True
+        # Only retain image identities. UID continuity and separation of the
+        # WAL nodes have already been checked against the private inventories.
+        for installed in (receipt, receipt.get("floor_denial_control")):
+            if installed and "pods" in installed:
+                installed["pods"] = public_pods(installed["pods"])
         with args.report.open("x", encoding="utf-8") as out:
             json.dump(receipt, out, indent=2)
             out.write("\n")

@@ -843,6 +843,26 @@ fn a_node_key_that_the_chain_does_not_certify_is_refused() {
 }
 
 #[test]
+fn issuance_observation_requires_evaluation_roots_before_opening_keys() {
+    for custody in [KeyCustody::Evaluation, KeyCustody::Hardware] {
+        let deployment = Deployment::under(custody);
+        let mut config = deployment.config();
+        config["test_environment_delegation_check"] = json!("true");
+        assert!(deployment.load(&config).is_err());
+        config["test_environment_delegation_check"] = json!(true);
+        let selected = deployment.load(&config).unwrap();
+        if custody == KeyCustody::Evaluation {
+            selected.check().unwrap();
+        } else {
+            let reason = "delegation check requires evaluation custody";
+            assert!(refused(selected.check()).contains(reason));
+            assert!(refused(selected.verify()).contains(reason));
+        }
+        assert!(state_files(&deployment).is_empty());
+    }
+}
+
+#[test]
 fn a_node_key_from_a_file_is_refused_under_a_chain_that_claims_hardware_custody() {
     let deployment = Deployment::under(KeyCustody::Hardware);
     let message = refused(deployment.load(&deployment.config()).unwrap().verify());

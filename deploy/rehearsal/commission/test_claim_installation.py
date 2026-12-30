@@ -58,6 +58,25 @@ class InstalledChart(unittest.TestCase):
             self.read = read
             return installation.run(self.kube, self.fixture, self.root, self.receipt, **kwargs)
 
+    def test_same_pod_uid_with_a_restarted_process_cannot_supply_first_attempt_evidence(self):
+        build = {key: self.receipt[key] for key in ("source_commit", "distribution_sha256", "chart_sha256")}
+        build["service_image"] = fixtures.distribution()["oci_image"]
+        for pod in self.pods["items"]:
+            for status in pod["status"]["containerStatuses"]:
+                status["restartCount"] = 0
+
+        def snapshot():
+            docs = [self.values, self.nodes, self.pods]
+            output = [(0, json.dumps(d).encode()) for d in docs]
+            with patch.object(commission, "bounded_output", side_effect=output):
+                return installation.snapshot(self.kube, self.fixture, self.root, build)
+
+        self.assertEqual(snapshot()[0]["workloads"], 8)
+        for count in (False, 1, None):
+            self.pods["items"][0]["status"]["containerStatuses"][0]["restartCount"] = count
+            with self.assertRaises(RuntimeError):
+                snapshot()
+
     def test_all_eight_workloads_and_eighteen_containers_from_unfiltered_live_inventories(self):
         result = self.exercise()
         cmd = self.read.call_args_list

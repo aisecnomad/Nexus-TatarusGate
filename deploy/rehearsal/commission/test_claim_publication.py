@@ -59,7 +59,13 @@ class Publication(unittest.TestCase):
                 "corpus_sha256": pins[2], "envelope_sha256": pins[3], "refusals": reasons,
                 "signers": signers, "release_authorized": False}
         publication.verify_result(data, *pins, signers)
-        for bad in ({"signers": ["one", "one"]}, {"version": 3}, {"release_authorized": True},
+        public = publication.public_review(data)
+        self.assertNotIn("description", json.dumps(public))
+        for key, result in public["refusals"].items():
+            self.assertEqual(result.keys(), {"candidate_sha256", "refused_by", "witness_sha256"})
+            self.assertEqual(result["refused_by"], publication.REASONS[key])
+            self.assertEqual(len(result["witness_sha256"]), 64)
+        for bad in ({"signers": {"one": None, "two": None}}, {"signers": ["one", "one"]}, {"version": 3}, {"release_authorized": True},
                     {"refusals": {**reasons, "weaker_probe": reasons["weaker_corpus"]}},
                     {"refusals": {}}, {"corpus_sha256": pins[3]}, {"current_sha256": pins[2]}):
             with self.assertRaises(ValueError):

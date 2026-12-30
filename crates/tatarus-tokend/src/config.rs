@@ -391,6 +391,9 @@ pub struct Config {
     /// ADR 0035 test-environment profile only. Production refuses this.
     #[serde(default)]
     test_environment_evaluation_custody: bool,
+    /// RC-3 issuer controls for a disposable deployment under evaluation roots.
+    #[serde(default)]
+    test_environment_delegation_check: bool,
     /// Opt-in Token Service–hosted Approval Desk (`APR-007`). When absent, the
     /// process serves only the token endpoints and opens no desk listener.
     #[serde(default)]
@@ -680,6 +683,10 @@ impl Config {
             &self.trust_roots_sha256,
         )
         .context("load the pinned trust roots")?;
+        ensure!(
+            !self.test_environment_delegation_check || roots.custody() == KeyCustody::Evaluation,
+            "test-environment delegation check requires evaluation custody"
+        );
         WalProfile::for_deployment(&roots, self.test_environment_evaluation_custody)?;
         let catalog = SignedEntryCatalog::load_from_bytes(
             &read_policy_file(&self.entry_catalog, "entry catalog")?,
@@ -1040,6 +1047,15 @@ impl Config {
         .context(
             "start the token service: the key store may not assign the issuer key to this identity",
         )?;
+        if self.test_environment_delegation_check {
+            service = service
+                .with_test_environment_delegation_check(&verified.roots, |report| {
+                    use std::io::Write;
+                    let _logged =
+                        writeln!(std::io::stderr().lock(), "TATARUS_ISSUANCE_V1 {report}");
+                })
+                .context("test-environment delegation check requires evaluation custody")?;
+        }
         if let Some(registry) = registry {
             service.set_approver_registry(*registry);
         } else if let Some(registry) = desk_registry {

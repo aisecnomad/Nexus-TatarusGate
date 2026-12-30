@@ -38,7 +38,7 @@ def _context(kube, fixture):
     return command
 
 
-def _identities(pods, fixture):
+def _identities(pods, fixture, *, check_restarts=False):
     """Verify the same assigned UIDs, including the gateway's generated Pod name."""
     uids = commission.strict_json(read_bounded(fixture / "pod-uids.json", 1 << 20))
     gateway = commission.RELEASE + "-gateway"
@@ -53,6 +53,10 @@ def _identities(pods, fixture):
         if (key not in workloads or (role != "gateway" and key != meta["name"])
                 or meta["uid"] != uids[key] or not cluster.ready(pod)):
             raise ValueError
+        if check_restarts:
+            for status in pod["status"]["containerStatuses"]:
+                if type(status.get("restartCount")) is not int or status["restartCount"] != 0:
+                    raise ValueError
         workloads.remove(key)
     if workloads:
         raise ValueError
@@ -141,7 +145,7 @@ def _snapshot(kube, fixture, distribution, receipt, *, before_read=False, candid
         pods = _document([*namespaced(command), "get", "pods", "-o", "json"], cluster.MAX_REPORT_BYTES)
         summary = cluster.check(nodes, pods, PROFILE, deployment)
         stage = "Pod UID validation"
-        _identities(pods, fixture)
+        _identities(pods, fixture, check_restarts=before_read)
         result = {"profile": PROFILE, "deployment_sha256": deployment.sha256, "nodes": summary["nodes"],
                   "log_replica_nodes": summary["log_replica_nodes"], "workloads": len(summary["containers"]),
                   "containers": sum(map(len, summary["containers"].values()))}

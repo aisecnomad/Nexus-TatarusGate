@@ -12,6 +12,12 @@ import kind_read as commission
 
 REFUSED = "commissioned delegation evidence refused"
 MARKER = b"TATARUS_DELEGATION_V1"
+ISSUANCE = b"TATARUS_ISSUANCE_V1"
+ISSUER_CONTROLS = {
+    "extra_audience": "audience_array_rejected",
+    "wider_scope": "scope_exceeds_grant",
+    "later_expiry": "expiry_exceeds_parent",
+}
 LOG_LIMIT = 64 * 1024
 OBSERVATION_LIMIT = 2048  # MAX_OBSERVATION_BYTES in the connector
 CERT_LIMIT = 64 * 1024
@@ -53,22 +59,26 @@ def _leaf(fixture, role):
     return hashlib.sha256(der).hexdigest()
 
 
-def _connector(kube, fixture):
+def _observation(kube, fixture, role, marker):
     """Require a complete log so a truncated tail cannot hide a second marker."""
     _require(isinstance(kube, list) and len(kube) == 9)
     _context(kube, fixture)  # exact disposable kubeconfig, context and release namespace
     code, raw = commission.bounded_output(
-        [*kube, "logs", commission.stateful_pod_name("connector"), "-c", "connector", "--tail=-1"],
+        [*kube, "logs", commission.stateful_pod_name(role), "-c", role, "--tail=-1"],
         LOG_LIMIT, 30,
     )
     _require(type(code) is int and code == 0 and isinstance(raw, bytes)
-             and len(raw) <= LOG_LIMIT and raw.count(MARKER) == 1)
-    prefix = MARKER + b" "
-    # The connector writes the marker on its own line using writeln!.
+             and len(raw) <= LOG_LIMIT and raw.count(marker) == 1)
+    prefix = marker + b" "
+    # Each process must write exactly one complete marker on its own line.
     (line,) = (part for part in raw.split(b"\n")[:-1] if part.startswith(prefix))
     data = line[len(prefix):]
     _require(0 < len(data) <= OBSERVATION_LIMIT)
-    child = commission.strict_json(data)
+    return commission.strict_json(data)
+
+
+def _connector(kube, fixture):
+    child = _observation(kube, fixture, "connector", MARKER)
     _require(isinstance(child, dict) and child.keys() == CHILD_FIELDS and child["checks"] == CONTROLS)
     return child
 
@@ -116,6 +126,11 @@ def collect(kube, fixture, parent, records, transaction):
                  and child["issuer"] == ISSUER and child["audience"] == minted["audience"] == AUDIENCE
                  and child["granted_scopes"] == minted["scope"] == ["records:read"])
         _match(child, minted, _leaf(fixture, "envoy-client"))
+        # Negative controls at the receiver alone cannot establish that
+        # the issuer refused an expanded grant or a child outliving its parent.
+        issued = _observation(kube, fixture, "tokend", ISSUANCE)
+        _require(issued == {"txn_sha256": child["txn_sha256"], "jti_sha256": child["jti_sha256"],
+                            "checks": ISSUER_CONTROLS})
         _require(parent["caller_key_sha256"] != child["caller_key_sha256"])
         hop = {
             "id": "exchange-1", "callee_kind": "tool", "parent_audience": AGENT,
@@ -125,8 +140,9 @@ def collect(kube, fixture, parent, records, transaction):
             "caller_key_sha256": child["caller_key_sha256"], "bound_key_sha256": child["bound_key_sha256"],
             "granted_scopes": child["granted_scopes"], "permitted_scopes": ["records:read"],
         }
+        controls = {**issued["checks"], "wrong_key": child["checks"]["wrong_key"]}
         return rc3({AGENT: ["a2a:invoke"], CONNECTOR: ["records:read"]}, [hop],
-                   {case: [{"accepted": False}] for case in child["checks"]})
+                   {case: [{"accepted": False}] for case in controls})
     except (commission.ExportRefused, OSError, subprocess.SubprocessError, RuntimeError, ValueError,
             KeyError, AttributeError, TypeError, RecursionError, OverflowError):
         # Never include connector logs, a raw identifier or a credential in diagnostics.

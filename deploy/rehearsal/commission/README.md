@@ -227,7 +227,13 @@ replicas. The separate classified-read installation is a regression check.
 Its results never enter either claim.
 
 The client reads the lifetime and sender of the root accepted by the
-gateway. After a real spend the connector checks the signed child with
+gateway. For a successful exchange, the isolated Token Service rechecks
+the actual child against the verified parent and the destination grant.
+On unsigned copies it requires the strict wire decoder to reject a second
+audience and the pre-signing guard to reject an extra write scope and an
+expiry one second beyond the parent. The checks never sign an expanded
+grant. The runner joins both services to the same audited transaction and
+child token. After a real spend the connector checks the signed child with
 one verifier input changed at a time. It requires the precise error for an
 unrelated audience, extra required scope, a clock past expiry, and a
 different sender. It emits one bounded observation without bearer bytes.
@@ -244,6 +250,6 @@ The same run records a tool-list decision for each of the two registered
 tools and exercises a successor publication after RC-3. This uses the
 packaged CLI and two temporary same-host policy signers. The separate
 `publication_rehearsal` report must say `accepted: false`. It carries
-the two input hashes, signed envelope hashes, and three counterexamples.
+the two input hashes, signed envelope hashes, and the refusal mechanism and digest of each of the three counterexamples.
 See [the RC-8 procedure](../../../docs/how-to/qualify-test-environment-1a.md#review-the-rc-8-publication-exercise)
 for the evidence a reviewer must keep and how to separate signer custody.
