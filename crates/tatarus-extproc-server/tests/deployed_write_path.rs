@@ -44,15 +44,16 @@ use tatarus_approval_verifier::wire::{
     AssertionSubmission, Decision as CeremonyDecision, OutcomeKind,
 };
 use tatarus_approval_verifier::{
-    ApprovalHandoff, DeskApi, DeskLimits, HandoffRefused, LocalDesk, RemoteDesk, TicketDesk,
-    WebhookNotifier,
+    ApprovalHandoff, DeskApi, DeskLimits, HandoffRefused, LocalDesk, RemoteDesk, StateWire,
+    TicketDesk, WebhookNotifier,
 };
 use tatarus_canon::{canonical_bytes_of, from_serde_json, to_canonical_string};
 use tatarus_connector::tools::Tool;
 use tatarus_connector::{Authorizer, Connector, Record, RecordId, TokenTrust};
+use tatarus_core::limits::approval::PENDING_PER_TREE;
 use tatarus_core::{
     BackendName, Clock, GrantBound, GrantClause, GrantSelector, Namespace, Outcome, PersonId,
-    ResourceUri, RuleId, Sha256Digest, SpiffeId, Subject, TicketId, ToolName, UserHandle,
+    ResourceUri, RuleId, Sha256Digest, SpiffeId, Subject, TicketId, ToolName, Txn, UserHandle,
 };
 use tatarus_crypto::{
     Secret, SignatureAlgorithm, SigningKey, b64url_decode_strict, b64url_encode, dsse, sha256,
@@ -68,7 +69,7 @@ use tatarus_extproc_server::proto::{
 use tatarus_extproc_server::write_control::{
     CommitWriteRequest, CommitWriteResponse, DEFAULT_DESK_TIMEOUT, ErrorResponse,
     TaskGrantResponse, WriteAuthorityApi, WriteAuthorityConfig, WriteCeremonyRequest,
-    WriteCeremonyResponse,
+    WriteCeremonyResponse, WriteControlRateLimits,
 };
 use tatarus_net::{
     Address, Client as MtlsClient, Destination, ExpectedServer, IdentitySource, PeerIdentity,
@@ -1372,6 +1373,29 @@ async fn deployed_write_path_adversarial_security_boundaries() {
         "invalid_task_grant"
     );
 
+    // 2b. Non-canonical paths and query strings fail closed with 404 no_such_route.
+    for bad_path in [
+        "//v1/task-grants",
+        "/v1//task-grants",
+        "/v1/task-grants/",
+        "/v1/task-grants?override=1",
+    ] {
+        let (status, body) = post_json(
+            &issuer_client,
+            &cluster.write_dest,
+            bad_path,
+            &grant_payload,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{bad_path}");
+        assert_eq!(
+            serde_json::from_slice::<ErrorResponse>(&body)
+                .unwrap()
+                .error,
+            "no_such_route"
+        );
+    }
+
     // Install the genuine grant for subsequent checks.
     let (status, _) = post_json(
         &issuer_client,
@@ -1895,10 +1919,12 @@ async fn registry_reload_during_open_does_not_prune_newer_ceremony() {
     let cluster = MultiServiceCluster::start().await;
 
     // Spin up a gated stub Approval Desk that pauses the FIRST intake request
-    // while allowing subsequent requests through immediately.
+    // while allowing subsequent requests through immediately, recording the
+    // orphaned ticket ID so we can verify best-effort voiding on abort.
     let first_arrived = Arc::new(Notify::new());
     let release_first = Arc::new(Notify::new());
     let call_count = Arc::new(AtomicUsize::new(0));
+    let first_ticket_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let stub_tls = server_config(
         cluster.tokend_id.clone(),
         ServerTlsPolicy {
@@ -1914,6 +1940,7 @@ async fn registry_reload_during_open_does_not_prune_newer_ceremony() {
         let arrived = Arc::clone(&first_arrived);
         let release = Arc::clone(&release_first);
         let calls = Arc::clone(&call_count);
+        let recorded_id = Arc::clone(&first_ticket_id);
         let real_desk_api = Arc::clone(&cluster.desk_api);
         async move {
             let _ = serve(
@@ -1924,12 +1951,20 @@ async fn registry_reload_during_open_does_not_prune_newer_ceremony() {
                     let arrived = Arc::clone(&arrived);
                     let release = Arc::clone(&release);
                     let calls = Arc::clone(&calls);
+                    let recorded_id = Arc::clone(&recorded_id);
                     let real_desk_api = Arc::clone(&real_desk_api);
                     async move {
                         let idx = calls.fetch_add(1, Ordering::SeqCst);
                         if idx == 0 {
+                            let (parts, body) = req.into_parts();
+                            let bytes = read_limited(body, 256 * 1024).await.unwrap();
+                            let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            *recorded_id.lock().unwrap() =
+                                parsed["ticket_id"].as_str().map(str::to_owned);
                             arrived.notify_one();
                             release.notified().await;
+                            let rebuilt = Request::from_parts(parts, Full::new(bytes));
+                            return real_desk_api.handle(rebuilt, &peer).await;
                         }
                         real_desk_api.handle(req, &peer).await
                     }
@@ -2039,10 +2074,13 @@ async fn registry_reload_during_open_does_not_prune_newer_ceremony() {
         "{}",
         String::from_utf8_lossy(&body_b)
     );
+    let opened_b: WriteCeremonyResponse = serde_json::from_slice(&body_b).unwrap();
+    let ticket_b = TicketId::parse(&opened_b.ticket_id).unwrap();
     assert_eq!(gated_api.pending_count(), 1);
 
-    // 4. Release request A. It MUST fail closed with 409 `stale_registry` and
-    //    MUST NOT prune ceremony B opened under Registry v3.
+    // 4. Release request A. It MUST fail closed with 409 `stale_registry`,
+    //    void its orphaned pending ticket on tokend, and MUST NOT prune
+    //    ceremony B opened under Registry v3.
     release_first.notify_one();
     let (status_a, body_a) = req_a.await.unwrap();
     assert_eq!(status_a, StatusCode::CONFLICT);
@@ -2052,6 +2090,24 @@ async fn registry_reload_during_open_does_not_prune_newer_ceremony() {
         gated_api.pending_count(),
         1,
         "stale pre-reload request must never prune ceremonies under the newer Registry"
+    );
+    let ticket_a = TicketId::parse(
+        first_ticket_id
+            .lock()
+            .unwrap()
+            .as_deref()
+            .expect("first intake ticket_id"),
+    )
+    .unwrap();
+    assert_eq!(
+        cluster.desk.status(&ticket_a).unwrap().state,
+        StateWire::Void,
+        "orphaned pre-reload ticket must be voided on the Approval Desk"
+    );
+    assert_eq!(
+        cluster.desk.status(&ticket_b).unwrap().state,
+        StateWire::Pending,
+        "newer ceremony ticket must stay pending"
     );
 
     gated_stop.send(()).ok();
@@ -2924,5 +2980,299 @@ unless {{ context.approved_rules.contains("{rule_2}") }};
 
     stub_stop.send(()).ok();
     drop(tokio::time::timeout(GENEROUS, stub_task).await);
+    Box::pin(cluster.stop()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_control_enforces_per_caller_rate_limits_and_per_tree_pending_cap() {
+    let cluster = MultiServiceCluster::start().await;
+
+    // Spin up a write-control API instance with tight per-caller grant rate
+    // limit (2/min) and two distinct allowed grant callers to verify isolation.
+    let rp = RelyingParty::new(webauthn::ORIGIN, webauthn::RP_ID).unwrap();
+    let desk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let desk_addr = Address::new("127.0.0.1", desk_listener.local_addr().unwrap().port()).unwrap();
+    let desk_tls = server_config(
+        cluster.tokend_id.clone(),
+        ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([domain()]),
+            require_pod_uid: true,
+        },
+    )
+    .unwrap();
+    let (desk_stop, desk_stopped) = oneshot::channel::<()>();
+    let desk_task = tokio::spawn({
+        let api = Arc::clone(&cluster.desk_api);
+        async move {
+            let _ = serve(
+                desk_listener,
+                desk_tls,
+                ServerLimits::default(),
+                move |req, peer| {
+                    let api = Arc::clone(&api);
+                    async move { api.handle(req, &peer).await }
+                },
+                async move {
+                    desk_stopped.await.ok();
+                },
+            )
+            .await;
+        }
+    });
+
+    let limited_api = Arc::new(
+        WriteAuthorityApi::new(
+            cluster.deployment.clone(),
+            cluster.processor_id.clone(),
+            WriteAuthorityConfig {
+                approval_desk_address: desk_addr,
+                token_service: token_service_id(),
+                relying_party: rp,
+                task_grant_callers: BTreeSet::from([grant_issuer_id(), verifier_id()]),
+                write_ceremony_callers: BTreeSet::from([agent()]),
+                desk_timeout: DEFAULT_DESK_TIMEOUT,
+            },
+        )
+        .with_rate_limits(WriteControlRateLimits {
+            task_grants_per_minute: 2,
+            open_ceremonies_per_minute: 20,
+            commits_per_minute: 20,
+        }),
+    );
+    let limited_tls = server_config(
+        cluster.processor_id.clone(),
+        ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([domain()]),
+            require_pod_uid: true,
+        },
+    )
+    .unwrap();
+    let limited_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let limited_addr =
+        Address::new("127.0.0.1", limited_listener.local_addr().unwrap().port()).unwrap();
+    let (limited_stop, limited_stopped) = oneshot::channel::<()>();
+    let limited_task = tokio::spawn({
+        let api = Arc::clone(&limited_api);
+        async move {
+            let _ = serve(
+                limited_listener,
+                limited_tls,
+                ServerLimits::default(),
+                move |req, peer| {
+                    let api = Arc::clone(&api);
+                    async move { api.handle(req, &peer).await }
+                },
+                async move {
+                    limited_stopped.await.ok();
+                },
+            )
+            .await;
+        }
+    });
+    let limited_dest = Destination {
+        address: limited_addr,
+        expected: ExpectedServer::Exact(engine()),
+    };
+
+    let issuer_client = MtlsClient::new(cluster.grant_issuer_id.clone());
+    let second_issuer_client = MtlsClient::new(cluster.verifier_id.clone());
+    let agent_client = MtlsClient::new(cluster.agent_id.clone());
+    let grant_payload = canonical_bytes_of(cluster.grant.record()).unwrap();
+
+    // 1. First two grant calls from `grant_issuer_id` succeed (201, then idempotent 200).
+    let (status, _) = post_json(
+        &issuer_client,
+        &limited_dest,
+        "/v1/task-grants",
+        &grant_payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = post_json(
+        &issuer_client,
+        &limited_dest,
+        "/v1/task-grants",
+        &grant_payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Third call within the same minute returns 429 rate_limited + Retry-After header.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/task-grants")
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .body(Full::new(Bytes::from(grant_payload.clone())))
+        .unwrap();
+    let resp = issuer_client
+        .send_until(
+            &limited_dest,
+            req,
+            tokio::time::Instant::now().checked_add(GENEROUS).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = resp
+        .headers()
+        .get(http::header::RETRY_AFTER)
+        .expect("Retry-After header")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(retry_after >= 1);
+    let err_bytes = read_limited(resp.into_body(), 64 * 1024).await.unwrap();
+    let err: ErrorResponse = serde_json::from_slice(&err_bytes).unwrap();
+    assert_eq!(err.error, "rate_limited");
+
+    // Distinct allowed caller has an isolated quota and succeeds immediately.
+    let (status, _) = post_json(
+        &second_issuer_client,
+        &limited_dest,
+        "/v1/task-grants",
+        &grant_payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 2. Identical pending ceremony open is suppressed with 409
+    //    ceremony_already_pending without consuming a second pending slot
+    //    (distinct-body `PENDING_PER_TREE` = 3 quota is enforced in
+    //    `ceremony_quotas_forged_jwk_pinning_and_nondestructive_staging_rollback`).
+    let open_payload = serde_json::to_vec(&WriteCeremonyRequest {
+        route: ROUTE.to_owned(),
+        subject_token: cluster.root.compact_jws.clone(),
+        body: String::from_utf8(cluster.body.clone()).unwrap(),
+        preview_digest: cluster.preview_digest.to_prefixed(),
+        preview_summary: Some(cluster.preview_summary.clone()),
+        proof: cluster.proof.clone(),
+    })
+    .unwrap();
+    let (status, _) = post_json(
+        &agent_client,
+        &limited_dest,
+        "/v1/write-ceremonies",
+        &open_payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, err_bytes) = post_json(
+        &agent_client,
+        &limited_dest,
+        "/v1/write-ceremonies",
+        &open_payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let err: ErrorResponse = serde_json::from_slice(&err_bytes).unwrap();
+    assert_eq!(err.error, "ceremony_already_pending");
+    assert_eq!(limited_api.pending_count(), 1);
+
+    limited_stop.send(()).ok();
+    desk_stop.send(()).ok();
+    drop(tokio::time::timeout(GENEROUS, limited_task).await);
+    drop(tokio::time::timeout(GENEROUS, desk_task).await);
+    Box::pin(cluster.stop()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authority_enforces_per_actor_task_grant_quota_without_starving_peers() {
+    let cluster = MultiServiceCluster::start().await;
+
+    // Register a second agent in Registry v3 so we can verify one noisy actor
+    // hitting `MAX_GRANTS_PER_ACTOR` (256) never starves another actor.
+    let mut file_v3 = registry_file(&cluster.world, &cluster.approver_key);
+    file_v3.version = 3;
+    let mut peer_agent = file_v3.agents[0].clone();
+    peer_agent.name = BackendName::parse("other-agent").unwrap();
+    peer_agent.spiffe_id = other_agent_id();
+    peer_agent.resource = ResourceUri::parse("https://agents.eval.example/other-agent").unwrap();
+    file_v3 = file_v3.with_agent(peer_agent);
+    let reg_dir = private_dir();
+    let guard = VersionGuard::open(&reg_dir.path().join("v3-versions.json")).unwrap();
+    let reg_v3 = Registry::load(
+        &cluster.world.signed_registry(&file_v3),
+        &cluster.world.roots,
+        &guard,
+        NOW,
+    )
+    .unwrap();
+    cluster.world.reload_registry(&cluster.deployment, &file_v3);
+
+    let entry = reg_v3
+        .approver_by_person(&PersonId::parse("person:requester").unwrap())
+        .unwrap();
+    let credential_id = entry.credentials[0].credential_id.as_str();
+    let rp = RelyingParty::new(webauthn::ORIGIN, webauthn::RP_ID).unwrap();
+    let backend = BackendName::parse(CONNECTOR_NAME).unwrap();
+    let tool = ToolName::parse(WRITE.name()).unwrap();
+    let clause = vec![GrantClause {
+        selector: GrantSelector::Tool { backend, tool },
+        argument: "record_id".to_owned(),
+        bound: GrantBound::Equals(format!("\"{RECORD}\"")),
+    }];
+
+    let mint_grant = |actor: SpiffeId, idx: u32| {
+        let mut raw_txn = [0_u8; 16];
+        raw_txn[12..16].copy_from_slice(&idx.to_be_bytes());
+        let txn = Txn::from_random(raw_txn);
+        let owner = OwnerGrantTicket::open(
+            &reg_v3,
+            txn,
+            cluster.root.claims.sub.clone(),
+            actor,
+            NOW,
+            NOW.plus(common::HOUR),
+            clause.clone(),
+        )
+        .unwrap();
+        let (challenge, digest) = owner.challenge();
+        let assertion = webauthn::build_es256_assertion(
+            &rp,
+            &cluster.approver_key,
+            &challenge,
+            &digest,
+            0x05,
+            idx,
+        );
+        owner
+            .approve(
+                &reg_v3,
+                &rp,
+                &AssertionResponse {
+                    credential_id,
+                    authenticator_data: &assertion.auth_data,
+                    client_data_json: &assertion.client_data_json,
+                    signature: &assertion.signature_der,
+                },
+                idx.saturating_sub(1),
+                NOW,
+            )
+            .unwrap()
+            .0
+    };
+
+    for idx in 1..=256_u32 {
+        assert!(
+            cluster
+                .deployment
+                .install_task_grant(mint_grant(agent(), idx)),
+            "grant {idx} for primary agent should succeed within per-actor quota"
+        );
+    }
+    assert!(
+        !cluster
+            .deployment
+            .install_task_grant(mint_grant(agent(), 257)),
+        "257th live grant for the same actor must be refused"
+    );
+    assert!(
+        cluster
+            .deployment
+            .install_task_grant(mint_grant(other_agent_id(), 258)),
+        "peer actor must still be able to install grants when another actor hits its quota"
+    );
+
     Box::pin(cluster.stop()).await;
 }

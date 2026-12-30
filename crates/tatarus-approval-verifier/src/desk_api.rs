@@ -153,11 +153,14 @@ impl DeskApi {
                     Ok(intake) => intake,
                     Err(response) => return response,
                 };
-                self.intake(intake).await
+                self.intake(intake, caller).await
             }
             (Method::GET, ["v1", "tickets", id]) => {
                 if !self.intake_callers.contains(caller) {
                     return error(StatusCode::FORBIDDEN, "caller_not_allowed");
+                }
+                if let Err(response) = reject_non_empty_body(body).await {
+                    return response;
                 }
                 let Ok(ticket) = TicketId::parse(id) else {
                     return error(StatusCode::NOT_FOUND, "unknown_ticket");
@@ -167,9 +170,27 @@ impl DeskApi {
                     None => error(StatusCode::NOT_FOUND, "unknown_ticket"),
                 }
             }
+            (Method::POST, ["v1", "tickets", id, "void"]) => {
+                if !self.intake_callers.contains(caller) {
+                    return error(StatusCode::FORBIDDEN, "caller_not_allowed");
+                }
+                if let Err(response) = reject_non_empty_body(body).await {
+                    return response;
+                }
+                let Ok(ticket) = TicketId::parse(id) else {
+                    return error(StatusCode::NOT_FOUND, "unknown_ticket");
+                };
+                match self.desk.void_pending_for(&ticket, Some(caller)) {
+                    Ok(status) => json(StatusCode::OK, &status),
+                    Err(refusal) => error(refusal.status(), refusal.code()),
+                }
+            }
             (Method::GET, ["v1", "tickets", id, "page"]) => {
                 if !self.ceremony_callers.contains(caller) {
                     return error(StatusCode::FORBIDDEN, "caller_not_allowed");
+                }
+                if let Err(response) = reject_non_empty_body(body).await {
+                    return response;
                 }
                 let Ok(ticket) = TicketId::parse(id) else {
                     return error(StatusCode::NOT_FOUND, "unknown_ticket");
@@ -217,7 +238,7 @@ impl DeskApi {
                     Ok(intake) => intake,
                     Err(response) => return response,
                 };
-                self.intake_payment(intake).await
+                self.intake_payment(intake, caller).await
             }
             (Method::POST, ["v1", "enrolments"]) | (Method::GET, ["v1", "enrolments", _]) => {
                 match self.enrolment.get() {
@@ -245,7 +266,7 @@ impl DeskApi {
         (intake && ceremony) || (intake && enrolment) || (ceremony && enrolment)
     }
 
-    async fn intake(&self, intake: TicketIntake) -> Response<Full<Bytes>> {
+    async fn intake(&self, intake: TicketIntake, caller: &SpiffeId) -> Response<Full<Bytes>> {
         let pending = match self.desk.prepare(intake) {
             Ok(pending) => pending,
             Err(refusal) => {
@@ -253,13 +274,17 @@ impl DeskApi {
                 return error(refusal.status(), refusal.code());
             }
         };
-        self.notify_then_publish(pending).await
+        self.notify_then_publish(pending, caller).await
     }
 
     /// Takes in a payment ticket as [`DeskApi::intake`] takes in a plain one:
     /// the notice goes out first, and a ticket nobody was told about is never
     /// published.
-    async fn intake_payment(&self, intake: PaymentTicketIntake) -> Response<Full<Bytes>> {
+    async fn intake_payment(
+        &self,
+        intake: PaymentTicketIntake,
+        caller: &SpiffeId,
+    ) -> Response<Full<Bytes>> {
         let pending = match self.desk.prepare_payment(intake.ticket, intake.payment) {
             Ok(pending) => pending,
             Err(refusal) => {
@@ -267,10 +292,15 @@ impl DeskApi {
                 return error(refusal.status(), refusal.code());
             }
         };
-        self.notify_then_publish(pending).await
+        self.notify_then_publish(pending, caller).await
     }
 
-    async fn notify_then_publish(&self, pending: PendingIntake<'_>) -> Response<Full<Bytes>> {
+    async fn notify_then_publish(
+        &self,
+        mut pending: PendingIntake<'_>,
+        caller: &SpiffeId,
+    ) -> Response<Full<Bytes>> {
+        pending.set_creator(caller.clone());
         if let Err(failure) = self.notifier.notify(&pending.notices).await {
             tracing::warn!(%failure, "notice not delivered, ticket discarded");
             return error(StatusCode::SERVICE_UNAVAILABLE, "notice_failed");
@@ -299,6 +329,23 @@ fn desk_result<T: serde::Serialize>(
         Err(refusal) => {
             tracing::info!(code = refusal.code(), %refusal, "ceremony step refused");
             error(refusal.status(), refusal.code())
+        }
+    }
+}
+
+/// Refuses any non-empty request body on bodyless endpoints (`GET` or empty
+/// `POST` control routes) to close request-body smuggling vectors.
+pub(crate) async fn reject_non_empty_body<B>(body: B) -> Result<(), Response<Full<Bytes>>>
+where
+    B: Body<Data = Bytes>,
+{
+    match read_limited(body, 0).await {
+        Ok(_) => Ok(()),
+        Err(tatarus_net::BodyError::TooLarge { .. }) => {
+            Err(error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"))
+        }
+        Err(tatarus_net::BodyError::Read(_) | tatarus_net::BodyError::DeadlineExceeded) => {
+            Err(error(StatusCode::BAD_REQUEST, "body_unreadable"))
         }
     }
 }

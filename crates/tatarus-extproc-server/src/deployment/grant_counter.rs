@@ -48,7 +48,8 @@ impl PostgresGrantCounterConfig {
     ///
     /// # Errors
     /// Returns an error if the file is unreadable, world/group accessible,
-    /// malformed JSON, or names an empty database or writer role.
+    /// malformed JSON, targets an unspecified/multicast IP or port zero, or
+    /// names an invalid PostgreSQL database or writer role identifier.
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = read_private(path, MAX_CONFIG_BYTES).map_err(|err| err.to_string())?;
         let config: Self = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
@@ -109,14 +110,16 @@ impl PostgresGrantCounter {
     /// `tatarus_proof.debit_grant` grants before admitting any traffic.
     ///
     /// # Errors
-    /// Fails closed when mTLS authentication, server SPIFFE pinning, role
-    /// privilege checks, or `tatarus_proof.debit_grant` preparation fails.
+    /// Fails closed when configuration validation, mTLS authentication, server
+    /// SPIFFE pinning, role privilege checks, or `tatarus_proof.debit_grant`
+    /// preparation fails.
     pub async fn connect(
         config: &PostgresGrantCounterConfig,
         identity: Arc<IdentitySource>,
         handle: Handle,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, String> {
+        config.validate()?;
         if !matches!(handle.runtime_flavor(), RuntimeFlavor::MultiThread) {
             return Err("synchronous grant accounting needs a multi-thread runtime".to_owned());
         }
@@ -355,20 +358,64 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_empty_database_or_writer() {
+    fn config_rejects_unspecified_zero_port_multicast_and_bad_identifiers() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pg.json");
-        std::fs::write(
-            &path,
-            r#"{"address":"127.0.0.1:5432","identity":"spiffe://tatarus.example/ns/db/sa/pg","database":" ","writer":"w"}"#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let write_cfg = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            path
+        };
+
+        let valid = write_cfg(
+            "valid.json",
+            r#"{"address":"127.0.0.1:5432","identity":"spiffe://tatarus.example/ns/db/sa/pg","database":"tatarus_proof","writer":"grant_writer-1"}"#,
+        );
+        let parsed = PostgresGrantCounterConfig::load(&valid).unwrap();
+        assert_eq!(parsed.database, "tatarus_proof");
+        assert_eq!(parsed.writer, "grant_writer-1");
+
+        let oversized = "a".repeat(64);
+        let oversized_json = format!(
+            r#"{{"address":"127.0.0.1:5432","identity":"spiffe://tatarus.example/ns/db/sa/pg","database":"{oversized}","writer":"grant_writer"}}"#
+        );
+        for (name, body) in [
+            (
+                "space-db.json",
+                r#"{"address":"127.0.0.1:5432","identity":"spiffe://tatarus.example/ns/db/sa/pg","database":" ","writer":"w"}"#,
+            ),
+            (
+                "zero-port.json",
+                r#"{"address":"127.0.0.1:0","identity":"spiffe://tatarus.example/ns/db/sa/pg","database":"db","writer":"w"}"#,
+            ),
+            (
+                "unspecified-v4.json",
+                r#"{"address":"0.0.0.0:5432","identity":"spiffe://tatarus.example/ns/db/sa/pg","database":"db","writer":"w"}"#,
+            ),
+            (
+                "unspecified-v6.json",
+                r#"{"address":"[::]:5432","identity":"spiffe://tatarus.example/ns/db/sa/pg","database":"db","writer":"w"}"#,
+            ),
+            (
+                "multicast.json",
+                r#"{"address":"224.0.0.1:5432","identity":"spiffe://tatarus.example/ns/db/sa/pg","database":"db","writer":"w"}"#,
+            ),
+            (
+                "bad-writer.json",
+                r#"{"address":"127.0.0.1:5432","identity":"spiffe://tatarus.example/ns/db/sa/pg","database":"db","writer":"w;DROP TABLE x"}"#,
+            ),
+            ("oversized-db.json", oversized_json.as_str()),
+        ] {
+            let path = write_cfg(name, body);
+            assert!(
+                PostgresGrantCounterConfig::load(&path).is_err(),
+                "{name} must be rejected"
+            );
         }
-        assert!(PostgresGrantCounterConfig::load(&path).is_err());
     }
 
     #[test]

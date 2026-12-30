@@ -526,9 +526,9 @@ class CompositeChartTests(unittest.TestCase):
     def test_pod_security_lockdown_invariants(self) -> None:
         for workload in self.workloads:
             spec = workload["spec"]["template"]["spec"]
-            self.assertFalse(spec.get("hostNetwork", False))
-            self.assertFalse(spec.get("hostPID", False))
-            self.assertFalse(spec.get("hostIPC", False))
+            self.assertIs(spec.get("hostNetwork"), False)
+            self.assertIs(spec.get("hostPID"), False)
+            self.assertIs(spec.get("hostIPC"), False)
             self.assertEqual(
                 spec["securityContext"].get("seccompProfile"),
                 {"type": "RuntimeDefault"},
