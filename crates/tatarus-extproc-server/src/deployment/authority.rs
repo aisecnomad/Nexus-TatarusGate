@@ -23,10 +23,20 @@ const CAPACITY: usize = 4096;
 
 type WriteKey = (Txn, SpiffeId, Sha256Digest);
 
+/// Why a staged write left the ready set. The approval stays spent either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriteSpend {
+    /// The matching dispatch selected the approval.
+    Selected,
+    /// The key matched, but registry, subject, backend, or expiry no longer did.
+    BindingMismatch,
+}
+
 #[derive(Default)]
 pub(super) struct Authority {
     grants: Mutex<BTreeMap<(Txn, SpiffeId), VerifiedTaskGrant>>,
     writes: Mutex<BTreeMap<WriteKey, ApprovedWrite>>,
+    spent: Mutex<BTreeMap<WriteKey, WriteSpend>>,
 }
 
 pub(super) struct ApprovedWrite {
@@ -51,6 +61,7 @@ impl ApprovedWrite {
 impl Authority {
     /// Select evidence at most once. Reinstalling evidence cannot spend the
     /// approval twice as only the Token Service holds the redeemable ticket.
+    /// A later deny does not put the approval back.
     pub(super) fn take_write(
         &self,
         claims: &DelegationClaims,
@@ -60,16 +71,34 @@ impl Authority {
         registry: &Registry,
         now: UnixMillis,
     ) -> Option<ApprovedWrite> {
-        let approval =
-            self.writes
-                .lock()
-                .ok()?
-                .remove(&(claims.txn.clone(), actor.clone(), sha256(body)))?;
-        (approval.registry == *registry.digest()
+        let key = (claims.txn.clone(), actor.clone(), sha256(body));
+        let approval = self.writes.lock().ok()?.remove(&key)?;
+        let matched = approval.registry == *registry.digest()
             && approval.subject.sub == claims.sub
             && approval.subject.backend == *backend
-            && approval.subject.expires_at > now)
-            .then_some(approval)
+            && approval.subject.expires_at > now;
+        self.record_spend(
+            key,
+            if matched {
+                WriteSpend::Selected
+            } else {
+                WriteSpend::BindingMismatch
+            },
+        );
+        matched.then_some(approval)
+    }
+
+    fn record_spend(&self, key: WriteKey, reason: WriteSpend) {
+        let Ok(mut spent) = self.spent.lock() else {
+            return;
+        };
+        if spent.len() >= CAPACITY
+            && let Some(oldest) = spent.keys().next().cloned()
+        {
+            spent.remove(&oldest);
+        }
+        spent.insert(key, reason);
+        tracing::info!(?reason, "staged write approval spent");
     }
 
     pub(super) fn grant(

@@ -218,6 +218,8 @@ caller namespace must not also be allowed to reach the token listener. */ -}}
 {{- if or (has $waTgNsName $waReserved) (eq $waTgNsName (get .Values.client.namespaceLabels "kubernetes.io/metadata.name")) }}{{ fail "processor.writeAuthority.taskGrantCallers must select a distinct namespace from the release, client, tokenEntry, walReader and approvalDesk callers" }}{{ end -}}
 {{- $waWcNsName := get $waWcNs "kubernetes.io/metadata.name" -}}
 {{- if or (not (kindIs "string" $waWcNsName)) (empty $waWcNsName) }}{{ fail "processor.writeAuthority.writeCeremonyCallers.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" }}{{ end -}}
+{{- /* The ceremony caller is the agent, which is also a gateway client.
+     It may share the client namespace. Task-grant issuers may not. */ -}}
 {{- if has $waWcNsName $waReserved }}{{ fail "processor.writeAuthority.writeCeremonyCallers must select a distinct namespace from the release, tokenEntry, walReader and approvalDesk callers" }}{{ end -}}
 {{- if eq $waTgNsName $waWcNsName }}{{ fail "processor.writeAuthority.taskGrantCallers and writeCeremonyCallers must select distinct namespaces" }}{{ end -}}
 {{- end -}}

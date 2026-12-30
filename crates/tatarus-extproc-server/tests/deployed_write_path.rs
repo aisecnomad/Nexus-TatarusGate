@@ -2167,3 +2167,258 @@ async fn pending_capacity_reservation_releases_on_desk_error_and_cancellation() 
     drop(tokio::time::timeout(GENEROUS, stub_task).await);
     Box::pin(cluster.stop()).await;
 }
+
+async fn stage_approved_write(cluster: &MultiServiceCluster) {
+    let issuer_client = MtlsClient::new(cluster.grant_issuer_id.clone());
+    let (status, _) = post_json(
+        &issuer_client,
+        &cluster.write_dest,
+        "/v1/task-grants",
+        &canonical_bytes_of(cluster.grant.record()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let agent_client = MtlsClient::new(cluster.agent_id.clone());
+    let open_req = WriteCeremonyRequest {
+        route: ROUTE.to_owned(),
+        subject_token: cluster.root.compact_jws.clone(),
+        body: String::from_utf8(cluster.body.clone()).unwrap(),
+        preview_digest: cluster.preview_digest.to_prefixed(),
+        preview_summary: Some(cluster.preview_summary.clone()),
+        proof: cluster.proof.clone(),
+    };
+    let (status, resp_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        "/v1/write-ceremonies",
+        &serde_json::to_vec(&open_req).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&resp_bytes)
+    );
+    let opened: WriteCeremonyResponse = serde_json::from_slice(&resp_bytes).unwrap();
+    let ticket_id = TicketId::parse(&opened.ticket_id).unwrap();
+    let rule = RuleId::parse(CEDAR_HOLD_RULE).unwrap();
+    let challenge = cluster
+        .remote_desk
+        .challenge(&ticket_id, &rule, CeremonyDecision::Approve)
+        .await
+        .unwrap();
+    let rp = RelyingParty::new(webauthn::ORIGIN, webauthn::RP_ID).unwrap();
+    let expected_h = Sha256Digest::from_hex(opened.h.strip_prefix("sha256:").unwrap()).unwrap();
+    let assertion = webauthn::build_es256_assertion(
+        &rp,
+        &cluster.approver_key,
+        &decode_challenge_id(&challenge.challenge_id),
+        &expected_h,
+        0x05,
+        2,
+    );
+    let entry = cluster
+        .registry
+        .approver_by_person(&PersonId::parse("person:requester").unwrap())
+        .unwrap();
+    cluster
+        .remote_desk
+        .submit(
+            &ticket_id,
+            AssertionSubmission {
+                rule: rule.as_str().to_owned(),
+                decision: CeremonyDecision::Approve,
+                challenge_id: challenge.challenge_id,
+                credential_id: entry.credentials[0].credential_id.as_str().to_owned(),
+                authenticator_data: b64url_encode(&assertion.auth_data),
+                client_data_json: b64url_encode(&assertion.client_data_json),
+                signature: b64url_encode(&assertion.signature_der),
+                entry_code: None,
+                spc_used: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (status, resp_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        &format!("/v1/write-ceremonies/{}/commit", opened.ticket_id),
+        b"",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&resp_bytes)
+    );
+}
+
+fn hold_engine(registry: &Registry) -> tatarus_engine::DecisionEngine {
+    let hold_policy = format!(
+        r#"{TEAM_POLICY}
+@id("approve-annotation")
+@effect("require_approval")
+@approvers("self")
+forbid (principal, action == Tatarus::Action::"tools/call", resource)
+when {{ resource.name == "annotate_record" }}
+unless {{ context.approved_rules.contains("{CEDAR_HOLD_RULE}") }};
+"#
+    );
+    tatarus_engine::DecisionEngine::new(
+        World::policy_store_with_team(registry, &hold_policy),
+        tatarus_engine::BudgetLedger::new(tatarus_engine::BudgetPolicy::default()),
+    )
+}
+
+fn deny_engine(registry: &Registry) -> tatarus_engine::DecisionEngine {
+    let deny_policy = format!(
+        r#"{TEAM_POLICY}
+@id("deny-annotation")
+forbid (principal, action == Tatarus::Action::"tools/call", resource)
+when {{ resource.name == "annotate_record" }};
+"#
+    );
+    tatarus_engine::DecisionEngine::new(
+        World::policy_store_with_team(registry, &deny_policy),
+        tatarus_engine::BudgetLedger::new(tatarus_engine::BudgetPolicy::default()),
+    )
+}
+
+async fn dispatch_refused(
+    envoy: &mut EnvoyClient,
+    world: &World,
+    token: &str,
+    body: &[u8],
+) -> bool {
+    let session = open_session(envoy, &world.agent_certificate, ROUTE, token).await;
+    let mut headers = World::check_headers(token);
+    headers.extend(
+        mcp_headers(&session)
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned())),
+    );
+    let refs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let check = envoy
+        .check(&check_request(
+            Some(world.agent_certificate.clone()),
+            Some(ROUTE),
+            &refs,
+        ))
+        .await;
+    if check.status != 0 {
+        return true;
+    }
+    let Some(response) = check.message else {
+        return true;
+    };
+    if !matches!(response.http_response, Some(HttpResponse::OkResponse(_))) {
+        return true;
+    }
+    let tag = tag_of(&response);
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    let _headers = stream.next().await.expect("a headers response");
+    stream.send(&request_body(body)).await;
+    let reply = stream.next().await.expect("a body response");
+    matches!(reply.response, Some(EnvoyResponse::ImmediateResponse(_)))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denied_dispatch_does_not_restore_the_staged_approval() {
+    let mut cluster = MultiServiceCluster::start().await;
+    stage_approved_write(&cluster).await;
+    cluster
+        .deployment
+        .replace_engine(deny_engine(&cluster.registry));
+    let ca = cluster.ca.take().unwrap();
+    let harness = Harness::start_gateway_as(
+        cluster.deployment.clone(),
+        ca,
+        cluster.world.clock.clone(),
+        cluster.processor_id.clone(),
+        |s| s,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+    assert!(
+        dispatch_refused(
+            &mut envoy,
+            &cluster.world,
+            &cluster.root.compact_jws,
+            &cluster.body,
+        )
+        .await
+    );
+    cluster
+        .deployment
+        .replace_engine(hold_engine(&cluster.registry));
+    assert!(
+        dispatch_refused(
+            &mut envoy,
+            &cluster.world,
+            &cluster.root.compact_jws,
+            &cluster.body,
+        )
+        .await,
+        "a denied dispatch must leave the staged approval spent"
+    );
+    harness.stop().await;
+    Box::pin(cluster.stop()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_caller_cannot_spend_a_staged_approval() {
+    let mut cluster = MultiServiceCluster::start().await;
+    stage_approved_write(&cluster).await;
+    let ca = cluster.ca.as_ref().unwrap();
+    let other = ca
+        .issue_workload(
+            &other_agent_id(),
+            Some(&pod(OTHER_AGENT_POD)),
+            common::HOUR,
+            NOW,
+        )
+        .unwrap();
+    let other_certificate = tatarus_extproc_server::peer::percent_encode(other.cert_chain_pem());
+    let gateway_ca = cluster.ca.take().unwrap();
+    let harness = Harness::start_gateway_as(
+        cluster.deployment.clone(),
+        gateway_ca,
+        cluster.world.clock.clone(),
+        cluster.processor_id.clone(),
+        |s| s,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+    let headers = World::check_headers(&cluster.root.compact_jws);
+    let refs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let check = envoy
+        .check(&check_request(Some(other_certificate), Some(ROUTE), &refs))
+        .await;
+    let refused = check.status != 0
+        || !matches!(
+            check.message.and_then(|message| message.http_response),
+            Some(HttpResponse::OkResponse(_))
+        );
+    assert!(refused, "another caller must be refused before selection");
+    let (stream, reply) = submit_body(
+        &mut envoy,
+        &cluster.world,
+        &cluster.root.compact_jws,
+        &cluster.body,
+    )
+    .await;
+    let (forwarded_body, _) = forwarded(reply);
+    assert_eq!(forwarded_body, cluster.body);
+    drop(stream);
+    harness.stop().await;
+    Box::pin(cluster.stop()).await;
+}
