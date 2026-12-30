@@ -396,9 +396,9 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
 
 fn finalize_vault_reply(
     broker: &mut VaultBroker,
-    pending: tatarus_vault::PendingRelease,
+    pending: tatarus_vault::PendingVaultRelease,
     raw_reply: std::result::Result<tatarus_vault::RawVaultReply, tatarus_vault::VaultError>,
-    finish_now: UnixMillis,
+    finish_now: tatarus_core::UnixMillis,
     request: &TokenExchangeRequest<'_>,
     token: &TokenFacts,
 ) -> Port<ExchangedCredential> {
