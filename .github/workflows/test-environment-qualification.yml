@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       sample_minutes:
-        description: Additional minutes of read observations (0–60). No release claims are awarded.
+        description: Read once now, then once per minute for 0–60 more minutes. Enter one or two digits. No release claims are awarded.
         type: string
         default: '0'
 

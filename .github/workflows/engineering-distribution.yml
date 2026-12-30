@@ -404,21 +404,6 @@ jobs:
           python3 -I -B deploy/rehearsal/commission/qualify_kind.py \
             "$RUNNER_TEMP/engineering-distribution" \
             --output "$RUNNER_TEMP/qualification" --sample-minutes "$SAMPLE_MINUTES"
-          [[ ! -L "$RUNNER_TEMP/qualification" ]]
-          for report in commissioned-read.json run-report.json; do
-            file="$RUNNER_TEMP/qualification/$report"
-            [[ -f "$file" && -s "$file" && ! -L "$file" ]]
-          done
-      - name: Retain only public read diagnostics
-        if: ${{ success() && inputs.read_diagnostics }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-environment-read-diagnostics-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/qualification/commissioned-read.json
-            ${{ runner.temp }}/qualification/run-report.json
-          if-no-files-found: error
-          retention-days: 14
 
       - name: Exercise the test-environment claims with the scanned distribution
         if: inputs.claim_diagnostics
@@ -441,11 +426,68 @@ jobs:
           python3 -I -B deploy/rehearsal/commission/qualify_claims.py \
             "$RUNNER_TEMP/engineering-distribution" \
             --output "$RUNNER_TEMP/qualification" --drill-minutes 60
-          [[ ! -L "$RUNNER_TEMP/qualification" ]]
+
+      - name: Match the diagnostic window and build before retaining either report
+        if: inputs.read_diagnostics || inputs.claim_diagnostics
+        env:
+          SAMPLE_MINUTES: ${{ inputs.sample_minutes }}
+          CLAIM_DIAGNOSTICS: ${{ inputs.claim_diagnostics }}
+        run: |
+          set -euo pipefail
+          reports="$RUNNER_TEMP/qualification"
+          [[ -d "$reports" && ! -L "$reports" ]]
           for report in commissioned-read.json run-report.json; do
-            file="$RUNNER_TEMP/qualification/$report"
+            file="$reports/$report"
             [[ -f "$file" && -s "$file" && ! -L "$file" ]]
           done
+          # Keep the dispatch value as text until the bounded decimal check.
+          [[ "$SAMPLE_MINUTES" =~ ^([0-5]?[0-9]|60)$ ]]
+          jq -es --arg sha "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" \
+            --arg minutes "$SAMPLE_MINUTES" --arg mode "$CLAIM_DIAGNOSTICS" '
+            .[0] as $build | .[1] as $fresh | .[2] as $report |
+            length == 3 and $build.run_id == $run and $build.success == true and
+            $build.source_commit == $sha and $fresh.source_commit == $sha and
+            $build.release_authorized == false and $fresh.release_authorized == false and
+            $fresh.scope == "diagnostic" and $fresh.profile == "test-environment" and
+            $fresh.success == true and $fresh.audit_export_confirmed == true and
+            ($build.distribution_sha256 | test("^[0-9a-f]{64}$")) and
+            ($build.chart_sha256 | test("^[0-9a-f]{64}$")) and
+            $fresh.distribution_sha256 == $build.distribution_sha256 and
+            $fresh.chart_sha256 == $build.chart_sha256 and
+            $report.candidate.commit == $sha and $report.scope == "diagnostic" and
+            $report.profile == "test-environment" and $report.release_authorized == false and
+            $report.accepted_claims == 0 and
+            ($report.claims | keys == ([range(1; 11) | "RC-\(.)"] | sort) and all(.[]; .status == "open")) and
+            $report.cluster_inventory_checked == true and $report.connector_isolation_checked == true and
+            ($report.read_samples | type == "array" and length == (1 + ($minutes | tonumber))) and
+            ($report.read_samples | to_entries | all(.[];
+               (.value.offset_ns | type == "number") and
+               (.value.offset_ns / 60000000000 | floor) == .key and
+               (.value.read | .root_status == 200 and .gateway_status == 200 and
+                 .record_id_matched == true and .record_content_matched == true))) and
+            (if $mode == "true" then
+               $minutes == "0" and $report.claim_diagnostics.annotation_refused == true and
+               ($report.claim_diagnostics.revocation |
+                 .scope == "acknowledgements-only" and .minutes == 60 and
+                 .acknowledgements == 60 and .timing_samples == 60 and
+                 (.elapsed_ns | type == "number" and . >= 3600000000000) and
+                 (.sequences | type == "array" and length == 60 and . == unique and
+                   all(.[]; type == "number" and . > 0 and . == floor)))
+             else $mode == "false" and ($report | has("claim_diagnostics") | not) end)
+          ' "$RUNNER_TEMP/commissioned-read.json" "$reports/commissioned-read.json" "$reports/run-report.json" >/dev/null
+          printf '%s\n' 'The diagnostic window and build match. No release claims were awarded.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retain only public read diagnostics
+        if: ${{ success() && inputs.read_diagnostics }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-environment-read-diagnostics-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/qualification/commissioned-read.json
+            ${{ runner.temp }}/qualification/run-report.json
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Retain only public claim diagnostics
         if: ${{ success() && inputs.claim_diagnostics }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

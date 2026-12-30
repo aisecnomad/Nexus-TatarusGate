@@ -15,7 +15,7 @@
 
 [The Why](#the-why) · [The What](#the-what) · [Current gateway](#what-it-does-today) · [Quick Start](#quick-start) · [Architecture](#architecture-at-a-glance) · [Security Model](docs/security-model.md) · [Policy Guide](docs/policy-guide.md) · [Contributing](CONTRIBUTING.md)
 
-**Pre-Release 1a (in engineering).** Distributed artifacts are unsigned. Production qualification remains **0 of 10** [release claims](docs/release-contract.md) shown on a deployment. Test-environment qualification is a separate count under [ADR 0035](docs/adr/0035-pre-release-1a-test-environment-qualification.md) and is also **0 of 10** until a reviewed run is recorded. [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md).
+**[Pre-Release 1a.2](https://github.com/aisecnomad/Nexus-TatarusGate/releases/tag/v0.1.0-pre.1a.2) is for evaluation.** Its [single-host run](https://github.com/aisecnomad/Nexus-TatarusGate/blob/80a0c89b7e4c24913c0906917cc8b6dcc4728345/docs/engineering-results/fa96832-local.md) passed **10 of 10** checks. The artifacts carry disposable test signatures. [Release 1a](#release-1a) tracks [test-cluster qualification](docs/adr/0035-pre-release-1a-test-environment-qualification.md) (**0 of 10**) and [production qualification](docs/release-contract.md) (**0 of 10**) separately.
 
 </div>
 
@@ -324,6 +324,10 @@ This table summarizes the [proposed editions](docs/background.md#proposed-editio
 ---
 
 ## Release 1a
+
+On [`3d2085c9`](https://github.com/aisecnomad/Nexus-TatarusGate/commit/3d2085c9243d7ee327af5d43f78935a46cf4296b), the [engineering suite](https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/52655768030) passed 48 Rust tests across the ten claim groups and 119 tests of the evidence validators.
+
+On three-node kind clusters, the [read workflow](https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/52655257723) checks authenticated reads at one-minute intervals. The [revocation workflow](https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/52655213819) checks that the gateway refuses an unapproved annotation and collects one revocation acknowledgement per minute for an hour. An acknowledgement confirms that the authority recorded a revocation. The [cluster qualification procedure](docs/how-to/qualify-test-environment-1a.md) also requires independent observations of when the gateway stopped dispatching requests and when the backend last received one.
 
 - [Release 1a contract](docs/release-contract.md) · [Acceptance dashboard](docs/traceability/acceptance.md) · [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md) · [Qualification guide](docs/how-to/qualify-release-1a.md) · [Candidate review](docs/how-to/review-release-candidate.md)
 - [Single-image build](docs/how-to/build-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [Debian 13 `fb040fe`](docs/engineering-results/fb040fe.md)) · [Per-service build](docs/how-to/install-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [retired cluster rehearsal](examples/release-1a/README.md)) · [Commissioned build](deploy/distribution/README.md) ([chart](deploy/helm/tatarusgate/README.md), [`kind` exercise](deploy/rehearsal/commission/README.md)) · [Evaluation bundle](docs/how-to/install-evaluation-bundle.md)
