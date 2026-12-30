@@ -190,7 +190,7 @@ impl IdentityFiles {
 }
 
 /// One peer service: where it is and the identity it must prove.
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct PeerFiles {
     host: String,
@@ -256,8 +256,12 @@ struct RevocationFiles {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FeedFiles {
-    /// The replica to read from.
+    /// The selected member, checked even when every member is read.
     replica: PeerFiles,
+    /// Read each configured writer destination. Existing deployments keep
+    /// reading only the selected replica unless they opt in.
+    #[serde(default)]
+    all_replicas: bool,
     /// Who may write which statements, as the replica holds it. A feed with other grants than
     /// the replica's would attest what the replica refuses.
     grants: Vec<GrantFiles>,
@@ -462,7 +466,7 @@ pub struct Running {
     limits: ServerLimits,
     endpoint: Arc<TokenEndpoint>,
     follower: RevocationFollower,
-    pump: Option<IntentPump>,
+    pumps: Vec<IntentPump>,
     approval_desk: Option<ApprovalDeskServer>,
 }
 
@@ -492,7 +496,7 @@ impl Running {
             .transpose()
     }
 
-    /// Serves until `shutdown` resolves, and runs the revocation follower, the intent pump,
+    /// Serves until `shutdown` resolves, and runs the revocation follower, the intent pumps,
     /// the replacement of the working key and any hosted Approval Desk beside it. The tasks
     /// stop with it.
     pub async fn run(self, shutdown: impl std::future::Future<Output = ()>) {
@@ -501,7 +505,7 @@ impl Running {
         let mut workers = tokio::task::JoinSet::new();
         workers.spawn(self.follower.run());
         workers.spawn(crate::server::rotate_working_keys(self.endpoint.clone()));
-        if let Some(pump) = self.pump {
+        for pump in self.pumps {
             workers.spawn(pump.run());
         }
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
@@ -600,6 +604,9 @@ impl Config {
             !self.receipt_wal.replicas.is_empty(),
             "receipt_wal needs at least one replica"
         );
+        // Validate the fan-out bound, distinct addresses and identities, and
+        // the strict write majority before opening keys or recording versions.
+        self.receipt_wal.replication()?;
         ensure!(
             self.receipt_wal.node_key.is_some() != self.receipt_wal.node_pkcs11.is_some(),
             "receipt_wal requires exactly one of node_key and node_pkcs11"
@@ -613,6 +620,7 @@ impl Config {
             );
         }
         if let Some(feed) = &self.intent_feed {
+            feed.targets(&self.receipt_wal)?;
             ensure!(
                 feed.poll_ms.unwrap_or(DEFAULT_FEED_POLL_MS) >= MIN_FEED_POLL_MS,
                 "intent_feed.poll_ms must be at least {MIN_FEED_POLL_MS}"
@@ -624,18 +632,9 @@ impl Config {
                 !matches!(self.replay, ReplayMode::None),
                 "approval_desk requires an explicit replay store (replay.postgres or single_replica_memory)"
             );
-            let feed = self
-                .intent_feed
+            self.intent_feed
                 .as_ref()
                 .context("approval_desk requires intent_feed")?;
-            ensure!(
-                self.receipt_wal.replicas.iter().any(|peer| {
-                    peer.host == feed.replica.host
-                        && peer.port == feed.replica.port
-                        && peer.identity == feed.replica.identity
-                }),
-                "approval_desk intent_feed must read a configured Receipt WAL replica"
-            );
         }
         match (&self.key_store, &self.pkcs11) {
             (Some(_), None) | (None, Some(_)) => {}
@@ -669,6 +668,8 @@ impl Config {
         now: tatarus_core::UnixMillis,
         embedded_pilot: bool,
     ) -> Result<(TrustRoots, SignedEntryCatalog)> {
+        // Embedders can deserialize Config directly instead of calling load.
+        self.validate()?;
         // Refuse an embedded-only profile before opening keys or recording versions.
         ensure!(
             !self.test_environment_evaluation_custody || embedded_pilot,
@@ -988,18 +989,9 @@ impl Config {
             !matches!(self.replay, ReplayMode::None),
             "approval pilot requires an explicit replay store"
         );
-        let feed = self
-            .intent_feed
+        self.intent_feed
             .as_ref()
             .context("approval pilot requires intent_feed")?;
-        ensure!(
-            self.receipt_wal.replicas.iter().any(|peer| {
-                peer.host == feed.replica.host
-                    && peer.port == feed.replica.port
-                    && peer.identity == feed.replica.identity
-            }),
-            "approval pilot intent_feed must read a configured Receipt WAL replica"
-        );
         let running =
             Box::pin(self.start_inner(Startup::ApprovalPilot(Box::new(registry)))).await?;
         let endpoint = Arc::clone(&running.endpoint);
@@ -1150,15 +1142,16 @@ impl Config {
                 .await?,
             ),
         };
-        let pump = match &self.intent_feed {
-            None => None,
-            Some(feed) => Some(feed.pump(
+        let pumps = match &self.intent_feed {
+            None => Vec::new(),
+            Some(feed) => feed.pumps(
+                &self.receipt_wal,
                 &verified.roots,
-                transport,
-                endpoint.clone(),
-                clock,
+                &transport,
+                &endpoint,
+                &clock,
                 wal_profile,
-            )?),
+            )?,
         };
         Ok(Running {
             listener,
@@ -1166,7 +1159,7 @@ impl Config {
             limits: transport_limits(timeout),
             endpoint,
             follower,
-            pump,
+            pumps,
             approval_desk,
         })
     }
@@ -1211,26 +1204,67 @@ impl WalFiles {
 }
 
 impl FeedFiles {
-    fn pump(
-        &self,
-        roots: &TrustRoots,
-        transport: Arc<MtlsTransport>,
-        endpoint: Arc<TokenEndpoint>,
-        clock: Arc<dyn Clock>,
-        profile: WalProfile,
-    ) -> Result<IntentPump> {
+    /// No extra destinations. Each selected address must prove that exact
+    /// WAL member's identity on every read.
+    fn targets<'a>(&self, wal: &'a WalFiles) -> Result<&'a [PeerFiles]> {
+        let selected = wal
+            .replicas
+            .iter()
+            .find(|peer| **peer == self.replica)
+            .context("intent_feed must read a configured Receipt WAL replica")?;
+        Ok(if self.all_replicas {
+            &wal.replicas
+        } else {
+            std::slice::from_ref(selected)
+        })
+    }
+
+    fn grants_for(&self, peer: &PeerFiles) -> WalAccess {
+        // A verified intent still has to match the gateway's operation and
+        // digest. An outcome can release a reservation by operation alone.
+        // Never extend that authority to a newly observed, possibly orphaned
+        // copy. If the selected log is down the reservation stays held.
         let mut grants = WalAccess::new();
         for grant in &self.grants {
-            grants = grants.allow_writer(grant.workload.clone(), grant.kinds.iter().copied());
+            if peer == &self.replica {
+                grants = grants.allow_writer(grant.workload.clone(), grant.kinds.iter().copied());
+            } else if grant.kinds.contains(&StatementKind::DispatchIntent) {
+                grants =
+                    grants.allow_writer(grant.workload.clone(), [StatementKind::DispatchIntent]);
+            }
         }
-        Ok(IntentPump::new(
-            transport,
-            self.replica.replica()?,
-            tatarus_token_service::IntentFeed::new(roots.clone(), grants).with_profile(profile),
-            endpoint,
-            clock,
-            Duration::from_millis(self.poll_ms.unwrap_or(DEFAULT_FEED_POLL_MS)),
-        ))
+        grants
+    }
+
+    fn pumps(
+        &self,
+        wal: &WalFiles,
+        roots: &TrustRoots,
+        transport: &Arc<MtlsTransport>,
+        endpoint: &Arc<TokenEndpoint>,
+        clock: &Arc<dyn Clock>,
+        profile: WalProfile,
+    ) -> Result<Vec<IntentPump>> {
+        let poll = Duration::from_millis(self.poll_ms.unwrap_or(DEFAULT_FEED_POLL_MS));
+        // A cursor is local to one log. Only the endpoint's operation and
+        // digest registry is shared. Seeing a copy is not a quorum receipt.
+        self.targets(wal)?
+            .iter()
+            .map(|peer| {
+                let feed =
+                    tatarus_token_service::IntentFeed::new(roots.clone(), self.grants_for(peer))
+                        .with_profile(profile);
+                Ok(IntentPump::new(
+                    transport.clone(),
+                    peer.replica()?,
+                    feed,
+                    endpoint.clone(),
+                    clock.clone(),
+                    poll,
+                )
+                .with_intents_only(peer != &self.replica))
+            })
+            .collect()
     }
 }
 
@@ -1308,6 +1342,52 @@ mod tests {
         let mode = |files: WalFiles| files.replication().unwrap().mode();
         assert_eq!(mode(wal(1, None)), ReplicationMode::Single);
         assert_eq!(mode(wal(1, Some(1))), ReplicationMode::Single);
+    }
+
+    #[test]
+    fn an_existing_selector_keeps_one_reader_until_explicit_opt_in() {
+        let wal = wal(3, Some(2));
+        let mut feed: FeedFiles = serde_json::from_value(json!({
+            "replica": {"host": "127.0.0.1", "port": 7001,
+                        "identity": "spiffe://prod.example/ns/wal/sa/replica-1"},
+            "grants": [],
+        }))
+        .unwrap();
+        assert!(feed.targets(&wal).unwrap() == std::slice::from_ref(&wal.replicas[1]));
+        feed.all_replicas = true;
+        assert!(feed.targets(&wal).unwrap() == wal.replicas);
+        feed.replica.port = 7002;
+        assert!(feed.targets(&wal).is_err());
+    }
+
+    #[test]
+    fn additional_readers_cannot_release_reservations_or_add_intent_writers() {
+        let wal = wal(3, Some(2));
+        let feed: FeedFiles = serde_json::from_value(json!({
+            "replica": {"host": "127.0.0.1", "port": 7001,
+                        "identity": "spiffe://prod.example/ns/wal/sa/replica-1"},
+            "all_replicas": true,
+            "grants": [
+                {"workload": "spiffe://prod.example/ns/tg/sa/processor",
+                 "kinds": ["dispatch_intent", "dispatch_outcome"]},
+                {"workload": "spiffe://prod.example/ns/tg/sa/other",
+                 "kinds": ["dispatch_outcome"]},
+            ],
+        }))
+        .unwrap();
+        let processor = &feed.grants[0].workload;
+        let other = &feed.grants[1].workload;
+        for (index, peer) in feed.targets(&wal).unwrap().iter().enumerate() {
+            let grants = feed.grants_for(peer);
+            assert!(grants.may_write_kind(processor, StatementKind::DispatchIntent));
+            assert!(!grants.may_write_kind(other, StatementKind::DispatchIntent));
+            for writer in [processor, other] {
+                assert_eq!(
+                    grants.may_write_kind(writer, StatementKind::DispatchOutcome),
+                    index == 1
+                );
+            }
+        }
     }
 
     #[test]

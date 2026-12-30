@@ -399,14 +399,19 @@ impl PostgresReplay {
                 .ssl_mode(SslMode::Disable)
                 .options(session_options());
             let session = Session::open(&config, encrypted).await?;
+            // Run each one-shot privilege check in a single round trip.
+            // Only the admission statements need a reusable prepared handle.
             let allowed: bool = session
                 .client
-                .query_one(
+                .query_typed_one(
                     WRITER,
                     &[
-                        &matches!(purpose, WriterPurpose::Replay),
-                        &matches!(purpose, WriterPurpose::GrantCounter),
-                        &matches!(purpose, WriterPurpose::AuthenticatorCounter),
+                        (&matches!(purpose, WriterPurpose::Replay), Type::BOOL),
+                        (&matches!(purpose, WriterPurpose::GrantCounter), Type::BOOL),
+                        (
+                            &matches!(purpose, WriterPurpose::AuthenticatorCounter),
+                            Type::BOOL,
+                        ),
                     ],
                 )
                 .await
@@ -579,7 +584,7 @@ impl PostgresReplay {
                 .ok_or(ReplayError::Unavailable)?;
             let allowed: bool = session
                 .client
-                .query_one(privileges, &[])
+                .query_typed_one(privileges, &[])
                 .await
                 .and_then(|row| row.try_get(0))
                 .map_err(|_| ReplayError::Unavailable)?;

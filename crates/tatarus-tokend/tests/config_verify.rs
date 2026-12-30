@@ -499,6 +499,53 @@ fn pilot_config(deployment: &Deployment) -> Value {
     config
 }
 
+#[test]
+fn intent_feeds_use_only_the_checked_receipt_wal_topology() {
+    let deployment = Deployment::new();
+    let mut config = pilot_config(&deployment);
+    let peers: Vec<_> = (0..3u16)
+        .map(|n| {
+            json!({
+                "host": "127.0.0.1", "port": 7000u16.saturating_add(n),
+                "identity": spiffe("tatarus-system", &format!("wal-{n}")),
+            })
+        })
+        .collect();
+    config["receipt_wal"]["replicas"] = json!(peers);
+    config["receipt_wal"]["quorum"] = json!(2);
+    for enabled in [false, true] {
+        config["intent_feed"]["all_replicas"] = json!(enabled);
+        deployment.load(&config).unwrap().check().unwrap();
+        for (part, other) in [
+            ("host", json!("elsewhere.example")),
+            ("port", json!(7001)),
+            ("identity", json!(spiffe("tatarus-system", "wal-1"))),
+        ] {
+            let mut wrong = config.clone();
+            wrong["intent_feed"]["replica"][part] = other;
+            assert!(
+                refused(deployment.load(&wrong).map(drop))
+                    .contains("configured Receipt WAL replica")
+            );
+            let direct: Config = serde_json::from_value(wrong).unwrap();
+            assert!(refused(direct.check()).contains("configured Receipt WAL replica"));
+        }
+    }
+    for value in [Value::Null, json!(1), json!("true")] {
+        let mut wrong = config.clone();
+        wrong["intent_feed"]["all_replicas"] = value;
+        assert!(deployment.load(&wrong).is_err());
+    }
+    for part in ["identity", "port"] {
+        let mut duplicate = config.clone();
+        duplicate["receipt_wal"]["replicas"][2][part] = peers[1][part].clone();
+        assert!(deployment.load(&duplicate).is_err());
+    }
+    config["receipt_wal"]["quorum"] = json!(1);
+    assert!(deployment.load(&config).is_err());
+    assert!(state_files(&deployment).is_empty());
+}
+
 #[tokio::test]
 async fn test_environment_custody_cannot_be_enabled_by_a_standalone_daemon() {
     let deployment = Deployment::new();
@@ -562,14 +609,7 @@ async fn approval_pilot_rejects_invalid_startup_before_recording_versions() {
     }
     let mut wrong = config.clone();
     wrong["intent_feed"]["replica"]["port"] = json!(7001);
-    let result = Box::pin(
-        deployment
-            .load(&wrong)
-            .unwrap()
-            .start_approval_pilot(bind, pilot_registry(&deployment, false)),
-    )
-    .await;
-    assert!(refused(result).contains("configured Receipt WAL replica"));
+    assert!(refused(deployment.load(&wrong).map(drop)).contains("configured Receipt WAL replica"));
 
     let mut wrong = config.clone();
     wrong["intent_feed"]["grants"][0]["kinds"] = json!(["dispatch_outcome"]);

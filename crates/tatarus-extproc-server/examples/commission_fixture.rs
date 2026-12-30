@@ -781,6 +781,7 @@ fn generate_read_fixture(mode: FixtureMode) -> Result<()> {
         },
         "intent_feed":{
             "replica":peers.first().context("WAL peer")?,
+            "all_replicas":true,
             "grants":[{"workload":engine(),"kinds":["dispatch_intent","dispatch_outcome"]},
                       {"workload":token_service_id(),"kinds":["mint_record","approval_use"]}],
             "poll_ms":200
