@@ -10,11 +10,18 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::{Clock, OperationId, Sha256Digest, SystemClock, UnixMillis};
 
+mod arrivals;
 mod snapshot;
+use arrivals::ArrivalBook;
+pub use arrivals::{
+    ARRIVAL_LOG_FILE, ArrivalAttribution, ArrivalKind, ArrivalRecord, ChainedArrival,
+    DEFAULT_MAX_ARRIVAL_BYTES, MAX_ARRIVAL_BYTES_CEILING, verify_arrival_log,
+};
 use snapshot::Snapshot;
 
 use crate::record::{
@@ -114,6 +121,16 @@ pub trait BackendPort: Send + Sync {
     /// The internal read.
     fn read(&self, id: &RecordId) -> BackendFuture<'_, Record>;
 
+    /// The internal read carrying verified connector attribution so the
+    /// backend store can independently stamp and journal the arrival.
+    fn read_attributed(
+        &self,
+        id: &RecordId,
+        _attribution: &ArrivalAttribution,
+    ) -> BackendFuture<'_, Record> {
+        self.read(id)
+    }
+
     /// Resolve a previously sent write without attempting another effect.
     /// An implementation unable to attest a commit must report uncertainty.
     fn resolve(&self, _operation: &OperationId) -> BackendFuture<'_, JournalEntry> {
@@ -130,6 +147,19 @@ pub trait BackendPort: Send + Sync {
         key: IdempotencyKey,
         context: &WriteContext,
     ) -> BackendFuture<'_, Annotation>;
+
+    /// Check and commit a reversible write while independently recording its
+    /// backend arrival attribution.
+    fn annotate_attributed(
+        &self,
+        id: &RecordId,
+        text: NoteText,
+        key: IdempotencyKey,
+        context: &WriteContext,
+        _attribution: &ArrivalAttribution,
+    ) -> BackendFuture<'_, Annotation> {
+        self.annotate(id, text, key, context)
+    }
 }
 
 /// One line of the backend's journal: what was written, and whether the
@@ -179,6 +209,7 @@ impl JournalEntry {
 #[derive(Debug)]
 pub struct MemoryBackend {
     state: Mutex<State>,
+    arrivals: Mutex<ArrivalBook>,
     clock: Arc<dyn Clock>,
     snapshot: Option<Snapshot>,
 }
@@ -209,6 +240,7 @@ impl MemoryBackend {
     pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
         Self {
             state: Mutex::default(),
+            arrivals: Mutex::new(ArrivalBook::memory(DEFAULT_MAX_ARRIVAL_BYTES)),
             clock,
             snapshot: None,
         }
@@ -228,6 +260,28 @@ impl MemoryBackend {
         seed: Option<Vec<Record>>,
         clock: Arc<dyn Clock>,
     ) -> std::io::Result<Self> {
+        Self::open_durable_with_max_arrival_bytes(
+            directory,
+            owner,
+            seed,
+            clock,
+            DEFAULT_MAX_ARRIVAL_BYTES,
+        )
+    }
+
+    /// Open the service's durable record store with an explicit arrival ledger
+    /// size ceiling (bounded by [`MAX_ARRIVAL_BYTES_CEILING`]).
+    ///
+    /// # Errors
+    /// Refuses an in-use, non-private, corrupted, or tampered store or arrival
+    /// ledger, a second initialization, or a seed exceeding record bounds.
+    pub fn open_durable_with_max_arrival_bytes(
+        directory: &Path,
+        owner: u32,
+        seed: Option<Vec<Record>>,
+        clock: Arc<dyn Clock>,
+        max_arrival_bytes: u64,
+    ) -> std::io::Result<Self> {
         let mut backend = Self::with_clock(clock);
         backend.snapshot = Some(if let Some(records) = seed {
             for record in records {
@@ -243,7 +297,18 @@ impl MemoryBackend {
             backend.state = Mutex::new(snapshot.load()?);
             snapshot
         });
+        backend.arrivals = Mutex::new(ArrivalBook::open_durable(
+            directory,
+            owner,
+            max_arrival_bytes,
+        )?);
         Ok(backend)
+    }
+
+    /// Return the backend's hash-chained arrival ledger entries, oldest first.
+    #[must_use]
+    pub fn arrivals(&self) -> Vec<ChainedArrival> {
+        self.lock_arrivals().entries()
     }
 
     /// Adds or replaces a record. Its notes are taken as given and are not
@@ -349,10 +414,58 @@ impl MemoryBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn lock_arrivals(&self) -> std::sync::MutexGuard<'_, ArrivalBook> {
+        self.arrivals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn now_wall_time(&self) -> (u64, u32, UnixMillis) {
+        let ms = self.clock.now();
+        let (secs, subsec_ns) = SystemTime::now().duration_since(UNIX_EPOCH).map_or_else(
+            |_| {
+                let non_neg_ms = u64::try_from(ms.0.max(0)).unwrap_or(0);
+                let secs = non_neg_ms / 1_000;
+                let subsec_ns =
+                    u32::try_from((non_neg_ms % 1_000).saturating_mul(1_000_000)).unwrap_or(0);
+                (secs, subsec_ns)
+            },
+            |d| (d.as_secs(), d.subsec_nanos()),
+        );
+        (secs, subsec_ns, ms)
+    }
+
     pub(crate) fn read_now(&self, id: &RecordId) -> Result<Record, BackendError> {
-        let state = self.lock();
-        self.check_store().map_err(|_| BackendError::Unavailable)?;
-        state.records.get(id).cloned().ok_or(BackendError::NotFound)
+        self.read_attributed_now(id, None)
+    }
+
+    pub(crate) fn read_attributed_now(
+        &self,
+        id: &RecordId,
+        attribution: Option<&ArrivalAttribution>,
+    ) -> Result<Record, BackendError> {
+        let record = {
+            let state = self.lock();
+            self.check_store().map_err(|_| BackendError::Unavailable)?;
+            state
+                .records
+                .get(id)
+                .cloned()
+                .ok_or(BackendError::NotFound)?
+        };
+        if let Some(attr) = attribution {
+            let (secs, subsec_ns, arrived_at_ms) = self.now_wall_time();
+            let mut arrivals = self.lock_arrivals();
+            arrivals.record(
+                secs,
+                subsec_ns,
+                arrived_at_ms,
+                ArrivalKind::Read,
+                id.clone(),
+                attr.clone(),
+            )?;
+        }
+        Ok(record)
     }
 
     pub(crate) fn annotate_now(
@@ -361,6 +474,17 @@ impl MemoryBackend {
         text: NoteText,
         key: IdempotencyKey,
         context: &WriteContext,
+    ) -> Result<Annotation, BackendError> {
+        self.annotate_attributed_now(id, text, key, context, None)
+    }
+
+    pub(crate) fn annotate_attributed_now(
+        &self,
+        id: &RecordId,
+        text: NoteText,
+        key: IdempotencyKey,
+        context: &WriteContext,
+        attribution: Option<&ArrivalAttribution>,
     ) -> Result<Annotation, BackendError> {
         let mut state = self.lock();
         self.check_store()?;
@@ -397,9 +521,14 @@ impl MemoryBackend {
         if self.clock.now() >= evidence.expires_at {
             return Err(BackendError::Expired);
         }
+        if attribution.is_some() {
+            // Check arrival log capacity before committing the record mutation
+            // so a full arrival journal refuses pre-commit cleanly.
+            self.lock_arrivals().check_capacity()?;
+        }
         // All fallible validation precedes the only state change, under
         // the same lock as the version and independent replay checks.
-        self.change(&mut state, Some(evidence.expires_at), |state| {
+        let annotation = self.change(&mut state, Some(evidence.expires_at), |state| {
             state.next_note = next_note;
             state.journal.push(JournalEntry {
                 evidence: evidence.clone(),
@@ -413,7 +542,24 @@ impl MemoryBackend {
                 note: note_id,
                 replayed: false,
             })
-        })
+        })?;
+        if let Some(attr) = attribution {
+            let (secs, subsec_ns, arrived_at_ms) = self.now_wall_time();
+            // The record mutation is already durable. If persisting the arrival
+            // fails now, report OutcomeUnknown (never Unavailable) so the
+            // connector keeps the credential spent and resolves against commits.
+            self.lock_arrivals()
+                .record(
+                    secs,
+                    subsec_ns,
+                    arrived_at_ms,
+                    ArrivalKind::Annotation,
+                    id.clone(),
+                    attr.clone(),
+                )
+                .map_err(|_| BackendError::OutcomeUnknown)?;
+        }
+        Ok(annotation)
     }
 }
 
@@ -428,6 +574,15 @@ impl BackendPort for MemoryBackend {
         Box::pin(async move { result })
     }
 
+    fn read_attributed(
+        &self,
+        id: &RecordId,
+        attribution: &ArrivalAttribution,
+    ) -> BackendFuture<'_, Record> {
+        let result = self.read_attributed_now(id, Some(attribution));
+        Box::pin(async move { result })
+    }
+
     fn annotate(
         &self,
         id: &RecordId,
@@ -436,6 +591,18 @@ impl BackendPort for MemoryBackend {
         context: &WriteContext,
     ) -> BackendFuture<'_, Annotation> {
         let result = self.annotate_now(id, text, key, context);
+        Box::pin(async move { result })
+    }
+
+    fn annotate_attributed(
+        &self,
+        id: &RecordId,
+        text: NoteText,
+        key: IdempotencyKey,
+        context: &WriteContext,
+        attribution: &ArrivalAttribution,
+    ) -> BackendFuture<'_, Annotation> {
+        let result = self.annotate_attributed_now(id, text, key, context, Some(attribution));
         Box::pin(async move { result })
     }
 }
