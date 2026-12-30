@@ -36,6 +36,7 @@ use crate::approvals::{ApprovalDesk, ApprovalEvidence, ApprovalRefusal};
 use crate::claims::{ResourceVerifyError, verify_token_cryptography_and_profile};
 use crate::entry_file::MinimalAgentEntry;
 
+mod issuance;
 mod transaction;
 
 /// The least time that must be left before a call's deadline for a token to be minted for
@@ -1042,6 +1043,12 @@ impl TokenService {
         let approval_use = session.approval_use;
         if let Some((pod, state)) = pod_binding {
             self.bind_pod(pod, state);
+        }
+        if let Some(publish) = self.issuance_check.take()
+            && roots.custody() == tatarus_core::KeyCustody::Evaluation
+            && let Some(report) = issuance::observe(parent, &issued.claims, &core_target)
+        {
+            publish(&report);
         }
 
         Ok(MintedToken {

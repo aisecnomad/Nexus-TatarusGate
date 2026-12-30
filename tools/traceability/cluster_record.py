@@ -259,6 +259,15 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
     if flags & TEST_OPTIONS and not (qualification == profile.TEST_ENVIRONMENT
                                      and container == "processor" and deployment.adapters and PILOT in flags):
         refusals.append(f"{name}/{container} uses approval pilot options outside an armed test environment")
+    for probe, role, enabled in (
+        ("delegation", "connector", deployment.delegation_check),
+        ("publication", "processor", deployment.publication_check),
+    ):
+        flag = f"--test-environment-{probe}-check"
+        observed = [arg for arg in args if arg.partition("=")[0] == flag]
+        expected = enabled and container == role
+        if observed != ([flag] if expected else []) or (expected and qualification != profile.TEST_ENVIRONMENT):
+            refusals.append(f"{role} {probe} check differs from the test deployment")
     timing = [arg for arg in args if arg.partition("=")[0] == "--drill-timing"]
     if timing != (["--drill-timing"] if container == "revocation" and deployment.drill_timing else []):
         refusals.append("revocation drill timing differs from the manifest")
