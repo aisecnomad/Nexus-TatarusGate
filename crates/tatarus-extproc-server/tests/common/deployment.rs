@@ -315,6 +315,25 @@ pub fn floor_probe() -> ToolEntry {
     ])
 }
 
+/// The denial control shares the permitted read's installed Registry.
+/// Pin the connector's real annotation schema. The signed entry catalog
+/// still admits only reads, and the connector has no annotation task.
+pub fn classified_annotation() -> ToolEntry {
+    let mut entry =
+        tool("annotate_record", "records:write", Effect::Additive).with_action_classes(vec![
+            ActionClass::InternalRecord,
+            ActionClass::CodeExecution,
+        ]);
+    entry.definition = tatarus_canon::from_serde_json(
+        &tatarus_connector::tools::Tool::AnnotateRecord.definition(),
+    )
+    .unwrap();
+    entry.pin = tatarus_registry::pin::pin_tool_definition(&entry.definition).unwrap();
+    entry.record_argument = Some("record_id".to_owned());
+    entry.idempotency_key_argument = Some("idempotency_key".to_owned());
+    entry
+}
+
 /// A valid, namespace-confined team rule that fails at evaluation only on
 /// the probe read. A dispatchable call has at least one hop remaining, so
 /// adding the largest signed Cedar integer overflows. The permit still

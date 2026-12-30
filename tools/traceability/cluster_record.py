@@ -51,6 +51,9 @@ COMMANDS = {
 }
 PILOT = "--engineering-approval-pilot"
 TEST_OPTIONS = {PILOT, "--test-environment-approval-listen", "--test-environment-evaluation-custody"}
+CALLER_FLAGS = {"--task-grant-caller", "--write-ceremony-caller"}
+WRITE_AUTHORITY_FLAGS = {"--write-authority-listen", "--approval-desk-address"} | CALLER_FLAGS
+RELYING_PARTY_FLAGS = {"--approval-origin", "--approval-rp-id"}
 # The standalone node check can omit Pods. Every supplied document, including
 # JSON null, must go through the Pod inventory validator.
 _PODS_OMITTED = object()
@@ -261,17 +264,42 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
     if flags & TEST_OPTIONS and not (qualification == profile.TEST_ENVIRONMENT
                                      and container == "processor" and deployment.adapters and PILOT in flags):
         refusals.append(f"{name}/{container} uses approval pilot options outside an armed test environment")
+    for probe, role, enabled in (
+        ("delegation", "connector", deployment.delegation_check),
+        ("publication", "processor", deployment.publication_check),
+    ):
+        flag = f"--test-environment-{probe}-check"
+        observed = [arg for arg in args if arg.partition("=")[0] == flag]
+        expected = enabled and container == role
+        if observed != ([flag] if expected else []) or (expected and qualification != profile.TEST_ENVIRONMENT):
+            refusals.append(f"{role} {probe} check differs from the test deployment")
     timing = [arg for arg in args if arg.partition("=")[0] == "--drill-timing"]
     if timing != (["--drill-timing"] if container == "revocation" and deployment.drill_timing else []):
         refusals.append("revocation drill timing differs from the manifest")
     options = deployment.options.get(container, ())
+    if any(option[0] == "--write-authority-listen" for option in options):
+        if flags & (TEST_OPTIONS | {"--annotation-authority", "--annotation-task", "--"}):
+            refusals.append("processor mixes write authority with options outside the chart")
+        # The chart emits a separate flag and literal value for every caller, in
+        # order. Include even --flag=value so it cannot hide an extra principal.
+        for flag in sorted(CALLER_FLAGS):
+            actual = [args[i:i + 2] for i, arg in enumerate(args) if arg.partition("=")[0] == flag]
+            if actual != [option for option in options if option[0] == flag]:
+                refusals.append(f"processor has different {flag} enrollment than the manifest")
+    else:
+        # The standalone annotation host and the older approval pilot share
+        # the origin and RP flags, but neither opens the mTLS authority port.
+        legacy = container == "processor" and deployment.adapters and (
+            PILOT in flags or "--annotation-authority" in flags)
+        if flags & WRITE_AUTHORITY_FLAGS or (flags & RELYING_PARTY_FLAGS and not legacy):
+            refusals.append(f"{name}/{container} declares write authority outside the manifest")
     if "--expected-desk-port" in flags and not any(opt[0] == "--expected-desk-port" for opt in options):
         refusals.append(f"{name}/{container} declares an approval Desk outside the manifest")
     for sensitive in ("--write-authority-listen", "--grant-counter-dir", "--grant-counter-postgres"):
         if sensitive in flags and not any(opt[0] == sensitive for opt in options):
             refusals.append(f"{name}/{container} declares {sensitive} outside the manifest")
     refusals += [f"{name} is not started with the manifest's {option[0]}"
-                 for option in options if not given(args, option)]
+                 for option in options if option[0] not in CALLER_FLAGS and not given(args, option)]
     return refusals
 
 

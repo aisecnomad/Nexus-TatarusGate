@@ -316,7 +316,33 @@ def new_cluster(private):
         checked("kind", "delete", "cluster", "--name", name, "--kubeconfig", kubeconfig, timeout=180)
 
 
-def values(service, envoy, roots, wal_access, *, drill_timing=False):
+def authority_values(caller):
+    """Open only the ceremony role to the checker, never the task issuer or Desk.
+
+    The other selectors name distinct empty namespaces. The fixture issues
+    no grant-issuer SVID and has no active verifier or notification service.
+    """
+    def isolated(role):
+        return {"namespaceLabels": {"kubernetes.io/metadata.name": "commissioned-" + role},
+                "podLabels": {"tatarusgate.io/role": role}}
+
+    return {
+        "processor": {"writeAuthority": {
+            "enabled": True, "port": 9444,
+            "approvalOrigin": "https://approve.drill.example", "approvalRpId": "approve.drill.example",
+            "taskGrantSpiffeIds": [DOMAIN + "ns/authority/sa/grant-issuer"],
+            "writeCeremonySpiffeIds": [AGENT_IDENTITY],
+            "taskGrantCallers": isolated("grant-issuer"), "writeCeremonyCallers": caller,
+        }},
+        "tokend": {"approvalDesk": {
+            "enabled": True, "port": 8444, "allowProcessorIntake": True,
+            "ceremonyCallers": isolated("verifier"),
+        }},
+        "externalDependencies": {"notifier": {**isolated("notifier"), "port": 8443}},
+    }
+
+
+def values(service, envoy, roots, wal_access, *, drill_timing=False, authority=False):
     selectors = {
         "namespaceLabels": {"kubernetes.io/metadata.name": OBSERVERS_NAMESPACE},
         "podLabels": {"tatarusgate.io/commission-caller": "true"},
@@ -368,6 +394,7 @@ def values(service, envoy, roots, wal_access, *, drill_timing=False):
         "client": selectors,
         "tokenEntry": selectors,
         "walReader": reader,
+        **(authority_values(selectors) if authority else {}),
     }
 
 
@@ -673,7 +700,7 @@ def resolve_gateway_pod(pods):
     return matches[0]
 
 
-def fixtures(mode, directory, service, client):
+def fixtures(mode, directory, service, client, *, conformance=None):
     env = dict(
         os.environ,
         FIXTURE_OUTPUT=str(directory),
@@ -683,6 +710,8 @@ def fixtures(mode, directory, service, client):
         FIXTURE_CLIENT_IMAGE_SHA256=client.split("@sha256:")[1],
         FIXTURE_POD_UIDS=str(directory / "pod-uids.json"),
     )
+    if conformance is not None:
+        env["FIXTURE_CONFORMANCE_SHA256"] = conformance
     checked(
         "cargo",
         "run",
@@ -908,6 +937,10 @@ def verified_pods(pods, logical_uids, gateway_pod_name, images, auditor_stage="e
         ids = {}
         for container, reference in expected.items():
             actual = containers[container]
+            # A restarted process could lose the log of an earlier attempt
+            # without the Pod UID changing. Never infer a single run from it.
+            if type(actual.get("restartCount")) is not int or actual["restartCount"] != 0:
+                raise RuntimeError("container restarted during commissioning: " + actual_name + "/" + container)
             if not actual["ready"] or actual["imageID"].split("@")[-1] != reference.split("@")[-1]:
                 raise RuntimeError("container image or readiness mismatch: " + actual_name + "/" + container)
             ids[container] = reference
@@ -916,6 +949,10 @@ def verified_pods(pods, logical_uids, gateway_pod_name, images, auditor_stage="e
         raise RuntimeError("WAL replicas did not occupy three distinct nodes")
     receipt["auditor"] = verified_auditor(pods[AUDITOR], logical_uids[AUDITOR], images, auditor_stage)
     return receipt
+
+
+def public_pods(verified):
+    return {role: {"images": info["images"]} for role, info in verified.items()}
 
 
 def await_auditor(kube):
@@ -932,7 +969,7 @@ def await_auditor(kube):
     raise RuntimeError("the auditor Pod did not reach its waiting init container")
 
 
-def verify_services(services, pods, gateway_name, release):
+def verify_services(services, pods, gateway_name, release, *, authority=False):
     """Bind every Calico observation to the intended workload and named port."""
     expected_names = {f"{release}-{role}" for role in ROLES}
     if len(services) != len(ROLES) or {s["metadata"]["name"] for s in services} != expected_names:
@@ -963,27 +1000,34 @@ def verify_services(services, pods, gateway_name, release):
         if matched != [wanted]:
             raise RuntimeError(f"Service {name} must select only {wanted}")
         port = 9443 if role == "processor" else 8443
+        expected = {"tls": port}
+        if authority and role == "processor":
+            expected["write-authority"] = 9444
+        if authority and role == "tokend":
+            expected["desk"] = 8444
         bindings = spec.get("ports", [])
-        if len(bindings) != 1 or any(
-            bindings[0].get(key) != value
-            for key, value in {"name": "tls", "protocol": "TCP", "port": port, "targetPort": "tls"}.items()
-        ) or bindings[0].get("nodePort"):
+        if (len(bindings) != len(expected)
+                or {b.get("name") for b in bindings} != set(expected)
+                or any(b.get("protocol") != "TCP" or b.get("nodePort")
+                       or b.get("targetPort") != b["name"] or b.get("port") != expected[b["name"]]
+                       for b in bindings)):
             raise RuntimeError(f"unexpected TLS Service port for {name}")
         listeners = [
-            (container["name"], listener.get("protocol"), listener.get("containerPort"), listener.get("hostPort"))
+            (container["name"], listener.get("name"), listener.get("protocol"),
+             listener.get("containerPort"), listener.get("hostPort"))
             for container in pods[wanted]["spec"]["containers"]
             for listener in container.get("ports", [])
-            if listener.get("name") == "tls"
         ]
-        if listeners != [(component, "TCP", port, None)]:
+        wanted_ports = {(component, key, "TCP", number, None) for key, number in expected.items()}
+        if len(listeners) != len(expected) or set(listeners) != wanted_ports:
             raise RuntimeError(f"wrong target container or TLS port for {name}")
         ports[role] = port
     return ports
 
 
-def service_ports(kube, pods, gateway_name):
+def service_ports(kube, pods, gateway_name, *, authority=False):
     services = json.loads(output(*kube, "get", "services", "-o", "json"))["items"]
-    return verify_services(services, pods, gateway_name, RELEASE)
+    return verify_services(services, pods, gateway_name, RELEASE, authority=authority)
 
 
 def tcp_probe(kube, from_pod, host, port, container=None):
@@ -1022,9 +1066,9 @@ def tcp_probe(kube, from_pod, host, port, container=None):
     return markers[0].decode("ascii")
 
 
-def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
+def verify_network_isolation(kube, pods, gateway_pod_name, client_image, *, authority=False):
     """Exercise live Calico L3/L4 NetworkPolicy across caller, auditor, gateway, processor, and connector pods."""
-    ports = service_ports(kube, pods, gateway_pod_name)
+    ports = service_ports(kube, pods, gateway_pod_name, authority=authority)
     ips = {"gateway": pods[gateway_pod_name]["status"]["podIP"]}
     for role in STATEFUL_ROLES:
         ips[role] = pods[stateful_pod_name(role)]["status"]["podIP"]
@@ -1057,15 +1101,16 @@ def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
                 timeout=130,
             )
 
-        def expect(label, src_pod, target_role, expected_state):
+        def expect(label, src_pod, target_role, expected_state, *, port=None):
             # The auditor Pod waits in its first init container until the read is done.
             container = "wait" if src_pod == AUDITOR else None
             source = observer_kube(kube) if src_pod in (CHECKER, AUDITOR) else kube
-            state = tcp_probe(source, src_pod, ips[target_role], ports[target_role], container)
+            port = ports[target_role] if port is None else port
+            state = tcp_probe(source, src_pod, ips[target_role], port, container)
             observed[label] = state
             if state != expected_state:
                 raise RuntimeError(
-                    f"Calico isolation check {label} ({src_pod} -> {target_role}:{ports[target_role]}) "
+                    f"Calico isolation check {label} ({src_pod} -> {target_role}:{port}) "
                     f"returned {state!r}, expected {expected_state!r}"
                 )
 
@@ -1084,6 +1129,18 @@ def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
         # The audit reader's own path: the three WAL replicas and nothing else.
         for wal in WALS:
             expect(f"auditor_to_{wal}", AUDITOR, wal, "open")
+
+        if authority:
+            # A denied Desk connection is meaningful only while its intended
+            # caller can reach the same listener on both sides of the test.
+            expect("caller_to_authority", CHECKER, "processor", "open", port=9444)
+            expect("processor_to_desk", PROCESSOR_PROBE, "tokend", "open", port=8444)
+            expect("caller_to_desk_denied", CHECKER, "tokend", "timeout", port=8444)
+            for label, src in (("gateway", GATEWAY_PROBE), ("connector", CONNECTOR_PROBE), ("auditor", AUDITOR)):
+                expect(label + "_to_authority_denied", src, "processor", "timeout", port=9444)
+                expect(label + "_to_desk_denied", src, "tokend", "timeout", port=8444)
+            expect("post_caller_to_authority", CHECKER, "processor", "open", port=9444)
+            expect("post_processor_to_desk", PROCESSOR_PROBE, "tokend", "open", port=8444)
 
         # Negative isolation probes MUST time out (Calico DROP), never connect or ECONNREFUSED.
         for target in ("processor", "connector", "revocation", *WALS):
@@ -1572,7 +1629,7 @@ def read_export(kube):
     return raw
 
 
-def observe_export(kube, access_sha256, roots_sha256, transaction, *, denial_only=False):
+def observe_export(kube, access_sha256, roots_sha256, transaction, *, denial_only=False, review=None):
     """Release the auditor after the call and return what the receipt keeps of its listing.
 
     The listing stays in memory. A refusal is recorded and not raised, so that the receipt
@@ -1599,6 +1656,8 @@ def observe_export(kube, access_sha256, roots_sha256, transaction, *, denial_onl
         observation.update(audit_export(
             raw, observation["exit_code"], access_sha256, roots_sha256, transaction, denial_only=denial_only
         ))
+        if review is not None:
+            review.records = strict_json(raw)["verified"]
     except ExportRefused as refusal:
         observation["refusal"] = str(refusal)
         observation["read_operation_found"] = not denial_only and refusal.read_found
@@ -1664,10 +1723,20 @@ def publication_observation(fixture, floor):
     return expected
 
 
-def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, denial_only=False):
+def confirmed_refusals(reply):
+    expected = ("grant_refused", "unknown_ticket_refused")
+    if (type(reply) is not dict or reply.keys() != set(expected)
+            or any(reply[key] is not True for key in expected)):
+        raise RuntimeError("write authority refusals were not confirmed")
+    return dict.fromkeys(expected, True)
+
+
+def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, denial_only=False, authority=False, review=None):
     sys.path.insert(0, str(HERE))
     from claim_floor import verify_installed_floor
 
+    if authority and denial_only:
+        raise ValueError("the separate floor control never starts the write authority")
     observers = observer_kube(kube)
     logical_uids, gateway_pod_name = observed_identities(kube)
     check_auditor_spec(snapshot(kube)[AUDITOR], logical_uids[AUDITOR], images)
@@ -1687,6 +1756,9 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
             material.update(files(secret / role))
         create_files(kube, "secret", role + "-identity", material)
     create_files(kube, "secret", "tokend-keystore", files(secret / "tokend-keystore"))
+    if authority:
+        master = secret / "tokend-approval-code-master" / "code-master.key"
+        create_files(kube, "secret", "tokend-approval-code-master", {"code-master.key": master})
     create_files(
         observers,
         "secret",
@@ -1740,8 +1812,12 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
     await_auditor(observers)
     current_pods = snapshot(kube)
     verified = verified_pods(current_pods, logical_uids, gateway_pod_name, images, "waiting")
-    floor = verify_installed_floor(kube, current_pods, logical_uids, images, revision, roots_sha256)
-    isolation = verify_network_isolation(kube, current_pods, gateway_pod_name, images["client"])
+    pin = {}
+    if review is not None:
+        review.predecessor = digest(fixture / "inputs/configs/processor/policy-bundle.json")
+        pin["bundle_digest"] = review.predecessor
+    floor = verify_installed_floor(kube, current_pods, logical_uids, images, revision, roots_sha256, **pin)
+    isolation = verify_network_isolation(kube, current_pods, gateway_pod_name, images["client"], authority=authority)
     report = {
         "release_authorized": False,
         "observed_utc": datetime.now(timezone.utc).isoformat(),
@@ -1784,6 +1860,17 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
     report["health"] = {
         key: health[key] for key in ("catalog_version", "revocation_current", "working_key_valid_secs")
     }
+    if authority:
+        # Both refusals precede the audited read. A grant, approval or extra
+        # dispatch would violate the exact record set the reader requires.
+        rc, contents = call("--authority-check")
+        if rc or len(contents) > 256:
+            raise RuntimeError("write authority client failed")
+        report["write_authority"] = confirmed_refusals(strict_json(contents))
+    if review is not None:
+        if denial_only:
+            raise ValueError("policy review must use one installation")
+        review.begin(kube, fixture)
     rc, contents = call(
         "--gateway-host",
         service_host("gateway"),
@@ -1792,6 +1879,7 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
         "--record",
         "sample-1",
         "--report-transaction",
+        *(["--policy-review"] if review is not None else []),
         *(["--expect-floor-denial"] if denial_only else [
             "--expect-evaluation-error", "--record-body-sha256", hashlib.sha256(body.encode()).hexdigest(),
         ]),
@@ -1821,6 +1909,7 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
             report["trust_roots_sha256"],
             transaction,
             denial_only=denial_only,
+            **({"review": review} if review is not None else {}),
         )
         if expected
         else None
@@ -1838,25 +1927,45 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
     else:
         auditor_stage = "failed"
     final = verified_pods(final_pods, logical_uids, gateway_pod_name, images, auditor_stage)
-    if verify_installed_floor(kube, final_pods, logical_uids, images, revision, roots_sha256) != floor:
+    if verify_installed_floor(kube, final_pods, logical_uids, images, revision, roots_sha256, **pin) != floor:
         raise RuntimeError("installed policy changed during commission")
     # The receipt names the image of each auditor container that ran.
     report["pods"]["auditor"] = final["auditor"]
-    service_ports(kube, final_pods, gateway_pod_name)
+    service_ports(kube, final_pods, gateway_pod_name, authority=authority)
+    if review is not None and report["success"]:
+        review.finish(kube, fixture, report, response)
     return report
 
 
-def run_installation(private, chart, archive, images, revision, manifest_sha, *, denial_only, check_client, distribution):
+def prepare_installation(fixture, images, *, denial_only=False, authority=False, drill_timing=False, review=None):
+    """Select exactly one fixture and its matching chart settings before creating the cluster."""
+    if denial_only and (authority or review is not None):
+        raise ValueError("the separate floor control cannot exercise claims")
+    service = images["services"]
+    if review is not None:
+        mode = "generate-authority-review" if authority else "generate-policy-review"
+        fixtures(mode, fixture, service, images["client"], conformance=review.conformance_pin)
+    else:
+        mode = "generate-authority" if authority else "generate-floor-denial" if denial_only else "generate"
+        fixtures(mode, fixture, service, images["client"])
+    roots = (fixture / "trust-root-sha256.txt").read_text(encoding="utf-8").strip()
+    wal_access = (fixture / "wal-access-sha256.txt").read_text(encoding="utf-8").strip()
+    config = values(service, images["envoy"], roots, wal_access, drill_timing=drill_timing, authority=authority)
+    if review is not None:
+        config["testEnvironmentDelegationCheck"] = True
+        config["testEnvironmentPublicationCheck"] = True
+    return roots, config
+
+
+def run_installation(private, chart, archive, images, revision, manifest_sha, *, denial_only, check_client, distribution, review=None):
     """Commission one disposable installation. Never change a live Registry to trigger a denial."""
     private.mkdir(mode=0o700)
     service = images["services"]
     fixture = private / "fixture"
     fixture.mkdir(mode=0o700)
-    fixtures("generate-floor-denial" if denial_only else "generate", fixture, service, images["client"])
-    roots = (fixture / "trust-root-sha256.txt").read_text(encoding="utf-8").strip()
-    wal_access = (fixture / "wal-access-sha256.txt").read_text(encoding="utf-8").strip()
+    roots, config = prepare_installation(fixture, images, denial_only=denial_only, authority=check_client,
+                                         drill_timing=check_client, review=review)
     settings = private / "values.json"
-    config = values(service, images["envoy"], roots, wal_access, drill_timing=check_client)
     settings.write_text(json.dumps(config), encoding="utf-8")
     with new_cluster(private) as (name, kubeconfig, calico_lock):
         import_images(name, archive, images)
@@ -1893,7 +2002,8 @@ def run_installation(private, chart, archive, images, revision, manifest_sha, *,
             "--wait=hookOnly",
             "--timeout=2m",
         )
-        receipt = commission(kube, fixture, images, calico_lock, revision, roots, denial_only=denial_only)
+        receipt = commission(kube, fixture, images, calico_lock, revision, roots,
+                             denial_only=denial_only, authority=check_client, review=review)
         receipt.update(source_commit=revision, distribution_sha256=manifest_sha,
                        chart_sha256=digest(chart), service_image=service)
         if receipt["success"] and check_client:
@@ -1920,13 +2030,16 @@ def run_installation(private, chart, archive, images, revision, manifest_sha, *,
                     f"claim client regression failed: wal_failover={wal_diag} gateway_after_ack={gw_diag}"
                 )
             qualify_kind.read_samples(client, fixture, uids, 0)
-            verified_pods(snapshot(kube), uids, gateway, images)
-            after = claim_installation.run(client, fixture, distribution, receipt, candidate=candidate)
+            final = snapshot(kube)
+            verified_pods(final, uids, gateway, images)
+            service_ports(kube, final, gateway, authority=True)
+            after = claim_installation.run(client, fixture, distribution, receipt, candidate=candidate, policy=review)
             outcomes = after.pop("evidence_checks")
             if before != after or set(outcomes) != set(qualify_kind.OPEN_CLAIMS):
                 raise RuntimeError("deployment changed or claim checks incomplete")
             print("Verified the installed workloads and ran all ten evidence checks.")
-            print(json.dumps({"gateway_after_ack": checks["gateway_after_ack"],
+            print(json.dumps({"write_authority": checks["write_authority"],
+                              "gateway_after_ack": checks["gateway_after_ack"],
                               "wal_failover": checks["wal_failover"]}, sort_keys=True))
     return receipt
 
@@ -1935,6 +2048,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("distribution", type=Path)
     parser.add_argument("--report", type=Path, required=True, help="new path for a sanitized read receipt")
+    parser.add_argument("--qualification-report", type=Path, help="fresh path for partial test-environment review")
     parser.add_argument("--check-claim-client", action="store_true",
                         help="check the refusal and one transaction on the disposable PR fixture")
     args = parser.parse_args()
@@ -1951,9 +2065,16 @@ def main():
             args.distribution.resolve(), revision, stage=private
         )
         images = {"services": service, "envoy": public_image(ENVOY), "client": public_image(CLIENT)}
+        review = None
+        if args.qualification_report:
+            sys.path.insert(0, str(HERE))
+            import claim_policy
+
+            review = claim_policy.InstalledReview(args.distribution.resolve(), revision, service, digest(chart),
+                                                  manifest_sha)
         inputs = (chart, archive, images, revision, manifest_sha)
         receipt = run_installation(private / "read", *inputs, denial_only=False,
-                                   check_client=args.check_claim_client, distribution=args.distribution.resolve())
+                                   check_client=args.check_claim_client, distribution=args.distribution.resolve(), review=review)
         if receipt["success"]:
             denial = run_installation(private / "denial", *inputs, denial_only=True,
                                       check_client=False, distribution=args.distribution.resolve())
@@ -1961,11 +2082,18 @@ def main():
                 raise RuntimeError("different signed floor in the denial control")
             receipt["floor_denial_control"] = denial
             receipt["success"] = denial["success"] is True
+        # Only retain image identities. UID continuity and separation of the
+        # WAL nodes have already been checked against the private inventories.
+        for installed in (receipt, receipt.get("floor_denial_control")):
+            if installed and "pods" in installed:
+                installed["pods"] = public_pods(installed["pods"])
         with args.report.open("x", encoding="utf-8") as out:
             json.dump(receipt, out, indent=2)
             out.write("\n")
     if not receipt["success"]:
         raise SystemExit("the commissioned read or its audit export failed; see the sanitized receipt")
+    if review is not None:
+        review.publish(args.qualification_report)
     print(
         "Verified Calico NetworkPolicy isolation, the seeded record across all eight ready workloads, "
         "and the read's signed records on all three receipt log replicas through the audit reader."

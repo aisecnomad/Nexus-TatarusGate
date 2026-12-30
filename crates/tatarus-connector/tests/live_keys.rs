@@ -228,6 +228,10 @@ impl Files {
 
     /// `serve`, which fetches the keys from `token_service` if that is given.
     fn connector(&self, world: &World, token_service: Option<&str>) -> Process {
+        Process::start(self.serve(world, token_service))
+    }
+
+    fn serve(&self, world: &World, token_service: Option<&str>) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tatarus-connector"));
         command.arg("serve").args(["--listen", "127.0.0.1:0"]);
         for (flag, file) in [
@@ -252,7 +256,7 @@ impl Files {
         if let Some(address) = token_service {
             command.args(["--token-service-address", address]);
         }
-        Process::start(command)
+        command
     }
 }
 
@@ -296,6 +300,87 @@ async fn read_by(world: &mut World, service: &mut TokenService, id: u64) -> (Str
         .bound(service, &gateway, &agent, &body, None)
         .compact_jws;
     (body, credential)
+}
+
+#[tokio::test]
+async fn the_delegation_check_refuses_hardware_custody_before_contacting_the_service() {
+    let mut world = World::new_at(just_now());
+    let files = Files::new(&world, &world.token_service());
+    let mut roots: tatarus_trust::TrustRootsDocument =
+        serde_json::from_slice(&world.roots_bytes).unwrap();
+    roots.custody = tatarus_core::KeyCustody::Hardware;
+    world.roots_bytes = tatarus_canon::canonical_bytes_of(&roots).unwrap();
+    std::fs::write(files.path("trust-roots.json"), &world.roots_bytes).unwrap();
+    let mut serve = files.serve(&world, Some(NOWHERE));
+    serve.arg("--test-environment-delegation-check");
+    let (success, stderr) = Process::start(serve).exit().await;
+    assert!(!success);
+    assert!(stderr.contains("requires evaluation trust roots"));
+    assert!(!stderr.contains("serving"));
+    assert!(!stderr.contains("TATARUS_DELEGATION_V1"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_opted_in_connector_reports_one_spent_read_without_bearer_material() {
+    for enabled in [false, true] {
+        let mut world = World::new_at(just_now());
+        let mut service = world.token_service();
+        let files = Files::new(&world, &service);
+        let mut store = files.record_store();
+        store.wait_for("record store on").await;
+        let mut serve = files.serve(&world, None);
+        if enabled {
+            serve.arg("--test-environment-delegation-check");
+        }
+        let mut connector = Process::start(serve);
+        let gateway = Gateway::new(&world, &connector.wait_for("serving").await);
+        let peer = world.gateway_peer().await;
+        let agent = world.agent_peer().await;
+        let body = get_record(1, RECORD);
+        let issued = world.bound(&mut service, &peer, &agent, &body, None);
+        let token = &issued.compact_jws;
+        let other = get_record(2, "other-record");
+        // The wrong request cannot prime the diagnostic or spend the token.
+        assert_eq!(
+            gateway.read(&other, token).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(gateway.read(&body, token).await.0, StatusCode::OK);
+        assert_eq!(gateway.read(&body, token).await.0, StatusCode::UNAUTHORIZED);
+        let (next, credential) = read_by(&mut world, &mut service, 3).await;
+        assert_eq!(gateway.read(&next, &credential).await.0, StatusCode::OK);
+
+        connector.child.start_kill().unwrap();
+        let (_, stderr) = connector.exit().await;
+        assert!(!stderr.contains(token) && !stderr.contains(&credential));
+        let lines: Vec<_> = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("TATARUS_DELEGATION_V1 "))
+            .collect();
+        assert_eq!(lines.len(), usize::from(enabled));
+        let Some(line) = lines.first() else { continue };
+        assert!(line.len() <= 2048);
+        let claims = &issued.claims;
+        let expected = serde_json::json!({
+            "txn_sha256": sha256(claims.txn.as_str().as_bytes()).to_hex(),
+            "jti_sha256": sha256(claims.jti.as_str().as_bytes()).to_hex(),
+            "caller_key_sha256": peer.certificate_thumbprint().to_hex(),
+            "bound_key_sha256": peer.certificate_thumbprint().to_hex(),
+            "issuer": world.issuer.as_str(),
+            "audience": common::CONNECTOR_RESOURCE,
+            "granted_scopes": ["records:read"],
+            "issued_ms": UnixMillis::from_secs(claims.iat).as_millis(),
+            "expires_ms": UnixMillis::from_secs(claims.exp).as_millis(),
+            "checks": {
+                "extra_audience": "audience_mismatch",
+                "wider_scope": "insufficient_scope",
+                "later_expiry": "expired_or_invalid_window",
+                "wrong_key": "sender_constraint_mismatch",
+            },
+        });
+        // Never print the received line on mismatch, even in a failing test.
+        assert!(serde_json::from_str::<serde_json::Value>(line).ok() == Some(expected));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

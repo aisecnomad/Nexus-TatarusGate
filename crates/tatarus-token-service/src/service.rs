@@ -562,6 +562,8 @@ pub struct TokenService {
     /// Authoritative live-taint read source for external-sink exchanges (`DEL-068`).
     /// Defaults to [`tatarus_state_store::UnknownTaintSource`] (fail-closed).
     taint_source: Arc<dyn tatarus_state_store::TaintSource>,
+    /// One-shot diagnostics for a commissioned evaluation deployment.
+    issuance_check: Option<fn(&str)>,
 }
 
 impl TokenService {
@@ -633,6 +635,7 @@ impl TokenService {
             approvals: ApprovalDesk::new(),
             required_payments: BTreeMap::new(),
             taint_source: Arc::new(tatarus_state_store::UnknownTaintSource),
+            issuance_check: None,
         })
     }
 

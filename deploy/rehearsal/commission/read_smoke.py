@@ -1,6 +1,7 @@
 """Check the engineering Token Service and its read-only MCP fixture over mutually authenticated TLS."""
 
 import argparse
+import base64
 import hashlib
 import http.client
 import json
@@ -10,10 +11,13 @@ import signal
 import ssl
 import sys
 import time
+import uuid
 
 
 TOKEN_SERVICE = "spiffe://drill.example/ns/tatarus-system/sa/token-service"
 GATEWAY = "spiffe://drill.example/ns/gateway/sa/envoy"
+PROCESSOR = "spiffe://drill.example/ns/gateway/sa/engine"
+AUTHORITY_HOST = "r1a-processor.commissioned-read.svc.cluster.local"
 MAX_RESPONSE_BYTES = 262_144
 PROTOCOL = "2025-11-25"
 TXN = re.compile(r"del-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -58,6 +62,28 @@ def unique_members(pairs):
 def request(host, port, identity, peer, path, body=None, headers=None):
     status, raw, _ = exchange(host, port, identity, peer, path, body, headers)
     return status, json.loads(raw, object_pairs_hook=unique_members)
+
+
+def authority_refusals(agent):
+    """Only test the two closed refusals on the disposable processor. Never open a ticket."""
+    try:
+        # The service returns the same 404 for invalid syntax and for an absent
+        # ticket. Use the canonical TicketId format from tatarus-core.
+        ticket = f"apr-{uuid.uuid4()}"
+        for path, code, reason in (
+            ("/v1/task-grants", 403, "caller_not_allowed"),
+            (f"/v1/write-ceremonies/{ticket}/commit", 404, "unknown_ticket"),
+        ):
+            status, raw, headers = exchange(AUTHORITY_HOST, 9444, agent, PROCESSOR, path, {})
+            types = [v for k, v in headers.items() if k.lower() == "content-type"]
+            if type(status) is not int or status != code or types != ["application/json"]:
+                return False
+            if json.loads(raw.decode("utf-8"), object_pairs_hook=unique_members) != {"error": reason}:
+                return False
+        return True
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        # Keep TLS, transport and response details private.
+        return False
 
 
 def checked_root_ttl(response, root):
@@ -111,6 +137,61 @@ def check_evaluation_error(args, agent, headers):
     status, response = request(args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp", message, headers)
     if not explicit_refusal(status, response, 2, (("policy_error", "gate5"),)):
         raise SystemExit("missing expected policy evaluation error")
+
+
+def record_listing(args, agent, headers):
+    """RC-8 replays these two installed policy inputs only after RC-2 and RC-3."""
+    message = {"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}
+    status, response = request(args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp", message, headers)
+    if status != 200 or not rpc_response(response, 4, "result"):
+        raise SystemExit("missing commissioned tool listing")
+    result = response["result"]
+    tools = result.get("tools")
+    if (not isinstance(tools, list) or len(tools) != 1 or not isinstance(tools[0], dict)
+            or tools[0].get("name") != "get_record" or "nextCursor" in result):
+        raise SystemExit("unexpected commissioned tool listing")
+
+
+def check_classified_annotation(args, agent, headers):
+    """Require the exact Cedar refusal on the same root as the later positive read."""
+    message = {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "annotate_record",
+                          "arguments": {"record_id": args.record, "note": "qualify",
+                                        "idempotency_key": "qualify-1"}}}
+    status, response = request(args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp", message, headers)
+    if not explicit_refusal(status, response, 3, (("policy_denied", "gate5"),)):
+        raise SystemExit("missing classified annotation policy denial")
+
+
+def verified_parent(token, transaction, pod, sender):
+    """Extract times only after the gateway verified this exact mTLS-issued bearer.
+
+    The caller also joins the parent ID with the independently verified WAL.
+    Decoding alone never verifies a signature or proves a successful exchange.
+    """
+    try:
+        _, body, _ = token.split(".")
+        payload = base64.b64decode(body + "=" * (-len(body) % 4), altchars=b"-_", validate=True)
+        claims = json.loads(payload, object_pairs_hook=unique_members)
+        issued, expires = claims["iat"], claims["exp"]
+        thumbprint = claims["cnf"]["x5t#S256"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", thumbprint):
+            raise ValueError
+        bound = base64.b64decode(thumbprint + "=", altchars=b"-_", validate=True)
+        if (claims["iss"] != "https://tokens.dev.example"
+                or claims["aud"] != "https://refund-agent.internal/a2a"
+                or claims["txn"] != transaction or claims["pod_uid"] != pod
+                or claims["scope"] != "a2a:invoke" or set(claims["cnf"]) != {"x5t#S256"}
+                or bound.hex() != sender or base64.urlsafe_b64encode(bound)[:-1].decode("ascii") != thumbprint
+                or claims["hops_left"] != 2 or {"act", "approval", "operation"}.intersection(claims)
+                or type(issued) is not int or type(expires) is not int or not 0 < issued < expires <= issued + 60
+                or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", claims["jti"])):
+            raise ValueError
+        return {"issued_ms": issued * 1000, "expires_ms": expires * 1000,
+                "jti_sha256": hashlib.sha256(claims["jti"].encode("ascii")).hexdigest(),
+                "caller_key_sha256": sender, "bound_key_sha256": bound.hex()}
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise SystemExit("inconsistent commissioned parent") from None
 
 
 def open_session(args, agent, headers):
@@ -189,6 +270,8 @@ def main():
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--keys", action="store_true", help="Return only the public working certificates")
     operation.add_argument("--health", action="store_true", help="Verify the engineering Token Service's health")
+    operation.add_argument("--authority-check", action="store_true",
+                           help="Check the processor's grant and unknown-ticket refusals with agent mTLS only")
     operation.add_argument("--report-transaction", action="store_true",
                            help="Include the authenticated transaction ID for a successful diagnostic read")
     operation.add_argument("--expect-annotation-refusal", action="store_true",
@@ -200,7 +283,11 @@ def main():
                        help="Require the classified read to be denied at authorization")
     probe.add_argument("--after-ack", action="store_true",
                        help="Wait for the operator driver's challenge and repeat the successful read once")
+    parser.add_argument("--policy-review", action="store_true",
+                        help="require a gate 5 classified refusal and collect the verified parent window")
     args = parser.parse_args()
+    if args.policy_review and not args.expect_evaluation_error:
+        parser.error("the policy review requires the evaluation and positive controls")
     if args.after_ack and not (args.report_transaction and args.record_body_sha256):
         parser.error("the interactive read requires a transaction and known record digest")
     if args.expect_evaluation_error and not (args.report_transaction and args.record_body_sha256):
@@ -208,11 +295,16 @@ def main():
     if args.expect_floor_denial and (not args.report_transaction or args.record_body_sha256):
         parser.error("the denial probe requires a transaction without a record digest")
     if args.record_body_sha256 is not None:
-        if args.keys or args.health or args.expect_annotation_refusal:
+        if args.keys or args.health or args.expect_annotation_refusal or args.authority_check:
             parser.error("--record-body-sha256 applies only to a record read")
         if not re.fullmatch(r"[0-9a-fA-F]{64}", args.record_body_sha256):
             parser.error("--record-body-sha256 requires exactly 64 hexadecimal characters")
     edge, agent = args.secrets / "edge", args.secrets / "agent"
+    if args.authority_check:
+        if not authority_refusals(agent):
+            raise SystemExit("write-authority refusal check failed")
+        print('{"grant_refused":true,"unknown_ticket_refused":true}')
+        return
     if args.health:
         status, response = request(args.token_host, args.token_port, edge, TOKEN_SERVICE, "/v1/token/health")
         if status != 200 or not isinstance(response, dict):
@@ -285,6 +377,9 @@ def main():
         "host": "records.internal",
     }
     headers = open_session(args, agent, headers)
+    if args.policy_review:
+        record_listing(args, agent, headers)
+        check_classified_annotation(args, agent, headers)
     if args.expect_evaluation_error:
         check_evaluation_error(args, agent, headers)
     status, response = request(args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp", call, headers)
@@ -318,6 +413,9 @@ def main():
         report["txn"] = txn
         if args.expect_evaluation_error:
             report["evaluation_error_refused"] = True
+        if args.policy_review:
+            report["classified_annotation_refused"] = True
+            report["parent"] = verified_parent(token, txn, args.pod_uid, thumbprint)
     print(json.dumps(report))
     if status != 200 or not matched:
         raise SystemExit(1)

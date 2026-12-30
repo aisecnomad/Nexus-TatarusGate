@@ -337,6 +337,30 @@ class CompositeChartTests(unittest.TestCase):
             },
         )
 
+    def test_delegation_checks_are_opt_in_and_confined_to_the_evaluation_connector(self) -> None:
+        def enabled(documents):
+            return [c["name"] for d in documents if d["kind"] in ("StatefulSet", "Deployment")
+                    for c in d["spec"]["template"]["spec"]["containers"]
+                    for arg in c.get("args", []) if arg == "--test-environment-delegation-check"]
+
+        flag = {"testEnvironmentDelegationCheck": True}
+        self.assertEqual(enabled(self.documents), [])
+        self.assertEqual(enabled(render(flag)), ["connector"])
+        self.assertIn("requires an isolated evaluation deployment",
+                      refusal({**flag, "evaluationAdapters": False, "securityAdaptersConfig": "security.json"}))
+
+    def test_publication_checks_are_opt_in_and_confined_to_the_evaluation_processor(self) -> None:
+        def enabled(documents):
+            return [c["name"] for d in documents if d["kind"] in ("StatefulSet", "Deployment")
+                    for c in d["spec"]["template"]["spec"]["containers"]
+                    for arg in c.get("args", []) if arg == "--test-environment-publication-check"]
+
+        flag = {"testEnvironmentPublicationCheck": True}
+        self.assertEqual(enabled(self.documents), [])
+        self.assertEqual(enabled(render(flag)), ["processor"])
+        self.assertIn("requires an isolated evaluation deployment",
+                      refusal({**flag, "evaluationAdapters": False, "securityAdaptersConfig": "security.json"}))
+
     def test_single_chart_isolated_envoy_deployment_and_distroless_workloads(self) -> None:
         self.assertFalse((ROOT / "charts" / "tatarusgate").exists())
         self.assertFalse((ROOT / "deploy" / "helm" / "commissioned-tatarusgate").exists())
@@ -743,7 +767,7 @@ class CompositeChartTests(unittest.TestCase):
             return "open" if permits(policies, sources[source], target, port) else "timeout"
 
         with mock.patch.multiple(
-            kind_read, checked=mock.DEFAULT, service_ports=lambda *_: ports, tcp_probe=probe
+            kind_read, checked=mock.DEFAULT, service_ports=lambda *_, **_kw: ports, tcp_probe=probe
         ):
             isolation = kind_read.verify_network_isolation([], pods, "envoy", image)
         seen = isolation["probes"]
@@ -769,6 +793,39 @@ class CompositeChartTests(unittest.TestCase):
         # The auditor Pod is probed in its waiting init container. No other container of it runs yet.
         self.assertEqual(containers.pop(reader["name"]), {"wait"})
         self.assertEqual(set().union(*containers.values()), {None})
+
+    def test_disposable_authority_exposes_only_the_selected_ports_and_roles(self) -> None:
+        image = "registry.invalid/services@sha256:" + "1" * 64
+        settings = kind_read.values(image, kind_read.ENVOY, "2" * 64, "3" * 64, authority=True)
+        documents = render(settings)
+        services = by_kind(documents, "Service")
+        gateway = "r1a-gateway-generated-name"
+        pods = {gateway if w["kind"] == "Deployment" else w["metadata"]["name"] + "-0": w["spec"]["template"]
+                for w in by_kind(documents, "Deployment") + by_kind(documents, "StatefulSet")}
+        ports = verify_services(services, pods, gateway, "r1a", authority=True)
+        self.assertEqual((ports["processor"], ports["tokend"]), (9443, 8443))
+        with self.assertRaises(RuntimeError):
+            verify_services(services, pods, gateway, "r1a")
+        for name, label in (("processor", "write-authority"), ("tokend", "desk")):
+            service = next(s for s in services if s["metadata"]["name"] == "r1a-" + name)
+            binding = next(b for b in service["spec"]["ports"] if b["name"] == label)
+            for changes in ({"port": 9999}, {"targetPort": "tls"}, {"nodePort": 30000}):
+                with mock.patch.dict(binding, changes), self.assertRaises(RuntimeError):
+                    verify_services(services, pods, gateway, "r1a", authority=True)
+            listener = next(b for c in pods["r1a-" + name + "-0"]["spec"]["containers"]
+                            for b in c.get("ports", []) if b["name"] == label)
+            with mock.patch.dict(listener, hostPort=30000), self.assertRaises(RuntimeError):
+                verify_services(services, pods, gateway, "r1a", authority=True)
+        policies = by_kind(documents, "NetworkPolicy")
+        observers = kind_read.OBSERVERS_NAMESPACE
+        ns = (observers, {"kubernetes.io/metadata.name": observers})
+        caller = (*ns, kind_read.checker(image)["metadata"]["labels"])
+        auditor = (*ns, kind_read.auditor(image, image)["metadata"]["labels"])
+        for role in (caller, auditor, self.pod("gateway"), self.pod("connector")):
+            self.assertEqual(permits(policies, role, self.pod("processor"), 9444), role == caller)
+            self.assertFalse(permits(policies, role, self.pod("tokend"), 8444))
+        self.assertTrue(permits(policies, self.pod("processor"), self.pod("tokend"), 8444))
+        self.assertFalse(permits(policies, caller, self.pod("processor"), 9443))
 
     def test_the_rehearsal_values_admit_the_auditor_pod_and_no_caller_to_the_wal(self) -> None:
         image = "registry.invalid/services@sha256:" + "1" * 64
@@ -1668,7 +1725,7 @@ class CompositeChartTests(unittest.TestCase):
                 "status": {
                     "conditions": [{"type": "Ready", "status": "True"}],
                     "containerStatuses": [
-                        {"name": name, "ready": True, "imageID": image} for name, image in containers.items()
+                        {"name": name, "ready": True, "imageID": image, "restartCount": 0} for name, image in containers.items()
                     ],
                 },
             }
@@ -1699,6 +1756,15 @@ class CompositeChartTests(unittest.TestCase):
                     set(receipt), {"gateway", "processor", "connector", "tokend", "revocation", "wal-0", "wal-1", "wal-2", "client", "auditor"}
                 )
                 self.assertEqual(receipt["auditor"]["uid"], "auditor-uid")
+                public = kind_read.public_pods(receipt)
+                self.assertTrue(all(set(item) == {"images"} for item in public.values()))
+                self.assertNotIn("auditor-uid", json.dumps(public))
+                process = inventory["r1a-tokend-0"]["status"]["containerStatuses"][0]
+                for count in (False, None, 1):
+                    process["restartCount"] = count
+                    with self.assertRaisesRegex(RuntimeError, "container restarted"):
+                        kind_read.verified_pods({**inventory, "r1a-auditor": pod}, observed, "envoy", images, stage)
+                process["restartCount"] = 0
                 self.assertEqual(
                     set(receipt["auditor"]["images"]), {"wait"} if stage == "waiting" else {"wait", "stage", "export", "reader"}
                 )
@@ -1868,7 +1934,7 @@ class CompositeChartTests(unittest.TestCase):
                 stages.append(auditor_stage)
                 return {"auditor": {"stage": auditor_stage}}
 
-            def isolation(*_args):
+            def isolation(*_args, **_kwargs):
                 events.append("isolation")
                 return {}
 

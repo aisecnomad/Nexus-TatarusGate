@@ -42,6 +42,8 @@
     "route": {"type": "string", "minLength": 1},
     "revocationCluster": {"type": "string", "minLength": 1},
     "refreshWorkingCertificates": {"type": "boolean"},
+    "testEnvironmentPublicationCheck": {"type": "boolean"},
+    "testEnvironmentDelegationCheck": {"type": "boolean"},
     "revocationDrillTiming": {"type": "boolean"},
     "identities": {
       "type": "object", "additionalProperties": false,
