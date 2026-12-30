@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 import acceptance
+import chart_runtime_args
 import deployment_manifest
 import qualify_1a as review
 import release_drills
@@ -157,6 +158,13 @@ def distribution(commit="b" * 40):
 def values(*, armed=False):
     """What `helm get values --all -o json` prints, as far as the checks read it."""
     return {"images": {"services": SERVICES, "envoy": ENVOY}, "trustRootsSha256": ROOTS,
+            "trustDomain": "tatarus.example", "issuer": "https://tokens.tatarus.example",
+            "resource": "https://records.tatarus.example/mcp", "revocationCluster": "pilot",
+            "identities": {
+                "gateway": "spiffe://tatarus.example/ns/gateway/sa/envoy",
+                "tokenService": "spiffe://tatarus.example/ns/identity/sa/token-service",
+                "revocation": "spiffe://tatarus.example/ns/identity/sa/revocation",
+                "wal": [f"spiffe://tatarus.example/ns/audit/sa/wal-{number}" for number in range(3)]},
             "walAccess": {"version": 3, "sha256": ACCESS}, "securityAdaptersConfig": ADAPTERS if armed else "",
             "tokend": {"approvalDesk": {"enabled": False, "port": 8444}},
             "evaluationAdapters": not armed, "storage": {"size": "1Gi"}, "inputRevision": "1",
@@ -189,7 +197,7 @@ def set_sources(pods, installed):
                     if operation is not None:
                         copies.setdefault(stage, []).extend(operation)
         for stage, args in copies.items():
-            containers[stage]["args"] = renewal_evidence.stage_arguments(role, stage, installed)
+            containers[stage]["args"] = chart_runtime_args.expected(role, stage, installed, "gateway")
             target, service = renewal_evidence.STAGED_TARGET[stage]
             service = ("wal" if role.startswith("wal-") else role) if service is None else service
             item["spec"]["volumes"].append({"name": target, "emptyDir": {}})
@@ -199,9 +207,9 @@ def set_sources(pods, installed):
                 {"name": target, "mountPath": "/run/tatarus", "readOnly": True})
         for stage, container in containers.items():
             if stage.startswith("stage-"):
-                container["args"] = renewal_evidence.stage_arguments(role, stage, installed)
-        if role == "connector":
-            containers["backend"]["args"] = renewal_evidence.backend_arguments(installed)
+                container["args"] = chart_runtime_args.expected(role, stage, installed, "gateway")
+        for container in containers.values():
+            container["args"] = chart_runtime_args.expected(role, container["name"], installed, "gateway")
 
 
 def pod(workload, on, *, armed=False):
@@ -524,7 +532,7 @@ class Review(unittest.TestCase):
         stage = next(item for item in processor["spec"]["initContainers"]
                      if item["name"] == "stage-inputs")
         stage["args"].append("--copy-dir=/unreviewed:/work/config")
-        with self.assertRaisesRegex(ValueError, "stage arguments differ"):
+        with self.assertRaisesRegex(ValueError, "processor/stage-inputs arguments differ"):
             renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
         stage["args"].pop()
         mount = next(item for item in stage["volumeMounts"] if item["name"] == "config-source")
@@ -557,8 +565,25 @@ class Review(unittest.TestCase):
         backend = next(item for item in connector["spec"]["containers"] if item["name"] == "backend")
         backend["args"] += ["--bootstrap-seed", "/seed/records.json",
                             "--bootstrap-not-after", "1800000000000"]
-        with self.assertRaisesRegex(ValueError, "backend arguments differ"):
+        with self.assertRaisesRegex(ValueError, "connector/backend arguments differ from the chart"):
             renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+
+    def test_processor_cannot_change_wal_quorum_or_replicas(self):
+        images = (self.root / "images").read_bytes()
+        for change in ("quorum", "replicas"):
+            with self.subTest(change=change):
+                bundle = renewal_bundle(self.identity, 1000, 2, armed=True)
+                processor = next(item for item in bundle["states"][0]["pods"]["items"]
+                                 if deployment_manifest.cluster_record.workload(item, "gateway") == "processor")
+                args = next(item for item in processor["spec"]["containers"]
+                            if item["name"] == "processor")["args"]
+                if change == "quorum":
+                    args[args.index("--wal-quorum") + 1] = "3"
+                else:
+                    del args[args.index("--wal-quorum"):args.index("--wal-quorum") + 2]
+                    del args[args.index("--wal-replica") + 2:]
+                with self.assertRaisesRegex(ValueError, "processor/processor arguments differ from the chart"):
+                    renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
 
     def test_final_renewal_snapshot_must_be_observed_after_the_series(self):
         images = (self.root / "images").read_bytes()

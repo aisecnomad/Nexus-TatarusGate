@@ -16,6 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import cluster_record  # noqa: E402
+import chart_runtime_args  # noqa: E402
 import deployment_manifest  # noqa: E402
 import qualification_profile as profile  # noqa: E402
 from reference_rig import hex_value, require  # noqa: E402
@@ -157,81 +158,6 @@ STAGED_TARGET = {
 }
 
 
-def stage_arguments(role, stage, values) -> list[str]:
-    """Exact chart stage-runtime arguments, including bootstrap and mkdir flags."""
-    args = ["stage-runtime"]
-    if stage == "stage-gateway" and role == "gateway":
-        return args + ["--copy-dir", "/source/gateway:/work/identity",
-                       "--copy-dir", "/source/envoy-client:/work/envoy-client"]
-    if stage == "stage-inputs" and role in (
-            "processor", "connector", "tokend", "revocation", "wal-0", "wal-1", "wal-2"):
-        args += ["--copy-dir", "/source/identity:/work/identity",
-                 "--copy-dir", "/source/config:/work/config"]
-        if role != "connector":
-            args += ["--mkdir", "0700:/var/lib/tatarus/private"]
-        if role == "processor":
-            grant_counter = values.get("grantCounter") or {}
-            require(isinstance(grant_counter, dict), "invalid grant counter values")
-            if grant_counter.get("mode") == "dir":
-                args += ["--mkdir", "0700:/var/lib/tatarus/private/grant-counters"]
-            args += ["--copy-dir", "/source/envoy-client:/work/envoy-client"]
-        if role == "revocation":
-            args += ["--mkdir", "0700:/var/lib/tatarus/private/operator"]
-            bootstrap = values.get("bootstrap") or {}
-            require(isinstance(bootstrap, dict), "invalid bootstrap values")
-            if bootstrap.get("revocation"):
-                cutoff = bootstrap.get("notAfter")
-                require(type(cutoff) is int and cutoff > 0, "invalid revocation bootstrap deadline")
-                args += ["--bootstrap-journal", "/var/lib/tatarus/private/journal",
-                         "--bootstrap-not-after", str(cutoff)]
-        if role.startswith("wal-"):
-            args += ["--mkdir", "0700:/var/lib/tatarus/private/log",
-                     "--mkdir", "0700:/var/lib/tatarus/private/guard"]
-        if role == "tokend":
-            args += ["--copy-dir", "/source/keystore:/work/keystore"]
-            tokend = values.get("tokend") or {}
-            require(isinstance(tokend, dict), "invalid token service values")
-            desk = tokend.get("approvalDesk") or {}
-            require(isinstance(desk, dict), "invalid approval Desk values")
-            if desk.get("enabled"):
-                args += ["--copy-file", "/source/approval-code-master/code-master.key:/work/approval/code-master.key"]
-        if role == "connector":
-            args += ["--copy-file", "/source/backend/credential:/work/private/credential"]
-        return args
-    if stage == "stage-backend" and role == "connector":
-        return args + ["--copy-file", "/source/backend/credential:/work/private/credential",
-                       "--mkdir", "0710:/run/backend/private"]
-    if stage == "stage-approval-verifier" and role == "approval-verifier":
-        return args + ["--copy-dir", "/source/identity:/work/identity",
-                       "--copy-dir", "/source/origin:/work/origin"]
-    if stage == "stage-reconciler" and role == "reconciler":
-        return args + ["--mkdir", "0700:/state/witness/private",
-                       "--mkdir", "0700:/state/checkpoints/private",
-                       "--mkdir", "0700:/state/output/private",
-                       "--copy-dir", "/source/identity:/work/identity",
-                       "--copy-dir", "/source/checkpoint-key:/work/checkpoint-key",
-                       "--copy-dir", "/source/config:/work/config"]
-    if stage == "stage-opa-socket" and role == "processor":
-        return args + ["--mkdir", "0710:/socket/opa"]
-    if stage == "stage-ledger-socket" and role == "processor":
-        return args + ["--mkdir", "0710:/socket/ledger"]
-    raise ValueError("unknown stage container for this deployment")
-
-
-def backend_arguments(values) -> list[str]:
-    args = ["backend", "--socket", "/run/backend/private/records.sock",
-            "--credential", "/run/tatarus/private/credential",
-            "--connector-uid", "10012", "--socket-group", "12000",
-            "--state-dir", "/var/lib/tatarus/store"]
-    bootstrap = values.get("bootstrap") or {}
-    require(isinstance(bootstrap, dict), "invalid bootstrap values")
-    if bootstrap.get("backend"):
-        cutoff = bootstrap.get("notAfter")
-        require(type(cutoff) is int and cutoff > 0, "invalid backend bootstrap deadline")
-        args += ["--bootstrap-seed", "/seed/records.json", "--bootstrap-not-after", str(cutoff)]
-    return args
-
-
 def checked_mount(mounts, path, volume, read_only):
     require(isinstance(mounts, list), "staged-input consumer has no mounts")
     matches = [mount for mount in mounts if isinstance(mount, dict)
@@ -321,8 +247,6 @@ def installed_sources(pods, deployment, sources, values) -> dict[str, str]:
         for stage, container in containers.items():
             if not stage.startswith("stage-"):
                 continue
-            require(container.get("args") == stage_arguments(role, stage, values),
-                    "staged-input stage arguments differ from the chart")
             if stage in staged_targets:
                 require(stage in STAGED_TARGET, "unmapped staged-input destination")
                 target, service = STAGED_TARGET[stage]
@@ -336,9 +260,11 @@ def installed_sources(pods, deployment, sources, values) -> dict[str, str]:
                         checked_mount(owner_mounts, path, target, read_only)
                     except ValueError as error:
                         raise ValueError("staged-input destination is not shared with its service") from error
-        if role == "connector":
-            require(containers.get("backend", {}).get("args") == backend_arguments(values),
-                    "backend arguments differ from the pinned candidate")
+        require(role in deployment.containers, "unknown renewal Pod workload")
+        for name in deployment.containers[role]:
+            require(containers.get(name, {}).get("args") ==
+                    chart_runtime_args.expected(role, name, values, deployment.release),
+                    f"{role}/{name} arguments differ from the chart")
     require(installed.keys() == deployment.containers.keys(),
             "renewal Pod inventory differs from the deployment")
     return installed

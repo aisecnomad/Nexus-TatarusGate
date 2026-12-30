@@ -43,6 +43,9 @@ class Identity(unittest.TestCase):
             "values": {
                 "tokend": values()["tokend"],
                 "images": values()["images"], "trustRootsSha256": ROOTS,
+                "trustDomain": values()["trustDomain"], "issuer": values()["issuer"],
+                "resource": values()["resource"], "revocationCluster": values()["revocationCluster"],
+                "identities": values()["identities"],
                 "walAccess": {"version": 3, "sha256": ACCESS}, "securityAdaptersConfig": "",
                 "evaluationAdapters": True, "storage": {"size": "1Gi"},
                 "bootstrap": {"backend": False, "revocation": False},
