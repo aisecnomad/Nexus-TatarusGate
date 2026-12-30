@@ -138,6 +138,17 @@ class Failover(unittest.TestCase):
             self.assertNotIn(FIRST_TXN, str(error.exception))
             command.assert_called_once()
 
+    def test_recovery_read_uses_the_remaining_time_after_the_container_is_ready(self):
+        original, replacement = ("node", "original"), ("node", "replacement")
+        self.client.side_effect = [(dict(self.private[0], txn=txn), 1) for txn in (FIRST_TXN, NEW_TXN)]
+        second = 1_000_000_000
+        with (patch.object(failover, "_nodes"), patch.object(failover, "_output"),
+              patch.object(failover, "_target", side_effect=[original, original, replacement, replacement]),
+              patch.object(failover.time, "monotonic_ns", side_effect=[0, second, 114 * second, 115 * second])):
+            result = failover.token_service_restart(self.kube, self.fixture, self.uids)
+        self.assertEqual(self.client.call_args.kwargs["timeout"], 6)
+        self.assertEqual(result["elapsed_until_verified_ns"], 115 * second)
+
     def test_token_task_requires_the_commissioned_pod_its_writable_state_and_matching_cri(self):
         node, node_id = next(iter(self.nodes.items()))
         name, uid, task = "r1a-tokend-0", "original-token-uid", "a" * 64

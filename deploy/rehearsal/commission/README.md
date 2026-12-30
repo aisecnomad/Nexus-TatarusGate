@@ -112,7 +112,9 @@ a matched baseline, the full dependency matrix and budgets fixed in advance.
 After the inventory and outage checks, the same PR rehearsal stops the verified
 Token Service container in the disposable kind cluster. It waits for exactly
 one kubelet restart on the original Pod, then obtains a fresh grant and checks
-the seeded record through Envoy. The receipt records elapsed time through that
+the seeded record through Envoy. The client verifies both reads, and the driver
+requires different authenticated transaction IDs before and after the restart.
+The IDs remain private. The receipt records elapsed time through that
 successful read. This recovery exercises the existing Pod identity and volume.
 A replacement Pod with a new identity needs separate commissioning.
 
