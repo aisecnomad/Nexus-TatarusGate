@@ -1,11 +1,13 @@
 //! Only the mint creates a place to collect outcome observations. The operation
 //! ID remains spent after settlement, but the observations do not.
 
+use std::collections::HashMap;
+
 use tatarus_core::{Outcome, Sha256Digest, SpiffeId};
 use tatarus_token::TotalKey;
 use tatarus_wal::client::MAX_REPLICAS;
 use tatarus_wal::reconcile::Attested;
-use tatarus_wal::statement::DispatchOutcome;
+use tatarus_wal::statement::{DispatchOutcome, Resolution};
 
 use super::{OutcomeRegistration, TokenService, TransactionalStore};
 
@@ -40,12 +42,12 @@ impl ReservedOperation {
     }
 }
 
-/// A first report of Unknown and its subsequent resolution can be in
-/// flight on different feeds at the same time. Never pool their witnesses.
+/// The WAL has four possible outcome keys per operation (ADR 0010): the
+/// dispatch itself, a resend, a status lookup and a person's decision.
+/// Each can have at most one digest and its own bounded set of witnesses.
 struct Pending {
     quorum: usize,
-    unknown: Option<Ballot>,
-    terminal: Option<Ballot>,
+    ballots: HashMap<Option<Resolution>, Ballot>,
 }
 
 struct Ballot {
@@ -55,52 +57,90 @@ struct Ballot {
     replicas: Option<Vec<SpiffeId>>,
 }
 
+impl Ballot {
+    fn agrees(
+        &self,
+        method: Option<Resolution>,
+        next: &DispatchOutcome,
+        digest: Sha256Digest,
+    ) -> bool {
+        if method == next.resolved_by {
+            return self.digest == digest && self.outcome == next.outcome;
+        }
+        // Only an unknown dispatch can be resolved. A sent call cannot
+        // become NotSent and two methods cannot settle it differently.
+        if (method.is_none() && self.outcome != Outcome::Unknown)
+            || (next.resolved_by.is_none() && next.outcome != Outcome::Unknown)
+        {
+            return false;
+        }
+        match (self.outcome, next.outcome) {
+            (Outcome::NotSent, _) | (_, Outcome::NotSent) => false,
+            (Outcome::Unknown, _) | (_, Outcome::Unknown) => true,
+            (first, second) => first == second,
+        }
+    }
+}
+
 impl Pending {
-    /// Only two distinct records can move a reservation: an optional Unknown
-    /// and a final outcome. Conflicting final records, or an assertion that
-    /// an already sent call was never sent, leave the debit in place.
     fn observe(
         &mut self,
-        outcome: Outcome,
+        statement: &DispatchOutcome,
         digest: Sha256Digest,
         replica: &SpiffeId,
-    ) -> Result<bool, OutcomeRegistration> {
-        let slot = match outcome {
-            Outcome::Unknown => {
-                if self
-                    .terminal
-                    .as_ref()
-                    .is_some_and(|record| record.outcome == Outcome::NotSent)
-                {
-                    return Err(OutcomeRegistration::Contradicted);
-                }
-                &mut self.unknown
-            }
-            Outcome::NotSent if self.unknown.is_some() => {
-                return Err(OutcomeRegistration::Contradicted);
-            }
-            Outcome::NotSent | Outcome::Committed | Outcome::Rejected => &mut self.terminal,
-        };
-        let ballot = slot.get_or_insert_with(|| Ballot {
-            outcome,
-            digest,
-            replicas: Some(Vec::new()),
-        });
-        if ballot.digest != digest || ballot.outcome != outcome {
+    ) -> Result<Option<Outcome>, OutcomeRegistration> {
+        if !self
+            .ballots
+            .iter()
+            .all(|(method, seen)| seen.agrees(*method, statement, digest))
+        {
             return Err(OutcomeRegistration::Contradicted);
         }
+        let ballot = self
+            .ballots
+            .entry(statement.resolved_by)
+            .or_insert_with(|| Ballot {
+                outcome: statement.outcome,
+                digest,
+                replicas: Some(Vec::new()),
+            });
         let Some(replicas) = &mut ballot.replicas else {
-            return Ok(false);
+            return Ok(None);
         };
         if replicas.contains(replica) {
-            return Ok(false);
+            return Ok(None);
         }
-        replicas.push(replica.clone());
-        if replicas.len() < self.quorum {
-            return Ok(false);
+        if replicas.len().saturating_add(1) < self.quorum {
+            replicas.push(replica.clone());
+            return Ok(None);
         }
         ballot.replicas = None;
-        Ok(true)
+        Ok(self.corroborated())
+    }
+
+    /// An automated resolution may reach quorum before the dispatch record
+    /// on independent feeds. Wait for both. As in WAL reconciliation, only
+    /// a separately authorised person's decision can stand alone.
+    fn corroborated(&self) -> Option<Outcome> {
+        let confirmed = |method| {
+            self.ballots
+                .get(&method)
+                .filter(|ballot| ballot.replicas.is_none())
+                .map(|ballot| ballot.outcome)
+        };
+        let dispatch = confirmed(None);
+        if dispatch.is_none() {
+            return confirmed(Some(Resolution::Person));
+        }
+        [
+            Resolution::Resend,
+            Resolution::StatusLookup,
+            Resolution::Person,
+        ]
+        .into_iter()
+        .filter_map(|method| confirmed(Some(method)))
+        .find(|outcome| *outcome != Outcome::Unknown)
+        .or(dispatch)
     }
 }
 
@@ -131,7 +171,7 @@ impl TransactionalStore {
         };
         let Some((digest, replica, quorum)) = witness else {
             return Some(if matches!(reserved.votes, Votes::Direct) {
-                self.apply_outcome(statement)
+                self.apply_outcome(&statement.operation_id, statement.outcome)
             } else {
                 OutcomeRegistration::Contradicted
             });
@@ -142,8 +182,7 @@ impl TransactionalStore {
         if matches!(reserved.votes, Votes::Waiting(expected) if expected == quorum) {
             reserved.votes = Votes::Collecting(Box::new(Pending {
                 quorum,
-                unknown: None,
-                terminal: None,
+                ballots: HashMap::new(),
             }));
         }
         let pending = match &mut reserved.votes {
@@ -153,9 +192,9 @@ impl TransactionalStore {
                 return Some(OutcomeRegistration::Contradicted);
             }
         };
-        match pending.observe(statement.outcome, digest, replica) {
-            Ok(true) => Some(self.apply_outcome(statement)),
-            Ok(false) => None,
+        match pending.observe(statement, digest, replica) {
+            Ok(Some(outcome)) => Some(self.apply_outcome(&statement.operation_id, outcome)),
+            Ok(None) => None,
             Err(conflict) => {
                 reserved.votes = Votes::Contradicted;
                 Some(conflict)
@@ -169,7 +208,6 @@ mod tests {
     use super::*;
     use tatarus_core::{OperationId, UnixMillis};
     use tatarus_token::{Holder, LimitId, Reservation, Standing, Version};
-    use tatarus_wal::statement::Resolution;
 
     const CONFLICT: Option<OutcomeRegistration> = Some(OutcomeRegistration::Contradicted);
     const RELEASED: Option<OutcomeRegistration> =
@@ -190,6 +228,13 @@ mod tests {
             backend_reference: None,
             response_withheld: false,
             resolved_by: None,
+        }
+    }
+
+    fn resolution(method: Resolution, outcome: Outcome) -> DispatchOutcome {
+        DispatchOutcome {
+            resolved_by: Some(method),
+            ..record(outcome)
         }
     }
 
@@ -288,8 +333,7 @@ mod tests {
             (Outcome::Committed, COUNTED, Standing::Committed),
         ] {
             let mut store = reserve(Some(2));
-            let mut resolution = record(outcome);
-            resolution.resolved_by = Some(Resolution::StatusLookup);
+            let resolution = resolution(Resolution::StatusLookup, outcome);
             assert_eq!(observe(&mut store, &unknown, 1, 1, 2), None);
             assert_eq!(observe(&mut store, &resolution, 2, 2, 2), None);
             assert_totals(&store, Standing::Reserved);
@@ -303,6 +347,77 @@ mod tests {
                 store.reserved_ops[&unknown.operation_id].votes,
                 Votes::Settled
             ));
+        }
+    }
+
+    #[test]
+    fn an_inconclusive_resend_does_not_block_a_later_status_check() {
+        let mut store = reserve(Some(2));
+        let initial = record(Outcome::Unknown);
+        let resend = resolution(Resolution::Resend, Outcome::Unknown);
+        let lookup = resolution(Resolution::StatusLookup, Outcome::Rejected);
+        assert_eq!(observe(&mut store, &initial, 1, 1, 2), None);
+        assert_eq!(observe(&mut store, &resend, 2, 2, 2), None);
+        assert_totals(&store, Standing::Reserved);
+        assert_eq!(observe(&mut store, &initial, 1, 3, 2), COUNTED);
+        assert_eq!(observe(&mut store, &resend, 2, 3, 2), COUNTED);
+        assert_eq!(observe(&mut store, &lookup, 3, 1, 2), None);
+        assert_totals(&store, Standing::Unknown);
+        assert_eq!(observe(&mut store, &lookup, 3, 2, 2), RELEASED);
+        assert_totals(&store, Standing::Released);
+    }
+
+    #[test]
+    fn agreeing_resolutions_are_not_votes_for_each_other() {
+        let mut store = reserve(Some(2));
+        let initial = record(Outcome::Unknown);
+        let resend = resolution(Resolution::Resend, Outcome::Rejected);
+        let lookup = resolution(Resolution::StatusLookup, Outcome::Rejected);
+        assert_eq!(observe(&mut store, &initial, 1, 1, 2), None);
+        assert_eq!(observe(&mut store, &initial, 1, 2, 2), COUNTED);
+        assert_eq!(observe(&mut store, &resend, 2, 1, 2), None);
+        assert_eq!(observe(&mut store, &lookup, 3, 2, 2), None);
+        assert_totals(&store, Standing::Unknown);
+        assert_eq!(observe(&mut store, &lookup, 3, 1, 2), RELEASED);
+    }
+
+    #[test]
+    fn only_an_authorised_person_can_resolve_without_a_dispatch_record() {
+        for method in [Resolution::Resend, Resolution::StatusLookup] {
+            let mut store = reserve(Some(2));
+            let initial = record(Outcome::Unknown);
+            let early = resolution(method, Outcome::Rejected);
+            assert_eq!(observe(&mut store, &early, 1, 1, 2), None);
+            assert_eq!(observe(&mut store, &early, 1, 2, 2), None);
+            assert_eq!(observe(&mut store, &initial, 2, 1, 2), None);
+            assert_totals(&store, Standing::Reserved);
+            assert_eq!(observe(&mut store, &initial, 2, 3, 2), RELEASED);
+            assert_totals(&store, Standing::Released);
+        }
+        let mut store = reserve(Some(2));
+        let decision = resolution(Resolution::Person, Outcome::Rejected);
+        assert_eq!(observe(&mut store, &decision, 1, 1, 2), None);
+        assert_eq!(observe(&mut store, &decision, 1, 2, 2), RELEASED);
+    }
+
+    #[test]
+    fn conflicting_resolution_records_never_release_a_reservation() {
+        for incompatible in [
+            resolution(Resolution::Resend, Outcome::Rejected),
+            resolution(Resolution::Resend, Outcome::Unknown),
+            resolution(Resolution::StatusLookup, Outcome::Committed),
+            resolution(Resolution::Person, Outcome::NotSent),
+            record(Outcome::Rejected),
+        ] {
+            let mut store = reserve(Some(2));
+            let initial = record(Outcome::Unknown);
+            let resend = resolution(Resolution::Resend, Outcome::Rejected);
+            assert_eq!(observe(&mut store, &initial, 1, 1, 2), None);
+            assert_eq!(observe(&mut store, &initial, 1, 2, 2), COUNTED);
+            assert_eq!(observe(&mut store, &resend, 2, 1, 2), None);
+            assert_eq!(observe(&mut store, &incompatible, 3, 2, 2), CONFLICT);
+            assert_eq!(observe(&mut store, &resend, 2, 3, 2), CONFLICT);
+            assert_totals(&store, Standing::Unknown);
         }
     }
 

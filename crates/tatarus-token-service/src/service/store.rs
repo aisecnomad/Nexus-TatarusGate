@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::{
-    BackendName, Jti, OperationId, Sha256Digest, SpiffeId, Subject, Txn, UnixMillis,
+    BackendName, Jti, OperationId, Outcome, Sha256Digest, SpiffeId, Subject, Txn, UnixMillis,
 };
 use tatarus_registry::StateIsolation;
 use tatarus_token::{Intent, Lineage, Standing, TreeRecord, Version};
@@ -787,8 +787,11 @@ impl TokenService {
 }
 
 impl TransactionalStore {
-    pub(super) fn apply_outcome(&mut self, statement: &DispatchOutcome) -> OutcomeRegistration {
-        let operation = &statement.operation_id;
+    pub(super) fn apply_outcome(
+        &mut self,
+        operation: &OperationId,
+        outcome: Outcome,
+    ) -> OutcomeRegistration {
         let Some(reserved) = self.reserved_ops.get_mut(operation) else {
             return OutcomeRegistration::NoReservation;
         };
@@ -803,7 +806,7 @@ impl TransactionalStore {
             .find(|reservation| reservation.operation == *operation)
             .map(|reservation| reservation.standing)
             .unwrap_or(Standing::Released);
-        let Some(next) = standing.after(statement.outcome) else {
+        let Some(next) = standing.after(outcome) else {
             return OutcomeRegistration::Contradicted;
         };
         if matches!(next, Standing::Committed | Standing::Released) {

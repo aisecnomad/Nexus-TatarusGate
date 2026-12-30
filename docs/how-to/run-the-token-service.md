@@ -580,6 +580,15 @@ Never retry an uncertain business action under a new operation ID without
 first resolving its outcome. For rollback, close limited routes and retain
 the table and WAL. An old binary cannot enforce the shared totals.
 
+With `intent_feed.all_replicas` enabled, each signed outcome needs its own
+quorum. The initial dispatch, resend and status lookup are separate records.
+An inconclusive resend keeps the local reservation charged. A status lookup
+can settle it once both the original unknown outcome and the lookup result
+have enough matching copies, in either delivery order. Conflicting reports
+before settlement keep the charge in place. The hosted feed grants writer
+access only, so it cannot accept a person's decision as a resolution.
+Releasing a local reservation leaves the shared database charge intact.
+
 ### Recover a limited writer
 
 Drain affected routes. Establish that the candidate has replayed the last

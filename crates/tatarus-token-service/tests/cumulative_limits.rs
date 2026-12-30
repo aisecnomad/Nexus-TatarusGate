@@ -27,11 +27,12 @@ use tatarus_crypto::{SignatureAlgorithm, sha256};
 use tatarus_net::PeerIdentity;
 use tatarus_token::{Counter, IntentField, MintError as CoreMintError, SpendError};
 use tatarus_token_service::{
-    CatalogError, CumulativeLimit, ExchangeCaller, ExchangeRequest, IntentRegistration,
-    MinimalEntryCatalogDoc, MintError, MintedToken, OutcomeRegistration, RenewalRequest,
-    RevocationSet, TokenService,
+    CatalogError, CumulativeLimit, ExchangeCaller, ExchangeRequest, FeedReport, IntentFeed,
+    IntentRegistration, MinimalEntryCatalogDoc, MintError, MintedToken, OutcomeRegistration,
+    RenewalRequest, RevocationSet, TokenService,
 };
-use tatarus_wal::statement::{DispatchIntent, DispatchOutcome};
+use tatarus_wal::Statement;
+use tatarus_wal::statement::{DispatchIntent, DispatchOutcome, Resolution};
 
 const ARGUMENT: &str = "amount_minor";
 /// The ceiling of `refund.create`: 5,000.00 in a window.
@@ -586,35 +587,92 @@ fn a_backend_whose_entry_marks_no_tool_is_exchanged_for_as_before() {
 
 // What the outcome does.
 
-/// A limited mint backed by a quorum keeps both debits until a quorum also
-/// confirms the rejection. Neither replaying one replica nor presenting the
-/// same attested outcome to the single-reader API can free the budget.
-#[test]
-fn a_quorum_mint_requires_independent_replicas_to_release_the_amount() {
+fn readers(refunds: &Refunds) -> [IntentFeed; 3] {
     use support::wal::grants;
     use tatarus_net::Address;
-    use tatarus_token_service::IntentFeed;
-    use tatarus_wal::wire::ReadResponse;
-    use tatarus_wal::{QuorumSet, ReplicaSpec, Statement};
+    use tatarus_wal::{QuorumSet, ReplicaSpec};
 
-    let mut refunds = Refunds::new();
     let peers = [7001, 7002, 7003].map(|port| ReplicaSpec {
         address: Address::new("127.0.0.1", port).unwrap(),
         identity: spiffe("tatarus-system", &format!("wal-{port}")),
     });
     let members = QuorumSet::new(peers.to_vec(), 2).unwrap();
-    let [mut first, mut second, _] = peers.each_ref().map(|peer| {
+    peers.each_ref().map(|peer| {
         IntentFeed::for_quorum_member(refunds.wal.roots(), grants(), &members, peer).unwrap()
-    });
-    let deliver = |refunds: &mut Refunds, feed: &mut IntentFeed, statement: &Statement| {
-        let position = feed.cursor().checked_add(1).unwrap();
-        let page = ReadResponse {
-            records: vec![refunds.wal.wire(&engine(), statement, position)],
-            next_after: position,
-            last_position: position,
-        };
-        feed.apply_page(page, &mut refunds.svc, T0).unwrap()
+    })
+}
+
+fn deliver(refunds: &mut Refunds, feed: &mut IntentFeed, statement: &Statement) -> FeedReport {
+    let position = feed.cursor().checked_add(1).unwrap();
+    let page = tatarus_wal::wire::ReadResponse {
+        records: vec![refunds.wal.wire(&engine(), statement, position)],
+        next_after: position,
+        last_position: position,
     };
+    feed.apply_page(page, &mut refunds.svc, T0).unwrap()
+}
+
+#[test]
+fn a_signed_status_check_after_an_inconclusive_resend_releases_both_debits() {
+    let mut refunds = Refunds::new();
+    let [mut first, mut second, mut third] = readers(&refunds);
+    let request = refund(300_000);
+    let intent = Statement::Intent(refunds.intent(1, REFUND, &request, T0));
+    assert_eq!(deliver(&mut refunds, &mut first, &intent).pending_quorum, 1);
+    assert_eq!(
+        deliver(&mut refunds, &mut second, &intent).intents_stored,
+        1
+    );
+    refunds
+        .exchange(T0, |req| {
+            req.operation_binding = Some((op(1), sha256(&request)));
+            req.canonical_request = Some(request.clone());
+        })
+        .unwrap();
+
+    let report = |outcome, resolved_by| {
+        Statement::Outcome(DispatchOutcome {
+            operation_id: op(1),
+            node: engine(),
+            time: T0,
+            outcome,
+            backend_reference: None,
+            response_withheld: false,
+            resolved_by,
+        })
+    };
+    let initial = report(Outcome::Unknown, None);
+    let resend = report(Outcome::Unknown, Some(Resolution::Resend));
+    let lookup = report(Outcome::Rejected, Some(Resolution::StatusLookup));
+    // Independent feeds can deliver the lookup before a delayed copy
+    // of the initial outcome. The lookup alone cannot settle either debit.
+    for statement in [&initial, &resend, &lookup] {
+        assert_eq!(
+            deliver(&mut refunds, &mut first, statement).pending_quorum,
+            1
+        );
+    }
+    for statement in [&resend, &lookup] {
+        assert_eq!(
+            deliver(&mut refunds, &mut third, statement).pending_quorum,
+            1
+        );
+    }
+    assert_eq!(refunds.reservations(), 2);
+    assert_eq!(
+        deliver(&mut refunds, &mut second, &initial).outcomes_applied,
+        1
+    );
+    assert_eq!(refunds.reservations(), 0);
+}
+
+/// A limited mint backed by a quorum keeps both debits until a quorum also
+/// confirms the rejection. Neither replaying one replica nor presenting the
+/// same attested outcome to the single-reader API can free the budget.
+#[test]
+fn a_quorum_mint_requires_independent_replicas_to_release_the_amount() {
+    let mut refunds = Refunds::new();
+    let [mut first, mut second, _] = readers(&refunds);
     let request = refund(300_000);
     let exchange = |refunds: &mut Refunds, n| {
         refunds.exchange(T0, |req| {
