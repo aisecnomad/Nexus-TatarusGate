@@ -54,7 +54,7 @@ def _check_labels(capture):
                             for group in groups for scope in group), REFUSED)
 
 
-def _prepare(proofs, pending, candidate, deployment, claim, observations, evidence_url, conditions):
+def _prepare(proofs, pending, candidate, deployment, claim, observations, evidence_url, conditions, producer):
     checker.require(isinstance(deployment, checker.deployment_manifest.Deployment)
                     and claim in CLAIMS and isinstance(candidate, dict), REFUSED)
     # The checker accepts only a reviewer index. Build that index in the private
@@ -86,7 +86,8 @@ def _prepare(proofs, pending, candidate, deployment, claim, observations, eviden
     # observation dictionary immediately after submitting it.
     capture, _ = checker.document(pending / f"{claim}.capture", capture_pin)
     _check_labels(capture)
-    proposal = {"schema": PROPOSAL_SCHEMA, "claim": claim, "producer": "ci-collector",
+    checker.require(producer in ("ci-collector", "operator-collector"), REFUSED)
+    proposal = {"schema": PROPOSAL_SCHEMA, "claim": claim, "producer": producer,
                 "status": "proposed", "profile": PROFILE, "candidate": capture["candidate"],
                 "capture_sha256": capture_pin, "release_authorized": False}
     proposal_pin = _write(pending / f"{claim}.proposal", proposal)
@@ -141,7 +142,7 @@ def recheck_capture(proofs, candidate, deployment, claim, observations, capture_
         raise ValueError(REFUSED) from None
 
 
-def review(proofs, candidate, deployment, claim, observations, *, evidence_url, conditions):
+def review(proofs, candidate, deployment, claim, observations, *, evidence_url, conditions, producer="ci-collector"):
     """Validate a single claim privately and publish the capture and proposal.
 
     Supply only reviewed public text for conditions and a stable evidence URL.
@@ -154,7 +155,7 @@ def review(proofs, candidate, deployment, claim, observations, *, evidence_url, 
         with TemporaryDirectory(dir=proofs) as directory:
             pending = Path(directory)
             report = _prepare(proofs, pending, candidate, deployment, claim, observations,
-                              evidence_url, conditions)
+                              evidence_url, conditions, producer)
             # Neither link can replace an earlier observation or follow a
             # destination symlink. Never publish an index without its capture.
             if (os.path.lexists(proofs / claim)

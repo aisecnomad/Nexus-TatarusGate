@@ -407,6 +407,7 @@ jobs:
               --tlsv1.2 --max-filesize 536870912 --max-time 120 \
               --output "$envoy" https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
             args+=(--qualification-report "$RUNNER_TEMP/policy-review.json" --write-envoy "$envoy")
+            args+=(--check-private-review)
           fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             args+=(--check-claim-client)

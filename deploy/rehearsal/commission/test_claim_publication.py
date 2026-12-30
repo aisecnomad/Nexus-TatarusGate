@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -18,7 +19,127 @@ def marker(**changes):
     return publication.MARKER + b" " + json.dumps({**data, **changes}).encode() + b"\n"
 
 
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def material():
+    """Synthetic byte bindings only. No key or signature verification is simulated."""
+    def envelope(payload, names):
+        return encode({"payloadType": "application/vnd.tatarusgate.policy-bundle.v1+json", "payload": payload,
+                       "signatures": [{"keyid": name, "sig": "test"} for name in names]})
+
+    current = envelope("djE=", ["old1", "old2"])
+    proposal = envelope("djI=", ["one"])
+    successor = envelope("djI=", ["one", "two"])
+    roots = encode({"custody": "evaluation", "trust_domain": "drill.example"})
+    corpus = json.loads(marker().split(b" ", 1)[1])
+    del corpus["txn_sha256"]
+    refusals = {case: {"candidate_sha256": str(i) * 64, "rule": "rule", "refused_by": reason,
+                       "description": "private witness", "previous": "deny", "candidate": "allow"}
+                for i, (case, reason) in enumerate(publication.REASONS.items(), 1)}
+    report = {"version": 2, "floor_sha256": "ab" * 32, "current_sha256": digest(current),
+              "corpus_sha256": digest(encode(corpus)), "envelope_sha256": digest(successor), "refusals": refusals,
+              "signers": ["person:7f3a9c04", "person:7f3a9c05"], "release_authorized": False}
+    source = {"publication-predecessor.dsse": current, "publication-trust-roots.json": roots,
+              "publication-corpus.json": encode(corpus), "publication-proposal.dsse": proposal,
+              "publication-successor.dsse": successor, "publication-review.json": encode(report) + b"\n"}
+    public = {"claim": "RC-8", "scope": "rehearsal", "custody": "same-host", "corpus": corpus,
+              "proposal_sha256": digest(proposal), "review": publication.public_review(report),
+              "accepted": False, "release_authorized": False}
+    return source, public, digest(roots)
+
+
 class Publication(unittest.TestCase):
+    def test_offline_review_requires_the_exact_rehearsal_and_all_witnesses(self):
+        source, public, pin = material()
+        self.assertCountEqual(publication.PRIVATE_FILES, source)
+        with patch.object(publication.commission, "bounded_output") as execute:
+            publication.check_material(source, public, pin)
+            for key in source:
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    publication.check_material({k: v for k, v in source.items() if k != key}, public, pin)
+                with self.subTest(changed=key), self.assertRaises(ValueError):
+                    publication.check_material({**source, key: source[key] + b"!"}, public, pin)
+            for change in ({"custody": "independent"}, {"scope": "measured"}, {"accepted": 0},
+                           {"accepted": True}, {"release_authorized": True}, {"proposal_sha256": "cd" * 32},
+                           {"review": {**public["review"], "release_authorized": 0}},
+                           {"corpus": {**public["corpus"], "txn": "private"}}):
+                with self.subTest(changed=next(iter(change))), self.assertRaises(ValueError):
+                    publication.check_material(source, {**public, **change}, pin)
+            with self.assertRaises(ValueError):
+                publication.check_material(source, public, "00" * 32)
+            for change in ({"publication-keys": b"private"},
+                           {"publication-review.json": source["publication-review.json"].replace(b"witness", b"other")},
+                           {"publication-review.json": b'{"version":2,' + source["publication-review.json"][1:]},
+                           {"publication-review.json": b" " * (publication.SUMMARY_LIMIT + 1)}):
+                with self.assertRaisesRegex(ValueError, "^invalid retained publication material$"):
+                    publication.check_material({**source, **change}, public, pin)
+            for old, new in ((b"one", b"other"), (b"djI=", b"djM=")):
+                proposal = source["publication-proposal.dsse"].replace(old, new)
+                with self.subTest(replaced=old), self.assertRaises(ValueError):
+                    publication.check_material({**source, "publication-proposal.dsse": proposal},
+                                               {**public, "proposal_sha256": digest(proposal)}, pin)
+            replay = source["publication-successor.dsse"]
+            review = {**json.loads(source["publication-review.json"]), "current_sha256": digest(replay)}
+            with self.assertRaises(ValueError):
+                publication.check_material(
+                    {**source, "publication-predecessor.dsse": replay, "publication-review.json": encode(review)},
+                    {**public, "review": publication.public_review(review)}, pin)
+            execute.assert_not_called()
+
+    def test_capture_is_opt_in_and_only_copies_public_inputs_envelopes_and_verified_results(self):
+        expected, public, pin = material()
+        root = Path(self.enterContext(TemporaryDirectory()))
+        fixture = root / "fixture"
+        config = fixture / "inputs/configs/processor"
+        config.mkdir(parents=True)
+        (config / "trust-roots.json").write_bytes(expected["publication-trust-roots.json"])
+        (config / "policy-bundle.json").write_bytes(expected["publication-predecessor.dsse"])
+        (fixture / "publication-keys").mkdir()
+        (fixture / "publication-keys/first").write_bytes(b"private signing material")
+        (config / "ignored").write_bytes(b"private input")
+        (root / "bin").mkdir()
+        (root / "bin/tatarusctl").write_bytes(b"test binary")
+        deployment = SimpleNamespace(publication_check=True, programs={"tatarusctl": digest(b"test binary")})
+        receipt = {"trust_roots_sha256": pin, "installed_policy": {"floor_sha256": public["review"]["floor_sha256"]}}
+        inputs = (None, fixture, root, deployment, receipt, "private transaction", public["review"]["current_sha256"])
+
+        def command(args, limit, timeout):
+            if "review" in args:
+                self.assertNotIn("--signer-key", args)
+                return 0, expected["publication-review.json"]
+            proposal = "propose" in args
+            output = args[args.index("--output") + 1]
+            output.write_bytes(expected["publication-proposal.dsse" if proposal else "publication-successor.dsse"])
+            report = json.loads(expected["publication-review.json"])
+            if proposal:
+                report.update(signers=report["signers"][:1], envelope_sha256=digest(output.read_bytes()))
+            return 0, encode(report)
+
+        transaction_pin = digest(b"private transaction")
+        with patch.object(publication, "recording", return_value=(public["corpus"], transaction_pin)), \
+                patch.object(publication.commission, "bounded_output", side_effect=command) as cli:
+            self.assertEqual(publication.rehearse(*inputs), public)
+            retained = {}
+            self.assertEqual(publication.rehearse(*inputs, source=retained), public)
+            self.assertEqual(cli.call_count, 6)
+            expected["publication-recording.json"] = encode({**public["corpus"], "txn_sha256": transaction_pin})
+            self.assertEqual(retained, expected)
+            self.assertNotIn("private witness", json.dumps(public))
+            with self.assertRaises(RuntimeError):
+                publication.rehearse(*inputs, source=retained)
+            self.assertEqual(retained, expected)
+            (config / "trust-roots.json").write_bytes(b"changed")
+            empty = {}
+            with self.assertRaisesRegex(RuntimeError, "^recorded floor publication rehearsal failed$"):
+                publication.rehearse(*inputs, source=empty)
+            self.assertEqual(empty, {})
+
     def test_no_listing_or_policy_error_is_a_control(self):
         args = SimpleNamespace(gateway_host="gateway", gateway_port=8443)
         reply = {"jsonrpc": "2.0", "id": 4, "result": {"tools": [{"name": "get_record"}]}}
@@ -38,7 +159,8 @@ class Publication(unittest.TestCase):
                 "--namespace", "commissioned-read", "--request-timeout", "30s"]
         fixture = Path("/private/fixture")
         with patch.object(publication.commission, "bounded_output", return_value=(0, marker())) as call:
-            data = publication.recording(kube, fixture, "tx")
+            data, pin = publication.recording(kube, fixture, "tx")
+            self.assertEqual(pin, digest(b"tx"))
             self.assertEqual(data.keys(), {"get_record", "annotate_record"})
             for bad in (marker(txn_sha256="ab" * 32), marker() + marker(), marker()[:-1], marker(token="secret"),
                         marker(annotate_record={"decision": "error", "input_sha256": "ab" * 32}),

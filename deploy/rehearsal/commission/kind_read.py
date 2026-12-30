@@ -1632,7 +1632,8 @@ def read_export(kube):
 def observe_export(kube, access_sha256, roots_sha256, transaction, *, denial_only=False, review=None):
     """Release the auditor after the call and return what the receipt keeps of its listing.
 
-    The listing stays in memory. A refusal is recorded and not raised, so that the receipt
+    Only a successful private review may retain the verified listing. The listing
+    does not include the original WAL signatures. A refusal is recorded so that the receipt
     and the sanitized diagnostics still appear. A refused listing leaves its counts, which
     say what it held and name no record.
     """
@@ -1658,6 +1659,8 @@ def observe_export(kube, access_sha256, roots_sha256, transaction, *, denial_onl
         ))
         if review is not None:
             review.records = strict_json(raw)["verified"]
+            if getattr(review, "sources", None) is not None:
+                review.sources.audit = raw
     except ExportRefused as refusal:
         observation["refusal"] = str(refusal)
         observation["read_operation_found"] = not denial_only and refusal.read_found
@@ -1884,7 +1887,7 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
             "--expect-evaluation-error", "--record-body-sha256", hashlib.sha256(body.encode()).hexdigest(),
         ]),
     )
-    # Match the WAL export to this read, keeping the transaction in memory only.
+    # Match the WAL listing to this read. Never emit the transaction in a public receipt.
     response = strict_json(contents) if not rc and len(contents) <= 4096 else {}
     read = report["read"] = read_observation(response)
     transaction = response.get("txn")
@@ -2062,19 +2065,33 @@ def run_installation(private, chart, archive, images, revision, manifest_sha, *,
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("distribution", type=Path)
     parser.add_argument("--report", type=Path, required=True, help="new path for a sanitized read receipt")
     parser.add_argument("--write-envoy", type=Path, help="pinned stock executable for the disposable approval pilot")
-    parser.add_argument("--qualification-report", type=Path, help="fresh path for partial test-environment review")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--qualification-report", type=Path, help="fresh CI path for partial test-environment review")
+    mode.add_argument("--private-review-dir", type=Path, help="new absolute private directory for local reviewers")
+    parser.add_argument("--check-private-review", action="store_true",
+                        help="replay private sources in disposable storage during a pinned CI review")
     parser.add_argument("--check-claim-client", action="store_true",
                         help="check the refusal and one transaction on the disposable PR fixture")
     args = parser.parse_args()
-    if args.write_envoy and not args.qualification_report:
+    if args.check_private_review and not args.qualification_report:
+        parser.error("--check-private-review requires --qualification-report")
+    if args.write_envoy and not (args.qualification_report or args.private_review_dir):
         parser.error("run the policy, delegation and publication controls before the approval pilot")
     if args.report.exists() or args.report.is_symlink():
         raise ValueError("report path already exists")
     os.umask(0o077)
+    sources = None
+    if args.check_private_review or args.private_review_dir:
+        sys.path.insert(0, str(HERE))
+        import claim_private
+
+        if args.private_review_dir:
+            claim_private.preflight(args.private_review_dir, args.distribution, args.report)
+        sources = claim_private.Sources()
     os.environ["KIND_EXPERIMENTAL_PROVIDER"] = "docker"
     revision = output("git", "-C", str(REPO), "rev-parse", "--verify", "HEAD").decode("ascii").strip()
     if output("git", "-C", str(REPO), "status", "--porcelain"):
@@ -2086,12 +2103,13 @@ def main():
         )
         images = {"services": service, "envoy": public_image(ENVOY), "client": public_image(CLIENT)}
         review = None
-        if args.qualification_report:
+        if args.qualification_report or args.private_review_dir:
             sys.path.insert(0, str(HERE))
             import claim_policy
 
-            review = claim_policy.InstalledReview(args.distribution.resolve(), revision, service, digest(chart),
-                                                  manifest_sha)
+            review = claim_policy.InstalledReview(
+                args.distribution.resolve(), revision, service, digest(chart), manifest_sha,
+                sources=sources, operator=args.private_review_dir is not None)
         inputs = (chart, archive, images, revision, manifest_sha)
         receipt = run_installation(private / "read", *inputs, denial_only=False,
                                    check_client=args.check_claim_client, distribution=args.distribution.resolve(),
@@ -2103,7 +2121,14 @@ def main():
                 raise RuntimeError("different signed floor in the denial control")
             receipt["floor_denial_control"] = denial
             receipt["success"] = denial["success"] is True
-        # Only retain image identities. UID continuity and separation of the
+        if sources is not None and receipt["success"]:
+            files = sources.freeze(review)
+            if args.check_private_review:
+                target = private / "review-check"
+                pin = claim_private.save(target, files, revision, rehearsal=True)
+                claim_private.verify(target, revision, pin, rehearsal=True)
+                print("Verified private review replay in disposable storage.")
+        # Only retain image identities in the receipt. UID continuity and separation of the
         # WAL nodes have already been checked against the private inventories.
         for installed in (receipt, receipt.get("floor_denial_control")):
             if installed and "pods" in installed:
@@ -2113,7 +2138,11 @@ def main():
             out.write("\n")
     if not receipt["success"]:
         raise SystemExit("the commissioned read or its audit export failed; see the sanitized receipt")
-    if review is not None:
+    if args.private_review_dir:
+        pin = claim_private.save(args.private_review_dir, files, revision)
+        claim_private.verify(args.private_review_dir, revision, pin)
+        print(f"Private review manifest SHA-256 {pin}")
+    if args.qualification_report:
         review.publish(args.qualification_report)
     print(
         "Verified Calico NetworkPolicy isolation, the seeded record across all eight ready workloads, "

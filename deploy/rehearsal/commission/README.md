@@ -283,6 +283,16 @@ installation pins and control outcomes, then write that index if they
 accept the capture. The diagnostic workflow and the full release gate stay
 separate.
 
+On PRs and pushes, `--check-private-review` also saves and rechecks
+the source files in the runner's temporary directory. No private file is
+an artifact. For an operator-witnessed run outside CI, use
+[`--private-review-dir` and the offline verifier](../../../docs/how-to/qualify-test-environment-1a.md#retain-a-private-reviewer-copy).
+This separate mode retains a fixed list of private inputs and proposals
+with producer `operator-collector`. It excludes the generated keys,
+bearer credentials, kubeconfig, Pod logs and reviewer indexes. The WAL
+listing does contain transaction and token identifiers. Protect the copy
+and authenticate its digest separately.
+
 The same run records a tool-list decision for each of the two registered
 tools and exercises a successor publication after RC-3. This uses the
 packaged CLI and two temporary same-host policy signers. The separate
