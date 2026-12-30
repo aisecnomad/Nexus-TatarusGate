@@ -106,5 +106,6 @@ class CaptureStaging(unittest.TestCase):
         repo = Path(__file__).resolve().parents[3]
         build_sh = (repo / "deploy/distribution/build.sh").read_text(encoding="utf-8")
         for name in ("qualify_kind.py", "qualify_claims.py", "claim_revocation.py",
+                     "claim_installation.py", "claim_failover.py", "claim_session.py", "claim_floor.py",
                      "claim_captures.py", "claim_journal.py", "claim_collect.py", "claim_write.py"):
             self.assertIn(f"deploy/rehearsal/commission/{name}", build_sh)

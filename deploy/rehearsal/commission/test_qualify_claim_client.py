@@ -14,6 +14,12 @@ import read_smoke as client
 
 TXN = "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
 TOKEN = "private.access.token"
+GRANT = {
+    "access_token": TOKEN, "txn": TXN, "token_type": "Bearer",
+    "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+    "audience": "https://refund-agent.internal/a2a", "scope": "a2a:invoke",
+    "cnf": {"x5t_s256": hashlib.sha256(b"cert").hexdigest()}, "expires_in": 60, "hops_left": 2,
+}
 READ = ("--record-body-sha256", hashlib.sha256(b"seed").hexdigest())
 REPORT = "--report-transaction"
 REFUSAL = "--expect-annotation-refusal"
@@ -34,7 +40,7 @@ def refusal(reason="tool_unavailable", stage="gate4"):
 class ClaimClient(unittest.TestCase):
     def setUp(self):
         self.flow = [
-            reply(200, {"access_token": TOKEN, "txn": TXN}),
+            reply(200, GRANT),
             reply(200, {"jsonrpc": "2.0", "id": 0, "result": {"protocolVersion": client.PROTOCOL}},
                   {"mcp-session-id": "session"}),
             (202, b"", {}),
@@ -101,10 +107,30 @@ class ClaimClient(unittest.TestCase):
             self.invoke(*flags, fails=True)
             self.assertEqual(len(self.calls), 4)
 
+    def test_root_grant_must_match_the_assigned_agent_before_gateway(self):
+        invalid = {
+            "issued_token_type": ["other"], "token_type": ["other"],
+            "audience": ["https://records.internal/mcp", [GRANT["audience"]]],
+            "scope": ["a2a:invoke records:read", ["a2a:invoke"]],
+            "cnf": [{"x5t_s256": "0" * 64}, dict(GRANT["cnf"], jkt="0" * 64)],
+            "expires_in": [0, 61, True, 1.0], "hops_left": [-1, 3, True, 2.0],
+        }
+        for name, values in invalid.items():
+            for value in [None, *values]:
+                with self.subTest(field=name, value=value):
+                    grant = GRANT.copy()
+                    if value is None:
+                        del grant[name]
+                    else:
+                        grant[name] = value
+                    self.flow[0] = reply(200, grant)
+                    self.invoke(*READ, REPORT, fails=True)
+                    self.assertEqual(len(self.calls), 1)
+
     def test_malformed_or_ambiguous_root_transaction_stops_before_gateway(self):
         for txn in [None, 1, TXN.upper(), TXN[:-1], TXN + "\n", TXN.replace("-", ""), TOKEN]:
             with self.subTest(txn=txn):
-                self.flow[0] = reply(200, {"access_token": TOKEN, "txn": txn})
+                self.flow[0] = reply(200, dict(GRANT, txn=txn))
                 self.invoke(*READ, REPORT, fails=True)
                 self.assertEqual(len(self.calls), 1)
         self.flow[0] = (200, b'{"access_token":"a.b.c","txn":"bad","txn":"' + TXN.encode() + b'"}', {})

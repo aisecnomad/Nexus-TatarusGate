@@ -1,0 +1,209 @@
+"""Offline tests for the bounded, one-replica-at-a-time failover exercise."""
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import claim_failover as failover
+
+
+class Failover(unittest.TestCase):
+    def setUp(self):
+        private = Path(self.enterContext(TemporaryDirectory(prefix="tatarus-kind-diagnostic-")))
+        self.fixture = private / "fixture"
+        (private / "kubeconfig").touch(mode=0o600)
+        self.fixture.mkdir(mode=0o700)
+        (self.fixture / "records.json").write_text(json.dumps([{"body": "secret"}]))
+        self.cluster = "tg-read-0123456789abcdef"
+        self.kube = failover.diagnostic.cluster_kube(private / "kubeconfig", "kind-" + self.cluster)
+        self.nodes = {f"{self.cluster}-{suffix}": str(i + 1) * 64
+                      for i, suffix in enumerate(("control-plane", "worker", "worker2"))}
+        self.tasks = {str(i + 1) * 64: ch * 64 for i, ch in enumerate("abc")}
+        self.uids = {f"r1a-wal-{i}-0": f"private-{i}" for i in range(3)}
+        self.paused = set()
+        self.changes = []
+        self.probes = []
+        self.private = {
+            "root_status": 200, "gateway_status": 200, "record_id_matched": True, "record_content_matched": True,
+            "extra": "secret",
+        }, 100
+        self.client = self.enterContext(patch.object(failover.diagnostic, "commissioned_client",
+                                                     return_value=self.private))
+        self.output = self.enterContext(patch.object(failover.commission, "bounded_output", side_effect=self.command))
+
+    def command(self, cmd, limit, timeout):
+        self.assertLessEqual(limit, 1 << 20)
+        self.assertLessEqual(timeout, 15)
+        if cmd[:2] == ("docker", "ps"):
+            self.assertIn(f"label=io.x-k8s.kind.cluster={self.cluster}", cmd)
+            return 0, "".join(f"{name} {ident}\n" for name, ident in self.nodes.items()).encode()
+        if cmd[:2] == ("docker", "exec"):
+            node = cmd[2]
+            task = self.tasks[node]
+            if cmd[3] == "crictl":
+                self.assertEqual(cmd[4:], ("inspect", task))
+                name = list(self.uids)[list(self.tasks).index(node)]
+                return 0, json.dumps({"status": {
+                    "state": "CONTAINER_RUNNING", "id": task, "metadata": {"name": "wal"},
+                    "labels": {"io.kubernetes.pod.namespace": "commissioned-read", "io.kubernetes.pod.name": name,
+                               "io.kubernetes.pod.uid": self.uids[name]},
+                }}).encode()
+            self.assertEqual(cmd[3:9], ("ctr", "--namespace", "k8s.io", "--timeout", "10s", "tasks"))
+            if cmd[9:] == ("list",):
+                state = "PAUSED" if task in self.paused else "RUNNING"
+                return 0, f"TASK PID STATUS\n{task} 189 {state}\n".encode()
+            self.assertEqual(cmd[10:], (task,))
+            if cmd[9] == "pause":
+                self.assertFalse(self.paused)
+                self.paused.add(task)
+            else:
+                self.assertEqual(cmd[9], "resume")
+                self.paused.remove(task)
+            self.changes.append((cmd[9], task))
+            return 0, b""
+        if cmd[9] == "get":
+            self.assertEqual(cmd[:9], (*self.kube, "--namespace", "commissioned-read"))
+            name = cmd[11]
+            index = list(self.uids).index(name)
+            node = list(self.nodes)[index]
+            pod = {"metadata": {"namespace": "commissioned-read", "name": name, "uid": self.uids[name],
+                                "labels": {"app.kubernetes.io/component": "wal", "tatarusgate.io/replica": str(index)}},
+                   "spec": {"nodeName": node,
+                            "containers": [{"name": "wal", "command": ["/usr/local/bin/tatarus-wald"]}]},
+                   "status": {"containerStatuses": [{"containerID": "containerd://" + self.tasks[self.nodes[node]],
+                                                     "ready": True, "state": {"running": {}}, "name": "wal",
+                                                     "restartCount": 0}]}}
+            return 0, json.dumps(pod).encode()
+        self.assertEqual(cmd[:9], (*self.kube, "--namespace", "commissioned-observers"))
+        self.assertEqual(cmd[9:-1], ("exec", "r1a-auditor", "-c", "reader", "--",
+                                     "python3", "-I", "-B", "-c", failover.TLS_PROBE))
+        i = [f"r1a-wal-{k}.commissioned-read.svc.cluster.local" for k in range(3)].index(cmd[-1])
+        task = list(self.tasks.values())[i]
+        self.probes.append((task, task in self.paused))
+        return 0, b"timeout\n" if task in self.paused else b"handshake\n"
+
+    def exercise(self):
+        return failover.run(self.kube, self.fixture, self.uids)
+
+    def test_each_outage_has_a_probe_on_both_sides_and_a_recovery(self):
+        observed = self.exercise()
+        self.assertEqual(observed, {"scope": "single-wal-pause", "replicas_exercised": 3,
+                                    "reads_during_pause": 3, "reads_after_resume": 3})
+        self.assertEqual(self.client.call_count, 6)
+        self.assertEqual(self.changes, [(op, task) for task in self.tasks.values() for op in ("pause", "resume")])
+        for task in self.tasks.values():
+            self.assertEqual([state for ident, state in self.probes if ident == task], [False, True, True, False])
+        self.assertFalse(self.paused)
+
+    def test_failed_reads_are_counted_once_and_no_caller_data_is_exported(self):
+        wrong, _ = self.private
+        self.client.side_effect = [self.private, self.private, subprocess.TimeoutExpired("private", 45),
+                                   self.private, (None, 4), (dict(wrong, record_content_matched=False), 5)]
+        observed = self.exercise()
+        self.assertEqual(observed["reads_during_pause"], 1)
+        self.assertEqual(observed["reads_after_resume"], 2)
+        self.assertNotIn("private", json.dumps(observed))
+        self.assertNotIn("secret", json.dumps(observed))
+        self.assertEqual(self.client.call_count, 6)
+        self.assertFalse(self.paused)
+
+    def test_no_other_cluster_or_command_arguments(self):
+        original = self.kube
+        for altered in (original + ["--context", "other"], original[:4] + ["kind-production"] + original[5:],
+                        original[:2] + [Path("/other/kubeconfig")] + original[3:]):
+            self.kube = altered
+            with self.assertRaises(RuntimeError):
+                self.exercise()
+        self.output.assert_not_called()
+
+    def test_pr_read_installation_only_and_private_config(self):
+        root = Path(self.enterContext(TemporaryDirectory(prefix="tatarus-kind-read-")))
+        for child in ("read", "denial"):
+            private = root / child
+            (private / "fixture").mkdir(mode=0o700, parents=True)
+            private.chmod(0o700)
+            config = private / "kubeconfig"
+            config.touch(mode=0o600)
+            kube = failover.diagnostic.cluster_kube(config, self.kube[4])
+            if child == "read":
+                self.assertEqual(failover._nodes(kube, private / "fixture"), self.nodes)
+                config.chmod(0o644)
+            with self.assertRaises(ValueError):
+                failover._nodes(kube, private / "fixture")
+
+    def test_cri_must_confirm_the_pod_uid(self):
+        def replaced(command, *args):
+            code, raw = self.command(command, *args)
+            if "crictl" in command:
+                raw = raw.replace(b"private-", b"changed-")
+            return code, raw
+        self.output.side_effect = replaced
+        with self.assertRaises(RuntimeError):
+            self.exercise()
+        self.assertEqual(self.changes, [])
+
+    def test_no_read_on_inconclusive_outage_and_resume_even_if_pause_timed_out(self):
+        for mode in ("pause timeout", "still serving", "bad probe"):
+            def inconclusive(command, *args):
+                result = self.command(command, *args)
+                if self.paused:
+                    if "pause" in command and mode == "pause timeout":
+                        raise subprocess.TimeoutExpired("private", 15)
+                    if "reader" in command:
+                        return (0, b"handshake\n") if mode == "still serving" else (1, b"timeout\n")
+                return result
+            self.output.side_effect = inconclusive
+            with self.subTest(mode=mode), self.assertRaises(RuntimeError) as caught:
+                self.exercise()
+            self.assertIsNone(caught.exception.__context__)
+            self.assertFalse(self.paused)
+            self.assertEqual(self.changes[-1][0], "resume")
+        self.client.assert_not_called()
+
+    def test_ambiguous_restore_fails_closed_without_exposing_a_subprocess_error(self):
+        def broken(command, *args):
+            result = self.command(command, *args)
+            if "pause" in command:
+                raise subprocess.TimeoutExpired("private", 15)
+            if "resume" in command:
+                return 1, b"secret"
+            return result
+        self.output.side_effect = broken
+        with self.assertRaises(RuntimeError) as caught:
+            self.exercise()
+        self.assertIsNone(caught.exception.__context__)
+        self.assertEqual(len(self.changes), 2)
+        self.client.assert_not_called()
+
+    def test_unconfirmed_recovery_stops_before_another_pause(self):
+        def broken(command, *args):
+            result = self.command(command, *args)
+            if len(self.changes) == 2 and "reader" in command:
+                return 0, b"timeout\n"
+            return result
+        self.output.side_effect = broken
+        with self.assertRaises(RuntimeError):
+            self.exercise()
+        self.assertEqual(len(self.changes), 2)
+        self.assertEqual(self.client.call_count, 1)
+
+    def test_tls_probe_requires_a_connected_socket_before_counting_a_timeout(self):
+        with patch.object(sys, "argv", ["-", "r1a-wal-0"]), patch.object(socket, "create_connection") as connect:
+            conn = connect.return_value.__enter__.return_value
+            for first, expected in ((bytes([22]), "handshake"), (TimeoutError(), "timeout")):
+                conn.recv.side_effect = [first]
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    exec(failover.TLS_PROBE, {})
+                self.assertEqual(output.getvalue().strip(), expected)
+                self.assertTrue(conn.sendall.call_args.args[0].startswith(bytes([22])))
+            connect.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                exec(failover.TLS_PROBE, {})
