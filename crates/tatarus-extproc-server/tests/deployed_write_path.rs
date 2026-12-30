@@ -50,7 +50,6 @@ use tatarus_approval_verifier::{
 use tatarus_canon::{canonical_bytes_of, from_serde_json, to_canonical_string};
 use tatarus_connector::tools::Tool;
 use tatarus_connector::{Authorizer, Connector, Record, RecordId, TokenTrust};
-use tatarus_core::limits::approval::PENDING_PER_TREE;
 use tatarus_core::{
     BackendName, Clock, GrantBound, GrantClause, GrantSelector, Namespace, Outcome, PersonId,
     ResourceUri, RuleId, Sha256Digest, SpiffeId, Subject, TicketId, ToolName, Txn, UserHandle,

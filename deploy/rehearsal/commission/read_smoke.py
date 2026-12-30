@@ -368,7 +368,7 @@ def main():
             parser.error("--record-body-sha256 applies only to a record read")
         if not re.fullmatch(r"[0-9a-fA-F]{64}", args.record_body_sha256):
             parser.error("--record-body-sha256 requires exactly 64 hexadecimal characters")
-    if not (args.keys or args.health or (args.pod_uid and args.gateway_host)):
+    if not (args.keys or args.health or args.authority_check or (args.pod_uid and args.gateway_host)):
         parser.error("an MCP call requires --pod-uid and --gateway-host")
     if args.sample_read_latency:
         if not args.record_body_sha256 or args.expect_evaluation_error or args.expect_floor_denial or args.after_ack:

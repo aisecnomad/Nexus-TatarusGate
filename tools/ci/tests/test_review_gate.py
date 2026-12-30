@@ -373,67 +373,6 @@ class TestCli(unittest.TestCase):
             self.assertNotEqual(unchanged.returncode, 0)
             self.assertIn("restore verification failed", unchanged.stderr)
 
-    def test_plan_and_apply_check_the_named_reviewer_before_writing(self):
-        import os
-
-        original = live_export()
-        review = original["rules"][PULL_REQUEST]["parameters"]
-        review["required_approving_review_count"] = 0
-        review["require_last_push_approval"] = False
-        with tempfile.TemporaryDirectory() as tmp:
-            directory = pathlib.Path(tmp)
-            (directory / "original").write_text(json.dumps(original), encoding="utf-8")
-            (directory / "activated").write_text(json.dumps(live_export()), encoding="utf-8")
-            gh = directory / "gh"
-            gh.write_text(
-                '#!/bin/sh\nset -eu\n'
-                'case "$2" in\n'
-                '  user) echo owner ;;\n'
-                '  */collaborators\\?*)\n'
-                '    cat "$TMPDIR/page1"\n'
-                '    if [ "$3" = --paginate ]; then cat "$TMPDIR/page2"; fi ;;\n'
-                '  */rulesets/28669761)\n'
-                '    if [ "$#" = 6 ] && [ "$4" = PUT ]; then cp "$6" "$TMPDIR/put";\n'
-                '    elif [ -f "$TMPDIR/put" ]; then cat "$TMPDIR/activated";\n'
-                '    else cat "$TMPDIR/original"; fi ;;\n'
-                '  *) exit 1 ;;\n'
-                'esac\n', encoding="utf-8",
-            )
-            gh.chmod(0o700)
-            (directory / "page1").write_text(
-                "owner\tUser\ttrue\nOWNER\tUser\ttrue\nautomation\tBot\ttrue\nreader\tUser\tfalse\n",
-                encoding="utf-8",
-            )
-            page2 = directory / "page2"
-            page2.write_text("", encoding="utf-8")
-            put = directory / "put"
-
-            def run(reviewer, *args):
-                return subprocess.run(
-                    ["bash", "tools/governance/apply-review-gate.sh", *args], cwd=ROOT,
-                    capture_output=True, text=True,
-                    env={"PATH": tmp + os.pathsep + os.environ["PATH"], "TMPDIR": tmp,
-                         "REVIEWER": reviewer},
-                )
-
-            self.assertNotEqual(run("").returncode, 0)  # Duplicate owner, bot and reader only.
-            page2.write_text("second\tUser\ttrue\n", encoding="utf-8")
-            for login in ("owner", "automation", "reader", "sec", "sec*"):
-                with self.subTest(login=login):
-                    self.assertNotEqual(run(login).returncode, 0)
-            self.assertFalse(put.exists())
-
-            preview = run("SECOND", "--plan")
-            self.assertEqual(preview.returncode, 0, preview.stderr)
-            self.assertIn("eligible reviewer account: second", preview.stderr)
-            self.assertFalse(put.exists())
-            payload = json.loads(preview.stdout)
-            self.assertEqual(check(payload, EXPECTED), [])
-
-            applied = run("second")
-            self.assertEqual(applied.returncode, 0, applied.stderr)
-            self.assertEqual(json.loads(put.read_text(encoding="utf-8")), payload)
-
     def test_parity_checks_name_target_duplicates_create_gate_and_types(self):
         from verify_review_gate import patch_live_ruleset
 

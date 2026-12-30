@@ -361,12 +361,15 @@ class SignedDistributionTests(unittest.TestCase):
                     "--certificate-github-workflow-ref", "refs/heads/main",
                     "--certificate-github-workflow-sha", COMMIT, *rest])
 
-        # Post-init TOCTOU defense: mutating the binary after Cosign() construction
-        # must be caught before exec when snapshotting into the private home.
+        # Post-init TOCTOU defense: overwriting the source binary after Cosign()
+        # construction must not alter the private, hash-verified snapshot.
         cosign_live = signed.Cosign(program)
+        snapshot_before = cosign_live.program.read_bytes()
         program.write_text("#!/bin/sh\nexit 0\n")
-        self.refused("unrecognised cosign executable",
-                     cosign_live.signature, self.expected, self.root / "sums", bundle)
+        self.assertNotEqual(cosign_live.program.read_bytes(), program.read_bytes())
+        self.assertEqual(cosign_live.program.read_bytes(), snapshot_before)
+        cosign_live.signature(self.expected, self.root / "sums", bundle)
+        cosign_live.close()
 
         # Duplicate JSON keys or non-standard constants in build records are refused.
         record_path = self.downloads / BUILD / signed.RECORD

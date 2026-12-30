@@ -19,7 +19,7 @@ use hyper::body::Body;
 use tatarus_core::SpiffeId;
 use tatarus_net::{PeerIdentity, read_limited, strip_untrusted_headers};
 
-use crate::desk_api::{canonical_segments, error, json, reject_non_empty_body};
+use crate::desk_api::{error, json, reject_non_empty_body};
 use crate::enrol::{EnrolError, EnrolmentDesk, is_session_token};
 
 /// The largest grant envelope the API reads.

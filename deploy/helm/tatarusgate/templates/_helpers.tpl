@@ -239,6 +239,7 @@ or WAL reader. */ -}}
 {{- if has $waWcNsName $waReserved }}{{ fail "processor.writeAuthority.writeCeremonyCallers must select a distinct namespace from the release, tokenEntry, walReader, approvalVerifier.ingress and approvalDesk callers" }}{{ end -}}
 {{- if eq $waTgNsName $waWcNsName }}{{ fail "processor.writeAuthority.taskGrantCallers and writeCeremonyCallers must select distinct namespaces" }}{{ end -}}
 {{- end -}}
+{{- end -}}
 {{- $ext := .Values.externalDependencies | default dict -}}
 {{- range $depName, $dep := $ext -}}
 {{- $nsLabels := $dep.namespaceLabels | default dict -}}

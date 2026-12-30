@@ -763,7 +763,7 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             tracing::error!(%error, "no thread for write ceremony assessment");
             return error_reply(StatusCode::SERVICE_UNAVAILABLE, "dependency_unavailable");
         }
-        let (assessed, subject_token) = match rx.await {
+        let (assessed, _subject_token) = match rx.await {
             Ok((Ok(assessed), token)) => (assessed, token),
             Ok((Err(CeremonyAssessError::Unauthenticated), _)) => {
                 return error_reply(StatusCode::UNAUTHORIZED, "unauthenticated");
@@ -1654,11 +1654,7 @@ fn validate_commit_proof_fields(
     expected_ath: Option<&Sha256Digest>,
     now: UnixMillis,
 ) -> Result<(), &'static str> {
-    if peer.key.algorithm() != SignatureAlgorithm::Es256 {
-        return Err("invalid_proof");
-    }
-    let expected_jwk: ProofPublicJwk =
-        parse_json_object(peer.key.to_jwk().as_bytes()).map_err(|()| "invalid_proof")?;
+    let expected_jwk = ProofPublicJwk::from_key(peer.key)?;
     let parts = split_compact(compact, MAX_PROOF_BYTES).map_err(|_| "invalid_proof")?;
     // Pin verification directly to the authenticated mTLS peer certificate's
     // SPKI rather than any key embedded in the unverified JWS header.
@@ -1746,6 +1742,7 @@ mod tests {
 
     const PRESENTED_TOKEN: &[u8] = b"presented-delegation-token";
 
+    #[allow(clippy::too_many_arguments)]
     fn make_proof_with_header_jwk(
         signer: &SigningKey,
         header_jwk_key: &PublicKey,

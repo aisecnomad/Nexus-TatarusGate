@@ -919,7 +919,8 @@ impl VaultBroker {
             Err(err) => Err(err),
         };
 
-        self.tracker_clock = UnixMillis(self.tracker_clock.0.max(tracker_now.0).max(effective_now.0));
+        self.tracker_clock =
+            UnixMillis(self.tracker_clock.0.max(tracker_now.0).max(effective_now.0));
         let finalize_now = self.tracker_clock;
 
         if let Err(ref err) = live_res
@@ -1302,7 +1303,7 @@ mod tests {
         let pending = broker
             .begin_release_internal(&req, t0, true)
             .expect("retry after abort");
-        let outage = broker.finish_release(pending, Err(VaultError::Unavailable));
+        let outage = broker.finish_release(pending, Err(VaultError::Unavailable), t0);
         assert!(matches!(outage, ReleaseOutcome::Outage(_)));
         assert!(broker.in_flight_single_use.is_empty());
         assert!(!broker.tracked_per_tenant.contains_key("tenant-a"));
@@ -1311,7 +1312,8 @@ mod tests {
         let pending = broker
             .begin_release_internal(&req, t0, true)
             .expect("retry after outage");
-        let released = broker.finish_release(pending, ok_reply(t0.plus(Duration::from_secs(60))));
+        let released =
+            broker.finish_release(pending, ok_reply(t0.plus(Duration::from_secs(60))), t0);
         assert!(matches!(released, ReleaseOutcome::Released { .. }));
         assert!(broker.in_flight_single_use.is_empty());
         assert_eq!(broker.consumed_single_use.len(), 1);

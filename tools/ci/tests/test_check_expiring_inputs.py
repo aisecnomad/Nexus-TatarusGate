@@ -189,7 +189,11 @@ class CheckExpiringInputsTests(unittest.TestCase):
     def test_unrounded_expiry_threshold_matches_warning_status(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _write_repo_fixtures(root, exc_expires="2027-01-17T00:05:00Z")
+            _write_repo_fixtures(
+                root,
+                exc_expires="2027-01-17T00:05:00Z",
+                floor_ms=1_803_000_000_000,
+            )
             out = io.StringIO()
             with redirect_stdout(out):
                 rc = mod.main(

@@ -147,84 +147,80 @@ def collect_dated_inputs(root: Path) -> list[DatedInput]:
     items: list[DatedInput] = []
 
     exc_path = root / "tools/ci/image-scan-exceptions.json"
-    if exc_path.exists() or exc_path.is_symlink():
-        doc = _load_json_object(exc_path)
-        exceptions = doc.get("exceptions")
-        if not isinstance(exceptions, list):
-            raise ValueError(f"{exc_path}: 'exceptions' must be a list")
-        for idx, entry in enumerate(exceptions):
-            if not isinstance(entry, dict):
-                raise ValueError(f"{exc_path}: exceptions[{idx}] must be an object")
-            image = str(entry.get("image", "?"))
-            cve = str(entry.get("cve", "?"))
-            expires = _parse_utc_timestamp(
-                entry.get("expires_at"), f"{exc_path}:exceptions[{idx}].expires_at"
-            )
-            items.append(
-                DatedInput(
-                    source="tools/ci/image-scan-exceptions.json",
-                    label=f"{image}:{cve}",
-                    expires_at=expires,
-                )
-            )
-
-    osv_path = root / "osv-scanner.toml"
-    if osv_path.exists() or osv_path.is_symlink():
-        raw_toml = _read_regular_file(osv_path).decode("utf-8")
-        toml_doc = tomllib.loads(raw_toml)
-        ignored = toml_doc.get("IgnoredVulns", [])
-        if not isinstance(ignored, list):
-            raise ValueError(f"{osv_path}: 'IgnoredVulns' must be a list")
-        for idx, entry in enumerate(ignored):
-            if not isinstance(entry, dict):
-                raise ValueError(f"{osv_path}: IgnoredVulns[{idx}] must be a table")
-            vuln_id = str(entry.get("id", "?"))
-            expires = _parse_iso_date_start_utc(
-                entry.get("ignoreUntil"), f"{osv_path}:IgnoredVulns[{idx}].ignoreUntil"
-            )
-            items.append(
-                DatedInput(
-                    source="osv-scanner.toml",
-                    label=vuln_id,
-                    expires_at=expires,
-                )
-            )
-
-    roots_path = root / "deploy/distribution/policy/engineering/trust-roots.json"
-    if roots_path.exists() or roots_path.is_symlink():
-        doc = _load_json_object(roots_path)
-        for section, name_key in (("roots", "class"), ("signers", "subject")):
-            entries = doc.get(section)
-            if not isinstance(entries, list):
-                raise ValueError(f"{roots_path}: '{section}' must be a list")
-            for idx, entry in enumerate(entries):
-                if not isinstance(entry, dict):
-                    raise ValueError(f"{roots_path}: {section}[{idx}] must be an object")
-                label = f"{section}:{entry.get(name_key, idx)}"
-                expires = _parse_epoch_ms(
-                    entry.get("not_after"), f"{roots_path}:{section}[{idx}].not_after"
-                )
-                items.append(
-                    DatedInput(
-                        source="deploy/distribution/policy/engineering/trust-roots.json",
-                        label=label,
-                        expires_at=expires,
-                    )
-                )
-
-    ver_path = root / "deploy/distribution/policy/engineering/verification.json"
-    if ver_path.exists() or ver_path.is_symlink():
-        doc = _load_json_object(ver_path)
-        expires = _parse_epoch_ms(
-            doc.get("expires_at_ms"), f"{ver_path}:expires_at_ms"
+    doc = _load_json_object(exc_path)
+    exceptions = doc.get("exceptions")
+    if not isinstance(exceptions, list):
+        raise ValueError(f"{exc_path}: 'exceptions' must be a list")
+    for idx, entry in enumerate(exceptions):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{exc_path}: exceptions[{idx}] must be an object")
+        image = str(entry.get("image", "?"))
+        cve = str(entry.get("cve", "?"))
+        expires = _parse_utc_timestamp(
+            entry.get("expires_at"), f"{exc_path}:exceptions[{idx}].expires_at"
         )
         items.append(
             DatedInput(
-                source="deploy/distribution/policy/engineering/verification.json",
-                label="engineering-floor-publication",
+                source="tools/ci/image-scan-exceptions.json",
+                label=f"{image}:{cve}",
                 expires_at=expires,
             )
         )
+
+    osv_path = root / "osv-scanner.toml"
+    raw_toml = _read_regular_file(osv_path).decode("utf-8")
+    toml_doc = tomllib.loads(raw_toml)
+    ignored = toml_doc.get("IgnoredVulns", [])
+    if not isinstance(ignored, list):
+        raise ValueError(f"{osv_path}: 'IgnoredVulns' must be a list")
+    for idx, entry in enumerate(ignored):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{osv_path}: IgnoredVulns[{idx}] must be a table")
+        vuln_id = str(entry.get("id", "?"))
+        expires = _parse_iso_date_start_utc(
+            entry.get("ignoreUntil"), f"{osv_path}:IgnoredVulns[{idx}].ignoreUntil"
+        )
+        items.append(
+            DatedInput(
+                source="osv-scanner.toml",
+                label=vuln_id,
+                expires_at=expires,
+            )
+        )
+
+    roots_path = root / "deploy/distribution/policy/engineering/trust-roots.json"
+    doc = _load_json_object(roots_path)
+    for section, name_key in (("roots", "class"), ("signers", "subject")):
+        entries = doc.get(section)
+        if not isinstance(entries, list):
+            raise ValueError(f"{roots_path}: '{section}' must be a list")
+        for idx, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                raise ValueError(f"{roots_path}: {section}[{idx}] must be an object")
+            label = f"{section}:{entry.get(name_key, idx)}"
+            expires = _parse_epoch_ms(
+                entry.get("not_after"), f"{roots_path}:{section}[{idx}].not_after"
+            )
+            items.append(
+                DatedInput(
+                    source="deploy/distribution/policy/engineering/trust-roots.json",
+                    label=label,
+                    expires_at=expires,
+                )
+            )
+
+    ver_path = root / "deploy/distribution/policy/engineering/verification.json"
+    doc = _load_json_object(ver_path)
+    expires = _parse_epoch_ms(
+        doc.get("expires_at_ms"), f"{ver_path}:expires_at_ms"
+    )
+    items.append(
+        DatedInput(
+            source="deploy/distribution/policy/engineering/verification.json",
+            label="engineering-floor-publication",
+            expires_at=expires,
+        )
+    )
 
     return items
 

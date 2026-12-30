@@ -389,11 +389,16 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
         let raw_reply = vault.fetch_short_lived_credential(pending.secret_ref(), fetch_deadline);
         drop(vault);
         let finish_now = self.clock.now();
+        let expired = finish_now >= pending.proof_expires_at();
         let outcome = {
             let mut broker = self.broker.lock().map_err(|_| PortFailure::Unavailable)?;
             broker.finish_release(pending, raw_reply, finish_now)
         };
-        map_release_outcome(outcome, request, token)
+        let mapped = map_release_outcome(outcome, request, token);
+        if expired && matches!(mapped, Err(PortFailure::Unavailable)) {
+            return Err(PortFailure::DeadlineExceeded);
+        }
+        mapped
     }
 }
 

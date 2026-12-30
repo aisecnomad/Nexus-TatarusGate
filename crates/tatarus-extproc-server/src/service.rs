@@ -1300,6 +1300,7 @@ impl<G: Gateway> Stream<G> {
             // backend may or may not have acted. Detach so outer cancellation
             // cannot drop outcome recording.
             let operation = sent.operation().clone();
+            let task_operation = operation.clone();
             let gateway = Arc::clone(&self.server.gateway);
             let task = tokio::spawn(async move {
                 let (mut refused, record) = sent.no_answer().await.into_parts();
@@ -1307,7 +1308,7 @@ impl<G: Gateway> Stream<G> {
                     && !gateway.settle_with_receipt(debt)
                 {
                     tracing::error!(
-                        operation = %operation,
+                        operation = %task_operation,
                         "recording a settlement receipt for an abandoned backend call failed"
                     );
                 }
