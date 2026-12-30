@@ -60,7 +60,7 @@ pub use chain::{
     LagAlert, LedgerCountersignaturePayload, LedgerError, LedgerQuarantinePayload,
     MAX_RECEIPT_CLOCK_SKEW, NodeInstanceId, NodeStreamState, QuarantineRefusal,
     QuarantinedCheckpoint, ReceiptBody, ReceiptDecision, ReceiptEnvelopePayload, ReplicaLimits,
-    SignedCheckpoint, SignedReceipt,
+    SignedCheckpoint, SignedReceipt, StreamCheckpoint,
 };
 pub use enrolment::{
     AuditKeyEnrolmentRequest, EnrolledNodeAuditKey, EnrolmentError, VerifiedSvidAttestation,

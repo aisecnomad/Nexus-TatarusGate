@@ -73,13 +73,26 @@ impl ScanBudget {
                     (1..=4_294_967_296).contains(&bytes),
                     "invalid large scan byte limit"
                 );
+                let stream_bytes = usize::try_from(bytes)
+                    .unwrap_or(usize::MAX)
+                    .clamp(16 * 1024 * 1024, crate::receipt_ledger::MAX_EXPORT_BYTES);
+                let events = if bytes > 16 * 1024 * 1024 {
+                    crate::receipt_ledger::MAX_EXPORT_EVENTS
+                } else {
+                    10_000
+                };
+                let node_limit = if events > 10_000 {
+                    6_000_000
+                } else {
+                    1_000_000
+                };
                 (
                     750_000,
                     3_600_000,
                     Self {
                         wal_bytes: bytes,
-                        stream: Limits::new(256 * 1024 * 1024, 32, 6_000_000),
-                        events: 150_000,
+                        stream: Limits::new(stream_bytes, 32, node_limit),
+                        events,
                     },
                 )
             }

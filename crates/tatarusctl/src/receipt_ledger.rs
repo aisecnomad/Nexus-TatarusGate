@@ -65,6 +65,10 @@ const LOCK_FILE: &str = "ledger.lock";
 const JOURNAL_HASH_DOMAIN: &[u8] = b"tatarusgate/receipt-ledger-journal/v1\0";
 const DEFAULT_MAX_LEDGER_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LEDGER_BYTES_CEILING: u64 = 256 * 1024 * 1024;
+/// Maximum byte size of a compact `ReceiptEvent` export accepted by `reconcile-wal`.
+pub(crate) const MAX_EXPORT_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum number of `ReceiptEvent` entries in a verified export accepted by `reconcile-wal`.
+pub(crate) const MAX_EXPORT_EVENTS: usize = 150_000;
 const MAX_JOURNAL_LINE_BYTES: usize = 256 * 1024;
 const JOURNAL_LINE_LIMITS: Limits = Limits::new(MAX_JOURNAL_LINE_BYTES, 32, 4096);
 
@@ -244,6 +248,10 @@ enum LedgerEvent {
     Receipt(SignedReceipt),
     Checkpoint(SignedCheckpoint),
     CloseFlushed {
+        stream: NodeInstanceId,
+        position: Head,
+    },
+    ResumeFlushed {
         stream: NodeInstanceId,
         position: Head,
     },
@@ -565,6 +573,20 @@ fn open_verified_journal_records(
                     .close_stream_flushed_instance(stream)
                     .map_err(|err| anyhow::anyhow!("replay close_flushed failed: {err}"))?;
             }
+            LedgerEvent::ResumeFlushed { stream, position } => {
+                let actual = head_of(&ledger, stream)?;
+                ensure!(
+                    actual == *position,
+                    "resume_flushed position mismatch during replay"
+                );
+                let resumed = ledger
+                    .resume_flushed_stream_instance(stream)
+                    .map_err(|err| anyhow::anyhow!("replay resume_flushed failed: {err}"))?;
+                ensure!(
+                    resumed,
+                    "resume_flushed recorded for a stream that was not flushed-closed"
+                );
+            }
         }
 
         expected_prev = record.entry_sha256;
@@ -689,7 +711,6 @@ impl StoreState {
         &mut self,
         events: Vec<LedgerEvent>,
         now: UnixMillis,
-        candidate_ledger: AuditLedger,
         candidate_enrolled: Option<BTreeSet<NodeInstanceId>>,
         newly_registered_chains: Vec<NodeChain>,
     ) -> Result<(), StatusCode> {
@@ -765,8 +786,7 @@ impl StoreState {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
 
-        // Durable write succeeded; publish in-memory state atomically.
-        self.ledger = candidate_ledger;
+        // Durable write succeeded; publish in-memory metadata atomically.
         if let Some(enrolled) = candidate_enrolled {
             self.enrolled_streams = enrolled;
         }
@@ -783,12 +803,12 @@ impl StoreState {
         roots: &TrustRoots,
         now: UnixMillis,
     ) -> Result<()> {
-        let mut candidate = self.ledger.clone();
+        let mut candidate = self.ledger.clone_enrolment_state();
         let mut enrolled = self.enrolled_streams.clone();
         let mut events = Vec::new();
         let mut added_chains = Vec::new();
 
-        for chain in chains {
+        for chain in &chains {
             let certified = candidate
                 .register_node_chain(chain.clone(), roots, now)
                 .map_err(|err| anyhow::anyhow!("register node chain failed: {err}"))?;
@@ -796,16 +816,22 @@ impl StoreState {
                 certified.subject().clone(),
                 certified.pod_uid().cloned(),
             ));
-            if !self.registered_chains.contains(&chain) && !added_chains.contains(&chain) {
+            if !self.registered_chains.contains(chain) && !added_chains.contains(chain) {
                 events.push(LedgerEvent::Register(chain.clone()));
-                added_chains.push(chain);
+                added_chains.push(chain.clone());
             }
         }
         if !events.is_empty() {
-            self.persist_events(events, now, candidate, Some(enrolled), added_chains)
+            self.persist_events(events, now, Some(enrolled), added_chains)
                 .map_err(|code| {
                     anyhow::anyhow!("persist registered node chains failed ({code})")
                 })?;
+            for chain in chains {
+                if let Err(err) = self.ledger.register_node_chain(chain, roots, now) {
+                    self.poisoned = true;
+                    return Err(anyhow::anyhow!("apply registered node chain failed: {err}"));
+                }
+            }
         }
         Ok(())
     }
@@ -834,6 +860,9 @@ fn handle_protocol(receiver: &Receiver, raw: &[u8]) -> Result<Vec<u8>, StatusCod
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.poisoned {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     if !state.enrolled_streams.contains(&msg.stream) {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -857,51 +886,79 @@ fn handle_protocol(receiver: &Receiver, raw: &[u8]) -> Result<Vec<u8>, StatusCod
             if msg.entries.is_empty() || msg.entries.len() > MAX_BATCH_ENTRIES {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            let mut candidate = state.ledger.clone();
+            let bookmark = state
+                .ledger
+                .stream_checkpoint(&msg.stream)
+                .ok_or(StatusCode::FORBIDDEN)?;
+            let resumed = state
+                .ledger
+                .resume_flushed_stream_instance(&msg.stream)
+                .map_err(|_| StatusCode::CONFLICT)?;
             let mut expected = current;
-            let mut events = Vec::with_capacity(msg.entries.len());
+            let mut events =
+                Vec::with_capacity(msg.entries.len().saturating_add(usize::from(resumed)));
+            if resumed {
+                events.push(LedgerEvent::ResumeFlushed {
+                    stream: msg.stream.clone(),
+                    position: current,
+                });
+            }
 
-            for entry in msg.entries {
-                match entry {
-                    WireEntry::Receipt(receipt) => {
-                        let payload: ReceiptEnvelopePayload =
-                            parse_as(&receipt.envelope.payload, &PAYLOAD_LIMITS)
-                                .map_err(|_| StatusCode::BAD_REQUEST)?;
-                        if payload.body.instance_id() != msg.stream
-                            || expected.receipts.checked_add(1) != Some(payload.body.seq)
-                        {
-                            return Err(StatusCode::CONFLICT);
+            let apply_result = (|| -> Result<Head, StatusCode> {
+                for entry in msg.entries {
+                    match entry {
+                        WireEntry::Receipt(receipt) => {
+                            let payload: ReceiptEnvelopePayload =
+                                parse_as(&receipt.envelope.payload, &PAYLOAD_LIMITS)
+                                    .map_err(|_| StatusCode::BAD_REQUEST)?;
+                            if payload.body.instance_id() != msg.stream
+                                || expected.receipts.checked_add(1) != Some(payload.body.seq)
+                            {
+                                return Err(StatusCode::CONFLICT);
+                            }
+                            state
+                                .ledger
+                                .append_receipt(&receipt, &receiver.roots, now)
+                                .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+                            expected.receipts = payload.body.seq;
+                            events.push(LedgerEvent::Receipt(receipt));
                         }
-                        candidate
-                            .append_receipt(&receipt, &receiver.roots, now)
-                            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-                        expected.receipts = payload.body.seq;
-                        events.push(LedgerEvent::Receipt(receipt));
-                    }
-                    WireEntry::Checkpoint(checkpoint) => {
-                        let payload: CheckpointPayload =
-                            parse_as(&checkpoint.envelope.payload, &PAYLOAD_LIMITS)
-                                .map_err(|_| StatusCode::BAD_REQUEST)?;
-                        if payload.instance_id() != msg.stream
-                            || expected.checkpoints.checked_add(1) != Some(payload.checkpoint_seq)
-                        {
-                            return Err(StatusCode::CONFLICT);
+                        WireEntry::Checkpoint(checkpoint) => {
+                            let payload: CheckpointPayload =
+                                parse_as(&checkpoint.envelope.payload, &PAYLOAD_LIMITS)
+                                    .map_err(|_| StatusCode::BAD_REQUEST)?;
+                            if payload.instance_id() != msg.stream
+                                || expected.checkpoints.checked_add(1)
+                                    != Some(payload.checkpoint_seq)
+                            {
+                                return Err(StatusCode::CONFLICT);
+                            }
+                            state
+                                .ledger
+                                .submit_checkpoint(&checkpoint, &receiver.roots, &NoKeyManager, now)
+                                .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+                            expected.checkpoints = payload.checkpoint_seq;
+                            events.push(LedgerEvent::Checkpoint(checkpoint));
                         }
-                        candidate
-                            .submit_checkpoint(&checkpoint, &receiver.roots, &NoKeyManager, now)
-                            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-                        expected.checkpoints = payload.checkpoint_seq;
-                        events.push(LedgerEvent::Checkpoint(checkpoint));
                     }
                 }
+                let actual = head_of(&state.ledger, &msg.stream)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                if actual != expected {
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                state.persist_events(events, now, None, Vec::new())?;
+                Ok(actual)
+            })();
+            match apply_result {
+                Ok(actual) => actual,
+                Err(code) => {
+                    state
+                        .ledger
+                        .restore_stream_checkpoint(&msg.stream, bookmark);
+                    return Err(code);
+                }
             }
-            let actual =
-                head_of(&candidate, &msg.stream).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            if actual != expected {
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-            state.persist_events(events, now, candidate, None, Vec::new())?;
-            actual
         }
         Operation::CloseFlushed => {
             let Some(previous) = msg.previous else {
@@ -910,20 +967,28 @@ fn handle_protocol(receiver: &Receiver, raw: &[u8]) -> Result<Vec<u8>, StatusCod
             if previous != current || !msg.entries.is_empty() {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            let mut candidate = state.ledger.clone();
-            candidate
+            let bookmark = state
+                .ledger
+                .stream_checkpoint(&msg.stream)
+                .ok_or(StatusCode::FORBIDDEN)?;
+            state
+                .ledger
                 .close_stream_flushed_instance(&msg.stream)
                 .map_err(|_| StatusCode::CONFLICT)?;
-            state.persist_events(
+            if let Err(code) = state.persist_events(
                 vec![LedgerEvent::CloseFlushed {
                     stream: msg.stream.clone(),
                     position: current,
                 }],
                 now,
-                candidate,
                 None,
                 Vec::new(),
-            )?;
+            ) {
+                state
+                    .ledger
+                    .restore_stream_checkpoint(&msg.stream, bookmark);
+                return Err(code);
+            }
             current
         }
     };
@@ -1126,10 +1191,20 @@ fn run_export(args: ExportArgs) -> Result<()> {
         match &record.event {
             LedgerEvent::Register(chain) => events.push(ExportReceiptEvent::Register(chain)),
             LedgerEvent::Receipt(receipt) => events.push(ExportReceiptEvent::Receipt(receipt)),
-            LedgerEvent::Checkpoint(_) | LedgerEvent::CloseFlushed { .. } => {}
+            LedgerEvent::Checkpoint(_)
+            | LedgerEvent::CloseFlushed { .. }
+            | LedgerEvent::ResumeFlushed { .. } => {}
         }
     }
-    let payload = serde_json::to_vec_pretty(&events)?;
+    ensure!(
+        events.len() <= MAX_EXPORT_EVENTS,
+        "exported receipt stream exceeds reconcile-wal event limit ({MAX_EXPORT_EVENTS})"
+    );
+    let payload = serde_json::to_vec(&events)?;
+    ensure!(
+        payload.len().saturating_add(1) <= MAX_EXPORT_BYTES,
+        "exported receipt stream exceeds reconcile-wal byte limit ({MAX_EXPORT_BYTES})"
+    );
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1696,5 +1771,236 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn flushed_stream_resumes_after_same_key_restart_and_rolls_back_on_error() {
+        const {
+            assert!(MAX_EXPORT_BYTES as u64 == MAX_LEDGER_BYTES_CEILING);
+            assert!(MAX_EXPORT_EVENTS > 10_000);
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(false), 0o700)
+            .create(&state_dir)
+            .unwrap();
+        let owner = PeerCredPolicy::current_process().unwrap().uid;
+        let fix = fixture();
+        let clock: Arc<dyn Clock> = Arc::new(tatarus_core::ManualClock::new(fix.now));
+
+        // 1. Register, deliver receipt 1, and cleanly close flushed.
+        let mut store = StoreState::open(
+            &state_dir,
+            owner,
+            DEFAULT_MAX_LEDGER_BYTES,
+            fix.ledger_id.clone(),
+            &fix.roots,
+            fix.now,
+        )
+        .unwrap();
+        store
+            .register_chains(vec![fix.node_chain.clone()], &fix.roots, fix.now)
+            .unwrap();
+        let receiver = Receiver {
+            roots: fix.roots.clone(),
+            clock: clock.clone(),
+            state: Mutex::new(store),
+        };
+        let (r1, h1) = signed_receipt(&fix, 1, None, 0x11);
+        let deliver_1 = canonical_bytes_of(&WireMessage {
+            version: 1,
+            operation: Operation::Deliver,
+            nonce: "1".repeat(64),
+            stream: fix.stream.clone(),
+            previous: Some(Head::default()),
+            entries: vec![WireEntry::Receipt(r1)],
+        })
+        .unwrap();
+        assert!(handle_protocol(&receiver, &deliver_1).is_ok());
+
+        let close_msg = canonical_bytes_of(&WireMessage {
+            version: 1,
+            operation: Operation::CloseFlushed,
+            nonce: "2".repeat(64),
+            stream: fix.stream.clone(),
+            previous: Some(Head {
+                receipts: 1,
+                checkpoints: 0,
+            }),
+            entries: vec![],
+        })
+        .unwrap();
+        assert!(handle_protocol(&receiver, &close_msg).is_ok());
+        drop(receiver);
+
+        // 2. Restart with the same key: Position leaves the stream FlushedClosed.
+        let mut reopened = StoreState::open(
+            &state_dir,
+            owner,
+            DEFAULT_MAX_LEDGER_BYTES,
+            fix.ledger_id.clone(),
+            &fix.roots,
+            fix.now,
+        )
+        .unwrap();
+        reopened
+            .register_chains(vec![fix.node_chain.clone()], &fix.roots, fix.now)
+            .unwrap();
+        let receiver = Receiver {
+            roots: fix.roots.clone(),
+            clock,
+            state: Mutex::new(reopened),
+        };
+        let pos_msg = canonical_bytes_of(&WireMessage {
+            version: 1,
+            operation: Operation::Position,
+            nonce: "3".repeat(64),
+            stream: fix.stream.clone(),
+            previous: None,
+            entries: vec![],
+        })
+        .unwrap();
+        let ack: WireAck = parse_as(
+            &handle_protocol(&receiver, &pos_msg).unwrap(),
+            &Limits::new(8192, 8, 64),
+        )
+        .unwrap();
+        assert_eq!(
+            ack.position,
+            Head {
+                receipts: 1,
+                checkpoints: 0
+            }
+        );
+        // Cleanly closed stream raises no lag alert even well past the interval.
+        assert!(
+            receiver
+                .state
+                .lock()
+                .unwrap()
+                .ledger
+                .evaluate_checkpoint_lag(fix.now.plus(Duration::from_secs(3600)))
+                .is_empty()
+        );
+
+        // 3. Invalid batch (valid r2 followed by bad-seq r4) rolls back completely
+        // and leaves the stream FlushedClosed with head (1, 0).
+        let (r2, h2) = signed_receipt(&fix, 2, Some(h1), 0x22);
+        let (r4_gap, _) = signed_receipt(&fix, 4, Some(h2), 0x44);
+        let bad_batch = canonical_bytes_of(&WireMessage {
+            version: 1,
+            operation: Operation::Deliver,
+            nonce: "4".repeat(64),
+            stream: fix.stream.clone(),
+            previous: Some(Head {
+                receipts: 1,
+                checkpoints: 0,
+            }),
+            entries: vec![WireEntry::Receipt(r2.clone()), WireEntry::Receipt(r4_gap)],
+        })
+        .unwrap();
+        assert_eq!(
+            handle_protocol(&receiver, &bad_batch),
+            Err(StatusCode::CONFLICT)
+        );
+        assert_eq!(
+            head_of(&receiver.state.lock().unwrap().ledger, &fix.stream).unwrap(),
+            Head {
+                receipts: 1,
+                checkpoints: 0
+            }
+        );
+        assert!(
+            receiver
+                .state
+                .lock()
+                .unwrap()
+                .ledger
+                .evaluate_checkpoint_lag(fix.now.plus(Duration::from_secs(3600)))
+                .is_empty()
+        );
+
+        // 4. Valid same-key delivery resumes the stream durably and replays cleanly.
+        let good_resume = canonical_bytes_of(&WireMessage {
+            version: 1,
+            operation: Operation::Deliver,
+            nonce: "5".repeat(64),
+            stream: fix.stream.clone(),
+            previous: Some(Head {
+                receipts: 1,
+                checkpoints: 0,
+            }),
+            entries: vec![WireEntry::Receipt(r2)],
+        })
+        .unwrap();
+        let ack: WireAck = parse_as(
+            &handle_protocol(&receiver, &good_resume).unwrap(),
+            &Limits::new(8192, 8, 64),
+        )
+        .unwrap();
+        assert!(ack.durable);
+        assert_eq!(
+            ack.position,
+            Head {
+                receipts: 2,
+                checkpoints: 0
+            }
+        );
+        assert!(
+            !receiver
+                .state
+                .lock()
+                .unwrap()
+                .ledger
+                .evaluate_checkpoint_lag(fix.now.plus(Duration::from_secs(3600)))
+                .is_empty()
+        );
+        drop(receiver);
+
+        let loaded = open_verified_journal_records(
+            &state_dir,
+            owner,
+            DEFAULT_MAX_LEDGER_BYTES,
+            fix.ledger_id.clone(),
+            &fix.roots,
+            fix.now,
+        )
+        .unwrap();
+        assert_eq!(
+            head_of(&loaded.ledger, &fix.stream).unwrap(),
+            Head {
+                receipts: 2,
+                checkpoints: 0
+            }
+        );
+        assert!(
+            loaded
+                .records
+                .iter()
+                .any(|r| matches!(r.event, LedgerEvent::ResumeFlushed { .. }))
+        );
+
+        let roots_path = dir.path().join("trust-roots.json");
+        fs::write(&roots_path, &fix.roots_bytes).unwrap();
+        let export_path = dir.path().join("stream.json");
+        run_export(ExportArgs {
+            state_dir,
+            trust_roots: roots_path,
+            trust_roots_sha256: sha256(&fix.roots_bytes).to_hex(),
+            ledger_identity: fix.ledger_id,
+            output: export_path.clone(),
+            max_bytes: DEFAULT_MAX_LEDGER_BYTES,
+        })
+        .unwrap();
+        let raw_export = fs::read_to_string(&export_path).unwrap();
+        assert_eq!(raw_export.lines().count(), 1); // compact single-line JSON array
+        let arr: serde_json::Value = serde_json::from_str(&raw_export).unwrap();
+        assert_eq!(arr.as_array().unwrap().len(), 3); // 1 register + 2 receipts
     }
 }
