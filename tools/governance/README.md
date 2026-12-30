@@ -11,9 +11,11 @@ GitHub applies it, and no workflow can change it.
   (no static replacement, no weakened setting), then re-reads the live
   ruleset and runs both checkers: `verify_review_gate.py` against the
   committed baseline and `tools/ci/check_main_ruleset.py`. Refuses to run
-  while the repository has a single maintainer (direct collaborators who can
-  push, counted through the API; that count is the only machine check, and a
-  second account's 2FA or hardware key is not one). Procedure:
+  unless two distinct direct GitHub User accounts can push. Set `REVIEWER`
+  to an exact login to check that specific account's access and distinguish
+  it from the operator. `--plan` performs the same access and policy checks
+  and prints the proposed payload using only read requests. The owner
+  confirms independent custody and 2FA. Procedure:
   [How to add the second maintainer](../../docs/how-to/add-a-maintainer.md).
 - `verify_review_gate.py` — compare a live ruleset export against a committed
   baseline ([recommended-ruleset.json](../../docs/governance/recommended-ruleset.json))
