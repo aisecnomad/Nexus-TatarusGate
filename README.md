@@ -329,7 +329,7 @@ This table summarizes the [proposed editions](docs/background.md#proposed-editio
 
 The [GitHub Actions workflow](https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/test-environment-claims.yml) runs the [engineering suite](.github/workflows/engineering-claims.yml) and the cluster checks against the same commit. Its two reports separate local test results from observations on a three-node kind cluster. The cluster job verifies the installed images and commands, checks all ten evidence requirements and records any missing evidence.
 
-The cluster job starts the processor’s write authority and the Token Service’s Approval Desk with read-only test permissions. It checks that the agent cannot issue a task grant or commit an unknown ticket. The test discards the approver’s private key at setup. A successful write still needs a human approval.
+The cluster job checks policy enforcement (RC-2) and delegation (RC-3) on the same installation. It starts the processor’s write authority and the Token Service’s Approval Desk, then checks that the agent cannot issue a task grant or commit an unknown ticket. The test discards the approver’s private key at setup and the token catalog permits reads only. A successful write still needs human approval.
 
 For one hour, the client repeats a read after each minute’s signed revocation acknowledgement. The report counts HTTP responses and successful reads while each WAL replica is paused and after it resumes. Measuring when dispatch stopped still requires independent gateway and backend timestamps. The [latency check](docs/how-to/measure-route-latency.md) requires a paired baseline and predeclared budgets.
 

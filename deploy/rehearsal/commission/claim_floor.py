@@ -59,7 +59,7 @@ def _processor(pod, name, uid, image, roots_sha256):
             )))
 
 
-def verify_installed_floor(kube, pods, logical_uids, images, revision, roots_sha256):
+def verify_installed_floor(kube, pods, logical_uids, images, revision, roots_sha256, *, bundle_digest=None):
     """Use the revision and services image checked by kind_read.packaged.
 
     The caller takes a verified Pod snapshot on each side of the read. Return
@@ -82,6 +82,9 @@ def verify_installed_floor(kube, pods, logical_uids, images, revision, roots_sha
         if actual != expected or commission.stateful_pod_name("processor") not in expected:
             raise ValueError
         floor = review.floor_sha256_for_commit(revision, repo=commission.REPO)
+        if bundle_digest is not None and not review.hex_value(bundle_digest, 64):
+            raise ValueError
+        pin = ["--bundle-digest", bundle_digest] if bundle_digest is not None else []
         for name in sorted(expected):
             pod = pods[name]
             if (pod["metadata"]["namespace"] != commission.NAMESPACE
@@ -89,7 +92,7 @@ def verify_installed_floor(kube, pods, logical_uids, images, revision, roots_sha
                 raise ValueError
             rc, raw = commission.bounded_output(
                 [*kube, "exec", name, "-c", "processor", "--", CTL, "policy", "verify",
-                 "--trust-roots", ROOTS, "--trust-roots-digest", roots_sha256, "--bundle", BUNDLE],
+                 "--trust-roots", ROOTS, "--trust-roots-digest", roots_sha256, "--bundle", BUNDLE, *pin],
                 LIMIT, 30,
             )
             if type(rc) is not int or rc != 0 or not isinstance(raw, bytes) or len(raw) > LIMIT:

@@ -89,6 +89,28 @@ class KindDiagnostics(unittest.TestCase):
             diagnostic.main()
         return json.loads((self.out / "run-report.json").read_text())
 
+    def test_owner_review_uses_one_combined_installation_and_preserves_the_open_register(self):
+        import claim_policy
+        with patch.object(claim_policy, "InstalledReview") as factory, patch.dict(os.environ), patch.object(os, "umask"):
+            policy = factory.return_value
+            policy.conformance_pin = "8" * 64
+            measured = {"checks": [{"claim": "RC-2"}, {"claim": "RC-3"}]}
+            policy.public_report.return_value = json.dumps(measured).encode()
+            for check in measured["checks"]:
+                self.assessed["evidence_checks"][check["claim"]] = "requires-joint-review"
+            def populate(mode, fixture, service, client, *, conformance):
+                self.assertEqual((mode, conformance), ("generate-authority-review", policy.conformance_pin))
+                self.populate(mode, fixture, service, client)
+            self.generate.side_effect = populate
+            diagnostic.run(self.root, self.out, extra_checks=lambda *_: {}, drill_timing=True, review_policy=True)
+        self.assertIs(self.commission.call_args.kwargs["review"], policy)
+        self.assertIs(self.installation.call_args.kwargs["policy"], policy)
+        report = json.loads((self.out / "run-report.json").read_bytes())
+        self.assertEqual(report["policy_review"], measured)
+        self.assertEqual(report["accepted_claims"], 0)
+        self.assertFalse(report["release_authorized"])
+        self.assertTrue(all(check["status"] == "open" for check in report["claims"].values()))
+
     def test_claim_mode_keeps_private_files_out_of_the_artifact(self):
         def extra(kube, fixture, uids):
             self.assertEqual(uids, self.uids)

@@ -155,7 +155,8 @@ pub use binding::Confirmation;
 pub use claims::{ActorChain, DelegationClaims, MAX_ACTOR_DEPTH, OperationEnvelope};
 pub use error::ExchangeError;
 pub use exchange::{
-    ActorProof, CalleeKind, Caller, ExchangeContext, ExchangeRequest, Minted, Target, exchange,
+    ActorProof, CalleeKind, Caller, ChildBoundsError, ExchangeContext, ExchangeRequest, Minted,
+    Target, exchange,
 };
 pub use limits::{
     Counter, Holder, Limit, LimitError, LimitId, MAX_LIMIT_ID_LEN, MAX_LIMITS, Reservation, Spend,

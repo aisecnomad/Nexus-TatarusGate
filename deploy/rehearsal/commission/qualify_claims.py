@@ -51,13 +51,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("distribution", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--review-policy", action="store_true",
+                        help="collect RC-2 and RC-3 on this installation in a pinned GitHub Actions run")
     parser.add_argument("--drill-minutes", type=int, default=0,
                         help="0 skips revocations, 1 to 60 commits one read transaction kill per minute")
     args = parser.parse_args()
     if not 0 <= args.drill_minutes <= 60:
         parser.error("--drill-minutes must be between 0 and 60")
     diagnostic.run(args.distribution, args.output,
-                   drill_timing=args.drill_minutes > 0,
+                   drill_timing=args.drill_minutes > 0, review_policy=args.review_policy,
                    extra_checks=partial(exercise_claims, minutes=args.drill_minutes))
     print("Commissioned diagnostics completed. All ten claims remain open.")
 

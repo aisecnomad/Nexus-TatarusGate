@@ -1,7 +1,9 @@
 //! Prepare signed inputs for a disposable, read-only Helm exercise.
 //!
-//! `generate-authority` adds a hosted Approval Desk to exercise refusals. It
-//! grants only reads and discards the test approver signing key at creation.
+//! `generate-authority` and `generate-authority-review` add a hosted Approval
+//! Desk to exercise refusals. Both discard the test approver signing key at
+//! creation. The review mode includes the classified annotation for the
+//! policy denial, but the Token Service still grants only reads.
 //!
 //! The separate `generate-test-write` command creates offline test material only.
 //! It neither commissions a workload nor signs an annotation or an approval.
@@ -109,7 +111,24 @@ enum FixtureMode {
     Read,
     AuthorityRefusals,
     FloorDenial,
+    PolicyReview {
+        conformance_report: Sha256Digest,
+        authority: bool,
+    },
     OfflineWrite,
+}
+
+impl FixtureMode {
+    fn hosted_desk(self) -> bool {
+        matches!(
+            self,
+            Self::AuthorityRefusals
+                | Self::PolicyReview {
+                    authority: true,
+                    ..
+                }
+        )
+    }
 }
 
 fn signed_catalog(
@@ -193,6 +212,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new(base: &Path) -> Self {
+        Self::with_test_signers(base, Vec::new())
+    }
+
+    fn with_test_signers(base: &Path, extra: Vec<TrustSigner>) -> Self {
         let policy = AccessPolicy {
             issuer: token_service_id(),
             revocation: spiffe("tatarus-system", "revocation"),
@@ -227,7 +250,7 @@ impl Fixture {
             not_after: now().plus(window),
         };
         let admin = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-        let doc = TrustRootsDocument {
+        let mut doc = TrustRootsDocument {
             schema: TRUST_ROOTS_SCHEMA.to_owned(),
             version: 1,
             trust_domain: domain(),
@@ -244,6 +267,7 @@ impl Fixture {
                 },
             ],
         };
+        doc.signers.extend(extra);
         let roots_bytes = canonical_bytes_of(&doc).unwrap();
         let roots = TrustRoots::load(&roots_bytes, &sha256(&roots_bytes)).unwrap();
 
@@ -284,6 +308,25 @@ impl Fixture {
         } else {
             tool(READ_TOOL, "records:read", Effect::ReadOnly)
         }];
+        if let FixtureMode::PolicyReview {
+            conformance_report, ..
+        } = mode
+        {
+            // Only the isolated negative control exercises the write definition.
+            // Gate 4 needs the same revision's reviewed connector checks. Neither
+            // the catalog nor the backend grants a write in this installation.
+            backend = backend.with_commit_authorization(tatarus_registry::CommitAuthorization {
+                verifies_approval: true,
+                checks_version: true,
+                records_operation_and_approval: true,
+                conformance_report,
+                image_digest,
+                review_due_at,
+            });
+            backend
+                .tools
+                .push(common::deployment::classified_annotation());
+        }
         if mode == FixtureMode::OfflineWrite {
             let mut annotation = tool("annotate_record", "records:write", Effect::Additive);
             annotation.definition = tatarus_canon::from_serde_json(
@@ -307,7 +350,10 @@ impl Fixture {
         .with_state_isolation(StateIsolation::SingleUser);
         agent_entry.grants = vec![Grant {
             backend: BackendName::parse(CONNECTOR_NAME).unwrap(),
-            scopes: if mode == FixtureMode::OfflineWrite {
+            scopes: if matches!(
+                mode,
+                FixtureMode::OfflineWrite | FixtureMode::PolicyReview { .. }
+            ) {
                 vec![scope("records:read"), scope("records:write")]
             } else {
                 vec![scope("records:read")]
@@ -655,7 +701,28 @@ fn read_inputs(
             key.public_key().as_bytes(),
         );
     }
-    let fixture = Fixture::new(output);
+    // Only this disposable rehearsal needs test signers for a publication
+    // after the first real read. Neither key enters any Pod, config, report
+    // or artifact. These are separate identities under one administrator.
+    let fixture = if matches!(mode, FixtureMode::PolicyReview { .. }) {
+        let key_dir = output.join("publication-keys");
+        fs::DirBuilder::new().mode(0o700).create(&key_dir)?;
+        let mut people = Vec::new();
+        for (name, subject) in [("first", "person:7f3a9c04"), ("second", "person:7f3a9c05")] {
+            let seed = Zeroizing::new(tatarus_crypto::random::random_array::<32>()?);
+            let signer = signing_key_from_seed(&seed)?;
+            write(key_dir.join(name), seed.as_ref());
+            people.push(TrustSigner {
+                subject: PersonId::parse(subject)?,
+                key: signer.public_key(),
+                roles: BTreeSet::from([Role::PolicySigner]),
+                not_after: now().plus(Duration::from_secs(3 * 3600)),
+            });
+        }
+        Fixture::with_test_signers(output, people)
+    } else {
+        Fixture::new(output)
+    };
     let store = |role: &str, name: &str, data: &[u8]| {
         write(output.join("inputs/configs").join(role).join(name), data)
     };
@@ -843,7 +910,7 @@ fn read_inputs(
         },
         "request_timeout_ms":2000
     });
-    if mode == FixtureMode::AuthorityRefusals {
+    if mode.hosted_desk() {
         // The sole issuer and Desk ceremony roles receive no workload
         // certificates. There is no notification service for this fixture.
         let master = Zeroizing::new(tatarus_crypto::random::random_array::<32>()?);
@@ -867,6 +934,12 @@ fn read_inputs(
             "authenticator_counter":"single_replica_memory"
         }));
     }
+    if matches!(mode, FixtureMode::PolicyReview { .. }) {
+        token_config
+            .as_object_mut()
+            .context("expected a Token Service configuration object")?
+            .insert("test_environment_delegation_check".to_owned(), json!(true));
+    }
     store(
         "tokend",
         "tokend.json",
@@ -882,7 +955,7 @@ fn read_inputs(
     );
     let address = format!("{release}-connector.{namespace}.svc.cluster.local:8443");
     let mut registry = Fixture::registry_file(address, repo, digest, mode);
-    if mode == FixtureMode::AuthorityRefusals {
+    if mode.hosted_desk() {
         registry = registry.with_approver(refusal_only_approver()?);
     }
     let signed = fixture.signed_registry(&registry);
@@ -894,7 +967,7 @@ fn read_inputs(
         output.join("publication-checks.json"),
         &fixture.check_publication(&bundle, &schema)?,
     );
-    if mode == FixtureMode::AuthorityRefusals {
+    if mode.hosted_desk() {
         store("tokend", "registry.json", &signed);
     }
     store("processor", "registry.json", &signed);
@@ -999,13 +1072,23 @@ fn issue_workload_identities() -> Result<()> {
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().context(
-        "use generate, generate-authority, generate-floor-denial, generate-test-write or issue",
+        "use generate, generate-authority, generate-floor-denial, generate-policy-review, generate-authority-review, generate-test-write or issue",
     )?;
     ensure!(args.next().is_none(), "expected exactly one mode");
     if mode == "generate" {
         generate_read_fixture(FixtureMode::Read)
     } else if mode == "generate-authority" {
         generate_read_fixture(FixtureMode::AuthorityRefusals)
+    } else if mode == "generate-policy-review" || mode == "generate-authority-review" {
+        let pin = Sha256Digest::from_hex(&std::env::var("FIXTURE_CONFORMANCE_SHA256")?)?;
+        ensure!(
+            pin != Sha256Digest::from_bytes([0; 32]),
+            "missing conformance pin"
+        );
+        generate_read_fixture(FixtureMode::PolicyReview {
+            conformance_report: pin,
+            authority: mode == "generate-authority-review",
+        })
     } else if mode == "generate-floor-denial" {
         generate_read_fixture(FixtureMode::FloorDenial)
     } else if mode == "generate-test-write" {
@@ -1015,7 +1098,7 @@ fn main() -> Result<()> {
         issue_workload_identities()
     } else {
         anyhow::bail!(
-            "use generate, generate-authority or generate-floor-denial for reads, generate-test-write for offline fixtures or issue for observed Pod identities"
+            "use generate, generate-authority, generate-floor-denial, generate-policy-review or generate-authority-review for reads, generate-test-write for offline fixtures or issue for observed Pod identities"
         )
     }
 }
@@ -1029,6 +1112,13 @@ fn audit_reader_has_only_the_read_rehearsal_grant() -> Result<()> {
     for (mode, deployment) in [
         (FixtureMode::Read, "local-drill"),
         (FixtureMode::AuthorityRefusals, "local-drill"),
+        (
+            FixtureMode::PolicyReview {
+                conformance_report: sha256(b"test report"),
+                authority: true,
+            },
+            "local-drill",
+        ),
         (FixtureMode::FloorDenial, "local-drill"),
         (FixtureMode::OfflineWrite, "offline-test-write"),
     ] {
@@ -1055,114 +1145,149 @@ fn audit_reader_has_only_the_read_rehearsal_grant() -> Result<()> {
 
 #[test]
 fn hosted_desk_preflight_keeps_the_commissioned_route_read_only() -> Result<()> {
+    for mode in [FixtureMode::Read, FixtureMode::AuthorityRefusals] {
+        preflight_read_mode(mode, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn policy_review_with_and_without_the_desk_keeps_the_catalog_read_only() -> Result<()> {
+    for authority in [false, true] {
+        preflight_read_mode(
+            FixtureMode::PolicyReview {
+                conformance_report: sha256(b"test report"),
+                authority,
+            },
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn preflight_read_mode(mode: FixtureMode, review: bool) -> Result<()> {
     use std::num::NonZeroU16;
     use tatarus_tokend::config::Config;
-    for mode in [FixtureMode::Read, FixtureMode::AuthorityRefusals] {
-        let directory = tempfile::tempdir()?;
-        let output = directory.path();
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(output.join("private"))?;
-        read_inputs(
-            output,
-            "r1a",
-            "commissioned-read",
-            ImageRepository::parse("registry.invalid/connector")?,
-            sha256(b"test service"),
-            sha256(b"test client"),
-            mode,
-        )?;
-        let hosted = mode == FixtureMode::AuthorityRefusals;
-        let config = output.join("inputs/configs/tokend");
-        let master = output.join("inputs/secrets/tokend-approval-code-master/code-master.key");
-        let registry_bytes = fs::read(output.join("inputs/configs/processor/registry.json"))?;
-        assert_eq!(master.try_exists()?, hosted);
-        assert_eq!(config.join("registry.json").try_exists()?, hosted);
-        if hosted {
-            assert_eq!(registry_bytes, fs::read(config.join("registry.json"))?);
-            assert_eq!(master.metadata()?.len(), 32);
-            assert_eq!(master.metadata()?.permissions().mode() & 0o777, 0o600);
-        }
-        let roots = TrustRoots::load(
-            &fs::read(config.join("trust-roots.json"))?,
-            &Sha256Digest::from_hex(
-                fs::read_to_string(output.join("trust-root-sha256.txt"))?.trim(),
-            )?,
-        )?;
-        let guard = VersionGuard::open(&output.join("versions"))?;
-        let registry = Registry::load(&registry_bytes, &roots, &guard, now())?;
-        assert_eq!(registry.has_active_approver(), hosted);
-        let backend = BackendName::parse(CONNECTOR_NAME)?;
-        assert_eq!(
-            registry
-                .tools_in_scope(&backend, &scope("records:read"))
-                .len(),
-            1
-        );
-        assert!(
-            registry
-                .tools_in_scope(&backend, &scope("records:write"))
-                .is_empty()
-        );
-        let grant = &registry
-            .agent_by_spiffe_id(&agent())
-            .context("agent")?
-            .grants;
-        assert_eq!(grant.len(), 1);
-        assert_eq!(
-            grant.first().context("agent grant")?.scopes,
-            [scope("records:read")]
-        );
-        let catalog = SignedEntryCatalog::load_from_bytes(
-            &fs::read(config.join("catalog.json"))?,
-            &roots,
-            2,
-            now(),
-        )?;
-        assert_eq!(catalog.backends().count(), 1);
-        assert_eq!(
-            catalog
-                .backends()
-                .next()
-                .context("connector")?
-                .supported_scopes,
-            BTreeSet::from([scope("records:read")])
-        );
-
-        // Mirror the chart's staged paths in the private directory and ask
-        // tokend itself to validate the configuration, including the Desk.
-        let stage = output.to_str().context("test directory")?;
-        let local = fs::read_to_string(config.join("tokend.json"))?
-            .replace(
-                "/run/tatarus/config/",
-                &format!("{stage}/inputs/configs/tokend/"),
-            )
-            .replace(
-                "/run/tatarus/identity/",
-                &format!("{stage}/inputs/secrets/tokend/"),
-            )
-            .replace(
-                "/run/tatarus/keystore",
-                &format!("{stage}/inputs/secrets/tokend-keystore"),
-            )
-            .replace(
-                "/run/tatarus/approval/",
-                &format!("{stage}/inputs/secrets/tokend-approval-code-master/"),
-            )
-            .replace("/var/lib/tatarus/private", &format!("{stage}/private"));
-        let path = output.join("preflight.json");
-        write(&path, local.as_bytes());
-        let service = Config::load(&path)?;
-        let token = NonZeroU16::new(8443).unwrap();
-        let desk = NonZeroU16::new(8444);
-        service.check_listener_ports(token, if hosted { desk } else { None })?;
-        assert!(
-            service
-                .check_listener_ports(token, if hosted { None } else { desk })
-                .is_err()
-        );
-        assert_eq!(service.check()?.node_subject(), &token_service_id());
+    let directory = tempfile::tempdir()?;
+    let output = directory.path();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(output.join("private"))?;
+    read_inputs(
+        output,
+        "r1a",
+        "commissioned-read",
+        ImageRepository::parse("registry.invalid/connector")?,
+        sha256(b"test service"),
+        sha256(b"test client"),
+        mode,
+    )?;
+    let hosted = mode.hosted_desk();
+    assert_eq!(output.join("publication-keys").try_exists()?, review);
+    let config = output.join("inputs/configs/tokend");
+    let master = output.join("inputs/secrets/tokend-approval-code-master/code-master.key");
+    let registry_bytes = fs::read(output.join("inputs/configs/processor/registry.json"))?;
+    assert_eq!(master.try_exists()?, hosted);
+    assert_eq!(config.join("registry.json").try_exists()?, hosted);
+    if hosted {
+        assert_eq!(registry_bytes, fs::read(config.join("registry.json"))?);
+        assert_eq!(master.metadata()?.len(), 32);
+        assert_eq!(master.metadata()?.permissions().mode() & 0o777, 0o600);
     }
+    let roots = TrustRoots::load(
+        &fs::read(config.join("trust-roots.json"))?,
+        &Sha256Digest::from_hex(fs::read_to_string(output.join("trust-root-sha256.txt"))?.trim())?,
+    )?;
+    let guard = VersionGuard::open(&output.join("versions"))?;
+    let registry = Registry::load(&registry_bytes, &roots, &guard, now())?;
+    assert_eq!(registry.has_active_approver(), hosted);
+    let backend = BackendName::parse(CONNECTOR_NAME)?;
+    assert_eq!(
+        registry
+            .tools_in_scope(&backend, &scope("records:read"))
+            .len(),
+        1
+    );
+    assert_eq!(
+        registry
+            .tools_in_scope(&backend, &scope("records:write"))
+            .len(),
+        usize::from(review)
+    );
+    let grant = &registry
+        .agent_by_spiffe_id(&agent())
+        .context("agent")?
+        .grants;
+    assert_eq!(grant.len(), 1);
+    let mut scopes = vec![scope("records:read")];
+    if review {
+        scopes.push(scope("records:write"));
+    }
+    assert_eq!(grant.first().context("agent grant")?.scopes, scopes);
+    let catalog = SignedEntryCatalog::load_from_bytes(
+        &fs::read(config.join("catalog.json"))?,
+        &roots,
+        2,
+        now(),
+    )?;
+    assert_eq!(catalog.backends().count(), 1);
+    assert_eq!(
+        catalog
+            .backends()
+            .next()
+            .context("connector")?
+            .supported_scopes,
+        BTreeSet::from([scope("records:read")])
+    );
+
+    assert_eq!(
+        catalog
+            .agents()
+            .next()
+            .context("catalog agent")?
+            .allowed_targets
+            .get(&backend),
+        Some(&BTreeSet::from([scope("records:read")]))
+    );
+    // Mirror the chart's staged paths in the private directory and ask
+    // tokend itself to validate the configuration, including the Desk.
+    let stage = output.to_str().context("test directory")?;
+    let local = fs::read_to_string(config.join("tokend.json"))?
+        .replace(
+            "/run/tatarus/config/",
+            &format!("{stage}/inputs/configs/tokend/"),
+        )
+        .replace(
+            "/run/tatarus/identity/",
+            &format!("{stage}/inputs/secrets/tokend/"),
+        )
+        .replace(
+            "/run/tatarus/keystore",
+            &format!("{stage}/inputs/secrets/tokend-keystore"),
+        )
+        .replace(
+            "/run/tatarus/approval/",
+            &format!("{stage}/inputs/secrets/tokend-approval-code-master/"),
+        )
+        .replace("/var/lib/tatarus/private", &format!("{stage}/private"));
+    let settings: serde_json::Value = serde_json::from_str(&local)?;
+    assert_eq!(
+        settings.get("test_environment_delegation_check"),
+        review.then_some(&json!(true))
+    );
+    let path = output.join("preflight.json");
+    write(&path, local.as_bytes());
+    let service = Config::load(&path)?;
+    let token = NonZeroU16::new(8443).unwrap();
+    let desk = NonZeroU16::new(8444);
+    service.check_listener_ports(token, if hosted { desk } else { None })?;
+    assert!(
+        service
+            .check_listener_ports(token, if hosted { None } else { desk })
+            .is_err()
+    );
+    assert_eq!(service.check()?.node_subject(), &token_service_id());
     Ok(())
 }
 
