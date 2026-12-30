@@ -431,18 +431,25 @@ pub(crate) fn open_session(
     }
     .map_err(|_| Pkcs11Error::Token)?;
     let pin_text = std::str::from_utf8(&pin).map_err(|_| Pkcs11Error::Token)?;
-    match session.login(
-        UserType::User,
-        Some(&AuthPin::new(pin_text.to_owned().into_boxed_str())),
-    ) {
-        Ok(()) => record_session_pin(&module, slot, &serial, pin.as_slice())?,
-        // Login state is per application. A second manager in this process may
-        // reuse the logged-in token only when its configured PIN matches the
-        // one that authenticated this token slot.
-        Err(cryptoki::error::Error::Pkcs11(cryptoki::error::RvError::UserAlreadyLoggedIn, _)) => {
-            verify_session_pin(&module, slot, &serial, pin.as_slice())?;
+    {
+        // Serialize token login with PIN-ledger registration so concurrent
+        // managers opening the same initially logged-out slot cannot observe
+        // `UserAlreadyLoggedIn` before the winning thread records its PIN MAC.
+        let mut ledger = pin_ledger()?.lock().map_err(|_| Pkcs11Error::Token)?;
+        match session.login(
+            UserType::User,
+            Some(&AuthPin::new(pin_text.to_owned().into_boxed_str())),
+        ) {
+            Ok(()) => record_session_pin(&mut ledger, &module, slot, &serial, pin.as_slice()),
+            // Login state is per application. A second manager in this process may
+            // reuse the logged-in token only when its configured PIN matches the
+            // one that authenticated this token slot.
+            Err(cryptoki::error::Error::Pkcs11(
+                cryptoki::error::RvError::UserAlreadyLoggedIn,
+                _,
+            )) => verify_session_pin(&ledger, &module, slot, &serial, pin.as_slice())?,
+            Err(_) => return Err(Pkcs11Error::Token),
         }
-        Err(_) => return Err(Pkcs11Error::Token),
     }
     let logged_in = session.get_session_info().map_err(|_| Pkcs11Error::Token)?;
     let required = if read_write {
@@ -482,26 +489,25 @@ fn slot_pin_mac(key: &[u8; 32], slot: cryptoki::slot::Slot, serial: &str, pin: &
 }
 
 fn record_session_pin(
+    ledger: &mut PinLedger,
     module: &Path,
     slot: cryptoki::slot::Slot,
     serial: &str,
     pin: &[u8],
-) -> Result<(), Pkcs11Error> {
-    let mut ledger = pin_ledger()?.lock().map_err(|_| Pkcs11Error::Token)?;
+) {
     let mac = slot_pin_mac(&ledger.key, slot, serial, pin);
     ledger
         .pins
         .insert((module.to_path_buf(), slot.id(), serial.to_owned()), mac);
-    Ok(())
 }
 
 fn verify_session_pin(
+    ledger: &PinLedger,
     module: &Path,
     slot: cryptoki::slot::Slot,
     serial: &str,
     pin: &[u8],
 ) -> Result<(), Pkcs11Error> {
-    let ledger = pin_ledger()?.lock().map_err(|_| Pkcs11Error::Token)?;
     let mac = slot_pin_mac(&ledger.key, slot, serial, pin);
     let expected = ledger
         .pins
