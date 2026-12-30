@@ -29,6 +29,15 @@ const MAX_WRITES_PER_ACTOR: usize = 256;
 
 type WriteKey = (Txn, SpiffeId, Sha256Digest);
 
+/// Why a staged write left the ready set. The approval stays spent either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriteSpend {
+    /// The matching dispatch selected the approval.
+    Selected,
+    /// The key matched, but registry, subject, backend, or expiry no longer did.
+    BindingMismatch,
+}
+
 #[derive(Default)]
 pub(super) struct Authority {
     grants: Mutex<BTreeMap<(Txn, SpiffeId), VerifiedTaskGrant>>,
@@ -57,6 +66,7 @@ impl ApprovedWrite {
 impl Authority {
     /// Select evidence at most once. Reinstalling evidence cannot spend the
     /// approval twice as only the Token Service holds the redeemable ticket.
+    /// A later deny does not put the approval back.
     pub(super) fn take_write(
         &self,
         claims: &DelegationClaims,
@@ -66,16 +76,24 @@ impl Authority {
         registry: &Registry,
         now: UnixMillis,
     ) -> Option<ApprovedWrite> {
-        let approval =
-            self.writes
-                .lock()
-                .ok()?
-                .remove(&(claims.txn.clone(), actor.clone(), sha256(body)))?;
-        (approval.registry == *registry.digest()
+        let key = (claims.txn.clone(), actor.clone(), sha256(body));
+        let approval = self.writes.lock().ok()?.remove(&key)?;
+        let matched = approval.registry == *registry.digest()
             && approval.subject.sub == claims.sub
             && approval.subject.backend == *backend
-            && approval.subject.expires_at > now)
-            .then_some(approval)
+            && approval.subject.expires_at > now;
+        let reason = if matched {
+            WriteSpend::Selected
+        } else {
+            WriteSpend::BindingMismatch
+        };
+        tracing::info!(
+            txn = %key.0,
+            backend = %approval.subject.backend,
+            ?reason,
+            "staged write approval spent"
+        );
+        matched.then_some(approval)
     }
 
     pub(super) fn grant(

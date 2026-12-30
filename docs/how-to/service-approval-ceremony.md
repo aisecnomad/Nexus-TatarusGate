@@ -324,7 +324,9 @@ and point it at `tatarus-tokend`'s opt-in `approval_desk` listener (`APR-007`,
      `tokend.approvalDesk.allowProcessorIntake: true`) and optionally set
      `processorWalPkcs11Config`. NetworkPolicies admit `taskGrantCallers`
      and `writeCeremonyCallers` strictly to the write-authority port (default
-     `9444`) and never to Envoy port `9443`.
+     `9444`) and never to Envoy port `9443`. The ceremony caller is the
+     agent. It may share the gateway `client` namespace. A task-grant issuer
+     must use a distinct namespace.
 
 Run the shared counter, hosted Desk, and multi-service processor
 write-authority control plane tests locally.

@@ -3156,6 +3156,22 @@ class CompositeChartTests(unittest.TestCase):
         self.assertFalse(permits(policies, grant_caller, self.pod("processor"), 9443))
         self.assertTrue(permits(policies, agent_caller, self.pod("processor"), 9444))
         self.assertFalse(permits(policies, agent_caller, self.pod("processor"), 9443))
+        # The ceremony caller is the agent, which is also a gateway client.
+        # It may share the client namespace. A task-grant issuer may not.
+        shared_client = deep_merge(base, {
+            "client": {
+                "namespaceLabels": {"kubernetes.io/metadata.name": "agents-ns"},
+                "podLabels": {"app": "agent"},
+            },
+        })
+        render(shared_client)
+        grant_in_client = deep_merge(shared_client, {
+            "processor": {"writeAuthority": {"taskGrantCallers": {
+                "namespaceLabels": {"kubernetes.io/metadata.name": "agents-ns"},
+                "podLabels": {"app": "task-grant-issuer"},
+            }}},
+        })
+        render(grant_in_client, success=False)
         self.assertTrue(permits(policies, self.pod("gateway"), self.pod("processor"), 9443))
         self.assertFalse(permits(policies, self.pod("gateway"), self.pod("processor"), 9444))
         self.assertTrue(permits(policies, self.pod("processor"), self.pod("tokend"), 8444))

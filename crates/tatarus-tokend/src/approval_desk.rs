@@ -399,7 +399,7 @@ impl PreparedApprovalDesk {
             identity,
             ServerTlsPolicy {
                 allowed_trust_domains: BTreeSet::from([roots.trust_domain().clone()]),
-                require_pod_uid: false,
+                require_pod_uid: true,
             },
         )
         .context("configure approval desk mutual TLS")?;

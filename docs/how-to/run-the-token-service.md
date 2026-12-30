@@ -188,7 +188,7 @@ The members that carry a security decision:
 | `receipt_wal.node_key` or `receipt_wal.node_pkcs11`, plus `node_chain` | Choose exactly one source. A file key always has evaluation custody. Hardware signing requires the [dedicated token settings](#hardware-audit-signing). The chain must certify this key under the pinned roots for the service's SPIFFE ID. |
 | `revocation.entry_key`, `freshness_key` | Two different keys. The replica refuses a heartbeat that the entry key signed. |
 | `replay` | `"none"` (the default) refuses every gateway-forwarded exchange that carries an agent's proof, so high-assurance routes are not served. `"single_replica_memory"` serves them with a nonce store in memory, which forgets every nonce at restart. Configure the [PostgreSQL writer](token-proof-replay.md) for durable replay protection of proofs and [signed federated roots](configure-federated-roots.md#retain-replay-decisions-across-restarts) ([TD7](../kernel/known-limits.md#tatarus-tokend)). |
-| `intent_feed` | Required for gateway operation exchanges. Configure the Receipt WAL replica and authorised intent writers. The service waits within the request deadline for the exact operation and record digest. An absent or mismatched intent grants no authority. With `all_replicas` omitted or false, the service reads only `replica`. For a replicated route set `intent_feed.all_replicas` to true, match `replica` to a member of `receipt_wal.replicas` by host, port and SPIFFE ID, and authorise reads on every member. Each reader tracks its own cursor. In multi-reader mode, the service requires a matching verified digest from `receipt_wal.quorum` distinct members before it can mint against an intent or apply an outcome. The processor still needs its own write acknowledgements. Keep membership fixed while a service holds live operations ([TD20](../kernel/known-limits.md#tatarus-tokend)). |
+| `intent_feed` | Required for gateway operation exchanges. Configure the Receipt WAL replica and authorised intent writers. The service waits within the request deadline for the exact operation and record digest. An absent or mismatched intent grants no authority. With `all_replicas` omitted or false, the service reads only `replica`. A hardware-custody deployment with more than one Receipt WAL replica refuses to start unless `intent_feed.all_replicas` is true. Evaluation custody, including the test-environment profile, may keep the single-reader selector. A single replica needs no such setting. To migrate, set `intent_feed.all_replicas` to true, match `replica` to a member of `receipt_wal.replicas` by host, port and SPIFFE ID, and authorise reads on every member. Each reader tracks its own cursor. In multi-reader mode, the service requires a matching verified digest from `receipt_wal.quorum` distinct members before it can mint against an intent or apply an outcome. The processor still needs its own write acknowledgements. Keep membership fixed while a service holds live operations ([TD20](../kernel/known-limits.md#tatarus-tokend)). |
 | `approval_desk` | Optional. Hosts the mTLS Approval Desk (`DeskApi`) on a dedicated listener distinct from `bind` and transfers approved tickets strictly in-process into `TokenEndpoint::hold_approval_ticket` ([Hosted Approval Desk](#hosted-approval-desk-opt-in)). Requires explicit `replay` and `intent_feed`. |
 | `request_timeout_ms` | The process's own deadline for a whole request, 250 by default, 2000 at most: reading the body, waiting for the service, minting and writing the mint record. The caller's deadline cannot lengthen it. A request that waited for the service past it is shed as `overloaded` and mints nothing, and a token whose record is not acknowledged by it is withheld. `receipt_wal.deadline_ms`, how long the process waits on the log, must be between 1 and this value. |
 
@@ -505,12 +505,14 @@ reason says where to look.
   account that owns nothing else, with the key store and node key readable by
   that account alone. The loaders refuse a file another account can write, and
   a node key another account can read ([Prerequisites](#prerequisites)).
-- The listener accepts only TLS 1.3 clients whose certificate carries a SPIFFE
-  ID of the process's own trust domain and a pod UID. Restrict the port with a
-  network policy as well: the allowlist decides who is served, and the policy
-  decides who can open a connection.
-- A restart loses live trees and their local budgets. On
-  `token service listening`, follow [Start a new tree after a restart](#start-a-new-tree-after-a-restart).
+- The token listener and the hosted Approval Desk accept only TLS 1.3 clients
+  whose certificate carries a SPIFFE ID of the process's own trust domain and a
+  pod UID. Restrict each port with a network policy as well: the allowlist
+  decides who is served, and the policy decides who can open a connection.
+- A restart loses live trees and their local budgets. Signed cumulative
+  limits require [shared reservations](#cumulative-limits). On
+  `token service listening`, verify the original writer before resuming and
+  follow [Start a new tree after a restart](#start-a-new-tree-after-a-restart).
 - The allowances limit one workload, so that a compromised or faulty caller
   cannot take the service from the others or open trees without end. They are
   kept in memory, per pod and by this process alone, and a gateway's is shared
