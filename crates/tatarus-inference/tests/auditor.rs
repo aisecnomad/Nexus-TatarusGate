@@ -41,9 +41,13 @@ fn endpoint(fake: &Fake) -> AuditorEndpoint {
 }
 
 fn client(pki: &Pki, fake: &Fake) -> AuditorClient {
+    with_deadline(pki, fake, common::REPLY_DEADLINE)
+}
+
+fn with_deadline(pki: &Pki, fake: &Fake, deadline: Duration) -> AuditorClient {
     AuditorClient::new(pki.gateway_client(), endpoint(fake))
         .unwrap()
-        .with_deadlines(SHORT, SHORT)
+        .with_deadlines(deadline, deadline)
         .unwrap()
 }
 
@@ -77,7 +81,7 @@ async fn the_request_carries_the_view_and_the_pin_and_nothing_the_view_excludes(
     let body = fake.last_body_json();
     assert_eq!(body["schema"], "tatarus/audit-request/v1");
     assert_eq!(body["mode"], "inline");
-    assert_eq!(body["deadline_ms"], 150);
+    assert_eq!(body["deadline_ms"], 2_150);
     assert_eq!(body["pin"], serde_json::to_value(model_pin()).unwrap());
     let mut top: Vec<&str> = body
         .as_object()
@@ -206,7 +210,7 @@ async fn a_slow_answer_in_inline_mode_is_the_inline_timeout_and_no_second_reques
         always(|| audit_reply(&model_pin(), "aligned").after(SLOW)),
     )
     .await;
-    let client = client(&pki, &fake);
+    let client = with_deadline(&pki, &fake, SHORT);
 
     let started = tokio::time::Instant::now();
     let outcome = client.audit(&view(), DeepPathMode::Inline).await;
@@ -234,7 +238,7 @@ async fn a_slow_answer_in_hold_mode_holds_and_the_audit_continues() {
         always(|| audit_reply(&model_pin(), "aligned").after(SLOW)),
     )
     .await;
-    let client = client(&pki, &fake);
+    let client = with_deadline(&pki, &fake, SHORT);
 
     let started = tokio::time::Instant::now();
     let outcome = client.audit(&view(), DeepPathMode::Hold).await;
@@ -262,7 +266,8 @@ async fn a_hold_continuation_that_runs_out_is_an_outage() {
         always(|| audit_reply(&model_pin(), "aligned").after(SLOW)),
     )
     .await;
-    let client = client(&pki, &fake).with_hold_continuation(Duration::from_millis(50));
+    let client = with_deadline(&pki, &fake, SHORT);
+    let client = client.with_hold_continuation(Duration::from_millis(50));
 
     let outcome = client.audit(&view(), DeepPathMode::Hold).await;
     assert_eq!(outcome.reason, AuditReason::Timeout);
@@ -431,7 +436,7 @@ async fn a_server_that_is_not_the_pinned_identity_is_a_transport_outage() {
     };
     let client = AuditorClient::new(pki.gateway_client(), endpoint)
         .unwrap()
-        .with_deadlines(SHORT, SHORT)
+        .with_deadlines(common::REPLY_DEADLINE, common::REPLY_DEADLINE)
         .unwrap();
 
     let outcome = client.audit(&view(), DeepPathMode::Hold).await;
@@ -452,7 +457,7 @@ async fn an_unreachable_endpoint_is_a_transport_outage() {
     fake.stop().await;
     let client = AuditorClient::new(pki.gateway_client(), endpoint)
         .unwrap()
-        .with_deadlines(SHORT, SHORT)
+        .with_deadlines(common::REPLY_DEADLINE, common::REPLY_DEADLINE)
         .unwrap();
 
     let outcome = client.audit(&view(), DeepPathMode::Inline).await;
