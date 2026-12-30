@@ -69,6 +69,7 @@ class Deployment:
     # Whether the revocation authority emits the isolated exercise's timing records.
     drill_timing: bool
     delegation_check: bool = False
+    publication_check: bool = False
 
 
 def encode(record: dict) -> bytes:
@@ -167,6 +168,9 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
     require(isinstance(adapters, str) and evaluation is (not adapters)
             and (not adapters or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", adapters)),
             "the values must either arm the security adapters or state evaluation mode")
+    publication = values.get("testEnvironmentPublicationCheck", False)
+    require(isinstance(publication, bool) and (not publication or evaluation),
+            "the publication check requires an isolated evaluation deployment")
     delegation = values.get("testEnvironmentDelegationCheck", False)
     require(isinstance(delegation, bool) and (not delegation or evaluation),
             "the delegation check requires an isolated evaluation deployment")
@@ -196,7 +200,7 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
         sha256=hashlib.sha256(manifest).hexdigest(), commit=commit, release=record["release"],
         namespace=record["namespace"], kubernetes_version=record["kubernetes_version"],
         containers=containers, options=options, adapters=bool(adapters), programs=programs,
-        drill_timing=timing, delegation_check=delegation,
+        drill_timing=timing, delegation_check=delegation, publication_check=publication,
     )
 
 

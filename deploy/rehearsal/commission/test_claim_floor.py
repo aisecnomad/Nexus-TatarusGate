@@ -60,6 +60,20 @@ class InstalledFloor(unittest.TestCase):
     def verify(self, kube=KUBE):
         return floor.verify_installed_floor(kube, self.pods, self.uids, {"services": IMAGE}, COMMIT, ROOTS)
 
+    def test_optional_publication_pin_is_enforced_inside_the_processor(self):
+        for pin in ("bad", "ab" * 32):
+            def check():
+                return floor.verify_installed_floor(KUBE, self.pods,
+                                                    self.uids, {"services": IMAGE}, COMMIT, ROOTS,
+                                                    bundle_digest=pin)
+            if pin == "bad":
+                with self.assertRaises(RuntimeError):
+                    check()
+                self.run.assert_not_called()
+            else:
+                check()
+                self.assertEqual(self.run.call_args.args[0][-2:], ["--bundle-digest", pin])
+
     def test_every_commissioned_processor_checks_its_own_mounted_policy(self):
         second = "r1a-processor-1"
         self.pods[second] = pod(second)

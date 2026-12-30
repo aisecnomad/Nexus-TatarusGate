@@ -383,7 +383,7 @@ jobs:
           jq -e --arg digest "$ARCHIVE_SHA256" --arg run "$GITHUB_RUN_ID" \
             'select(.success == true) | .archive_sha256 = $digest | .run_id = $run' "$receipt" > "$receipt.new"
           mv "$receipt.new" "$receipt"
-      - name: Check measured RC-2 and RC-3 against this installation
+      - name: Check measured RC-2 and RC-3 and the RC-8 rehearsal against this installation
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         run: |
           set -euo pipefail
@@ -397,6 +397,13 @@ jobs:
             [.checks[].claim] == ["RC-2","RC-3"] and
             .checks[0].cluster == .checks[1].cluster and
             .checks[0].observations.floor_sha256 == $read[0].installed_policy.floor_sha256 and
+            (.publication_rehearsal |
+              .claim == "RC-8" and .accepted == false and .release_authorized == false and
+              .custody == "same-host" and .scope == "rehearsal" and
+              .review.floor_sha256 == $read[0].installed_policy.floor_sha256 and
+              .review.refusals.weaker_probe.refused_by == "probe" and
+              .review.refusals.weaker_corpus.refused_by == "recorded_input" and
+              .review.refusals.weaker_structure.refused_by == "subsumption") and
             all(.checks[]; .candidate == $candidate and .index.result.candidate == $candidate and
               .profile == "test-environment" and .release_authorized == false and
               .index.claim == .claim and .index.result.outcome == "pass" and

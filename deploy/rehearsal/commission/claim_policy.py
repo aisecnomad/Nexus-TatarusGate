@@ -82,6 +82,8 @@ class InstalledReview:
             self.conformance)).hexdigest()
         self.reports = []
         self.records = None
+        self.predecessor = None
+        self.publication = None
 
     def begin(self, kube, fixture):
         self.proofs = fixture.parent / "qualification"
@@ -111,6 +113,13 @@ class InstalledReview:
                     "One verified root and connector exchange. The deployed verifier checked the accepted credential "
                     "against another audience, wider scope, time after expiry and a different sender.")
         self.records = None
+        # No approval for RC-8 is inferred from the same-host test keys.
+        import claim_publication
+
+        self.publication = claim_publication.rehearse(
+            kube, fixture, self.distribution, self.deployment, receipt, response["txn"], self.predecessor)
+        if claim_installation.snapshot(kube, fixture, self.distribution, self.build) != (after, deployment):
+            raise RuntimeError("installed workload changed during publication checks")
 
     def _check(self, claim, observations, conditions):
         report = claim_review.review(self.proofs, self.candidate, self.deployment, claim, observations,
@@ -120,8 +129,11 @@ class InstalledReview:
     def publish(self, path):
         if [r["claim"] for r in self.reports] != ["RC-2", "RC-3"]:
             raise RuntimeError("ordered observations incomplete")
+        if self.publication is None:
+            raise RuntimeError("missing publication rehearsal")
         report = {"schema": "tatarus.test-environment-review.v1", "candidate": self.candidate,
                   "profile": claim_review.PROFILE, "release_authorized": False, "checks": self.reports,
+                  "publication_rehearsal": self.publication,
                   "conformance": self.conformance, "programs": self.deployment.programs,
                   "source_conformance_sha256": self.conformance_pin}
         raw = claim_review.checker.deployment_manifest.encode(report)

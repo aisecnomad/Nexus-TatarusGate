@@ -282,6 +282,23 @@ class Check(unittest.TestCase):
             self.assertEqual(bool(errors), supplied != [flag], errors)
             self.assertTrue(cluster.check_command("connector", "connector", call, deployment, "production"))
 
+    def test_processor_probe_is_pinned_once_and_test_only(self):
+        for changes in ({"testEnvironmentPublicationCheck": 1},
+                        {"testEnvironmentPublicationCheck": True,
+                         "evaluationAdapters": False, "securityAdaptersConfig": "a"}):
+            self.assertIn("publication check requires", self.refused(describe(**changes)))
+        deployment = manifest.check(describe(testEnvironmentPublicationCheck=True), encoded(distribution()))
+        nodes, pods = inventory()
+        args = next(c["args"] for p in pods["items"] for c in p["spec"]["containers"]
+                    if c["name"] == "processor")
+        flag = "--test-environment-publication-check"
+        for supplied in ([], [flag + "=true"], [flag, flag], [flag]):
+            trial = copy.deepcopy(args) + supplied
+            call = {"args": trial, "command": ["/usr/local/bin/tatarus-extproc-server"]}
+            errors = cluster.check_command("processor", "processor", call, deployment, "test-environment")
+            self.assertEqual(bool(errors), supplied != [flag], errors)
+            self.assertTrue(cluster.check_command("processor", "processor", call, deployment, "production"))
+
     def test_drill_timing_requires_an_explicit_evaluation_setting_and_the_corresponding_flag(self):
         for changes in ({"revocationDrillTiming": 1}, {"revocationDrillTiming": "false"},
                         {"revocationDrillTiming": True, "evaluationAdapters": False, "securityAdaptersConfig": "a"}):

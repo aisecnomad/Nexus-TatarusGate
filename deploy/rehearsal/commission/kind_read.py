@@ -1744,7 +1744,11 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
     await_auditor(observers)
     current_pods = snapshot(kube)
     verified = verified_pods(current_pods, logical_uids, gateway_pod_name, images, "waiting")
-    floor = verify_installed_floor(kube, current_pods, logical_uids, images, revision, roots_sha256)
+    pin = {}
+    if review is not None:
+        review.predecessor = digest(fixture / "inputs/configs/processor/policy-bundle.json")
+        pin["bundle_digest"] = review.predecessor
+    floor = verify_installed_floor(kube, current_pods, logical_uids, images, revision, roots_sha256, **pin)
     isolation = verify_network_isolation(kube, current_pods, gateway_pod_name, images["client"])
     report = {
         "release_authorized": False,
@@ -1848,7 +1852,7 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
     else:
         auditor_stage = "failed"
     final = verified_pods(final_pods, logical_uids, gateway_pod_name, images, auditor_stage)
-    if verify_installed_floor(kube, final_pods, logical_uids, images, revision, roots_sha256) != floor:
+    if verify_installed_floor(kube, final_pods, logical_uids, images, revision, roots_sha256, **pin) != floor:
         raise RuntimeError("installed policy changed during commission")
     # The receipt names the image of each auditor container that ran.
     report["pods"]["auditor"] = final["auditor"]
@@ -1874,6 +1878,7 @@ def run_installation(private, chart, archive, images, revision, manifest_sha, *,
     config = values(service, images["envoy"], roots, wal_access, drill_timing=check_client)
     if review is not None:
         config["testEnvironmentDelegationCheck"] = True
+        config["testEnvironmentPublicationCheck"] = True
     settings.write_text(json.dumps(config), encoding="utf-8")
     with new_cluster(private) as (name, kubeconfig, calico_lock):
         import_images(name, archive, images)

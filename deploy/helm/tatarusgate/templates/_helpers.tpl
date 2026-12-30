@@ -18,6 +18,7 @@ tatarusgate.io/replica: {{ .ordinal | quote }}
 {{- if or (hasSuffix (repeat 64 "0") .Values.images.services) (eq .Values.trustRootsSha256 (repeat 64 "0")) (eq .Values.walAccess.sha256 (repeat 64 "0")) }}{{ fail "set the actual images.services digest, independently pinned trustRootsSha256, and walAccess.sha256; use ci/render-values.yaml only for offline rendering" }}{{ end -}}
 {{- if and (ne .Values.securityAdaptersConfig "") .Values.evaluationAdapters }}{{ fail "securityAdaptersConfig cannot be combined with evaluationAdapters=true" }}{{ end -}}
 {{- if and (eq .Values.securityAdaptersConfig "") (not .Values.evaluationAdapters) }}{{ fail "set securityAdaptersConfig to arm the security adapters, or explicitly set evaluationAdapters=true for isolated evaluation" }}{{ end -}}
+{{- if and .Values.testEnvironmentPublicationCheck (ne .Values.evaluationAdapters true) }}{{ fail "testEnvironmentPublicationCheck requires an isolated evaluation deployment" }}{{ end -}}
 {{- if and .Values.testEnvironmentDelegationCheck (ne .Values.evaluationAdapters true) }}{{ fail "testEnvironmentDelegationCheck requires an isolated evaluation deployment" }}{{ end -}}
 {{- if and .Values.revocationDrillTiming (ne .Values.evaluationAdapters true) }}{{ fail "revocationDrillTiming requires evaluationAdapters=true for an isolated exercise" }}{{ end -}}
 {{- if and (ne .Values.securityAdaptersConfig "") (not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]*$" .Values.securityAdaptersConfig)) }}{{ fail "securityAdaptersConfig must be a non-hidden regular file name without path separators" }}{{ end -}}
@@ -294,6 +295,9 @@ capabilities: {drop: ["ALL"]}
 {{- $args = concat $args (list "--security-adapters" (printf "%s/%s" $c $v.securityAdaptersConfig)) -}}
 {{- else -}}
 {{- $args = concat $args (list "--evaluation-adapters") -}}
+{{- if $v.testEnvironmentPublicationCheck -}}
+{{- $args = append $args "--test-environment-publication-check" -}}
+{{- end -}}
 {{- end -}}
 {{- $gc := $v.grantCounter | default dict -}}
 {{- if eq ($gc.mode | default "") "dir" -}}

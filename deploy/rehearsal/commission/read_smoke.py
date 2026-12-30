@@ -114,6 +114,19 @@ def check_evaluation_error(args, agent, headers):
         raise SystemExit("missing expected policy evaluation error")
 
 
+def record_listing(args, agent, headers):
+    """RC-8 replays these two installed policy inputs only after RC-2 and RC-3."""
+    message = {"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}
+    status, response = request(args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp", message, headers)
+    if status != 200 or not rpc_response(response, 4, "result"):
+        raise SystemExit("missing commissioned tool listing")
+    result = response["result"]
+    tools = result.get("tools")
+    if (not isinstance(tools, list) or len(tools) != 1 or not isinstance(tools[0], dict)
+            or tools[0].get("name") != "get_record" or "nextCursor" in result):
+        raise SystemExit("unexpected commissioned tool listing")
+
+
 def check_classified_annotation(args, agent, headers):
     """Require the exact Cedar refusal on the same root as the later positive read."""
     message = {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -333,6 +346,7 @@ def main():
     }
     headers = open_session(args, agent, headers)
     if args.policy_review:
+        record_listing(args, agent, headers)
         check_classified_annotation(args, agent, headers)
     if args.expect_evaluation_error:
         check_evaluation_error(args, agent, headers)

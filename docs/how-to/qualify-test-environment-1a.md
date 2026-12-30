@@ -186,3 +186,59 @@ rehearse signing. The protected jobs stay disabled until then. See
 The owner must provision the `release-1a-signing` environment, the
 builder and maintainer public keys, and the request digest. Live signing
 has not been run.
+
+## Review the RC-8 publication exercise
+
+Run this after the policy and delegation checks. The workflow exercises
+the same mounted predecessor and leaves it installed. It never updates
+the release register. The isolated processor flag
+`--test-environment-publication-check` records the digests of the two
+canonical policy inputs for a single authenticated tool list. Only
+`get_record` is visible. The runner joins the observation to the audited
+transaction, discards the transaction identifier and saves the two input
+digests and decisions. The CLI reconstructs the two public fixture inputs
+and verifies both digests before replay. This small corpus covers the
+commissioned tool list only.
+
+Use the packaged `tatarusctl` for each step. Each participant independently
+checks the same candidate, root pin, signed predecessor and corpus. The
+predecessor pin is SHA-256 of the canonical DSSE envelope. The corpus pin
+is SHA-256 of the canonical JSON object with `get_record` and
+`annotate_record` entries, each containing `input_sha256` and `decision`.
+Do not hash a trailing line feed. Verify the predecessor inside the processor
+with `policy verify --bundle-digest "$CURRENT_PIN"` in addition to its
+usual bundle and root arguments.
+
+```bash
+publication=(tatarusctl policy test-publication
+  --trust-roots "$ROOTS" --trust-roots-digest "$ROOT_PIN"
+  --current "$CURRENT" --current-digest "$CURRENT_PIN"
+  --corpus "$CORPUS" --corpus-digest "$CORPUS_PIN")
+
+# The proposer uses only the first signer’s key.
+"${publication[@]}" propose --signer-key "$FIRST_KEY" --output proposal.dsse
+
+# Transfer the signed proposal to the second signer, keeping both keys local.
+# Run the following on the second host with independently reviewed inputs.
+"${publication[@]}" cosign --proposal proposal.dsse --signer-key "$SECOND_KEY" --output successor.dsse
+
+# The verifier needs the inputs and signed successor. No private key is used.
+"${publication[@]}" review --successor successor.dsse
+```
+
+The command accepts only the installed version 1 evaluation fixture in
+`drill.example`. It can sign only the unchanged floor as version 2. Probes
+must detect a removed assurance requirement. The recorded finance decision
+must detect a finance exemption from the three simultaneous forbids.
+Structural subsumption must catch a support-only exemption to gateway mode.
+The commands refuse missing witnesses and exceptions. The successor
+signatures cover the successor document. Retain the predecessor, reviewed
+corpus, pins, counterexamples and signer custody evidence separately.
+
+The automated runner uses two disposable policy signer identities under
+one administrator. Only the digests and public review summary survive that
+run. Both keys stay outside the Pods. This is a rehearsal under
+[QL-11](../kernel/known-limits.md#release-artifacts-and-qualification).
+An operator recording RC-8 must retain the signed material and show how
+the two signers exercised independent control. No exercise here authorizes
+a production publication.

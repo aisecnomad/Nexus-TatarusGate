@@ -189,6 +189,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new(base: &Path) -> Self {
+        Self::with_test_signers(base, Vec::new())
+    }
+
+    fn with_test_signers(base: &Path, extra: Vec<TrustSigner>) -> Self {
         let policy = AccessPolicy {
             issuer: token_service_id(),
             revocation: spiffe("tatarus-system", "revocation"),
@@ -223,7 +227,7 @@ impl Fixture {
             not_after: now().plus(window),
         };
         let admin = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-        let doc = TrustRootsDocument {
+        let mut doc = TrustRootsDocument {
             schema: TRUST_ROOTS_SCHEMA.to_owned(),
             version: 1,
             trust_domain: domain(),
@@ -240,6 +244,7 @@ impl Fixture {
                 },
             ],
         };
+        doc.signers.extend(extra);
         let roots_bytes = canonical_bytes_of(&doc).unwrap();
         let roots = TrustRoots::load(&roots_bytes, &sha256(&roots_bytes)).unwrap();
 
@@ -628,7 +633,28 @@ fn generate_read_fixture(mode: FixtureMode) -> Result<()> {
             key.public_key().as_bytes(),
         );
     }
-    let fixture = Fixture::new(&output);
+    // Only this disposable rehearsal needs test signers for a publication
+    // after the first real read. Neither key enters any Pod, config, report
+    // or artifact. These are separate identities under one administrator.
+    let fixture = if matches!(mode, FixtureMode::PolicyReview(_)) {
+        let key_dir = output.join("publication-keys");
+        fs::DirBuilder::new().mode(0o700).create(&key_dir)?;
+        let mut people = Vec::new();
+        for (name, subject) in [("first", "person:7f3a9c04"), ("second", "person:7f3a9c05")] {
+            let seed = Zeroizing::new(tatarus_crypto::random::random_array::<32>()?);
+            let signer = signing_key_from_seed(&seed)?;
+            write(key_dir.join(name), seed.as_ref());
+            people.push(TrustSigner {
+                subject: PersonId::parse(subject)?,
+                key: signer.public_key(),
+                roles: BTreeSet::from([Role::PolicySigner]),
+                not_after: now().plus(Duration::from_secs(3 * 3600)),
+            });
+        }
+        Fixture::with_test_signers(&output, people)
+    } else {
+        Fixture::new(&output)
+    };
     let store = |role: &str, name: &str, data: &[u8]| {
         write(output.join("inputs/configs").join(role).join(name), data)
     };

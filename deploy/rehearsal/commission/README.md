@@ -239,3 +239,11 @@ runs the test-environment checker on each claim in order. Only the public
 summary and digests leave the private working directory. Recheck the
 candidate, build, installation pins and control outcomes before recording
 a result. The diagnostic workflow and the full release gate stay separate.
+
+The same run records a tool-list decision for each of the two registered
+tools and exercises a successor publication after RC-3. This uses the
+packaged CLI and two temporary same-host policy signers. The separate
+`publication_rehearsal` report must say `accepted: false`. It carries
+the two input hashes, signed envelope hashes, and three counterexamples.
+See [the RC-8 procedure](../../../docs/how-to/qualify-test-environment-1a.md#review-the-rc-8-publication-exercise)
+for the evidence a reviewer must keep and how to separate signer custody.

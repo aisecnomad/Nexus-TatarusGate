@@ -387,6 +387,14 @@ struct ServeArgs {
     /// `--security-adapters`.
     #[arg(long)]
     evaluation_adapters: bool,
+    /// Test environment only. Report two decision hashes from one released
+    /// tool list for publication replay. Requires evaluation trust roots.
+    #[arg(
+        long,
+        requires = "evaluation_adapters",
+        conflicts_with = "security_adapters"
+    )]
+    test_environment_publication_check: bool,
     /// Access-document version the WAL quorum must acknowledge. Required
     /// when more than one replica is configured.
     #[arg(long)]
@@ -949,21 +957,31 @@ async fn run(args: ServeArgs) -> Result<()> {
         "tatarus-extproc-server: evaluation adapters: Gate 5, the OPA advisor, the receipt spool \
          and the vault broker are not armed"
     );
-    let deployment = Arc::new(
-        Deployment::new(
-            config,
-            loaded.trust,
-            engine,
-            replica,
-            parts.recorder.clone(),
-            exchange,
-            inventory,
-            parts.clock.clone(),
-            tokio::runtime::Handle::current(),
-        )
-        .context("deployment")?,
-    );
-    finish(deployment, parts).await
+    let mut deployment = Deployment::new(
+        config,
+        loaded.trust,
+        engine,
+        replica,
+        parts.recorder.clone(),
+        exchange,
+        inventory,
+        parts.clock.clone(),
+        tokio::runtime::Handle::current(),
+    )
+    .context("deployment")?;
+    if args.test_environment_publication_check {
+        deployment = deployment
+            .with_test_environment_publication_check(|observation| {
+                use std::io::Write;
+                // Logging failure withholds evidence, never the original verdict.
+                let _logged = writeln!(
+                    std::io::stderr().lock(),
+                    "TATARUS_PUBLICATION_V1 {observation}"
+                );
+            })
+            .context("publication check requires evaluation custody")?;
+    }
+    finish(Arc::new(deployment), parts).await
 }
 
 struct WriteAuthoritySpec {

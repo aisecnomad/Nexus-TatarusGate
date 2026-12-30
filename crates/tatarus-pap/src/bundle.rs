@@ -29,6 +29,9 @@ use crate::proofs::{
     prove_team_bundle,
 };
 
+mod publication;
+pub use publication::{FloorPublication, SignedFloorPublication};
+
 /// Schema identifier of a signed policy bundle JSON payload.
 pub const POLICY_BUNDLE_SCHEMA: &str = "tatarusgate/policy-bundle/v1";
 
@@ -178,6 +181,12 @@ pub enum BundleSignError {
     /// DSSE signing or [`TrustRoots`] signer/role threshold check failed (`POL-131`, `MODE-157`).
     #[error("signature verification failed: {0}")]
     Statement(#[from] StatementError),
+    /// An ordinary floor update needs a current, exception-free platform and a replay corpus.
+    #[error("invalid floor publication: {0}")]
+    InvalidFloorPublication(&'static str),
+    /// The supplied proposal or successor differs from the independently derived publication.
+    #[error("signed floor publication differs from the expected successor")]
+    FloorPublicationMismatch,
     /// Rollback target version is not strictly higher than both `last_good` and `current_version`.
     #[error("rollback version {requested} must exceed highest known version {highest}")]
     RollbackVersionNotHigher {

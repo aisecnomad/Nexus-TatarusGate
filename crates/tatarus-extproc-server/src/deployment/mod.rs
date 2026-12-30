@@ -63,6 +63,7 @@ mod grant_counter;
 mod inventory;
 mod limiter;
 mod ports;
+mod publication;
 mod relationship;
 mod release;
 mod response;
@@ -224,6 +225,7 @@ pub(crate) struct Shared {
     replica: Arc<Mutex<Replica>>,
     recorder: DispatchRecorder,
     inventory: Arc<dyn ToolInventory>,
+    publication: Option<publication::Check>,
     callers: Arc<CallerShares>,
     limiter: Mutex<RouteLimiter>,
     discovery: Mutex<DiscoveryLimiter>,
@@ -407,6 +409,7 @@ impl<X: ExchangeSource> Deployment<X> {
                 replica,
                 recorder,
                 inventory,
+                publication: None,
                 callers,
                 limiter: Mutex::new(RouteLimiter::new()),
                 discovery: Mutex::new(DiscoveryLimiter::new()),
