@@ -328,3 +328,68 @@ fn check_reconciliation(
     let empty = AuditLedger::new(common::spiffe("audit", "ledger"));
     expect_missing(FindingKind::CommittedWithoutReceipt, &empty, records);
 }
+
+/// The gateway still sees a fresh list. Only the minting service has lost
+/// its proof or learned of the transaction kill after the owner approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_write_needs_current_clearance_at_the_token_service() {
+    use super::{EnvoyResponse, Harness, Pilot, submit_body};
+    use tatarus_core::Clock as _;
+    use tatarus_revocation_state::revocation::{Kill, Kind, Selector};
+
+    for revoked in [false, true] {
+        let pilot = Box::pin(Pilot::new()).await;
+        let world = &pilot.world;
+        let harness = Harness::start_gateway_as(
+            pilot.deployment,
+            pilot.ca,
+            world.clock.clone(),
+            pilot.source,
+            |settings| settings,
+        )
+        .await;
+        let mut envoy = harness.envoy().await;
+        world.renew_heartbeat();
+        assert!(world.mint_view.is_current());
+        if revoked {
+            let selector = Selector {
+                tenant: "finance".to_owned(),
+                kind: Kind::Transaction,
+                value: pilot.root.claims.txn.as_str().to_owned(),
+            };
+            let mut authority = world.authority.lock().unwrap();
+            let kill = Kill::operator(selector, "operator-1", "drill");
+            let record = authority.kill(kill).unwrap();
+            world.mint_view.apply_entry(&record).unwrap();
+            assert!(!world.mint_view.is_current());
+            world.clock.advance(Duration::from_millis(1));
+            let tick = u64::try_from(world.clock.now().0).unwrap();
+            let proof = authority.heartbeat(tick).unwrap();
+            world
+                .mint_view
+                .apply_heartbeat(&proof, tick, std::time::Instant::now())
+                .unwrap();
+            assert!(world.mint_view.is_current());
+        } else {
+            world.mint_view.require_fresh_heartbeat();
+            assert!(!world.mint_view.is_current());
+        }
+        let (stream, reply) =
+            submit_body(&mut envoy, world, &pilot.root.compact_jws, &pilot.body).await;
+        assert!(matches!(
+            reply.response,
+            Some(EnvoyResponse::ImmediateResponse(_))
+        ));
+        assert_eq!(stream.finish().await, 0);
+        drop(envoy);
+        harness.stop().await;
+        let records = world.replicas.sorted(&world.pki.roots);
+        // A gateway refusal before exchange cannot satisfy this test.
+        assert_eq!(records.intents.len(), 1);
+        assert!(records.mints.is_empty());
+        assert!(pilot.tokens.records().is_empty());
+        pilot.tokens.stop().await;
+        drop(pilot.connector);
+        assert!(pilot.store.stop().await.reopen().await.journal().is_empty());
+    }
+}
