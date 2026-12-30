@@ -1067,10 +1067,10 @@ fn all_first_party_connector_definitions_compile_without_regex_support() {
     }
 }
 
-#[path = "token_exchange/live.rs"]
-mod live;
 #[path = "token_exchange/floor_controls.rs"]
 mod floor_controls;
+#[path = "token_exchange/live.rs"]
+mod live;
 #[path = "token_exchange/store.rs"]
 mod store;
 
