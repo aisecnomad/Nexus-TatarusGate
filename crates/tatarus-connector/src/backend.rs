@@ -552,6 +552,7 @@ impl MemoryBackend {
             })
             .cloned()
         {
+            let replayed = earlier.replay(id, &text, &key, evidence)?;
             if state
                 .pending_arrivals
                 .iter()
@@ -560,7 +561,7 @@ impl MemoryBackend {
                 self.flush_pending_arrivals(&mut state)
                     .map_err(|_| BackendError::OutcomeUnknown)?;
             }
-            return earlier.replay(id, &text, &key, evidence);
+            return Ok(replayed);
         }
         let record = state.records.get(id).ok_or(BackendError::NotFound)?;
         if record.notes.len() >= MAX_NOTES_PER_RECORD {
@@ -587,7 +588,8 @@ impl MemoryBackend {
         let mut pending_and_arrivals = if let Some(attr) = attribution {
             // Drain any previously committed arrivals before reserving capacity
             // and committing the next mutation so arrival ordering stays intact.
-            self.flush_pending_arrivals(&mut state)?;
+            self.flush_pending_arrivals(&mut state)
+                .map_err(|_| BackendError::Unavailable)?;
             if state.pending_arrivals.len() >= MAX_PENDING_ARRIVALS {
                 return Err(BackendError::Full);
             }
@@ -1121,7 +1123,7 @@ mod tests {
         let attr = ArrivalAttribution {
             operation: op.clone(),
             txn: tatarus_core::Txn::from_random([0x42; 16]),
-            request_digest: tatarus_crypto::sha256(b"annotate-body"),
+            request_digest: context.0.request_digest,
             audience: tatarus_core::ResourceUri::parse("https://records.internal/mcp").unwrap(),
             gateway: tatarus_core::SpiffeId::parse("spiffe://dev.example/ns/gw/sa/envoy").unwrap(),
             gateway_pod: None,

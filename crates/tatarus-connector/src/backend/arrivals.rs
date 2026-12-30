@@ -178,7 +178,7 @@ fn open_nofollow_read(path: &Path, owner: u32, max_bytes: u64) -> io::Result<Opt
     }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc_o_nofollow())
+        .custom_flags(libc_o_nofollow() | libc_o_nonblock())
         .open(path)?;
     let opened = file.metadata()?;
     if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
@@ -191,9 +191,7 @@ fn open_nofollow_read(path: &Path, owner: u32, max_bytes: u64) -> io::Result<Opt
     Ok(Some((file, opened.len())))
 }
 
-// `O_NOFOLLOW` on Linux x86_64/aarch64; avoiding an extra libc dep in connector.
-// Verified against POSIX/Linux asm-generic/fcntl.h via rustix-free constant
-// matching target_arch.
+// `O_NOFOLLOW` and `O_NONBLOCK` on Linux x86_64/x86/aarch64 without adding a libc dep.
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
 const fn libc_o_nofollow() -> i32 {
     0o400_000
@@ -204,13 +202,19 @@ const fn libc_o_nofollow() -> i32 {
     0o100_000
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+))]
+const fn libc_o_nonblock() -> i32 {
+    0o4_000
+}
+
 #[cfg(not(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
 )))]
-const fn libc_o_nofollow() -> i32 {
-    compile_error!("unsupported target for O_NOFOLLOW constant");
-}
+compile_error!("O_NOFOLLOW and O_NONBLOCK constants must be explicitly verified for this target");
 
 fn parse_and_verify_stream(file: File, max_bytes: u64) -> io::Result<(Vec<ChainedArrival>, u64)> {
     let mut reader = BufReader::new(file);
@@ -219,9 +223,7 @@ fn parse_and_verify_stream(file: File, max_bytes: u64) -> io::Result<(Vec<Chaine
     let mut expected_prev = Sha256Digest::from_bytes([0u8; 32]);
     let mut total_bytes: u64 = 0;
     let mut line_buf = Vec::new();
-    let max_line_read = u64::try_from(MAX_LINE_BYTES)
-        .unwrap_or(u64::MAX)
-        .saturating_add(2);
+    let max_line_read = u64::try_from(MAX_LINE_BYTES.saturating_add(2)).unwrap_or(u64::MAX);
 
     loop {
         line_buf.clear();
@@ -242,7 +244,9 @@ fn parse_and_verify_stream(file: File, max_bytes: u64) -> io::Result<(Vec<Chaine
             return Err(io::Error::other("invalid arrival log line length"));
         }
         let Some(raw) = line_buf.strip_suffix(b"\n") else {
-            return Err(io::Error::other("truncated final line in arrival log"));
+            return Err(io::Error::other(
+                "truncated or oversized line in arrival log",
+            ));
         };
         if raw.is_empty() || raw.len() > MAX_LINE_BYTES {
             return Err(io::Error::other("invalid arrival log line length"));
