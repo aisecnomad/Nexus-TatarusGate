@@ -22,6 +22,20 @@ tatarusgate.io/replica: {{ .ordinal | quote }}
 {{- if and .Values.testEnvironmentDelegationCheck (ne .Values.evaluationAdapters true) }}{{ fail "testEnvironmentDelegationCheck requires an isolated evaluation deployment" }}{{ end -}}
 {{- if and .Values.revocationDrillTiming (ne .Values.evaluationAdapters true) }}{{ fail "revocationDrillTiming requires evaluationAdapters=true for an isolated exercise" }}{{ end -}}
 {{- if and (ne .Values.securityAdaptersConfig "") (not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]*$" .Values.securityAdaptersConfig)) }}{{ fail "securityAdaptersConfig must be a non-hidden regular file name without path separators" }}{{ end -}}
+{{- $securityPeers := .Values.securityPeers | default dict -}}
+{{- $opaPeer := $securityPeers.opa | default dict -}}
+{{- $ledgerPeer := $securityPeers.receiptLedger | default dict -}}
+{{- if ne .Values.securityAdaptersConfig "" -}}
+{{- range $name, $peer := dict "opa" $opaPeer "receiptLedger" $ledgerPeer -}}
+{{- $image := $peer.image | default "" -}}
+{{- if or (not (regexMatch "^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$" $image)) (hasSuffix (repeat 64 "0") $image) }}{{ fail (printf "securityPeers.%s.image must be a non-zero repository@sha256 digest" $name) }}{{ end -}}
+{{- if or (empty $peer.command) (empty $peer.readinessCommand) }}{{ fail (printf "securityPeers.%s requires command and readinessCommand" $name) }}{{ end -}}
+{{- if or (not (hasPrefix "/" (first $peer.command))) (not (hasPrefix "/" (first $peer.readinessCommand))) }}{{ fail (printf "securityPeers.%s commands must name absolute executables" $name) }}{{ end -}}
+{{- end -}}
+{{- if or (empty $opaPeer.configMap) (empty $ledgerPeer.configMap) (empty $ledgerPeer.keySecret) (empty $ledgerPeer.stateClaim) (empty $ledgerPeer.witnessClaim) }}{{ fail "securityPeers requires OPA and ledger ConfigMaps, a ledger key Secret, and distinct state and witness PVCs" }}{{ end -}}
+{{- else -}}
+{{- if or (not (empty $opaPeer.image)) (not (empty $ledgerPeer.image)) (not (empty $opaPeer.configMap)) (not (empty $ledgerPeer.configMap)) (not (empty $ledgerPeer.keySecret)) (not (empty $ledgerPeer.stateClaim)) (not (empty $ledgerPeer.witnessClaim)) }}{{ fail "securityPeers are only used with securityAdaptersConfig" }}{{ end -}}
+{{- end -}}
 {{- $processor := get .Values.identitySecrets "processor" | default (printf "%s-processor-identity" .Release.Name) -}}
 {{- $gateway := get .Values.identitySecrets "gateway" | default (printf "%s-gateway-identity" .Release.Name) -}}
 {{- $clientSecret := .Values.envoyClientSecret | default (printf "%s-envoy-client-identity" .Release.Name) -}}
@@ -46,6 +60,14 @@ install uses an explicit claim. A prior install's PVC can outlive the release. *
 {{- $owner := get $claimOwners . -}}
 {{- if and $owner (ne $owner $suffix) }}{{ fail (printf "existingClaims.%s cannot adopt PVC %s generated for %s" $suffix . $owner) }}{{ end -}}
 {{- $allClaims = append $allClaims . -}}
+{{- end -}}
+{{- end -}}
+{{- if ne .Values.securityAdaptersConfig "" -}}
+{{- $allConfigMaps = concat $allConfigMaps (list $opaPeer.configMap $ledgerPeer.configMap) -}}
+{{- $allSecrets = append $allSecrets $ledgerPeer.keySecret -}}
+{{- range $field, $claim := dict "stateClaim" $ledgerPeer.stateClaim "witnessClaim" $ledgerPeer.witnessClaim -}}
+{{- if hasKey $claimOwners $claim }}{{ fail (printf "securityPeers.receiptLedger.%s cannot adopt a StatefulSet PVC" $field) }}{{ end -}}
+{{- $allClaims = append $allClaims $claim -}}
 {{- end -}}
 {{- end -}}
 {{- if ne (len (uniq $allSecrets)) (len $allSecrets) }}{{ fail "set distinct Secrets across all roles, backend credential, and token key store" }}{{ end -}}

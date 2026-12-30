@@ -42,6 +42,8 @@ RENEWED = frozenset({
     "tokend.approvalDesk.codeMasterSecret",
     "approvalVerifier.identitySecret", "approvalVerifier.originSecret",
     "reconciler.identitySecret", "reconciler.configMap", "reconciler.checkpointKeySecret",
+    "securityPeers.opa.configMap", "securityPeers.receiptLedger.configMap",
+    "securityPeers.receiptLedger.keySecret",
 })
 RENEWED_PATHS = frozenset(tuple(key.split(".")) for key in RENEWED)
 RENEWED_PREFIXES = frozenset(path[:i] for path in RENEWED_PATHS for i in range(1, len(path)))

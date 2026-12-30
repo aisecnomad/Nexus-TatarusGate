@@ -6,6 +6,15 @@ receiver. It can be the ledger itself or a local relay that waits for the
 ledger's durable acknowledgement. The repository includes the client and a
 protocol test peer. The test peer cannot store or verify a ledger.
 
+The [Helm chart](../../deploy/helm/tatarusgate/README.md#local-opa-and-receipt-ledger-peers)
+can mount an operator-supplied receiver in the processor Pod. For that chart,
+use `/run/tatarus-ledger/ledger/receiver.sock` and UID `10019` in the adapter
+configuration. Its separate state and witness PVC mounts are placement only:
+the receiver must verify enrolled stream keys and signed roots, hold its
+checkpoint signing key under separate custody, and compare each restart
+against a monotonic head retained outside both PVC rollback domains. The
+repository does not supply that receiver or evidence of its durability.
+
 ## Provision the receiver
 
 1. Enrol the processor's Ed25519 audit key and bind its SPIFFE ID and pod UID

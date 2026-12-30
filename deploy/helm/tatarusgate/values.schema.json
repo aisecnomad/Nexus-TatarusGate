@@ -108,6 +108,36 @@
     "processorWalPkcs11Config": {"type": "string", "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$"},
     "securityAdaptersConfig": {"type": "string", "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]*$"},
     "evaluationAdapters": {"type": "boolean"},
+    "securityPeers": {
+      "type": "object", "additionalProperties": false, "required": ["opa", "receiptLedger"],
+      "properties": {
+        "opa": {
+          "type": "object", "additionalProperties": false,
+          "required": ["image", "configMap", "command", "args", "readinessCommand"],
+          "properties": {
+            "image": {"type": "string", "pattern": "^$|^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$"},
+            "configMap": {"$ref": "#/definitions/name"},
+            "command": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "args": {"type": "array", "items": {"type": "string"}},
+            "readinessCommand": {"type": "array", "items": {"type": "string", "minLength": 1}}
+          }
+        },
+        "receiptLedger": {
+          "type": "object", "additionalProperties": false,
+          "required": ["image", "configMap", "keySecret", "stateClaim", "witnessClaim", "command", "args", "readinessCommand"],
+          "properties": {
+            "image": {"type": "string", "pattern": "^$|^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$"},
+            "configMap": {"$ref": "#/definitions/name"},
+            "keySecret": {"$ref": "#/definitions/name"},
+            "stateClaim": {"$ref": "#/definitions/name"},
+            "witnessClaim": {"$ref": "#/definitions/name"},
+            "command": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "args": {"type": "array", "items": {"type": "string"}},
+            "readinessCommand": {"type": "array", "items": {"type": "string", "minLength": 1}}
+          }
+        }
+      }
+    },
     "resources": {
       "type": "object",
       "additionalProperties": false,

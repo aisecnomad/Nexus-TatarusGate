@@ -1,7 +1,33 @@
 //! Check initial staging and replacement with a bare relative destination.
 
 use std::fs;
+use std::os::unix::net::UnixListener;
 use std::process::Command;
+
+#[test]
+fn check_socket_requires_every_peer_socket() {
+    let work = tempfile::tempdir().unwrap();
+    let opa = work.path().join("opa.sock");
+    let ledger = work.path().join("ledger.sock");
+    let _opa_listener = UnixListener::bind(&opa).unwrap();
+    let _ledger_listener = UnixListener::bind(&ledger).unwrap();
+
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_tatarusctl"))
+            .args(["check-socket", "--path"])
+            .arg(&opa)
+            .arg("--path")
+            .arg(&ledger)
+            .output()
+            .unwrap()
+    };
+    assert!(run().status.success());
+
+    fs::remove_file(&ledger).unwrap();
+    let result = run();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("ledger.sock"));
+}
 
 #[test]
 fn copy_dir_accepts_a_bare_relative_destination() {

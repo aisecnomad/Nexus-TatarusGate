@@ -49,10 +49,10 @@ enum Command {
     ExportWal(export::Args),
     /// Stage read-only runtime files and optional time-bounded first-start journal bootstrap.
     StageRuntime(stage::StageArgs),
-    /// Verify that a path is a Unix domain socket (used by distroless readiness probes).
+    /// Verify that every path is a Unix domain socket (used by distroless readiness probes).
     CheckSocket {
-        #[arg(long)]
-        path: PathBuf,
+        #[arg(long = "path", required = true)]
+        paths: Vec<PathBuf>,
     },
     /// Print the verified AWS-LC module version and startup self-test status.
     #[cfg(feature = "fips")]
@@ -499,7 +499,40 @@ async fn main() -> Result<()> {
         Command::ReconcileWal(args) => reconcile::run(args).await?,
         Command::ExportWal(args) => export::run(args).await?,
         Command::StageRuntime(args) => stage::run_stage(args)?,
-        Command::CheckSocket { path } => stage::check_socket(&path)?,
+        Command::CheckSocket { paths } => {
+            for path in paths {
+                stage::check_socket(&path)?;
+            }
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn check_socket_requires_paths_and_keeps_each_one() {
+        let args = Args::try_parse_from([
+            "tatarusctl",
+            "check-socket",
+            "--path",
+            "/run/opa.sock",
+            "--path",
+            "/run/ledger.sock",
+        ])
+        .unwrap();
+        match args.command {
+            Command::CheckSocket { paths } => assert_eq!(
+                paths,
+                [
+                    PathBuf::from("/run/opa.sock"),
+                    PathBuf::from("/run/ledger.sock")
+                ]
+            ),
+            _ => panic!("expected check-socket"),
+        }
+        assert!(Args::try_parse_from(["tatarusctl", "check-socket"]).is_err());
+    }
 }

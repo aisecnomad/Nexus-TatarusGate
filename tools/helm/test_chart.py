@@ -40,6 +40,30 @@ WAL_READER = {
     "namespaceLabels": {"kubernetes.io/metadata.name": "receipt-audit"},
     "podLabels": {"app.kubernetes.io/name": "receipt-reader"},
 }
+ARMED_PEERS = {
+    "opa": {
+        "image": "registry.invalid/test/opa@sha256:" + "4" * 64,
+        "configMap": "r1a-opa-config",
+        "command": ["/usr/local/bin/opa"],
+        "args": ["run", "--server", "/etc/tatarus/opa/policy.rego"],
+        "readinessCommand": ["/usr/local/bin/opa-health"],
+    },
+    "receiptLedger": {
+        "image": "registry.invalid/test/receipt-ledger@sha256:" + "5" * 64,
+        "configMap": "r1a-ledger-config",
+        "keySecret": "r1a-ledger-key",
+        "stateClaim": "r1a-ledger-state",
+        "witnessClaim": "r1a-ledger-witness",
+        "command": ["/usr/local/bin/receipt-ledger"],
+        "args": ["serve", "--config", "/etc/tatarus/ledger/config.json"],
+        "readinessCommand": ["/usr/local/bin/ledger-health"],
+    },
+}
+ARMED = {
+    "evaluationAdapters": False,
+    "securityAdaptersConfig": "security-adapters.json",
+    "securityPeers": ARMED_PEERS,
+}
 
 
 def deep_merge(base: dict, patch: dict) -> dict:
@@ -360,6 +384,68 @@ class CompositeChartTests(unittest.TestCase):
         self.assertEqual(enabled(render(flag)), ["processor"])
         self.assertIn("requires an isolated evaluation deployment",
                       refusal({**flag, "evaluationAdapters": False, "securityAdaptersConfig": "security.json"}))
+
+    def test_armed_security_peers_are_pinned_isolated_and_required(self) -> None:
+        docs = render(ARMED)
+        processor = next(d for d in by_kind(docs, "StatefulSet")
+                         if d["metadata"]["name"] == "r1a-processor")
+        pod = processor["spec"]["template"]["spec"]
+        containers = {c["name"]: c for c in pod["containers"]}
+        init = {c["name"]: c for c in pod["initContainers"]}
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertEqual(set(containers), {"processor", "opa", "receipt-ledger"})
+        self.assertEqual(containers["opa"]["image"], ARMED_PEERS["opa"]["image"])
+        self.assertEqual(containers["receipt-ledger"]["image"], ARMED_PEERS["receiptLedger"]["image"])
+        for name, uid, socket_volume in (("opa", 10018, "opa-socket"),
+                                         ("receipt-ledger", 10019, "ledger-socket")):
+            with self.subTest(name=name):
+                self.assertEqual(containers[name]["securityContext"]["runAsUser"], uid)
+                self.assertEqual(containers[name]["securityContext"]["runAsGroup"], 10011)
+                self.assertTrue(containers[name]["securityContext"]["readOnlyRootFilesystem"])
+                self.assertEqual(init["stage-" + ("ledger" if name == "receipt-ledger" else "opa")
+                                      + "-socket"]["securityContext"]["runAsUser"], uid)
+                self.assertIn("0710:/socket/" + ("ledger" if name == "receipt-ledger" else "opa"),
+                              init["stage-" + ("ledger" if name == "receipt-ledger" else "opa")
+                                   + "-socket"]["args"])
+                self.assertIn(socket_volume, {m["name"] for m in containers[name]["volumeMounts"]})
+        processor_mounts = {m["name"]: m for m in containers["processor"]["volumeMounts"]}
+        self.assertTrue(processor_mounts["opa-socket"]["readOnly"])
+        self.assertTrue(processor_mounts["ledger-socket"]["readOnly"])
+        self.assertNotIn("ledger-key", processor_mounts)
+        self.assertNotIn("ledger-key", {m["name"] for m in containers["opa"]["volumeMounts"]})
+        self.assertEqual(volumes["ledger-key"]["secret"]["secretName"], "r1a-ledger-key")
+        self.assertEqual(volumes["ledger-state"]["persistentVolumeClaim"]["claimName"],
+                         "r1a-ledger-state")
+        self.assertEqual(volumes["ledger-witness"]["persistentVolumeClaim"]["claimName"],
+                         "r1a-ledger-witness")
+        self.assertEqual(containers["processor"]["startupProbe"]["tcpSocket"]["port"], "tls")
+        probe = containers["processor"]["readinessProbe"]["exec"]["command"]
+        self.assertEqual(probe, ["/usr/local/bin/tatarusctl", "check-socket", "--path",
+                                 "/run/tatarus-opa/opa/opa.sock", "--path",
+                                 "/run/tatarus-ledger/ledger/receiver.sock"])
+        for name in ("opa", "receipt-ledger"):
+            self.assertEqual(containers[name]["readinessProbe"]["exec"]["command"],
+                             ARMED_PEERS["opa" if name == "opa" else "receiptLedger"]["readinessCommand"])
+
+        invalid = [
+            ({"securityPeers": {"opa": {"image": ""}}}, "securityPeers.opa.image"),
+            ({"securityPeers": {"receiptLedger": {"image": "registry.invalid/ledger:latest"}}},
+             "/securityPeers/receiptLedger/image"),
+            ({"securityPeers": {"opa": {"readinessCommand": []}}}, "requires command and readinessCommand"),
+            ({"securityPeers": {"receiptLedger": {"stateClaim": "state-r1a-processor-0"}}},
+             "cannot adopt a StatefulSet PVC"),
+            ({"securityPeers": {"receiptLedger": {"witnessClaim": "r1a-ledger-state"}}},
+             "set distinct existingClaims PVCs"),
+            ({"securityPeers": {"receiptLedger": {"keySecret": "r1a-processor-identity"}}},
+             "set distinct Secrets"),
+            ({"securityPeers": {"receiptLedger": {"configMap": "r1a-opa-config"}}},
+             "set distinct ConfigMaps"),
+        ]
+        for patch, reason in invalid:
+            with self.subTest(patch=patch):
+                self.assertIn(reason, refusal(deep_merge(ARMED, patch)))
+        self.assertIn("securityPeers are only used with securityAdaptersConfig",
+                      refusal({"securityPeers": ARMED_PEERS}))
 
     def test_single_chart_isolated_envoy_deployment_and_distroless_workloads(self) -> None:
         self.assertFalse((ROOT / "charts" / "tatarusgate").exists())
@@ -2158,7 +2244,7 @@ class CompositeChartTests(unittest.TestCase):
                 )
 
     def test_wal_reader_namespace_follows_the_rules_for_client_and_token_entry(self) -> None:
-        armed = {"evaluationAdapters": False, "securityAdaptersConfig": "security-adapters.json"}
+        armed = ARMED
         name = "kubernetes.io/metadata.name"
 
         def selectors(namespace_labels: dict) -> dict:
@@ -2326,13 +2412,16 @@ class CompositeChartTests(unittest.TestCase):
 
     def test_the_build_record_lists_every_container_of_the_chart(self) -> None:
         manifests = set()
-        for overrides in ({}, {"securityAdaptersConfig": "security-adapters.json", "evaluationAdapters": False},
-                          {"refreshWorkingCertificates": True}, {"revocationDrillTiming": True}):
+        for overrides in ({}, {"refreshWorkingCertificates": True}, {"revocationDrillTiming": True}):
             with self.subTest(overrides=overrides):
                 written, refusals, _ = self.deployed(overrides)
                 self.assertEqual(refusals, [])
                 manifests.add(written)
-        self.assertEqual(len(manifests), 4)
+        self.assertEqual(len(manifests), 3)
+        # The external peer images are not present in the repository's build record.
+        # Qualification stays closed until a candidate pins and attests them.
+        _, refusals, _ = self.deployed(ARMED)
+        self.assertTrue(refusals)
 
     def test_a_renewal_keeps_the_deployment_manifest(self) -> None:
         roles = build_record.containers("", "").keys()
@@ -2345,18 +2434,28 @@ class CompositeChartTests(unittest.TestCase):
             "approvalVerifier.identitySecret": "verifier-identity-v2", "approvalVerifier.originSecret": "origin-v2",
             "reconciler.identitySecret": "reconciler-identity-v2", "reconciler.configMap": "reconciler-config-v2",
             "reconciler.checkpointKeySecret": "checkpoint-key-v2",
+            "securityPeers.opa.configMap": "opa-config-v2",
+            "securityPeers.receiptLedger.configMap": "ledger-config-v2",
+            "securityPeers.receiptLedger.keySecret": "ledger-key-v2",
         }
         before, _, documents = self.deployed({})
+        armed_before, armed_refusals, armed_documents = self.deployed(ARMED)
         for path, value in renewal.items():
             with self.subTest(path):
                 overrides = value
                 for name in reversed(path.split(".")):
                     overrides = {name: overrides}
-                after, refusals, renewed = self.deployed(overrides)
-                self.assertEqual((after, refusals), (before, []))
+                armed_peer = path.startswith("securityPeers.")
+                after, refusals, renewed = self.deployed(
+                    deep_merge(ARMED, overrides) if armed_peer else overrides
+                )
+                self.assertEqual(
+                    (after, refusals),
+                    (armed_before, armed_refusals) if armed_peer else (before, []),
+                )
                 # Mounted only while the backend is bootstrapped, or in a workload that is off here.
-                if path != "backendSeedConfigMap" and "." not in path:
-                    self.assertNotEqual(renewed, documents)
+                if path != "backendSeedConfigMap" and ("." not in path or armed_peer):
+                    self.assertNotEqual(renewed, armed_documents if armed_peer else documents)
 
         # A new chart value that names a Secret or a ConfigMap has to be left out as well.
         schema = json.loads((CHART / "values.schema.json").read_text(encoding="utf-8"))
@@ -2445,7 +2544,7 @@ class CompositeChartTests(unittest.TestCase):
         self.assertEqual(render({"revocationDrillTiming": True}), expected)
 
     def test_timing_requires_explicit_evaluation_and_cannot_enable_writes(self) -> None:
-        armed = {"evaluationAdapters": False, "securityAdaptersConfig": "security-adapters.json"}
+        armed = ARMED
         render(armed)
         render({**armed, "revocationDrillTiming": True}, success=False)
         render({"revocationDrillTiming": "false"}, success=False)
@@ -2468,8 +2567,7 @@ class CompositeChartTests(unittest.TestCase):
     def test_opt_in_write_path_reconciler_and_external_dependencies_preserve_lockdown(self) -> None:
         digest = "ghcr.io/aisecnomad/tatarus-approval-verifier@sha256:" + "a" * 64
         overrides = {
-            "evaluationAdapters": False,
-            "securityAdaptersConfig": "security-adapters.json",
+            **ARMED,
             "grantCounter": {"mode": "postgres", "postgresConfig": "grant-counter-pg.json"},
             "approvalVerifier": {
                 "enabled": True,
@@ -2530,6 +2628,8 @@ class CompositeChartTests(unittest.TestCase):
                              for group in ("initContainers", "containers")
                              for container in spec["template"]["spec"].get(group, [])}
         self.assertEqual(rendered - listed, {
+            ("processor", "stage-opa-socket"), ("processor", "stage-ledger-socket"),
+            ("processor", "opa"), ("processor", "receipt-ledger"),
             ("approval-verifier", "stage-approval-verifier"), ("approval-verifier", "approval-verifier"),
             ("reconciler", "stage-reconciler"), ("reconciler", "reconciler"),
         })
@@ -2693,8 +2793,7 @@ class CompositeChartTests(unittest.TestCase):
     def test_tokend_hosted_approval_desk_and_verifier_opt_in_boundaries(self) -> None:
         digest = "ghcr.io/aisecnomad/tatarus-approval-verifier@sha256:" + "b" * 64
         base = {
-            "evaluationAdapters": False,
-            "securityAdaptersConfig": "security-adapters.json",
+            **ARMED,
             "tokend": {
                 "approvalDesk": {
                     "enabled": True,
@@ -2815,8 +2914,7 @@ class CompositeChartTests(unittest.TestCase):
         # Explicit allowProcessorIntake=false blocks processor egress/ingress on the desk port,
         # while supporting external ceremonyCallers on a custom port and custom Secret name.
         ext_ceremony_cfg = {
-            "evaluationAdapters": False,
-            "securityAdaptersConfig": "security-adapters.json",
+            **ARMED,
             "tokend": {
                 "approvalDesk": {
                     "enabled": True,
@@ -2948,8 +3046,7 @@ class CompositeChartTests(unittest.TestCase):
     def test_processor_write_authority_opt_in_boundaries(self) -> None:
         digest = "ghcr.io/aisecnomad/tatarus-approval-verifier@sha256:" + "c" * 64
         base = {
-            "evaluationAdapters": False,
-            "securityAdaptersConfig": "security-adapters.json",
+            **ARMED,
             "processor": {
                 "writeAuthority": {
                     "enabled": True,

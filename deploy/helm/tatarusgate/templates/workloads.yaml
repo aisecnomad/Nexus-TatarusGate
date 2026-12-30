@@ -122,6 +122,10 @@ spec:
 {{- $procWriteCfg := ($root.Values.processor | default dict).writeAuthority | default dict }}
 {{- $procWrite := and $processor ($procWriteCfg.enabled | default false) }}
 {{- $procWritePort := int ($procWriteCfg.port | default 9444) }}
+{{- $armedPeers := and $processor (ne $root.Values.securityAdaptersConfig "") }}
+{{- $securityPeers := $root.Values.securityPeers | default dict }}
+{{- $opaPeer := $securityPeers.opa | default dict }}
+{{- $ledgerPeer := $securityPeers.receiptLedger | default dict }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -264,6 +268,32 @@ spec:
             - {name: approval-code-master-source, mountPath: /source/approval-code-master, readOnly: true}
             {{- end }}
             {{- end }}
+        {{- if $armedPeers }}
+        - name: stage-opa-socket
+          image: {{ $root.Values.images.services | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          securityContext:
+            runAsUser: 10018
+            runAsGroup: 10011
+            {{- include "tg.lockdown" $ctx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
+          command: ["/usr/local/bin/tatarusctl"]
+          args: ["stage-runtime", "--mkdir", "0710:/socket/opa"]
+          volumeMounts:
+            - {name: opa-socket, mountPath: /socket}
+        - name: stage-ledger-socket
+          image: {{ $root.Values.images.services | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          securityContext:
+            runAsUser: 10019
+            runAsGroup: 10011
+            {{- include "tg.lockdown" $ctx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
+          command: ["/usr/local/bin/tatarusctl"]
+          args: ["stage-runtime", "--mkdir", "0710:/socket/ledger"]
+          volumeMounts:
+            - {name: ledger-socket, mountPath: /socket}
+        {{- end }}
         {{- if $connector }}
         - name: stage-backend
           image: {{ $root.Values.images.services | quote }}
@@ -301,16 +331,71 @@ spec:
           {{- if $tokendDesk }}
           startupProbe: {tcpSocket: {port: desk}, periodSeconds: 5, failureThreshold: 36}
           {{- end }}
+          {{- if $armedPeers }}
+          startupProbe: {tcpSocket: {port: tls}, periodSeconds: 5, failureThreshold: 36}
+          readinessProbe:
+            exec:
+              command:
+                - /usr/local/bin/tatarusctl
+                - check-socket
+                - --path
+                - /run/tatarus-opa/opa/opa.sock
+                - --path
+                - /run/tatarus-ledger/ledger/receiver.sock
+            periodSeconds: 5
+          {{- else }}
           readinessProbe: {tcpSocket: {port: tls}, periodSeconds: 5}
+          {{- end }}
           securityContext: {{ include "tg.lockdown" $ctx | nindent 12 }}
           resources: {{ $root.Values.resources | toJson }}
           volumeMounts:
             - {name: inputs, mountPath: /run/tatarus, readOnly: true}
+            {{- if $armedPeers }}
+            - {name: opa-socket, mountPath: /run/tatarus-opa, readOnly: true}
+            - {name: ledger-socket, mountPath: /run/tatarus-ledger, readOnly: true}
+            {{- end }}
             {{- if $connector }}
             - {name: socket, mountPath: /run/backend, readOnly: true}
             {{- else }}
             - {name: state, mountPath: /var/lib/tatarus}
             {{- end }}
+        {{- if $armedPeers }}
+        - name: opa
+          image: {{ $opaPeer.image | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          command: {{ $opaPeer.command | toJson }}
+          args: {{ $opaPeer.args | toJson }}
+          readinessProbe:
+            exec: {command: {{ $opaPeer.readinessCommand | toJson }}}
+            periodSeconds: 5
+          securityContext:
+            runAsUser: 10018
+            runAsGroup: 10011
+            {{- include "tg.lockdown" $ctx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
+          volumeMounts:
+            - {name: opa-socket, mountPath: /run/tatarus-opa}
+            - {name: opa-config, mountPath: /etc/tatarus/opa, readOnly: true}
+        - name: receipt-ledger
+          image: {{ $ledgerPeer.image | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          command: {{ $ledgerPeer.command | toJson }}
+          args: {{ $ledgerPeer.args | toJson }}
+          readinessProbe:
+            exec: {command: {{ $ledgerPeer.readinessCommand | toJson }}}
+            periodSeconds: 5
+          securityContext:
+            runAsUser: 10019
+            runAsGroup: 10011
+            {{- include "tg.lockdown" $ctx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
+          volumeMounts:
+            - {name: ledger-socket, mountPath: /run/tatarus-ledger}
+            - {name: ledger-config, mountPath: /etc/tatarus/ledger, readOnly: true}
+            - {name: ledger-key, mountPath: /run/tatarus/private, readOnly: true}
+            - {name: ledger-state, mountPath: /var/lib/tatarus/ledger}
+            - {name: ledger-witness, mountPath: /var/lib/tatarus/witness}
+        {{- end }}
         {{- if $connector }}
         - name: backend
           image: {{ $root.Values.images.services | quote }}
@@ -362,6 +447,22 @@ spec:
             secretName: {{ $root.Values.envoyClientSecret | default (printf "%s-envoy-client-identity" $root.Release.Name) | quote }}
             items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
             defaultMode: 0400
+        {{- if $armedPeers }}
+        - name: opa-socket
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: ledger-socket
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: opa-config
+          configMap: {name: {{ $opaPeer.configMap | quote }}, defaultMode: 0440}
+        - name: ledger-config
+          configMap: {name: {{ $ledgerPeer.configMap | quote }}, defaultMode: 0440}
+        - name: ledger-key
+          secret: {secretName: {{ $ledgerPeer.keySecret | quote }}, defaultMode: 0440}
+        - name: ledger-state
+          persistentVolumeClaim: {claimName: {{ $ledgerPeer.stateClaim | quote }}}
+        - name: ledger-witness
+          persistentVolumeClaim: {claimName: {{ $ledgerPeer.witnessClaim | quote }}}
+        {{- end }}
         {{- end }}
         - name: config-source
           configMap:
