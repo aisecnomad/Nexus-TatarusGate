@@ -188,8 +188,9 @@ struct ServeArgs {
     /// `--engineering-approval-pilot`.
     #[arg(
         long,
-        conflicts_with = "engineering_approval_pilot",
+        conflicts_with_all = ["engineering_approval_pilot", "evaluation_adapters"],
         requires_all = [
+            "security_adapters",
             "approval_desk_address",
             "approval_origin",
             "approval_rp_id",

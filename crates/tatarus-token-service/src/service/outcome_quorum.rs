@@ -7,14 +7,17 @@ use tatarus_core::{Outcome, Sha256Digest, SpiffeId};
 use tatarus_token::TotalKey;
 use tatarus_wal::client::MAX_REPLICAS;
 use tatarus_wal::reconcile::Attested;
+use tatarus_wal::record::Writer;
 use tatarus_wal::statement::{DispatchOutcome, Resolution};
 
 use super::{OutcomeRegistration, TokenService, TransactionalStore};
 
-/// Pin the read mode of the intent at mint time. An outcome can arrive well
-/// after the service has forgotten the original intent.
+/// Pin the read mode and certified dispatching writer of the intent at mint
+/// time. An outcome can arrive well after the service has forgotten the
+/// original intent.
 pub(super) struct ReservedOperation {
     pub(super) keys: Vec<TotalKey>,
+    intent_writer: Option<Writer>,
     votes: Votes,
 }
 
@@ -27,9 +30,14 @@ enum Votes {
 }
 
 impl ReservedOperation {
-    pub(super) fn new(keys: Vec<TotalKey>, quorum: Option<usize>) -> Self {
+    pub(super) fn new(
+        keys: Vec<TotalKey>,
+        intent_writer: Option<Writer>,
+        quorum: Option<usize>,
+    ) -> Self {
         Self {
             keys,
+            intent_writer,
             votes: quorum.map_or(Votes::Direct, Votes::Waiting),
         }
     }
@@ -155,6 +163,7 @@ impl TokenService {
     ) -> Option<OutcomeRegistration> {
         self.store.observe_outcome(
             outcome.statement(),
+            Some(outcome.writer()),
             Some((outcome.digest(), replica, quorum)),
         )
     }
@@ -164,11 +173,28 @@ impl TransactionalStore {
     pub(super) fn observe_outcome(
         &mut self,
         statement: &DispatchOutcome,
+        outcome_writer: Option<&Writer>,
         witness: Option<(Sha256Digest, &SpiffeId, usize)>,
     ) -> Option<OutcomeRegistration> {
         let Some(reserved) = self.reserved_ops.get_mut(&statement.operation_id) else {
             return Some(OutcomeRegistration::NoReservation);
         };
+        // Match WAL reconciliation (`tatarus-wal/src/reconcile.rs`): only the
+        // enforcement-point instance that signed the DispatchIntent (or an
+        // authorised resolver writing a person's decision) can settle the
+        // operation's reservation. Ignore foreign-writer records on quorum
+        // feeds without setting `Votes::Contradicted` so a peer pod cannot DoS
+        // or forge an outcome quorum for another pod's in-flight call.
+        if !statement.is_persons_decision()
+            && let Some(expected_writer) = &reserved.intent_writer
+            && outcome_writer != Some(expected_writer)
+        {
+            return if witness.is_some() {
+                None
+            } else {
+                Some(OutcomeRegistration::Contradicted)
+            };
+        }
         let Some((digest, replica, quorum)) = witness else {
             return Some(if matches!(reserved.votes, Votes::Direct) {
                 self.apply_outcome(&statement.operation_id, statement.outcome)
@@ -256,7 +282,7 @@ mod tests {
         }
         store.reserved_ops.insert(
             call.operation_id,
-            ReservedOperation::new(keys.into(), quorum),
+            ReservedOperation::new(keys.into(), None, quorum),
         );
         store
     }
@@ -269,7 +295,7 @@ mod tests {
         quorum: usize,
     ) -> Option<OutcomeRegistration> {
         let digest = Sha256Digest::from_bytes([digest; 32]);
-        store.observe_outcome(statement, Some((digest, &peer(replica), quorum)))
+        store.observe_outcome(statement, None, Some((digest, &peer(replica), quorum)))
     }
 
     fn assert_totals(store: &TransactionalStore, expected: Standing) {
@@ -314,15 +340,15 @@ mod tests {
         for quorum in [0, 1, 2, 4, usize::MAX] {
             assert_eq!(observe(&mut store, &call, 1, 2, quorum), CONFLICT);
         }
-        assert_eq!(store.observe_outcome(&call, None), CONFLICT);
+        assert_eq!(store.observe_outcome(&call, None, None), CONFLICT);
         assert_eq!(observe(&mut store, &call, 1, 3, 3), None);
         assert_totals(&store, Standing::Reserved);
         assert_eq!(observe(&mut store, &call, 1, 2, 3), RELEASED);
 
         let mut direct = reserve(None);
         assert_eq!(observe(&mut direct, &call, 1, 1, 2), CONFLICT);
-        assert_eq!(direct.observe_outcome(&call, None), RELEASED);
-        assert_eq!(direct.observe_outcome(&call, None), RELEASED);
+        assert_eq!(direct.observe_outcome(&call, None, None), RELEASED);
+        assert_eq!(direct.observe_outcome(&call, None, None), RELEASED);
     }
 
     #[test]
@@ -442,5 +468,172 @@ mod tests {
             ));
             assert_totals(&store, Standing::Reserved);
         }
+    }
+
+    fn certified_writer(name: &str) -> Writer {
+        use tatarus_core::{KeyCustody, TrustDomain};
+        use tatarus_crypto::{
+            AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey,
+            SoftwareKeyStore, sha256,
+        };
+        use tatarus_trust::{
+            CertificateRequest, TrustRoot, TrustRoots, TrustRootsDocument, WorkingKeyClass,
+            issue_key_certificate, verify_key_certificate,
+        };
+
+        let subject =
+            SpiffeId::parse(&format!("spiffe://dev.example/ns/gateway/sa/{name}")).unwrap();
+        let policy = AccessPolicy {
+            issuer: subject.clone(),
+            revocation: subject.clone(),
+            freshness: subject.clone(),
+            enrolment: subject.clone(),
+            ledger_checkpoint: subject.clone(),
+            agent_card: subject.clone(),
+            argument_hash: subject.clone(),
+            session_seal: subject.clone(),
+            approval_code: subject.clone(),
+            subject_map: subject.clone(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let km = SoftwareKeyStore::create(&dir.path().join("ks"), policy).unwrap();
+        let now = UnixMillis(1_800_000_000_000);
+        let not_after = UnixMillis(1_800_003_600_000);
+        let roots_doc = TrustRootsDocument::new(
+            TrustDomain::parse("dev.example").unwrap(),
+            1,
+            KeyCustody::Evaluation,
+            vec![TrustRoot {
+                class: RootKeyClass::Issuer,
+                key: km.root_public_key(RootKeyClass::Issuer).unwrap(),
+                not_before: now,
+                not_after,
+            }],
+            Vec::new(),
+        );
+        let roots_bytes = roots_doc.to_canonical_bytes().unwrap();
+        let roots = TrustRoots::load(&roots_bytes, &sha256(&roots_bytes)).unwrap();
+        let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let cert = issue_key_certificate(
+            &km,
+            RootKeyClass::Issuer,
+            &subject,
+            CertificateRequest {
+                class: WorkingKeyClass::TokenSigning,
+                key: key.public_key(),
+                subject: subject.clone(),
+                pod_uid: None,
+                issued_at: now,
+                not_before: now,
+                not_after,
+            },
+        )
+        .unwrap();
+        let certified =
+            verify_key_certificate(&cert, &roots, WorkingKeyClass::TokenSigning, now).unwrap();
+        Writer::of_certified(&certified)
+    }
+
+    #[test]
+    fn foreign_writer_outcomes_are_ignored_on_quorum_feeds_except_person_decisions() {
+        let intent_writer = certified_writer("engine-a");
+        let foreign_writer = certified_writer("engine-b");
+
+        let mut store = reserve(Some(2));
+        let call = record(Outcome::NotSent);
+        store
+            .reserved_ops
+            .get_mut(&call.operation_id)
+            .unwrap()
+            .intent_writer = Some(intent_writer.clone());
+
+        // Foreign-writer non-Person records on quorum feeds are ignored without
+        // setting Votes::Contradicted or settling the reservation.
+        for (idx, stmt) in [
+            record(Outcome::NotSent),
+            record(Outcome::Committed),
+            resolution(Resolution::Resend, Outcome::Rejected),
+            resolution(Resolution::StatusLookup, Outcome::Rejected),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let digest = Sha256Digest::from_bytes([u8::try_from(idx + 10).unwrap(); 32]);
+            for replica in [1, 2, 3] {
+                assert_eq!(
+                    store.observe_outcome(
+                        stmt,
+                        Some(&foreign_writer),
+                        Some((digest, &peer(replica), 2)),
+                    ),
+                    None
+                );
+            }
+            assert_totals(&store, Standing::Reserved);
+            assert!(!matches!(
+                store.reserved_ops[&call.operation_id].votes,
+                Votes::Contradicted
+            ));
+        }
+
+        // The original dispatching writer can still reach quorum and release cleanly.
+        let good_digest = Sha256Digest::from_bytes([1; 32]);
+        assert_eq!(
+            store.observe_outcome(
+                &call,
+                Some(&intent_writer),
+                Some((good_digest, &peer(1), 2))
+            ),
+            None
+        );
+        assert_eq!(
+            store.observe_outcome(
+                &call,
+                Some(&intent_writer),
+                Some((good_digest, &peer(2), 2))
+            ),
+            RELEASED
+        );
+        assert_totals(&store, Standing::Released);
+
+        // On direct mode, a foreign writer's non-Person outcome returns Contradicted.
+        let mut direct = reserve(None);
+        direct
+            .reserved_ops
+            .get_mut(&call.operation_id)
+            .unwrap()
+            .intent_writer = Some(intent_writer.clone());
+        assert_eq!(
+            direct.observe_outcome(&call, Some(&foreign_writer), None),
+            CONFLICT
+        );
+        assert_totals(&direct, Standing::Reserved);
+
+        // A separately authorised person's decision from a foreign writer still settles.
+        let mut person_store = reserve(Some(2));
+        person_store
+            .reserved_ops
+            .get_mut(&call.operation_id)
+            .unwrap()
+            .intent_writer = Some(intent_writer);
+        let person_decision = resolution(Resolution::Person, Outcome::Rejected);
+        let person_digest = Sha256Digest::from_bytes([7; 32]);
+        assert_eq!(
+            person_store.observe_outcome(
+                &person_decision,
+                Some(&foreign_writer),
+                Some((person_digest, &peer(1), 2)),
+            ),
+            None
+        );
+        assert_eq!(
+            person_store.observe_outcome(
+                &person_decision,
+                Some(&foreign_writer),
+                Some((person_digest, &peer(2), 2)),
+            ),
+            RELEASED
+        );
+        assert_totals(&person_store, Standing::Released);
     }
 }

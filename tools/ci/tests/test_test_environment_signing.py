@@ -85,7 +85,9 @@ class OriginTests(unittest.TestCase):
         path.with_name(path.name + ".sigstore.json").write_text(signed.sha256(path))
 
     def cosign(self, command, **kwargs):
-        self.assertEqual(command[:2], [str(self.program), "verify-blob"])
+        self.assertEqual(Path(command[0]).name, "cosign")
+        self.assertNotEqual(Path(command[0]), self.program.resolve())
+        self.assertEqual(command[1], "verify-blob")
         for flag, value in (
             ("--certificate-identity", f"https://github.com/{self.pinned.repository}/{WORKFLOW}@{REF}"),
             ("--certificate-oidc-issuer", "https://token.actions.githubusercontent.com"),

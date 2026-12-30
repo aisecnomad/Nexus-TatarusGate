@@ -106,14 +106,14 @@ def verify(candidate: signed.Expected, run: str, downloads: Path, signatures: Pa
             root = home / "trusted-root.json"
             root.write_bytes(signed.bounded(trusted_root, signed.gate.MAX_ENVELOPE_BYTES))
             trusted_root = root
-        cosign = signed.Cosign(program, trusted_root)
-        for name, limit in LIMITS.items():
-            (home / name).write_bytes(signed.bounded(signatures / name, limit))
-        cosign.signature(candidate, home / signed.SUMS, home / signed.BUNDLE)
-        cosign.signature(candidate, home / STATEMENT, home / STATEMENT_BUNDLE)
-        sums = (home / signed.SUMS).read_bytes()
-        if (home / STATEMENT).read_bytes() != statement(candidate, run, sums):
-            raise signed.Refused("signed statement does not match this candidate and checksum list")
+        with signed.Cosign(program, trusted_root) as cosign:
+            for name, limit in LIMITS.items():
+                (home / name).write_bytes(signed.bounded(signatures / name, limit))
+            cosign.signature(candidate, home / signed.SUMS, home / signed.BUNDLE)
+            cosign.signature(candidate, home / STATEMENT, home / STATEMENT_BUNDLE)
+            sums = (home / signed.SUMS).read_bytes()
+            if (home / STATEMENT).read_bytes() != statement(candidate, run, sums):
+                raise signed.Refused("signed statement does not match this candidate and checksum list")
     check_directory(downloads)
     if signed.stage(downloads, candidate.commit, candidate.repository, run) != sums:
         raise signed.Refused(f"the downloaded build differs from the signed {signed.SUMS}")

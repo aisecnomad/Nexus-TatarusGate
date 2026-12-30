@@ -44,6 +44,18 @@ def add_document(archive, name, value):
 
 def write_layout(source, destination, tag, image_id, build_id=None):
     with tarfile.open(source, "r:") as exported:
+        seen_names = set()
+        for member in exported.getmembers():
+            require(
+                not member.name.startswith("/") and ".." not in member.name.split("/"),
+                f"unsafe path in exported archive: {member.name}",
+            )
+            require(member.name not in seen_names, f"duplicate member in exported archive: {member.name}")
+            seen_names.add(member.name)
+            require(
+                member.isfile() or member.isdir(),
+                f"non-regular member in exported archive: {member.name}",
+            )
         layout = document(exported, "oci-layout")
         require(layout == {"imageLayoutVersion": "1.0.0"}, "expected OCI layout 1.0.0")
         index = document(exported, "index.json")
@@ -69,6 +81,14 @@ def write_layout(source, destination, tag, image_id, build_id=None):
         config = document(exported, config_blob.name)
         require((config["os"], config["architecture"]) == ("linux", "amd64"), "wrong platform")
         require(manifest["layers"], "missing image layers")
+        if "rootfs" in config:
+            rootfs = config["rootfs"]
+            require(
+                isinstance(rootfs, dict)
+                and isinstance(rootfs.get("diff_ids"), list)
+                and len(rootfs["diff_ids"]) == len(manifest["layers"]),
+                "OCI config rootfs.diff_ids count disagrees with manifest layers",
+            )
         layers = [verify_blob(exported, layer) for layer in manifest["layers"]]
         descriptor["annotations"] = {
             "io.containerd.image.name": tag,

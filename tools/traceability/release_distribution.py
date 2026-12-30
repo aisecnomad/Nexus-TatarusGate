@@ -15,6 +15,7 @@ for folder in (HERE, HERE.parent / "ci"):
         sys.path.insert(0, str(folder))
 import release_candidate as candidate  # noqa: E402
 import acceptance  # noqa: E402
+import cyclonedx_validate  # noqa: E402
 import release_gate as gate  # noqa: E402
 import release_rebuild as rebuild  # noqa: E402
 
@@ -27,37 +28,36 @@ FILES = {name + suffix for name in candidate.BINARIES for suffix in (
 )}
 
 
-def load_object(path: Path) -> dict:
+def load_object(path: Path, limit: int = cyclonedx_validate.MAX_SBOM_BYTES) -> dict:
     def invalid(_):
         raise ValueError("invalid JSON number")
 
+    raw, _ = cyclonedx_validate.read_bounded_regular(path, limit)
     try:
-        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=acceptance.unique,
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=acceptance.unique,
                            parse_constant=invalid)
-    except (ValueError, RecursionError) as error:
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
         raise ValueError(f"invalid JSON in {path.name}") from error
     if not isinstance(value, dict):
         raise ValueError(f"expected an object in {path.name}")
     return value
 
 
-def check_sbom(path: Path, name: str, digest: str) -> None:
-    """Check the signed CycloneDX subject binding. Schema and inventory review are separate."""
-    bom = load_object(path)
-    metadata = bom.get("metadata")
-    subject = metadata.get("component") if isinstance(metadata, dict) else None
-    parts = bom.get("components")
-    if (bom.get("bomFormat") != "CycloneDX" or bom.get("specVersion") not in ("1.6", "1.7")
-            or not isinstance(subject, dict) or subject.get("type") != "application"
-            or subject.get("name") != name or not isinstance(parts, list) or not parts
-            or not all(isinstance(part, dict) and isinstance(part.get("name"), str)
-                       and part["name"].strip() and isinstance(part.get("type"), str)
-                       and part["type"].strip() for part in parts)):
-        raise ValueError(f"expected a CycloneDX application inventory for {name}")
-    hashes = subject.get("hashes")
-    if (not isinstance(hashes, list) or not all(isinstance(h, dict) for h in hashes)
-            or [h.get("content") for h in hashes if h.get("alg") == "SHA-256"] != [digest]):
-        raise ValueError(f"SBOM does not uniquely identify the reviewed bytes of {name}")
+def check_sbom(path: Path, name: str, digest: str, *, cargo_lock: Path | None = None) -> None:
+    """Verify the signed CycloneDX service inventory structurally and against its subject digest."""
+    bom, _ = cyclonedx_validate.load_sbom(path)
+    try:
+        cyclonedx_validate.validate_bom(
+            bom,
+            mode="service",
+            expected_name=name,
+            expected_sha256=digest,
+            cargo_lock=cargo_lock,
+        )
+    except ValueError as error:
+        if "subject SHA-256" in str(error):
+            raise ValueError(f"SBOM does not uniquely identify the reviewed bytes of {name}") from error
+        raise ValueError(f"SBOM validation failed for {name}: {error}") from error
 
 
 def prepare_tools(trust: Path, root: Path) -> None:
@@ -72,10 +72,12 @@ def prepare_tools(trust: Path, root: Path) -> None:
 
 
 def verify_signature(root: Path, blob: Path, bundle: Path, build: dict, lock: dict) -> None:
-    data = load_object(bundle)
-    if (data.get("mediaType") != gate.BUNDLE_TYPE or "dsseEnvelope" in data
-            or not isinstance(data.get("messageSignature"), dict)):
-        raise ValueError(f"expected a Sigstore v0.3 blob signature for {blob.name}")
+    data = load_object(bundle, gate.MAX_ENVELOPE_BYTES)
+    gate.verify_sigstore_blob_bundle(
+        data,
+        repository_id=lock["RELEASE_SOURCE_REPOSITORY_ID"],
+        owner_id=lock["RELEASE_SOURCE_OWNER_ID"],
+    )
     ref = "refs/tags/" + build["tag"]
     identity = f"https://github.com/{build['repository']}/{lock['RELEASE_ENTRY_POINT']}@{ref}"
     rebuild.run(

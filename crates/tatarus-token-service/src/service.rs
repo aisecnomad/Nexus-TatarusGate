@@ -393,6 +393,8 @@ struct OfferedIntent {
     /// The digest of the record that carried the intent. Two intents are the same intent
     /// when they are the same record, as they are for a Receipt WAL replica.
     record: Sha256Digest,
+    /// The certified enforcement-point instance that signed the intent record.
+    writer: Option<tatarus_wal::record::Writer>,
     /// When the record says it was written.
     written_at: UnixMillis,
 }
@@ -417,6 +419,8 @@ struct HeldIntent {
     tool: ToolName,
     /// The digest of the record that carried it.
     record: Sha256Digest,
+    /// The certified enforcement-point instance that signed the intent record.
+    writer: Option<tatarus_wal::record::Writer>,
     /// None for the single-reader API. A provisional record is invisible to mints.
     witnesses: Option<IntentWitnesses>,
     /// Whether another record was read for the operation. An enforcement point writes one

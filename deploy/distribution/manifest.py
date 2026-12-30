@@ -118,13 +118,29 @@ def programs(archive, layers):
     """Hash each program inside the image, so that the record describes the image and not its inputs."""
     found = {}
     for layer in layers:
+        seen_in_layer = set()
         with tarfile.open(fileobj=io.BytesIO(blob(archive, layer["digest"])), mode="r:*") as files:
             for member in files:
-                name = member.name.removeprefix("./")
+                raw_name = member.name
+                if raw_name.startswith("/") or ".." in Path(raw_name).parts:
+                    raise ValueError("unsafe path in OCI image layer")
+                name = raw_name.removeprefix("./").rstrip("/") if member.isdir() else raw_name.removeprefix("./")
+                if name == "usr/local/bin" and member.isdir():
+                    continue
                 if name.startswith("usr/local/bin/"):
-                    if not member.isfile():
+                    program = name.removeprefix("usr/local/bin/")
+                    if program == ".wh..wh..opq":
+                        found.clear()
+                        continue
+                    if program.startswith(".wh.") and "/" not in program:
+                        found.pop(program.removeprefix(".wh."), None)
+                        continue
+                    if "/" in program or not member.isfile():
                         raise ValueError("the image holds a program that is not a regular file")
-                    found[name.removeprefix("usr/local/bin/")] = hashlib.file_digest(
+                    if program in seen_in_layer:
+                        raise ValueError(f"duplicate program entry in OCI image layer: {program}")
+                    seen_in_layer.add(program)
+                    found[program] = hashlib.file_digest(
                         files.extractfile(member), "sha256").hexdigest()
     return found
 

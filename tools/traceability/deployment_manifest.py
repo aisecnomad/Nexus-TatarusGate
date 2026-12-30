@@ -310,6 +310,61 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
                 "invalid processor WAL signing configuration name")
         options["processor"].append(["--node-pkcs11", "/run/tatarus/config/" + signer] if signer
                                     else ["--node-key", "/run/tatarus/identity/node.key"])
+    gc_mode = ""
+    if "grantCounter" in values:
+        gc = values["grantCounter"]
+        require(isinstance(gc, dict), "invalid grantCounter configuration")
+        gc_mode = gc.get("mode", "")
+        require(isinstance(gc_mode, str) and gc_mode in ("", "dir", "postgres"),
+                "grantCounter.mode must be empty, dir or postgres")
+        if gc_mode == "dir":
+            options["processor"].append(["--grant-counter-dir", "/var/lib/tatarus/private/grant-counters"])
+        elif gc_mode == "postgres":
+            pg_cfg = gc.get("postgresConfig", "")
+            require(isinstance(pg_cfg, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", pg_cfg)),
+                    "grantCounter.postgresConfig must be a non-hidden regular file name")
+            options["processor"].append(["--grant-counter-postgres", "/run/tatarus/config/" + pg_cfg])
+    proc_cfg = values.get("processor")
+    if proc_cfg is not None:
+        require(isinstance(proc_cfg, dict), "invalid processor configuration")
+        wa = proc_cfg.get("writeAuthority")
+        if wa is not None:
+            require(isinstance(wa, dict), "invalid processor.writeAuthority configuration")
+            wa_enabled = wa.get("enabled", False)
+            require(isinstance(wa_enabled, bool), "processor.writeAuthority.enabled must be boolean")
+            if wa_enabled:
+                require(bool(adapters) and not evaluation,
+                        "processor.writeAuthority requires armed security adapters")
+                require(enabled and desk.get("allowProcessorIntake") is True,
+                        "processor.writeAuthority requires tokend.approvalDesk with allowProcessorIntake=true")
+                require(gc_mode in ("dir", "postgres"),
+                        "processor.writeAuthority requires a durable grantCounter.mode (dir or postgres)")
+                wa_port = wa.get("port", 9444)
+                require(type(wa_port) is int and 1024 <= wa_port <= 65535 and wa_port != 9443,
+                        "processor.writeAuthority.port must be in 1024..65535 and distinct from 9443")
+                wa_origin = wa.get("approvalOrigin", "")
+                wa_rp_id = wa.get("approvalRpId", "")
+                require(
+                    isinstance(wa_origin, str)
+                    and bool(re.fullmatch(r"https://[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?(?::[0-9]{1,5})?", wa_origin))
+                    and isinstance(wa_rp_id, str)
+                    and bool(re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", wa_rp_id))
+                    and wa_origin.removeprefix("https://").split(":", 1)[0] == wa_rp_id,
+                    "processor.writeAuthority requires a valid HTTPS approvalOrigin matching approvalRpId",
+                )
+                tg_ids = wa.get("taskGrantSpiffeIds")
+                wc_ids = wa.get("writeCeremonySpiffeIds")
+                require(
+                    isinstance(tg_ids, list) and bool(tg_ids) and all(cluster_record.text(x) for x in tg_ids)
+                    and isinstance(wc_ids, list) and bool(wc_ids) and all(cluster_record.text(x) for x in wc_ids),
+                    "processor.writeAuthority requires non-empty taskGrantSpiffeIds and writeCeremonySpiffeIds",
+                )
+                options["processor"].extend([
+                    ["--write-authority-listen", f"0.0.0.0:{wa_port}"],
+                    ["--approval-desk-address", f"{record['release']}-tokend:{port}"],
+                    ["--approval-origin", wa_origin],
+                    ["--approval-rp-id", wa_rp_id],
+                ])
     if enabled:
         options["tokend"].append(["--expected-desk-port", str(port)])
     try:
