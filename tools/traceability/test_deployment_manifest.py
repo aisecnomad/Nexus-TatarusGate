@@ -349,7 +349,8 @@ class WriteAuthority(unittest.TestCase):
         ]
 
     def deployment(self, *, armed=False):
-        return manifest.check(describe(**(values(armed=armed) | self.settings)), encoded(distribution()))
+        extra = {"grantCounter": {"mode": "dir"}} if armed else {}
+        return manifest.check(describe(**(values(armed=armed) | self.settings | extra)), encoded(distribution()))
 
     def test_processor_and_desk_must_bind_the_exact_ports_and_enrolled_callers(self):
         for armed in (True, False):
@@ -357,6 +358,8 @@ class WriteAuthority(unittest.TestCase):
             nodes, pods = inventory(armed=armed)
             processor = pods["items"][3]["spec"]["containers"][0]
             desk = pods["items"][6]["spec"]["containers"][0]
+            if armed:
+                processor["args"] += ["--grant-counter-dir", "/var/lib/tatarus/private/grant-counters"]
             processor["args"] += self.extra
             desk["args"] += ["--expected-desk-port", "8445"]
             cluster.check(nodes, pods, "test-environment", installed)

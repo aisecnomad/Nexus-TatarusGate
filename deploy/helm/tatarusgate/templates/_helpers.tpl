@@ -182,8 +182,9 @@ or WAL reader. */ -}}
 {{- $proc := .Values.processor | default dict -}}
 {{- $wa := $proc.writeAuthority | default dict -}}
 {{- if $wa.enabled -}}
-{{- if or .Values.evaluationAdapters (eq .Values.securityAdaptersConfig "") }}{{ fail "processor.writeAuthority requires armed securityAdaptersConfig and evaluationAdapters=false" }}{{ end -}}
+{{- if not .Values.evaluationAdapters -}}
 {{- if not (has ($gc.mode | default "") (list "dir" "postgres")) }}{{ fail "processor.writeAuthority requires durable grantCounter.mode (dir or postgres)" }}{{ end -}}
+{{- end -}}
 {{- if not ($td.enabled | default false) }}{{ fail "processor.writeAuthority requires tokend.approvalDesk.enabled=true" }}{{ end -}}
 {{- if not $allowProcIntake }}{{ fail "processor.writeAuthority requires tokend.approvalDesk.allowProcessorIntake=true" }}{{ end -}}
 {{- $waPort := int ($wa.port | default 9444) -}}
@@ -218,6 +219,7 @@ or WAL reader. */ -}}
 {{- $waWcNs := $waWc.namespaceLabels | default dict -}}
 {{- $waWcPods := $waWc.podLabels | default dict -}}
 {{- if or (empty $waWcNs) (empty $waWcPods) }}{{ fail "processor.writeAuthority requires non-empty writeCeremonyCallers namespaceLabels and podLabels" }}{{ end -}}
+{{- if not .Values.evaluationAdapters -}}
 {{- $avIngNsName := get ((($av.ingress | default dict).namespaceLabels) | default dict) "kubernetes.io/metadata.name" -}}
 {{- $waReserved := list .Release.Namespace (get .Values.tokenEntry.namespaceLabels "kubernetes.io/metadata.name") (get ($walReader.namespaceLabels | default dict) "kubernetes.io/metadata.name") (get $tdIntakeNs "kubernetes.io/metadata.name") (get $tdCeremonyNs "kubernetes.io/metadata.name") $avIngNsName -}}
 {{- $waTgNsName := get $waTgNs "kubernetes.io/metadata.name" -}}
@@ -227,6 +229,7 @@ or WAL reader. */ -}}
 {{- if or (not (kindIs "string" $waWcNsName)) (empty $waWcNsName) }}{{ fail "processor.writeAuthority.writeCeremonyCallers.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name" }}{{ end -}}
 {{- if has $waWcNsName $waReserved }}{{ fail "processor.writeAuthority.writeCeremonyCallers must select a distinct namespace from the release, tokenEntry, walReader, approvalVerifier.ingress and approvalDesk callers" }}{{ end -}}
 {{- if eq $waTgNsName $waWcNsName }}{{ fail "processor.writeAuthority.taskGrantCallers and writeCeremonyCallers must select distinct namespaces" }}{{ end -}}
+{{- end -}}
 {{- end -}}
 {{- $ext := .Values.externalDependencies | default dict -}}
 {{- range $depName, $dep := $ext -}}

@@ -171,6 +171,10 @@ def _write_authority_options(values, release, namespace):
     desk = values["tokend"]["approvalDesk"]
     require(desk["enabled"] and desk.get("allowProcessorIntake") is True,
             "write authority requires processor intake on the Token Service approval Desk")
+    if not values["evaluationAdapters"]:
+        gc = values.get("grantCounter") or {}
+        require(isinstance(gc, dict) and gc.get("mode", "") in ("dir", "postgres"),
+                "processor.writeAuthority requires a durable grantCounter.mode (dir or postgres)")
     port = control["port"]
     require(type(port) is int and 1024 <= port <= 65535 and port != 9443, "invalid write authority port")
     origin, rp = control["approvalOrigin"], control["approvalRpId"]
@@ -198,8 +202,9 @@ def _write_authority_options(values, release, namespace):
     require(type(notifier["port"]) is int and 1 <= notifier["port"] <= 65535, "invalid approval notifier port")
     if not values["evaluationAdapters"]:
         # Match tg.validate. An agent may initiate its ceremony from the client namespace.
-        reserved = {namespace, *(_caller_namespace(values.get(name, {}), optional=True)
-                                 for name in ("tokenEntry", "walReader"))}
+        av_ingress = (values.get("approvalVerifier") or {}).get("ingress", {})
+        reserved = {namespace, *(_caller_namespace(sel, optional=True)
+                                 for sel in (values.get("tokenEntry", {}), values.get("walReader", {}), av_ingress))}
         names = [grant, ceremony, verifier]
         if desk.get("intakeCallers", {}).get("podLabels"):
             names.append(intake)
@@ -290,47 +295,6 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             require(isinstance(pg_cfg, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", pg_cfg)),
                     "grantCounter.postgresConfig must be a non-hidden regular file name")
             options["processor"].append(["--grant-counter-postgres", "/run/tatarus/config/" + pg_cfg])
-    proc_cfg = values.get("processor")
-    if proc_cfg is not None:
-        require(isinstance(proc_cfg, dict), "invalid processor configuration")
-        wa = proc_cfg.get("writeAuthority")
-        if wa is not None:
-            require(isinstance(wa, dict), "invalid processor.writeAuthority configuration")
-            wa_enabled = wa.get("enabled", False)
-            require(isinstance(wa_enabled, bool), "processor.writeAuthority.enabled must be boolean")
-            if wa_enabled:
-                require(bool(adapters) and not evaluation,
-                        "processor.writeAuthority requires armed security adapters")
-                require(enabled and desk.get("allowProcessorIntake") is True,
-                        "processor.writeAuthority requires tokend.approvalDesk with allowProcessorIntake=true")
-                require(gc_mode in ("dir", "postgres"),
-                        "processor.writeAuthority requires a durable grantCounter.mode (dir or postgres)")
-                wa_port = wa.get("port", 9444)
-                require(type(wa_port) is int and 1024 <= wa_port <= 65535 and wa_port != 9443,
-                        "processor.writeAuthority.port must be in 1024..65535 and distinct from 9443")
-                wa_origin = wa.get("approvalOrigin", "")
-                wa_rp_id = wa.get("approvalRpId", "")
-                require(
-                    isinstance(wa_origin, str)
-                    and bool(re.fullmatch(r"https://[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?(?::[0-9]{1,5})?", wa_origin))
-                    and isinstance(wa_rp_id, str)
-                    and bool(re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", wa_rp_id))
-                    and wa_origin.removeprefix("https://").split(":", 1)[0] == wa_rp_id,
-                    "processor.writeAuthority requires a valid HTTPS approvalOrigin matching approvalRpId",
-                )
-                tg_ids = wa.get("taskGrantSpiffeIds")
-                wc_ids = wa.get("writeCeremonySpiffeIds")
-                require(
-                    isinstance(tg_ids, list) and bool(tg_ids) and all(cluster_record.text(x) for x in tg_ids)
-                    and isinstance(wc_ids, list) and bool(wc_ids) and all(cluster_record.text(x) for x in wc_ids),
-                    "processor.writeAuthority requires non-empty taskGrantSpiffeIds and writeCeremonySpiffeIds",
-                )
-                options["processor"].extend([
-                    ["--write-authority-listen", f"0.0.0.0:{wa_port}"],
-                    ["--approval-desk-address", f"{record['release']}-tokend:{port}"],
-                    ["--approval-origin", wa_origin],
-                    ["--approval-rp-id", wa_rp_id],
-                ])
     if enabled:
         options["tokend"].append(["--expected-desk-port", str(port)])
     try:
