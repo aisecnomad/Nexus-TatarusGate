@@ -452,10 +452,15 @@ jobs:
               .review.refusals.weaker_probe.refused_by == "probe" and
               .review.refusals.weaker_corpus.refused_by == "recorded_input" and
               .review.refusals.weaker_structure.refused_by == "subsumption") and
-            all(.checks[]; .candidate == $candidate and .index.result.candidate == $candidate and
+            all(.checks[]; .candidate == $candidate and
               .profile == "test-environment" and .release_authorized == false and
-              .index.claim == .claim and .index.result.outcome == "pass" and
-              .index.result.level == "deployed" and .index.capture_sha256 == .capture_sha256)
+              (.proposal | keys == ["candidate","capture_sha256","claim","producer","profile","release_authorized","schema","status"]) and
+              .proposal.schema == "tatarus.machine-proposal.v1" and
+              .proposal.producer == "ci-collector" and .proposal.status == "proposed" and
+              .proposal.claim == .claim and .proposal.candidate == $candidate and
+              .proposal.profile == "test-environment" and .proposal.release_authorized == false and
+              .proposal.capture_sha256 == .capture_sha256 and
+              (has("index") | not))
           ' "$file" >/dev/null
           # The bounded public report excludes tokens, private inventories
           # and Pod logs. Retain its exact pins for the acceptance review.
@@ -600,11 +605,15 @@ jobs:
                  .checks[0].cluster == .checks[1].cluster and
                  (.checks[0].cluster.record_sha256 | test("^[0-9a-f]{64}$")) and
                  all(.checks[]; .candidate == $report.candidate and .profile == $report.profile and
-                   .release_authorized == false and .index.claim == .claim and
-                   .index.result.candidate == $report.candidate and .index.result.level == "deployed" and
-                   .index.result.outcome == "pass" and .index.capture_sha256 == .capture_sha256 and
+                   .release_authorized == false and
+                   (.proposal | keys == ["candidate","capture_sha256","claim","producer","profile","release_authorized","schema","status"]) and
+                   .proposal.schema == "tatarus.machine-proposal.v1" and
+                   .proposal.producer == "ci-collector" and .proposal.status == "proposed" and
+                   .proposal.claim == .claim and .proposal.candidate == $report.candidate and
+                   .proposal.capture_sha256 == .capture_sha256 and
+                   (has("index") | not) and
                    (.capture_sha256 | test("^[0-9a-f]{64}$")) and
-                   $report.claims[.claim].evidence_check == "requires-joint-review") and
+                   $report.claims[.claim].evidence_check == "missing-index") and
                  (.publication_rehearsal | .claim == "RC-8" and .accepted == false and
                    .release_authorized == false and .scope == "rehearsal" and .custody == "same-host" and
                    .review.floor_sha256 == $fresh.floor_sha256)) and
@@ -647,7 +656,7 @@ jobs:
           jq -r '
             "## Release 1a cluster checks",
             "The inventory matched all 18 containers across eight workloads on three kind nodes.",
-            "RC-2 and RC-3 passed the deployment checker on this installation. Independent acceptance is pending.",
+            "RC-2 and RC-3 measurements passed the deployment checker on this installation. Independent acceptance is pending.",
             "RC-8 used same-host test signers to replay measured policy decisions and remains a rehearsal.",
             "The processor denied the agent permission to issue a grant and rejected an unknown ticket before and after the drill. No human approved a write.",
             (.claim_diagnostics.gateway_after_ack |

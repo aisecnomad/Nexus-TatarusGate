@@ -97,7 +97,7 @@ class KindDiagnostics(unittest.TestCase):
             measured = {"checks": [{"claim": "RC-2"}, {"claim": "RC-3"}]}
             policy.public_report.return_value = json.dumps(measured).encode()
             for check in measured["checks"]:
-                self.assessed["evidence_checks"][check["claim"]] = "requires-joint-review"
+                self.assessed["evidence_checks"][check["claim"]] = "missing-index"
             def populate(mode, fixture, service, client, *, conformance):
                 self.assertEqual((mode, conformance), ("generate-authority-review", policy.conformance_pin))
                 self.populate(mode, fixture, service, client)
