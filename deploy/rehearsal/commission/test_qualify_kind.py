@@ -168,6 +168,9 @@ class KindDiagnostics(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "read diagnostic failed"):
             self.run_cli()
         self.inventory.assert_not_called()
+        receipt = json.loads((self.out / "commissioned-read.json").read_text())
+        self.assertIs(receipt["success"], False)
+        self.assertFalse((self.out / "run-report.json").exists())
 
     def test_unconfirmed_audit_export_blocks_exercise(self):
         refused = {**self.receipt["audit_export"], "refusal": "a replica reports damage"}
@@ -194,7 +197,8 @@ class KindDiagnostics(unittest.TestCase):
         self.smoke.return_value["observation"]["record_content_matched"] = False
         with self.assertRaisesRegex(RuntimeError, "read diagnostic failed"):
             self.run_cli()
-        self.assertFalse((self.out / "run-report.json").exists())
+        # The successful-looking receipt is withheld with the report.
+        self.assertEqual(list(self.out.iterdir()), [])
 
     def test_scheduled_reads_include_start_and_end(self):
         clock = self.mock(diagnostic.time, "monotonic_ns", return_value=0)
