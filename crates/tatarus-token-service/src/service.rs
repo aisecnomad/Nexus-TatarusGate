@@ -20,6 +20,7 @@ mod error;
 mod exchange;
 mod federation;
 mod keys;
+mod outcome_quorum;
 mod renewal;
 mod revocation;
 mod root;
@@ -396,6 +397,14 @@ struct OfferedIntent {
     written_at: UnixMillis,
 }
 
+/// A quorum reader can have at most one vote per authenticated WAL identity.
+/// Keep the votes in the operation's existing bounded, expiring slot.
+struct IntentWitnesses {
+    quorum: usize,
+    /// Drop the identities once confirmed. Only the threshold still matters.
+    pending: Option<Vec<SpiffeId>>,
+}
+
 /// The first dispatch intent the service read for an operation.
 struct HeldIntent {
     decision: IntentDecision,
@@ -408,6 +417,8 @@ struct HeldIntent {
     tool: ToolName,
     /// The digest of the record that carried it.
     record: Sha256Digest,
+    /// None for the single-reader API. A provisional record is invisible to mints.
+    witnesses: Option<IntentWitnesses>,
     /// Whether another record was read for the operation. An enforcement point writes one
     /// intent for a call, so once two have been read neither is given to a mint.
     contradicted: bool,
@@ -434,7 +445,7 @@ struct TransactionalStore {
     /// The operations that reserved, each with the totals it reserved under, so that an
     /// outcome finds its reservations without reading every total. An operation stays here
     /// once it has reserved, released or not: one operation reserves once.
-    reserved_ops: BTreeMap<OperationId, Vec<TotalKey>>,
+    reserved_ops: BTreeMap<OperationId, outcome_quorum::ReservedOperation>,
 }
 
 /// The longest advisory agent label a tree may carry.

@@ -60,6 +60,14 @@ tokenEntry:
   podLabels: {app.kubernetes.io/name: authorized-edge}
 ```
 
+For a replicated processor route, set `intent_feed.all_replicas` to true in
+the [Token Service configuration](../../../docs/how-to/run-the-token-service.md).
+Match `intent_feed.replica` to one exact member of `receipt_wal.replicas`.
+The service reads every configured WAL member with independent mTLS sessions.
+Its signed intent and outcome observations must reach the same quorum that
+acknowledges writes. Authorise the Token Service as a reader on each member.
+Older single-reader configurations still depend on the named replica.
+
 A WAL reader such as [`tatarusctl reconcile-wal` or `tatarusctl export-wal`](../../../docs/how-to/reconcile-replicas.md) reads the receipt log from every replica, at `NAME-wal-0:8443`, `NAME-wal-1:8443` and `NAME-wal-2:8443` (use `NAME-wal-N.NAMESPACE.svc` across namespaces). By default only the processor and the Token Service of this release can connect to the three replicas. The optional `reconciler` job runs inside the release and has a rule of its own. To admit the Pod of a reader that this chart does not run, set both selectors below in your values file. Empty maps are the default, and the chart refuses one map without the other. Both selectors must match the same peer. Keep the reader's namespace for readers alone, because whoever creates Pods in it can give them these labels. If the reader's namespace restricts egress, permit that connection there as well. The rule opens TCP 8443 on the three replicas and on no other workload.
 
 This rule only opens a network path. A replica still refuses a reader whose identity the signed WAL access document does not enrol. List the reader's SPIFFE ID under `readers` in that document. An enrolled reader sees every record, so enrol only an auditor you trust with the whole log. The same port accepts writes, so keep the key of every enrolled writer out of the reader's namespace. Enrolling a reader takes a higher version of the document, so `walAccess.version` and `walAccess.sha256` change with it. When no reader needs the path, empty both maps in the values file that sets them and upgrade with `--reset-values`. Helm merges maps, so empty maps in a later values file, or an upgrade with `--reuse-values`, leave the path open and report no error. Check that the `NAME-wal-traffic` NetworkPolicy no longer names the reader. [Access document](../../../docs/how-to/run-a-wal-replica.md#write-the-access-document) · [Change the grants](../../../docs/how-to/run-a-wal-replica.md#change-the-grants)

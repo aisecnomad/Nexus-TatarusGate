@@ -115,6 +115,8 @@ use tokio::sync::{oneshot, watch};
 
 #[path = "deployed_write_ceremony/annotation.rs"]
 mod annotation;
+#[path = "deployed_write_ceremony/replication.rs"]
+mod replication;
 
 const DOMAIN: &str = "prod.tatarus.internal";
 const ORIGIN: &str = "https://approve.tatarus.internal";
@@ -938,12 +940,31 @@ async fn start_live_wal(
     access: WalAccess,
     profile: WalProfile,
 ) -> (SocketAddr, PathBuf, oneshot::Sender<()>) {
-    let wal_dir = fixture.path("wal-replica");
+    start_wal_member(
+        fixture,
+        clock,
+        access,
+        profile,
+        &fixture.wal_id,
+        "wal-replica",
+    )
+    .await
+}
+
+async fn start_wal_member(
+    fixture: &Fixture,
+    clock: Arc<dyn Clock>,
+    access: WalAccess,
+    profile: WalProfile,
+    identity: &SpiffeId,
+    directory: &str,
+) -> (SocketAddr, PathBuf, oneshot::Sender<()>) {
+    let wal_dir = fixture.path(directory);
     fs::create_dir(&wal_dir).unwrap();
     fs::set_permissions(&wal_dir, fs::Permissions::from_mode(0o700)).unwrap();
     let (store, opened) =
         WalStore::open_for(&wal_dir, FramedLogOptions::default(), profile).unwrap();
-    let (id_source, _) = fixture.identity_source(&fixture.wal_id, None, clock.clone());
+    let (id_source, _) = fixture.identity_source(identity, None, clock.clone());
     let tls = server_config(
         id_source,
         ServerTlsPolicy {
@@ -955,7 +976,7 @@ async fn start_live_wal(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let config = ReplicaConfig {
-        identity: fixture.wal_id.clone(),
+        identity: identity.clone(),
         access,
         roots: fixture.roots.clone(),
         clock,
@@ -1417,6 +1438,31 @@ async fn start_hosted_desk(
             .await;
     });
 
+    let (root, specialist, specialist_cert) =
+        specialist_root(fixture, clock, token_addr, entry_agent, sub).await;
+    HostedDesk {
+        desk_addr,
+        wal_addr,
+        notices,
+        root,
+        specialist,
+        specialist_cert,
+        shutdown_tx,
+        server_task,
+        _rev_updates,
+        wal_stop,
+        rev_stop,
+        notifier_stop,
+    }
+}
+
+async fn specialist_root(
+    fixture: &Fixture,
+    clock: Arc<dyn Clock>,
+    token_addr: SocketAddr,
+    entry_agent: BackendName,
+    sub: Subject,
+) -> (TokenResponse, Arc<WorkloadIdentity>, IssuedIdentity) {
     // Wait for RevocationFollower to mark health fresh.
     let (edge_id, _) = fixture.identity_source(
         &fixture.edge,
@@ -1483,20 +1529,7 @@ async fn start_hosted_desk(
     assert_eq!(status, StatusCode::OK);
     let root: TokenResponse = serde_json::from_slice(&body).unwrap();
 
-    HostedDesk {
-        desk_addr,
-        wal_addr,
-        notices,
-        root,
-        specialist,
-        specialist_cert,
-        shutdown_tx,
-        server_task,
-        _rev_updates,
-        wal_stop,
-        rev_stop,
-        notifier_stop,
-    }
+    (root, specialist, specialist_cert)
 }
 
 #[tokio::test]

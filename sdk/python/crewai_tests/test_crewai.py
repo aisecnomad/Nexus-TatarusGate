@@ -3,11 +3,21 @@
 import asyncio
 import json
 import os
+import sys
 import unittest
 
 os.environ["OTEL_SDK_DISABLED"] = "true"
 os.environ["CREWAI_DISABLE_TELEMETRY"] = "true"
 os.environ["CREWAI_TRACING_ENABLED"] = "false"
+
+# This isolated compatibility suite only exchanges text. Until Pillow ships
+# a fixed wheel for GHSA-rr9w-vmjp-9cg9, deny both imports before CrewAI loads.
+_IMAGE_MATH = ("PIL.ImageMath", "PIL._imagingmath")
+if any(name in sys.modules for name in _IMAGE_MATH):
+    raise RuntimeError("ImageMath loaded before CrewAI test isolation")
+for name in _IMAGE_MATH:
+    sys.modules[name] = None
+    unittest.addModuleCleanup(sys.modules.pop, name, None)
 
 from crewai.llms.base_llm import BaseLLM
 from crewai.tools.base_tool import tool
@@ -39,6 +49,11 @@ class LocalModel(BaseLLM):
 
 
 class CrewAiTests(unittest.IsolatedAsyncioTestCase):
+    def test_image_math_is_excluded_from_the_compatibility_process(self):
+        for name in _IMAGE_MATH:
+            with self.subTest(module=name), self.assertRaises(ModuleNotFoundError):
+                __import__(name)
+
     async def asyncSetUp(self):
         self.daemon = await Daemon().__aenter__()
         self.calls = []

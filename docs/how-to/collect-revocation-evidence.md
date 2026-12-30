@@ -99,6 +99,35 @@ rc6 record "$REVIEWED_MINUTE"
 rc6 status
 ```
 
+### Supervise a continuous series
+
+For unattended ingestion use `follow` in place of repeated `record` calls.
+Run it under the collector account with a private inbox outside the checkout.
+Set `FIRST_SLOT_MS` to the start of the first UTC minute in milliseconds,
+at most one minute ahead. After authenticating each complete receipt, publish
+it under its commit minute as `$INBOX/<slot_ms>.json` by atomic rename from
+a private file on the same filesystem. Use mode 0700 for the directory and
+0600 for each file. Retain the originals across restarts. No other account
+should have write access anywhere on the path.
+
+```sh
+rc6 follow "$INBOX" --start-ms "$FIRST_SLOT_MS"
+rc6 status
+```
+
+The monitor waits for each minute to close and allows up to 60 seconds
+for publication. Use `--grace-ms` to shorten the wait or `--minutes` to
+monitor part of the profile window. It commits each slot separately.
+Alert on a nonzero exit. A missing file, clock step over one second while
+waiting, failed drill or conflicting receipt stops the monitor. Investigate
+before resuming from the same start with the original files. A restart
+matches prior bytes and can ingest late evidence. It cannot prove timely
+delivery. Keep independent monitoring records. Schedule the actual drill
+separately. The monitor has no authority to revoke credentials, authenticate
+measurements, export a window or approve a release.
+
+### Check coverage
+
 Monitor the exit code of every invocation. The store accepts one record per
 commit minute, even when the process restarts. A duplicate fails. Malformed
 or unbound inputs cannot fill a gap. Once a receipt is bound to a candidate,

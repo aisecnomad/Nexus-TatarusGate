@@ -277,7 +277,7 @@ async fn expect_reconnected_denial<E: Eq + std::fmt::Debug>(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires unprivileged PostgreSQL 17+ server and client binaries"]
 async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
     let domain = TrustDomain::parse("replay.test").unwrap();
@@ -304,28 +304,57 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
     );
     let mut db = Cluster::start(&cert, &ca, &writer_ca);
     let original = db.address;
-    let config = |identity: &SpiffeId| Database {
-        address: original,
-        identity: identity.clone(),
-        database: "postgres".into(),
-        writer: "proof_writer".into(),
+    // Cold setup performs TLS, authentication and privilege checks only.
+    // A busy runner can exhaust the production budget here. Give setup a
+    // bounded number of fresh sessions on deadline expiry, never retry an
+    // early failure or a transaction. A timeout cannot prove a denied grant.
+    let preflight = async |address, identity: &SpiffeId, required| {
+        let mut timeouts = 0_u8;
+        loop {
+            let config = Database {
+                address,
+                identity: identity.clone(),
+                database: "postgres".into(),
+                writer: "proof_writer".into(),
+            };
+            let started = Instant::now();
+            let result = config.open(source.clone(), required).await;
+            if !matches!(result, Err(ReplayError::Unavailable)) || started.elapsed() < POSTGRES {
+                return result;
+            }
+            timeouts = timeouts.saturating_add(1);
+            assert!(
+                timeouts < 4,
+                "PostgreSQL setup repeatedly exceeded its deadline"
+            );
+        }
     };
     assert!(
-        config(&client)
-            .open(source.clone(), Requirements::default())
+        preflight(original, &client, Requirements::default())
             .await
             .is_err()
     );
-    let writer = config(&server)
-        .open(source.clone(), Requirements::default())
+    let writer = preflight(original, &server, Requirements::default())
         .await
         .unwrap();
     let expiry = SystemClock.now().plus(Duration::from_secs(60));
     let nonce = Jti::from_random([3; 16]);
-    writer.consume(&actor, &nonce, expiry).await.unwrap();
+    // A write can be durable even when its acknowledgement misses the
+    // deadline. Report only the stage, verdict and elapsed time. Never
+    // retry it or treat a later successful read as an acknowledgement.
+    let commit_once = async |writer: &Writer, nonce: &Jti, stage: &str| {
+        let started = Instant::now();
+        let result = writer.consume(&actor, nonce, expiry).await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            result,
+            Ok(()),
+            "{stage} nonce admission took {elapsed:?} with a {POSTGRES:?} budget"
+        );
+    };
+    commit_once(&writer, &nonce, "initial").await;
     drop(writer);
-    let restart = config(&server)
-        .open(source.clone(), Requirements::default())
+    let restart = preflight(original, &server, Requirements::default())
         .await
         .unwrap();
     assert_eq!(
@@ -349,10 +378,7 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
     )
     .await;
     assert_eq!(db.sql("SELECT count(*) FROM tatarus_proof.nonce"), "1");
-    restart
-        .consume(&actor, &Jti::from_random([5; 16]), expiry)
-        .await
-        .unwrap();
+    commit_once(&restart, &Jti::from_random([5; 16]), "post-reconnect").await;
     assert_eq!(db.sql("SELECT count(*) FROM tatarus_proof.nonce"), "2");
     drop(restart);
     let federation = Requirements {
@@ -361,44 +387,36 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
     };
     // Proof-only deployments work before the migration. An OIDC service
     // cannot start until both the function and the scoped grant exist.
-    assert!(
-        config(&server)
-            .open(source.clone(), federation)
-            .await
-            .is_err()
-    );
+    assert!(preflight(original, &server, federation).await.is_err());
     db.sql(include_str!(
         "../../../tatarus-exchange-proof/sql/federation.sql"
     ));
-    assert!(
-        config(&server)
-            .open(source.clone(), federation)
-            .await
-            .is_err()
-    );
+    assert!(preflight(original, &server, federation).await.is_err());
     db.sql(
         "GRANT EXECUTE ON FUNCTION tatarus_proof.consume_federated(bytea,bigint) TO proof_writer",
     );
     let open = async || {
         Authority::Postgres(Box::new(
-            config(&server)
-                .open(source.clone(), federation)
-                .await
-                .unwrap(),
+            preflight(original, &server, federation).await.unwrap(),
         ))
     };
     let first = open().await;
     let second = open().await;
     let key = sha256(b"test federation admission");
     let until = SystemClock.now().plus(Duration::from_secs(3500));
+    let started = Instant::now();
     let (a, b) = tokio::join!(
         first.admit_federated(key, until),
         second.admit_federated(key, until)
     );
-    assert!(matches!(
-        (a, b),
-        (Ok(()), Err(ReplayError::AlreadyUsed)) | (Err(ReplayError::AlreadyUsed), Ok(()))
-    ));
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            (&a, &b),
+            (Ok(()), Err(ReplayError::AlreadyUsed)) | (Err(ReplayError::AlreadyUsed), Ok(()))
+        ),
+        "concurrent federation admissions took {elapsed:?} with a {POSTGRES:?} budget each, results {a:?} and {b:?}"
+    );
     drop((first, second));
     let restarted = open().await;
     assert_eq!(
@@ -425,7 +443,7 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
         federation: true,
         cumulative: true,
     };
-    let connect = async || config(&server).open(source.clone(), both).await;
+    let connect = async || preflight(original, &server, both).await;
     assert!(connect().await.is_err());
     db.sql(include_str!(
         "../../../tatarus-exchange-proof/sql/cumulative.sql"
@@ -536,14 +554,7 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
     db.fence_and_promote();
     // A pre-cutover connection cannot mint through the old authority.
     limited::exchange(Some(stale), 75, 20, Direct, 503).await;
-    let promoted = async || {
-        Database {
-            address: db.address,
-            ..config(&server)
-        }
-        .open(source.clone(), both)
-        .await
-    };
+    let promoted = async || preflight(db.address, &server, both).await;
     // The initial backup predates quorum configuration. A writable server
     // alone is insufficient, and the old endpoint must never accept writes.
     assert!(promoted().await.is_err());
@@ -584,9 +595,15 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
     let delayed = promoted().await.unwrap();
     let uncertain = charge(81, 81, 81, 45);
     db.sql_at(db.standby, "SELECT pg_wal_replay_pause()");
+    let started = Instant::now();
     let result = delayed.reserve_mint(&uncertain).await;
+    let elapsed = started.elapsed();
     db.sql_at(db.standby, "SELECT pg_wal_replay_resume()");
     assert_eq!(result, Err(MintReservationError::Unavailable));
+    assert!(
+        elapsed >= POSTGRES,
+        "early failure before the commit deadline"
+    );
     db.sql("SET synchronous_commit=remote_apply; INSERT INTO fixture_ready VALUES (3)");
     assert_eq!(db.sql(count), "6|245");
     assert_eq!(db.sql_at(db.standby, count), "6|245");

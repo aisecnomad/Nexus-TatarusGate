@@ -8,6 +8,11 @@
 //! and whose writer the WAL's grants allow to write that kind of statement. This module is
 //! that reader.
 //!
+//! In replicated mode, create a separate [`IntentFeed::for_quorum_member`] for each
+//! authenticated member. Each cursor advances independently. A provisional intent
+//! occupies a bounded store slot, but only matching copies on a quorum make it
+//! available to a mint. Outcome observations belong to the corresponding reservation.
+//!
 //! [`IntentFeed::pull`] reads one page of records after its cursor from a [`RecordSource`],
 //! verifies each record's envelope and node chain, sorts the verified ones under the grants
 //! ([`VerifiedRecords::from_verified`]), hands every intent and outcome to the service, and
@@ -30,11 +35,12 @@
 
 use tatarus_core::{OperationId, UnixMillis};
 use tatarus_trust::TrustRoots;
+use tatarus_wal::client::QuorumSet;
 use tatarus_wal::reconcile::VerifiedRecords;
 use tatarus_wal::record::WalRecord;
 use tatarus_wal::statement::DispatchIntent;
 use tatarus_wal::wire::ReadResponse;
-use tatarus_wal::{WalAccess, WalProfile};
+use tatarus_wal::{ReplicaSpec, WalAccess, WalProfile};
 
 use crate::service::{IntentRegistration, MintError, OutcomeRegistration, TokenService};
 
@@ -91,6 +97,8 @@ pub struct FeedReport {
     pub records_unverified: usize,
     /// How many verified records were of a kind the service does not act on.
     pub records_skipped: usize,
+    /// Verified observations awaiting matching records from distinct WAL members.
+    pub pending_quorum: usize,
     /// How many intents the service put on record.
     pub intents_stored: usize,
     /// How many intents the service already held, as the same record.
@@ -125,6 +133,7 @@ pub struct FeedReport {
 #[derive(Debug, Clone)]
 pub struct IntentFeed {
     profile: WalProfile,
+    member: Option<(ReplicaSpec, usize)>,
     roots: TrustRoots,
     grants: WalAccess,
     cursor: u64,
@@ -141,7 +150,31 @@ impl IntentFeed {
             cursor: 0,
             page_records: DEFAULT_PAGE_RECORDS,
             profile: WalProfile::PRODUCTION,
+            member: None,
         }
+    }
+
+    /// One cursor of an independently authenticated multi-replica reader.
+    /// The host must keep a fixed membership and authenticate the exact
+    /// selected peer before supplying pages. Never mix topologies on a service.
+    /// Returns None for a peer outside the validated write configuration.
+    #[must_use]
+    pub fn for_quorum_member(
+        roots: TrustRoots,
+        grants: WalAccess,
+        members: &QuorumSet,
+        peer: &ReplicaSpec,
+    ) -> Option<Self> {
+        members.replicas().contains(peer).then(|| Self {
+            member: Some((peer.clone(), members.quorum())),
+            ..Self::new(roots, grants)
+        })
+    }
+
+    /// The exact peer whose pages this reader counts towards a quorum.
+    #[must_use]
+    pub fn quorum_member(&self) -> Option<&ReplicaSpec> {
+        self.member.as_ref().map(|(peer, _)| peer)
     }
 
     /// Require the configured WAL custody profile on this feed alone.
@@ -243,14 +276,23 @@ impl IntentFeed {
                     .saturating_add(sorted.revocations.len()),
             );
             for intent in &sorted.intents {
-                match service.register_durable_intent(intent, now) {
-                    Ok(IntentRegistration::Stored) => {
+                let registration = match &self.member {
+                    Some((peer, quorum)) => {
+                        service.register_replica_intent(intent, now, &peer.identity, *quorum)
+                    }
+                    None => service.register_durable_intent(intent, now).map(Some),
+                };
+                match registration {
+                    Ok(None) => {
+                        report.pending_quorum = report.pending_quorum.saturating_add(1);
+                    }
+                    Ok(Some(IntentRegistration::Stored)) => {
                         report.intents_stored = report.intents_stored.saturating_add(1);
                     }
-                    Ok(IntentRegistration::AlreadyHeld) => {
+                    Ok(Some(IntentRegistration::AlreadyHeld)) => {
                         report.intents_already_held = report.intents_already_held.saturating_add(1);
                     }
-                    Ok(IntentRegistration::Expired) => {
+                    Ok(Some(IntentRegistration::Expired)) => {
                         report.intents_expired = report.intents_expired.saturating_add(1);
                     }
                     Err(MintError::TooManyIntents(operation)) => {
@@ -264,11 +306,20 @@ impl IntentFeed {
                 }
             }
             for outcome in &sorted.outcomes {
-                match service.register_durable_outcome(outcome) {
-                    OutcomeRegistration::Applied { .. } => {
+                let registration = match &self.member {
+                    Some((peer, quorum)) => {
+                        service.register_replica_outcome(outcome, &peer.identity, *quorum)
+                    }
+                    None => Some(service.register_durable_outcome(outcome)),
+                };
+                match registration {
+                    None => report.pending_quorum = report.pending_quorum.saturating_add(1),
+                    Some(OutcomeRegistration::Applied { .. }) => {
                         report.outcomes_applied = report.outcomes_applied.saturating_add(1);
                     }
-                    OutcomeRegistration::NoReservation | OutcomeRegistration::Contradicted => {
+                    Some(
+                        OutcomeRegistration::NoReservation | OutcomeRegistration::Contradicted,
+                    ) => {
                         report.outcomes_ignored = report.outcomes_ignored.saturating_add(1);
                     }
                 }

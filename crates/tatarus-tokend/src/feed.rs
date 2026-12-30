@@ -3,14 +3,13 @@
 //!
 //! Both loops run for the life of the process, never stop on an error, and fail closed while
 //! they are failing: a revocation stream that is down lets the heartbeat age until the mint
-//! path refuses ([`crate::revocation`]), and an intent feed that is down means the service
-//! holds no durable intent to mint a high-impact token against. Neither loop ever widens what
-//! the service allows.
+//! path refuses ([`crate::revocation`]). Independent WAL readers can make progress while one
+//! stalls. A gateway still needs its quorum-acknowledged operation and exact intent digest.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use tatarus_core::Clock;
 use tatarus_revocation_api::{DistributionClient, ReadError};
 use tatarus_revocation_state::revocation::{StreamEvent, unix_ms};
@@ -112,6 +111,7 @@ pub struct IntentPump {
     transport: Arc<MtlsTransport>,
     replica: ReplicaSpec,
     feed: IntentFeed,
+    observed_head: u64,
     endpoint: Arc<TokenEndpoint>,
     clock: Arc<dyn Clock>,
     poll: Duration,
@@ -139,6 +139,7 @@ impl IntentPump {
         Self {
             transport,
             replica,
+            observed_head: feed.cursor(),
             feed,
             endpoint,
             clock,
@@ -153,7 +154,7 @@ impl IntentPump {
             let moved = match self.pull_once().await {
                 Ok(moved) => moved,
                 Err(error) => {
-                    tracing::warn!(%error, "receipt WAL intent feed failed");
+                    tracing::warn!(%error, replica = %self.replica.identity, "receipt WAL intent feed failed");
                     false
                 }
             };
@@ -165,16 +166,39 @@ impl IntentPump {
 
     /// Reads and applies one page. `true` when the cursor moved.
     async fn pull_once(&mut self) -> Result<bool> {
+        ensure!(
+            self.feed
+                .quorum_member()
+                .is_none_or(|peer| peer == &self.replica),
+            "authenticated WAL destination differs from the quorum member"
+        );
         let (after, limit) = self.feed.next_read();
         let page = self
             .transport
             .read_page(&self.replica, after, limit, deadline(READ_TIMEOUT))
             .await
             .context("read a page of the receipt WAL")?;
+        // A network WAL returns unfiltered pages. A position gap, rolled
+        // back head or bogus continuation could hide a conflicting intent.
+        let head = page.last_position;
+        ensure!(
+            valid_page(
+                after,
+                limit,
+                self.observed_head,
+                head,
+                page.next_after,
+                page.records.iter().map(|record| record.position)
+            ),
+            "invalid receipt WAL page"
+        );
         let report = self
             .endpoint
             .apply_intent_page(&mut self.feed, page, self.clock.now())
             .context("apply a page of the receipt WAL")?;
+        // IntentFeed alone advances the cursor. A full registry may have
+        // stopped in the middle of this page, before the first unheld intent.
+        self.observed_head = head;
         if report.records_unverified > 0 || !report.intents_refused.is_empty() {
             tracing::warn!(
                 unverified = report.records_unverified,
@@ -183,5 +207,64 @@ impl IntentPump {
             );
         }
         Ok(self.feed.cursor() != after)
+    }
+}
+
+fn valid_page(
+    after: u64,
+    limit: usize,
+    observed_head: u64,
+    head: u64,
+    next_after: u64,
+    positions: impl ExactSizeIterator<Item = u64>,
+) -> bool {
+    if positions.len() > limit
+        || head < observed_head
+        || next_after > head
+        || (positions.len() == 0 && after < observed_head)
+    {
+        return false;
+    }
+    let mut previous = after;
+    for position in positions {
+        if previous.checked_add(1) != Some(position) {
+            return false;
+        }
+        previous = position;
+    }
+    previous == next_after
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_page;
+
+    #[test]
+    fn only_contiguous_bounded_pages_advance_a_replica_cursor() {
+        let page = |head, next, positions: &[u64]| {
+            valid_page(5, 2, 7, head, next, positions.iter().copied())
+        };
+        assert!(page(7, 7, &[6, 7]));
+        assert!(page(8, 6, &[6]));
+        // A concurrent append need not be on this page. Previously
+        // advertised records, however, must not vanish.
+        assert!(valid_page(5, 2, 5, 8, 5, [].into_iter()));
+        assert!(!page(8, 5, &[]));
+        assert!(!page(6, 6, &[6]));
+        assert!(!page(7, 8, &[6, 7]));
+        assert!(!page(8, 8, &[6, 7, 8]));
+        assert!(!page(8, 8, &[6, 8]));
+        assert!(!page(8, 7, &[7, 6]));
+        assert!(!page(8, 6, &[6, 6]));
+        assert!(!page(8, 5, &[5]));
+        assert!(!page(8, 7, &[]));
+        assert!(!valid_page(
+            u64::MAX,
+            1,
+            u64::MAX,
+            u64::MAX,
+            0,
+            [0].into_iter()
+        ));
     }
 }

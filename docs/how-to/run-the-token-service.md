@@ -188,7 +188,7 @@ The members that carry a security decision:
 | `receipt_wal.node_key` or `receipt_wal.node_pkcs11`, plus `node_chain` | Choose exactly one source. A file key always has evaluation custody. Hardware signing requires the [dedicated token settings](#hardware-audit-signing). The chain must certify this key under the pinned roots for the service's SPIFFE ID. |
 | `revocation.entry_key`, `freshness_key` | Two different keys. The replica refuses a heartbeat that the entry key signed. |
 | `replay` | `"none"` (the default) refuses every gateway-forwarded exchange that carries an agent's proof, so high-assurance routes are not served. `"single_replica_memory"` serves them with a nonce store in memory, which forgets every nonce at restart. Configure the [PostgreSQL writer](token-proof-replay.md) for durable replay protection of proofs and [signed federated roots](configure-federated-roots.md#retain-replay-decisions-across-restarts) ([TD7](../kernel/known-limits.md#tatarus-tokend)). |
-| `intent_feed` | Required for gateway operation exchanges. Configure the Receipt WAL replica and authorised intent writers. The service waits within the request deadline for the exact operation and record digest. An absent or mismatched intent grants no authority. The service reads no other replica, so it refuses every new operation while that one is away ([TD20](../kernel/known-limits.md#tatarus-tokend)). |
+| `intent_feed` | Required for gateway operation exchanges. Configure the Receipt WAL replica and authorised intent writers. The service waits within the request deadline for the exact operation and record digest. An absent or mismatched intent grants no authority. With `all_replicas` omitted or false, the service reads only `replica`. For a replicated route set `intent_feed.all_replicas` to true, match `replica` to a member of `receipt_wal.replicas` by host, port and SPIFFE ID, and authorise reads on every member. Each reader tracks its own cursor. In multi-reader mode, the service requires a matching verified digest from `receipt_wal.quorum` distinct members before it can mint against an intent or apply an outcome. The processor still needs its own write acknowledgements. Keep membership fixed while a service holds live operations ([TD20](../kernel/known-limits.md#tatarus-tokend)). |
 | `approval_desk` | Optional. Hosts the mTLS Approval Desk (`DeskApi`) on a dedicated listener distinct from `bind` and transfers approved tickets strictly in-process into `TokenEndpoint::hold_approval_ticket` ([Hosted Approval Desk](#hosted-approval-desk-opt-in)). Requires explicit `replay` and `intent_feed`. |
 | `request_timeout_ms` | The process's own deadline for a whole request, 250 by default, 2000 at most: reading the body, waiting for the service, minting and writing the mint record. The caller's deadline cannot lengthen it. A request that waited for the service past it is shed as `overloaded` and mints nothing, and a token whose record is not acknowledged by it is withheld. `receipt_wal.deadline_ms`, how long the process waits on the log, must be between 1 and this value. |
 
@@ -580,6 +580,15 @@ Never retry an uncertain business action under a new operation ID without
 first resolving its outcome. For rollback, close limited routes and retain
 the table and WAL. An old binary cannot enforce the shared totals.
 
+With `intent_feed.all_replicas` enabled, each signed outcome needs its own
+quorum. The initial dispatch, resend and status lookup are separate records.
+An inconclusive resend keeps the local reservation charged. A status lookup
+can settle it once both the original unknown outcome and the lookup result
+have enough matching copies, in either delivery order. Conflicting reports
+before settlement keep the charge in place. The hosted feed grants writer
+access only, so it cannot accept a person's decision as a resolution.
+Releasing a local reservation leaves the shared database charge intact.
+
 ### Recover a limited writer
 
 Drain affected routes. Establish that the candidate has replayed the last
@@ -602,6 +611,14 @@ server and client binaries on PATH.
 ```sh
 cargo test --locked -p tatarus-tokend --lib -- --ignored --exact replay::replicated::postgres_nonce_survives_writer_restart_and_refuses_lost_session
 ```
+
+Run the drill separately from compiler and other CPU-intensive workloads.
+The production deadline remains 50 ms, including synchronous replication.
+A throttled worker can miss it even on loopback. Record any unavailable
+response under load as an availability failure and inspect scheduling and
+standby lag before making a capacity claim. The fixture allows up to four
+attempts at read-only connection setup on deadline expiry. It never retries
+a potentially successful transaction to get a passing result.
 
 Expect one passing case. It stops and fences the original primary, promotes
 its physical standby and starts a replacement standby at the former writer

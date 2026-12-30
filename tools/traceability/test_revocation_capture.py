@@ -307,6 +307,83 @@ class RevocationCapture(unittest.TestCase):
                 self.archive(capture.encode(dict(self.receipt, profile=other)), refusal="line 1")
                 self.assertEqual(self.cli("status")["records"], 0)
 
+    def publish(self, offset, **changes):
+        path = self.root / f"{self.start + offset * capture.MINUTE}.json"
+        path.write_bytes(self.minute(offset, **changes))
+        path.chmod(0o600)
+        return path
+
+    def follow(self, *options, refusal=None):
+        return self.cli("follow", self.root, "--start-ms", self.start, *options, refusal=refusal)
+
+    def test_follow_resumes_exactly_one_window_and_preserves_every_minute(self):
+        self.start_series("test-environment", 60)
+        for index in range(60):
+            self.publish(index)
+        self.assertEqual(self.follow("--minutes", 2)["imported"], 2)
+        result = self.follow()
+        self.assertEqual((result["imported"], result["matched"]), (58, 2))
+        self.assertEqual(result["end_exclusive_ms"], self.end)
+        self.assertTrue(self.cli("status")["complete_population"])
+        self.assertFalse(self.output.exists())
+        self.follow("--minutes", 61, refusal="series length")
+
+    def test_follow_does_not_skip_missing_conflicting_or_failed_observations(self):
+        self.publish(0)
+        self.publish(2)
+        self.follow(refusal="missing receipt")
+        self.assertEqual(self.cli("status")["records"], 1)
+        self.publish(1, last_mint_ns=1)
+        self.follow(refusal="failed minute retained")
+        self.follow(refusal="previously failed minute")
+        self.publish(1)
+        self.follow(refusal="conflicting")
+        report = self.cli("status")
+        self.assertEqual(report["records"], 2)
+        self.assertEqual(report["failed_slots_ms"], [self.start + capture.MINUTE])
+
+    def test_follow_binds_utc_slot_and_refuses_untrusted_files(self):
+        first = self.publish(0)
+        first.write_bytes(self.minute(1))
+        self.follow(refusal="consecutive")
+        first.chmod(0o644)
+        self.follow(refusal="private minute receipt")
+        first.unlink()
+        first.symlink_to(self.publish(1))
+        self.follow(refusal="private minute receipt")
+        self.follow("--grace-ms", 0, refusal="grace period")
+        self.start += 1
+        self.follow(refusal="expected a UTC minute")
+        self.assertEqual(self.cli("status")["records"], 0)
+
+    def test_follow_waits_for_close_and_publication_without_holding_a_write_lock(self):
+        now = (self.start + capture.MINUTE - 500) * 1_000_000
+        waits = []
+
+        def advance(seconds):
+            nonlocal now
+            waits.append(seconds)
+            now += int(seconds * 1_000_000_000)
+            if len(waits) == 2:
+                self.assertEqual(self.cli("status")["records"], 0)
+                self.publish(0)
+
+        with (patch("time.time_ns", side_effect=lambda: now),
+              patch("time.monotonic_ns", side_effect=lambda: now),
+              patch("time.sleep", side_effect=advance)):
+            self.assertEqual(self.follow("--minutes", 1)["imported"], 1)
+        self.assertEqual(waits, [1, 1])
+
+    def test_follow_stops_on_a_clock_step_or_expired_grace_period(self):
+        now = (self.start + capture.MINUTE) * 1_000_000
+        with (patch("time.time_ns", return_value=now),
+              patch("time.monotonic_ns", side_effect=[0, 2_000_000_000])):
+            self.follow(refusal="clock stepped")
+        with (patch("time.time_ns", side_effect=[now, now, now, now + 100_000_000]),
+              patch("time.sleep") as wait):
+            self.follow("--grace-ms", 100, refusal="missing receipt")
+            wait.assert_called_once_with(0.1)
+
     def test_short_window_records_and_exports_exactly_sixty_closed_minutes(self):
         self.start_series("test-environment", 60)
         self.assertEqual(self.cli("status")["missing_minutes"], 60)

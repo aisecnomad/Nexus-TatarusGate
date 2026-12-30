@@ -27,11 +27,12 @@ use tatarus_crypto::{SignatureAlgorithm, sha256};
 use tatarus_net::PeerIdentity;
 use tatarus_token::{Counter, IntentField, MintError as CoreMintError, SpendError};
 use tatarus_token_service::{
-    CatalogError, CumulativeLimit, ExchangeCaller, ExchangeRequest, IntentRegistration,
-    MinimalEntryCatalogDoc, MintError, MintedToken, OutcomeRegistration, RenewalRequest,
-    RevocationSet, TokenService,
+    CatalogError, CumulativeLimit, ExchangeCaller, ExchangeRequest, FeedReport, IntentFeed,
+    IntentRegistration, MinimalEntryCatalogDoc, MintError, MintedToken, OutcomeRegistration,
+    RenewalRequest, RevocationSet, TokenService,
 };
-use tatarus_wal::statement::{DispatchIntent, DispatchOutcome};
+use tatarus_wal::Statement;
+use tatarus_wal::statement::{DispatchIntent, DispatchOutcome, Resolution};
 
 const ARGUMENT: &str = "amount_minor";
 /// The ceiling of `refund.create`: 5,000.00 in a window.
@@ -585,6 +586,158 @@ fn a_backend_whose_entry_marks_no_tool_is_exchanged_for_as_before() {
 }
 
 // What the outcome does.
+
+fn readers(refunds: &Refunds) -> [IntentFeed; 3] {
+    use support::wal::grants;
+    use tatarus_net::Address;
+    use tatarus_wal::{QuorumSet, ReplicaSpec};
+
+    let peers = [7001, 7002, 7003].map(|port| ReplicaSpec {
+        address: Address::new("127.0.0.1", port).unwrap(),
+        identity: spiffe("tatarus-system", &format!("wal-{port}")),
+    });
+    let members = QuorumSet::new(peers.to_vec(), 2).unwrap();
+    peers.each_ref().map(|peer| {
+        IntentFeed::for_quorum_member(refunds.wal.roots(), grants(), &members, peer).unwrap()
+    })
+}
+
+fn deliver(refunds: &mut Refunds, feed: &mut IntentFeed, statement: &Statement) -> FeedReport {
+    let position = feed.cursor().checked_add(1).unwrap();
+    let page = tatarus_wal::wire::ReadResponse {
+        records: vec![refunds.wal.wire(&engine(), statement, position)],
+        next_after: position,
+        last_position: position,
+    };
+    feed.apply_page(page, &mut refunds.svc, T0).unwrap()
+}
+
+#[test]
+fn a_signed_status_check_after_an_inconclusive_resend_releases_both_debits() {
+    let mut refunds = Refunds::new();
+    let [mut first, mut second, mut third] = readers(&refunds);
+    let request = refund(300_000);
+    let intent = Statement::Intent(refunds.intent(1, REFUND, &request, T0));
+    assert_eq!(deliver(&mut refunds, &mut first, &intent).pending_quorum, 1);
+    assert_eq!(
+        deliver(&mut refunds, &mut second, &intent).intents_stored,
+        1
+    );
+    refunds
+        .exchange(T0, |req| {
+            req.operation_binding = Some((op(1), sha256(&request)));
+            req.canonical_request = Some(request.clone());
+        })
+        .unwrap();
+
+    let report = |outcome, resolved_by| {
+        Statement::Outcome(DispatchOutcome {
+            operation_id: op(1),
+            node: engine(),
+            time: T0,
+            outcome,
+            backend_reference: None,
+            response_withheld: false,
+            resolved_by,
+        })
+    };
+    let initial = report(Outcome::Unknown, None);
+    let resend = report(Outcome::Unknown, Some(Resolution::Resend));
+    let lookup = report(Outcome::Rejected, Some(Resolution::StatusLookup));
+    // Independent feeds can deliver the lookup before a delayed copy
+    // of the initial outcome. The lookup alone cannot settle either debit.
+    for statement in [&initial, &resend, &lookup] {
+        assert_eq!(
+            deliver(&mut refunds, &mut first, statement).pending_quorum,
+            1
+        );
+    }
+    for statement in [&resend, &lookup] {
+        assert_eq!(
+            deliver(&mut refunds, &mut third, statement).pending_quorum,
+            1
+        );
+    }
+    assert_eq!(refunds.reservations(), 2);
+    assert_eq!(
+        deliver(&mut refunds, &mut second, &initial).outcomes_applied,
+        1
+    );
+    assert_eq!(refunds.reservations(), 0);
+}
+
+/// A limited mint backed by a quorum keeps both debits until a quorum also
+/// confirms the rejection. Neither replaying one replica nor presenting the
+/// same attested outcome to the single-reader API can free the budget.
+#[test]
+fn a_quorum_mint_requires_independent_replicas_to_release_the_amount() {
+    let mut refunds = Refunds::new();
+    let [mut first, mut second, _] = readers(&refunds);
+    let request = refund(300_000);
+    let exchange = |refunds: &mut Refunds, n| {
+        refunds.exchange(T0, |req| {
+            req.operation_binding = Some((op(n), sha256(&request)));
+            req.canonical_request = Some(request.clone());
+        })
+    };
+    for n in [1, 2] {
+        let intent = Statement::Intent(refunds.intent(n, REFUND, &request, T0));
+        assert_eq!(deliver(&mut refunds, &mut first, &intent).pending_quorum, 1);
+        assert!(matches!(
+            exchange(&mut refunds, n),
+            Err(MintError::CoreMint(CoreMintError::NoIntent))
+        ));
+        assert_eq!(
+            deliver(&mut refunds, &mut second, &intent).intents_stored,
+            1
+        );
+    }
+    exchange(&mut refunds, 1).unwrap();
+    assert_eq!(refunds.reservations(), 2);
+    let rejection = |n| {
+        Statement::Outcome(DispatchOutcome {
+            operation_id: op(n),
+            node: engine(),
+            time: T0,
+            outcome: Outcome::Rejected,
+            backend_reference: None,
+            response_withheld: false,
+            resolved_by: None,
+        })
+    };
+    let rejected = rejection(1);
+    for _ in 0..2 {
+        assert_eq!(
+            deliver(&mut refunds, &mut first, &rejected).pending_quorum,
+            1
+        );
+    }
+    assert_eq!(
+        refunds.outcome(1, Outcome::Rejected, T0),
+        OutcomeRegistration::Contradicted
+    );
+    assert_eq!(refunds.reservations(), 2);
+    assert!(over_limit(&exchange(&mut refunds, 2)));
+    assert_eq!(
+        deliver(&mut refunds, &mut second, &rejected).outcomes_applied,
+        1
+    );
+    assert_eq!(refunds.reservations(), 0);
+    let second_mint = exchange(&mut refunds, 2).unwrap();
+
+    // A definitively declined provisional charge drops a pending ballot too.
+    let declined = rejection(2);
+    assert_eq!(
+        deliver(&mut refunds, &mut first, &declined).pending_quorum,
+        1
+    );
+    refunds.svc.discard_declined_charge(&second_mint);
+    assert_eq!(refunds.reservations(), 0);
+    assert_eq!(
+        deliver(&mut refunds, &mut second, &declined).outcomes_ignored,
+        1
+    );
+}
 
 /// The outcome that closes the call moves its reservations: a rejected or unsent call stops
 /// counting and its amount is free again, a committed one counts for good, and an outcome

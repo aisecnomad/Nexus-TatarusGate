@@ -11,6 +11,7 @@ use tatarus_token::{
 use tatarus_wal::statement::{MintKind, MintRecord, Scopes};
 
 use super::ActiveMintSession;
+use crate::service::outcome_quorum::ReservedOperation;
 
 impl MintPorts for ActiveMintSession<'_> {
     fn read_intent(&mut self, operation: &OperationId) -> Result<Option<Intent>, Unavailable> {
@@ -70,7 +71,7 @@ impl MintPorts for ActiveMintSession<'_> {
         if self.store.lineages.contains_key(&child_jti) {
             return Ok(Committed::JtiTaken);
         }
-        if let Some(res) = &commit.reserve {
+        let outcome_quorum = if let Some(res) = &commit.reserve {
             if self.store.reserved_ops.contains_key(res.operation) {
                 return Ok(Committed::OperationTaken);
             }
@@ -80,7 +81,15 @@ impl MintPorts for ActiveMintSession<'_> {
                     return Ok(Committed::Conflict);
                 }
             }
-        }
+            self.store
+                .intent_for(res.operation)
+                .ok_or(Unavailable)?
+                .witnesses
+                .as_ref()
+                .map(|votes| votes.quorum)
+        } else {
+            None
+        };
 
         // One operation has one token. It is asked here, where the token's records are
         // stored, so that the answer and the mark below are one step.
@@ -132,7 +141,10 @@ impl MintPorts for ActiveMintSession<'_> {
         if let Some(res) = &commit.reserve {
             self.store.reserved_ops.insert(
                 res.operation.clone(),
-                res.totals.iter().map(|(key, _)| key.clone()).collect(),
+                ReservedOperation::new(
+                    res.totals.iter().map(|(key, _)| key.clone()).collect(),
+                    outcome_quorum,
+                ),
             );
             for (key, _) in res.totals {
                 let entry = self
