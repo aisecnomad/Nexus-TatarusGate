@@ -431,5 +431,122 @@ class TestCli(unittest.TestCase):
         self.assertNotRegex(script, r"mktemp[^\n]*X+\.")
 
 
+class ReviewPlan(unittest.TestCase):
+    """Run the owner procedure against a file-backed, isolated gh stand-in."""
+
+    def setUp(self):
+        import os
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = pathlib.Path(tmp.name)
+        self.live = live_export()
+        review = self.live["rules"][PULL_REQUEST]["parameters"]
+        review["required_approving_review_count"] = 0
+        review["require_last_push_approval"] = False
+        self.owner = {"type": "User", "id": 1, "permissions": {"push": True}}
+        self.put("users", [[self.owner], [dict(self.owner, id=2)]])
+        self.put("first", self.live)
+        self.put("second", self.live)
+        self.put("response", live_export())
+        self.env = {"PATH": tmp.name + os.pathsep + os.environ["PATH"], "TMPDIR": tmp.name}
+        gh = self.directory / "gh"
+        gh.write_text(
+            """#!/bin/sh
+set -eu
+cd "$TMPDIR"
+echo "$*" >> calls
+case "$2" in
+  */collaborators*)
+    test "$3" = --paginate && test "$4" = --slurp || exit 4
+    cat users ;;
+  */rulesets/28669761)
+    if [ "$#" = 6 ] && [ "$4" = PUT ]; then
+      cp "$6" payload
+    elif [ "$#" != 2 ]; then
+      exit 5
+    elif [ -f payload ]; then
+      cat response
+    elif [ -f seen ]; then
+      cat second
+    else
+      touch seen
+      cat first
+    fi ;;
+  *) exit 6 ;;
+esac
+""",
+            encoding="utf-8",
+        )
+        gh.chmod(0o700)
+
+    def put(self, name, data):
+        (self.directory / name).write_text(json.dumps(data), encoding="utf-8")
+
+    def invoke(self, *args):
+        return subprocess.run(
+            ["bash", "tools/governance/apply-review-gate.sh", *args],
+            cwd=ROOT, env=self.env, capture_output=True, text=True,
+        )
+
+    def test_default_and_explicit_plan_only_read_the_ruleset(self):
+        for args in ([], ["--plan"]):
+            result = self.invoke(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {
+                "applied": False,
+                "repository": self.live["source"],
+                "ruleset_id": self.live["id"],
+                "changes": {
+                    "required_approving_review_count": {"from": 0, "to": 1},
+                    "require_last_push_approval": {"from": False, "to": True},
+                },
+            })
+        calls = (self.directory / "calls").read_text().splitlines()
+        self.assertEqual(calls, ["api repos/aisecnomad/Nexus-TatarusGate/rulesets/28669761"] * 2)
+        self.assertNotEqual(self.invoke("--check").returncode, 0)
+        self.assertNotEqual(self.invoke("--plan", "--apply").returncode, 0)
+        self.assertFalse((self.directory / "payload").exists())
+
+    def test_no_bot_duplicate_reader_or_unverified_second_account(self):
+        for second in (
+            self.owner, dict(self.owner, id=2, type="Bot"), dict(self.owner, id=True),
+            dict(self.owner, id=2, permissions={"push": "true"}),
+            dict(self.owner, id=2, permissions={"push": False}), {},
+        ):
+            with self.subTest(second=second):
+                self.put("users", [[self.owner], [second]])
+                self.assertNotEqual(self.invoke("--apply").returncode, 0)
+                self.assertFalse((self.directory / "payload").exists())
+
+    def test_wrong_target_and_drift_fail_before_put(self):
+        self.put("first", dict(self.live, id=1))
+        self.assertNotEqual(self.invoke("--plan").returncode, 0)
+        (self.directory / "seen").unlink()
+        self.put("first", self.live)
+        self.put("second", live_export())
+        self.assertIn("settings changed", self.invoke("--apply").stderr)
+        self.assertFalse((self.directory / "payload").exists())
+
+    def test_apply_preserves_stronger_settings_and_checks_returned_payload(self):
+        self.live["rules"][PULL_REQUEST]["parameters"]["require_code_owner_review"] = True
+        self.put("first", self.live)
+        self.put("second", self.live)
+        # The simulated server silently drops the stricter code-owner setting.
+        result = self.invoke("--apply")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("settings changed", result.stderr)
+        payload = json.loads((self.directory / "payload").read_text())
+        self.assertTrue(payload["rules"][PULL_REQUEST]["parameters"]["require_code_owner_review"])
+
+    def test_explicit_apply_with_two_direct_users_on_separate_pages(self):
+        result = self.invoke("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((self.directory / "payload").read_text()), EXPECTED)
+        backup, = self.directory.glob("tatarusgate-ruleset-backup.*")
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(backup.read_text()), self.live)
+
+
 if __name__ == "__main__":
     unittest.main()
