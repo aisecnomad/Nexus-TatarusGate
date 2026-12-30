@@ -41,13 +41,15 @@ IMAGE = re.compile(r"[^\s@]+@(sha256:[0-9a-f]{64})")
 # A shared services image alone does not identify the program. These are the
 # commands and first arguments in the chart's workloads.yaml and tg.roleArgs.
 COMMANDS = {
-    "gateway": ("envoy", "-c"),
-    "processor": ("tatarus-extproc-server", "serve"),
-    "connector": ("tatarus-connector", "serve"),
-    "backend": ("tatarus-connector", "backend"),
-    "tokend": ("tatarus-tokend", "serve"),
-    "revocation": ("tatarusctl", "serve"),
-    "wal": ("tatarus-wald", "serve"),
+    "gateway": ("/usr/local/bin/envoy", "-c"),
+    "processor": ("/usr/local/bin/tatarus-extproc-server", "serve"),
+    "opa": ("/opa", "run"),
+    "receipt-ledger": ("/usr/local/bin/tatarusctl", "receipt-ledger"),
+    "connector": ("/usr/local/bin/tatarus-connector", "serve"),
+    "backend": ("/usr/local/bin/tatarus-connector", "backend"),
+    "tokend": ("/usr/local/bin/tatarus-tokend", "serve"),
+    "revocation": ("/usr/local/bin/tatarusctl", "serve"),
+    "wal": ("/usr/local/bin/tatarus-wald", "serve"),
 }
 PILOT = "--engineering-approval-pilot"
 TEST_OPTIONS = {PILOT, "--test-environment-approval-listen", "--test-environment-evaluation-custody"}
@@ -238,10 +240,11 @@ def containers(pod: dict) -> dict[str, dict]:
 
 def given(args: list[str], option: list[str]) -> bool:
     """Whether a program is started with this option, once and with this value."""
-    names = {option[0]}
-    if option[0] in ("--security-adapters", "--evaluation-adapters"):
+    flag = option[0].partition("=")[0]
+    names = {flag}
+    if flag in ("--security-adapters", "--evaluation-adapters"):
         names = {"--security-adapters", "--evaluation-adapters"}
-    if option[0] in ("--node-key", "--node-pkcs11"):
+    if flag in ("--node-key", "--node-pkcs11"):
         names = {"--node-key", "--node-pkcs11"}
     if option[0] in ("--grant-counter-dir", "--grant-counter-postgres"):
         names = {"--grant-counter-dir", "--grant-counter-postgres"}
@@ -252,14 +255,42 @@ def given(args: list[str], option: list[str]) -> bool:
 def check_command(name: str, container: str, image: dict, deployment, qualification: str) -> list[str]:
     """Check the program, its mode and the options pinned by this deployment."""
     refusals = []
-    binary, first = ("tatarusctl", "stage-runtime") if container.startswith("stage-") else COMMANDS[container]
+    binary, first = ("/usr/local/bin/tatarusctl", "stage-runtime") if container.startswith("stage-") else COMMANDS[container]
     args = image["args"]
     # The chart passes literal arguments. Kubelet expands $(VAR) before
     # exec, so an inventory containing it cannot identify the options.
     if not isinstance(args, list) or not all(isinstance(arg, str) and "$(" not in arg for arg in args):
         args = []
-    if image["command"] != [f"/usr/local/bin/{binary}"] or args[:1] != [first]:
+    if image["command"] != [binary] or args[:1] != [first]:
         refusals.append(f"{name}/{container} is not started with the chart's command")
+    if container == "opa" and args != [
+        "run",
+        "--server",
+        "--addr=unix:///run/opa/private/opa.sock",
+        "--unix-socket-perm=660",
+        "--skip-version-check",
+        "/run/opa/policy",
+    ]:
+        refusals.append(f"{name}/opa passes unexpected arguments")
+    if container == "receipt-ledger":
+        expected_flags = {
+            "--socket",
+            "--processor-uid",
+            "--socket-group",
+            "--state-dir",
+            "--trust-roots",
+            "--trust-roots-sha256",
+            "--node-chain",
+            "--ledger-identity",
+        }
+        seen_flags = [arg.partition("=")[0] for arg in args[2::2]]
+        if (
+            args[:2] != ["receipt-ledger", "serve"]
+            or len(args) != 2 + 2 * len(expected_flags)
+            or set(seen_flags) != expected_flags
+            or any("=" in arg for arg in args[2::2])
+        ):
+            refusals.append(f"{name}/receipt-ledger passes unexpected arguments")
     flags = {arg.partition("=")[0] for arg in args}
     if flags & TEST_OPTIONS and not (qualification == profile.TEST_ENVIRONMENT
                                      and container == "processor" and deployment.adapters and PILOT in flags):

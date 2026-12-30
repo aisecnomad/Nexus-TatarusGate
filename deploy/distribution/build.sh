@@ -76,10 +76,17 @@ if [[ ! $envoy_index =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$ ]]; then
     echo "The packaged chart must name the Envoy image by digest." >&2
     exit 1
 fi
+opa_index=$("$helm" show values "$stage"/out/tatarusgate-*.tgz --jsonpath '{.images.opa}')
+if [[ ! $opa_index =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$ ]]; then
+    echo "The packaged chart must name the OPA image by digest." >&2
+    exit 1
+fi
 docker buildx imagetools inspect --raw "$envoy_index" > "$stage/envoy-index.json"
+docker buildx imagetools inspect --raw "$opa_index" > "$stage/opa-index.json"
 python3 -I deploy/distribution/manifest.py "$stage/out" --binary-source "$SOURCE_COMMIT" \
     --packaging-source "$SOURCE_COMMIT" \
-    --envoy-image "$envoy_index" --envoy-index "$stage/envoy-index.json"
+    --envoy-image "$envoy_index" --envoy-index "$stage/envoy-index.json" \
+    --opa-image "$opa_index" --opa-index "$stage/opa-index.json"
 (cd "$stage/out" && sha256sum --check --strict SHA256SUMS)
 check_source
 mv -nT -- "$stage/out" "$out"

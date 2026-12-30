@@ -12,7 +12,11 @@ fips = ["tatarus-crypto/fips", "tatarus-net/fips"]
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
 clap.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

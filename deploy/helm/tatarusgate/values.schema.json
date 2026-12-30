@@ -16,7 +16,12 @@
         {"not": {"required": ["gateway"]}}
       ]
     },
-    "spiffeId": {"type": "string", "pattern": "^spiffe://[a-z0-9._-]+/[A-Za-z0-9._/-]+$"},
+    "claimRoleNames": {
+      "type": "object",
+      "propertyNames": {"enum": ["processor", "connector", "tokend", "revocation", "wal-0", "wal-1", "wal-2", "receipt-ledger"]},
+      "additionalProperties": {"$ref": "#/definitions/name"}
+    },
+    "spiffeId": {"type": "string", "pattern": "^spiffe://[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)*(?:/[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)+$"},
     "httpsUri": {"type": "string", "pattern": "^https://[a-z0-9].+$"},
     "labels": {"type": "object", "additionalProperties": {"type": "string"}},
     "callerSelectors": {
@@ -31,8 +36,12 @@
   "required": ["images", "trustRootsSha256", "trustDomain", "identities", "issuer", "resource", "route", "revocationCluster", "refreshWorkingCertificates", "imagePullPolicy", "bootstrap", "storage", "wal", "walAccess", "client", "tokenEntry"],
   "properties": {
     "images": {
-      "type": "object", "additionalProperties": false, "required": ["services", "envoy"],
-      "properties": {"services": {"$ref": "#/definitions/digestImage"}, "envoy": {"$ref": "#/definitions/digestImage"}}
+      "type": "object", "additionalProperties": false, "required": ["services", "envoy", "opa"],
+      "properties": {
+        "services": {"$ref": "#/definitions/digestImage"},
+        "envoy": {"$ref": "#/definitions/digestImage"},
+        "opa": {"$ref": "#/definitions/digestImage"}
+      }
     },
     "imagePullPolicy": {"enum": ["Always", "IfNotPresent", "Never"]},
     "trustRootsSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
@@ -61,9 +70,10 @@
     },
     "identitySecrets": {"$ref": "#/definitions/roleNames"},
     "configMaps": {"$ref": "#/definitions/statefulRoleNames"},
-    "existingClaims": {"$ref": "#/definitions/statefulRoleNames"},
+    "existingClaims": {"$ref": "#/definitions/claimRoleNames"},
     "backendCredentialSecret": {"$ref": "#/definitions/name"},
     "backendSeedConfigMap": {"$ref": "#/definitions/name"},
+    "opaPolicyConfigMap": {"$ref": "#/definitions/name"},
     "tokenKeyStoreSecret": {"$ref": "#/definitions/name"},
     "envoyClientSecret": {"$ref": "#/definitions/name"},
     "bootstrap": {
@@ -159,7 +169,7 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "image": {"type": "string", "pattern": "^$|^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$"},
-        "spiffeId": {"type": "string", "pattern": "^$|^spiffe://[a-z0-9._-]+/[A-Za-z0-9._/-]+$"},
+        "spiffeId": {"type": "string", "pattern": "^$|^spiffe://[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)*(?:/[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)+$"},
         "identitySecret": {"$ref": "#/definitions/name"},
         "origin": {"type": "string", "pattern": "^$|^https://[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]{1,5})?$"},
         "originSecret": {"$ref": "#/definitions/name"},
@@ -214,7 +224,7 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "schedule": {"type": "string", "minLength": 1},
-        "spiffeId": {"type": "string", "pattern": "^$|^spiffe://[a-z0-9._-]+/[A-Za-z0-9._/-]+$"},
+        "spiffeId": {"type": "string", "pattern": "^$|^spiffe://[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)*(?:/[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)+$"},
         "identitySecret": {"$ref": "#/definitions/name"},
         "configMap": {"$ref": "#/definitions/name"},
         "checkpointKeySecret": {"$ref": "#/definitions/name"},

@@ -58,9 +58,9 @@ pub use chain::{
     CountersignedCheckpoint, EvidencePack, GapStatus, LEDGER_COUNTERSIGNATURE_PAYLOAD_TYPE,
     LEDGER_COUNTERSIGNATURE_SCHEMA, LEDGER_QUARANTINE_PAYLOAD_TYPE, LEDGER_QUARANTINE_SCHEMA,
     LagAlert, LedgerCountersignaturePayload, LedgerError, LedgerQuarantinePayload,
-    MAX_RECEIPT_CLOCK_SKEW, NodeInstanceId, NodeStreamState, QuarantineRefusal,
-    QuarantinedCheckpoint, ReceiptBody, ReceiptDecision, ReceiptEnvelopePayload, ReplicaLimits,
-    SignedCheckpoint, SignedReceipt,
+    MAX_RECEIPT_CLOCK_SKEW, NodeInstanceId, NodeRegistrationUndo, NodeStreamState,
+    QuarantineRefusal, QuarantinedCheckpoint, ReceiptBody, ReceiptDecision, ReceiptEnvelopePayload,
+    ReplicaLimits, SignedCheckpoint, SignedReceipt, StreamUndoPoint,
 };
 pub use enrolment::{
     AuditKeyEnrolmentRequest, EnrolledNodeAuditKey, EnrolmentError, VerifiedSvidAttestation,
