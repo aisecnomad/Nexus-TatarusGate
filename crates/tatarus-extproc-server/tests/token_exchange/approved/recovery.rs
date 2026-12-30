@@ -133,7 +133,12 @@ impl Trial {
         )
     }
 
-    pub(super) async fn recover(self, world: &World, before: usize) {
+    pub(super) async fn recover(
+        self,
+        world: &World,
+        before: usize,
+        journal: &[tatarus_connector::JournalEntry],
+    ) {
         let flushed = self.spool.shutdown(Duration::from_secs(5));
         assert!(
             flushed.flushed && flushed.receipts > 0 && flushed.lost == 0,
@@ -150,6 +155,33 @@ impl Trial {
         assert!(records.outcomes.is_empty());
         assert_eq!(records.intents[0].writer(), &self.writer);
         let intent = records.intents[0].statement();
+        // Independently read the effect committed by the resource. One
+        // receipt and one WAL intent can still refer to the wrong write.
+        let [commit] = journal else {
+            panic!("expected a single resource effect")
+        };
+        let effect = &commit.evidence;
+        assert!(!commit.retracted);
+        assert_eq!(
+            self.ledger.lock().unwrap().recorded_operation_ids(),
+            std::collections::BTreeSet::from([effect.operation.clone()])
+        );
+        assert_eq!(intent.operation_id, effect.operation);
+        assert_eq!(intent.request_digest, effect.request_digest);
+        assert_eq!(intent.approval_h, Some(effect.approval_h));
+        let key = tatarus_canon::canonical_bytes_of(&commit.note.key).unwrap();
+        assert_eq!(
+            intent.idempotency_key_digest,
+            Some(tatarus_crypto::sha256(&key))
+        );
+        let mint = records.mints[0].statement();
+        assert_eq!(mint.operation_id.as_ref(), Some(&effect.operation));
+        assert_eq!(mint.request_digest, Some(effect.request_digest));
+        assert_eq!(mint.approval_h, Some(effect.approval_h));
+        assert_eq!(mint.audience, intent.target);
+        let used = records.approval_uses[0].statement();
+        assert_eq!(used.operation_id, effect.operation);
+        assert_eq!(used.h, effect.approval_h);
         // Reversible writes requiring approval use high-impact recording.
         assert!(intent.high_impact && intent.approval_h.is_some());
         // Evaluate the report past both grace periods. Do not move the

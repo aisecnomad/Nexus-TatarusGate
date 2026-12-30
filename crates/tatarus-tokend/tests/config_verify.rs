@@ -810,6 +810,58 @@ fn a_node_key_from_a_file_is_refused_under_a_chain_that_claims_hardware_custody(
 }
 
 #[test]
+fn the_wal_requires_one_explicit_key_source_and_never_falls_back() {
+    let deployment = Deployment::new();
+    let mut config = deployment.config();
+    let path = deployment.path("wal-hardware.json");
+    config["receipt_wal"]["node_pkcs11"] = json!(path);
+    assert!(refused(deployment.load(&config).map(|_| ())).contains("exactly one"));
+    config["receipt_wal"]["node_key"] = Value::Null;
+    assert!(deployment.load(&config).is_err());
+    config["receipt_wal"]
+        .as_object_mut()
+        .unwrap()
+        .remove("node_key");
+    // The existing software key is still available on disk. Neither check
+    // nor startup may read it in place of a hardware signer.
+    let selected = deployment.load(&config).unwrap();
+    assert!(refused(selected.check()).contains("hardware roots"));
+    assert!(refused(selected.verify()).contains("hardware roots"));
+    config["receipt_wal"]
+        .as_object_mut()
+        .unwrap()
+        .remove("node_pkcs11");
+    assert!(refused(deployment.load(&config).map(|_| ())).contains("exactly one"));
+}
+
+#[test]
+fn hardware_signer_settings_fail_closed_before_any_module_load() {
+    let deployment = Deployment::under(KeyCustody::Hardware);
+    let path = deployment.path("wal-hardware.json");
+    let mut config = deployment.config();
+    config["receipt_wal"]
+        .as_object_mut()
+        .unwrap()
+        .remove("node_key");
+    config["receipt_wal"]["node_pkcs11"] = json!(path);
+    let selected = deployment.load(&config).unwrap();
+    assert!(refused(selected.check()).contains("open the WAL PKCS#11 configuration"));
+    for data in [
+        br#"{"key_label":"a","key_label":"b"}"#.to_vec(),
+        br#"{"module":"/missing","token_label":"wal","key_label":"node","pin_file":"/missing","extra":true}"#.to_vec(),
+        vec![b' '; 65537],
+    ] {
+        fs::write(&path, data).unwrap();
+        assert!(refused(selected.check()).contains("parse the WAL PKCS#11 configuration"));
+    }
+    let settings = json!({"module": deployment.path("missing"), "token_label": "wal",
+                          "pin_file": deployment.path("missing-pin"), "key_label": "audit"});
+    fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    assert!(refused(selected.check()).contains("certified WAL signing key"));
+    assert!(refused(selected.verify()).contains("certified WAL signing key"));
+}
+
+#[test]
 fn a_key_store_that_is_readable_by_others_is_refused() {
     let deployment = Deployment::new();
     let store = deployment.path("km");

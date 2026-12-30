@@ -79,6 +79,9 @@ walAccess:
 # When empty, evaluationAdapters must be explicitly set to true for isolated evaluation.
 securityAdaptersConfig: ""
 evaluationAdapters: false
+# Optional processor ConfigMap filename for an Ed25519 WAL hardware signer.
+# Requires an image with the vendor module and a separate owner-only PIN file.
+processorWalPkcs11Config: ""
 # Optional durable task-grant cumulative counter for the processor.
 # mode: "" (unset), "dir" (single-host GrantJournal), or "postgres" (multi-host PostgresGrantCounter).
 grantCounter:

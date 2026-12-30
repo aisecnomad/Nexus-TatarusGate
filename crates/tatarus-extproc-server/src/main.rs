@@ -130,6 +130,35 @@ enum Command {
     Serve(Box<ServeArgs>),
 }
 
+/// Keep the selected key source constant through every SIGHUP.
+#[derive(clap::Args)]
+#[group(required = true, multiple = false)]
+struct NodeKeyArgs {
+    /// Owner-private raw 32-byte Ed25519 seed for evaluation custody.
+    #[arg(long)]
+    node_key: Option<PathBuf>,
+    /// Trusted JSON settings for an Ed25519 WAL key on a hardware token.
+    #[arg(long)]
+    node_pkcs11: Option<PathBuf>,
+}
+
+impl NodeKeyArgs {
+    fn load(
+        &self,
+        chain: &std::path::Path,
+        roots: &tatarus_trust::TrustRoots,
+        now: tatarus_core::UnixMillis,
+    ) -> Result<(tatarus_wal::NodeSigner, Arc<dyn tatarus_crypto::Signer>)> {
+        match (&self.node_key, &self.node_pkcs11) {
+            (Some(file), None) => Ok(load_node_and_audit_signer(file, chain, roots, now)?),
+            (None, Some(config)) => {
+                tatarus_tokend::config::load_hardware_node_signer(config, chain, roots, now)
+            }
+            _ => bail!("select exactly one node audit key source"),
+        }
+    }
+}
+
 #[derive(clap::Args)]
 struct ServeArgs {
     /// Trusted directory with one independently authorized annotation and three public pins.
@@ -289,10 +318,8 @@ struct ServeArgs {
     /// How long a call waits for its intent to be durable, in milliseconds.
     #[arg(long, default_value_t = 1_000)]
     intent_wait_ms: u64,
-    /// The node's audit key: a raw 32-byte Ed25519 seed that belongs to this
-    /// user and that no one else may read.
-    #[arg(long)]
-    node_key: PathBuf,
+    #[command(flatten)]
+    node_key: NodeKeyArgs,
     /// The chain that certifies the node's audit key, as JSON.
     #[arg(long)]
     node_chain: PathBuf,
@@ -572,13 +599,10 @@ async fn run(args: ServeArgs) -> Result<()> {
         loaded.trust.registry.version(),
         inputs.policy_version().map_or(0, |version| version.0),
     );
-    let (signer, audit_key) = load_node_and_audit_signer(
-        &args.node_key,
-        &args.node_chain,
-        &loaded.trust.roots,
-        clock.now(),
-    )
-    .context("node audit key")?;
+    let (signer, audit_key) = args
+        .node_key
+        .load(&args.node_chain, &loaded.trust.roots, clock.now())
+        .context("node audit key")?;
     let signer = signer.with_profile(wal_profile);
     check_node_identity(&signer, &identity.current()).context("node audit key")?;
     let node = signer.subject().clone();
@@ -829,7 +853,7 @@ struct RuntimeParts {
     listen_addr: std::net::SocketAddr,
     pilot_deadline: Option<tokio::time::Instant>,
     max_in_flight: usize,
-    node_key: PathBuf,
+    node_key: NodeKeyArgs,
     node_chain: PathBuf,
     envoys: BTreeSet<tatarus_core::SpiffeId>,
     identity: Arc<tatarus_net::IdentitySource>,
@@ -1027,12 +1051,12 @@ where
                     ),
                 }
                 let roots = deployment.trust().roots.clone();
-                match load_node_and_audit_signer(&node_key, &node_chain, &roots, clock.now())
+                match node_key
+                    .load(&node_chain, &roots, clock.now())
                     .and_then(|(next_node, next_audit)| {
                         check_node_identity(&next_node, &identity.current())?;
                         Ok((next_node, next_audit))
                     })
-                    .map_err(anyhow::Error::from)
                     .and_then(|(next_node, next_audit)| {
                         if let Some(spool_recorder) = &spool_recorder {
                             recorder.rotate_signer_with(next_node, || {
@@ -1257,5 +1281,28 @@ async fn stopped(mut terminate: Signal, mut interrupt: Signal) {
     tokio::select! {
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
+    }
+}
+
+#[cfg(test)]
+mod node_key_tests {
+    use super::{NodeKeyArgs, Parser};
+
+    #[derive(Parser)]
+    struct Selection {
+        #[command(flatten)]
+        keys: NodeKeyArgs,
+    }
+
+    #[test]
+    fn exactly_one_audit_key_source_is_required() {
+        assert!(Selection::try_parse_from(["test"]).is_err());
+        assert!(
+            Selection::try_parse_from(["test", "--node-key", "a", "--node-pkcs11", "b"]).is_err()
+        );
+        for option in ["--node-key", "--node-pkcs11"] {
+            assert!(Selection::try_parse_from(["test", option, "a"]).is_ok());
+            assert!(Selection::try_parse_from(["test", option, "a", option, "b"]).is_err());
+        }
     }
 }

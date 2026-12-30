@@ -20,6 +20,10 @@
 //!    with `ForwardedProof` → `200 OK` approval-bound JWT carrying `approval == H`
 //!    + durable `ApprovalUse` and `Mint` records on the WAL + single-use
 //!      refusal on replay.
+//! 4. An evaluation-custody annotation on the hosted Desk. The independent
+//!    task and user grants bind the connector request. The Desk hands off
+//!    locally, then strict WAL custody prevents dispatch. No annotation is
+//!    committed and the test authenticators do not represent human consent.
 
 #![allow(
     clippy::unwrap_used,
@@ -108,6 +112,9 @@ use tatarus_wal::{
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
+
+#[path = "deployed_write_ceremony/annotation.rs"]
+mod annotation;
 
 const DOMAIN: &str = "prod.tatarus.internal";
 const ORIGIN: &str = "https://approve.tatarus.internal";
@@ -485,7 +492,7 @@ impl Fixture {
         self.write("entry-catalog.json", &bytes);
     }
 
-    fn registry_bytes(&self, version: u64, alice_revoked: bool) -> Vec<u8> {
+    fn registry_file(&self, version: u64, alice_revoked: bool) -> RegistryFile {
         let enrolled_at = UnixMillis(self.now.0.saturating_sub(60_000));
         let mut backend = BackendEntry::new(
             name("payments-mcp"),
@@ -597,7 +604,7 @@ impl Fixture {
             revoked: alice_revoked,
         };
 
-        let file = RegistryFile::new(version, self.roots.trust_domain().clone(), self.now)
+        RegistryFile::new(version, self.roots.trust_domain().clone(), self.now)
             .with_backend(backend)
             .with_agent(planner)
             .with_agent(agent)
@@ -615,8 +622,11 @@ impl Fixture {
                     from: UnixMillis(self.now.0.saturating_sub(3_600_000)),
                     until: self.now.plus(HOUR.saturating_mul(24)),
                 }]),
-            });
+            })
+    }
 
+    fn registry_bytes(&self, version: u64, alice_revoked: bool) -> Vec<u8> {
+        let file = self.registry_file(version, alice_revoked);
         let [first, second] = &self.reviewers;
         let envelope = sign_registry(&file, &[first, second]).unwrap();
         tatarus_canon::canonical_bytes_of(&envelope).unwrap()
@@ -1292,12 +1302,43 @@ async fn cancelling_hosted_desk_releases_the_version_guard() {
     .expect("cancelled service retained its version lock");
 }
 
-#[tokio::test]
-async fn hosted_approval_desk_runs_mtls_ceremony_hands_off_in_process_and_enforces_sign_count() {
-    let fixture = Fixture::new(KeyCustody::Evaluation, SystemClock.now());
+struct HostedDesk {
+    desk_addr: SocketAddr,
+    wal_addr: SocketAddr,
+    notices: Arc<Mutex<Vec<CapturedNotice>>>,
+    root: TokenResponse,
+    specialist: Arc<WorkloadIdentity>,
+    specialist_cert: IssuedIdentity,
+    shutdown_tx: oneshot::Sender<()>,
+    server_task: tokio::task::JoinHandle<()>,
+    _rev_updates: watch::Sender<()>,
+    wal_stop: oneshot::Sender<()>,
+    rev_stop: oneshot::Sender<()>,
+    notifier_stop: oneshot::Sender<()>,
+}
+
+impl HostedDesk {
+    async fn stop(self) {
+        self.shutdown_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), self.server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        self.wal_stop.send(()).unwrap();
+        self.rev_stop.send(()).unwrap();
+        self.notifier_stop.send(()).unwrap();
+    }
+}
+
+async fn start_hosted_desk(
+    fixture: &Fixture,
+    entry_agent: BackendName,
+    sub: Subject,
+    access: WalAccess,
+) -> HostedDesk {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
 
-    let wal_access = WalAccess::new()
+    let wal_access = access
         .allow_writer(
             fixture.service.clone(),
             [StatementKind::MintRecord, StatementKind::ApprovalUse],
@@ -1305,11 +1346,11 @@ async fn hosted_approval_desk_runs_mtls_ceremony_hands_off_in_process_and_enforc
         .allow_writer(fixture.processor.clone(), [StatementKind::DispatchIntent])
         .allow_reader(fixture.service.clone());
     let (wal_addr, _wal_dir, wal_stop) =
-        start_live_wal(&fixture, clock.clone(), wal_access, WalProfile::PRODUCTION).await;
+        start_live_wal(fixture, clock.clone(), wal_access, WalProfile::PRODUCTION).await;
     let (rev_addr, entry_pub, freshness_pub, _rev_updates, rev_stop) =
-        start_live_revocation(&fixture, clock.clone()).await;
+        start_live_revocation(fixture, clock.clone()).await;
     let (notifier_addr, notices, notifier_stop) =
-        start_webhook_notifier(&fixture, clock.clone()).await;
+        start_webhook_notifier(fixture, clock.clone()).await;
 
     let config_val = fixture.config_json(
         wal_addr.port(),
@@ -1375,15 +1416,16 @@ async fn hosted_approval_desk_runs_mtls_ceremony_hands_off_in_process_and_enforc
         Some(&PodUid::parse("pod-spec-0").unwrap()),
         clock.clone(),
     );
-    drop(specialist_id);
+    let specialist = specialist_id.current();
+    assert_eq!(specialist.spiffe_id(), &fixture.specialist);
     let root_req = RootBody {
         client_id: "web-app".to_owned(),
-        sub: Subject::Service(spiffe("finance", "scheduler")),
-        session_started_at: None,
-        session_ends_at: None,
-        entry_agent: name("planner-agent"),
-        agent_pod_uid: PodUid::parse("pod-spec-0").unwrap(),
-        agent_cnf: ConfirmationBody::X5tS256(sha256(specialist_cert.certificate_der())),
+        session_started_at: sub.as_user().map(|_| fixture.now),
+        session_ends_at: sub.as_user().map(|_| fixture.now.plus(HOUR)),
+        sub,
+        entry_agent,
+        agent_pod_uid: specialist.pod_uid().unwrap().clone(),
+        agent_cnf: ConfirmationBody::X5tS256(*specialist.certificate_thumbprint()),
         audience: name("specialist-agent"),
         tool: None,
         scope: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
@@ -1402,8 +1444,39 @@ async fn hosted_approval_desk_runs_mtls_ceremony_hands_off_in_process_and_enforc
         Some(&serde_json::to_vec(&root_req).unwrap()),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(status, StatusCode::OK);
     let root: TokenResponse = serde_json::from_slice(&body).unwrap();
+
+    HostedDesk {
+        desk_addr,
+        wal_addr,
+        notices,
+        root,
+        specialist,
+        specialist_cert,
+        shutdown_tx,
+        server_task,
+        _rev_updates,
+        wal_stop,
+        rev_stop,
+        notifier_stop,
+    }
+}
+
+#[tokio::test]
+async fn hosted_approval_desk_runs_mtls_ceremony_hands_off_in_process_and_enforces_sign_count() {
+    let fixture = Fixture::new(KeyCustody::Evaluation, SystemClock.now());
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let hosted = Box::pin(start_hosted_desk(
+        &fixture,
+        name("planner-agent"),
+        Subject::Service(spiffe("finance", "scheduler")),
+        WalAccess::new(),
+    ))
+    .await;
+    let desk_addr = hosted.desk_addr;
+    let root = &hosted.root;
+    let notices = &hosted.notices;
 
     // Build distinct mTLS clients for intake (processor), ceremony (verifier), and stranger.
     let (intake_id, _) = fixture.identity_source(&fixture.processor, None, clock.clone());
@@ -1581,14 +1654,7 @@ async fn hosted_approval_desk_runs_mtls_ceremony_hands_off_in_process_and_enforc
     assert!(matches!(replay_err, DeskError::Remote { status: 403, .. }));
 
     // Clean coordinated shutdown of both listeners.
-    shutdown_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), server_task)
-        .await
-        .unwrap()
-        .unwrap();
-    wal_stop.send(()).unwrap();
-    rev_stop.send(()).unwrap();
-    notifier_stop.send(()).unwrap();
+    hosted.stop().await;
 }
 
 struct EndpointHandoff {

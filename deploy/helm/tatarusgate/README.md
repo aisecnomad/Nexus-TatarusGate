@@ -35,7 +35,7 @@ The default Secret and ConfigMap names use the `NAME` prefix. Override role-spec
 | --- | --- |
 | Secret `NAME-gateway-identity` | `tls.crt`, `tls.key` and `ca.crt` for the Envoy listener and its connection to the processor. Envoy does not use this key toward the connector. |
 | Secret `NAME-envoy-client-identity` | `tls.crt` and `tls.key` for the certificate Envoy presents to the connector. The processor mounts the same pair only for token exchange. This SPIFFE ID is `identities.envoyClient`, and the signed entry catalog lists it as the forwarding gateway. Override with `envoyClientSecret`. |
-| Secret `NAME-processor-identity` | Processor server `tls.crt` and `tls.key`, `ca.crt`, and the raw 32-byte audit seed `node.key`. The server certificate's SPIFFE ID is `identities.processor`. Only the processor mounts this private key. |
+| Secret `NAME-processor-identity` | Processor server `tls.crt` and `tls.key`, `ca.crt`, and either the raw 32-byte evaluation audit seed `node.key` or the hardware token PIN file. The server certificate's SPIFFE ID is `identities.processor`. Only the processor mounts this private key. |
 | ConfigMap `NAME-processor-config` | `trust-roots.json`, `registry.json`, `working-certificates.json`, `policy-bundle.json`, `node-chain.json`, plus the two raw Ed25519 public keys `entry.pub` and `freshness.pub`. Use ConfigMap `binaryData` for non-UTF-8 keys. The processor does not start without `working-certificates.json`, even when it then [fetches the current ones](#refresh-working-certificates). |
 | Secret `NAME-connector-identity` | Connector `tls.crt`, `tls.key` and `ca.crt`. |
 | ConfigMap `NAME-connector-config` | `trust-roots.json`, signed `catalog.json`, operator-pinned `versions.json`, and `working-certificates.json`. The connector reads the last one only with `refreshWorkingCertificates: false`. |
@@ -144,6 +144,16 @@ By default `evaluationAdapters` is `false` and `securityAdaptersConfig` is empty
 - **Isolated engineering evaluation:** Set `evaluationAdapters: true` (never combined with `securityAdaptersConfig`) when exercising the governed read pilot without OPA, OpenFGA, receipt spool, or Vault adapters.
 
 For an isolated revocation exercise, set `revocationDrillTiming: true` alongside `evaluationAdapters: true`. The revocation authority then logs the journal head and a local monotonic timestamp for each new durable kill. Timing is off by default. A commit timestamp alone cannot establish when a gateway stopped processing the transaction.
+
+## Hardware audit keys
+
+Set `processorWalPkcs11Config` to a file name in the processor ConfigMap to
+select `--node-pkcs11`. The default empty value selects `--node-key`.
+Configure the Token Service independently with `receipt_wal.node_pkcs11`.
+Use separate provisioned node keys, the corresponding node certificates
+and an owner-private PIN file in each identity Secret. The engineering image
+does not supply an HSM driver. The operator must supply a reviewed image and
+device access. See [Hardware audit signing](../../../docs/how-to/run-the-token-service.md#hardware-audit-signing).
 
 ## Optional parts that need services of your own
 

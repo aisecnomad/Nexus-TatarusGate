@@ -99,7 +99,7 @@ You need six things, each produced by a step this page does not repeat.
 | Trust roots | The root public keys and the registry reviewers, canonical JSON, pinned by its SHA-256 digest | The key ceremony ([key-ceremony.md](../key-ceremony.md)) |
 | Entry catalog | The signed list of agents, backends, scopes and limits, signed by at least two registry reviewers | `tatarus-token-service::sign_minimal_entry_catalog` |
 | Key manager | A software store directory or a provisioned PKCS#11 token with module, PIN file and access policy | `SoftwareKeyStore::create` or `Pkcs11KeyManager::provision` |
-| Node key and chain | An Ed25519 audit key (PKCS#8) for this service and the certificate chain from the enrolment key that vouches for it | `tatarus-trust::issue_node_certificate` |
+| Node key and chain | An Ed25519 audit key (PKCS#8 for evaluation or an enrolled hardware key) for this service and the certificate chain from the enrolment key that vouches for it | `tatarus-trust::issue_node_certificate` |
 | Revocation keys | The two raw 32-byte Ed25519 public keys of the Revocation service: one signs entries, the other signs heartbeats | The Revocation service's key ceremony |
 | A workload identity | A SPIRE Workload API socket, or PEM files that a sidecar rotates | Your SPIRE deployment |
 
@@ -185,7 +185,7 @@ The members that carry a security decision:
 | `state_dir` | Where the highest catalog version the process has accepted is kept, and the [pod binding journal](#pod-binding-journal). A catalog older than that is refused even when it is validly signed, so an old file cannot be put back. Only this process may write there, and the process checks that nobody else can ([Prerequisites](#prerequisites)). |
 | `identity` | Either the Workload API socket with the SPIFFE ID expected of this process and `spire_agent_uid`, the user that the process on the other end of the socket must run as, or PEM files named `certificate_chain`, `private_key` and `trust_bundle`. Naming members of both is an error. The agent's account is checked on every connection, before anything is asked of it, and `spire_agent_uid` is required with the socket: a socket with no account named is refused, because any process that can bind the path could otherwise be taken for the agent. `spire_agent_gid` may be added to require the group as well, and does not stand alone. |
 | `receipt_wal.quorum` | Required with more than one replica, and a strict majority. With one replica it is omitted or `1`, and the receipts say that the topology is standalone. |
-| `receipt_wal.node_key`, `node_chain` | The chain must certify the key under the pinned roots, and its subject must be this process's own SPIFFE ID. The key is read from a file, so the chain must not claim hardware custody. Otherwise the process does not start. |
+| `receipt_wal.node_key` or `receipt_wal.node_pkcs11`, plus `node_chain` | Choose exactly one source. A file key always has evaluation custody. Hardware signing requires the [dedicated token settings](#hardware-audit-signing). The chain must certify this key under the pinned roots for the service's SPIFFE ID. |
 | `revocation.entry_key`, `freshness_key` | Two different keys. The replica refuses a heartbeat that the entry key signed. |
 | `replay` | `"none"` (the default) refuses every gateway-forwarded exchange that carries an agent's proof, so high-assurance routes are not served. `"single_replica_memory"` serves them with a nonce store in memory, which forgets every nonce at restart. Configure the [PostgreSQL writer](token-proof-replay.md) for durable replay protection of proofs and [signed federated roots](configure-federated-roots.md#retain-replay-decisions-across-restarts) ([TD7](../kernel/known-limits.md#tatarus-tokend)). |
 | `intent_feed` | Required for gateway operation exchanges. Configure the Receipt WAL replica and authorised intent writers. The service waits within the request deadline for the exact operation and record digest. An absent or mismatched intent grants no authority. The service reads no other replica, so it refuses every new operation while that one is away ([TD20](../kernel/known-limits.md#tatarus-tokend)). |
@@ -214,6 +214,45 @@ A burst is 1 to 100,000 and a rate 1 to 6,000,000 a minute. There is no way to
 write "no limit", and a kind that is left out has its default. The defaults are
 not measured against a deployment: set them from the mint rates your Receipt WAL
 shows ([TD2](../kernel/known-limits.md#tatarus-tokend)).
+
+## Hardware audit signing
+
+The Token Service and processor each need their own enrolled Ed25519 node key
+and chain for strict, approval-bound recording. The top-level `pkcs11` key
+manager selects roots and derivation masters separately. For WAL signing,
+replace `receipt_wal.node_key` with `receipt_wal.node_pkcs11` in the Token Service.
+In the processor select `--node-pkcs11` in place of `--node-key`.
+Each option takes the path to a trusted JSON file like the following one.
+
+```json
+{
+  "module": "/usr/lib/pkcs11/vendor.so",
+  "token_label": "gateway-audit",
+  "key_label": "processor-node-01",
+  "pin_file": "/run/tatarus/identity/wal.pin"
+}
+```
+
+Use the device vendor's authenticated provisioning process. Install its reviewed
+module in the immutable service image. Check its dependencies, ownership and
+the device's attestation independently. The module must report a hardware slot
+and hardware EdDSA signing. Both key objects must be persistent and uniquely
+labelled within their class. The private key must be generated locally,
+private, always sensitive and never extractable. Supply only an owner-private
+PIN file. Keep the PIN out of arguments, values and ConfigMaps.
+
+The process verifies hardware roots and the node certificate, checks the
+public point, signs a fresh challenge and verifies the result before use.
+Every signature is verified against the pinned public key. A missing or
+incompatible device cannot trigger a file fallback. Processor reload reopens
+the selected source and rotates the same verified key into the WAL and receipt
+spool. An unsuccessful reload retains the last verified key.
+
+Exercise both services on the intended device under load before enabling
+writes. Check that loss of the device prevents an unrecorded dispatch, then
+reconcile the recovered log with the resource journal. A SoftHSM test can
+exercise signing and refusal of software custody. Production qualification
+still needs the actual device, trusted approval intake and independent evidence.
 
 ## Check the configuration before startup
 
@@ -331,12 +370,9 @@ The following constraints apply at startup and during operation.
   instance. A restart loses held tickets even with a durable counter.
   Follow the [counter migration guidance](service-approval-ceremony.md#standalone-verifier-service-and-token-servicehosted-desk)
   before upgrading an existing pilot.
-- **Receipt WAL hardware-custody boundary:** `tatarus-tokend` still loads
-  `receipt_wal.node_key` from a file (`KeyCustody::Evaluation`), and high-impact
-  WAL records (`ApprovalUse` and approval-bound `Mint`) continue to refuse
-  evaluation custody with `evaluation_key_custody` until hardware-custody WAL
-  node signing is provisioned ([TD4](../kernel/known-limits.md#tatarus-tokend),
-  [ADR 0035](../adr/0035-pre-release-1a-test-environment-qualification.md)).
+- Approval-bound minting and approval-use records require
+  [hardware audit signing](#hardware-audit-signing) under the strict profile.
+  The standalone service refuses the embedded pilot's evaluation exception.
 
 The positive exchange test uses a software stand-in for hardware custody.
 Run the loopback mTLS and exchange tests locally.

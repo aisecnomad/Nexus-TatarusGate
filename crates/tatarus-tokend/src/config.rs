@@ -36,6 +36,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+
+mod hardware;
+pub use hardware::load_hardware_node_signer;
 use tatarus_canon::{Limits, parse_as};
 use tatarus_core::{Clock, KeyCustody, ResourceUri, Sha256Digest, SpiffeId, SystemClock};
 use tatarus_crypto::{
@@ -214,8 +217,12 @@ struct WalFiles {
     /// topology and the receipts say so.
     #[serde(default)]
     quorum: Option<usize>,
-    /// The Ed25519 audit key of this node, PKCS#8, in a file only this account may use.
-    node_key: PathBuf,
+    /// Choose one source for the node's Ed25519 key. An explicit JSON
+    /// null is never an instruction to fall back to the other source.
+    #[serde(default, deserialize_with = "key_path")]
+    node_key: Option<PathBuf>,
+    #[serde(default, deserialize_with = "key_path")]
+    node_pkcs11: Option<PathBuf>,
     /// The certificate chain that vouches for that key (`tatarus_trust::NodeChain`, JSON).
     node_chain: PathBuf,
     /// The append deadline in milliseconds. The specification's 15 ms when absent. It is at least
@@ -223,6 +230,10 @@ struct WalFiles {
     /// a record is part of a request and the request does not wait past its own deadline for it.
     #[serde(default)]
     deadline_ms: Option<u64>,
+}
+
+fn key_path<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<PathBuf>, D::Error> {
+    PathBuf::deserialize(input).map(Some)
 }
 
 /// The Revocation service this process follows.
@@ -589,6 +600,10 @@ impl Config {
             !self.receipt_wal.replicas.is_empty(),
             "receipt_wal needs at least one replica"
         );
+        ensure!(
+            self.receipt_wal.node_key.is_some() != self.receipt_wal.node_pkcs11.is_some(),
+            "receipt_wal requires exactly one of node_key and node_pkcs11"
+        );
         if let Some(deadline) = self.receipt_wal.deadline_ms {
             ensure!(
                 (1..=timeout).contains(&deadline),
@@ -872,7 +887,15 @@ impl Config {
 
     fn node_signer(&self, roots: &TrustRoots, now: tatarus_core::UnixMillis) -> Result<NodeSigner> {
         let wal = &self.receipt_wal;
-        let key = read_secret_file(&wal.node_key, "node key")?;
+        if let Some(config) = &wal.node_pkcs11 {
+            return load_hardware_node_signer(config, &wal.node_chain, roots, now)
+                .map(|(node, _)| node);
+        }
+        let path = wal
+            .node_key
+            .as_deref()
+            .context("missing receipt_wal node key")?;
+        let key = read_secret_file(path, "node key")?;
         let signer = SigningKey::from_pkcs8(SignatureAlgorithm::Ed25519, &key)
             .context("the node key is not a PKCS#8 Ed25519 key")?;
         let chain: NodeChain = parse_as(

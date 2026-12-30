@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
-use cryptoki::mechanism::Mechanism;
+use cryptoki::mechanism::{Mechanism, MechanismType};
 use cryptoki::object::{Attribute, KeyType, ObjectClass, ObjectHandle};
-use cryptoki::session::{Session, UserType};
+use cryptoki::session::{Session, SessionState, UserType};
 use cryptoki::types::{AuthPin, Ulong};
 use tatarus_core::{KeyCustody, SpiffeId};
 use tatarus_crypto::{
@@ -76,6 +76,15 @@ pub enum Pkcs11Error {
     /// Two objects share a TatarusGate label.
     #[error("the token has two objects with the same TatarusGate label")]
     DuplicateKey,
+    /// WAL node signing requires a hardware slot and hardware EdDSA signing.
+    #[error("the token does not provide hardware EdDSA signing")]
+    HardwareRequired,
+    /// The selected key pair does not match the enrolled Ed25519 public key.
+    #[error("the WAL node key does not match the enrolled Ed25519 key")]
+    KeyMismatch,
+    /// A required label is empty, ambiguous, or too long.
+    #[error("invalid PKCS#11 token or key label")]
+    InvalidLabel,
 }
 
 /// A [`KeyManager`] whose keys live on a PKCS#11 token.
@@ -161,8 +170,12 @@ impl Pkcs11KeyManager {
     /// Returns [`Pkcs11Error`] when the module, PIN, token or keys cannot be
     /// used. A missing key is not created here; call [`Self::provision`] first.
     pub fn open(config: &Pkcs11Config) -> Result<Self, Pkcs11Error> {
-        let pin = read_pin_file(&config.pin_file)?;
-        let (pkcs11, session, custody) = open_session(config, &pin, false)?;
+        let (pkcs11, session, custody) = open_session(
+            &config.module,
+            &config.token_label,
+            &config.pin_file,
+            SessionMode::Manager,
+        )?;
         let roots = RootHandles {
             issuer: find_private(&session, root_label(RootKeyClass::Issuer))?,
             revocation: find_private(&session, root_label(RootKeyClass::Revocation))?,
@@ -216,8 +229,12 @@ impl Pkcs11KeyManager {
     /// Returns [`Pkcs11Error`] when the token cannot be opened or a key
     /// cannot be created.
     pub fn provision(config: &Pkcs11Config) -> Result<(), Pkcs11Error> {
-        let pin = read_pin_file(&config.pin_file)?;
-        let (_pkcs11, session, _) = open_session(config, &pin, true)?;
+        let (_pkcs11, session, _) = open_session(
+            &config.module,
+            &config.token_label,
+            &config.pin_file,
+            SessionMode::Provision,
+        )?;
         for class in RootKeyClass::ALL {
             let label = root_label(class);
             let priv_opt = find_optional(&session, label.clone(), ObjectClass::PRIVATE_KEY)?;
@@ -316,12 +333,21 @@ impl KeyManager for Pkcs11KeyManager {
     }
 }
 
-fn open_session(
-    config: &Pkcs11Config,
-    pin: &Zeroizing<Vec<u8>>,
-    read_write: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionMode {
+    Manager,
+    Provision,
+    WalSigner,
+}
+
+pub(crate) fn open_session(
+    module: &Path,
+    token_label: &str,
+    pin_file: &Path,
+    mode: SessionMode,
 ) -> Result<(Pkcs11, Session, KeyCustody), Pkcs11Error> {
-    let module = check_module(&config.module)?;
+    let pin = read_pin_file(pin_file)?;
+    let module = check_module(module)?;
     let pkcs11 = Pkcs11::new(&module).map_err(|_| Pkcs11Error::Token)?;
     match pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
         Ok(()) => {}
@@ -339,7 +365,14 @@ fn open_session(
         let info = pkcs11
             .get_token_info(slot)
             .map_err(|_| Pkcs11Error::Token)?;
-        if info.label().trim() == config.token_label {
+        // cryptoki already removes CK_TOKEN_INFO's trailing padding bytes.
+        // Keep the manager's historical trimming, but require an exact WAL label.
+        let label = if mode == SessionMode::WalSigner {
+            info.label()
+        } else {
+            info.label().trim()
+        };
+        if label == token_label {
             if matched.is_some() {
                 return Err(Pkcs11Error::TokenAmbiguous);
             }
@@ -356,13 +389,27 @@ fn open_session(
     } else {
         KeyCustody::Evaluation
     };
+    // Check both the selected slot and the operation before sending a WAL
+    // PIN. A hardware slot can advertise a software mechanism.
+    if mode == SessionMode::WalSigner {
+        if !hardware {
+            return Err(Pkcs11Error::HardwareRequired);
+        }
+        let info = pkcs11
+            .get_mechanism_info(slot, MechanismType::EDDSA)
+            .map_err(|_| Pkcs11Error::Token)?;
+        if !info.hardware() || !info.sign() {
+            return Err(Pkcs11Error::HardwareRequired);
+        }
+    }
+    let read_write = mode == SessionMode::Provision;
     let session = if read_write {
         pkcs11.open_rw_session(slot)
     } else {
         pkcs11.open_ro_session(slot)
     }
     .map_err(|_| Pkcs11Error::Token)?;
-    let pin_text = std::str::from_utf8(pin).map_err(|_| Pkcs11Error::Token)?;
+    let pin_text = std::str::from_utf8(&pin).map_err(|_| Pkcs11Error::Token)?;
     match session.login(
         UserType::User,
         Some(&AuthPin::new(pin_text.to_owned().into_boxed_str())),
@@ -372,6 +419,15 @@ fn open_session(
         // finds the user already logged in, and that is the state it needs.
         Err(cryptoki::error::Error::Pkcs11(cryptoki::error::RvError::UserAlreadyLoggedIn, _)) => {}
         Err(_) => return Err(Pkcs11Error::Token),
+    }
+    let logged_in = session.get_session_info().map_err(|_| Pkcs11Error::Token)?;
+    let required = if read_write {
+        SessionState::RwUser
+    } else {
+        SessionState::RoUser
+    };
+    if logged_in.slot_id() != slot || logged_in.session_state() != required {
+        return Err(Pkcs11Error::Token);
     }
     Ok((pkcs11, session, custody))
 }
@@ -448,7 +504,7 @@ fn derivation_label(master: DerivationMaster) -> &'static [u8] {
     }
 }
 
-fn find_private(session: &Session, label: String) -> Result<ObjectHandle, Pkcs11Error> {
+pub(crate) fn find_private(session: &Session, label: String) -> Result<ObjectHandle, Pkcs11Error> {
     find_optional(session, label, ObjectClass::PRIVATE_KEY)?.ok_or(Pkcs11Error::KeyMissing)
 }
 
@@ -456,7 +512,7 @@ fn find_secret(session: &Session, label: String) -> Result<ObjectHandle, Pkcs11E
     find_optional(session, label, ObjectClass::SECRET_KEY)?.ok_or(Pkcs11Error::KeyMissing)
 }
 
-fn find_optional(
+pub(crate) fn find_optional(
     session: &Session,
     label: String,
     class: ObjectClass,
@@ -634,7 +690,10 @@ fn validate_master_secret(session: &Session, handle: ObjectHandle) -> Result<(),
 /// `CKA_PRIVATE` (a session that has not logged in cannot use it). Any of the
 /// six the token does not report counts as the unsafe value.
 #[allow(clippy::wildcard_enum_match_arm)]
-fn refuse_extractable(session: &Session, handle: ObjectHandle) -> Result<(), Pkcs11Error> {
+pub(crate) fn refuse_extractable(
+    session: &Session,
+    handle: ObjectHandle,
+) -> Result<(), Pkcs11Error> {
     use cryptoki::object::AttributeType;
     let attrs = session
         .get_attributes(
