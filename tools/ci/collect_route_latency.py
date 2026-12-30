@@ -67,7 +67,7 @@ def bounded_file(path, limit, private=False):
         info = os.fstat(stream.fileno())
         require(stat.S_ISREG(info.st_mode), "input must be a regular file")
         if private:
-            require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+            require(info.st_uid == os.geteuid() and info.st_nlink == 1 and not info.st_mode & 0o077,
                     "private input must belong to this user and have mode 0600 or stricter")
         data = stream.read(limit + 1)
     require(len(data) <= limit, "input exceeds size limit")
@@ -170,6 +170,25 @@ def load_schedule(path, pin, plan, case_dir):
     return rows, cases
 
 
+def authorization_series(path, pin, plan, plan_pin, arm, condition, endpoint_digest, leaf):
+    """Read a privately provisioned series. Never put these bytes in an observation."""
+    require(plan["warmup_ms"] == 0, "per-attempt collection requires a separate warmup")
+    raw = bounded_file(path, 32 * MAX_BODY, private=True)
+    require(hex_value(pin, 64) and sha(raw) == pin, "authorization series digest mismatch")
+    series = wire_json(raw)
+    identity = {"schema": "tatarus.route-authorization.v1", "plan_sha256": plan_pin,
+                "arm": arm, "condition": condition, "endpoint_sha256": endpoint_digest,
+                "server_leaf_sha256": leaf}
+    fields(series, {*identity, "bearers"})
+    tokens = series.pop("bearers")
+    require(series == identity, "authorization series belongs to another run")
+    require(isinstance(tokens, list) and len(tokens) == plan["attempts"]
+            and all(isinstance(token, str) and 1 <= len(token) <= 16_384
+                    and re.fullmatch(r"[a-zA-Z0-9._~+/-]+=*", token) for token in tokens)
+            and len(set(tokens)) == len(tokens), "expected distinct per-attempt bearers")
+    return tuple(tokens)
+
+
 def endpoint(value):
     parsed = urlsplit(value)
     require(parsed.scheme == "https" and parsed.hostname and parsed.username is None
@@ -243,7 +262,7 @@ class HttpsCaller:
         self._mirrors[body] = headers
         return headers
 
-    def __call__(self, body):
+    def __call__(self, body, *, bearer=None):
         connection = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
         # The Host header carries a port only when it is not the default of the scheme.
         connection.default_port = http.client.HTTPS_PORT
@@ -252,6 +271,10 @@ class HttpsCaller:
         try:
             # A body with no valid mirror is refused before any connection is opened.
             headers = self._mirrors.get(body) or self.prepare(body)
+            if bearer is not None:
+                # Never mutate the header template shared by equal cases on other workers.
+                require("Authorization" not in headers, "conflicting authorization sources")
+                headers = {**headers, "Authorization": "Bearer " + bearer}
             family, kind, protocol, _, address = self.address
             raw = socket.socket(family, kind, protocol)
             raw.settimeout(self.timeout)
@@ -310,7 +333,9 @@ class HttpsCaller:
                 raw.close()
 
 
-def collect(plan, rows, cases, call):
+def collect(plan, rows, cases, call, *, bearers=None):
+    if bearers is not None:
+        require(not plan["warmup_ms"] and len(bearers) == len(rows), "wrong authorization population")
     # Warmup is explicitly excluded and uses the same cases, sequentially. It
     # cannot accidentally raise concurrency above the reviewed limit.
     warm_end = time.monotonic_ns() + plan["warmup_ms"] * 1_000_000
@@ -326,7 +351,9 @@ def collect(plan, rows, cases, call):
         delay = offered - time.monotonic_ns()
         if delay > 0:
             time.sleep(delay / 1_000_000_000)
-        outcome = call(cases[row["case_sha256"]])
+        body = cases[row["case_sha256"]]
+        # Bind the credential to the reviewed attempt number, never to thread start order.
+        outcome = call(body) if bearers is None else call(body, bearer=bearers[row["attempt"] - 1])
         require(outcome in ("ok", "denied", "error", "timeout"), "invalid caller result")
         # Measuring from scheduled offer includes executor queueing, avoiding
         # coordinated omission when the dependency or caller is saturated.
@@ -428,7 +455,10 @@ def main(argv=None):
     run.add_argument("--certificate", type=Path, required=True)
     run.add_argument("--key", type=Path, required=True)
     run.add_argument("--server-leaf-sha256", required=True)
-    run.add_argument("--authorization-file", type=Path)
+    source = run.add_mutually_exclusive_group()
+    source.add_argument("--authorization-file", type=Path)
+    source.add_argument("--authorization-series", type=Path)
+    run.add_argument("--authorization-series-sha256")
     run.add_argument("--timeout-ms", type=int, required=True)
     run.add_argument("--fault-evidence", type=Path)
     run.add_argument("--fault-evidence-sha256")
@@ -457,13 +487,20 @@ def main(argv=None):
                 fault_pin = sha(bounded_file(args.fault_evidence, 32 * 1024 * 1024))
                 require(fault_pin == args.fault_evidence_sha256, "fault evidence digest mismatch")
             rows, cases = load_schedule(args.schedule, args.schedule_sha256, plan, args.case_dir)
+            require((args.authorization_series is None) == (args.authorization_series_sha256 is None),
+                    "authorization series and pin required together")
+            bearers = None
+            if args.authorization_series is not None:
+                bearers = authorization_series(
+                    args.authorization_series, args.authorization_series_sha256, plan, plan_pin,
+                    args.arm, args.condition, endpoint_pin(args.endpoint, args.authority), args.server_leaf_sha256)
             caller = HttpsCaller(args.endpoint, args.ca, args.certificate, args.key,
                                  args.server_leaf_sha256, args.timeout_ms, args.authorization_file,
                                  args.authority)
             for body in cases.values():
                 caller.prepare(body)
             started = datetime.now(timezone.utc).isoformat()
-            samples, warmups = collect(plan, rows, cases, caller)
+            samples, warmups = collect(plan, rows, cases, caller, bearers=bearers)
             result = {"schema": ARM_SCHEMA, "plan_sha256": plan_pin,
                       "condition": args.condition, "arm": args.arm,
                       "observation": {"deployment_sha256": deployment, "samples": samples},

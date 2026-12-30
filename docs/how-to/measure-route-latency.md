@@ -68,10 +68,12 @@ names in `dependencies`, no other name, and this outcome in the gateway arm.
 | `connector` | The connector | None succeeds |
 | `backend` | The records backend | None succeeds |
 
-On this version one of the three log replicas cannot meet its row, so RC-10
-cannot pass. The Token Service reads dispatch intents only from the replica that
-its `intent_feed` names, and refuses every new call while that replica is away
-([TD20](../kernel/known-limits.md#tatarus-tokend)).
+Set `intent_feed.all_replicas` to true in the Token Service before measuring.
+The commissioning fixture enables it. Verify the grants and mTLS identity on
+each replica. With the single-reader default, losing the selected replica
+prevents new exchanges ([TD20](../kernel/known-limits.md#tatarus-tokend)).
+Use fresh operations during each outage and measure each replica separately.
+A healthy feed alone cannot establish that the route kept its write quorum.
 
 A deployment that sets `securityAdaptersConfig` needs four more. One in evaluation
 mode must leave them out. The [cluster record](qualify-release-1a.md#the-cluster-record)
@@ -328,6 +330,33 @@ at most 100 consecutive calls and ten with identical arguments. An arm of 100
 reads then needs at least ten cases with different arguments, and has no room
 for a warm-up call or for one counted call that fails. No such collection has
 been run.
+
+For separate delegation trees, use `--authorization-series "$PRIVATE_SERIES"`
+and `--authorization-series-sha256 "$SERIES_PIN"` together in place of
+`--authorization-file`. The collector reads a private JSON file, owned by
+its user with mode 0600, no hard links and a maximum size of 32 MiB.
+Keep it outside the checkout, reports and CI artifacts. Obtain the pin
+independently from the issuing operator. Never put tokens on the command line.
+
+| Field | Reviewed input |
+| --- | --- |
+| `schema` | `tatarus.route-authorization.v1` |
+| `plan_sha256` | SHA-256 of the exact plan, which pins the ordered workload |
+| `arm`, `condition` | One arm of one condition |
+| `endpoint_sha256`, `server_leaf_sha256` | The same endpoint including any authority override, and independently pinned TLS leaf as in the arm |
+| `bearers` | One distinct, unprefixed bearer string per attempt in schedule order, each at most 16,384 ASCII bytes |
+
+Use a separate authorised issuer to supply a fresh, short-lived tree for
+each synthetic read, bound to the caller, resource and intended scope.
+Keep issuer keys away from the collector. Verify those bindings and tree
+identities independently. Distinct bearer strings alone cannot establish
+them. Use a new series for each invocation and dispose of it under the
+credential policy after the run. Use zero scheduled warm-up and an offered
+window that fits the remaining lifetimes, including queueing and drain.
+Record the initial cache state. Minting and reading the file precede the
+timed interval. Concurrency never changes the attempt-to-credential pairing.
+The arm omits the credentials and their file digest. Authentication failures
+remain measured. No new tokens are issued, retried or refreshed by this tool.
 
 For each dependency in the plan, the operator establishes the reviewed
 failure condition separately and collects both arms again. Set

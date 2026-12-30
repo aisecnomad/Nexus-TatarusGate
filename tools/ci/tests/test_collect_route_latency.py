@@ -48,6 +48,51 @@ class InputsTests(unittest.TestCase):
         self.plan, self.capture = fixture()
         self.plan["collector_sha256"] = collector.sha(Path(collector.__file__).read_bytes())
 
+    def test_per_attempt_series_is_private_complete_and_bound_to_one_run(self):
+        path = self.root / "private.json"
+        known = {"schema": "tatarus.route-authorization.v1", "plan_sha256": "a" * 64,
+                 "arm": "gateway", "condition": "normal", "endpoint_sha256": "b" * 64,
+                 "server_leaf_sha256": "c" * 64, "bearers": ["test-one", "test-two", "test-three"]}
+
+        def read(pin):
+            return collector.authorization_series(path, pin, self.plan, "a" * 64, "gateway", "normal",
+                                                  "b" * 64, "c" * 64)
+
+        pin = write_json(path, known)
+        path.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "private input"):
+            read(pin)
+        path.chmod(0o600)
+        self.assertEqual(read(pin), tuple(known["bearers"]))
+        with self.assertRaisesRegex(ValueError, "digest"):
+            read("0" * 64)
+        self.plan["warmup_ms"] = 1
+        with self.assertRaisesRegex(ValueError, "warmup"):
+            read(pin)
+        self.plan["warmup_ms"] = 0
+        for change in ({"plan_sha256": "1" * 64}, {"arm": "baseline"}, {"condition": "wal-1"},
+                       {"server_leaf_sha256": "d" * 64}, {"endpoint_sha256": "e" * 64},
+                       {"bearers": ["a", "b"]}, {"bearers": ["a", "b", "a"]},
+                       {"bearers": ["a", "b", "c\r\n"]}, {"bearers": ["a", "b", {}]},
+                       {"bearers": ["a", "b", "x" * 16_385]}, {"unknown": "x"}):
+            with self.subTest(fields=list(change)), self.assertRaises(ValueError):
+                read(write_json(path, {**known, **change}))
+
+    def test_concurrent_attempts_use_schedule_order_even_when_workers_start_late(self):
+        rows = [{"attempt": i, "offset_ns": 0, "case_sha256": str(i)} for i in range(1, 4)]
+        cases = {str(i): str(i).encode() for i in range(1, 4)}
+        observed = {}
+        ready = threading.Barrier(3)
+
+        def call(body, *, bearer):
+            ready.wait(timeout=5)
+            observed[body] = bearer
+            return "ok"
+
+        samples, warmups = collector.collect(self.plan, rows, cases, call, bearers=("A", "B", "C"))
+        self.assertEqual((len(samples), warmups), (3, 0))
+        self.assertEqual(observed, {b"1": "A", b"2": "B", b"3": "C"})
+
     def test_collector_pin_and_load_limits(self):
         path = self.root / "plan.json"
         pin = write_json(path, self.plan)
@@ -468,6 +513,28 @@ class HttpsTests(unittest.TestCase):
             before = len(self.arrivals)
             status, arm = collect("refused.json", "--authority", "records.internal\r\nInjected: yes")
             self.assertEqual((status, arm, len(self.arrivals)), (1, None, before))
+
+        series = root / "series.json"
+        tokens = ["private-test-1", "private-test-2", "private-test-3"]
+        series_pin = write_json(series, {
+            "schema": "tatarus.route-authorization.v1", "plan_sha256": plan_pin,
+            "arm": "gateway", "condition": "normal", "bearers": tokens,
+            "endpoint_sha256": collector.endpoint_pin(url, "records.internal"),
+            "server_leaf_sha256": self.peer_pin,
+        })
+        series.chmod(0o600)
+        options = ["--authorization-series", str(series), "--authorization-series-sha256", series_pin]
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            before = len(self.arrivals)
+            self.assertEqual(collect("wrong-target.json", *options), (1, None))
+            self.assertEqual(collect("missing-pin.json", *options[:2]), (1, None))
+            self.assertEqual(len(self.arrivals), before)
+            status, measured = collect("series-arm.json", "--authority", "records.internal", *options)
+            self.assertEqual(status, 0)
+            self.assertCountEqual([headers["authorization"] for headers in self.seen[before:]],
+                                  [["Bearer " + token] for token in tokens])
+        for secret in (*tokens, series_pin):
+            self.assertNotIn(secret, json.dumps(measured) + out.getvalue() + err.getvalue())
 
     def test_real_mutual_tls_and_exact_request_bytes(self):
         body = BODY

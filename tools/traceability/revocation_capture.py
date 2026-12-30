@@ -307,11 +307,67 @@ def export(db, plan, window, boundary, output):
     return {"measurements": results, "capture_sha256": pin, "boundary_sha256": boundary_pin}
 
 
+def wait_for_receipt(path, slot, grace):
+    """A synchronized collector publishes a complete file atomically after each UTC slot."""
+    end = slot + MINUTE
+    wall = time.time_ns()
+    tick = time.monotonic_ns()
+    while True:
+        current = time.time_ns()
+        elapsed = time.monotonic_ns() - tick
+        require(abs(current - wall - elapsed) <= 1_000_000_000, "collection clock stepped")
+        now = current // 1_000_000
+        if now >= end:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                require(now < end + grace, f"missing receipt for closed minute {slot}")
+            else:
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+                        and not info.st_mode & 0o077, "expected a private minute receipt")
+                return now
+        time.sleep(min(1, (end + grace - now) / 1000))
+
+
+def follow(db, args):
+    """Follow one series, keeping the database unlocked between published observations."""
+    private_location(args.inbox)
+    info = args.inbox.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+            and not info.st_mode & 0o077, "use a private, owned inbox directory")
+    plan = read_plan(db)
+    days, minutes = plan.window
+    total = days * minutes if args.minutes is None else args.minutes
+    start = args.start_ms
+    require(count(total) and total <= days * minutes, "invalid series length")
+    require(count(start) and start % MINUTE == 0 and start <= time.time_ns() // 1_000_000 + MINUTE,
+            "expected a UTC minute no later than the next slot")
+    require(count(args.grace_ms) and args.grace_ms <= MINUTE, "invalid receipt grace period")
+    matched = 0
+    for index in range(total):
+        slot = start + index * MINUTE
+        path = args.inbox / f"{slot}.json"
+        now = wait_for_receipt(path, slot, args.grace_ms)
+        raw, pin = review.read(path)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            require(read_plan(db) == plan, "collection plan changed")
+            result = insert_minute(db, raw, pin, plan, now, resume=True, expected=slot)
+        # Commit before surfacing a failed drill. Never replace a failed slot on restart.
+        if result.failure is not None:
+            raise ValueError(f"failed minute retained at {slot}: {result.failure}") from result.failure
+        matched += int(result.matched)
+    return {"profile": plan.profile, "legacy_store": plan.legacy, "start_ms": start,
+            "end_exclusive_ms": start + total * MINUTE, "imported": total - matched, "matched": matched}
+
+
 def run(args):
     private_location(args.store)
     if args.action == "init":
         return initialize(args)
     with closing(open_store(args.store.absolute())) as db, db:
+        if args.action == "follow":
+            return follow(db, args)
         db.execute("BEGIN IMMEDIATE" if args.action in ("record", "roster", "import-day") else "BEGIN")
         now = time.time_ns() // 1_000_000
         plan = read_plan(db)
@@ -344,6 +400,11 @@ def main(argv=None):
     init.add_argument("--deadline-ns", required=True, type=int)
     for action in ("roster", "record"):
         actions.add_parser(action).add_argument("input", type=Path)
+    stream = actions.add_parser("follow", help="monitor a private inbox of authenticated UTC minute receipts")
+    stream.add_argument("inbox", type=Path)
+    stream.add_argument("--start-ms", type=int, required=True, help="first UTC minute, inclusive")
+    stream.add_argument("--minutes", type=int, help="default to one full profile window")
+    stream.add_argument("--grace-ms", type=int, default=MINUTE, help="wait up to this long after minute close")
     archive = actions.add_parser("import-day", help="resume one batch of consecutive JSONL receipts")
     archive.add_argument("input", type=Path)
     archive.add_argument("--archive-sha256", required=True)
