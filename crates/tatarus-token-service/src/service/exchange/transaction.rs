@@ -71,7 +71,7 @@ impl MintPorts for ActiveMintSession<'_> {
         if self.store.lineages.contains_key(&child_jti) {
             return Ok(Committed::JtiTaken);
         }
-        let outcome_quorum = if let Some(res) = &commit.reserve {
+        let (intent_writer, outcome_quorum) = if let Some(res) = &commit.reserve {
             if self.store.reserved_ops.contains_key(res.operation) {
                 return Ok(Committed::OperationTaken);
             }
@@ -81,14 +81,13 @@ impl MintPorts for ActiveMintSession<'_> {
                     return Ok(Committed::Conflict);
                 }
             }
-            self.store
-                .intent_for(res.operation)
-                .ok_or(Unavailable)?
-                .witnesses
-                .as_ref()
-                .map(|votes| votes.quorum)
+            let held = self.store.intent_for(res.operation).ok_or(Unavailable)?;
+            (
+                held.writer.clone(),
+                held.witnesses.as_ref().map(|votes| votes.quorum),
+            )
         } else {
-            None
+            (None, None)
         };
 
         // One operation has one token. It is asked here, where the token's records are
@@ -143,6 +142,7 @@ impl MintPorts for ActiveMintSession<'_> {
                 res.operation.clone(),
                 ReservedOperation::new(
                     res.totals.iter().map(|(key, _)| key.clone()).collect(),
+                    intent_writer,
                     outcome_quorum,
                 ),
             );

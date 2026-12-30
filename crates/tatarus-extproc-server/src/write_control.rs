@@ -251,6 +251,8 @@ enum CeremonySlot {
     /// Invisible to `/commit` (`unknown_ticket`) and automatically removed by
     /// [`PendingReservation`] on error, cancellation, or Registry reload.
     Reserving {
+        caller: SpiffeId,
+        txn: tatarus_core::Txn,
         registry_digest: Sha256Digest,
         expires_at: UnixMillis,
     },
@@ -264,10 +266,25 @@ impl CeremonySlot {
             Self::Reserving {
                 registry_digest,
                 expires_at,
+                ..
             } => *expires_at > now && registry_digest == live_registry,
             Self::Pending(entry) => {
                 entry.subject.expires_at > now && entry.registry_digest == *live_registry
             }
+        }
+    }
+
+    fn caller(&self) -> &SpiffeId {
+        match self {
+            Self::Reserving { caller, .. } => caller,
+            Self::Pending(entry) => &entry.caller,
+        }
+    }
+
+    fn txn(&self) -> &tatarus_core::Txn {
+        match self {
+            Self::Reserving { txn, .. } => txn,
+            Self::Pending(entry) => &entry.subject.txn,
         }
     }
 }
@@ -681,7 +698,22 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.retain(|_, slot| slot.is_live(now, live_registry));
-            if guard.len() >= MAX_PENDING_CEREMONIES || guard.contains_key(&ticket_id) {
+            let caller_pending = guard
+                .values()
+                .filter(|slot| slot.caller() == peer.spiffe_id())
+                .count();
+            let tree_pending = guard
+                .values()
+                .filter(|slot| slot.txn() == &assessed.txn)
+                .count();
+            let per_tree_limit = usize::try_from(tatarus_core::limits::approval::PENDING_PER_TREE)
+                .unwrap_or(usize::MAX);
+            const MAX_PENDING_PER_CALLER: usize = 32;
+            if guard.len() >= MAX_PENDING_CEREMONIES
+                || caller_pending >= MAX_PENDING_PER_CALLER
+                || tree_pending >= per_tree_limit
+                || guard.contains_key(&ticket_id)
+            {
                 return Err(error_reply(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "ceremony_capacity_exhausted",
@@ -690,6 +722,8 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             guard.insert(
                 ticket_id.clone(),
                 CeremonySlot::Reserving {
+                    caller: peer.spiffe_id().clone(),
+                    txn: assessed.txn.clone(),
                     registry_digest: *live_registry,
                     expires_at,
                 },
@@ -902,6 +936,20 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             }
         }
 
+        // Re-check live policy after awaiting the Approval Desk so a policy
+        // reload during the network round-trip fails cleanly with `stale_policy`
+        // instead of staging a write Gate 5 would later refuse.
+        let Some(live_policy_after) = self
+            .deployment
+            .policy_version_for(&snapshot.actor_namespace, &snapshot.backend_namespace)
+        else {
+            return error_reply(StatusCode::SERVICE_UNAVAILABLE, "dependency_unavailable");
+        };
+        if live_policy_after.to_prefixed() != snapshot.subject.policy_version {
+            self.drop_pending(&ticket_id);
+            return error_reply(StatusCode::CONFLICT, "stale_policy");
+        }
+
         // Select the commit-time proof if provided, otherwise fall back to the
         // proof supplied at ceremony open. Validate cryptographic signature,
         // leaf-certificate thumbprint, target, canonical body hash, and
@@ -942,7 +990,7 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
         let rules = if consumed.supplemental {
             VerifiedApprovals::none()
         } else {
-            VerifiedApprovals::from_verified_assertions(consumed.required_counts.into_keys())
+            VerifiedApprovals::from_verified_assertions(consumed.required_counts.keys().cloned())
         };
         let expires_at = consumed.subject.expires_at;
         let h_prefixed = consumed.expected_h.to_prefixed();
@@ -950,7 +998,7 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             .deployment
             .stage_remote_approved_write(
                 consumed.registry_digest,
-                consumed.subject,
+                consumed.subject.clone(),
                 rules,
                 consumed.expected_h,
                 consumed.preview_digest,
@@ -959,6 +1007,20 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             )
             .is_err()
         {
+            // Restore the pending ceremony if the failure was transient
+            // (e.g., staging capacity/duplicate) and the Registry and ticket
+            // expiry still hold, so a completed human approval is not lost.
+            let _ = self.deployment.with_live_registry(|live_registry, now| {
+                if consumed.registry_digest == *live_registry && consumed.subject.expires_at > now {
+                    let mut guard = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard
+                        .entry(ticket_id.clone())
+                        .or_insert_with(|| CeremonySlot::Pending(Box::new(consumed)));
+                }
+            });
             return error_reply(StatusCode::CONFLICT, "staging_refused");
         }
 
@@ -1249,12 +1311,20 @@ fn approvals_satisfy_rules(
     if required.is_empty() {
         return false;
     }
-    let mut by_rule: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut by_rule: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut seen_people: BTreeMap<String, &str> = BTreeMap::new();
     for approval in recorded {
+        let person = approval.person.to_ascii_lowercase();
+        if let Some(&first_rule) = seen_people.get(&person)
+            && first_rule != approval.rule.as_str()
+        {
+            return false;
+        }
+        seen_people.insert(person.clone(), approval.rule.as_str());
         by_rule
             .entry(approval.rule.as_str())
             .or_default()
-            .insert(approval.person.as_str());
+            .insert(person);
     }
     required.iter().all(|(rule, count)| {
         by_rule
@@ -1439,6 +1509,22 @@ mod tests {
             entry(r2.as_str(), "person:b"),
         ];
         assert!(!approvals_satisfy_rules(&required, &duplicate_person));
+
+        // ASCII case-variant of the same person does not satisfy 2 distinct approvers.
+        let case_variant_duplicate = vec![
+            entry(r1.as_str(), "person:a"),
+            entry(r2.as_str(), "person:b"),
+            entry(r2.as_str(), "PERSON:B"),
+        ];
+        assert!(!approvals_satisfy_rules(&required, &case_variant_duplicate));
+
+        // Reusing one person across two rules does not satisfy independent rules.
+        let cross_rule_reuse = vec![
+            entry(r1.as_str(), "person:a"),
+            entry(r2.as_str(), "person:a"),
+            entry(r2.as_str(), "person:b"),
+        ];
+        assert!(!approvals_satisfy_rules(&required, &cross_rule_reuse));
 
         let missing_rule = vec![entry(r1.as_str(), "person:a")];
         assert!(!approvals_satisfy_rules(&required, &missing_rule));

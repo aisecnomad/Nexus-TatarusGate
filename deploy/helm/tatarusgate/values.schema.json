@@ -16,7 +16,7 @@
         {"not": {"required": ["gateway"]}}
       ]
     },
-    "spiffeId": {"type": "string", "pattern": "^spiffe://[a-z0-9.-]+/.+$"},
+    "spiffeId": {"type": "string", "pattern": "^spiffe://[a-z0-9._-]+/[A-Za-z0-9._/-]+$"},
     "httpsUri": {"type": "string", "pattern": "^https://[a-z0-9].+$"},
     "labels": {"type": "object", "additionalProperties": {"type": "string"}},
     "callerSelectors": {
@@ -157,14 +157,14 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "image": {"type": "string", "pattern": "^$|^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$"},
-        "spiffeId": {"type": "string", "pattern": "^$|^spiffe://[a-z0-9.-]+/.+$"},
+        "spiffeId": {"type": "string", "pattern": "^$|^spiffe://[a-z0-9._-]+/[A-Za-z0-9._/-]+$"},
         "identitySecret": {"$ref": "#/definitions/name"},
         "origin": {"type": "string", "pattern": "^$|^https://[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]{1,5})?$"},
         "originSecret": {"$ref": "#/definitions/name"},
         "port": {"type": "integer", "minimum": 1024, "maximum": 65535},
         "useTokendDesk": {"type": "boolean"},
         "deskService": {"type": "string", "pattern": "^$|^[a-z]([-a-z0-9]*[a-z0-9])?$", "maxLength": 63},
-        "deskSpiffeId": {"type": "string", "pattern": "^$|^spiffe://[a-z0-9.-]+/.+$"},
+        "deskSpiffeId": {"type": "string", "pattern": "^$|^spiffe://[a-z0-9._-]+/[A-Za-z0-9._/-]+$"},
         "ingress": {"$ref": "#/definitions/callerSelectors"}
       }
     },
@@ -212,7 +212,7 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "schedule": {"type": "string", "minLength": 1},
-        "spiffeId": {"type": "string", "pattern": "^$|^spiffe://[a-z0-9.-]+/.+$"},
+        "spiffeId": {"type": "string", "pattern": "^$|^spiffe://[a-z0-9._-]+/[A-Za-z0-9._/-]+$"},
         "identitySecret": {"$ref": "#/definitions/name"},
         "configMap": {"$ref": "#/definitions/name"},
         "checkpointKeySecret": {"$ref": "#/definitions/name"},

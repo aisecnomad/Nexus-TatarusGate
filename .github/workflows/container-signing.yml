@@ -215,6 +215,7 @@ jobs:
           REQUEST_SHA256: ${{ vars.TATARUS_CONTAINER_REQUEST_SHA256 }}
         run: |
           set -euo pipefail
+          umask 077
           cd "$RUNNER_TEMP"
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
             --tlsv1.2 --retry 2 --max-time 120 --max-filesize 536870912 --output cosign \

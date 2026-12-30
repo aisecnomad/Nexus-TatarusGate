@@ -1911,6 +1911,14 @@ def run_installation(private, chart, archive, images, revision, manifest_sha, *,
             if not qualify_kind.save_inventory(client, private, candidate)["accepted"]:
                 raise RuntimeError("cluster inventory diagnostic failed")
             checks = qualify_claims.exercise_claims(client, fixture, uids, minutes=1)
+            wal_diag = checks["wal_failover"]
+            gw_diag = checks["gateway_after_ack"]
+            if (wal_diag["reads_during_pause"] != wal_diag["replicas_exercised"]
+                    or wal_diag["reads_after_resume"] != wal_diag["replicas_exercised"]
+                    or gw_diag["other"] != 0):
+                raise RuntimeError(
+                    f"claim client regression failed: wal_failover={wal_diag} gateway_after_ack={gw_diag}"
+                )
             qualify_kind.read_samples(client, fixture, uids, 0)
             verified_pods(snapshot(kube), uids, gateway, images)
             after = claim_installation.run(client, fixture, distribution, receipt, candidate=candidate)

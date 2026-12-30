@@ -743,8 +743,67 @@ class CheckActionPins(unittest.TestCase):
                 errors, _ = cap.check_file(wf, root=self.root)
                 self.assertTrue(any("read-all" in e for e in errors), errors)
 
+    def test_plain_scalar_and_expression_brackets_do_not_swallow_steps(self):
+        for case, trigger_line in (
+            ("colon_bracket_in_scalar", "      - name: t:["),
+            ("colon_brace_in_scalar", "      - name: build:{"),
+            ("expr_then_bracket", "      - name: ${{ matrix.os }} ["),
+            ("quoted_then_bracket", '      - name: "build" ['),
+        ):
+            with self.subTest(case=case):
+                body = (
+                    "permissions: {}\njobs:\n  a:\n    steps:\n"
+                    f"{trigger_line}\n"
+                    "      - uses: evil/action@main\n"
+                    f"      - uses: actions/checkout@{SHA}\n"
+                    "      - name: ]\n"
+                )
+                errors, _ = self.check(body)
+                self.assertTrue(any("not a 40-hex commit SHA" in e for e in errors), errors)
+                self.assertTrue(any("persist-credentials" in e for e in errors), errors)
+
+    def test_job_container_and_services_require_digest_pinning(self):
+        digest = "a" * 64
+        good_cases = (
+            "string_container",
+            f"permissions: {{}}\njobs:\n  a:\n    container: ubuntu@sha256:{digest}\n    steps: []\n",
+        ), (
+            "block_container_and_services",
+            f"permissions: {{}}\njobs:\n  a:\n    container:\n      image: ghcr.io/org/app:v1@sha256:{digest}\n"
+            f"    services:\n      postgres:\n        image: postgres@sha256:{digest}\n    steps: []\n",
+        ), (
+            "flow_container_and_services",
+            f"permissions: {{}}\njobs:\n  a:\n    container: {{ image: ubuntu@sha256:{digest} }}\n"
+            f"    services: {{ db: {{ image: postgres@sha256:{digest} }} }}\n    steps: []\n",
+        ), (
+            "flow_job_container_and_services",
+            f"permissions: {{}}\njobs: {{ a: {{ container: ubuntu@sha256:{digest}, "
+            f"services: {{ db: {{ image: postgres@sha256:{digest} }} }}, steps: [] }} }}\n",
+        )
+        for case, body in good_cases:
+            with self.subTest(good=case):
+                errors, _ = self.check(body)
+                self.assertEqual(errors, [], errors)
+
+        bad_cases = (
+            ("unpinned_string_container", "permissions: {}\njobs:\n  a:\n    container: ubuntu:24.04\n    steps: []\n"),
+            ("unpinned_block_container", "permissions: {}\njobs:\n  a:\n    container:\n      image: ubuntu:24.04\n    steps: []\n"),
+            ("missing_block_container_image", "permissions: {}\njobs:\n  a:\n    container:\n      env: {}\n    steps: []\n"),
+            ("unpinned_flow_container", "permissions: {}\njobs:\n  a:\n    container: { image: ubuntu:24.04 }\n    steps: []\n"),
+            ("unpinned_block_service", "permissions: {}\njobs:\n  a:\n    services:\n      db:\n        image: postgres:16\n    steps: []\n"),
+            ("unpinned_inline_service", "permissions: {}\njobs:\n  a:\n    services:\n      db: { image: postgres:16 }\n    steps: []\n"),
+            ("unpinned_flow_services", "permissions: {}\njobs:\n  a:\n    services: { db: { image: postgres:16 } }\n    steps: []\n"),
+            ("unpinned_flow_job", "permissions: {}\njobs: { a: { container: alpine:3.20, steps: [] } }\n"),
+            ("expr_container", f"permissions: {{}}\njobs:\n  a:\n    container: ${{{{ inputs.img }}}}@sha256:{digest}\n    steps: []\n"),
+        )
+        for case, body in bad_cases:
+            with self.subTest(bad=case):
+                errors, _ = self.check(body)
+                self.assertTrue(errors, f"expected error for {case}")
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 

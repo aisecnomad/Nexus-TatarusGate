@@ -253,13 +253,47 @@ class Cosign:
     """The pinned program. Each call gets a private home and no inherited secrets."""
 
     def __init__(self, program: Path, trusted_root: Path | None = None):
-        if sha256(program) != COSIGN_SHA256:
-            raise Refused("unrecognised cosign executable")
-        self.program, self.trusted_root = program.resolve(), trusted_root
+        self._stage = tempfile.TemporaryDirectory(prefix="cosign-bin-")
+        stage_dir = Path(self._stage.name).resolve()
+        staged_program = stage_dir / "cosign"
+        try:
+            with os.fdopen(_open(program), "rb") as src:
+                if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                    raise Refused("cosign executable is not a regular file")
+                digest = hashlib.sha256()
+                total = 0
+                with staged_program.open("xb") as dst:
+                    while chunk := src.read(1 << 20):
+                        total += len(chunk)
+                        if total > 512 << 20:
+                            raise Refused("cosign executable exceeds limit")
+                        digest.update(chunk)
+                        dst.write(chunk)
+            if digest.hexdigest() != COSIGN_SHA256:
+                raise Refused("unrecognised cosign executable")
+            staged_program.chmod(0o500)
+            staged_root: Path | None = None
+            if trusted_root is not None:
+                staged_root = stage_dir / "trusted_root.json"
+                staged_root.write_bytes(bounded(trusted_root, 4 << 20))
+                staged_root.chmod(0o400)
+        except Exception:
+            self._stage.cleanup()
+            raise
+        self.program, self.trusted_root = staged_program, staged_root
+
+    def close(self) -> None:
+        self._stage.cleanup()
+
+    def __enter__(self) -> Cosign:
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
 
     def _check(self, command: str, identity: str, expected: Expected, *arguments: str | Path) -> None:
         # Without a trusted root, cosign fetches the current one from Sigstore.
-        root = ["--trusted-root", self.trusted_root.resolve()] if self.trusted_root else []
+        root = ["--trusted-root", self.trusted_root] if self.trusted_root else []
         keep = ("PATH", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR")
         environment = {name: os.environ[name] for name in keep if name in os.environ}
         with tempfile.TemporaryDirectory() as home:
@@ -380,13 +414,14 @@ def main() -> int:
                 stream.write(data)
             print(f"listed {data.count(10)} files built from {args.commit}")
             return 0
-        cosign, expected = Cosign(args.cosign, args.trusted_root), Expected.pinned(args.commit)
-        if args.action == "verify":
-            count = len(verify(cosign, expected, args.downloads, args.signatures))
-            print(f"verified {count} files built from {args.commit} on {BRANCH}")
-        else:
-            for name in drill(cosign, expected, args.signatures):
-                print(f"refused as expected: {name}")
+        expected = Expected.pinned(args.commit)
+        with Cosign(args.cosign, args.trusted_root) as cosign:
+            if args.action == "verify":
+                count = len(verify(cosign, expected, args.downloads, args.signatures))
+                print(f"verified {count} files built from {args.commit} on {BRANCH}")
+            else:
+                for name in drill(cosign, expected, args.signatures):
+                    print(f"refused as expected: {name}")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"signed distribution refused: {error}", file=sys.stderr)
         return 1

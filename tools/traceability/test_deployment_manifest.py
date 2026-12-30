@@ -337,6 +337,46 @@ class CommandLine(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "^deployment manifest refused: "):
             manifest.load(self.root / "deep", self.root / "images")
 
+    def test_production_refuses_software_wal_signing_and_undeclared_write_authority(self):
+        # Downgrading a manifest-pinned PKCS#11 WAL signer to software --node-key is refused.
+        self.inputs.update(
+            values={**values(armed=True), "processorWalPkcs11Config": "wal-hsm.json"},
+            pods=inventory(armed=True)[1],
+        )
+        processor = self.inputs["pods"]["items"][3]["spec"]["containers"][0]
+        processor["args"] += ["--node-key", "/run/tatarus/identity/node.key"]
+        code, _, err = self.run_cli("--profile", "production")
+        self.assertEqual(code, 1)
+        self.assertIn("--node-pkcs11", err)
+        processor["args"][-2:] = ["--node-pkcs11", "/run/tatarus/config/wal-hsm.json"]
+        self.assertEqual(self.run_cli("--profile", "production")[0], 0)
+
+        # Undeclared --write-authority-listen on a live processor pod is refused.
+        self.inputs.update(values=values(armed=True), pods=inventory(armed=True)[1])
+        processor = self.inputs["pods"]["items"][3]["spec"]["containers"][0]
+        processor["args"] += ["--write-authority-listen", "0.0.0.0:9444"]
+        code, _, err = self.run_cli("--profile", "production")
+        self.assertEqual(code, 1)
+        self.assertIn("outside the manifest", err)
+
+        # Enabling processor.writeAuthority without armed adapters or durable grantCounter is refused.
+        wa = {
+            "enabled": True, "port": 9444,
+            "approvalOrigin": "https://approve.example.com", "approvalRpId": "approve.example.com",
+            "taskGrantSpiffeIds": ["spiffe://example.org/ns/orch/sa/orch"],
+            "writeCeremonySpiffeIds": ["spiffe://example.org/ns/client/sa/client"],
+        }
+        bad_vals = {
+            **values(armed=True),
+            "tokend": {"approvalDesk": {"enabled": True, "port": 8444, "allowProcessorIntake": True}},
+            "processor": {"writeAuthority": wa},
+        }
+        self.inputs.update(values=bad_vals, pods=inventory(armed=True)[1])
+        code, _, err = self.run_cli("--profile", "production")
+        self.assertEqual(code, 1)
+        self.assertIn("durable grantCounter.mode", err)
+
 
 if __name__ == "__main__":
     unittest.main()
+

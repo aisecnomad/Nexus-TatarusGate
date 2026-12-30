@@ -667,6 +667,11 @@ impl<X: ExchangeSource> Deployment<X> {
             &self.shared.config.token_service,
             self.shared.clock.now(),
         )?;
+        // Avoid reallocating `Arc<TrustState>` on no-op periodic polls; in-flight
+        // calls and `release_list` check `Arc::ptr_eq(&self.trust, &shared.trust())`.
+        if certificates == current.working_certificates {
+            return Ok(());
+        }
         *current = Arc::new(TrustState {
             registry: current.registry.clone(),
             roots: current.roots.clone(),

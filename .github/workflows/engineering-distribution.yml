@@ -334,9 +334,9 @@ jobs:
         run: |
           set -euo pipefail
           clients=$(mktemp -d "$RUNNER_TEMP/chart-tools.XXXXXXXX")
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 90 \
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 90 \
             --output "$clients/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 90 \
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 90 \
             --output "$clients/kubectl" https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl
           printf '%s  %s\n' aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "$clients/kind" \
             6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f "$clients/kubectl" | sha256sum --check --strict

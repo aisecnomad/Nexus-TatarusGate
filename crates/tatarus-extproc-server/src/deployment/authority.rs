@@ -511,7 +511,9 @@ impl<X: ExchangeSource> Deployment<X> {
             .scope_of_at(&backend.name, &tool.name, now)
             .cloned()
             .ok_or(CeremonyAssessError::PolicyDenied)?;
-        if tool.effect() != tatarus_core::Effect::Additive
+        if backend.agentic()
+            || (tool.name.as_str() == "annotate_record") != (scope.as_str() == "records:write")
+            || tool.effect() != tatarus_core::Effect::Additive
             || tool.action_classes().is_high_impact()
             || tool.is_irreversible_at(backend, now)
             || !tool.backend_enforces_preview_digest

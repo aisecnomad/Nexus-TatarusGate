@@ -356,13 +356,13 @@ pub(crate) fn open_session(
         SessionMode::WalSigner => Some(MechanismType::EDDSA),
         SessionMode::Checkpoint => Some(MechanismType::ECDSA),
     };
+    // cryptoki decodes CK_TOKEN_INFO's label with from_utf8_lossy.
+    // Never select a token through a replacement for invalid bytes.
+    if token_label.is_empty() || token_label.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(Pkcs11Error::InvalidLabel);
+    }
     if required_mechanism.is_some() {
         validate_label(token_label, 32)?;
-        // cryptoki decodes CK_TOKEN_INFO's label with from_utf8_lossy.
-        // Never select a token through a replacement for invalid bytes.
-        if token_label.contains(char::REPLACEMENT_CHARACTER) {
-            return Err(Pkcs11Error::InvalidLabel);
-        }
     }
     let pin = read_pin_file(pin_file)?;
     let module = check_module(module)?;
@@ -402,14 +402,9 @@ pub(crate) fn open_session(
         .get_slot_info(slot)
         .map_err(|_| Pkcs11Error::Token)?
         .hardware_slot();
-    let custody = if hardware {
-        KeyCustody::Hardware
-    } else {
-        KeyCustody::Evaluation
-    };
     // Check both the selected slot and the operation before sending a
     // PIN. A hardware slot can advertise a software mechanism.
-    if let Some(mechanism) = required_mechanism {
+    let custody = if let Some(mechanism) = required_mechanism {
         if !hardware {
             return Err(Pkcs11Error::HardwareRequired);
         }
@@ -419,7 +414,23 @@ pub(crate) fn open_session(
         if !info.hardware() || !info.sign() {
             return Err(Pkcs11Error::HardwareRequired);
         }
-    }
+        KeyCustody::Hardware
+    } else if hardware {
+        let mechanisms_hw = [MechanismType::ECDSA, MechanismType::SHA256_HMAC]
+            .into_iter()
+            .all(|mechanism| {
+                pkcs11
+                    .get_mechanism_info(slot, mechanism)
+                    .is_ok_and(|info| info.hardware() && info.sign())
+            });
+        if mechanisms_hw {
+            KeyCustody::Hardware
+        } else {
+            KeyCustody::Evaluation
+        }
+    } else {
+        KeyCustody::Evaluation
+    };
     let read_write = mode == SessionMode::Provision;
     let session = if read_write {
         pkcs11.open_rw_session(slot)

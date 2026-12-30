@@ -16,6 +16,68 @@ from unittest.mock import patch
 import release_distribution as dist
 
 
+def _der_tlv(tag: int, body: bytes) -> bytes:
+    if len(body) < 0x80:
+        return bytes([tag, len(body)]) + body
+    ln = len(body).to_bytes((len(body).bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(ln)]) + ln + body
+
+
+def _der_oid(oid: str) -> bytes:
+    parts = [int(x) for x in oid.split(".")]
+    out = bytearray([parts[0] * 40 + parts[1]])
+    for arc in parts[2:]:
+        chunks = [arc & 0x7F]
+        arc >>= 7
+        while arc:
+            chunks.append(0x80 | (arc & 0x7F))
+            arc >>= 7
+        out.extend(reversed(chunks))
+    return _der_tlv(0x06, bytes(out))
+
+
+def make_fulcio_bundle(
+    repository_id: str,
+    owner_id: str,
+    *,
+    runner: str = "github-hosted",
+    include_tlog: bool = True,
+    extra: dict | None = None,
+) -> dict:
+    exts = []
+    for oid, value in (
+        (dist.gate.FULCIO_OID_REPO_ID, repository_id),
+        (dist.gate.FULCIO_OID_OWNER_ID, owner_id),
+        (dist.gate.FULCIO_OID_RUNNER_ENV, runner),
+    ):
+        exts.append(_der_tlv(0x30, _der_oid(oid) + _der_tlv(0x04, _der_tlv(0x0C, value.encode("utf-8")))))
+    tbs = _der_tlv(
+        0x30,
+        _der_tlv(0xA0, _der_tlv(0x02, b"\x02"))
+        + _der_tlv(0x02, b"\x01")
+        + _der_tlv(0x30, b"") * 5
+        + _der_tlv(0xA3, _der_tlv(0x30, b"".join(exts))),
+    )
+    cert_der = _der_tlv(0x30, tbs + _der_tlv(0x30, b"") + _der_tlv(0x03, b"\x00"))
+    vm: dict = {"certificate": {"rawBytes": base64.b64encode(cert_der).decode("ascii")}}
+    if include_tlog:
+        vm["tlogEntries"] = [{
+            "inclusionProof": {
+                "rootHash": "AAAA",
+                "hashes": ["BBBB"],
+                "checkpoint": {"envelope": "rekor.sigstore.dev - 1\nAAAA\n"},
+            }
+        }]
+    bundle = {
+        "mediaType": dist.gate.BUNDLE_TYPE,
+        "verificationMaterial": vm,
+        "messageSignature": {"signature": "fixture"},
+    }
+    if extra:
+        bundle.update(extra)
+    return bundle
+
+
 class Distribution(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
@@ -97,12 +159,23 @@ class Distribution(unittest.TestCase):
             "payload": base64.b64encode(json.dumps(statement).encode()).decode(),
         }
         sbom = {
-            "bomFormat": "CycloneDX", "specVersion": "1.7",
-            "metadata": {"component": {"type": "application", "name": name,
-                          "hashes": [{"alg": "SHA-256", "content": digest}]}},
-            "components": [{"name": "test", "type": "library"}],
+            "bomFormat": "CycloneDX", "specVersion": "1.7", "version": 1,
+            "metadata": {"component": {
+                "bom-ref": f"app:{name}@0.1.0", "type": "application", "name": name, "version": "0.1.0",
+                "hashes": [{"alg": "SHA-256", "content": digest}],
+            }},
+            "components": [{
+                "bom-ref": "pkg:cargo/test@0.1.0", "name": "test", "version": "0.1.0", "type": "library",
+                "purl": "pkg:cargo/test@0.1.0",
+                "hashes": [{"alg": "SHA-256", "content": "b" * 64}],
+                "licenses": [{"expression": "MIT"}],
+            }],
+            "dependencies": [{"ref": f"app:{name}@0.1.0", "dependsOn": ["pkg:cargo/test@0.1.0"]}],
         }
-        bundle = {"mediaType": dist.gate.BUNDLE_TYPE, "messageSignature": {"signature": "fixture"}}
+        bundle = make_fulcio_bundle(
+            lock["RELEASE_SOURCE_REPOSITORY_ID"],
+            lock["RELEASE_SOURCE_OWNER_ID"],
+        )
         for suffix, data in ((".intoto.jsonl", dsse), (".cdx.json", sbom),
                              (".sigstore.json", bundle), (".cdx.json.sigstore.json", bundle)):
             (self.args.attachments / (name + suffix)).write_text(json.dumps(data))
@@ -243,3 +316,22 @@ class Distribution(unittest.TestCase):
         path.symlink_to(self.args.binaries / self.name)
         with self.assertRaises(OSError):
             dist.check(self.args)
+
+    def test_fulcio_oids_and_rekor_inclusion_are_enforced(self):
+        bundle_path = self.args.attachments / (self.name + ".sigstore.json")
+        cases = (
+            ("wrong_repo_id", make_fulcio_bundle("999999999", self.lock["RELEASE_SOURCE_OWNER_ID"]), "repository_id"),
+            ("wrong_owner_id", make_fulcio_bundle(self.lock["RELEASE_SOURCE_REPOSITORY_ID"], "999999999"), "owner_id"),
+            ("self_hosted_runner", make_fulcio_bundle(
+                self.lock["RELEASE_SOURCE_REPOSITORY_ID"], self.lock["RELEASE_SOURCE_OWNER_ID"], runner="self-hosted"
+            ), "runner_environment"),
+            ("missing_tlog", make_fulcio_bundle(
+                self.lock["RELEASE_SOURCE_REPOSITORY_ID"], self.lock["RELEASE_SOURCE_OWNER_ID"], include_tlog=False
+            ), "Rekor"),
+        )
+        for label, bad_bundle, expected_msg in cases:
+            with self.subTest(case=label):
+                bundle_path.write_text(json.dumps(bad_bundle))
+                with self.assertRaisesRegex(ValueError, expected_msg):
+                    dist.check(self.args)
+

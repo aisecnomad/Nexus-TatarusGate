@@ -121,7 +121,8 @@ class CycloneDxValidateTests(unittest.TestCase):
             lock = Path(tmp) / "Cargo.lock"
             lock.write_text(
                 '[[package]]\nname = "serde"\nversion = "1.0.230"\n'
-                f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{DIGEST_B}"\n',
+                f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{DIGEST_B}"\n\n'
+                '[[package]]\nname = "tatarus-core"\nversion = "0.1.0"\n',
                 encoding="utf-8",
             )
             res = validator.validate_bom(
@@ -263,6 +264,93 @@ class CycloneDxValidateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "JSON"):
                 validator.load_sbom(nan_file)
 
+    def test_workspace_spoofing_and_cargo_lock_hardening_are_refused(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = root / "Cargo.lock"
+            lock.write_text(
+                '[[package]]\nname = "serde"\nversion = "1.0.230"\n'
+                f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{DIGEST_B}"\n\n'
+                '[[package]]\nname = "tatarus-core"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            # Spoofing a registry crate as workspace to bypass Cargo.lock checksum check
+            spoofed = sample_service_bom()
+            spoofed["components"][0] = {
+                "bom-ref": "workspace:serde@1.0.230",
+                "type": "library",
+                "name": "serde",
+                "version": "1.0.230",
+                "properties": [{"name": "tatarus:cargo:workspace", "value": "true"}],
+            }
+            spoofed["dependencies"][0]["dependsOn"][0] = "workspace:serde@1.0.230"
+            with self.assertRaisesRegex(ValueError, "not a workspace member"):
+                validator.validate_bom(spoofed, mode="service", cargo_lock=lock)
+
+            # Spoofing an unlisted crate as workspace
+            unlisted = sample_service_bom()
+            unlisted["components"][1]["name"] = "rogue-crate"
+            unlisted["components"][1]["bom-ref"] = "workspace:rogue-crate@0.1.0"
+            unlisted["dependencies"][0]["dependsOn"][1] = "workspace:rogue-crate@0.1.0"
+            with self.assertRaisesRegex(ValueError, "not a workspace member"):
+                validator.validate_bom(unlisted, mode="service", cargo_lock=lock)
+
+            # Non-crates.io source in Cargo.lock
+            bad_src = root / "bad_src.lock"
+            bad_src.write_text(
+                '[[package]]\nname = "serde"\nversion = "1.0.230"\n'
+                f'source = "git+https://evil.example/serde#deadbeef"\nchecksum = "{DIGEST_B}"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "unsupported source"):
+                validator.validate_bom(sample_service_bom(), mode="service", cargo_lock=bad_src)
+
+            # Duplicate Cargo.lock entry
+            dup_lock = root / "dup.lock"
+            dup_lock.write_text(
+                '[[package]]\nname = "serde"\nversion = "1.0.230"\n'
+                f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{DIGEST_B}"\n'
+                '[[package]]\nname = "serde"\nversion = "1.0.230"\n'
+                f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{DIGEST_C}"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate package"):
+                validator.validate_bom(sample_service_bom(), mode="service", cargo_lock=dup_lock)
+
+    def test_license_oneof_empty_property_and_duplicate_identities_are_refused(self) -> None:
+        # Empty tatarus:cargo:license property must not satisfy require_license
+        empty_lic = sample_service_bom()
+        del empty_lic["components"][0]["licenses"]
+        empty_lic["components"][0]["properties"] = [{"name": "tatarus:cargo:license", "value": "   "}]
+        with self.assertRaisesRegex(ValueError, "license"):
+            validator.validate_bom(empty_lic, mode="service", require_license=True)
+
+        # License entry setting both expression and license violates CycloneDX oneOf
+        both_lic = sample_service_bom()
+        both_lic["components"][0]["licenses"] = [{"expression": "MIT", "license": {"id": "MIT"}}]
+        with self.assertRaisesRegex(ValueError, "exactly one of expression or license"):
+            validator.validate_bom(both_lic, mode="service")
+
+        # License object setting both id and name violates CycloneDX oneOf
+        both_id_name = sample_service_bom()
+        both_id_name["components"][0]["licenses"] = [{"license": {"id": "MIT", "name": "MIT License"}}]
+        with self.assertRaisesRegex(ValueError, "exactly one of id or name"):
+            validator.validate_bom(both_id_name, mode="service")
+
+        # Duplicate (type, name, version) with different purl must be refused
+        dup_comp = sample_service_bom()
+        dup_comp["components"].append({
+            "bom-ref": "workspace:serde@1.0.230",
+            "type": "library",
+            "name": "serde",
+            "version": "1.0.230",
+            "properties": [{"name": "tatarus:cargo:workspace", "value": "true"}],
+        })
+        dup_comp["dependencies"][0]["dependsOn"].append("workspace:serde@1.0.230")
+        with self.assertRaisesRegex(ValueError, "duplicate component"):
+            validator.validate_bom(dup_comp, mode="service")
+
 
 if __name__ == "__main__":
     unittest.main()
+
