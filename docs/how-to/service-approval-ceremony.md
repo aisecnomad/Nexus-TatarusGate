@@ -307,19 +307,25 @@ and point it at `tatarus-tokend`'s opt-in `approval_desk` listener (`APR-007`,
        rules and exact `policy_version`, and registers the ticket with
        `tokend`'s hosted Approval Desk over pinned mTLS.
      - `POST /v1/write-ceremonies/{ticket_id}/commit` (same caller SPIFFE ID
-       and pod UID): queries `tokend:8444` for terminal `Approved` state,
-       rechecks revocation, registry digest, and `policy_version`, and stages
-       the exact preview-bound write for single-use MCP dispatch. No
+       and pod UID): accepts an optional JSON body (`{"proof": "<fresh>"}`) so
+       the caller can supply a fresh request-bound exchange proof after a human
+       approval that outlasts the 60-second proof TTL, queries `tokend:8444`
+       for terminal `Approved` state, rechecks revocation, registry digest,
+       `policy_version`, and proof freshness/binding, and stages the exact
+       preview-bound write for single-use MCP dispatch. No
        `tatarus_approval::Ticket` ever crosses a network boundary.
-   - In the composite Helm chart (`deploy/helm/tatarusgate`), enable
-     `processor.writeAuthority.enabled: true` alongside
+   - For hardware-custody WAL signing (`TD4`), use `--node-pkcs11 <path>` (see
+     [hardware audit signing](run-the-token-service.md#hardware-audit-signing)).
+     In the composite Helm chart (`deploy/helm/tatarusgate`), enable
+     `processor.writeAuthority.enabled: true` (alongside
      `tokend.approvalDesk.enabled: true` and
-     `tokend.approvalDesk.allowProcessorIntake: true`. NetworkPolicies admit
-     `taskGrantCallers` and `writeCeremonyCallers` strictly to the
-     write-authority port (default `9444`) and never to Envoy port `9443`.
+     `tokend.approvalDesk.allowProcessorIntake: true`) and optionally set
+     `processorWalPkcs11Config`. NetworkPolicies admit `taskGrantCallers`
+     and `writeCeremonyCallers` strictly to the write-authority port (default
+     `9444`) and never to Envoy port `9443`.
 
 Run the shared counter, hosted Desk, and multi-service processor
-write-authority tests locally.
+write-authority control plane tests locally.
 
 ```sh
 cargo test --locked -p tatarus-approval-verifier --test shared_counter

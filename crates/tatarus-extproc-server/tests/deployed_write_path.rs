@@ -1,4 +1,4 @@
-//! End-to-end deployed multi-service write path qualification (`QL-1`, `GR-1`).
+//! End-to-end deployed multi-service write path qualification (`QL-1`, `GR-1`, `TD4`).
 //!
 //! Unlike the co-hosted engineering pilot, these tests run the processor,
 //! the Token Service exchange endpoint, the Token Service–hosted Approval Desk,
@@ -29,6 +29,7 @@ mod webauthn;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -50,8 +51,8 @@ use tatarus_canon::{canonical_bytes_of, from_serde_json, to_canonical_string};
 use tatarus_connector::tools::Tool;
 use tatarus_connector::{Authorizer, Connector, Record, RecordId, TokenTrust};
 use tatarus_core::{
-    BackendName, GrantBound, GrantClause, GrantSelector, Namespace, Outcome, PersonId, ResourceUri,
-    RuleId, Sha256Digest, SpiffeId, Subject, TicketId, ToolName, UserHandle,
+    BackendName, Clock, GrantBound, GrantClause, GrantSelector, Namespace, Outcome, PersonId,
+    ResourceUri, RuleId, Sha256Digest, SpiffeId, Subject, TicketId, ToolName, UserHandle,
 };
 use tatarus_crypto::{
     Secret, SignatureAlgorithm, SigningKey, b64url_decode_strict, b64url_encode, dsse, sha256,
@@ -65,8 +66,9 @@ use tatarus_extproc_server::proto::{
     HttpResponse, Mutation, ProcessingResponse, Response as EnvoyResponse, response_status,
 };
 use tatarus_extproc_server::write_control::{
-    CommitWriteResponse, DEFAULT_DESK_TIMEOUT, ErrorResponse, TaskGrantResponse, WriteAuthorityApi,
-    WriteAuthorityConfig, WriteCeremonyRequest, WriteCeremonyResponse,
+    CommitWriteRequest, CommitWriteResponse, DEFAULT_DESK_TIMEOUT, ErrorResponse,
+    TaskGrantResponse, WriteAuthorityApi, WriteAuthorityConfig, WriteCeremonyRequest,
+    WriteCeremonyResponse,
 };
 use tatarus_net::{
     Address, Client as MtlsClient, Destination, ExpectedServer, IdentitySource, PeerIdentity,
@@ -85,7 +87,7 @@ use tatarus_wal::statement::{ApprovalUse, MintRecord};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use common::deployment::{
     AGENT_POD, CONNECTOR_NAME, CONNECTOR_RESOURCE, REFUND_TOOL, ROUTE, TEAM_POLICY, World, agent,
@@ -521,7 +523,10 @@ struct MultiServiceCluster {
     world: World,
     ca: Option<DevCa>,
     processor_id: Arc<IdentitySource>,
+    tokend_id: Arc<IdentitySource>,
     agent_id: Arc<IdentitySource>,
+    agent_key: SigningKey,
+    agent_leaf: CertificateDer<'static>,
     agent_other_pod_id: Arc<IdentitySource>,
     other_agent_id: Arc<IdentitySource>,
     grant_issuer_id: Arc<IdentitySource>,
@@ -537,6 +542,7 @@ struct MultiServiceCluster {
     write_api: Arc<WriteAuthorityApi<TokenServiceExchange>>,
     write_dest: Destination,
     desk: Arc<LocalDesk>,
+    desk_api: Arc<DeskApi>,
     remote_desk: RemoteDesk,
     delivered_notices: Arc<Mutex<Vec<serde_json::Value>>>,
     deployment: Arc<Deployment<TokenServiceExchange>>,
@@ -662,13 +668,14 @@ impl MultiServiceCluster {
         // Independent WAL intent feed pumping acknowledged intents to tokend.
         let feed_replicas = world.replicas.clone();
         let feed_endpoint = token_endpoint.clone();
+        let feed_clock = world.clock.clone();
         let mut intents =
             tatarus_token_service::IntentFeed::new((*world.pki.roots).clone(), common::writers());
         let feed = tokio::spawn(async move {
             loop {
                 let page = feed_replicas.quorum_page(intents.cursor());
                 feed_endpoint
-                    .apply_intent_page(&mut intents, page, NOW)
+                    .apply_intent_page(&mut intents, page, feed_clock.now())
                     .unwrap();
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -980,7 +987,7 @@ unless {{ context.approved_rules.contains("{CEDAR_HOLD_RULE}") }};
             PrivatePkcs8KeyDer::from_pem_slice(issued_agent.private_key_pem().as_bytes()).unwrap();
         let agent_key =
             SigningKey::from_pkcs8(SignatureAlgorithm::Es256, pkcs8.secret_pkcs8_der()).unwrap();
-        let leaf = CertificateDer::from(issued_agent.certificate_der());
+        let leaf = CertificateDer::from(issued_agent.certificate_der().to_vec());
         let target = ResourceUri::parse(CONNECTOR_RESOURCE).unwrap();
         let ex_req =
             ExchangeRequest::new(&target, &Method::POST, &body, &root.compact_jws).unwrap();
@@ -990,7 +997,10 @@ unless {{ context.approved_rules.contains("{CEDAR_HOLD_RULE}") }};
             world,
             ca: Some(ca),
             processor_id,
+            tokend_id,
             agent_id,
+            agent_key,
+            agent_leaf: leaf,
             agent_other_pod_id,
             other_agent_id: other_agent_src,
             grant_issuer_id: grant_issuer_src,
@@ -1006,6 +1016,7 @@ unless {{ context.approved_rules.contains("{CEDAR_HOLD_RULE}") }};
             write_api,
             write_dest,
             desk,
+            desk_api,
             remote_desk,
             delivered_notices,
             deployment,
@@ -1599,5 +1610,560 @@ async fn deployed_write_path_adversarial_security_boundaries() {
     assert!(cluster.mint_records.observed.lock().unwrap().is_empty());
 
     harness.stop().await;
+    Box::pin(cluster.stop()).await;
+}
+
+async fn approve_ticket_via_remote_desk(
+    cluster: &MultiServiceCluster,
+    opened: &WriteCeremonyResponse,
+    sign_count: u32,
+) {
+    let ticket_id = TicketId::parse(&opened.ticket_id).unwrap();
+    let rule = RuleId::parse(CEDAR_HOLD_RULE).unwrap();
+    let challenge = cluster
+        .remote_desk
+        .challenge(&ticket_id, &rule, CeremonyDecision::Approve)
+        .await
+        .unwrap();
+    let rp = RelyingParty::new(webauthn::ORIGIN, webauthn::RP_ID).unwrap();
+    let expected_h = Sha256Digest::from_hex(opened.h.strip_prefix("sha256:").unwrap()).unwrap();
+    let challenge_id = decode_challenge_id(&challenge.challenge_id);
+    let assertion = webauthn::build_es256_assertion(
+        &rp,
+        &cluster.approver_key,
+        &challenge_id,
+        &expected_h,
+        0x05,
+        sign_count,
+    );
+    let entry = cluster
+        .registry
+        .approver_by_person(&PersonId::parse("person:requester").unwrap())
+        .unwrap();
+    let outcome = cluster
+        .remote_desk
+        .submit(
+            &ticket_id,
+            AssertionSubmission {
+                rule: rule.as_str().to_owned(),
+                decision: CeremonyDecision::Approve,
+                challenge_id: challenge.challenge_id,
+                credential_id: entry.credentials[0].credential_id.as_str().to_owned(),
+                authenticator_data: b64url_encode(&assertion.auth_data),
+                client_data_json: b64url_encode(&assertion.client_data_json),
+                signature: b64url_encode(&assertion.signature_der),
+                entry_code: None,
+                spc_used: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, OutcomeKind::Approved);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_approval_accepts_fresh_commit_proof_after_initial_proof_expires() {
+    let mut cluster = MultiServiceCluster::start().await;
+
+    // Install the signed task grant.
+    let issuer_client = MtlsClient::new(cluster.grant_issuer_id.clone());
+    let grant_payload = canonical_bytes_of(cluster.grant.record()).unwrap();
+    let (status, _) = post_json(
+        &issuer_client,
+        &cluster.write_dest,
+        "/v1/task-grants",
+        &grant_payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let agent_client = MtlsClient::new(cluster.agent_id.clone());
+    let target = ResourceUri::parse(CONNECTOR_RESOURCE).unwrap();
+
+    // Part A: Open a ceremony with NO initial proof (deferred until commit),
+    // approve via WebAuthn, verify empty commit fails closed without dropping
+    // the ceremony, then supply a fresh proof at `/commit` and execute the
+    // full Envoy -> Token Service Gate 7 -> Connector write.
+    let open_deferred = WriteCeremonyRequest {
+        route: ROUTE.to_owned(),
+        subject_token: cluster.root.compact_jws.clone(),
+        body: String::from_utf8(cluster.body.clone()).unwrap(),
+        preview_digest: cluster.preview_digest.to_prefixed(),
+        preview_summary: Some(cluster.preview_summary.clone()),
+        proof: String::new(),
+    };
+    let (status, resp_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        "/v1/write-ceremonies",
+        &serde_json::to_vec(&open_deferred).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let opened_a: WriteCeremonyResponse = serde_json::from_slice(&resp_bytes).unwrap();
+    approve_ticket_via_remote_desk(&cluster, &opened_a, 2).await;
+
+    let commit_path_a = format!("/v1/write-ceremonies/{}/commit", opened_a.ticket_id);
+    let (status, err_bytes) =
+        post_json(&agent_client, &cluster.write_dest, &commit_path_a, b"").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err: ErrorResponse = serde_json::from_slice(&err_bytes).unwrap();
+    assert_eq!(err.error, "invalid_proof");
+    assert_eq!(
+        cluster.write_api.pending_count(),
+        1,
+        "missing commit proof must not discard the approved ceremony"
+    );
+
+    let fresh_a = sign(
+        &cluster.agent_key,
+        &cluster.agent_leaf,
+        &ExchangeRequest::new(
+            &target,
+            &Method::POST,
+            &cluster.body,
+            &cluster.root.compact_jws,
+        )
+        .unwrap(),
+        cluster.world.clock.now(),
+    )
+    .unwrap();
+    let (status, resp_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        &commit_path_a,
+        &serde_json::to_vec(&CommitWriteRequest {
+            proof: Some(fresh_a),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&resp_bytes)
+    );
+    let committed_a: CommitWriteResponse = serde_json::from_slice(&resp_bytes).unwrap();
+    assert_eq!(committed_a.state, "staged");
+    assert_eq!(cluster.write_api.pending_count(), 0);
+
+    // Execute the staged write end-to-end through Envoy -> tokend Gate 7 -> Connector.
+    let ca = cluster.ca.take().unwrap();
+    let peer = peer_of(&ca, cluster.processor_id.clone(), &cluster.world.clock).await;
+    let harness = Harness::start_gateway_as(
+        cluster.deployment.clone(),
+        ca,
+        cluster.world.clock.clone(),
+        cluster.processor_id.clone(),
+        |s| s,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+    let (stream, reply) = submit_body(
+        &mut envoy,
+        &cluster.world,
+        &cluster.root.compact_jws,
+        &cluster.body,
+    )
+    .await;
+    let (forwarded_body, minted_token) = forwarded(reply);
+    let conn_resp = cluster
+        .connector
+        .handle(connector_request(&forwarded_body, &minted_token), &peer)
+        .await;
+    assert_eq!(conn_resp.status(), StatusCode::OK);
+    let result_bytes = conn_resp.into_body().collect().await.unwrap().to_bytes();
+    answer_with(stream, &result_bytes).await;
+    harness.stop().await;
+
+    // Part B: Open a ceremony with a proof signed at NOW, advance the clock by
+    // 120 seconds (> 60s TOKEN_MAX_TTL, within 15-minute approval TTL), approve
+    // via WebAuthn, verify committing with the stale open-time proof returns
+    // `400 expired_proof` WITHOUT losing the ceremony, verify a tampered proof
+    // returns `400 invalid_proof` WITHOUT losing the ceremony, and verify a
+    // freshly signed commit proof succeeds cleanly.
+    let open_b = WriteCeremonyRequest {
+        route: ROUTE.to_owned(),
+        subject_token: cluster.root.compact_jws.clone(),
+        body: String::from_utf8(cluster.body.clone()).unwrap(),
+        preview_digest: cluster.preview_digest.to_prefixed(),
+        preview_summary: Some(cluster.preview_summary.clone()),
+        proof: cluster.proof.clone(),
+    };
+    let (status, resp_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        "/v1/write-ceremonies",
+        &serde_json::to_vec(&open_b).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let opened_b: WriteCeremonyResponse = serde_json::from_slice(&resp_bytes).unwrap();
+
+    // Advance clock past TOKEN_MAX_TTL (60s) while well inside the 15-min ticket TTL.
+    cluster.world.clock.advance(Duration::from_secs(120));
+    approve_ticket_via_remote_desk(&cluster, &opened_b, 3).await;
+
+    let commit_path_b = format!("/v1/write-ceremonies/{}/commit", opened_b.ticket_id);
+    let (status, err_bytes) =
+        post_json(&agent_client, &cluster.write_dest, &commit_path_b, b"").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err: ErrorResponse = serde_json::from_slice(&err_bytes).unwrap();
+    assert_eq!(err.error, "expired_proof");
+    assert_eq!(
+        cluster.write_api.pending_count(),
+        1,
+        "expired open-time proof must preserve the ceremony for retry with fresh proof"
+    );
+
+    // Proof bound to tampered body is rejected before consuming the ceremony.
+    let tampered_proof = sign(
+        &cluster.agent_key,
+        &cluster.agent_leaf,
+        &ExchangeRequest::new(
+            &target,
+            &Method::POST,
+            b"{\"tampered\":true}",
+            &cluster.root.compact_jws,
+        )
+        .unwrap(),
+        cluster.world.clock.now(),
+    )
+    .unwrap();
+    let (status, err_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        &commit_path_b,
+        &serde_json::to_vec(&CommitWriteRequest {
+            proof: Some(tampered_proof),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err: ErrorResponse = serde_json::from_slice(&err_bytes).unwrap();
+    assert_eq!(err.error, "invalid_proof");
+    assert_eq!(cluster.write_api.pending_count(), 1);
+
+    // Fresh proof signed at NOW + 120s commits and stages the approved write.
+    let fresh_b = sign(
+        &cluster.agent_key,
+        &cluster.agent_leaf,
+        &ExchangeRequest::new(
+            &target,
+            &Method::POST,
+            &cluster.body,
+            &cluster.root.compact_jws,
+        )
+        .unwrap(),
+        cluster.world.clock.now(),
+    )
+    .unwrap();
+    let (status, resp_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        &commit_path_b,
+        &serde_json::to_vec(&CommitWriteRequest {
+            proof: Some(fresh_b),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&resp_bytes)
+    );
+    let committed_b: CommitWriteResponse = serde_json::from_slice(&resp_bytes).unwrap();
+    assert_eq!(committed_b.state, "staged");
+    assert_eq!(cluster.write_api.pending_count(), 0);
+
+    Box::pin(cluster.stop()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_reload_during_open_does_not_prune_newer_ceremony() {
+    let cluster = MultiServiceCluster::start().await;
+
+    // Spin up a gated stub Approval Desk that pauses the FIRST intake request
+    // while allowing subsequent requests through immediately.
+    let first_arrived = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let stub_tls = server_config(
+        cluster.tokend_id.clone(),
+        ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([domain()]),
+            require_pod_uid: true,
+        },
+    )
+    .unwrap();
+    let stub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stub_addr = Address::new("127.0.0.1", stub_listener.local_addr().unwrap().port()).unwrap();
+    let (stub_stop, stub_stopped) = oneshot::channel::<()>();
+    let stub_task = tokio::spawn({
+        let arrived = Arc::clone(&first_arrived);
+        let release = Arc::clone(&release_first);
+        let calls = Arc::clone(&call_count);
+        let real_desk_api = Arc::clone(&cluster.desk_api);
+        async move {
+            let _ = serve(
+                stub_listener,
+                stub_tls,
+                ServerLimits::default(),
+                move |req, peer| {
+                    let arrived = Arc::clone(&arrived);
+                    let release = Arc::clone(&release);
+                    let calls = Arc::clone(&calls);
+                    let real_desk_api = Arc::clone(&real_desk_api);
+                    async move {
+                        let idx = calls.fetch_add(1, Ordering::SeqCst);
+                        if idx == 0 {
+                            arrived.notify_one();
+                            release.notified().await;
+                        }
+                        real_desk_api.handle(req, &peer).await
+                    }
+                },
+                async move {
+                    stub_stopped.await.ok();
+                },
+            )
+            .await;
+        }
+    });
+
+    let rp = RelyingParty::new(webauthn::ORIGIN, webauthn::RP_ID).unwrap();
+    let gated_api = Arc::new(WriteAuthorityApi::new(
+        cluster.deployment.clone(),
+        cluster.processor_id.clone(),
+        WriteAuthorityConfig {
+            approval_desk_address: stub_addr,
+            token_service: token_service_id(),
+            relying_party: rp,
+            task_grant_callers: BTreeSet::from([grant_issuer_id()]),
+            write_ceremony_callers: BTreeSet::from([agent()]),
+            desk_timeout: DEFAULT_DESK_TIMEOUT,
+        },
+    ));
+    let gated_tls = server_config(
+        cluster.processor_id.clone(),
+        ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([domain()]),
+            require_pod_uid: true,
+        },
+    )
+    .unwrap();
+    let gated_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gated_addr =
+        Address::new("127.0.0.1", gated_listener.local_addr().unwrap().port()).unwrap();
+    let (gated_stop, gated_stopped) = oneshot::channel::<()>();
+    let gated_task = tokio::spawn({
+        let api = Arc::clone(&gated_api);
+        async move {
+            let _ = serve(
+                gated_listener,
+                gated_tls,
+                ServerLimits::default(),
+                move |req, peer| {
+                    let api = Arc::clone(&api);
+                    async move { api.handle(req, &peer).await }
+                },
+                async move {
+                    gated_stopped.await.ok();
+                },
+            )
+            .await;
+        }
+    });
+    let gated_dest = Destination {
+        address: gated_addr,
+        expected: ExpectedServer::Exact(engine()),
+    };
+
+    let open_payload = serde_json::to_vec(&WriteCeremonyRequest {
+        route: ROUTE.to_owned(),
+        subject_token: cluster.root.compact_jws.clone(),
+        body: String::from_utf8(cluster.body.clone()).unwrap(),
+        preview_digest: cluster.preview_digest.to_prefixed(),
+        preview_summary: Some(cluster.preview_summary.clone()),
+        proof: cluster.proof.clone(),
+    })
+    .unwrap();
+
+    // 1. Start open request A (assessed against Registry v2) and wait until it
+    //    is paused inside the Approval Desk call.
+    let agent_client_a = MtlsClient::new(cluster.agent_id.clone());
+    let dest_a = gated_dest.clone();
+    let payload_a = open_payload.clone();
+    let req_a = tokio::spawn(async move {
+        post_json(&agent_client_a, &dest_a, "/v1/write-ceremonies", &payload_a).await
+    });
+    first_arrived.notified().await;
+    assert_eq!(
+        gated_api.pending_count(),
+        1,
+        "capacity slot must be reserved before desk intake completes"
+    );
+
+    // 2. Reload the live Registry to v3 while request A is in flight.
+    let mut file_v3 = cluster.world.registry_file_at(3);
+    let entry = cluster
+        .registry
+        .approver_by_person(&PersonId::parse("person:requester").unwrap())
+        .unwrap();
+    file_v3 = file_v3.with_approver(entry.clone());
+    cluster.world.reload_registry(&cluster.deployment, &file_v3);
+
+    // 3. Open request B against the newer Registry v3 and confirm it succeeds.
+    let agent_client_b = MtlsClient::new(cluster.agent_id.clone());
+    let (status_b, body_b) = post_json(
+        &agent_client_b,
+        &gated_dest,
+        "/v1/write-ceremonies",
+        &open_payload,
+    )
+    .await;
+    assert_eq!(
+        status_b,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body_b)
+    );
+    assert_eq!(gated_api.pending_count(), 1);
+
+    // 4. Release request A. It MUST fail closed with 409 `stale_registry` and
+    //    MUST NOT prune ceremony B opened under Registry v3.
+    release_first.notify_one();
+    let (status_a, body_a) = req_a.await.unwrap();
+    assert_eq!(status_a, StatusCode::CONFLICT);
+    let err_a: ErrorResponse = serde_json::from_slice(&body_a).unwrap();
+    assert_eq!(err_a.error, "stale_registry");
+    assert_eq!(
+        gated_api.pending_count(),
+        1,
+        "stale pre-reload request must never prune ceremonies under the newer Registry"
+    );
+
+    gated_stop.send(()).ok();
+    stub_stop.send(()).ok();
+    drop(tokio::time::timeout(GENEROUS, gated_task).await);
+    drop(tokio::time::timeout(GENEROUS, stub_task).await);
+    Box::pin(cluster.stop()).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pending_capacity_reservation_releases_on_desk_error_and_cancellation() {
+    let cluster = MultiServiceCluster::start().await;
+
+    // Stub Approval Desk: first call returns 503; second call blocks until cancelled.
+    let second_arrived = Arc::new(Notify::new());
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let stub_tls = server_config(
+        cluster.tokend_id.clone(),
+        ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([domain()]),
+            require_pod_uid: true,
+        },
+    )
+    .unwrap();
+    let stub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stub_addr = Address::new("127.0.0.1", stub_listener.local_addr().unwrap().port()).unwrap();
+    let (stub_stop, stub_stopped) = oneshot::channel::<()>();
+    let stub_task = tokio::spawn({
+        let arrived = Arc::clone(&second_arrived);
+        let calls = Arc::clone(&call_count);
+        async move {
+            let _ = serve(
+                stub_listener,
+                stub_tls,
+                ServerLimits::default(),
+                move |_req, _peer| {
+                    let arrived = Arc::clone(&arrived);
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        let idx = calls.fetch_add(1, Ordering::SeqCst);
+                        if idx == 0 {
+                            return json_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                b"{\"error\":\"down\"}".to_vec(),
+                            );
+                        }
+                        arrived.notify_one();
+                        std::future::pending::<http::Response<Full<Bytes>>>().await
+                    }
+                },
+                async move {
+                    stub_stopped.await.ok();
+                },
+            )
+            .await;
+        }
+    });
+
+    let rp = RelyingParty::new(webauthn::ORIGIN, webauthn::RP_ID).unwrap();
+    let api = Arc::new(WriteAuthorityApi::new(
+        cluster.deployment.clone(),
+        cluster.processor_id.clone(),
+        WriteAuthorityConfig {
+            approval_desk_address: stub_addr,
+            token_service: token_service_id(),
+            relying_party: rp,
+            task_grant_callers: BTreeSet::from([grant_issuer_id()]),
+            write_ceremony_callers: BTreeSet::from([agent()]),
+            desk_timeout: DEFAULT_DESK_TIMEOUT,
+        },
+    ));
+    let agent_peer = peer_of(
+        cluster.ca.as_ref().unwrap(),
+        cluster.agent_id.clone(),
+        &cluster.world.clock,
+    )
+    .await;
+    let payload = serde_json::to_vec(&WriteCeremonyRequest {
+        route: ROUTE.to_owned(),
+        subject_token: cluster.root.compact_jws.clone(),
+        body: String::from_utf8(cluster.body.clone()).unwrap(),
+        preview_digest: cluster.preview_digest.to_prefixed(),
+        preview_summary: Some(cluster.preview_summary.clone()),
+        proof: cluster.proof.clone(),
+    })
+    .unwrap();
+    let build_req = |body_bytes: Vec<u8>| {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/write-ceremonies")
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(Full::new(Bytes::from(body_bytes)))
+            .unwrap()
+    };
+
+    // 1. Desk 503 releases the RAII reservation cleanly (running on current_thread
+    //    runtime also proves synchronous assessment executes off the Tokio worker).
+    let resp = api.handle(build_req(payload.clone()), &agent_peer).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(api.pending_count(), 0);
+
+    // 2. Cancelling an in-flight open request while awaiting the Approval Desk
+    //    releases the RAII reservation on Drop.
+    let api_in_flight = Arc::clone(&api);
+    let peer_in_flight = Arc::clone(&agent_peer);
+    let req_in_flight = build_req(payload);
+    let handle =
+        tokio::spawn(async move { api_in_flight.handle(req_in_flight, &peer_in_flight).await });
+    second_arrived.notified().await;
+    assert_eq!(api.pending_count(), 1);
+    handle.abort();
+    drop(handle.await);
+    assert_eq!(
+        api.pending_count(),
+        0,
+        "cancelling an in-flight ceremony open must drop its capacity reservation"
+    );
+
+    stub_stop.send(()).ok();
+    drop(tokio::time::timeout(GENEROUS, stub_task).await);
     Box::pin(cluster.stop()).await;
 }

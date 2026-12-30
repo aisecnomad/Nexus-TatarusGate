@@ -333,6 +333,18 @@ impl<X: ExchangeSource> Deployment<X> {
             .flatten()
     }
 
+    /// Runs `f` while holding the live trust bundle's read lock, supplying
+    /// the current signed Registry digest and clock timestamp so callers can
+    /// synchronize registry-bound state against concurrent reloads.
+    pub(crate) fn with_live_registry<R>(
+        &self,
+        f: impl FnOnce(&Sha256Digest, UnixMillis) -> R,
+    ) -> Option<R> {
+        let trust = self.shared.trust.read().ok()?;
+        let now = self.shared.now();
+        Some(f(trust.registry.digest(), now))
+    }
+
     /// Re-verifies revocation freshness and absence of kills across every
     /// tenant scope for a ceremony before staging its approved write.
     pub(crate) fn check_ceremony_not_revoked(

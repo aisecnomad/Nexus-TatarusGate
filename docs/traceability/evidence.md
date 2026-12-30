@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 514 of 3,889 requirements have an entry (454 of 2,757 security-critical): 6 full and 508 partial, over 1096 named tests.
+Branch `main`. 514 of 3,889 requirements have an entry (454 of 2,757 security-critical): 6 full and 508 partial, over 1099 named tests.
 
 ## By section
 
@@ -3384,13 +3384,15 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** When configured with `approval_desk`, `tatarus-tokend` hosts `DeskApi` (`LocalDesk`) on a dedicated mTLS listener separate from `/v1/token/exchange` and stores each registered approval ticket with the canonical request subject, preview digest, request digest `H`, holding rules and eligible approvers. In the multi-service test, the processor derives the holding rules and exact `policy_version` from its signed Registry and Cedar store, registers the ticket over pinned mTLS to `tokend:8444`, and confirms the stored ticket and independent notice match `H`.
+**Shows.** When configured with `approval_desk`, `tatarus-tokend` hosts `DeskApi` (`LocalDesk`) on a dedicated mTLS listener separate from `/v1/token/exchange` and stores each registered approval ticket with the canonical request subject, preview digest, request digest `H`, holding rules and eligible approvers. In the multi-service test, the processor derives the holding rules and exact `policy_version` from its signed Registry and Cedar store, reserves pending capacity before contacting `tokend:8444` over pinned mTLS, confirms the stored ticket and independent notice match `H`, and preserves newer ceremonies across concurrent Registry reloads.
 
 **Does not show.** Persistent ticket storage across Token Service restarts (tickets remain in memory of the hosting `tatarus-tokend` process) and live multi-pod Kubernetes deployment qualification.
 
 Tests:
 - `tatarus-tokend::deployed_write_ceremony::hosted_approval_desk_runs_mtls_ceremony_hands_off_in_process_and_enforces_sign_count`
 - `tatarus-extproc-server::deployed_write_path::deployed_write_path_end_to_end_across_separate_mtls_services`
+- `tatarus-extproc-server::deployed_write_path::registry_reload_during_open_does_not_prune_newer_ceremony`
+- `tatarus-extproc-server::deployed_write_path::pending_capacity_reservation_releases_on_desk_error_and_cancellation`
 
 ### APR-007: The Token Service mints the challenge
 
@@ -3410,7 +3412,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** The Token Service–hosted desk verifies each ES256 WebAuthn assertion against the enrolled approver credential in the signed Registry, enforces monotonic `signCount` progression, hands the opaque approved `Ticket` strictly in-process into `TokenEndpoint::hold_approval_ticket` without serializing approved tickets over the wire, records durable `ApprovalUse` and `MintRecord` entries on the Receipt WAL before releasing the short-lived write token, and refuses replay or human-denied ceremonies.
+**Shows.** The Token Service–hosted desk verifies each ES256 WebAuthn assertion against the enrolled approver credential in the signed Registry, enforces monotonic `signCount` progression, hands the opaque approved `Ticket` strictly in-process into `TokenEndpoint::hold_approval_ticket` without serializing approved tickets over the wire, validates a fresh request-bound exchange proof at `/commit` when human approval outlasts the 60-second proof window, records durable `ApprovalUse` and `MintRecord` entries on the Receipt WAL before releasing the short-lived write token, and refuses replay or human-denied ceremonies.
 
 **Does not show.** Production PostgreSQL synchronous replication of `authenticator_counter` across zones and live browser WebAuthn hardware authenticator qualification.
 
@@ -3419,6 +3421,7 @@ Tests:
 - `tatarus-tokend::deployed_write_ceremony::hosted_desk_in_process_handoff_redeems_at_exchange_and_writes_durable_approval_use`
 - `tatarus-extproc-server::deployed_write_path::deployed_write_path_end_to_end_across_separate_mtls_services`
 - `tatarus-extproc-server::deployed_write_path::deployed_write_path_adversarial_security_boundaries`
+- `tatarus-extproc-server::deployed_write_path::delayed_approval_accepts_fresh_commit_proof_after_initial_proof_expires`
 
 ### APR-011: The Approval Verifier serves the only page on the relying-party origin and runs the ceremony
 
