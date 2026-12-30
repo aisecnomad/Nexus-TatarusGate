@@ -14,6 +14,10 @@ from unittest.mock import patch
 import claim_failover as failover
 
 
+FIRST_TXN = "del-00000000-0000-4000-8000-000000000001"
+NEW_TXN = "del-00000000-0000-4000-8000-000000000002"
+
+
 class Failover(unittest.TestCase):
     def setUp(self):
         private = Path(self.enterContext(TemporaryDirectory(prefix="tatarus-kind-diagnostic-")))
@@ -94,9 +98,13 @@ class Failover(unittest.TestCase):
 
     def test_restart_requires_one_new_process_and_a_verified_read(self):
         original, replacement = ("node", "original"), ("node", "replacement")
+        self.client.side_effect = [
+            (dict(self.private[0], txn=FIRST_TXN), 7),
+            (None, 2),
+            (dict(self.private[0], txn=NEW_TXN), 3),
+        ]
         with patch.object(failover, "_target", side_effect=[original, original, ValueError(), replacement,
-                                                            replacement]) as target, \
-                patch.object(failover, "_read", side_effect=[True, True]), \
+                                                            replacement, replacement]) as target, \
                 patch.object(failover, "_output") as command, \
                 patch.object(failover, "_nodes", return_value=self.nodes), \
                 patch.object(failover.time, "sleep"):
@@ -105,14 +113,66 @@ class Failover(unittest.TestCase):
         self.assertEqual(target.call_args.kwargs, {"restarts": 1})
         self.assertTrue(result["same_pod"] and result["fresh_authorized_read"])
         self.assertGreater(result["elapsed_until_verified_ns"], 0)
+        for call in self.client.call_args_list:
+            self.assertIn("--report-transaction", call.args)
+            self.assertLessEqual(call.kwargs["timeout"], 45)
+        for private in (FIRST_TXN, NEW_TXN, "secret", "private"):
+            self.assertNotIn(private, json.dumps(result))
 
     def test_restart_refuses_to_stop_if_the_original_target_changed(self):
+        self.client.return_value = (dict(self.private[0], txn=FIRST_TXN), 1)
         with patch.object(failover, "_target", side_effect=[("node", "old"), ("node", "different")]), \
-                patch.object(failover, "_read", return_value=True), \
                 patch.object(failover, "_output") as command, patch.object(failover, "_nodes"):
             with self.assertRaises(ValueError):
                 failover.token_service_restart(self.kube, self.fixture, self.uids)
         command.assert_not_called()
+
+    def test_echoed_or_invalid_transaction_cannot_establish_recovery(self):
+        original, replacement = ("node", "original"), ("node", "replacement")
+        for observed in (FIRST_TXN, FIRST_TXN + "\n", None):
+            self.client.side_effect = [(dict(self.private[0], txn=txn), 1) for txn in (FIRST_TXN, observed)]
+            with (self.subTest(observed=observed), patch.object(failover, "_nodes"),
+                  patch.object(failover, "_target", side_effect=[original, original, replacement]),
+                  patch.object(failover, "_output") as command, self.assertRaises(ValueError) as error):
+                failover.token_service_restart(self.kube, self.fixture, self.uids)
+            self.assertNotIn(FIRST_TXN, str(error.exception))
+            command.assert_called_once()
+
+    def test_token_task_requires_the_commissioned_pod_its_writable_state_and_matching_cri(self):
+        node, node_id = next(iter(self.nodes.items()))
+        name, uid, task = "r1a-tokend-0", "original-token-uid", "a" * 64
+        self.uids[name] = uid
+        claim = {"claimName": "state-r1a-tokend-0"}
+        state = {"name": "state", "persistentVolumeClaim": claim}
+        mount = {"name": "state", "mountPath": "/var/lib/tatarus"}
+        spec = {"name": "tokend", "command": ["/usr/local/bin/tatarus-tokend"], "volumeMounts": [mount]}
+        status = {"containerID": "containerd://" + task, "name": "tokend", "ready": True,
+                  "state": {"running": {}}, "restartCount": 1}
+        meta = {"name": name, "namespace": failover.commission.NAMESPACE, "uid": uid,
+                "labels": {"app.kubernetes.io/component": "tokend"}}
+        pod = {"metadata": meta, "spec": {"containers": [spec], "volumes": [state], "nodeName": node},
+               "status": {"containerStatuses": [status]}}
+        labels = {"io.kubernetes.pod.uid": uid, "io.kubernetes.pod.name": name,
+                  "io.kubernetes.pod.namespace": failover.commission.NAMESPACE}
+        cri = {"status": {"id": task, "metadata": {"name": "tokend"}, "state": "CONTAINER_RUNNING",
+                          "labels": labels}}
+        ns = failover.diagnostic.namespaced(self.kube)
+
+        def observe(command, limit, timeout):
+            if command == (*ns, "get", "pod", name, "-o", "json"):
+                return 0, json.dumps(pod).encode()
+            self.assertEqual(command, ("docker", "exec", node_id, "crictl", "inspect", task))
+            return 0, json.dumps(cri).encode()
+
+        self.output.side_effect = observe
+        self.assertEqual(failover._target(ns, self.nodes, self.uids, "tokend", restarts=1), (node_id, task))
+        for obj, changed in ((meta, {"uid": "other"}), (status, {"restartCount": True}),
+                             (status, {"restartCount": 2}), (spec, {"command": ["/other"]}),
+                             (state, {"persistentVolumeClaim": {}}), (mount, {"readOnly": True}),
+                             (claim, {"readOnly": True}), (labels, {"io.kubernetes.pod.uid": "other"}),
+                             (cri["status"], {"id": "b" * 64})):
+            with self.subTest(changed=changed), patch.dict(obj, changed), self.assertRaises((ValueError, KeyError)):
+                failover._target(ns, self.nodes, self.uids, "tokend", restarts=1)
 
     def test_each_outage_has_a_probe_on_both_sides_and_a_recovery(self):
         observed = self.exercise()

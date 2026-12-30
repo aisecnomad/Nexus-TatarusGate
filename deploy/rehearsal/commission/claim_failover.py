@@ -14,6 +14,7 @@ import subprocess
 import time
 
 import qualify_kind as diagnostic
+from read_smoke import TXN
 
 commission = diagnostic.commission
 
@@ -137,12 +138,15 @@ def _check(ns, role, target, paused):
     _require(response == (b"timeout\n" if paused else b"handshake\n"))
 
 
-def _read(kube, fixture, uids, digest):
+def _read(kube, fixture, uids, digest, *options, timeout=45):
     try:
-        payload, _ = diagnostic.commissioned_client(kube, fixture, uids, "--record-body-sha256", digest)
+        payload, _ = diagnostic.commissioned_client(kube, fixture, uids, "--record-body-sha256", digest,
+                                                    *options, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return False
-    return isinstance(payload, dict) and diagnostic.read_succeeded(commission.read_observation(payload))
+        return None
+    if isinstance(payload, dict) and diagnostic.read_succeeded(commission.read_observation(payload)):
+        return payload
+    return None
 
 
 def read_latency(kube, fixture, uids, digest):
@@ -192,7 +196,7 @@ def run(kube, fixture, uids, *, measure_latency=False):
                 _check(ns, role, target, True)
                 _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
                 stage = "read during pause"
-                served += _read(kube, fixture, uids, digest)
+                served += _read(kube, fixture, uids, digest) is not None
                 if measure_latency:
                     stage = "read latency during verified pause"
                     measurements[role] = read_latency(kube, fixture, uids, digest)
@@ -208,7 +212,7 @@ def run(kube, fixture, uids, *, measure_latency=False):
             _check(ns, role, target, False)
             _require(target == _target(ns, nodes, uids, role))
             stage = "read after resume"
-            recovered += _read(kube, fixture, uids, digest)
+            recovered += _read(kube, fixture, uids, digest) is not None
         result = {"scope": "single-wal-pause", "replicas_exercised": len(targets),
                 "reads_during_pause": served, "reads_after_resume": recovered}
         if measure_latency:
@@ -228,8 +232,20 @@ def token_service_restart(kube, fixture, uids):
     ns = diagnostic.namespaced(kube)
     seed = commission.strict_json(diagnostic.read_bounded(fixture / "records.json", 1 << 20))
     digest = diagnostic.sha256_bytes(seed[0]["body"].encode())
+
+    def read_transaction(timeout):
+        # This client mode also verifies the RPC envelope. The two authenticated
+        # identifiers stay in memory and never enter the receipt or diagnostics.
+        payload = _read(kube, fixture, uids, digest, "--report-transaction", timeout=timeout)
+        if payload is None:
+            return None
+        txn = payload.get("txn")
+        _require(isinstance(txn, str) and TXN.fullmatch(txn))
+        return txn
+
     node, original = _target(ns, nodes, uids, "tokend")
-    _require(_read(kube, fixture, uids, digest))
+    old_txn = read_transaction(45)
+    _require(old_txn is not None)
     _require(_target(ns, nodes, uids, "tokend") == (node, original))
     # The full CRI ID targets just this verified process. The kubelet owns
     # replacement. Never retry an ambiguous stop or delete the Pod or volume.
@@ -244,7 +260,12 @@ def token_service_restart(kube, fixture, uids):
             time.sleep(1)
             continue
         _require(replacement[0] == node and replacement[1] != original)
-        if _read(kube, fixture, uids, digest):
+        remaining_seconds = (deadline - time.monotonic_ns()) // 1_000_000_000
+        if remaining_seconds < 1:
+            break
+        new_txn = read_transaction(min(45, remaining_seconds))
+        if new_txn is not None:
+            _require(new_txn != old_txn)
             _require(_target(ns, nodes, uids, "tokend", restarts=1) == replacement)
             elapsed = time.monotonic_ns() - started
             _require(0 < elapsed <= 120_000_000_000)
