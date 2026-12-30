@@ -4,15 +4,8 @@
 name: Coverage
 
 on:
+  workflow_call:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - '.github/workflows/coverage.yml'
-      - 'tools/ci/coverage-baseline.json'
-      - 'tools/ci/coverage_ratchet.py'
-      - 'tools/ci/tests/test_coverage_ratchet.py'
-      - 'tools/ci/cargo-llvm-cov.lock'
-      - 'tools/ci/fetch_cargo_llvm_cov.sh'
   schedule:
     # Wednesday 03:41 UTC: clear of the Monday Verified CI and Saturday fuzz
     # schedules, so a slow instrumented build contends with nothing.
@@ -27,10 +20,11 @@ defaults:
     working-directory: candidate
 
 concurrency:
-  group: coverage-${{ github.ref }}
-  # A weekly run interrupted loses an hour of instrumented measurement; let
-  # each run finish.
-  cancel-in-progress: false
+  # Run once through Verified CI on PRs: no duplicate standalone PR build.
+  # New branch pushes supersede their old measurement; merged main commits
+  # and independent weekly/manual runs retain their complete measurements.
+  group: coverage-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
   CARGO_TERM_COLOR: never

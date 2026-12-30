@@ -18,8 +18,8 @@ use tatarus_trust::{ObservedVersions, VersionGuard};
 use crate::local_file;
 pub use crate::signed::{Head, Record, monotonic_ns};
 use crate::signed::{
-    Journal, MAX_SAFE_INTEGER, canonical, repair_torn_tail, require_ed25519, sha256, validate_id,
-    verify_signature,
+    Journal, MAX_RECORD_BYTES, MAX_SAFE_INTEGER, canonical, repair_torn_tail, require_ed25519,
+    sha256, validate_id, verify_signature,
 };
 pub use tatarus_revocation::{Freshness, Operation, RevocationView};
 
@@ -29,7 +29,7 @@ const STREAM: &str = "revocation-stream-v1";
 const RECORD_DOMAIN: &str = "nexus-tatarusgate/revocation-entry/v1";
 const HEARTBEAT_DOMAIN: &str = "nexus-tatarusgate/revocation-heartbeat/v1";
 const ACK_DOMAIN: &str = "nexus-tatarusgate/revocation-ack/v1";
-/// Maximum total signed revocation records retained in one local journal.
+/// Default total signed revocation records retained in one local journal.
 pub const MAX_ENTRIES: usize = 10_000;
 /// Default journal slots reserved exclusively for manual operator kills (V22).
 pub const DEFAULT_OPERATOR_RESERVE: usize = 2_000;
@@ -47,35 +47,110 @@ const MAX_CLOCK_SKEW_MS: u64 = 500;
 /// Maximum number of signed records returned by one pull.
 pub const PULL_PAGE_ENTRIES: usize = 64;
 
-/// Admission capacity policy separating manual operator kills from automated tenant bursts (V22).
+/// Maximum reviewed reservation for a retained revocation history (512 MiB).
+/// Increasing it is a resource-policy change, not a way to discard existing kills.
+pub const MAX_JOURNAL_RESERVATION_BYTES: u64 = 512 * 1024 * 1024;
+/// Per-entry reservation for signed bytes and retained authority/replica state.
+/// Every encoded record is at most 8 KiB. Kill strings are independently bounded
+/// to 256 bytes; this also leaves room for their retained selector/index copies.
+pub const JOURNAL_BYTES_PER_ENTRY: u64 = 8 * 1024;
+
+/// Explicit capacity plan shared by an authority and all of its subscribers.
+///
+/// No history is removed. A reader with a smaller plan refuses additional entries
+/// and loses freshness rather than forgetting a kill. The reservation is a
+/// conservative planning bound, not a promise about a process's total RSS.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalBudget {
+    /// Maximum number of retained signed entries, including superseded kills.
+    pub max_entries: usize,
+    /// At least 8 KiB per entry, at most 512 MiB for one retained history.
+    pub reserved_bytes: u64,
+}
+
+impl JournalBudget {
+    /// Existing deployments keep the 10,000-entry plan unless explicitly changed.
+    pub const DEFAULT: Self = Self {
+        max_entries: MAX_ENTRIES,
+        reserved_bytes: MAX_ENTRIES as u64 * JOURNAL_BYTES_PER_ENTRY,
+    };
+
+    /// Validate a finite reservation before any journal is opened or replayed.
+    pub fn new(max_entries: usize, reserved_bytes: u64) -> Result<Self> {
+        let entries = u64::try_from(max_entries)?;
+        let required = entries.checked_mul(JOURNAL_BYTES_PER_ENTRY);
+        ensure!(
+            entries > 0
+                && reserved_bytes <= MAX_JOURNAL_RESERVATION_BYTES
+                && required.is_some_and(|bytes| bytes <= reserved_bytes),
+            "journal budget requires 8 KiB per entry and at most 512 MiB"
+        );
+        Ok(Self {
+            max_entries,
+            reserved_bytes,
+        })
+    }
+
+    /// Revalidate a document decoded from configuration or supplied by a caller.
+    pub fn validate(self) -> Result<Self> {
+        Self::new(self.max_entries, self.reserved_bytes)
+    }
+}
+
+impl Default for JournalBudget {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Admission policy separating operator reserve from automated tenant bursts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuthorityCapacity {
-    /// Maximum total entries the journal may hold (`1..=MAX_ENTRIES`).
+    /// Maximum total entries, bounded by the explicit byte reservation.
     pub max_entries: usize,
-    /// Entries reserved exclusively for [`KillOrigin::Operator`] kills (`<= max_entries`).
+    /// Conservative reservation for this complete retained history.
+    pub reserved_bytes: u64,
+    /// Entries reserved exclusively for [`KillOrigin::Operator`] kills.
     pub operator_reserve: usize,
     /// Maximum [`KillOrigin::Automated`] entries any single tenant may occupy.
     pub per_tenant_automated_cap: usize,
 }
 
 impl AuthorityCapacity {
-    /// Production default capacity: 10,000 total, 2,000 operator-reserved, 1,000 per-tenant automated cap.
+    /// Default: 10,000 total, 2,000 operator-reserved, 1,000 per automated tenant.
     pub const DEFAULT: Self = Self {
         max_entries: MAX_ENTRIES,
+        reserved_bytes: JournalBudget::DEFAULT.reserved_bytes,
         operator_reserve: DEFAULT_OPERATOR_RESERVE,
         per_tenant_automated_cap: DEFAULT_PER_TENANT_AUTOMATED_CAP,
     };
 
-    /// Validate and build a custom capacity policy.
+    /// Validate a custom quota within the legacy 10,000-entry reservation.
     pub fn new(
         max_entries: usize,
         operator_reserve: usize,
         per_tenant_automated_cap: usize,
     ) -> Result<Self> {
         ensure!(
-            (1..=MAX_ENTRIES).contains(&max_entries),
-            "max_entries must be within 1..={MAX_ENTRIES}"
+            max_entries <= MAX_ENTRIES,
+            "larger histories require an explicit journal budget"
         );
+        Self::with_budget(
+            JournalBudget::new(max_entries, JournalBudget::DEFAULT.reserved_bytes)?,
+            operator_reserve,
+            per_tenant_automated_cap,
+        )
+    }
+
+    /// Adopt an explicit reservation without deleting history or changing quotas.
+    pub fn with_budget(
+        budget: JournalBudget,
+        operator_reserve: usize,
+        per_tenant_automated_cap: usize,
+    ) -> Result<Self> {
+        let budget = budget.validate()?;
+        let max_entries = budget.max_entries;
         ensure!(
             operator_reserve <= max_entries,
             "operator_reserve cannot exceed max_entries"
@@ -87,12 +162,13 @@ impl AuthorityCapacity {
         );
         Ok(Self {
             max_entries,
+            reserved_bytes: budget.reserved_bytes,
             operator_reserve,
             per_tenant_automated_cap,
         })
     }
 
-    /// Maximum combined entries available to [`KillOrigin::Automated`] writes across all tenants.
+    /// Maximum combined entries available to automated writes across all tenants.
     #[must_use]
     pub const fn automated_pool_limit(self) -> usize {
         self.max_entries.saturating_sub(self.operator_reserve)
@@ -653,13 +729,25 @@ impl Authority {
         key: &PublicKey,
         checkpoint: &Head,
     ) -> Result<RepairReport> {
+        Self::repair_torn_tail_with_budget(path, cluster, key, checkpoint, JournalBudget::DEFAULT)
+    }
+
+    /// Repair without changing the explicit retained-history capacity plan.
+    pub fn repair_torn_tail_with_budget(
+        path: &Path,
+        cluster: &str,
+        key: &PublicKey,
+        checkpoint: &Head,
+        budget: JournalBudget,
+    ) -> Result<RepairReport> {
+        let budget = budget.validate()?;
         let mut revoked = HashMap::new();
         let (head, removed_bytes) = repair_torn_tail(
             path,
             RECORD_DOMAIN,
             cluster,
             key,
-            MAX_ENTRIES,
+            budget.max_entries,
             checkpoint,
             |record| verify_kill_transition(&record, &mut revoked),
         )?;
@@ -714,8 +802,8 @@ impl Authority {
         checkpoint: Option<&Head>,
         capacity: AuthorityCapacity,
     ) -> Result<Self> {
-        let capacity = AuthorityCapacity::new(
-            capacity.max_entries,
+        let capacity = AuthorityCapacity::with_budget(
+            JournalBudget::new(capacity.max_entries, capacity.reserved_bytes)?,
             capacity.operator_reserve,
             capacity.per_tenant_automated_cap,
         )?;
@@ -1128,6 +1216,7 @@ pub struct Replica {
     freshness_key: PublicKey,
     head: Head,
     history: Vec<String>,
+    budget: JournalBudget,
     revoked: HashMap<Selector, EffectiveKill>,
     last_signed_time: u64,
     accepted: Option<AcceptedHeartbeat>,
@@ -1149,10 +1238,28 @@ impl Replica {
         freshness_key: PublicKey,
         checkpoint: Option<Head>,
     ) -> Result<Self> {
+        Self::with_checkpoint_and_budget(
+            cluster,
+            entry_key,
+            freshness_key,
+            checkpoint,
+            JournalBudget::DEFAULT,
+        )
+    }
+
+    /// Replay the same signed history under an explicit, finite resource plan.
+    pub fn with_checkpoint_and_budget(
+        cluster: &str,
+        entry_key: PublicKey,
+        freshness_key: PublicKey,
+        checkpoint: Option<Head>,
+        budget: JournalBudget,
+    ) -> Result<Self> {
+        let budget = budget.validate()?;
         validate_id(cluster)?;
         if let Some(checkpoint) = &checkpoint {
             ensure!(
-                checkpoint.is_checkpoint(MAX_ENTRIES),
+                checkpoint.is_checkpoint(budget.max_entries),
                 "invalid revocation checkpoint"
             );
         }
@@ -1163,6 +1270,7 @@ impl Replica {
             freshness_key,
             head: Head::default(),
             history: Vec::new(),
+            budget,
             revoked: HashMap::new(),
             last_signed_time: 0,
             accepted: None,
@@ -1177,6 +1285,16 @@ impl Replica {
     /// # Errors
     /// Returns an error for an invalid cluster, changed stream or invalid retained head.
     pub fn check_stream(cluster: &str, observed: &ObservedVersions) -> Result<()> {
+        Self::check_stream_with_budget(cluster, observed, JournalBudget::DEFAULT)
+    }
+
+    /// Validate retained stream metadata against the same explicit plan as replay.
+    pub fn check_stream_with_budget(
+        cluster: &str,
+        observed: &ObservedVersions,
+        budget: JournalBudget,
+    ) -> Result<()> {
+        let budget = budget.validate()?;
         validate_id(cluster)?;
         observed.would_accept(
             STREAM,
@@ -1184,17 +1302,21 @@ impl Replica {
             1,
             &tatarus_crypto::sha256(cluster.as_bytes()),
         )?;
-        Self::checkpoint(observed.highest(STREAM, "head")?)?;
+        Self::checkpoint(observed.highest(STREAM, "head")?, budget)?;
         Ok(())
     }
 
-    fn checkpoint(value: Option<(u64, Sha256Digest)>) -> Result<Option<Head>> {
+    fn checkpoint(
+        value: Option<(u64, Sha256Digest)>,
+        budget: JournalBudget,
+    ) -> Result<Option<Head>> {
         let head = value.map(|(sequence, digest)| Head {
             sequence,
             hash: Some(digest.to_hex()),
         });
         ensure!(
-            head.as_ref().is_none_or(|h| h.is_checkpoint(MAX_ENTRIES)),
+            head.as_ref()
+                .is_none_or(|h| h.is_checkpoint(budget.max_entries)),
             "invalid retained head"
         );
         Ok(head)
@@ -1212,8 +1334,32 @@ impl Replica {
         freshness_key: PublicKey,
         versions: Arc<VersionGuard>,
     ) -> Result<Self> {
-        let checkpoint = Self::checkpoint(versions.highest(STREAM, "head")?)?;
-        let mut replica = Self::with_checkpoint(cluster, entry_key, freshness_key, checkpoint)?;
+        Self::retained_with_budget(
+            cluster,
+            entry_key,
+            freshness_key,
+            versions,
+            JournalBudget::DEFAULT,
+        )
+    }
+
+    /// Retain monotonic history pins while accepting the explicitly planned history size.
+    pub fn retained_with_budget(
+        cluster: &str,
+        entry_key: PublicKey,
+        freshness_key: PublicKey,
+        versions: Arc<VersionGuard>,
+        budget: JournalBudget,
+    ) -> Result<Self> {
+        let budget = budget.validate()?;
+        let checkpoint = Self::checkpoint(versions.highest(STREAM, "head")?, budget)?;
+        let mut replica = Self::with_checkpoint_and_budget(
+            cluster,
+            entry_key,
+            freshness_key,
+            checkpoint,
+            budget,
+        )?;
         versions.accept(
             STREAM,
             "cluster",
@@ -1251,9 +1397,13 @@ impl Replica {
     /// Authenticate and apply the next contiguous kill record.
     pub fn apply_entry(&mut self, record: &Record<Kill>) -> Result<()> {
         self.accepted = None;
+        ensure!(
+            canonical(record)?.len() < MAX_RECORD_BYTES,
+            "revocation record exceeds reserved entry size"
+        );
         ensure!(!self.retain_failed, "revocation checkpoint write failed");
         ensure!(
-            self.history.len() < MAX_ENTRIES,
+            self.history.len() < self.budget.max_entries,
             "replica record limit reached"
         );
         let selector = &record.body.payload.selector;

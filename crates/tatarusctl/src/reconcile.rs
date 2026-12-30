@@ -39,8 +39,10 @@ use tatarus_wal::{
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
+use crate::audit_capacity::CapacityPlan;
+
 pub(crate) const CONFIG_LIMIT: usize = 64 * 1024;
-const STREAM_LIMIT: usize = 16 * 1024 * 1024;
+#[cfg(test)]
 const REPORT_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(clap::Args)]
@@ -126,6 +128,9 @@ struct Config {
     receipt_stream: PathBuf,
     max_copies: u64,
     deadline_ms: u64,
+    /// Explicit finite plan for larger complete scans.
+    #[serde(default)]
+    capacity_plan: Option<CapacityPlan>,
     #[serde(default)]
     test_environment_evaluation_custody: bool,
 }
@@ -600,9 +605,9 @@ fn receipt_ledger(
     identity: SpiffeId,
     roots: &TrustRoots,
     now: tatarus_core::UnixMillis,
-) -> Result<(AuditLedger, ReceiptCounts)> {
-    let events: Vec<ReceiptEvent> = json(path, STREAM_LIMIT)?;
-    ensure!(events.len() <= 10_000, "receipt stream exceeds event limit");
+    capacity: CapacityPlan,
+) -> Result<(AuditLedger, ReceiptCounts, usize)> {
+    let (events, reserved): (Vec<ReceiptEvent>, _) = capacity.receipts(path)?;
     let mut ledger = AuditLedger::new(identity);
     let mut counts = ReceiptCounts::default();
     for event in events {
@@ -624,11 +629,14 @@ fn receipt_ledger(
             }
         }
     }
-    Ok((ledger, counts))
+    Ok((ledger, counts, reserved))
 }
 
 pub(crate) async fn run(args: Args) -> Result<()> {
     let config: Config = json(&args.config, CONFIG_LIMIT)?;
+    let capacity =
+        CapacityPlan::resolve(config.capacity_plan, config.max_copies, config.deadline_ms)
+            .context("invalid scan budget or deadline")?;
     ensure!(
         args.expected_identity
             .as_ref()
@@ -682,10 +690,6 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         }
         AuditOutput::new(&args.output, &output_parent)?
     };
-    ensure!(
-        (1..=10_000).contains(&config.max_copies) && (1..=120_000).contains(&config.deadline_ms),
-        "invalid scan budget or deadline"
-    );
     let expected = if args.auto_chain {
         // WitnessStore::open checks this exact pin again under its lock.
         Some(json::<Witness>(&config.witness_dir.join("current.json"), 4096)?.checkpoint)
@@ -771,11 +775,12 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         active_at(now),
         "checkpoint key is not an active pinned ledger root"
     );
-    let (ledger, receipts) = receipt_ledger(
+    let (ledger, receipts, receipt_reserved) = receipt_ledger(
         &config.receipt_stream,
         config.identity.spiffe_id.clone(),
         &roots,
         now,
+        capacity,
     )?;
     let prior = match (&args.previous_checkpoint, expected) {
         (None, Some(pin)) if args.auto_chain => Some(
@@ -796,6 +801,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
     let transport = MtlsTransport::new(Client::new(identity));
     let reader = UnionReader::new(replication, &roots, &grants, config.max_copies)
         .with_profile(profile)
+        .with_retained_byte_budget(capacity.remaining(receipt_reserved)?)
         .require_access_document(applied.0, applied.1);
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(config.deadline_ms))
@@ -808,12 +814,16 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         }
         None => reader.read(&transport, now, deadline).await?,
     };
+    let reserved = receipt_reserved
+        .checked_add(union.retained_bytes())
+        .context("audit reservation overflow")?;
+    let report_limit = capacity.output_limit(reserved)?;
     let records = union.records();
     let references = ticket_references(records.approval_uses.iter().map(|approval| {
         let statement = approval.statement();
         (&statement.ticket_id, &statement.operation_id)
     }));
-    check_join_budget(records, &receipts, references, REPORT_LIMIT)?;
+    check_join_budget(records, &receipts, references, report_limit)?;
     let report = reconcile_replica_union(&ledger, &union, now);
     let health_clean = union
         .heads()
@@ -858,7 +868,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         "previous_checkpoint_sha256": expected,
     }))?;
     ensure!(
-        encoded.len() <= REPORT_LIMIT,
+        encoded.len() <= report_limit,
         "reconciliation report exceeds its byte limit"
     );
     // Artifacts become durable before any independent pin advances. An interrupted
@@ -1333,7 +1343,8 @@ mod tests {
             "identity":{"certificate_chain":cert,"private_key":keyfile,"trust_bundle":bundle,"spiffe_id":caller},
             "trust_roots":root_file,"trust_roots_sha256":sha256(&root_bytes),"access":access_file,
             "deployment":"audit-deployment","replicas":peers,"checkpoint_key":checkpoint_file,
-            "witness_dir":witness_dir,"receipt_stream":receipts,"max_copies":100,"deadline_ms":2000
+            "witness_dir":witness_dir,"receipt_stream":receipts,"max_copies":10001,"deadline_ms":2000,
+            "capacity_plan":{"memory_bytes":536870912,"receipt_stream_bytes":16777216,"receipt_events":10001,"output_bytes":16777216}
         });
         let config_file = dir.path().join("config.json");
         crate::write_new(&config_file, &canonical_bytes_of(&config).unwrap()).unwrap();

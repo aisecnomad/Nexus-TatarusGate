@@ -1069,6 +1069,7 @@ class TheGatesRunWhole(unittest.TestCase):
         expected.update({"inventory": [], "workflows": [], "secrets": [], "middleware": [], "verified-ci": ["if: always()"]})
         expected["fork"] = ["if: needs.inventory.outputs.fork_mode != 'skip'"]
         expected["engineering-distribution"] = ["if: needs.inventory.outputs.distribution_mode != 'skip'"]
+        expected["coverage"] = ["if: needs.inventory.outputs.has_cargo == 'true' && needs.inventory.outputs.coverage_mode != 'skip'"]
         self.assertEqual(conditions, expected)
 
     def test_sidecar_lane_calls_the_api_and_packet_rehearsal(self):

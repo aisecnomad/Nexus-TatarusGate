@@ -6,7 +6,8 @@ use anyhow::{Context, Result, bail};
 use tatarus_crypto::PublicKey;
 use tatarus_revocation_api::{DistributionClient, ReadError};
 use tatarus_revocation_state::revocation::{
-    Block, Head, Operation, PullEnd, Replica, Selector, StreamEvent, monotonic_ns, unix_ms,
+    Block, Head, JournalBudget, Operation, PullEnd, Replica, Selector, StreamEvent, monotonic_ns,
+    unix_ms,
 };
 use tokio::io::BufReader;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
@@ -33,6 +34,7 @@ struct Watch {
 }
 
 impl Watch {
+    #[cfg(test)]
     fn new(
         cluster: &str,
         entry_key: PublicKey,
@@ -41,14 +43,41 @@ impl Watch {
         checkpoint: Option<Head>,
         drill_timing: bool,
     ) -> Result<Self> {
+        Self::with_budget(
+            cluster,
+            entry_key,
+            freshness_key,
+            selector,
+            checkpoint,
+            drill_timing,
+            JournalBudget::DEFAULT,
+        )
+    }
+
+    fn with_budget(
+        cluster: &str,
+        entry_key: PublicKey,
+        freshness_key: PublicKey,
+        selector: Selector,
+        checkpoint: Option<Head>,
+        drill_timing: bool,
+        budget: JournalBudget,
+    ) -> Result<Self> {
         Ok(Self {
-            push: Replica::with_checkpoint(
+            push: Replica::with_checkpoint_and_budget(
                 cluster,
                 entry_key.clone(),
                 freshness_key.clone(),
                 checkpoint.clone(),
+                budget,
             )?,
-            pull: Replica::with_checkpoint(cluster, entry_key, freshness_key, checkpoint)?,
+            pull: Replica::with_checkpoint_and_budget(
+                cluster,
+                entry_key,
+                freshness_key,
+                checkpoint,
+                budget,
+            )?,
             selector,
             previous: None,
             drill_timing,
@@ -104,7 +133,11 @@ impl Watch {
     }
 }
 
-pub(crate) async fn run(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the two transport pins and explicit history plan are independent trusted inputs"
+)]
+pub(crate) async fn run_with_budget(
     source: Source<'_>,
     cluster: &str,
     entry_key: PublicKey,
@@ -112,14 +145,16 @@ pub(crate) async fn run(
     selector: Selector,
     checkpoint: Option<Head>,
     drill_timing: bool,
+    budget: JournalBudget,
 ) -> Result<()> {
-    let state = RefCell::new(Watch::new(
+    let state = RefCell::new(Watch::with_budget(
         cluster,
         entry_key,
         freshness_key,
         selector,
         checkpoint,
         drill_timing,
+        budget,
     )?);
     // Both futures run in this task and borrow state only between I/O operations.
     tokio::join!(follow_push(source, &state), poll_pull(source, &state));

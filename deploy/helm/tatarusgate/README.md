@@ -1,6 +1,6 @@
 # TatarusGate engineering chart
 
-Version `0.1.0-pre.1a.1` installs a stock Envoy gateway for one buffered `POST /mcp` route, the external processor, the connector and its record store, the Token Service, three receipt WAL replicas and the revocation authority. The standalone binaries support the governed read pilot. Approval staging for reversible writes still requires a trusted embedded processor host. The pre-release chart supplies neither that host nor release qualification. [Release 1a contract](../../../docs/release-contract.md) · [Annotation pilot](../../../docs/how-to/qualify-the-read-pilot.md#enroll-the-optional-annotation-task)
+Version `0.1.0-pre.1a.1` installs a stock Envoy gateway for one buffered `POST /mcp` route, the external processor, the connector and its record store, the Token Service, three receipt WAL replicas and the revocation authority. The standalone binaries support the governed read pilot and the opt-in processor write-authority and Token Service Approval Desk paths. The pre-release chart supplies engineering wiring; it does not qualify a deployed write or replace the external identity, notification and custody services. [Release 1a contract](../../../docs/release-contract.md) · [Annotation pilot](../../../docs/how-to/qualify-the-read-pilot.md#enroll-the-optional-annotation-task)
 
 ## What runs
 
@@ -9,13 +9,48 @@ This chart creates eight single-port ClusterIP Services. Replace `NAME` with the
 | Service | Workload and containers | Persistent state |
 | --- | --- | --- |
 | `NAME-gateway:8443` | Deployment with stock Envoy (UID 10010) listening with mutual TLS. | None. Its staged identities use a memory volume. |
-| `NAME-processor:9443` | StatefulSet with the external processor (10011). | Version guards, accepted policy floor and signed outcome journal under `/var/lib/tatarus/private`. The running Engine's budget ledger is in memory. |
+| `NAME-processor:9443` | StatefulSet with the external processor (10011). Optional same-Pod OPA (10016) and durable receipt receiver (10017). | Version guards, accepted policy floor and signed outcome journal under `/var/lib/tatarus/private`. Armed adapters require separately initialized durable accounting. Ledger data and head use separate existing claims. |
 | `NAME-connector:8443` | StatefulSet with the connector (10012) and backend (10013) sharing only the local socket at `/run/backend/private/records.sock`. The backend owns the socket directory and grants traversal to GID 12000. | The backend alone mounts the volume containing `/var/lib/tatarus/store`. |
 | `NAME-tokend:8443` | Token Service StatefulSet (10014). | Version guards and replay state as configured. The software key store is evaluation custody. |
 | `NAME-revocation:8443` | Revocation StatefulSet (10015) with an mTLS reader and private operator socket. | `/var/lib/tatarus/private/journal` and the private operator directory. |
 | `NAME-wal-0:8443`, `NAME-wal-1:8443`, `NAME-wal-2:8443` | Three StatefulSets, UIDs 10020–10022, each with its own selector, identity and access document. The processor requires two acknowledgements. | Each replica has its own volume. Use separate `/var/lib/tatarus/private/log` and `/var/lib/tatarus/private/guard` directories. |
 
 Envoy uses its listener SVID when contacting the processor. The processor listens with a different key, and only the processor mounts that private key. Envoy's connector-facing TLS connection presents the envoy client certificate. The processor mounts that second key only to present it to the Token Service, so the exchanged token is bound to the certificate Envoy shows the connector. The connector checks that binding. Envoy has no mount for the processor server key, audit key, backend credential, record volume or WAL, so a compromised Envoy cannot impersonate the processor. [Processor binding](../../../crates/tatarus-extproc-server/src/main.rs)
+
+## Security services and durable initialization
+
+Armed processor arguments include `--accounting-dir /var/lib/tatarus/private/accounting`.
+The init container restores the directory's private mode but never initializes or
+resets the accounting file. Follow the [one-time full-configuration ceremony](../../../docs/how-to/persist-gateway-accounting.md)
+before ordinary resume. The deployment collector refuses `--initialize-accounting`
+during evidence collection. One persistent local journal does not enable replicas.
+
+`securitySidecars.enabled=true` adds OPA and the durable receiver without exposing
+either on TCP. Supply its verified `opaImage` by digest, distinct `opaConfigMap`,
+`ledgerConfigMap` and `ledgerSecret`, and independently protected `ledgerDataClaim`
+and `ledgerHeadClaim`. The processor can connect through read-only socket mounts;
+it receives no ledger keys or storage mounts. Sidecar inputs are copied as private
+files under their own UIDs. See [receipt receiver commissioning](../../../docs/how-to/run-a-receipt-ledger.md)
+for hardware custody, roster, explicit initialization, capacity planning and export.
+The default ledger memory limit is3GiB; review the configured reservation and
+runtime headroom before installation.
+
+When the scheduled reconciler is enabled, its witness, checkpoint-store, output
+and receipt-stream claims must all be distinct from both ledger claims. The
+ledger Secret must also be separate from the enabled reconciler's identity and
+checkpoint key, the approval verifier's identity and origin, and the Approval
+Desk's code master. The chart checks both default names and explicit overrides.
+
+Build with `TATARUS_OPA_IMAGE` to include the same digest and all four additional
+container roles in `distribution.json`. Installed sidecar values must match that
+inventory. The chart does not independently verify the external OPA image's
+signature or vendor module; retain that verification with the candidate.
+
+For a larger revocation history, `revocationJournalBudget` names a reviewed plan
+in the authority and processor ConfigMaps. Set the Token Service's inline
+`revocation.journal_budget` to the same plan as well. An undersized consumer
+refuses history. [Capacity planning](../../../docs/how-to/size-revocation-history.md)
+does not authorize deleting kills or resetting a journal.
 
 ## Prepare a namespace, storage and identities
 

@@ -965,6 +965,135 @@ pub struct DecisionEngine {
     task_grants: TaskGrantTracker,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FinalizedAccounting {
+    tenant: String,
+    order: Vec<(Txn, OperationId)>,
+    last_active_seq: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AccountingSnapshot {
+    version: u32,
+    budgets: crate::budget::BudgetSnapshot,
+    behaviour: crate::behaviour::BehaviourSnapshot,
+    open: Vec<((String, OperationId), Txn, u64)>,
+    finalized: Vec<FinalizedAccounting>,
+    finalized_seq: u64,
+}
+
+impl DecisionEngine {
+    pub(crate) fn accounting_snapshot(&self) -> Result<AccountingSnapshot, crate::AccountingError> {
+        // The older library-only task tracker has no durable grant recovery.
+        // Refuse this combination rather than silently restore its allowance.
+        if self.task_grants.has_grants()
+            || self
+                .open_operations
+                .values()
+                .any(|open| open.task_grant.is_some())
+        {
+            return Err(crate::AccountingError::Configuration);
+        }
+        Ok(AccountingSnapshot {
+            version: 1,
+            budgets: self.budgets.snapshot(),
+            behaviour: self.behaviour.snapshot(),
+            open: self
+                .open_operations
+                .iter()
+                .map(|(key, value)| (key.clone(), value.tree.clone(), value.reservation.0))
+                .collect(),
+            finalized: self
+                .finalized_operations
+                .iter()
+                .map(|(tenant, value)| FinalizedAccounting {
+                    tenant: tenant.clone(),
+                    order: value.order.iter().cloned().collect(),
+                    last_active_seq: value.last_active_seq,
+                })
+                .collect(),
+            finalized_seq: self.finalized_seq,
+        })
+    }
+
+    pub(crate) fn restore_accounting(
+        &mut self,
+        state: AccountingSnapshot,
+    ) -> Result<(), crate::AccountingError> {
+        if state.version != 1 || state.finalized.len() > MAX_FINALIZED_TENANTS {
+            return Err(crate::AccountingError::Invalid);
+        }
+        self.budgets.restore(state.budgets)?;
+        self.behaviour.restore(state.behaviour)?;
+        self.open_operations = crate::accounting::unique_map(
+            state
+                .open
+                .into_iter()
+                .map(|(key, tree, id)| {
+                    (
+                        key,
+                        OpenOperation {
+                            reservation: Reservation(id),
+                            tree,
+                            task_grant: None,
+                        },
+                    )
+                })
+                .collect(),
+        )?;
+        self.open_by_tree.clear();
+        for ((tenant, _), open) in &self.open_operations {
+            if self.budgets.reserved_units(open.reservation).is_none() {
+                return Err(crate::AccountingError::Invalid);
+            }
+            let count = self
+                .open_by_tree
+                .entry((tenant.clone(), open.tree.clone()))
+                .or_default();
+            *count = count
+                .checked_add(1)
+                .ok_or(crate::AccountingError::Invalid)?;
+        }
+        self.finalized_operations.clear();
+        self.finalized_total = 0;
+        for FinalizedAccounting {
+            tenant,
+            order,
+            last_active_seq: seq,
+        } in state.finalized
+        {
+            if order.len() > MAX_FINALIZED_OPERATIONS_PER_TENANT || seq > state.finalized_seq {
+                return Err(crate::AccountingError::Invalid);
+            }
+            self.finalized_total = self
+                .finalized_total
+                .checked_add(order.len())
+                .ok_or(crate::AccountingError::Invalid)?;
+            let entries: BTreeSet<_> = order.iter().cloned().collect();
+            if entries.len() != order.len()
+                || self.finalized_total > MAX_FINALIZED_OPERATIONS_TOTAL
+                || self
+                    .finalized_operations
+                    .insert(
+                        tenant,
+                        TenantFinalized {
+                            entries,
+                            order: order.into(),
+                            last_active_seq: seq,
+                        },
+                    )
+                    .is_some()
+            {
+                return Err(crate::AccountingError::Invalid);
+            }
+        }
+        self.finalized_seq = state.finalized_seq;
+        Ok(())
+    }
+}
+
 impl DecisionEngine {
     /// Constructs a new [`DecisionEngine`] from a validated [`PolicyStore`] and [`BudgetLedger`].
     #[must_use]

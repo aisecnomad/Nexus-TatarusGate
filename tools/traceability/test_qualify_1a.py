@@ -161,7 +161,9 @@ def pod(workload, on, *, armed=False):
             container["args"] += ["--trust-roots-sha256", ROOTS]
         if container["name"] == "processor":
             container["args"] += ["--wal-access-version", "3", "--wal-access-sha256", ACCESS, *(
-                ["--security-adapters", "/run/tatarus/config/" + ADAPTERS] if armed else ["--evaluation-adapters"])]
+                ["--security-adapters", "/run/tatarus/config/" + ADAPTERS,
+                 "--accounting-dir", "/var/lib/tatarus/private/accounting"]
+                if armed else ["--evaluation-adapters"])]
     staged = [container for container in listed if container["name"].startswith("stage-")]
     served = [container for container in listed if container not in staged]
     # A node reports the image it runs beside the image that was asked for.

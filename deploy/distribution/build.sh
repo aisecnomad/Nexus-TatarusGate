@@ -76,9 +76,13 @@ if [[ ! $envoy_index =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$ ]]; then
     exit 1
 fi
 docker buildx imagetools inspect --raw "$envoy_index" > "$stage/envoy-index.json"
+manifest_options=()
+if [[ -n ${TATARUS_OPA_IMAGE:-} ]]; then
+    manifest_options+=(--opa-image "$TATARUS_OPA_IMAGE")
+fi
 python3 -I deploy/distribution/manifest.py "$stage/out" --binary-source "$SOURCE_COMMIT" \
     --packaging-source "$SOURCE_COMMIT" \
-    --envoy-image "$envoy_index" --envoy-index "$stage/envoy-index.json"
+    --envoy-image "$envoy_index" --envoy-index "$stage/envoy-index.json" "${manifest_options[@]}"
 (cd "$stage/out" && sha256sum --check --strict SHA256SUMS)
 check_source
 mv -nT -- "$stage/out" "$out"

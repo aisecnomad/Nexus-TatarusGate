@@ -25,6 +25,12 @@ use crate::{
     VerifiedRecord, WalAccess, WalProfile,
 };
 
+/// Conservative allocation charge for encoded retained records and their typed copies.
+pub const SCAN_ALLOCATION_FACTOR: usize = 16;
+/// Headroom for the bounded wire page, parsing, prefix encoding and verification.
+pub const SCAN_FIXED_BYTES: usize = 16 * 1024 * 1024;
+const COPY_INDEX_BYTES: usize = 512;
+
 /// A failed scan never returns a partial union. Retry the whole read.
 #[derive(Debug, thiserror::Error)]
 pub enum UnionError {
@@ -59,7 +65,7 @@ pub enum UnionError {
     #[error("Receipt WAL history changed at {0}")]
     History(SpiffeId),
     /// The budget covers all copies, before deduplication.
-    #[error("Receipt WAL scan exceeds its record budget")]
+    #[error("Receipt WAL scan exceeds its record budget or retained-byte budget")]
     Limit,
     /// One absolute deadline bounds the entire scan.
     #[error("Receipt WAL scan deadline elapsed")]
@@ -79,9 +85,17 @@ pub struct ReplicaUnion {
     holders: BTreeMap<Sha256Digest, BTreeSet<SpiffeId>>,
     /// Invalid copies and ungranted writes. Never join these to an operation.
     unverified: Vec<UnverifiedRecord>,
+    retained_bytes: usize,
 }
 
 impl ReplicaUnion {
+    /// Conservative accounted bytes for the complete scan, including copy indexes.
+    /// This is a planning reservation, not a measurement of process RSS.
+    #[must_use]
+    pub const fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
     /// Inclusive scan heads, including the recovery counters for every server.
     #[must_use]
     pub fn heads(&self) -> &BTreeMap<SpiffeId, HealthReport> {
@@ -122,6 +136,7 @@ pub struct UnionReader<'a> {
     grants: &'a WalAccess,
     required_access: Option<(u64, Sha256Digest)>,
     max_copies: u64,
+    max_retained_bytes: Option<usize>,
 }
 
 impl<'a> UnionReader<'a> {
@@ -141,8 +156,27 @@ impl<'a> UnionReader<'a> {
             grants,
             required_access: None,
             max_copies,
+            max_retained_bytes: None,
             profile: WalProfile::PRODUCTION,
         }
+    }
+
+    /// Bound retained encoded data and copy indexes before inserting each record.
+    /// The accounting includes actual replica identity lengths, all replica copies,
+    /// a conservative allocation multiplier and fixed wire/verification headroom.
+    /// It does not replace `max_copies` or the absolute scan deadline.
+    #[must_use]
+    pub fn with_retained_byte_budget(mut self, bytes: usize) -> Self {
+        self.max_retained_bytes = Some(bytes);
+        self
+    }
+
+    fn charge(&self, used: &mut usize, bytes: usize) -> Result<(), UnionError> {
+        *used = used.checked_add(bytes).ok_or(UnionError::Limit)?;
+        if self.max_retained_bytes.is_some_and(|limit| *used > limit) {
+            return Err(UnionError::Limit);
+        }
+        Ok(())
     }
 
     /// Pin this reader to an independent custody profile for the complete scan.
@@ -215,6 +249,8 @@ impl<'a> UnionReader<'a> {
         deadline: Instant,
         checkpoint: Option<&ReplicaCheckpoint>,
     ) -> Result<ReplicaUnion, UnionError> {
+        let mut retained_bytes = 0;
+        self.charge(&mut retained_bytes, SCAN_FIXED_BYTES)?;
         let mut heads = BTreeMap::new();
         let mut remaining = self.max_copies;
         for replica in self.replication.replicas() {
@@ -230,6 +266,13 @@ impl<'a> UnionReader<'a> {
             remaining = remaining
                 .checked_sub(head.last_position)
                 .ok_or(UnionError::Limit)?;
+            // A holder set owns the replica's SPIFFE string for each copy. The
+            // fixed charge also covers digest sets/maps, including dedup bookkeeping.
+            let index_bytes = COPY_INDEX_BYTES
+                .checked_add(replica.identity.as_str().len())
+                .and_then(|each| usize::try_from(head.last_position).ok()?.checked_mul(each))
+                .ok_or(UnionError::Limit)?;
+            self.charge(&mut retained_bytes, index_bytes)?;
             heads.insert(replica.identity.clone(), head);
         }
 
@@ -240,6 +283,7 @@ impl<'a> UnionReader<'a> {
         let mut verified: BTreeMap<Sha256Digest, VerifiedRecord> = BTreeMap::new();
         let mut holders: BTreeMap<Sha256Digest, BTreeSet<SpiffeId>> = BTreeMap::new();
         let mut invalid = BTreeMap::new();
+        let mut charged_sizes: BTreeMap<Sha256Digest, usize> = BTreeMap::new();
         for replica in self.replication.replicas() {
             let inconsistent = || UnionError::Inconsistent(replica.identity.clone());
             let head = heads
@@ -284,6 +328,20 @@ impl<'a> UnionReader<'a> {
                     prefix.extend(&wire)?;
                     prefix.check(prior, &replica.identity)?;
                     let record = wire.into_stored().map_err(|_| inconsistent())?.record;
+                    // Charge the largest encoded copy of each digest: a later
+                    // valid chain can be larger than an earlier rejected one.
+                    let charged = charged_sizes
+                        .get(&record.digest())
+                        .copied()
+                        .unwrap_or_default();
+                    if size > charged {
+                        let additional = size
+                            .checked_sub(charged)
+                            .and_then(|bytes| bytes.checked_mul(SCAN_ALLOCATION_FACTOR))
+                            .ok_or(UnionError::Limit)?;
+                        self.charge(&mut retained_bytes, additional)?;
+                        charged_sizes.insert(record.digest(), size);
+                    }
                     // An idempotent append returns the original position. A
                     // second position for that digest is never a stored retry.
                     if !seen.insert(record.digest()) {
@@ -348,6 +406,7 @@ impl<'a> UnionReader<'a> {
             records,
             holders,
             unverified,
+            retained_bytes,
         })
     }
 }

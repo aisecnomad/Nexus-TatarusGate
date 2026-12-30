@@ -2378,6 +2378,9 @@ class CompositeChartTests(unittest.TestCase):
             "approvalVerifier.identitySecret": "verifier-identity-v2", "approvalVerifier.originSecret": "origin-v2",
             "reconciler.identitySecret": "reconciler-identity-v2", "reconciler.configMap": "reconciler-config-v2",
             "reconciler.checkpointKeySecret": "checkpoint-key-v2",
+            "securitySidecars.opaConfigMap": "opa-config-v2",
+            "securitySidecars.ledgerConfigMap": "ledger-config-v2",
+            "securitySidecars.ledgerSecret": "ledger-keys-v2",
         }
         before, _, documents = self.deployed({})
         for path, value in renewal.items():

@@ -1287,6 +1287,90 @@ mod tests {
     }
 
     #[test]
+    fn a_three_second_token_refreshes_at_two_seconds_and_expires_at_three() {
+        let asked = Instant::now();
+        let session = Session::new(
+            Login {
+                token: Zeroizing::new("hvs.CAESIstandin0000".to_owned()),
+                duration: Duration::from_secs(3),
+            },
+            asked,
+            asked.checked_add(Duration::from_millis(100)).unwrap(),
+        )
+        .unwrap();
+        let refresh = asked.checked_add(Duration::from_secs(2)).unwrap();
+        let usable_until = asked.checked_add(Duration::from_millis(2_700)).unwrap();
+        let expires = asked.checked_add(Duration::from_secs(3)).unwrap();
+        assert_eq!(session.refresh_at, Some(refresh));
+        assert_eq!(session.token.usable_until, Some(usable_until));
+        assert_eq!(session.token.expires_at, Some(expires));
+        assert!(session.token.usable(refresh));
+        assert!(
+            session
+                .token
+                .usable(usable_until.checked_sub(Duration::from_nanos(1)).unwrap())
+        );
+        assert!(!session.token.usable(usable_until));
+        assert_eq!(
+            session.token.life_left(refresh),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(session.token.life_left(expires), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_completed_replacement_is_installed_before_the_next_read() {
+        use crate::common::{FakeVault, World, reference};
+
+        let world = World::new();
+        let fake = FakeVault::start(&world);
+        let (vault, mut worker, _queue) = paused_worker(&world, fake.address);
+        let secret = vault.table.get(&reference()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let setup_deadline = || Instant::now().checked_add(Duration::from_secs(10)).unwrap();
+        runtime.block_on(async {
+            worker.probe(setup_deadline()).await.unwrap();
+            assert_eq!(fake.logins(), 1);
+            assert_eq!(
+                worker.session.as_ref().unwrap().token.secret.as_str(),
+                "hvs.CAESIstandin0000"
+            );
+
+            // Drive the timer's production transition, but await the actual
+            // login result rather than guessing when a response is installed.
+            worker.refresh();
+            let asked = worker.pending.as_ref().unwrap().asked;
+            assert_eq!(worker.refresh_at(), None);
+            assert_eq!(
+                worker.session.as_ref().unwrap().token.secret.as_str(),
+                "hvs.CAESIstandin0000"
+            );
+            worker.await_login(setup_deadline()).await.unwrap();
+            assert!(worker.pending.is_none());
+            assert_eq!(worker.generation, 2);
+            assert_eq!(fake.logins(), 2);
+            assert_eq!(fake.reads(), 0);
+            assert_eq!(
+                worker.session.as_ref().unwrap().token.secret.as_str(),
+                "hvs.CAESIstandin0001"
+            );
+            assert_eq!(
+                worker.refresh_at(),
+                asked.checked_add(Duration::from_secs(200))
+            );
+
+            let reply = worker.read(secret, setup_deadline()).await.unwrap();
+            assert_eq!(reply.duration, Duration::from_secs(240));
+            let reads = fake.secret_reads();
+            assert_eq!(reads.len(), 1);
+            assert_eq!(reads[0].token.as_deref(), Some("hvs.CAESIstandin0001"));
+        });
+    }
+
+    #[test]
     fn a_confirmed_login_refusal_survives_queue_and_response_timeouts() {
         use crate::common::{World, reference};
 

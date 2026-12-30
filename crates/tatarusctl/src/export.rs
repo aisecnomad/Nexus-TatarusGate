@@ -76,9 +76,11 @@ use tatarus_wal::{
 };
 use tokio::time::Instant;
 
+use crate::audit_capacity::CapacityPlan;
 use crate::reconcile::{AuditOutput, CONFIG_LIMIT, Identity, Peer, json, private_directory, read};
 
-/// The most bytes `records.json` may have: the bound of the reconciliation report.
+/// The legacy default used by the small fixture's read-back checks.
+#[cfg(test)]
 const EXPORT_LIMIT: usize = 16 * 1024 * 1024;
 const SCHEMA: &str = "tatarusgate/wal-export/v1";
 const RECORDS_FILE: &str = "records.json";
@@ -111,6 +113,9 @@ struct Config {
     state_dir: PathBuf,
     max_copies: u64,
     deadline_ms: u64,
+    /// Explicit finite plan for larger complete scans.
+    #[serde(default)]
+    capacity_plan: Option<CapacityPlan>,
     /// Reads under the test-environment custody profile. Evaluation roots only.
     #[serde(default)]
     test_environment_evaluation_custody: bool,
@@ -445,7 +450,7 @@ fn encode(
 }
 
 pub(crate) async fn run(args: Args) -> Result<()> {
-    run_within(args, EXPORT_LIMIT).await
+    run_within(args, usize::MAX).await
 }
 
 /// Runs the export and refuses a listing of more than `limit` bytes.
@@ -453,6 +458,9 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
     // Each refusal names the input it is about, and nothing that input holds.
     let config: Config =
         json(&args.config, CONFIG_LIMIT).context("cannot use the configuration")?;
+    let capacity =
+        CapacityPlan::resolve(config.capacity_plan, config.max_copies, config.deadline_ms)
+            .context("invalid scan budget or deadline")?;
     // Without a slash at the end, which would make the check below follow a link.
     let output: PathBuf = args.output.components().collect();
     ensure!(output.is_absolute(), "output must be an absolute path");
@@ -476,10 +484,6 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
         "the export must be outside the state directory"
     );
     let run_output = AuditOutput::new(&output, &output_parent)?;
-    ensure!(
-        (1..=10_000).contains(&config.max_copies) && (1..=120_000).contains(&config.deadline_ms),
-        "invalid scan budget or deadline"
-    );
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let now = clock.now();
     // Either custody is accepted: the command verifies under these roots and signs nothing.
@@ -550,6 +554,7 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
     let transport = MtlsTransport::new(Client::new(identity));
     let reader = UnionReader::new(replication, &roots, &grants, config.max_copies)
         .with_profile(profile)
+        .with_retained_byte_budget(capacity.memory_bytes)
         .require_access_document(applied.0, applied.1);
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(config.deadline_ms))
@@ -560,6 +565,7 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
         .values()
         .all(|head| head.dropped_bytes_at_open == 0 && head.conflicts_refused == 0);
     let anchor = (config.trust_roots_sha256, roots.custody());
+    let limit = limit.min(capacity.output_limit(union.retained_bytes())?);
     let encoded = encode(now, &config.deployment, anchor, profile, &union, limit)?;
     ensure!(encoded.len() <= limit, "the export exceeds its byte limit");
     // The listing is durable before the command says anything about it. A directory left
@@ -2356,6 +2362,21 @@ mod tests {
         assert!(format!("{error:#}").contains("record budget"), "{error:#}");
         config["max_copies"] = json!(6);
         rig.export(&config, "within-budget").await.unwrap();
+        config["max_copies"] = json!(10_001);
+        config["deadline_ms"] = json!(120_001);
+        config["capacity_plan"] = json!({"memory_bytes":536870912,"receipt_stream_bytes":16777216,
+            "receipt_events":10000,"output_bytes":16777216});
+        rig.export(&config, "planned-budget").await.unwrap();
+        assert_eq!(
+            rig.listing("planned-budget")["verified"],
+            rig.listing("within-budget")["verified"]
+        );
+        config["capacity_plan"]["memory_bytes"] = json!(tatarus_wal::SCAN_FIXED_BYTES);
+        let error = rig.refused(&config, "byte-budget-exhausted").await;
+        assert!(
+            format!("{error:#}").contains("retained-byte budget"),
+            "{error:#}"
+        );
         assert_eq!(
             rig.listing("within-budget")["verified"]
                 .as_array()

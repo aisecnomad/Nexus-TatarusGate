@@ -151,6 +151,86 @@ pub struct DurableAuditLedger<'a> {
 }
 
 impl<'a> DurableAuditLedger<'a> {
+    /// Stream original signed enrolments and receipts as the reconciliation JSON array.
+    ///
+    /// Memory is bounded to one encrypted frame and one counter per enrolled stream.
+    /// Checkpoints remain in the journal; this format is the receipt side of WAL joins.
+    /// The caller must keep the output private and publish it only after success: a
+    /// failed read can have written an incomplete prefix. This method does not flush
+    /// or publish the caller's writer.
+    ///
+    /// # Errors
+    /// Refuses unavailable state, journal authentication or head mismatch, sequence
+    /// gaps, and output errors. No record is silently omitted after a failure.
+    pub fn write_receipt_stream(&self, output: &mut impl std::io::Write) -> Result<(), Error> {
+        self.ready()?;
+        #[derive(Serialize)]
+        #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+        enum Item<'b> {
+            Register(&'b NodeChain),
+            Receipt(&'b SignedReceipt),
+        }
+        let mut seen = std::collections::BTreeMap::<NodeInstanceId, u64>::new();
+        let mut first = true;
+        output.write_all(b"[")?;
+        self.storage.visit(|event| {
+            let mut write = |item: Item<'_>| -> Result<(), Error> {
+                if !first {
+                    output.write_all(b",")?;
+                }
+                let bytes =
+                    tatarus_canon::canonical_bytes_of(&item).map_err(|_| Error::Encoding)?;
+                output.write_all(&bytes)?;
+                first = false;
+                Ok(())
+            };
+            let mut receipt = |signed: &SignedReceipt| -> Result<(), Error> {
+                let payload: super::ReceiptEnvelopePayload = tatarus_canon::parse_as(
+                    &signed.envelope.payload,
+                    &tatarus_canon::Limits::new(128 * 1024, 16, 4096),
+                )
+                .map_err(|_| Error::Encoding)?;
+                let instance = payload.body.instance_id();
+                let held = seen.entry(instance).or_default();
+                if payload.body.seq <= *held {
+                    return Ok(());
+                }
+                if held.checked_add(1) != Some(payload.body.seq) {
+                    return Err(Error::Mismatch);
+                }
+                write(Item::Receipt(signed))?;
+                *held = payload.body.seq;
+                Ok(())
+            };
+            match event {
+                Event::Register(chain, _) => write(Item::Register(&chain)),
+                Event::Receipt(signed, _) => receipt(&signed),
+                Event::Recover(_, recovered, _) => {
+                    for signed in &recovered {
+                        receipt(signed)?;
+                    }
+                    Ok(())
+                }
+                Event::Start
+                | Event::Checkpoint(..)
+                | Event::Retry { .. }
+                | Event::Quarantine(..)
+                | Event::Disconnect(..)
+                | Event::Flush(..)
+                | Event::Scan(..)
+                | Event::ScanUpgrade { .. } => Ok(()),
+            }
+        })?;
+        for member in self.members {
+            if seen.get(member).copied().unwrap_or(0) != self.ledger.chain_len_for_instance(member)
+            {
+                return Err(Error::Mismatch);
+            }
+        }
+        output.write_all(b"]\n")?;
+        Ok(())
+    }
+
     /// Explicit first boot. Never fall back to this operation after a resume failure.
     ///
     /// # Errors

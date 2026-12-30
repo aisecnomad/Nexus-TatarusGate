@@ -272,7 +272,10 @@ class TestWorkflowWiring(unittest.TestCase):
 
     def test_measures_the_pinned_reference_and_keeps_both_exports(self):
         self.assertIn("workflow_dispatch:", self.code)
-        self.assertIn("pull_request:\n    paths:", self.code)
+        self.assertIn("workflow_call:", self.code)
+        # The required caller selects source PRs; a standalone PR trigger
+        # would run a duplicate instrumented workspace build.
+        self.assertNotIn("pull_request:", self.code)
         refs = re.findall(r"^          ref: ([a-f0-9]{40})$", self.code, flags=re.M)
         self.assertEqual(len(refs), 1)
         self.assertIn("reference_commit=|reference_commit=" + refs[0] + ")", self.code)
@@ -286,6 +289,18 @@ class TestWorkflowWiring(unittest.TestCase):
         self.assertIn("path: coverage-full.json", self.code)
         self.assertIn("steps.plan.outputs.reference_commit != ''", self.code)
         self.assertIn("path: coverage-reference.json", self.code)
+
+    def test_verified_ci_requires_coverage_and_uses_the_base_selector(self):
+        code = (ROOT / ".github/workflows/verified-ci.yml").read_text(encoding="utf-8")
+        self.assertIn("uses: $/.github/workflows/coverage.yml", code)
+        self.assertIn("python3 -I .ci/base/tools/ci/coverage_changes.py --head . --base .ci/base", code)
+        self.assertNotIn("python3 -I tools/ci/coverage_changes.py", code)
+        self.assertIn("needs.inventory.outputs.coverage_mode != 'skip'", code)
+        self.assertIn("printf 'mode=measure\\n'", code)
+        aggregate = code.split("  verified-ci:", 1)[1]
+        needs = re.search(r"^    needs: \[([^\]]+)\]$", aggregate, flags=re.M)
+        self.assertIsNotNone(needs)
+        self.assertIn("coverage", [name.strip() for name in needs.group(1).split(",")])
 
     def test_refuses_symlinked_inputs_and_summary(self):
         with tempfile.TemporaryDirectory() as td:

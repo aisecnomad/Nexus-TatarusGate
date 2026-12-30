@@ -1,10 +1,11 @@
 # Connect the receipt spool to a local Audit Ledger receiver
 
 The standalone processor uses an authenticated Unix socket when
-`--security-adapters` enables receipt recording. The deployment supplies the
-receiver. It can be the ledger itself or a local relay that waits for the
-ledger's durable acknowledgement. The repository includes the client and a
-protocol test peer. The test peer cannot store or verify a ledger.
+`--security-adapters` enables receipt recording. The service image now includes
+a [durable receiver process](run-a-receipt-ledger.md) in `audit-ledger` mode.
+A deployment can instead supply its own compatible ledger or a local relay
+that waits for the ledger's durable acknowledgement. The protocol test peer
+remains a test fixture and cannot store or verify a ledger.
 
 ## Provision the receiver
 

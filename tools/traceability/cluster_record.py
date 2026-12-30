@@ -48,6 +48,8 @@ COMMANDS = {
     "tokend": ("tatarus-tokend", "serve"),
     "revocation": ("tatarusctl", "serve"),
     "wal": ("tatarus-wald", "serve"),
+    "ledger": ("tatarus-extproc-server", "audit-ledger"),
+    "opa": ("opa", "run"),
 }
 PILOT = "--engineering-approval-pilot"
 TEST_OPTIONS = {PILOT, "--test-environment-approval-listen", "--test-environment-evaluation-custody"}
@@ -256,9 +258,18 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
     # exec, so an inventory containing it cannot identify the options.
     if not isinstance(args, list) or not all(isinstance(arg, str) and "$(" not in arg for arg in args):
         args = []
-    if image["command"] != [f"/usr/local/bin/{binary}"] or args[:1] != [first]:
+    executable = "/opa" if container == "opa" else f"/usr/local/bin/{binary}"
+    if image["command"] != [executable] or args[:1] != [first]:
         refusals.append(f"{name}/{container} is not started with the chart's command")
+    if container == "opa" and args != ["run", "--server", "--disable-telemetry",
+            "--addr=unix:///run/opa/private/opa.sock", "--unix-socket-perm=0660",
+            "--config-file=/run/tatarus/config/opa.yaml", "/run/tatarus/config/policy.rego"]:
+        refusals.append("OPA does not use the chart's pinned local-only command")
+    if container == "ledger" and args != ["audit-ledger", "serve", "--config", "/run/tatarus/config/ledger.json"]:
+        refusals.append("ledger does not use the chart's exact receiver command")
     flags = {arg.partition("=")[0] for arg in args}
+    if "--initialize-accounting" in flags:
+        refusals.append("accounting initialization must finish before collecting deployment evidence")
     if flags & TEST_OPTIONS and not (qualification == profile.TEST_ENVIRONMENT
                                      and container == "processor" and deployment.adapters and PILOT in flags):
         refusals.append(f"{name}/{container} uses approval pilot options outside an armed test environment")

@@ -385,7 +385,8 @@ class Containers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             armed = deploy(Path(directory), armed=True)
         nodes, pods = inventory()
-        with self.assertRaisesRegex(ValueError, "^processor is not started with the manifest's --security-adapters$"):
+        with self.assertRaisesRegex(ValueError, "^processor is not started with the manifest's --security-adapters; "
+                                               "processor is not started with the manifest's --accounting-dir$"):
             cluster.check(nodes, pods, deployment=armed)
         nodes, pods = inventory(armed=True)
         cluster.check(nodes, pods, deployment=armed)

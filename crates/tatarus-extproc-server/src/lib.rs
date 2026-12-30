@@ -52,6 +52,7 @@
 //! [`Gateway`]: crate::gateway::Gateway
 
 pub mod approval_host;
+pub mod audit_receiver;
 pub mod deployment;
 pub mod feed;
 pub mod files;

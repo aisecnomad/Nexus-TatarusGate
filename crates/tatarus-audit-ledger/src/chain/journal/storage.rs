@@ -57,6 +57,63 @@ pub(super) struct Storage<'a> {
 }
 
 impl<'a> Storage<'a> {
+    /// Reauthenticate committed frames without moving the writer's file offset.
+    /// The caller publishes an export only after this pass reaches the retained head.
+    pub(super) fn visit(
+        &self,
+        mut apply: impl FnMut(Event) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        use std::os::unix::fs::FileExt as _;
+        let expected = self.head;
+        let pin = self.commit.highest(KIND, "tip")?.ok_or(Error::Mismatch)?;
+        if pin != (expected.bytes, expected.digest) || self.file.metadata()?.len() != expected.bytes
+        {
+            return Err(Error::Mismatch);
+        }
+        let mut held = JournalHead {
+            bytes: 0,
+            digest: self.binding,
+        };
+        while held.bytes < expected.bytes {
+            let mut prefix = [0_u8; 4];
+            self.file.read_exact_at(&mut prefix, held.bytes)?;
+            let length = u32::from_be_bytes(prefix);
+            let size = usize::try_from(length).map_err(|_| Error::Limit)?;
+            let start = held.bytes.checked_add(4).ok_or(Error::Limit)?;
+            let end = start.checked_add(u64::from(length)).ok_or(Error::Limit)?;
+            if size > MAX_SEALED || end > expected.bytes {
+                return Err(Error::Limit);
+            }
+            let mut sealed = vec![0_u8; size];
+            self.file.read_exact_at(&mut sealed, start)?;
+            let aad = frame_fields(&[
+                self.binding.as_bytes(),
+                &held.bytes.to_be_bytes(),
+                held.digest.as_bytes(),
+            ]);
+            let plain = self
+                .frame_key(&aad)?
+                .open(&aad, &sealed)
+                .map_err(|_| Error::Authentication)?;
+            let event: Event = serde_json::from_slice(&plain).map_err(|_| Error::Encoding)?;
+            if matches!(event, Event::Start) != (held.bytes == 0) {
+                return Err(Error::Mismatch);
+            }
+            held = JournalHead {
+                bytes: end,
+                digest: sha256(&sealed),
+            };
+            apply(event)?;
+        }
+        if held != expected
+            || self.file.metadata()?.len() != expected.bytes
+            || self.commit.highest(KIND, "tip")? != Some(pin)
+        {
+            return Err(Error::Mismatch);
+        }
+        Ok(())
+    }
+
     pub(super) fn open(config: &JournalConfig<'a>, create: bool) -> Result<Self, Error> {
         // Lock both directories. Another process cannot point a second checkpoint at
         // this journal, or replace the writer's data while retaining its checkpoint.

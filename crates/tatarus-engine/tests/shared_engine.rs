@@ -84,6 +84,255 @@ fn used(engine: &SharedEngine) -> u64 {
     engine.with(|e| e.budgets().total_used(&key)).unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn local_accounting_keeps_history_uncertain_reservations_and_tombstones_after_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = Call::new(1, 1);
+    let pending = Call::new(1, 2);
+    {
+        let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+        shared
+            .enable_local_accounting(directory.path(), true)
+            .unwrap();
+        for call in [&first, &pending] {
+            let result = shared
+                .evaluate_call(&call.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+                .unwrap();
+            assert_eq!(result.record.outcome, RecordedOutcome::Allow);
+        }
+        assert!(
+            shared
+                .with(|e| e.close_operation(&first.operation, Outcome::Committed, Some(UNITS)))
+                .unwrap()
+        );
+        assert_eq!(used(&shared), 2 * UNITS);
+    }
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    assert_eq!(used(&shared), 2 * UNITS);
+    assert_eq!(counted(&shared, &first.tree), (2, 1));
+    let replay = shared
+        .evaluate_call(&first.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+        .unwrap();
+    assert_ne!(replay.record.outcome, RecordedOutcome::Allow);
+    let third = Call::new(1, 3);
+    assert_eq!(
+        shared
+            .evaluate_call(&third.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+            .unwrap()
+            .record
+            .outcome,
+        RecordedOutcome::Allow
+    );
+    let fourth = Call::new(1, 4);
+    let denied = shared
+        .evaluate_call(&fourth.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+        .unwrap();
+    assert_eq!(
+        denied.record.anomaly.unwrap().kind,
+        AnomalyKind::LoopDetected
+    );
+    assert_eq!(used(&shared), 3 * UNITS);
+    assert!(
+        shared
+            .with(|e| e.close_operation(&pending.operation, Outcome::Rejected, None))
+            .unwrap()
+    );
+    assert_eq!(used(&shared), 2 * UNITS);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_does_not_restore_a_spent_tree_budget_on_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let policy = BudgetPolicy {
+        txn_call_cap: 1,
+        ..BudgetPolicy::default()
+    };
+    let first = Call::new(1, 1);
+    {
+        let shared = SharedEngine::new(engine(policy));
+        shared
+            .enable_local_accounting(directory.path(), true)
+            .unwrap();
+        assert_eq!(
+            shared
+                .evaluate_call(&first.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+                .unwrap()
+                .record
+                .outcome,
+            RecordedOutcome::Allow
+        );
+        assert!(
+            shared
+                .with(|e| e.close_operation(&first.operation, Outcome::Committed, Some(UNITS)))
+                .unwrap()
+        );
+    }
+    let shared = SharedEngine::new(engine(policy));
+    shared
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    let second = Call::new(1, 2);
+    let result = shared
+        .evaluate_call(&second.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+        .unwrap();
+    assert!(matches!(
+        result.decision,
+        EngineDecision::BudgetDenied { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_fences_other_writers_and_refuses_deleted_or_corrupt_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared
+        .enable_local_accounting(directory.path(), true)
+        .unwrap();
+    let other = SharedEngine::new(engine(BudgetPolicy::default()));
+    assert!(
+        other
+            .enable_local_accounting(directory.path(), false)
+            .is_err()
+    );
+    drop(shared);
+    let state = directory.path().join("accounting.json");
+    std::fs::write(&state, b"partial write").unwrap();
+    let broken = SharedEngine::new(engine(BudgetPolicy::default()));
+    assert!(
+        broken
+            .enable_local_accounting(directory.path(), false)
+            .is_err()
+    );
+    assert!(broken.with(|_| ()).is_err());
+    std::fs::remove_file(state).unwrap();
+    let missing = SharedEngine::new(engine(BudgetPolicy::default()));
+    assert!(
+        missing
+            .enable_local_accounting(directory.path(), false)
+            .is_err()
+    );
+    let reset = SharedEngine::new(engine(BudgetPolicy::default()));
+    assert!(
+        reset
+            .enable_local_accounting(directory.path(), true)
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_refuses_oversized_state_and_a_replaced_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared
+        .enable_local_accounting(directory.path(), true)
+        .unwrap();
+    let lock = directory.path().join("accounting.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::File::create(&lock).unwrap();
+    assert!(shared.with(|_| ()).is_err());
+    drop(shared);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(directory.path().join("accounting.json"))
+        .unwrap();
+    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    let oversized = SharedEngine::new(engine(BudgetPolicy::default()));
+    assert!(matches!(
+        oversized.enable_local_accounting(directory.path(), false),
+        Err(tatarus_engine::AccountingError::Size)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_storage_failure_withholds_decisions_and_latches_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared
+        .enable_local_accounting(directory.path(), true)
+        .unwrap();
+    let temporary = directory.path().join("accounting.next");
+    std::fs::create_dir(&temporary).unwrap();
+    let first = Call::new(1, 1);
+    assert!(
+        shared
+            .evaluate_call(&first.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+            .is_err()
+    );
+    std::fs::remove_dir(temporary).unwrap();
+    assert!(
+        shared
+            .evaluate_call(&first.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+            .is_err()
+    );
+    drop(shared);
+    let resumed = SharedEngine::new(engine(BudgetPolicy::default()));
+    resumed
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    assert_eq!(used(&resumed), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_recovers_a_committed_reservation_after_abrupt_process_exit() {
+    const CHILD: &str = "TATARUS_ACCOUNTING_TEST_DIRECTORY";
+    if let Some(directory) = std::env::var_os(CHILD) {
+        let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+        shared
+            .enable_local_accounting(std::path::Path::new(&directory), true)
+            .unwrap();
+        let first = Call::new(1, 1);
+        assert_eq!(
+            shared
+                .evaluate_call(&first.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+                .unwrap()
+                .record
+                .outcome,
+            RecordedOutcome::Allow
+        );
+        std::process::exit(17);
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "local_accounting_recovers_a_committed_reservation_after_abrupt_process_exit",
+        ])
+        .env(CHILD, directory.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(17));
+    std::fs::write(directory.path().join("accounting.next"), b"unfinished").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            directory.path().join("accounting.next"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    assert_eq!(used(&shared), UNITS);
+    assert_eq!(counted(&shared, &Call::new(1, 1).tree), (1, 1));
+}
+
 /// How many attempts and open calls the detector has on record for `tree`.
 fn counted(engine: &SharedEngine, tree: &Txn) -> (u64, u32) {
     engine
@@ -176,6 +425,43 @@ fn concurrent_calls_cannot_together_pass_a_budget() {
     assert_eq!(how_many(&outputs, RecordedOutcome::Allow), 3);
     assert_eq!(how_many(&outputs, RecordedOutcome::BudgetExhausted), 5);
     assert_eq!(used(&engine), 3 * UNITS);
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_durable_calls_keep_the_same_budget_after_recovery() {
+    let directory = tempfile::tempdir().unwrap();
+    let policy = BudgetPolicy {
+        unit_cap: 3 * UNITS,
+        ..BudgetPolicy::default()
+    };
+    {
+        let shared = SharedEngine::new(engine(policy));
+        shared
+            .enable_local_accounting(directory.path(), true)
+            .unwrap();
+        let calls: Vec<_> = (1..=8).map(|n| Call::new(n, n)).collect();
+        let outputs = all_at_once(&shared, &calls);
+        assert_eq!(how_many(&outputs, RecordedOutcome::Allow), 3);
+        assert_eq!(how_many(&outputs, RecordedOutcome::BudgetExhausted), 5);
+    }
+    let resumed = SharedEngine::new(engine(policy));
+    resumed
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    assert_eq!(used(&resumed), 3 * UNITS);
+    assert_eq!(
+        resumed
+            .evaluate_call(
+                &Call::new(9, 9).request(),
+                &mut NoOpAdvisor,
+                &ManualClock::new(T0)
+            )
+            .unwrap()
+            .record
+            .outcome,
+        RecordedOutcome::BudgetExhausted
+    );
 }
 
 #[test]
