@@ -343,8 +343,6 @@ class WriteAuthority(unittest.TestCase):
             "externalDependencies": {"notifier": dict(selector("notifier"), port=8443)},
         }
         self.extra = [
-            "--listen", "0.0.0.0:9443", "--trust-domain", "drill.example", "--envoy", self.roles["gateway"],
-            "--token-service", self.roles["tokenService"], "--token-service-address", "gateway-tokend:8443",
             "--write-authority-listen", "0.0.0.0:9445", "--approval-desk-address", "gateway-tokend:8445",
             "--approval-origin", "https://approve.drill.example:9448", "--approval-rp-id", "approve.drill.example",
             "--task-grant-caller", self.issuers[0], "--task-grant-caller", self.issuers[1],
@@ -360,6 +358,10 @@ class WriteAuthority(unittest.TestCase):
             nodes, pods = inventory(armed=armed)
             processor = pods["items"][3]["spec"]["containers"][0]
             desk = pods["items"][6]["spec"]["containers"][0]
+            for flag, value in (("--trust-domain", "drill.example"),
+                                ("--envoy", self.roles["gateway"]),
+                                ("--token-service", self.roles["tokenService"])):
+                processor["args"][processor["args"].index(flag) + 1] = value
             processor["args"] += self.extra
             desk["args"] += ["--expected-desk-port", "8445"]
             cluster.check(nodes, pods, "test-environment", installed)
