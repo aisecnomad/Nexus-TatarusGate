@@ -63,6 +63,10 @@ and `policy-review.json` agree on the candidate and connector. The test
 uses the packaged connector and backend, synthetic identities, a simulated
 WebAuthn client and in-process WAL transport. It exercises a real commit
 to a disposable record store, replay refusal, process recovery and retraction.
+After restart, the backend arrival must match the operation, request digest,
+transaction, destination and authenticated gateway. Retraction must leave the
+original arrival intact. Treat unavailable history as inconclusive. To detect
+offline truncation across restarts, retain a trusted head separately.
 Keep that receipt separate from deployed claim captures. The commissioned
 read service stays read-only. A formal annotation requires the chart route,
 the human ceremony and the independent observations below.
@@ -120,11 +124,13 @@ the human ceremony and the independent observations below.
    RC-6 observations and in the RC-10 plan before fixing its digest. The
    commissioned fixture runs a read. The write cases require a separate
    approval pilot and a configured test deployment. Leave those claims open
-   until their full path has run. Keep failed runs. The pilot needs OPA and
-   the receipt ledger beside the processor, and the
-   [cluster record](qualify-release-1a.md#the-cluster-record) refuses those
-   containers today ([limit QL-4](../kernel/known-limits.md#release-artifacts-and-qualification)),
-   so no claim can count from such a deployment yet.
+   until their full path has run. Keep failed runs. The
+   [cluster record](qualify-release-1a.md#the-cluster-record) can verify OPA
+   and receipt-ledger sidecars for a deployment with `securityAdaptersConfig`
+   ([QL-4](../kernel/known-limits.md#release-artifacts-and-qualification)).
+   The default commissioning floor check still requires a single processor
+   container. Retain a separate inventory and verify the mounted floor on the
+   actual deployment with both sidecars before claiming that route.
 
    If the pilot accepts Envoy traffic from a separate Pod, pass
    `--test-environment-approval-listen` and set `--listen` to the specific

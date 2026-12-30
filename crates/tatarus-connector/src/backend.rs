@@ -315,9 +315,16 @@ impl MemoryBackend {
     }
 
     /// Return the backend's hash-chained arrival ledger entries, oldest first.
-    #[must_use]
-    pub fn arrivals(&self) -> Vec<ChainedArrival> {
-        self.lock_arrivals().entries()
+    ///
+    /// # Errors
+    /// Refuses incomplete, unreadable or unverifiable history.
+    pub fn arrivals(&self) -> std::io::Result<Vec<ChainedArrival>> {
+        let state = self.lock();
+        self.check_store().map_err(std::io::Error::other)?;
+        if !state.pending_arrivals.is_empty() {
+            return Err(std::io::Error::other("arrival recovery pending"));
+        }
+        Ok(self.lock_arrivals().entries()?.into_owned())
     }
 
     /// Adds or replaces a record. Its notes are taken as given and are not
@@ -383,7 +390,7 @@ impl MemoryBackend {
         {
             let mut arrivals = self.lock_arrivals();
             for pending in &state.pending_arrivals {
-                if !arrivals.has_annotation(&pending.attribution.operation)? {
+                if !arrivals.has_annotation(pending)? {
                     arrivals.record(
                         pending.arrived_at_unix_secs,
                         pending.arrived_at_subsec_ns,
@@ -494,15 +501,17 @@ impl MemoryBackend {
         id: &RecordId,
         attribution: Option<&ArrivalAttribution>,
     ) -> Result<Record, BackendError> {
-        let record = {
-            let state = self.lock();
-            self.check_store().map_err(|_| BackendError::Unavailable)?;
-            state
-                .records
-                .get(id)
-                .cloned()
-                .ok_or(BackendError::NotFound)?
-        };
+        // Keep state locked through the arrival append. A read must not
+        // consume capacity ahead of an already committed annotation.
+        let mut state = self.lock();
+        self.check_store().map_err(|_| BackendError::Unavailable)?;
+        self.flush_pending_arrivals(&mut state)
+            .map_err(|_| BackendError::Unavailable)?;
+        let record = state
+            .records
+            .get(id)
+            .cloned()
+            .ok_or(BackendError::NotFound)?;
         if let Some(attr) = attribution {
             let (secs, subsec_ns, arrived_at_ms) = self.now_wall_time();
             let mut arrivals = self.lock_arrivals();
@@ -542,6 +551,12 @@ impl MemoryBackend {
         // commit already changed the preview. Retractions keep all three
         // identifiers spent.
         let evidence = context.evidence();
+        // Direct BackendPort callers must satisfy the same binding as UDS.
+        if attribution.is_some_and(|attr| {
+            attr.operation != evidence.operation || attr.request_digest != evidence.request_digest
+        }) {
+            return Err(BackendError::Conflict);
+        }
         if let Some(earlier) = state
             .journal
             .iter()
@@ -1108,6 +1123,117 @@ mod tests {
         assert!(backend.journal().is_empty());
     }
 
+    fn attribution(context: &WriteContext) -> ArrivalAttribution {
+        ArrivalAttribution {
+            operation: context.0.operation.clone(),
+            txn: tatarus_core::Txn::from_random([0x42; 16]),
+            request_digest: context.0.request_digest,
+            audience: tatarus_core::ResourceUri::parse("https://records.internal/mcp").unwrap(),
+            gateway: tatarus_core::SpiffeId::parse("spiffe://dev.example/ns/gw/sa/envoy").unwrap(),
+            gateway_pod: None,
+            gateway_thumbprint: tatarus_crypto::sha256(b"gw-cert"),
+        }
+    }
+
+    #[test]
+    fn memory_capacity_includes_the_newline_and_refuses_before_commit() {
+        let store = backend();
+        let record = id("inv-1");
+        let context = proof(11, 12, preview(&store, &record));
+        let attr = attribution(&context);
+        let read = |book: &mut ArrivalBook| {
+            book.record(
+                1,
+                0,
+                UnixMillis(1000),
+                ArrivalKind::Read,
+                record.clone(),
+                attr.clone(),
+            )
+        };
+        let first = read(&mut ArrivalBook::memory(DEFAULT_MAX_ARRIVAL_BYTES)).unwrap();
+        let line =
+            u64::try_from(tatarus_canon::canonical_bytes_of(&first).unwrap().len()).unwrap() + 1;
+        assert_eq!(
+            read(&mut ArrivalBook::memory(line - 1)),
+            Err(BackendError::Full)
+        );
+        let mut book = ArrivalBook::memory(line);
+        assert_eq!(read(&mut book).unwrap(), first);
+        assert_eq!(read(&mut book), Err(BackendError::Full));
+        *store.lock_arrivals() = book;
+        assert_eq!(
+            store.annotate_attributed_now(&record, text("paid"), key("k"), &context, Some(&attr)),
+            Err(BackendError::Full)
+        );
+        assert!(store.journal().is_empty());
+        assert_eq!(store.arrivals().unwrap(), [first]);
+    }
+
+    #[test]
+    fn direct_annotation_requires_the_commit_operation_and_digest() {
+        let store = backend();
+        let record = id("inv-1");
+        let context = proof(11, 12, preview(&store, &record));
+        for attr in [
+            ArrivalAttribution {
+                operation: OperationId::from_random([2; 16]),
+                ..attribution(&context)
+            },
+            ArrivalAttribution {
+                request_digest: Sha256Digest::from_bytes([42; 32]),
+                ..attribution(&context)
+            },
+        ] {
+            assert_eq!(
+                store.annotate_attributed_now(
+                    &record,
+                    text("paid"),
+                    key("k"),
+                    &context,
+                    Some(&attr)
+                ),
+                Err(BackendError::Conflict)
+            );
+        }
+        assert!(store.journal().is_empty());
+        assert!(store.arrivals().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reads_recover_pending_annotations_first_and_refuse_conflicting_evidence() {
+        let store = backend();
+        let record = id("inv-1");
+        let context = proof(11, 12, preview(&store, &record));
+        store
+            .annotate_now(&record, text("paid"), key("k"), &context)
+            .unwrap();
+        // Model a committed effect whose arrival append did not finish.
+        let mut pending = PendingArrival {
+            arrived_at_unix_secs: 1,
+            arrived_at_subsec_ns: 0,
+            arrived_at_ms: UnixMillis(1000),
+            record: record.clone(),
+            attribution: attribution(&context),
+        };
+        store.lock().pending_arrivals.push(pending.clone());
+        assert!(store.arrivals().is_err());
+        let read = attribution(&proof(21, 22, context.0.expected_preview));
+        store.read_attributed_now(&record, Some(&read)).unwrap();
+        let log = store.arrivals().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].record.kind, ArrivalKind::Annotation);
+        assert_eq!(log[0].record.attribution, pending.attribution);
+        assert_eq!(log[1].record.kind, ArrivalKind::Read);
+
+        // The same operation alone cannot settle a different pending row.
+        pending.attribution.gateway_thumbprint = tatarus_crypto::sha256(b"other");
+        store.lock().pending_arrivals.push(pending);
+        assert_eq!(store.read_now(&record), Err(BackendError::Unavailable));
+        assert!(store.commit(&context.0.operation).is_none());
+        assert_eq!(store.lock().pending_arrivals.len(), 1);
+    }
+
     #[test]
     fn committed_annotation_attribution_recovers_across_failure_and_restart_without_duplication() {
         let dir = tempfile::tempdir().unwrap();
@@ -1120,15 +1246,7 @@ mod tests {
         let mut context = proof(11, 12, record.preview_digest().unwrap());
         context.0.expires_at = UnixMillis(1_700_000_060_000);
         let op = context.0.operation.clone();
-        let attr = ArrivalAttribution {
-            operation: op.clone(),
-            txn: tatarus_core::Txn::from_random([0x42; 16]),
-            request_digest: context.0.request_digest,
-            audience: tatarus_core::ResourceUri::parse("https://records.internal/mcp").unwrap(),
-            gateway: tatarus_core::SpiffeId::parse("spiffe://dev.example/ns/gw/sa/envoy").unwrap(),
-            gateway_pod: None,
-            gateway_thumbprint: tatarus_crypto::sha256(b"gw-cert"),
-        };
+        let attr = attribution(&context);
 
         // 1. Commit an attributed annotation, then simulate a crash/write failure
         //    leaving the snapshot with the pending arrival before arrivals.v1.jsonl.
@@ -1138,8 +1256,9 @@ mod tests {
         let first = store
             .annotate_attributed_now(&record.id, text("paid"), key("k-1"), &context, Some(&attr))
             .unwrap();
-        assert_eq!(store.arrivals().len(), 1);
-        let recorded_entry = store.arrivals()[0].record.clone();
+        let history = store.arrivals().unwrap();
+        assert_eq!(history.len(), 1);
+        let recorded_entry = history[0].record.clone();
         let pending = PendingArrival {
             arrived_at_unix_secs: recorded_entry.arrived_at_unix_secs,
             arrived_at_subsec_ns: recorded_entry.arrived_at_subsec_ns,
@@ -1176,14 +1295,14 @@ mod tests {
         // Reopen clears pending_arrivals without duplicating the already-written arrival.
         let reopened = MemoryBackend::open_durable(&path, owner, None, clock.clone()).unwrap();
         assert!(reopened.commit(&op).is_some());
-        assert_eq!(reopened.arrivals().len(), 1);
+        assert_eq!(reopened.arrivals().unwrap().len(), 1);
         assert!(reopened.lock().pending_arrivals.is_empty());
         let retry = reopened
             .annotate_attributed_now(&record.id, text("paid"), key("k-1"), &context, Some(&attr))
             .unwrap();
         assert!(retry.replayed);
         assert_eq!(retry.note, first.note);
-        assert_eq!(reopened.arrivals().len(), 1);
+        assert_eq!(reopened.arrivals().unwrap().len(), 1);
 
         // 2. Now simulate a crash where records.v1 persisted pending_arrivals and
         //    arrivals.v1.jsonl was never created yet.
@@ -1202,7 +1321,7 @@ mod tests {
         let recovered = MemoryBackend::open_durable(&path, owner, None, clock).unwrap();
         assert!(recovered.commit(&op).is_some());
         assert!(recovered.lock().pending_arrivals.is_empty());
-        let recovered_arrivals = recovered.arrivals();
+        let recovered_arrivals = recovered.arrivals().unwrap();
         assert_eq!(recovered_arrivals.len(), 1);
         assert_eq!(recovered_arrivals[0].record.attribution, attr);
         assert_eq!(

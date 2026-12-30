@@ -225,6 +225,7 @@ async fn approved_write_survives_a_backend_process_restart() {
         listener,
     )
     .await;
+    let gateway_thumbprint = *pilot.source.current().certificate_thumbprint();
     let harness = Harness::start_gateway_as(
         pilot.deployment,
         pilot.ca,
@@ -290,7 +291,25 @@ async fn approved_write_survives_a_backend_process_restart() {
     let restored = files.reopen().await;
     let commit = verify_commit(world, &restored, &pilot.body, pilot.grant, pilot.approval);
     assert_eq!(commit, effect);
+    // The backend stamps arrivals independently of the gateway WAL. Require
+    // one exact match after the abrupt restart, including the mTLS caller.
+    let history = restored.arrivals().unwrap();
+    let [entry] = history.as_slice() else {
+        panic!("expected one backend arrival after replay and recovery");
+    };
+    let arrival = &entry.record;
+    assert_eq!(arrival.kind, tatarus_connector::ArrivalKind::Annotation);
+    assert_eq!(arrival.record, commit.record);
+    let origin = &arrival.attribution;
+    assert_eq!(origin.operation, commit.evidence.operation);
+    assert_eq!(origin.request_digest, commit.evidence.request_digest);
+    assert_eq!(origin.txn, pilot.root.claims.txn);
+    assert_eq!(origin.audience.as_str(), CONNECTOR_RESOURCE);
+    assert_eq!(origin.gateway, engine());
+    assert_eq!(origin.gateway_pod, Some(pod(GATEWAY_POD)));
+    assert_eq!(origin.gateway_thumbprint, gateway_thumbprint);
     drop(restored);
     world.replicas.verify_recovery(2).await;
     verify_retraction(&files, commit, after).await;
+    assert_eq!(files.reopen().await.arrivals().unwrap(), history);
 }

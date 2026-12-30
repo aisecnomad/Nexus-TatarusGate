@@ -15,6 +15,7 @@
 //! - Stored separately from `records.v1` so high-volume reads never rewrite the
 //!   record snapshot or expand its 16 MiB recovery bound.
 
+use std::borrow::Cow;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -31,7 +32,7 @@ use crate::record::RecordId;
 /// File name of the hash-chained arrival ledger inside `state_dir`.
 pub const ARRIVAL_LOG_FILE: &str = "arrivals.v1.jsonl";
 
-/// Default maximum size of the durable arrival ledger (64 MiB).
+/// Default maximum serialized size of the arrival ledger (64 MiB).
 pub const DEFAULT_MAX_ARRIVAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Hard upper bound for `--max-arrival-bytes` (256 MiB).
@@ -307,6 +308,13 @@ pub fn verify_arrival_log(
     Ok(entries)
 }
 
+fn size_after(used: u64, additional: usize, limit: u64) -> Result<u64, BackendError> {
+    let additional = u64::try_from(additional).map_err(|_| BackendError::Full)?;
+    used.checked_add(additional)
+        .filter(|&size| size <= limit)
+        .ok_or(BackendError::Full)
+}
+
 #[derive(Debug)]
 struct DurableLog {
     dir_path: PathBuf,
@@ -372,15 +380,38 @@ impl DurableLog {
         ))
     }
 
-    fn append(&mut self, line: &[u8], max_bytes: u64) -> Result<(), BackendError> {
+    // An open descriptor alone cannot attest that the next append will
+    // reach the file inspected by a reader or reopened after a restart.
+    fn check_live(&self) -> io::Result<()> {
         if self.poisoned {
-            return Err(BackendError::Unavailable);
+            return Err(io::Error::other("arrival log requires recovery"));
         }
-        let line_len = u64::try_from(line.len()).map_err(|_| BackendError::Full)?;
-        let new_bytes = self.bytes.checked_add(line_len).ok_or(BackendError::Full)?;
-        if new_bytes > max_bytes {
-            return Err(BackendError::Full);
+        let path = match fs::symlink_metadata(&self.file_path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound && self.file.is_none() => {
+                return Ok(());
+            }
+            result => result?,
+        };
+        check_private(&path, self.owner)?;
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("unexpected arrival log"))?;
+        let open = file.metadata()?;
+        if !path.is_file()
+            || path.nlink() != 1
+            || path.len() != self.bytes
+            || path.dev() != open.dev()
+            || path.ino() != open.ino()
+        {
+            return Err(io::Error::other("arrival log changed while open"));
         }
+        Ok(())
+    }
+
+    fn append(&mut self, line: &[u8], max_bytes: u64) -> Result<(), BackendError> {
+        self.check_live().map_err(|_| BackendError::Unavailable)?;
+        let new_bytes = size_after(self.bytes, line.len(), max_bytes)?;
         if self.file.is_none() {
             let file = OpenOptions::new()
                 .create_new(true)
@@ -441,12 +472,20 @@ pub(super) struct PendingArrival {
     pub(super) attribution: ArrivalAttribution,
 }
 
+fn continuation(entries: &[ChainedArrival]) -> (u64, Sha256Digest) {
+    entries.last().map_or_else(
+        || (1, Sha256Digest::from_bytes([0u8; 32])),
+        |last| (last.record.seq.saturating_add(1), last.entry_sha256),
+    )
+}
+
 /// In-memory and optional durable arrival book owned by `MemoryBackend`.
 #[derive(Debug)]
 pub(super) struct ArrivalBook {
     /// Populated only for non-durable in-memory stores; durable stores keep
     /// O(1) RAM and read directly from `arrivals.v1.jsonl` when inspected.
     entries: Vec<ChainedArrival>,
+    memory_bytes: u64,
     next_seq: u64,
     head_sha256: Sha256Digest,
     max_bytes: u64,
@@ -457,12 +496,10 @@ impl ArrivalBook {
     pub(super) fn memory(max_bytes: u64) -> Self {
         Self {
             entries: Vec::new(),
+            memory_bytes: 0,
             next_seq: 1,
             head_sha256: Sha256Digest::from_bytes([0u8; 32]),
-            max_bytes: max_bytes.clamp(
-                (MAX_LINE_BYTES as u64).saturating_add(1),
-                MAX_ARRIVAL_BYTES_CEILING,
-            ),
+            max_bytes: max_bytes.min(MAX_ARRIVAL_BYTES_CEILING),
             durable: None,
         }
     }
@@ -472,13 +509,11 @@ impl ArrivalBook {
             return Err(io::Error::other("invalid max arrival log byte bound"));
         }
         let (durable, entries) = DurableLog::open(directory, owner, max_bytes)?;
-        let (next_seq, head_sha256) = entries.last().map_or_else(
-            || (1, Sha256Digest::from_bytes([0u8; 32])),
-            |last| (last.record.seq.saturating_add(1), last.entry_sha256),
-        );
+        let (next_seq, head_sha256) = continuation(&entries);
         drop(entries);
         Ok(Self {
             entries: Vec::new(),
+            memory_bytes: 0,
             next_seq,
             head_sha256,
             max_bytes,
@@ -487,37 +522,39 @@ impl ArrivalBook {
     }
 
     pub(super) fn check_capacity_for(&self, slots: usize) -> Result<(), BackendError> {
-        if let Some(durable) = &self.durable {
-            if durable.poisoned {
-                return Err(BackendError::Unavailable);
-            }
-            let per_entry = u64::try_from(MAX_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-            let slot_count = u64::try_from(slots).map_err(|_| BackendError::Full)?;
-            let needed = slot_count
-                .checked_mul(per_entry)
-                .ok_or(BackendError::Full)?;
-            if durable.bytes.saturating_add(needed) > self.max_bytes {
-                return Err(BackendError::Full);
-            }
-        }
-        Ok(())
+        let used = if let Some(log) = &self.durable {
+            log.check_live().map_err(|_| BackendError::Unavailable)?;
+            log.bytes
+        } else {
+            self.memory_bytes
+        };
+        let needed = slots
+            .checked_mul(MAX_LINE_BYTES + 1)
+            .ok_or(BackendError::Full)?;
+        size_after(used, needed, self.max_bytes).map(|_| ())
     }
 
-    pub(super) fn has_annotation(&self, operation: &OperationId) -> Result<bool, BackendError> {
-        let matches = |entry: &ChainedArrival| {
-            entry.record.kind == ArrivalKind::Annotation
-                && entry.record.attribution.operation == *operation
+    pub(super) fn has_annotation(&self, pending: &PendingArrival) -> Result<bool, BackendError> {
+        let entries = self.entries().map_err(|_| BackendError::Unavailable)?;
+        let mut matches = entries
+            .iter()
+            .map(|entry| &entry.record)
+            .filter(|row| row.attribution.operation == pending.attribution.operation);
+        let Some(row) = matches.next() else {
+            return Ok(false);
         };
-        if let Some(durable) = &self.durable {
-            if durable.poisoned {
-                return Err(BackendError::Unavailable);
-            }
-            let entries = verify_arrival_log(&durable.dir_path, durable.owner, self.max_bytes)
-                .map_err(|_| BackendError::Unavailable)?;
-            Ok(entries.iter().any(matches))
-        } else {
-            Ok(self.entries.iter().any(matches))
+        // Only one exact copy can settle a pending annotation after a crash.
+        if row.kind != ArrivalKind::Annotation
+            || row.record != pending.record
+            || row.attribution != pending.attribution
+            || row.arrived_at_unix_secs != pending.arrived_at_unix_secs
+            || row.arrived_at_subsec_ns != pending.arrived_at_subsec_ns
+            || row.arrived_at_ms != pending.arrived_at_ms
+            || matches.next().is_some()
+        {
+            return Err(BackendError::Unavailable);
         }
+        Ok(true)
     }
 
     pub(super) fn record(
@@ -554,6 +591,7 @@ impl ArrivalBook {
         if let Some(durable) = self.durable.as_mut() {
             durable.append(&line, self.max_bytes)?;
         } else {
+            self.memory_bytes = size_after(self.memory_bytes, line.len(), self.max_bytes)?;
             self.entries.push(entry.clone());
         }
         self.head_sha256 = entry.entry_sha256;
@@ -561,14 +599,16 @@ impl ArrivalBook {
         Ok(entry)
     }
 
-    pub(super) fn entries(&self) -> Vec<ChainedArrival> {
-        self.durable.as_ref().map_or_else(
-            || self.entries.clone(),
-            |durable| {
-                verify_arrival_log(&durable.dir_path, durable.owner, self.max_bytes)
-                    .unwrap_or_default()
-            },
-        )
+    pub(super) fn entries(&self) -> io::Result<Cow<'_, [ChainedArrival]>> {
+        let Some(log) = &self.durable else {
+            return Ok(Cow::Borrowed(&self.entries));
+        };
+        log.check_live()?;
+        let entries = verify_arrival_log(&log.dir_path, log.owner, self.max_bytes)?;
+        if continuation(&entries) != (self.next_seq, self.head_sha256) {
+            return Err(io::Error::other("arrival log differs from the live head"));
+        }
+        Ok(Cow::Owned(entries))
     }
 
     #[cfg(test)]
