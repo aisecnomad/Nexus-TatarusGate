@@ -18,7 +18,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -27,12 +27,15 @@ use tatarus_crypto::{PublicKey, SignatureAlgorithm, SigningKey, random};
 use tatarus_revocation_state::local_file;
 use tatarus_revocation_state::receipt::{self, DecisionReceipt, Spool};
 use tatarus_revocation_state::revocation::{
-    Authority, Head, Kill, KillRequest, Kind, Replica, Selector, unix_ms,
+    Authority, AuthorityCapacity, EMERGENCY_RESERVE, Head, Kill, KillRequest, Kind, Replica,
+    Selector, unix_ms,
 };
 use tatarus_revocation_state::signing_key_from_seed;
 use tokio::io::BufReader;
 use transport::{Endpoint, Frame};
 use zeroize::Zeroizing;
+
+const REVOCATION_CAPACITY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
 #[command(about, version)]
@@ -161,6 +164,9 @@ enum Command {
         /// Require the stream to include the previous independently retained head.
         #[arg(long)]
         checkpoint: Option<PathBuf>,
+        /// Check that this tatarusctl authority has room for this many new operator kills.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        require_free_slots: Option<u64>,
     },
     /// Append a JSON decision receipt from a local file.
     ReceiptAppend {
@@ -293,10 +299,6 @@ async fn capture_checkpoint(dir: &Path, mut replica: Replica) -> Result<Head> {
             Frame::Entry(entry) => replica.apply_entry(&entry)?,
             Frame::Heartbeat(heartbeat) => {
                 replica.apply_heartbeat(&heartbeat, unix_ms()?, Instant::now())?;
-                ensure!(
-                    replica.head().sequence > 0,
-                    "journal has no revocation entries"
-                );
                 return Ok(replica.head().clone());
             }
             Frame::Rejected | Frame::More | Frame::Committed(_) => {
@@ -450,7 +452,19 @@ async fn main() -> Result<()> {
             key,
             freshness_key,
             checkpoint,
+            require_free_slots,
         } => {
+            // `tatarusctl serve` always opens with this capacity. Refuse a plan
+            // that cannot fit even on an empty journal before opening a socket.
+            let capacity = u64::try_from(AuthorityCapacity::DEFAULT.max_entries)?;
+            let automated_pool = u64::try_from(AuthorityCapacity::DEFAULT.automated_pool_limit())?;
+            let emergency_reserve = u64::try_from(EMERGENCY_RESERVE)?;
+            if let Some(required) = require_free_slots {
+                ensure!(
+                    required <= capacity,
+                    "revocation plan requires {required} free journal slots, but tatarusctl serve holds at most {capacity} records"
+                );
+            }
             let checkpoint = checkpoint.as_deref().map(read_checkpoint).transpose()?;
             let replica = Replica::with_checkpoint(
                 &cluster,
@@ -458,8 +472,40 @@ async fn main() -> Result<()> {
                 verifying_key(&freshness_key).context("load freshness verification key")?,
                 checkpoint,
             )?;
-            let head = capture_checkpoint(&dir, replica).await?;
-            println!("{}", serde_json::to_string(&head)?);
+            let capture = capture_checkpoint(&dir, replica);
+            let head = if require_free_slots.is_some() {
+                tokio::time::timeout(REVOCATION_CAPACITY_TIMEOUT, capture)
+                    .await
+                    .context("revocation capacity preflight timed out")??
+            } else {
+                capture.await?
+            };
+            if let Some(required) = require_free_slots {
+                let free = capacity.saturating_sub(head.sequence);
+                let conservative_drill_slots = free
+                    .saturating_sub(automated_pool)
+                    .saturating_sub(emergency_reserve);
+                ensure!(
+                    required <= free,
+                    "revocation plan requires {required} free journal slots, but only {free} remain at verified sequence {}",
+                    head.sequence
+                );
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "head": head,
+                        "capacity": capacity,
+                        "free_slots": free,
+                        "required_free_slots": required,
+                        "automated_pool": automated_pool,
+                        "emergency_reserve": emergency_reserve,
+                        "conservative_drill_slots": conservative_drill_slots,
+                    })
+                );
+            } else {
+                ensure!(head.sequence > 0, "journal has no revocation entries");
+                println!("{}", serde_json::to_string(&head)?);
+            }
         }
         Command::ReceiptAppend {
             spool,

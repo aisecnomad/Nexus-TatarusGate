@@ -19,7 +19,7 @@ the code ([code provenance](code-provenance.md)).
 | Findings not fixed | Listed per crate with severity, what to do now, and the structural fix. | [Known limits](../kernel/known-limits.md) |
 | Independent assurance | None exists. No penetration test, cryptographic design review, SOC 2 report or ISO 27001 certificate. | [Compliance posture](../compliance.md#status-today) |
 | Merge gate | A pull request is required with the `Verified CI` check, CodeQL and code quality, but **zero** approving reviews. Review by another AI session under the same account is not independent approval. | [Branch protection](branch-protection.md) |
-| Release publication | No release is published. Creating a tag is not publishing a release, and the existing tags are unsigned. | [Security policy](../../SECURITY.md) |
+| Release publication | GitHub hosts single-host evaluation packages with disposable test signatures. The gates for publishing the production distribution remain open. | [Pre-Release 1a.2](https://github.com/aisecnomad/Nexus-TatarusGate/releases/tag/v0.1.0-pre.1a.2) · [Security policy](../../SECURITY.md#what-publication-still-requires) |
 | Repository scanning | OSSF Scorecard runs in CI and publishes results. CodeQL and Dependabot alerts are triaged in the Security tab; gitleaks fails the Verified CI run and uploads nothing there. | [`scorecard.yml`](../../.github/workflows/scorecard.yml) |
 
 ## Independent external security audit
@@ -148,7 +148,7 @@ the number shown on the path; today that number is 0 of 10. The steps:
    needs its own record.
 5. Close each publication gate in the
    [security policy](../../SECURITY.md#what-publication-still-requires) before
-   anything is called a release.
+   publishing the production release.
 
 ## Inviting external reviewers
 
@@ -181,7 +181,7 @@ Facts of the current model, so they are not rediscovered:
 | OSSF Scorecard `Maintained` | Reported low in the published results of 2026-12-19 despite daily commits; re-read the next scan before treating it as a fact | Verify the next published scan |
 | OSSF Scorecard `CII-Best-Practices` | No badge is claimed | Claim the OpenSSF Best Practices badge, then its Silver tier, with this page as evidence |
 | OSSF Scorecard `Pinned-Dependencies` (2 alerts) | Structural, accepted: the SLSA generator requires a `vX.Y.Z` tag ref and refuses a commit SHA, and the container template's `@BASE@` is a placeholder that [`runtime.lock.json`](../../packaging/container/runtime.lock.json) resolves to a digest-pinned image at materialisation | Both documented; see [security policy](../../SECURITY.md#dependencies-and-workflow-permissions) and [tools/ci](../../tools/ci/README.md) |
-| OSSF Scorecard `Signed-Releases` | No release is published; the signal is not applicable until one is | H2, H4, H6 above |
+| OSSF Scorecard `Signed-Releases` | Published evaluation packages use disposable test signatures. Production signing and publication requirements remain open. | H2, H4, H6 above |
 
 ## Register
 

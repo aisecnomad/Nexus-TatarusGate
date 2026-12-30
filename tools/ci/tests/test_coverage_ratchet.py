@@ -270,13 +270,50 @@ class TestWorkflowWiring(unittest.TestCase):
             with self.subTest(needle=needle):
                 self.assertIn(needle, self.code)
 
-    def test_measures_the_pinned_reference_and_keeps_both_exports(self):
+    def test_measures_workspace_changes_without_interrupting_scheduled_or_manual_runs(self):
         self.assertIn("workflow_dispatch:", self.code)
-        self.assertIn("pull_request:\n    paths:", self.code)
+        _, separator, events = self.code.partition("pull_request:\n    paths:\n")
+        self.assertTrue(separator)
+        paths = events.split("\n  schedule:", 1)[0].splitlines()
+        for needle in (
+            "crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**"
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(f"      - '{needle}'", paths)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", self.code)
+
+    def test_compares_exports_on_a_fresh_runner_using_the_base_policy(self):
+        measure, compare = self.code.split("\n  compare:\n")
+        self.assertIn(
+            "COVERAGE_POLICY_REF: ${{ github.event.pull_request.base.sha || github.sha }}",
+            measure,
+        )
+        for job in (measure, compare):
+            self.assertIn(
+                "ref: ${{ env.COVERAGE_POLICY_REF }}\n"
+                "          persist-credentials: false\n"
+                "          path: policy",
+                job,
+            )
+        self.assertIn("\npermissions:\n  contents: read\n", measure)
+        self.assertNotIn("pull_request_target:", self.code)
+        self.assertIn(
+            "working-directory: policy\n        run: bash tools/ci/fetch_cargo_llvm_cov.sh",
+            measure,
+        )
+        self.assertIn("needs: measure", compare)
+        self.assertNotIn("path: candidate", compare)
+        self.assertNotIn("llvm-cov --workspace", compare)
+        self.assertIn("working-directory: policy", compare)
+        self.assertIn(
+            'coverage_ratchet.py --current "$RUNNER_TEMP/coverage/current/coverage-full.json"',
+            compare,
+        )
+
+    def test_measures_the_pinned_reference_and_keeps_both_exports(self):
         refs = re.findall(r"^          ref: ([a-f0-9]{40})$", self.code, flags=re.M)
         self.assertEqual(len(refs), 1)
         self.assertIn("reference_commit=|reference_commit=" + refs[0] + ")", self.code)
-        self.assertNotIn("ref: ${{", self.code)
         baseline = read_baseline(BASELINE)
         if baseline["lines_percent"] is None:
             self.assertEqual(refs[0], baseline["source"]["commit"])
