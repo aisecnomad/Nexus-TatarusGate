@@ -3,8 +3,9 @@
 //! Records every accepted read and annotation handled by the backend store
 //! independently of the connector and gateway:
 //!
-//! - The arrival timestamp (`arrived_at_ns`, `arrived_at_ms`) is stamped by the
-//!   backend store's own clock, never copied from a caller header.
+//! - The arrival timestamp (`arrived_at_unix_secs`, `arrived_at_subsec_ns`,
+//!   `arrived_at_ms`) is stamped by the backend store's own clock, never copied
+//!   from a caller header.
 //! - Each record binds the verified operation, delegation transaction, canonical
 //!   request digest, audience, forwarding gateway identity/pod/thumbprint,
 //!   arrival kind (`read` or `annotation`), and target record identifier.
@@ -299,6 +300,8 @@ struct DurableLog {
     file_path: PathBuf,
     owner: u32,
     file: Option<File>,
+    dir_synced: bool,
+    poisoned: bool,
     bytes: u64,
 }
 
@@ -316,11 +319,14 @@ impl DurableLog {
                     file_path,
                     owner,
                     file: None,
+                    dir_synced: false,
+                    poisoned: false,
                     bytes: 0,
                 },
                 Vec::new(),
             ));
         };
+        let read_meta = read_file.metadata()?;
         let (entries, verified_bytes) = parse_and_verify_stream(read_file, max_bytes)?;
         if verified_bytes != len {
             return Err(io::Error::other("arrival log length mismatch"));
@@ -331,7 +337,12 @@ impl DurableLog {
             .open(&file_path)?;
         let opened = append_file.metadata()?;
         check_private(&opened, owner)?;
-        if !opened.is_file() || opened.nlink() != 1 || opened.len() != len {
+        if opened.dev() != read_meta.dev()
+            || opened.ino() != read_meta.ino()
+            || !opened.is_file()
+            || opened.nlink() != 1
+            || opened.len() != len
+        {
             return Err(io::Error::other("arrival log changed while opening writer"));
         }
         Ok((
@@ -340,6 +351,8 @@ impl DurableLog {
                 file_path,
                 owner,
                 file: Some(append_file),
+                dir_synced: true,
+                poisoned: false,
                 bytes: len,
             },
             entries,
@@ -347,6 +360,9 @@ impl DurableLog {
     }
 
     fn check_capacity(&self, max_bytes: u64) -> Result<(), BackendError> {
+        if self.poisoned {
+            return Err(BackendError::Unavailable);
+        }
         let needed = u64::try_from(MAX_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
         if self.bytes.saturating_add(needed) > max_bytes {
             return Err(BackendError::Full);
@@ -355,12 +371,14 @@ impl DurableLog {
     }
 
     fn append(&mut self, line: &[u8], max_bytes: u64) -> Result<(), BackendError> {
+        if self.poisoned {
+            return Err(BackendError::Unavailable);
+        }
         let line_len = u64::try_from(line.len()).map_err(|_| BackendError::Full)?;
         let new_bytes = self.bytes.checked_add(line_len).ok_or(BackendError::Full)?;
         if new_bytes > max_bytes {
             return Err(BackendError::Full);
         }
-        let created = self.file.is_none();
         if self.file.is_none() {
             let file = OpenOptions::new()
                 .create_new(true)
@@ -373,20 +391,30 @@ impl DurableLog {
             if check_private(&meta, self.owner).is_err() || !meta.is_file() || meta.nlink() != 1 {
                 return Err(BackendError::Unavailable);
             }
+            self.dir_synced = false;
             self.file = Some(file);
+        }
+        // Sync the directory entry before writing bytes so a directory fsync
+        // failure can never leave seq 1 on disk while self.bytes remains 0.
+        if !self.dir_synced {
+            File::open(&self.dir_path)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|_| BackendError::Unavailable)?;
+            self.dir_synced = true;
         }
         let Some(file) = self.file.as_mut() else {
             return Err(BackendError::Unavailable);
         };
         if file.write_all(line).is_err() || file.sync_data().is_err() {
-            drop(file.set_len(self.bytes));
-            return Err(BackendError::Unavailable);
-        }
-        if created {
-            let synced = File::open(&self.dir_path).and_then(|dir| dir.sync_all());
-            if synced.is_err() {
-                return Err(BackendError::Unavailable);
+            if file
+                .set_len(self.bytes)
+                .and_then(|()| file.sync_data())
+                .is_err()
+            {
+                self.poisoned = true;
+                self.file = None;
             }
+            return Err(BackendError::Unavailable);
         }
         self.bytes = new_bytes;
         Ok(())
@@ -396,6 +424,8 @@ impl DurableLog {
 /// In-memory and optional durable arrival book owned by `MemoryBackend`.
 #[derive(Debug)]
 pub(super) struct ArrivalBook {
+    /// Populated only for non-durable in-memory stores; durable stores keep
+    /// O(1) RAM and read directly from `arrivals.v1.jsonl` when inspected.
     entries: Vec<ChainedArrival>,
     next_seq: u64,
     head_sha256: Sha256Digest,
@@ -426,8 +456,9 @@ impl ArrivalBook {
             || (1, Sha256Digest::from_bytes([0u8; 32])),
             |last| (last.record.seq.saturating_add(1), last.entry_sha256),
         );
+        drop(entries);
         Ok(Self {
-            entries,
+            entries: Vec::new(),
             next_seq,
             head_sha256,
             max_bytes,
@@ -475,14 +506,21 @@ impl ArrivalBook {
         line.push(b'\n');
         if let Some(durable) = self.durable.as_mut() {
             durable.append(&line, self.max_bytes)?;
+        } else {
+            self.entries.push(entry.clone());
         }
         self.head_sha256 = entry.entry_sha256;
         self.next_seq = next_seq;
-        self.entries.push(entry.clone());
         Ok(entry)
     }
 
     pub(super) fn entries(&self) -> Vec<ChainedArrival> {
-        self.entries.clone()
+        self.durable.as_ref().map_or_else(
+            || self.entries.clone(),
+            |durable| {
+                verify_arrival_log(&durable.dir_path, durable.owner, self.max_bytes)
+                    .unwrap_or_default()
+            },
+        )
     }
 }

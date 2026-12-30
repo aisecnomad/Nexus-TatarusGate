@@ -415,6 +415,22 @@ class Containers(unittest.TestCase):
                 cluster.check(nodes, pods, deployment=armed)
             self.assertIn(f"processor is not started with the manifest's {expected_flag}", str(caught.exception))
 
+        # Unexpected OPA override flags fail closed.
+        nodes, pods = inventory(armed=True)
+        proc = next(p for p in pods["items"] if p["metadata"]["name"] == "gateway-processor-0")
+        opa = next(c for c in proc["spec"]["containers"] if c["name"] == "opa")
+        opa["args"].append("--set=decision_logs.console=true")
+        with self.assertRaisesRegex(ValueError, "opa passes unexpected override flags"):
+            cluster.check(nodes, pods, deployment=armed)
+
+        # receipt-ledger must keep `serve` directly after `receipt-ledger`.
+        nodes, pods = inventory(armed=True)
+        proc = next(p for p in pods["items"] if p["metadata"]["name"] == "gateway-processor-0")
+        ledger = next(c for c in proc["spec"]["containers"] if c["name"] == "receipt-ledger")
+        ledger["args"] = ["receipt-ledger", "--processor-uid", "10011", "serve"] + ledger["args"][2:]
+        with self.assertRaisesRegex(ValueError, "not started with the chart's subcommand"):
+            cluster.check(nodes, pods, deployment=armed)
+
     def test_the_nodes_run_the_kubernetes_version_of_the_manifest(self):
         nodes, pods = inventory()
         nodes["items"][1]["status"]["nodeInfo"]["kubeletVersion"] = "v1.36.4"

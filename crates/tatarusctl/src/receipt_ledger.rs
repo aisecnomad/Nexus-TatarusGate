@@ -310,7 +310,6 @@ struct StoreState {
     ledger: AuditLedger,
     enrolled_streams: BTreeSet<NodeInstanceId>,
     registered_chains: Vec<NodeChain>,
-    records: Vec<ChainedLedgerRecord>,
     next_seq: u64,
     head_sha256: Sha256Digest,
     bytes: u64,
@@ -319,6 +318,8 @@ struct StoreState {
     journal_path: PathBuf,
     owner: u32,
     journal_file: Option<File>,
+    dir_synced: bool,
+    poisoned: bool,
     _lock: File,
 }
 
@@ -645,8 +646,9 @@ impl StoreState {
             || (1, Sha256Digest::from_bytes([0u8; 32])),
             |last| (last.seq.saturating_add(1), last.entry_sha256),
         );
+        drop(records);
         let journal_path = dir_path.join(JOURNAL_FILE);
-        let journal_file = if exists {
+        let (journal_file, dir_synced) = if exists {
             let fd = open(
                 &journal_path,
                 OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW,
@@ -660,16 +662,15 @@ impl StoreState {
                 meta.is_file() && meta.nlink() == 1 && meta.len() == bytes,
                 "ledger journal changed while opening writer"
             );
-            Some(file)
+            (Some(file), true)
         } else {
-            None
+            (None, false)
         };
 
         Ok(Self {
             ledger,
             enrolled_streams,
             registered_chains,
-            records,
             next_seq,
             head_sha256,
             bytes,
@@ -678,6 +679,8 @@ impl StoreState {
             journal_path,
             owner,
             journal_file,
+            dir_synced,
+            poisoned: false,
             _lock: lock_file,
         })
     }
@@ -690,7 +693,9 @@ impl StoreState {
         candidate_enrolled: Option<BTreeSet<NodeInstanceId>>,
         newly_registered_chains: Vec<NodeChain>,
     ) -> Result<(), StatusCode> {
-        let mut new_records = Vec::with_capacity(events.len());
+        if self.poisoned {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let mut buf = Vec::new();
         let mut seq = self.next_seq;
         let mut prev = self.head_sha256;
@@ -707,7 +712,6 @@ impl StoreState {
             buf.push(b'\n');
             prev = record.entry_sha256;
             seq = seq.checked_add(1).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            new_records.push(record);
         }
 
         let add_bytes = u64::try_from(buf.len()).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -719,7 +723,6 @@ impl StoreState {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
 
-        let created = self.journal_file.is_none();
         if self.journal_file.is_none() {
             let file = OpenOptions::new()
                 .create_new(true)
@@ -736,20 +739,30 @@ impl StoreState {
             {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
+            self.dir_synced = false;
             self.journal_file = Some(file);
+        }
+        // Sync the directory entry before writing bytes so a directory fsync
+        // failure can never leave seq 1 on disk while self.bytes remains 0.
+        if !self.dir_synced {
+            File::open(&self.dir_path)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            self.dir_synced = true;
         }
         let Some(file) = self.journal_file.as_mut() else {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         };
         if file.write_all(&buf).is_err() || file.sync_data().is_err() {
-            drop(file.set_len(self.bytes));
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        if created {
-            let synced = File::open(&self.dir_path).and_then(|dir| dir.sync_all());
-            if synced.is_err() {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            if file
+                .set_len(self.bytes)
+                .and_then(|()| file.sync_data())
+                .is_err()
+            {
+                self.poisoned = true;
+                self.journal_file = None;
             }
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
 
         // Durable write succeeded; publish in-memory state atomically.
@@ -758,7 +771,6 @@ impl StoreState {
             self.enrolled_streams = enrolled;
         }
         self.registered_chains.extend(newly_registered_chains);
-        self.records.extend(new_records);
         self.next_seq = seq;
         self.head_sha256 = prev;
         self.bytes = new_total;

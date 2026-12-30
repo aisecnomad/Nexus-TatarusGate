@@ -258,7 +258,14 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
         args = []
     if image["command"] != [binary] or args[:1] != [first]:
         refusals.append(f"{name}/{container} is not started with the chart's command")
+    if container == "receipt-ledger" and args[:2] != ["receipt-ledger", "serve"]:
+        refusals.append(f"{name}/{container} is not started with the chart's subcommand")
     flags = {arg.partition("=")[0] for arg in args}
+    if container == "opa" and (flags & {
+        "--config-file", "-c", "--set", "--set-file", "--bundle", "-b",
+        "--diagnostic-addr", "--authentication", "--authorization",
+    }):
+        refusals.append(f"{name}/opa passes unexpected override flags")
     if flags & TEST_OPTIONS and not (qualification == profile.TEST_ENVIRONMENT
                                      and container == "processor" and deployment.adapters and PILOT in flags):
         refusals.append(f"{name}/{container} uses approval pilot options outside an armed test environment")

@@ -418,7 +418,7 @@ def check_opa_report(
         isinstance(artifact_name, str) and artifact_name in allowed_refs
     )
     require(
-        matched or opa_config_digest is not None,
+        matched,
         f"opa: scan subject ({artifact_name!r}, {repo_digests!r}) does not match pinned {pinned_ref}",
     )
 

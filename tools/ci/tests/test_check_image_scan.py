@@ -654,6 +654,23 @@ class ImageScanTests(unittest.TestCase):
         self.assertIs(failed["passes"], False)
         self.assertIs(failed["images"]["opa"]["no_high_or_critical"], False)
 
+        # Mismatched scan subject must be refused even when ImageID matches opa_config_digest.
+        wrong_subject = copy.deepcopy(opa_report)
+        wrong_subject["ArtifactName"] = "docker.io/evil/opa@sha256:" + "1" * 64
+        wrong_subject["Metadata"]["RepoDigests"] = ["evil/opa@sha256:" + "1" * 64]
+        self.write("opa-wrong-subject.json", wrong_subject)
+        with self.assertRaisesRegex(ValueError, "does not match pinned"):
+            scan.check(
+                self.root,
+                self.root,
+                self.root / "database.json",
+                self.now,
+                opa_scan=self.root / "opa-wrong-subject.json",
+                opa_values=values_with_opa,
+                opa_manifest_digest=opa_amd64,
+                opa_config_digest=opa_cfg,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
