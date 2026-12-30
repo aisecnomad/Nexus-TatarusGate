@@ -446,6 +446,13 @@ class CompositeChartTests(unittest.TestCase):
                 self.assertIn(reason, refusal(deep_merge(ARMED, patch)))
         self.assertIn("securityPeers are only used with securityAdaptersConfig",
                       refusal({"securityPeers": ARMED_PEERS}))
+        for peer in ("opa", "receiptLedger"):
+            for field in ("command", "args", "readinessCommand"):
+                with self.subTest(peer=peer, field=field):
+                    self.assertIn(
+                        "securityPeers are only used with securityAdaptersConfig",
+                        refusal({"securityPeers": {peer: {field: ["/unexpected"]}}}),
+                    )
 
     def test_single_chart_isolated_envoy_deployment_and_distroless_workloads(self) -> None:
         self.assertFalse((ROOT / "charts" / "tatarusgate").exists())

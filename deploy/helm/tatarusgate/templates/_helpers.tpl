@@ -35,6 +35,9 @@ tatarusgate.io/replica: {{ .ordinal | quote }}
 {{- if or (empty $opaPeer.configMap) (empty $ledgerPeer.configMap) (empty $ledgerPeer.keySecret) (empty $ledgerPeer.stateClaim) (empty $ledgerPeer.witnessClaim) }}{{ fail "securityPeers requires OPA and ledger ConfigMaps, a ledger key Secret, and distinct state and witness PVCs" }}{{ end -}}
 {{- else -}}
 {{- if or (not (empty $opaPeer.image)) (not (empty $ledgerPeer.image)) (not (empty $opaPeer.configMap)) (not (empty $ledgerPeer.configMap)) (not (empty $ledgerPeer.keySecret)) (not (empty $ledgerPeer.stateClaim)) (not (empty $ledgerPeer.witnessClaim)) }}{{ fail "securityPeers are only used with securityAdaptersConfig" }}{{ end -}}
+{{- range $peer := list $opaPeer $ledgerPeer -}}
+{{- if or (not (empty $peer.command)) (not (empty $peer.args)) (not (empty $peer.readinessCommand)) }}{{ fail "securityPeers are only used with securityAdaptersConfig" }}{{ end -}}
+{{- end -}}
 {{- end -}}
 {{- $processor := get .Values.identitySecrets "processor" | default (printf "%s-processor-identity" .Release.Name) -}}
 {{- $gateway := get .Values.identitySecrets "gateway" | default (printf "%s-gateway-identity" .Release.Name) -}}
