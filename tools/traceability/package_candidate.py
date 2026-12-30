@@ -95,6 +95,22 @@ def validate_build(record: dict, inventory: dict) -> None:
             raise ValueError("candidate must identify exactly five binaries and SBOMs")
 
 
+def container_template(base: str) -> str:
+    """The checked-in recipe names the digest-pinned runtime. Refuse a drifted template."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}", base):
+        raise ValueError("container template base must be pinned by lowercase sha256 digest")
+    template = (ROOT / "packaging/container/Dockerfile.in").read_text(encoding="utf-8")
+    lines = template.splitlines()
+    pinned_from = "FROM " + base
+    pinned_label = f'org.opencontainers.image.base.name="{base}"'
+    from_lines = [line for line in lines if line.startswith("FROM ")]
+    if from_lines != [pinned_from] or not any(line.strip() == pinned_label for line in lines):
+        raise ValueError("container template base differs from the pinned runtime")
+    if "@BASE@" in template:
+        raise ValueError("container template retains unexpanded @BASE@ placeholder")
+    return template
+
+
 def runtime_policy() -> dict:
     runtime = distribution.load_object(ROOT / "packaging/container/runtime.lock.json")
     if (set(runtime) != {"architecture", "image", "os", "uid", "gid"}
@@ -473,7 +489,7 @@ def package(args: argparse.Namespace) -> dict:
         (result / f"tatarusgate_{version}_amd64.deb").write_bytes(deb_bytes(deb_payload, version, epoch))
         contexts = result / "docker-contexts"
         contexts.mkdir()
-        template = (ROOT / "packaging/container/Dockerfile.in").read_text()
+        template = container_template(base)
         images = {}
         if args.images:
             docker(args, "pull", "--platform", "linux/amd64", base)
@@ -490,7 +506,7 @@ def package(args: argparse.Namespace) -> dict:
             for entry in ("build.json", "inventory.json", "runtime.lock.json", "LICENSE", name + ".cdx.json"):
                 (context / "metadata" / entry).write_bytes(metadata[entry])
             dockerfile = template
-            for key, value in {"BASE": base, "SERVICE": name, "COMMIT": commit, "VERSION": version}.items():
+            for key, value in {"SERVICE": name, "COMMIT": commit, "VERSION": version}.items():
                 dockerfile = dockerfile.replace("@" + key + "@", value)
             (context / "Dockerfile").write_text(dockerfile)
             if not args.images:
@@ -926,9 +942,8 @@ def _verify_snapshot(root: Path) -> dict:
         for entry, expected in common.items():
             if (context / "metadata" / entry).read_bytes() != expected:
                 raise ValueError("packaged metadata differs from candidate")
-        dockerfile = (ROOT / "packaging/container/Dockerfile.in").read_text()
-        for key, value in {"BASE": record["runtime"]["image"], "SERVICE": name,
-                           "COMMIT": record["commit"], "VERSION": version}.items():
+        dockerfile = container_template(record["runtime"]["image"])
+        for key, value in {"SERVICE": name, "COMMIT": record["commit"], "VERSION": version}.items():
             dockerfile = dockerfile.replace("@" + key + "@", value)
         if (context / "Dockerfile").read_text() != dockerfile:
             raise ValueError("packaged runtime recipe differs")

@@ -138,7 +138,8 @@ def _strict_json(data: bytes) -> Any:
     return json.loads(data.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_constant)
 
 
-def check_record(downloads: Path, found: dict[str, str], commit: str, repository: str, run: str) -> None:
+def check_record(downloads: Path, found: dict[str, str], commit: str, repository: str, run: str,
+                 require_companions: bool = True) -> None:
     """The build recorded the digest of each file it retained. Require exactly those files."""
     commissioned, prefix = (name + "/" for name in artifacts(commit))
     for name in (prefix + RECORD, commissioned + REHEARSAL, commissioned + PACKED):
@@ -158,16 +159,39 @@ def check_record(downloads: Path, found: dict[str, str], commit: str, repository
         raise Refused("the rehearsal of this build failed")
     if receipt.get("run_id") != run or receipt.get("archive_sha256") != found[commissioned + PACKED]:
         raise Refused("the commissioned archive or run differs from the rehearsal receipt")
+    companions = {name.removeprefix(commissioned): value for name, value in found.items()
+                  if name.startswith(commissioned) and name not in (commissioned + REHEARSAL, commissioned + PACKED)}
+    recorded_companions = receipt.get("commissioned_sha256")
+    # New signatures MUST bind non-empty scan and recovery files in the receipt.
+    # Legacy receipts (only when require_companions=False) remain verifiable
+    # when the field is absent; if present, it must still match exactly.
+    if require_companions:
+        if (not isinstance(recorded_companions, dict)
+                or not recorded_companions
+                or recorded_companions != companions
+                or "backend-recovery.json" not in recorded_companions
+                or not any(k.startswith("commissioned-scans/") for k in recorded_companions)
+                or not all(isinstance(name, str) and isinstance(digest, str)
+                           for name, digest in recorded_companions.items())):
+            raise Refused("commissioned file differs from the rehearsal receipt")
+    elif recorded_companions is not None:
+        if (not isinstance(recorded_companions, dict) or recorded_companions != companions
+                or not all(isinstance(name, str) and isinstance(digest, str)
+                           for name, digest in recorded_companions.items())):
+            raise Refused("commissioned file differs from the rehearsal receipt")
     retained = {name.removeprefix(prefix): value for name, value in found.items()
                 if name.startswith(prefix) and name != prefix + RECORD}
     if retained != recorded:
         raise Refused(f"the artifact differs from its build record: {differences(retained, recorded)}")
 
 
-def stage(downloads: Path, commit: str, repository: str, run: str) -> bytes:
+def stage(downloads: Path, commit: str, repository: str, run: str, require_companions: bool = True) -> bytes:
     found = files(downloads, commit)
-    check_record(downloads, found, commit, repository, run)
-    return "".join(f"{value}  {name}\n" for name, value in found.items()).encode("ascii")
+    check_record(downloads, found, commit, repository, run, require_companions)
+    listed = "".join(f"{value}  {name}\n" for name, value in found.items()).encode("ascii")
+    if len(listed) > MAX_SUMS_BYTES:
+        raise Refused("checksum list exceeds the verification size cap")
+    return listed
 
 
 def parse(data: bytes, commit: str) -> dict[str, str]:

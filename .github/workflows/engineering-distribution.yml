@@ -422,8 +422,10 @@ jobs:
             -cf - -C "$RUNNER_TEMP" engineering-distribution | cmp - "$RUNNER_TEMP/engineering-distribution.tar"
           printf '%s  %s\n' "$ARCHIVE_SHA256" "$RUNNER_TEMP/engineering-distribution.tar" | sha256sum --check --strict
           receipt="$RUNNER_TEMP/commissioned-read.json"
-          jq -e --arg digest "$ARCHIVE_SHA256" --arg run "$GITHUB_RUN_ID" \
-            'select(.success == true) | .archive_sha256 = $digest | .run_id = $run' "$receipt" > "$receipt.new"
+          companions=$(python3 -I -B tools/ci/commissioned_digests.py "$RUNNER_TEMP")
+          jq -e --arg digest "$ARCHIVE_SHA256" --arg run "$GITHUB_RUN_ID" --argjson companions "$companions" \
+            'select(.success == true) | .archive_sha256 = $digest | .run_id = $run | .commissioned_sha256 = $companions' \
+            "$receipt" > "$receipt.new"
           mv "$receipt.new" "$receipt"
       - name: Check measured RC-2 and RC-3 and the RC-8 rehearsal against this installation
         if: github.event_name == 'pull_request' || github.event_name == 'push'

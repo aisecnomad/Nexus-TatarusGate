@@ -63,6 +63,7 @@ jobs:
           python3 -I -B tools/ci/signed_distribution.py stage --downloads "$RUNNER_TEMP/downloads" \
             --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" --run "$GITHUB_RUN_ID" \
             --output "$RUNNER_TEMP/SHA256SUMS"
+          test "$(wc -c < "$RUNNER_TEMP/SHA256SUMS")" -le 90000
           printf 'subjects=%s\n' "$(base64 --wrap=0 "$RUNNER_TEMP/SHA256SUMS")" >> "$GITHUB_OUTPUT"
 
   provenance:
@@ -109,10 +110,10 @@ jobs:
             --bundle signed/SHA256SUMS.sigstore.json signed/SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: signed-checksums
+          name: unverified-engineering-signature
           path: ${{ runner.temp }}/signed
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   verify:
     name: Verify, and refuse what is wrong
@@ -135,7 +136,7 @@ jobs:
           path: ${{ runner.temp }}/downloads/commissioned-engineering-${{ github.sha }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: signed-checksums
+          name: unverified-engineering-signature
           path: ${{ runner.temp }}/signatures
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
