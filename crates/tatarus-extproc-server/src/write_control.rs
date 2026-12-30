@@ -507,10 +507,13 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             return error_reply(StatusCode::NOT_FOUND, "no_such_route");
         }
         let path = parts.uri.path().to_owned();
-        let segments: Vec<&str> = path
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-            .collect();
+        let Some(rest) = path.strip_prefix('/') else {
+            return error_reply(StatusCode::NOT_FOUND, "no_such_route");
+        };
+        let segments: Vec<&str> = rest.split('/').collect();
+        if segments.iter().any(|segment| segment.is_empty()) {
+            return error_reply(StatusCode::NOT_FOUND, "no_such_route");
+        }
         let caller = peer.spiffe_id();
         let Some(peer_pod) = peer.pod_uid() else {
             return error_reply(StatusCode::FORBIDDEN, "pod_uid_required");

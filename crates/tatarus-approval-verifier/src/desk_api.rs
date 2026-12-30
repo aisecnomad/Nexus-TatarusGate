@@ -130,11 +130,13 @@ impl DeskApi {
     {
         let (mut parts, body) = request.into_parts();
         strip_untrusted_headers(&mut parts.headers, &[]);
+        if parts.uri.query().is_some() {
+            return error(StatusCode::NOT_FOUND, "no_such_route");
+        }
         let path = parts.uri.path().to_owned();
-        let segments: Vec<&str> = path
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-            .collect();
+        let Some(segments) = canonical_segments(&path) else {
+            return error(StatusCode::NOT_FOUND, "no_such_route");
+        };
         let caller = peer.spiffe_id();
         if self.holds_two_roles(caller) {
             return error(StatusCode::FORBIDDEN, "caller_not_allowed");
@@ -154,6 +156,9 @@ impl DeskApi {
                 if !self.intake_callers.contains(caller) {
                     return error(StatusCode::FORBIDDEN, "caller_not_allowed");
                 }
+                if let Err(response) = reject_non_empty_body(body).await {
+                    return response;
+                }
                 let Ok(ticket) = TicketId::parse(id) else {
                     return error(StatusCode::NOT_FOUND, "unknown_ticket");
                 };
@@ -163,18 +168,11 @@ impl DeskApi {
                 }
             }
             (Method::POST, ["v1", "tickets", id, "void"]) => {
-                if parts.uri.query().is_some() {
-                    return error(StatusCode::NOT_FOUND, "no_such_route");
-                }
                 if !self.intake_callers.contains(caller) {
                     return error(StatusCode::FORBIDDEN, "caller_not_allowed");
                 }
-                match read_limited(body, 0).await {
-                    Ok(_) => {}
-                    Err(tatarus_net::BodyError::TooLarge { .. }) => {
-                        return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
-                    }
-                    Err(_) => return error(StatusCode::BAD_REQUEST, "body_unreadable"),
+                if let Err(response) = reject_non_empty_body(body).await {
+                    return response;
                 }
                 let Ok(ticket) = TicketId::parse(id) else {
                     return error(StatusCode::NOT_FOUND, "unknown_ticket");
@@ -187,6 +185,9 @@ impl DeskApi {
             (Method::GET, ["v1", "tickets", id, "page"]) => {
                 if !self.ceremony_callers.contains(caller) {
                     return error(StatusCode::FORBIDDEN, "caller_not_allowed");
+                }
+                if let Err(response) = reject_non_empty_body(body).await {
+                    return response;
                 }
                 let Ok(ticket) = TicketId::parse(id) else {
                     return error(StatusCode::NOT_FOUND, "unknown_ticket");
@@ -316,6 +317,35 @@ fn desk_result<T: serde::Serialize>(
         Err(refusal) => {
             tracing::info!(code = refusal.code(), %refusal, "ceremony step refused");
             error(refusal.status(), refusal.code())
+        }
+    }
+}
+
+/// Splits an HTTP request path strictly into non-empty segments, rejecting
+/// missing leading slashes, empty segments (`//`), and trailing slashes so
+/// reverse proxies and the desk cannot disagree on path normalization.
+pub(crate) fn canonical_segments(path: &str) -> Option<Vec<&str>> {
+    let rest = path.strip_prefix('/')?;
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return None;
+    }
+    Some(segments)
+}
+
+/// Refuses any non-empty request body on bodyless endpoints (`GET` or empty
+/// `POST` control routes) to close request-body smuggling vectors.
+pub(crate) async fn reject_non_empty_body<B>(body: B) -> Result<(), Response<Full<Bytes>>>
+where
+    B: Body<Data = Bytes>,
+{
+    match read_limited(body, 0).await {
+        Ok(_) => Ok(()),
+        Err(tatarus_net::BodyError::TooLarge { .. }) => {
+            Err(error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"))
+        }
+        Err(tatarus_net::BodyError::Read(_) | tatarus_net::BodyError::DeadlineExceeded) => {
+            Err(error(StatusCode::BAD_REQUEST, "body_unreadable"))
         }
     }
 }

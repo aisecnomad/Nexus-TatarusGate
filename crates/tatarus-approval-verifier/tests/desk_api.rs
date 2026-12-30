@@ -951,3 +951,110 @@ async fn intake_caller_voids_only_pending_tickets_and_never_mutates_terminal_or_
     served.stop.send(()).ok();
     served.task.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desk_api_rejects_query_strings_non_canonical_paths_and_get_bodies() {
+    let world = TestWorld::new();
+    let transport = Transport::new();
+    let served = serve_desk(&world, &transport).await;
+    let engine = Client::new(transport.source("engine"));
+    let verifier = Client::new(transport.source("approval-verifier"));
+    let timeout = Duration::from_secs(5);
+
+    let intake = world.intake(
+        TICKET_ID,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    );
+
+    // Query strings and non-canonical slashes on POST /v1/tickets are refused.
+    for bad_path in [
+        "/v1/tickets?x=1",
+        "//v1/tickets",
+        "/v1//tickets",
+        "/v1/tickets/",
+    ] {
+        let resp = engine
+            .send(&served.destination, post_json(bad_path, &intake), timeout)
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "non-canonical path {bad_path} must be refused"
+        );
+    }
+    assert_eq!(served.desk.held(), 0);
+
+    // Register a valid ticket for GET checks.
+    let created = engine
+        .send(
+            &served.destination,
+            post_json("/v1/tickets", &intake),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    let get_with_body = |path: &str, body: &'static [u8]| {
+        Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .body(Full::new(Bytes::from_static(body)))
+            .unwrap()
+    };
+
+    // Query strings and double/trailing slashes on GET routes are refused.
+    for bad_path in [
+        format!("/v1/tickets/{TICKET_ID}?raw=1"),
+        format!("//v1/tickets/{TICKET_ID}"),
+        format!("/v1/tickets/{TICKET_ID}/"),
+    ] {
+        let resp = engine
+            .send(&served.destination, get_with_body(&bad_path, b""), timeout)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{bad_path}");
+    }
+    for bad_path in [
+        format!("/v1/tickets/{TICKET_ID}/page?x=1"),
+        format!("/v1/tickets/{TICKET_ID}//page"),
+        format!("/v1/tickets/{TICKET_ID}/page/"),
+    ] {
+        let resp = verifier
+            .send(&served.destination, get_with_body(&bad_path, b""), timeout)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{bad_path}");
+    }
+
+    // Non-empty bodies on GET /v1/tickets/{id} and GET /v1/tickets/{id}/page are refused 413.
+    let smuggled_status = engine
+        .send(
+            &served.destination,
+            get_with_body(&format!("/v1/tickets/{TICKET_ID}"), b"smuggled"),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(smuggled_status.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let smuggled_page = verifier
+        .send(
+            &served.destination,
+            get_with_body(&format!("/v1/tickets/{TICKET_ID}/page"), b"smuggled"),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(smuggled_page.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    served.stop.send(()).ok();
+    served.task.await.unwrap();
+}

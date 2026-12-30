@@ -19,7 +19,7 @@ use hyper::body::Body;
 use tatarus_core::SpiffeId;
 use tatarus_net::{PeerIdentity, read_limited, strip_untrusted_headers};
 
-use crate::desk_api::{error, json};
+use crate::desk_api::{canonical_segments, error, json, reject_non_empty_body};
 use crate::enrol::{EnrolError, EnrolmentDesk, is_session_token};
 
 /// The largest grant envelope the API reads.
@@ -67,11 +67,13 @@ impl EnrolmentApi {
     {
         let (mut parts, body) = request.into_parts();
         strip_untrusted_headers(&mut parts.headers, &[]);
+        if parts.uri.query().is_some() {
+            return error(StatusCode::NOT_FOUND, "no_such_route");
+        }
         let path = parts.uri.path().to_owned();
-        let segments: Vec<&str> = path
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-            .collect();
+        let Some(segments) = canonical_segments(&path) else {
+            return error(StatusCode::NOT_FOUND, "no_such_route");
+        };
         self.route(&parts.method, &segments, body, peer.spiffe_id())
             .await
     }
@@ -106,6 +108,9 @@ impl EnrolmentApi {
                 enrol_result(self.desk.open(&envelope), StatusCode::CREATED)
             }
             (&Method::GET, ["v1", "enrolments", session]) => {
+                if let Err(response) = reject_non_empty_body(body).await {
+                    return response;
+                }
                 if !is_session_token(session) {
                     return error(StatusCode::NOT_FOUND, "unknown_session");
                 }

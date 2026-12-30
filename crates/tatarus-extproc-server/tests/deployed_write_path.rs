@@ -1366,6 +1366,29 @@ async fn deployed_write_path_adversarial_security_boundaries() {
         "invalid_task_grant"
     );
 
+    // 2b. Non-canonical paths and query strings fail closed with 404 no_such_route.
+    for bad_path in [
+        "//v1/task-grants",
+        "/v1//task-grants",
+        "/v1/task-grants/",
+        "/v1/task-grants?override=1",
+    ] {
+        let (status, body) = post_json(
+            &issuer_client,
+            &cluster.write_dest,
+            bad_path,
+            &grant_payload,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{bad_path}");
+        assert_eq!(
+            serde_json::from_slice::<ErrorResponse>(&body)
+                .unwrap()
+                .error,
+            "no_such_route"
+        );
+    }
+
     // Install the genuine grant for subsequent checks.
     let (status, _) = post_json(
         &issuer_client,
