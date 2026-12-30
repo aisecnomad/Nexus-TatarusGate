@@ -375,6 +375,14 @@ async fn only_a_delivered_notice_can_publish_a_ticket() {
         _ = waiting.0.notified() => {},
         _ = &mut pending => panic!("ticket published before delivery"),
     }
+    // An undelivered intake must remain indistinguishable from an unknown ID.
+    let lookup = Request::get(format!("/v1/tickets/{TICKET_ID}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(
+        api.handle(lookup, peer).await.status(),
+        StatusCode::NOT_FOUND
+    );
     assert!(served.desk.status(&ticket).is_none());
     assert!(matches!(
         served.desk.page(&ticket).await,

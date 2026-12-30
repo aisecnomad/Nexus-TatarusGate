@@ -561,6 +561,8 @@ async fn a_late_counter_response_cannot_approve_after_a_higher_count_or_void_a_r
 struct InspectHandoff {
     desk: std::sync::Weak<LocalDesk>,
     intake: TicketIntake,
+    client: Client,
+    destination: Destination,
 }
 
 impl ApprovalHandoff for InspectHandoff {
@@ -570,6 +572,19 @@ impl ApprovalHandoff for InspectHandoff {
         // reserved throughout the callback. No approval is visible yet.
         assert!(desk.status(ticket.ticket_id()).is_none());
         assert!(desk.take(ticket.ticket_id()).is_none());
+        // Poll from the authorized processor while the transfer is outstanding.
+        // A 404 would cause it to discard the pending ceremony permanently.
+        let path = format!("/v1/tickets/{}", ticket.ticket_id().as_str());
+        let (status, _) = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(send_mtls(
+                &self.client,
+                &self.destination,
+                Method::GET,
+                &path,
+                None,
+            ))
+        });
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(matches!(
             desk.intake(self.intake.clone()),
             Err(IntakeError::Duplicate)
@@ -578,10 +593,11 @@ impl ApprovalHandoff for InspectHandoff {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_reserves_the_id_until_expiry_even_under_capacity_pressure() {
     let world = TestWorld::new();
-    let clock = Arc::new(ManualClock::new(T0));
+    let transport = Transport::new();
+    let clock = transport.clock.clone();
     let desk = Arc::new(new_desk(
         &world,
         &clock,
@@ -591,17 +607,20 @@ async fn handoff_reserves_the_id_until_expiry_even_under_capacity_pressure() {
         },
         Arc::new(SharedCounterFixture::default()),
     ));
-    let api = DeskApi::new(
+    let api = Arc::new(DeskApi::new(
         desk.clone(),
         Arc::new(OkNotifier),
+        BTreeSet::from([transport.spiffe("engine")]),
         BTreeSet::new(),
-        BTreeSet::new(),
-    );
+    ));
+    let (destination, stop, server) = start_api_server(&transport, api.clone()).await;
     let intake = single_approval(&world, TICKET_ID);
     let tid = TicketId::parse(TICKET_ID).unwrap();
     assert!(api.attach_handoff(Arc::new(InspectHandoff {
         desk: Arc::downgrade(&desk),
         intake: intake.clone(),
+        client: Client::new(transport.source("engine")),
+        destination,
     })));
     let (receipt, _) = desk.intake(intake.clone()).unwrap();
     submit_once(
@@ -623,6 +642,8 @@ async fn handoff_reserves_the_id_until_expiry_even_under_capacity_pressure() {
     let mut other = single_approval(&world, "apr-0195f1e4-c000-7000-8000-000000000002");
     assert!(matches!(desk.intake(other.clone()), Err(IntakeError::Full)));
     assert_eq!(desk.status(&tid).unwrap().state, StateWire::Approved);
+    stop.send(()).unwrap();
+    server.await.unwrap();
     clock.set(intake.subject.expires_at);
     assert!(desk.status(&tid).is_none());
     other.created_at = intake.subject.expires_at;

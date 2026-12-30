@@ -179,9 +179,10 @@ impl DeskApi {
                 let Ok(ticket) = TicketId::parse(id) else {
                     return error(StatusCode::NOT_FOUND, "unknown_ticket");
                 };
-                match self.desk.status(&ticket) {
-                    Some(status) => json(StatusCode::OK, &status),
-                    None => error(StatusCode::NOT_FOUND, "unknown_ticket"),
+                match self.desk.intake_status(&ticket) {
+                    Ok(Some(status)) => json(StatusCode::OK, &status),
+                    Ok(None) => error(StatusCode::NOT_FOUND, "unknown_ticket"),
+                    Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "desk_unavailable"),
                 }
             }
             (Method::POST, ["v1", "tickets", id, "void"]) => {

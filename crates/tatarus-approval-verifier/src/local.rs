@@ -224,10 +224,15 @@ struct Held {
     refused_assertions: u8,
 }
 
+enum ReservationKind {
+    Intake,
+    Handoff,
+}
+
 struct Inner {
     registry: Registry,
     tickets: BTreeMap<TicketId, Held>,
-    reserved: BTreeSet<TicketId>,
+    reserved: BTreeMap<TicketId, ReservationKind>,
     // A transferred ID cannot be reused before expiry. Only an acknowledged
     // handoff has an approved status visible to the intake caller.
     handed_off: BTreeMap<TicketId, (UnixMillis, Option<TicketStatus>)>,
@@ -328,7 +333,7 @@ impl LocalDesk {
             inner: Mutex::new(Inner {
                 registry,
                 tickets: BTreeMap::new(),
-                reserved: BTreeSet::new(),
+                reserved: BTreeMap::new(),
                 handed_off: BTreeMap::new(),
                 sign_counts: BTreeMap::new(),
             }),
@@ -404,19 +409,34 @@ impl LocalDesk {
     /// A ticket's state for the intake caller.
     #[must_use]
     pub fn status(&self, ticket: &TicketId) -> Option<TicketStatus> {
+        self.intake_status(ticket).ok().flatten()
+    }
+
+    /// Distinguish a transient reservation from an unknown ID under the
+    /// same lock. A terminal 404 would discard a pending write at the caller.
+    pub(crate) fn intake_status(
+        &self,
+        ticket: &TicketId,
+    ) -> Result<Option<TicketStatus>, DeskError> {
         let now = self.clock.now();
         let cached = {
             let inner = self.lock();
+            // An intake still awaiting delivery has no public status at all.
+            if matches!(inner.reserved.get(ticket), Some(ReservationKind::Handoff)) {
+                return Err(DeskError::Unavailable);
+            }
             if let Some((expires, status)) = inner.handed_off.get(ticket) {
-                Some(status.as_ref().filter(|_| now < *expires).cloned())
+                status.as_ref().filter(|_| now < *expires).cloned()
             } else {
-                return inner
+                return Ok(inner
                     .tickets
                     .get(ticket)
-                    .map(|held| Self::ticket_status(held, now));
+                    .map(|held| Self::ticket_status(held, now)));
             }
         };
-        let mut status = cached??;
+        let Some(mut status) = cached else {
+            return Ok(None);
+        };
         if let Some(handoff) = self.handoff.get() {
             match handoff.handed_off_state(ticket, now) {
                 crate::desk_api::HandoffTicketState::Unsupported => {}
@@ -424,11 +444,11 @@ impl LocalDesk {
                     status.state = live_state;
                 }
                 crate::desk_api::HandoffTicketState::EvictedOrUnavailable => {
-                    return None;
+                    return Ok(None);
                 }
             }
         }
-        Some(status)
+        Ok(Some(status))
     }
 
     /// Explicitly voids a ticket that is still [`TicketState::Pending`] before
@@ -469,7 +489,7 @@ impl LocalDesk {
                 Err(VoidTicketError::Unknown)
             };
         }
-        if inner.reserved.contains(ticket) {
+        if inner.reserved.contains_key(ticket) {
             return Err(VoidTicketError::NotPending);
         }
         let Some(held) = inner.tickets.get_mut(ticket) else {
@@ -608,7 +628,7 @@ impl LocalDesk {
             )));
         }
         if inner.tickets.contains_key(&ticket_id)
-            || inner.reserved.contains(&ticket_id)
+            || inner.reserved.contains_key(&ticket_id)
             || inner
                 .handed_off
                 .get(&ticket_id)
@@ -753,7 +773,9 @@ impl LocalDesk {
                 notice: notice_wire.clone(),
             })
             .collect();
-        inner.reserved.insert(ticket_id.clone());
+        inner
+            .reserved
+            .insert(ticket_id.clone(), ReservationKind::Intake);
         Ok(PendingIntake {
             reservation: Reservation {
                 desk: self,
@@ -1155,7 +1177,9 @@ impl LocalDesk {
             let approved = tickets.remove(ticket).ok_or(DeskError::Unavailable)?;
             let expires = approved.ticket.subject().expires_at;
             let status = Self::ticket_status(&approved, now);
-            inner.reserved.insert(ticket.clone());
+            inner
+                .reserved
+                .insert(ticket.clone(), ReservationKind::Handoff);
             let mut reservation = Reservation {
                 desk: self,
                 id: ticket.clone(),
