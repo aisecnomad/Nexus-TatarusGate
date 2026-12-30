@@ -319,4 +319,598 @@ impl<X: ExchangeSource> Deployment<X> {
         writes.insert(prepared.key, prepared.write);
         Ok(())
     }
+
+    /// Computes the live policy bundle version digest for a call between
+    /// `actor_namespace` and `backend_namespace`, matching Gate 5.
+    pub(crate) fn policy_version_for(
+        &self,
+        actor_namespace: &tatarus_core::Namespace,
+        backend_namespace: &tatarus_core::Namespace,
+    ) -> Option<Sha256Digest> {
+        self.shared
+            .with_engine(|engine| engine.policy_version_for(actor_namespace, backend_namespace))
+            .ok()
+            .flatten()
+    }
+
+    /// Runs `f` while holding the live trust bundle's read lock, supplying
+    /// the current signed Registry digest and clock timestamp so callers can
+    /// synchronize registry-bound state against concurrent reloads.
+    pub(crate) fn with_live_registry<R>(
+        &self,
+        f: impl FnOnce(&Sha256Digest, UnixMillis) -> R,
+    ) -> Option<R> {
+        let trust = self.shared.trust.read().ok()?;
+        let now = self.shared.now();
+        Some(f(trust.registry.digest(), now))
+    }
+
+    /// Re-verifies revocation freshness and absence of kills across every
+    /// tenant scope for a ceremony before staging its approved write.
+    pub(crate) fn check_ceremony_not_revoked(
+        &self,
+        check: &CeremonyRevocationCheck<'_>,
+    ) -> Result<(), CeremonyAssessError> {
+        let mut scopes = std::collections::BTreeSet::new();
+        scopes.insert(self.shared.tenant().to_owned());
+        scopes.insert(check.backend_namespace.as_str().to_owned());
+        if let Some(ns) = check.peer.spiffe_id().namespace() {
+            scopes.insert(ns.as_str().to_owned());
+        }
+        let mut selectors = Vec::new();
+        for tenant in scopes {
+            let selector = |kind: tatarus_revocation_state::revocation::Kind, value: String| {
+                tatarus_revocation_state::revocation::Selector {
+                    tenant: tenant.clone(),
+                    kind,
+                    value,
+                }
+            };
+            selectors.push(selector(
+                tatarus_revocation_state::revocation::Kind::Workload,
+                check.peer.spiffe_id().as_str().to_owned(),
+            ));
+            if let Some(pod) = check.peer.pod_uid() {
+                selectors.push(selector(
+                    tatarus_revocation_state::revocation::Kind::Instance,
+                    pod.as_str().to_owned(),
+                ));
+            }
+            selectors.push(selector(
+                tatarus_revocation_state::revocation::Kind::Transaction,
+                check.txn.as_str().to_owned(),
+            ));
+            selectors.push(selector(
+                tatarus_revocation_state::revocation::Kind::User,
+                check.sub.to_string(),
+            ));
+            selectors.push(selector(
+                tatarus_revocation_state::revocation::Kind::LogicalAgent,
+                check.agent_name.as_str().to_owned(),
+            ));
+            selectors.push(selector(
+                tatarus_revocation_state::revocation::Kind::Backend,
+                check.backend.as_str().to_owned(),
+            ));
+            selectors.push(tatarus_revocation_state::revocation::Selector::tool(
+                &tenant,
+                check.backend,
+                check.tool,
+            ));
+        }
+        let view = self
+            .shared
+            .with_replica(|replica| replica.view(&selectors, None, std::time::Instant::now()))
+            .map_err(|_| CeremonyAssessError::Unavailable)?
+            .map_err(|_| CeremonyAssessError::Unavailable)?;
+        if view.listed {
+            return Err(CeremonyAssessError::Revoked);
+        }
+        if !matches!(
+            view.freshness,
+            tatarus_pep::Freshness::Fresh | tatarus_pep::Freshness::Warning
+        ) {
+            return Err(CeremonyAssessError::Unavailable);
+        }
+        Ok(())
+    }
+
+    /// Evaluates a proposed write ceremony strictly from the processor's own
+    /// mTLS peer verification, delegation JWT verification, revocation replica,
+    /// signed Registry, relationship gate, OPA advisor, and live Cedar
+    /// `PolicyStore` without mutating engine budgets or grant counters.
+    pub(crate) fn assess_write_ceremony(
+        &self,
+        peer: &tatarus_net::PeerIdentity,
+        route: &tatarus_core::RouteId,
+        subject_token: &str,
+        body: &[u8],
+    ) -> Result<AssessedWriteCeremony, CeremonyAssessError> {
+        let pod = peer.pod_uid().ok_or(CeremonyAssessError::Unauthenticated)?;
+        let trust = self.shared.trust();
+        let now = self.shared.now();
+        let agent = trust
+            .registry
+            .agent_by_spiffe_id(peer.spiffe_id())
+            .cloned()
+            .ok_or(CeremonyAssessError::Unauthenticated)?;
+        let actor_namespace = agent
+            .spiffe_id
+            .namespace()
+            .ok_or(CeremonyAssessError::Unauthenticated)?;
+
+        let config = self.shared.config();
+        let server = tatarus_token_service::OAuthResourceServer::new(
+            agent.resource.clone(),
+            config.issuer.clone(),
+            config.token_service.clone(),
+        )
+        .with_resource_spiffe(agent.spiffe_id.clone());
+        let binding = tatarus_token_service::PeerBinding {
+            spiffe_id: peer.spiffe_id(),
+            pod_uid: pod,
+            cnf: tatarus_token::Confirmation::SvidThumbprint(*peer.certificate_thumbprint()),
+        };
+        let verified_token = server
+            .verify_access_token(
+                Some(subject_token),
+                &trust.working_certificates,
+                &trust.roots,
+                &binding,
+                None,
+                now,
+            )
+            .map_err(|_| CeremonyAssessError::Unauthenticated)?;
+        let claims = verified_token.into_claims();
+
+        let route_entry = trust
+            .registry
+            .route(route)
+            .ok_or(CeremonyAssessError::InvalidRequest("unknown_route"))?;
+        let backend = trust
+            .registry
+            .backend_by_name(&route_entry.backend)
+            .ok_or(CeremonyAssessError::InvalidRequest("unknown_backend"))?;
+
+        let parsed = parse(body, &Limits::DEFAULT)
+            .map_err(|_| CeremonyAssessError::InvalidRequest("malformed_body"))?;
+        if to_canonical_bytes(&parsed) != body
+            || parsed.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+            || parsed.get("method").and_then(Value::as_str) != Some("tools/call")
+            || parsed.get("id").is_none()
+        {
+            return Err(CeremonyAssessError::InvalidRequest("invalid_mcp_call"));
+        }
+        let tool_name_raw = parsed
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .ok_or(CeremonyAssessError::InvalidRequest("missing_tool"))?;
+        let tool_name = tatarus_core::ToolName::parse(tool_name_raw)
+            .map_err(|_| CeremonyAssessError::InvalidRequest("invalid_tool"))?;
+        let arguments = parsed
+            .pointer("/params/arguments")
+            .cloned()
+            .ok_or(CeremonyAssessError::InvalidRequest("missing_arguments"))?;
+        let arguments_obj = arguments
+            .as_object()
+            .ok_or(CeremonyAssessError::InvalidRequest("invalid_arguments"))?;
+        if !tatarus_mcp::matches_forwarded_tools_call(body, &tool_name, &arguments) {
+            return Err(CeremonyAssessError::InvalidRequest("invalid_mcp_call"));
+        }
+
+        trust
+            .registry
+            .assure_tool_call(route, &tool_name, now)
+            .map_err(|_| CeremonyAssessError::PolicyDenied)?;
+        let tool = trust
+            .registry
+            .tool_at(&backend.name, &tool_name, now)
+            .ok_or(CeremonyAssessError::PolicyDenied)?;
+        let scope = trust
+            .registry
+            .scope_of_at(&backend.name, &tool.name, now)
+            .cloned()
+            .ok_or(CeremonyAssessError::PolicyDenied)?;
+        if tool.effect() != tatarus_core::Effect::Additive
+            || tool.action_classes().is_high_impact()
+            || tool.is_irreversible_at(backend, now)
+            || !tool.backend_enforces_preview_digest
+            || !(tool.preview_supported == Some(true) || tool.preview_tool.is_some())
+            || !tool.idempotent()
+        {
+            return Err(CeremonyAssessError::PolicyDenied);
+        }
+        let idempotency_arg = tool
+            .idempotency_key_argument
+            .as_deref()
+            .ok_or(CeremonyAssessError::PolicyDenied)?;
+        let idempotency_key = arguments_obj
+            .get(idempotency_arg)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or(CeremonyAssessError::InvalidRequest(
+                "missing_idempotency_key",
+            ))?
+            .to_owned();
+        if !trust
+            .registry
+            .maximum_grants(&agent.name)
+            .contains(&(&backend.name, &scope))
+        {
+            return Err(CeremonyAssessError::PolicyDenied);
+        }
+
+        self.check_ceremony_not_revoked(&CeremonyRevocationCheck {
+            peer,
+            sub: &claims.sub,
+            txn: &claims.txn,
+            agent_name: &agent.name,
+            backend: &backend.name,
+            backend_namespace: &backend.namespace,
+            tool: &tool.name,
+        })?;
+
+        let input_schema = tool
+            .definition
+            .get("inputSchema")
+            .ok_or(CeremonyAssessError::PolicyDenied)?;
+        let schema = tatarus_schema::compile(input_schema, &tatarus_schema::Limits::DEFAULT)
+            .map_err(|_| CeremonyAssessError::PolicyDenied)?;
+        let raw_arguments = to_canonical_bytes(&arguments);
+        let (index, zone_key) = self.shared.zones();
+        let arg_zones = tatarus_engine::derive_arg_zones(&raw_arguments, index, zone_key)
+            .map_err(|_| CeremonyAssessError::InvalidRequest("invalid_arguments"))?;
+        let mut trace_bytes = tatarus_crypto::random::random_array::<16>()
+            .map_err(|_| CeremonyAssessError::Unavailable)?;
+        if trace_bytes.iter().all(|b| *b == 0) {
+            trace_bytes[15] = 1;
+        }
+        let trace_hex: String = trace_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let trace_id = tatarus_core::TraceId::parse(&trace_hex)
+            .map_err(|_| CeremonyAssessError::Unavailable)?;
+        let op_bytes = tatarus_crypto::random::random_array::<16>()
+            .map_err(|_| CeremonyAssessError::Unavailable)?;
+        let operation_id = tatarus_core::OperationId::from_random(op_bytes);
+
+        let relationship = self
+            .shared
+            .relationship()
+            .map_err(|_| CeremonyAssessError::Unavailable)?;
+        let verified_record = if let Some(gate) = relationship {
+            match gate.check(&super::relationship::RelationshipCheckInput {
+                route,
+                backend: &backend.name,
+                subject: &claims.sub,
+                task_id_raw: claims.txn.as_str(),
+                arguments: arguments_obj,
+                tool_name: &tool.name,
+                tool_effect: tool.effect(),
+                trace_id: &trace_id,
+                clock: self.shared.clock(),
+            }) {
+                Ok(proof) => proof,
+                Err(refusal) => {
+                    return Err(
+                        if refusal.reason == tatarus_core::Reason::DependencyUnavailable {
+                            CeremonyAssessError::Unavailable
+                        } else {
+                            CeremonyAssessError::PolicyDenied
+                        },
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut opa = self
+            .shared
+            .advisor()
+            .map_err(|_| CeremonyAssessError::Unavailable)?;
+        let consult_advisor = opa.is_some();
+        let advisor: &mut dyn tatarus_engine::PolicyAdvisorPort = match &mut opa {
+            Some(opa) => opa,
+            None => &mut tatarus_engine::NoOpAdvisor,
+        };
+        let tree_taint = self
+            .shared
+            .taint_view(Some(actor_namespace.clone()), &claims.txn, now);
+        let task_grant =
+            self.shared
+                .authority
+                .grant(&claims, &agent.spiffe_id, &trust.registry, now);
+        let has_task_grant = task_grant.is_some();
+        let target = tatarus_pep::Target {
+            audience: Some(backend.resource.clone()),
+            kind: tatarus_pep::TargetKind::Tool,
+            classes: tool.action_classes(),
+            effect: tool.effect(),
+        };
+        let engine_req = tatarus_engine::EngineCallRequest {
+            tenant_id: self.shared.tenant(),
+            trace_id: &trace_id,
+            txn: &claims.txn,
+            principal: tatarus_policy::Principal {
+                id: agent.spiffe_id.clone(),
+                entry: agent.name.clone(),
+                trust_tier: agent.trust_tier(),
+                autonomy_level: agent.autonomy_level(),
+            },
+            action: tatarus_policy::PolicyAction::ToolsCall,
+            tool: tatarus_policy::Tool {
+                namespace: backend.namespace.clone(),
+                backend: backend.name.clone(),
+                name: tool.name.clone(),
+                classes: tool.action_classes(),
+                effect: tool.effect(),
+                server_trust_tier: backend.trust_tier(),
+                agentic: backend.agentic(),
+            },
+            schema: &schema,
+            raw_arguments_json: &raw_arguments,
+            arg_zones,
+            sub: claims.sub.clone(),
+            pod: Some(pod.clone()),
+            scope: claims.scope.names().cloned().collect(),
+            tree_taint,
+            registry: trust.registry.clone(),
+            route: Some(route),
+            request_payload: body,
+            task_grant,
+            mode: tatarus_core::EnforcementMode::Gateway,
+            high_assurance: false,
+            hops_left: claims.hops_left,
+            key_custody: trust.roots.custody(),
+            approved_rules: VerifiedApprovals::none(),
+            estimated_budget_units: self.shared.config().estimated_units,
+            outage_share: tatarus_engine::OutageShare::CONNECTED,
+            consult_advisor,
+            operation_id,
+            target,
+            hold_ticket_id: None,
+        };
+        let record_proof = super::relationship::ScopedRecordProof::install(verified_record);
+        let assessment = self
+            .shared
+            .engine()
+            .assess_for_approval(&engine_req, advisor, self.shared.clock())
+            .map_err(|_| CeremonyAssessError::Unavailable)?;
+        drop(record_proof);
+
+        let (policy_version, holds, supplemental) = match assessment {
+            tatarus_engine::ApprovalAssessment::Deny { .. } => {
+                return Err(CeremonyAssessError::PolicyDenied);
+            }
+            tatarus_engine::ApprovalAssessment::Outage { .. } => {
+                return Err(CeremonyAssessError::Unavailable);
+            }
+            tatarus_engine::ApprovalAssessment::Hold {
+                policy_version,
+                cedar_holds,
+                advisor_hold,
+            } => {
+                let mut by_rule: BTreeMap<tatarus_core::RuleId, tatarus_approval::HoldingRule> =
+                    BTreeMap::new();
+                if let Some(cedar) = cedar_holds {
+                    for hold in cedar.iter() {
+                        by_rule.insert(
+                            hold.rule().clone(),
+                            tatarus_approval::HoldingRule {
+                                rule: hold.rule().clone(),
+                                approvers: hold.approvers().clone(),
+                                approver_count: hold.approver_count(),
+                                code_mode: hold.code_mode(),
+                            },
+                        );
+                    }
+                }
+                if let Some(adv) = advisor_hold {
+                    let code_mode = if adv.approver_count == tatarus_policy::ApproverCount::Two {
+                        tatarus_policy::CodeMode::Entry
+                    } else {
+                        tatarus_policy::CodeMode::Compare
+                    };
+                    if let Some(existing) = by_rule.get_mut(&adv.rule_id) {
+                        if existing.approvers != adv.approvers {
+                            return Err(CeremonyAssessError::PolicyDenied);
+                        }
+                        existing.approver_count = existing.approver_count.max(adv.approver_count);
+                        existing.code_mode = existing.code_mode.max(code_mode);
+                    } else {
+                        by_rule.insert(
+                            adv.rule_id.clone(),
+                            tatarus_approval::HoldingRule {
+                                rule: adv.rule_id,
+                                approvers: adv.approvers,
+                                approver_count: adv.approver_count,
+                                code_mode,
+                            },
+                        );
+                    }
+                }
+                if by_rule.is_empty() {
+                    return Err(CeremonyAssessError::PolicyDenied);
+                }
+                (policy_version, by_rule.into_values().collect(), false)
+            }
+            tatarus_engine::ApprovalAssessment::Allow { policy_version } => {
+                // Even when Cedar permits an in-grant additive write, Gate 5
+                // (`seal_dispatch`) still requires an approved write ticket.
+                // Require an explicit user subject and installed task grant,
+                // and mark the confirmation supplemental so `/commit` stages
+                // `VerifiedApprovals::none()`.
+                if !matches!(claims.sub, tatarus_core::Subject::User(_)) || !has_task_grant {
+                    return Err(CeremonyAssessError::PolicyDenied);
+                }
+                let rule = tatarus_core::RuleId::parse("pilot::confirm-write")
+                    .map_err(|_| CeremonyAssessError::Unavailable)?;
+                let hold = tatarus_approval::HoldingRule {
+                    rule,
+                    approvers: tatarus_policy::Approvers::SelfUser,
+                    approver_count: tatarus_policy::ApproverCount::One,
+                    code_mode: tatarus_policy::CodeMode::Compare,
+                };
+                (policy_version, vec![hold], true)
+            }
+        };
+
+        // ApprovalSubject lists the root actor first and the current leaf actor
+        // last, matching TokenService::exchange_approval_digest and
+        // Deployment::prepare_approved_write.
+        let mut actor_chain: Vec<SpiffeId> = std::iter::once(&agent.spiffe_id)
+            .chain(
+                claims
+                    .act
+                    .iter()
+                    .flat_map(tatarus_token::ActorChain::actors),
+            )
+            .cloned()
+            .collect();
+        actor_chain.reverse();
+
+        let tree_taint_flags = match tree_taint {
+            tatarus_core::TaintView::Known(flags) => Some(flags),
+            tatarus_core::TaintView::Assumed | tatarus_core::TaintView::Unknown => {
+                Some(tatarus_core::TaintFlags::ALL)
+            }
+        };
+
+        Ok(AssessedWriteCeremony {
+            registry_digest: *trust.registry.digest(),
+            tenant: backend.namespace.clone(),
+            actor_namespace,
+            backend_namespace: backend.namespace.clone(),
+            agent_name: agent.name,
+            backend: backend.name.clone(),
+            tool: tool.name.clone(),
+            tool_pin: tool.pin.digest,
+            target: backend.resource.clone(),
+            action_classes: tool.action_classes(),
+            effect: tool.effect(),
+            arguments,
+            idempotency_key,
+            scope,
+            sub: claims.sub,
+            txn: claims.txn,
+            actor: agent.spiffe_id,
+            actor_chain,
+            policy_version,
+            holds,
+            supplemental,
+            tree_taint: tree_taint_flags,
+            now,
+        })
+    }
+
+    /// Stages an approved write verified over pinned mTLS against the Token
+    /// Service's Approval Desk (`tokend:8444`) into [`Authority`].
+    ///
+    /// The Token Service holds the actual opaque [`Ticket`] in memory and
+    /// independently verifies the ticket, WAL `DispatchIntent`, canonical
+    /// request bytes, and request-bound agent proof before minting a token.
+    ///
+    /// # Errors
+    /// Refuses stale Registry digests, expired subjects, malformed canonical
+    /// bodies or proofs, duplicate staged keys, or exhausted capacity.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_remote_approved_write(
+        &self,
+        registry_digest: Sha256Digest,
+        subject: ApprovalSubject,
+        rules: VerifiedApprovals,
+        h: Sha256Digest,
+        preview: Sha256Digest,
+        body: &[u8],
+        proof: String,
+    ) -> Result<(), ApprovalError> {
+        let invalid = || ApprovalError::Invalid("unbound write approval");
+        if proof.is_empty() || proof.len() > 16 * 1024 {
+            return Err(invalid());
+        }
+        let parsed = parse(body, &Limits::DEFAULT).map_err(|_| invalid())?;
+        if to_canonical_bytes(&parsed) != body
+            || parsed.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+            || parsed.get("method").and_then(Value::as_str) != Some("tools/call")
+            || parsed.pointer("/params/name").and_then(Value::as_str) != Some(subject.tool.as_str())
+        {
+            return Err(invalid());
+        }
+        let actor = subject.actor_chain.last().ok_or_else(invalid)?.clone();
+        let key = (subject.txn.clone(), actor, sha256(body));
+
+        let trust = self.shared.trust.read().map_err(|_| invalid())?;
+        let registry = &trust.registry;
+        let mut writes = self.shared.authority.writes.lock().map_err(|_| invalid())?;
+        let now = self.shared.now();
+        if registry_digest != *registry.digest() || subject.expires_at <= now {
+            return Err(invalid());
+        }
+        writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
+        if writes.len() >= CAPACITY || writes.contains_key(&key) {
+            return Err(invalid());
+        }
+        writes.insert(
+            key,
+            ApprovedWrite {
+                registry: registry_digest,
+                subject,
+                rules,
+                h,
+                preview,
+                proof,
+            },
+        );
+        Ok(())
+    }
+}
+
+/// Verified facts derived exclusively from the processor's own Registry,
+/// delegation token verifier, revocation replica, and Decision Engine for a
+/// write ceremony.
+pub(crate) struct AssessedWriteCeremony {
+    pub(crate) registry_digest: Sha256Digest,
+    pub(crate) tenant: tatarus_core::Namespace,
+    pub(crate) actor_namespace: tatarus_core::Namespace,
+    pub(crate) backend_namespace: tatarus_core::Namespace,
+    pub(crate) agent_name: BackendName,
+    pub(crate) backend: BackendName,
+    pub(crate) tool: tatarus_core::ToolName,
+    pub(crate) tool_pin: Sha256Digest,
+    pub(crate) target: tatarus_core::ResourceUri,
+    pub(crate) action_classes: tatarus_core::ActionClasses,
+    pub(crate) effect: tatarus_core::Effect,
+    pub(crate) arguments: Value,
+    pub(crate) idempotency_key: String,
+    pub(crate) scope: tatarus_core::ScopeName,
+    pub(crate) sub: tatarus_core::Subject,
+    pub(crate) txn: Txn,
+    pub(crate) actor: SpiffeId,
+    pub(crate) actor_chain: Vec<SpiffeId>,
+    pub(crate) policy_version: Sha256Digest,
+    pub(crate) holds: Vec<tatarus_approval::HoldingRule>,
+    pub(crate) supplemental: bool,
+    pub(crate) tree_taint: Option<tatarus_core::TaintFlags>,
+    pub(crate) now: UnixMillis,
+}
+
+/// Why a write ceremony could not be assessed or committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CeremonyAssessError {
+    Unauthenticated,
+    Revoked,
+    PolicyDenied,
+    InvalidRequest(&'static str),
+    Unavailable,
+}
+
+/// Verified selectors checked against the live revocation replica for a
+/// write ceremony.
+pub(crate) struct CeremonyRevocationCheck<'a> {
+    pub(crate) peer: &'a tatarus_net::PeerIdentity,
+    pub(crate) sub: &'a tatarus_core::Subject,
+    pub(crate) txn: &'a Txn,
+    pub(crate) agent_name: &'a BackendName,
+    pub(crate) backend: &'a BackendName,
+    pub(crate) backend_namespace: &'a tatarus_core::Namespace,
+    pub(crate) tool: &'a tatarus_core::ToolName,
 }

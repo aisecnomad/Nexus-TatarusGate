@@ -69,6 +69,13 @@ pub trait ExchangeRoutes {
     /// The one scope that covers `tool` at `backend` now, or `None` when the tool is not
     /// registered, is not in force (its backend is quarantined), or is in no scope.
     fn scope_of(&self, backend: &BackendName, tool: &ToolName) -> Option<ScopeName>;
+
+    /// The one registered scope that covers a non-high-impact tool at `backend`
+    /// now, used to cross-check [`Self::reversible_write_scope`] without
+    /// widening read-only [`Self::scope_of`]. Defaults to [`Self::scope_of`].
+    fn registered_tool_scope(&self, backend: &BackendName, tool: &ToolName) -> Option<ScopeName> {
+        self.scope_of(backend, tool)
+    }
 }
 
 /// [`ExchangeRoutes`] over a loaded [`Registry`].
@@ -77,6 +84,7 @@ pub struct RegistryRoutes {
     registry: Arc<Registry>,
     clock: Arc<dyn Clock>,
     annotation: Option<Arc<tatarus_token_service::annotation::AnnotationGrant>>,
+    reversible_writes: bool,
 }
 
 impl RegistryRoutes {
@@ -87,6 +95,7 @@ impl RegistryRoutes {
             registry,
             clock,
             annotation: None,
+            reversible_writes: false,
         }
     }
 
@@ -99,12 +108,23 @@ impl RegistryRoutes {
         self.annotation = Some(grant);
         self
     }
+
+    /// Opt in to exchanging approval-bound tokens for Registry-assured
+    /// reversible [`tatarus_core::Effect::Additive`] tools (other than
+    /// `annotate_record`, which always requires [`Self::with_annotation`]).
+    /// Disabled by default.
+    #[must_use]
+    pub const fn with_reversible_writes(mut self, enabled: bool) -> Self {
+        self.reversible_writes = enabled;
+        self
+    }
 }
 
 impl fmt::Debug for RegistryRoutes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RegistryRoutes")
             .field("registry_version", &self.registry.version())
+            .field("reversible_writes", &self.reversible_writes)
             .finish_non_exhaustive()
     }
 }
@@ -171,6 +191,39 @@ impl ExchangeRoutes for RegistryRoutes {
         .then(|| scope.clone())
     }
 
+    fn reversible_write_scope(
+        &self,
+        backend: &BackendName,
+        tool: &ToolName,
+        request: &TokenExchangeRequest<'_>,
+    ) -> Option<ScopeName> {
+        if !self.reversible_writes || tool.as_str() == "annotate_record" {
+            return None;
+        }
+        let _token = request.token?;
+        let Caller::Workload {
+            id,
+            instance: Some(_pod),
+        } = request.caller?
+        else {
+            return None;
+        };
+        self.registry.agent_by_spiffe_id(id)?;
+        let registered = self.registry.tool(backend, tool)?;
+        let entry = self.registry.backend_by_name(backend)?;
+        let now = self.clock.now();
+        let scope = self.registry.scope_of_at(backend, tool, now)?;
+        (scope.as_str() != "records:write"
+            && registered.effect() == tatarus_core::Effect::Additive
+            && !registered.action_classes().is_high_impact()
+            && !registered.is_irreversible_at(entry, now)
+            && registered.backend_enforces_preview_digest
+            && (registered.preview_supported == Some(true) || registered.preview_tool.is_some())
+            && registered.idempotent()
+            && registered.idempotency_key_argument.is_some())
+        .then(|| scope.clone())
+    }
+
     fn backend_of(&self, audience: &ResourceUri) -> Option<BackendName> {
         match self.registry.entry_by_resource(audience)? {
             Audience::Backend(entry) if !entry.agentic() => Some(entry.name.clone()),
@@ -183,6 +236,20 @@ impl ExchangeRoutes for RegistryRoutes {
         let registered = self.registry.tool(backend, tool)?;
         if registered.effect() != tatarus_core::Effect::ReadOnly
             || registered.action_classes().is_high_impact()
+        {
+            return None;
+        }
+        self.registry
+            .scope_of_at(backend, tool, self.clock.now())
+            .cloned()
+    }
+
+    fn registered_tool_scope(&self, backend: &BackendName, tool: &ToolName) -> Option<ScopeName> {
+        let registered = self.registry.tool(backend, tool)?;
+        if !matches!(
+            registered.effect(),
+            tatarus_core::Effect::ReadOnly | tatarus_core::Effect::Additive
+        ) || registered.action_classes().is_high_impact()
         {
             return None;
         }
@@ -494,7 +561,11 @@ impl<R: ExchangeRoutes> TokenServicePort<R> {
                 .reversible_write_scope(&backend, &facts.tool, request)
                 .filter(|scope| {
                     scope.as_str() != "records:write"
-                        && self.routes.scope_of(&backend, &facts.tool).as_ref() == Some(scope)
+                        && self
+                            .routes
+                            .registered_tool_scope(&backend, &facts.tool)
+                            .as_ref()
+                            == Some(scope)
                 }),
             tatarus_core::Effect::Destructive => None,
         }

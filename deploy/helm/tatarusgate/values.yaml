@@ -105,6 +105,24 @@ approvalVerifier:
   ingress:
     namespaceLabels: {}
     podLabels: {}
+# Opt-in processor mTLS write-authority control plane (QL-1, GR-1). Opens a
+# dedicated listener distinct from port 9443 for POST /v1/task-grants and
+# POST /v1/write-ceremonies[/{ticket_id}/commit], and registers holds with
+# tokend.approvalDesk over pinned mTLS.
+processor:
+  writeAuthority:
+    enabled: false
+    port: 9444
+    approvalOrigin: ""
+    approvalRpId: ""
+    taskGrantSpiffeIds: []
+    writeCeremonySpiffeIds: []
+    taskGrantCallers:
+      namespaceLabels: {}
+      podLabels: {}
+    writeCeremonyCallers:
+      namespaceLabels: {}
+      podLabels: {}
 # Opt-in Token Service-hosted Approval Desk (APR-007). Opens a separate mTLS
 # listener distinct from port 8443 and stages a distinct code-master Secret.
 tokend:

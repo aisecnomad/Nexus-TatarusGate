@@ -25,6 +25,7 @@ anyhow.workspace = true
 clap.workspace = true
 tatarus-core.workspace = true
 tatarus-approval = { path = "../tatarus-approval", version = "0.1.0" }
+tatarus-approval-verifier = { path = "../tatarus-approval-verifier", version = "0.1.0" }
 tatarus-crypto.workspace = true
 tatarus-net.workspace = true
 tatarus-pep.workspace = true

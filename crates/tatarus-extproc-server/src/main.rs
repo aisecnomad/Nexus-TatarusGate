@@ -88,6 +88,9 @@ use tatarus_extproc_server::feed::{FeedEvent, follow};
 use tatarus_extproc_server::files::{
     InputPaths, Inputs, check_node_identity, load_node_and_audit_signer, read_public_key,
 };
+use tatarus_extproc_server::write_control::{
+    DEFAULT_DESK_TIMEOUT, WriteAuthorityApi, WriteAuthorityConfig,
+};
 use tatarus_extproc_server::{ProcessingServer, ServerSettings};
 use tatarus_mcp::Implementation;
 use tatarus_net::{
@@ -172,12 +175,43 @@ struct ServeArgs {
         conflicts_with = "evaluation_adapters"
     )]
     annotation_authority: Option<PathBuf>,
-    /// Independently pinned HTTPS origin for the owner's grant ceremony.
-    #[arg(long, requires = "annotation_authority")]
+    /// Independently pinned HTTPS origin for WebAuthn task-grant verification.
+    #[arg(long, requires = "approval_rp_id")]
     approval_origin: Option<String>,
-    /// Exact relying-party host for that origin.
-    #[arg(long, requires = "annotation_authority")]
+    /// Exact relying-party host for `--approval-origin`.
+    #[arg(long, requires = "approval_origin")]
     approval_rp_id: Option<String>,
+    /// Opt-in dedicated mutual-TLS listener for the deployed multi-pod
+    /// write-authority control plane (`POST /v1/task-grants`,
+    /// `POST /v1/write-ceremonies`, `POST /v1/write-ceremonies/{id}/commit`).
+    /// Must be distinct from `--listen` and mutually exclusive with
+    /// `--engineering-approval-pilot`.
+    #[arg(
+        long,
+        conflicts_with = "engineering_approval_pilot",
+        requires_all = [
+            "approval_desk_address",
+            "approval_origin",
+            "approval_rp_id",
+            "task_grant_caller",
+            "write_ceremony_caller",
+        ]
+    )]
+    write_authority_listen: Option<SocketAddr>,
+    /// The Token Service's hosted Approval Desk endpoint (`tokend:8444`), as
+    /// `host:port`. Must prove `--token-service` and be distinct from
+    /// `--token-service-address`.
+    #[arg(long, requires = "write_authority_listen")]
+    approval_desk_address: Option<String>,
+    /// SPIFFE ID allowed to call `POST /v1/task-grants` on
+    /// `--write-authority-listen`. Repeat for each issuer workload.
+    #[arg(long = "task-grant-caller", requires = "write_authority_listen")]
+    task_grant_caller: Vec<String>,
+    /// SPIFFE ID allowed to call `POST /v1/write-ceremonies` and
+    /// `POST /v1/write-ceremonies/{id}/commit` on `--write-authority-listen`.
+    /// Repeat for each calling agent workload.
+    #[arg(long = "write-ceremony-caller", requires = "write_authority_listen")]
+    write_ceremony_caller: Vec<String>,
     /// Isolated engineering only. Share process authority with the Token
     /// Service for one supervised annotation. Both listeners default to
     /// loopback-only admission unless the test Pod listener is enabled.
@@ -536,6 +570,85 @@ async fn run(args: ServeArgs) -> Result<()> {
         );
     }
 
+    if args.approval_origin.is_some()
+        && args.annotation_authority.is_none()
+        && args.write_authority_listen.is_none()
+    {
+        bail!(
+            "--approval-origin and --approval-rp-id require --annotation-authority or \
+             --write-authority-listen"
+        );
+    }
+    let write_authority = if let Some(listen) = args.write_authority_listen {
+        ensure!(
+            listen != args.listen,
+            "--write-authority-listen must be distinct from --listen"
+        );
+        let desk_raw = args
+            .approval_desk_address
+            .as_deref()
+            .context("--approval-desk-address")?;
+        let approval_desk_address = parse_address(desk_raw).context("--approval-desk-address")?;
+        ensure!(
+            approval_desk_address != token_service_address,
+            "--approval-desk-address must be distinct from --token-service-address"
+        );
+        let relying_party = tatarus_approval::RelyingParty::new(
+            args.approval_origin
+                .as_deref()
+                .context("--approval-origin")?,
+            args.approval_rp_id.as_deref().context("--approval-rp-id")?,
+        )
+        .context("--approval-origin and --approval-rp-id")?;
+        let self_id = identity.current().spiffe_id().clone();
+        let sender_id = exchange_identity.current().spiffe_id().clone();
+        let parse_callers = |values: &[String], flag: &str| -> Result<BTreeSet<SpiffeId>> {
+            ensure!(!values.is_empty(), "{flag} must be specified at least once");
+            let mut set = BTreeSet::new();
+            for value in values {
+                let id = SpiffeId::parse(value).with_context(|| format!("{flag} {value}"))?;
+                ensure!(
+                    id.trust_domain() == trust_domain.as_str(),
+                    "{flag} {id} is not in {trust_domain}"
+                );
+                ensure!(
+                    id != self_id && id != sender_id,
+                    "{flag} {id} must not be the processor's own identity"
+                );
+                ensure!(
+                    id != token_service,
+                    "{flag} {id} must not be --token-service"
+                );
+                ensure!(
+                    !envoys.contains(&id),
+                    "{flag} {id} must not be an Envoy identity"
+                );
+                set.insert(id);
+            }
+            Ok(set)
+        };
+        let task_grant_callers = parse_callers(&args.task_grant_caller, "--task-grant-caller")?;
+        let write_ceremony_callers =
+            parse_callers(&args.write_ceremony_caller, "--write-ceremony-caller")?;
+        ensure!(
+            task_grant_callers.is_disjoint(&write_ceremony_callers),
+            "--task-grant-caller and --write-ceremony-caller must be disjoint"
+        );
+        Some(WriteAuthoritySpec {
+            listen,
+            config: WriteAuthorityConfig {
+                approval_desk_address,
+                token_service: token_service.clone(),
+                relying_party,
+                task_grant_callers,
+                write_ceremony_callers,
+                desk_timeout: DEFAULT_DESK_TIMEOUT,
+            },
+        })
+    } else {
+        None
+    };
+
     // The signed state, every check of which runs before anything is served.
     let (inputs, mut loaded) =
         Inputs::open(paths, trust_domain.clone(), clock.now()).context("signed state")?;
@@ -679,6 +792,9 @@ async fn run(args: ServeArgs) -> Result<()> {
         exchange_deadline,
         clock.clone(),
     );
+    if write_authority.is_some() {
+        exchange = exchange.with_reversible_writes(true);
+    }
     let channel = if let Some(service) = &mut pilot {
         tokio::select! {
             biased;
@@ -768,6 +884,7 @@ async fn run(args: ServeArgs) -> Result<()> {
         identity_reloader,
         spool: None,
         spool_recorder: None,
+        write_authority,
     };
     if let Some(path) = args.security_adapters.clone() {
         let node_id = parts.node.clone();
@@ -848,6 +965,12 @@ async fn run(args: ServeArgs) -> Result<()> {
     );
     finish(deployment, parts).await
 }
+
+struct WriteAuthoritySpec {
+    listen: SocketAddr,
+    config: WriteAuthorityConfig,
+}
+
 struct RuntimeParts {
     node: tatarus_core::SpiffeId,
     listen_addr: std::net::SocketAddr,
@@ -873,11 +996,12 @@ struct RuntimeParts {
     identity_reloader: tokio::task::JoinHandle<()>,
     spool: Option<tatarus_receipt_spool::Spool>,
     spool_recorder: Option<tatarus_receipt_spool::Recorder>,
+    write_authority: Option<WriteAuthoritySpec>,
 }
 
 async fn finish<X>(deployment: Arc<Deployment<X>>, parts: RuntimeParts) -> Result<()>
 where
-    X: tatarus_extproc_server::deployment::ExchangeSource,
+    X: tatarus_extproc_server::deployment::ExchangeSource + 'static,
 {
     let RuntimeParts {
         node,
@@ -904,6 +1028,7 @@ where
         identity_reloader,
         spool,
         spool_recorder,
+        write_authority,
     } = parts;
     let server = ProcessingServer::new(
         deployment.clone(),
@@ -915,7 +1040,7 @@ where
     let tls = server_config(
         identity.clone(),
         ServerTlsPolicy {
-            allowed_trust_domains: BTreeSet::from([trust_domain]),
+            allowed_trust_domains: BTreeSet::from([trust_domain.clone()]),
             require_pod_uid: true,
         },
     )
@@ -930,6 +1055,51 @@ where
             .local_addr()
             .map_or_else(|_| listen_addr.to_string(), |addr| addr.to_string())
     );
+
+    let (write_stop, write_stopped) = tokio::sync::oneshot::channel::<()>();
+    let write_task = if let Some(spec) = write_authority {
+        let write_tls = server_config(
+            identity.clone(),
+            ServerTlsPolicy {
+                allowed_trust_domains: BTreeSet::from([trust_domain]),
+                require_pod_uid: true,
+            },
+        )
+        .context("write-authority server TLS")?;
+        let write_listener = TcpListener::bind(spec.listen)
+            .await
+            .with_context(|| format!("write-authority listen on {}", spec.listen))?;
+        let bound = write_listener
+            .local_addr()
+            .map_or_else(|_| spec.listen.to_string(), |addr| addr.to_string());
+        eprintln!("tatarus-extproc-server: write-authority control plane listening on {bound}");
+        let api = Arc::new(WriteAuthorityApi::new(
+            deployment.clone(),
+            identity.clone(),
+            spec.config,
+        ));
+        Some(tokio::spawn(async move {
+            let report = serve(
+                write_listener,
+                write_tls,
+                ServerLimits::default(),
+                move |request, peer| {
+                    let api = Arc::clone(&api);
+                    async move { api.handle(request, &peer).await }
+                },
+                async move {
+                    drop(write_stopped.await);
+                },
+            )
+            .await;
+            tracing::info!(
+                connections_cut_off = report.connections_cut_off,
+                "write-authority control plane stopped"
+            );
+        }))
+    } else {
+        None
+    };
 
     let envoy_client_reloader = envoy_client
         .as_ref()
@@ -1159,6 +1329,12 @@ where
         () = recovery => bail!("outcome journal recovery ended"),
         () = key_refresh => bail!("working-certificate refresh ended"),
     };
+    write_stop.send(()).ok();
+    if let Some(task) = write_task
+        && let Err(error) = task.await
+    {
+        tracing::warn!(%error, "write-authority control plane task failed");
+    }
     feed.abort();
     identity_reloader.abort();
     if let Some(task) = envoy_client_reloader {

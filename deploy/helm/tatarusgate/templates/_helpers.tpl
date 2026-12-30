@@ -51,6 +51,7 @@ install uses an explicit claim. A prior install's PVC can outlive the release. *
 {{- if ne (len (uniq $allConfigMaps)) (len $allConfigMaps) }}{{ fail "set distinct ConfigMaps across all roles" }}{{ end -}}
 {{- if ne (len (uniq $allClaims)) (len $allClaims) }}{{ fail "set distinct existingClaims PVCs across all roles" }}{{ end -}}
 {{- $ids := concat (list .Values.identities.agent .Values.identities.gateway .Values.identities.processor .Values.identities.envoyClient .Values.identities.connector .Values.identities.tokenService .Values.identities.revocation) .Values.identities.wal -}}
+{{- $infraIds := concat (list .Values.identities.gateway .Values.identities.processor .Values.identities.envoyClient .Values.identities.connector .Values.identities.tokenService .Values.identities.revocation) .Values.identities.wal -}}
 {{- if or (ne (len .Values.identities.wal) 3) (ne (len (uniq $ids)) 10) }}{{ fail "set distinct SPIFFE IDs for all roles, including the envoy client and three WAL replicas" }}{{ end -}}
 {{- range $ids }}{{ if not (hasPrefix (printf "spiffe://%s/" $.Values.trustDomain) .) }}{{ fail "identity is outside trustDomain" }}{{ end }}{{ end -}}
 {{- $walReader := .Values.walReader | default dict -}}
@@ -82,6 +83,11 @@ needs a namespace that admits no gateway client and no edge initiator. */ -}}
 {{- end -}}
 {{- $av := .Values.approvalVerifier | default dict -}}
 {{- $td := (.Values.tokend | default dict).approvalDesk | default dict -}}
+{{- $allowProcIntake := $td.allowProcessorIntake | default false -}}
+{{- $tdIntake := $td.intakeCallers | default dict -}}
+{{- $tdIntakeNs := $tdIntake.namespaceLabels | default dict -}}
+{{- $tdCeremony := $td.ceremonyCallers | default dict -}}
+{{- $tdCeremonyNs := $tdCeremony.namespaceLabels | default dict -}}
 {{- if $td.enabled -}}
 {{- $tdPort := int ($td.port | default 8444) -}}
 {{- if or (lt $tdPort 1024) (gt $tdPort 65535) (eq $tdPort 8443) }}{{ fail "tokend.approvalDesk.port must be in 1024..65535 and distinct from token port 8443" }}{{ end -}}
@@ -90,14 +96,9 @@ needs a namespace that admits no gateway client and no edge initiator. */ -}}
 {{- $allSecrets = append $allSecrets $tdSecret -}}
 {{- $notifier := (.Values.externalDependencies | default dict).notifier | default dict -}}
 {{- if or (empty $notifier.namespaceLabels) (empty $notifier.podLabels) (empty $notifier.port) }}{{ fail "tokend.approvalDesk requires externalDependencies.notifier namespaceLabels, podLabels and port" }}{{ end -}}
-{{- $allowProcIntake := $td.allowProcessorIntake | default false -}}
-{{- $tdIntake := $td.intakeCallers | default dict -}}
-{{- $tdIntakeNs := $tdIntake.namespaceLabels | default dict -}}
 {{- $tdIntakePods := $tdIntake.podLabels | default dict -}}
 {{- if ne (empty $tdIntakeNs) (empty $tdIntakePods) }}{{ fail "set both tokend.approvalDesk.intakeCallers.namespaceLabels and podLabels" }}{{ end -}}
 {{- if and (not $allowProcIntake) (empty $tdIntakeNs) }}{{ fail "tokend.approvalDesk requires allowProcessorIntake=true or non-empty intakeCallers" }}{{ end -}}
-{{- $tdCeremony := $td.ceremonyCallers | default dict -}}
-{{- $tdCeremonyNs := $tdCeremony.namespaceLabels | default dict -}}
 {{- $tdCeremonyPods := $tdCeremony.podLabels | default dict -}}
 {{- if ne (empty $tdCeremonyNs) (empty $tdCeremonyPods) }}{{ fail "set both tokend.approvalDesk.ceremonyCallers.namespaceLabels and podLabels" }}{{ end -}}
 {{- if and (not (and ($av.enabled | default false) ($av.useTokendDesk | default false))) (empty $tdCeremonyNs) }}{{ fail "tokend.approvalDesk requires approvalVerifier.useTokendDesk=true (with approvalVerifier.enabled=true) or non-empty ceremonyCallers" }}{{ end -}}
@@ -122,6 +123,7 @@ caller namespace must not also be allowed to reach the token listener. */ -}}
 {{- if or (empty $avId) (not (hasPrefix (printf "spiffe://%s/" .Values.trustDomain) $avId)) }}{{ fail "approvalVerifier.spiffeId must be inside trustDomain when approvalVerifier.enabled=true" }}{{ end -}}
 {{- if has $avId $ids }}{{ fail "approvalVerifier.spiffeId must be distinct from all other role SPIFFE IDs" }}{{ end -}}
 {{- $ids = append $ids $avId -}}
+{{- $infraIds = append $infraIds $avId -}}
 {{- $avSecret := $av.identitySecret | default (printf "%s-approval-verifier-identity" .Release.Name) -}}
 {{- $originSecret := $av.originSecret | default (printf "%s-approval-verifier-origin" .Release.Name) -}}
 {{- if empty $av.origin }}{{ fail "approvalVerifier.origin requires the HTTPS relying-party origin" }}{{ end -}}
@@ -135,6 +137,7 @@ caller namespace must not also be allowed to reach the token listener. */ -}}
 {{- $deskId := $av.deskSpiffeId | default "" -}}
 {{- if or (has $deskId $ids) (not (hasPrefix (printf "spiffe://%s/" .Values.trustDomain) $deskId)) }}{{ fail "approvalVerifier.deskSpiffeId must be a distinct SPIFFE ID inside trustDomain" }}{{ end -}}
 {{- $ids = append $ids $deskId -}}
+{{- $infraIds = append $infraIds $deskId -}}
 {{- end -}}
 {{- if has $avSecret $allSecrets }}{{ fail "approvalVerifier.identitySecret must be distinct from all other Secrets" }}{{ end -}}
 {{- if or (has $originSecret $allSecrets) (eq $avSecret $originSecret) }}{{ fail "approvalVerifier.originSecret must be distinct from all other Secrets" }}{{ end -}}
@@ -154,6 +157,7 @@ caller namespace must not also be allowed to reach the token listener. */ -}}
 {{- if or (empty $recId) (not (hasPrefix (printf "spiffe://%s/" .Values.trustDomain) $recId)) }}{{ fail "reconciler.spiffeId must be inside trustDomain when reconciler.enabled=true" }}{{ end -}}
 {{- if has $recId $ids }}{{ fail "reconciler.spiffeId must be distinct from all other role SPIFFE IDs" }}{{ end -}}
 {{- $ids = append $ids $recId -}}
+{{- $infraIds = append $infraIds $recId -}}
 {{- $recSecret := $rec.identitySecret | default (printf "%s-reconciler-identity" .Release.Name) -}}
 {{- $recKeySecret := $rec.checkpointKeySecret | default (printf "%s-reconciler-checkpoint-key" .Release.Name) -}}
 {{- $recCm := $rec.configMap | default (printf "%s-reconciler-config" .Release.Name) -}}
@@ -167,6 +171,54 @@ caller namespace must not also be allowed to reach the token listener. */ -}}
 {{- if $owner }}{{ fail (printf "reconciler.%s cannot adopt PVC %s generated for %s" $claimKey $claimVal $owner) }}{{ end -}}
 {{- if has $claimVal $allClaims }}{{ fail (printf "reconciler.%s must be distinct from all other PVCs" $claimKey) }}{{ end -}}
 {{- $allClaims = append $allClaims $claimVal -}}
+{{- end -}}
+{{- end -}}
+{{- $proc := .Values.processor | default dict -}}
+{{- $wa := $proc.writeAuthority | default dict -}}
+{{- if $wa.enabled -}}
+{{- if not ($td.enabled | default false) }}{{ fail "processor.writeAuthority requires tokend.approvalDesk.enabled=true" }}{{ end -}}
+{{- if not $allowProcIntake }}{{ fail "processor.writeAuthority requires tokend.approvalDesk.allowProcessorIntake=true" }}{{ end -}}
+{{- $waPort := int ($wa.port | default 9444) -}}
+{{- if or (lt $waPort 1024) (gt $waPort 65535) (eq $waPort 9443) }}{{ fail "processor.writeAuthority.port must be in 1024..65535 and distinct from processor port 9443" }}{{ end -}}
+{{- $waOrigin := $wa.approvalOrigin | default "" -}}
+{{- if or (empty $waOrigin) (not (regexMatch "^https://[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]{1,5})?$" $waOrigin)) }}{{ fail "processor.writeAuthority.approvalOrigin requires the HTTPS relying-party origin" }}{{ end -}}
+{{- $waRpId := $wa.approvalRpId | default "" -}}
+{{- if or (empty $waRpId) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $waRpId)) }}{{ fail "processor.writeAuthority.approvalRpId requires the relying-party host" }}{{ end -}}
+{{- $waHost := trimPrefix "https://" $waOrigin | splitList ":" | first -}}
+{{- if ne $waHost $waRpId }}{{ fail "processor.writeAuthority.approvalRpId must match the host of processor.writeAuthority.approvalOrigin" }}{{ end -}}
+{{- if and ($av.enabled | default false) ($av.useTokendDesk | default false) (ne $waOrigin ($av.origin | default "")) }}{{ fail "processor.writeAuthority.approvalOrigin must match approvalVerifier.origin when using tokend.approvalDesk" }}{{ end -}}
+{{- $tgIds := $wa.taskGrantSpiffeIds | default list -}}
+{{- $wcIds := $wa.writeCeremonySpiffeIds | default list -}}
+{{- if empty $tgIds }}{{ fail "processor.writeAuthority.taskGrantSpiffeIds must contain at least one SPIFFE ID" }}{{ end -}}
+{{- if empty $wcIds }}{{ fail "processor.writeAuthority.writeCeremonySpiffeIds must contain at least one SPIFFE ID" }}{{ end -}}
+{{- if ne (len (uniq $tgIds)) (len $tgIds) }}{{ fail "processor.writeAuthority.taskGrantSpiffeIds must not contain duplicate SPIFFE IDs" }}{{ end -}}
+{{- if ne (len (uniq $wcIds)) (len $wcIds) }}{{ fail "processor.writeAuthority.writeCeremonySpiffeIds must not contain duplicate SPIFFE IDs" }}{{ end -}}
+{{- range $tgId := $tgIds -}}
+{{- if not (hasPrefix (printf "spiffe://%s/" $.Values.trustDomain) $tgId) }}{{ fail "processor.writeAuthority.taskGrantSpiffeIds entry is outside trustDomain" }}{{ end -}}
+{{- if has $tgId $ids }}{{ fail "processor.writeAuthority.taskGrantSpiffeIds must be distinct from all core role and agent SPIFFE IDs" }}{{ end -}}
+{{- end -}}
+{{- range $wcId := $wcIds -}}
+{{- if not (hasPrefix (printf "spiffe://%s/" $.Values.trustDomain) $wcId) }}{{ fail "processor.writeAuthority.writeCeremonySpiffeIds entry is outside trustDomain" }}{{ end -}}
+{{- if has $wcId $infraIds }}{{ fail "processor.writeAuthority.writeCeremonySpiffeIds must not name an infrastructure role SPIFFE ID" }}{{ end -}}
+{{- if has $wcId $tgIds }}{{ fail "processor.writeAuthority.taskGrantSpiffeIds and writeCeremonySpiffeIds must be disjoint" }}{{ end -}}
+{{- end -}}
+{{- $waTg := $wa.taskGrantCallers | default dict -}}
+{{- $waTgNs := $waTg.namespaceLabels | default dict -}}
+{{- $waTgPods := $waTg.podLabels | default dict -}}
+{{- if or (empty $waTgNs) (empty $waTgPods) }}{{ fail "processor.writeAuthority requires non-empty taskGrantCallers namespaceLabels and podLabels" }}{{ end -}}
+{{- $waWc := $wa.writeCeremonyCallers | default dict -}}
+{{- $waWcNs := $waWc.namespaceLabels | default dict -}}
+{{- $waWcPods := $waWc.podLabels | default dict -}}
+{{- if or (empty $waWcNs) (empty $waWcPods) }}{{ fail "processor.writeAuthority requires non-empty writeCeremonyCallers namespaceLabels and podLabels" }}{{ end -}}
+{{- if not .Values.evaluationAdapters -}}
+{{- $waReserved := list .Release.Namespace (get .Values.tokenEntry.namespaceLabels "kubernetes.io/metadata.name") (get ($walReader.namespaceLabels | default dict) "kubernetes.io/metadata.name") (get $tdIntakeNs "kubernetes.io/metadata.name") (get $tdCeremonyNs "kubernetes.io/metadata.name") -}}
+{{- $waTgNsName := get $waTgNs "kubernetes.io/metadata.name" -}}
+{{- if or (not (kindIs "string" $waTgNsName)) (empty $waTgNsName) }}{{ fail "processor.writeAuthority.taskGrantCallers.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" }}{{ end -}}
+{{- if or (has $waTgNsName $waReserved) (eq $waTgNsName (get .Values.client.namespaceLabels "kubernetes.io/metadata.name")) }}{{ fail "processor.writeAuthority.taskGrantCallers must select a distinct namespace from the release, client, tokenEntry, walReader and approvalDesk callers" }}{{ end -}}
+{{- $waWcNsName := get $waWcNs "kubernetes.io/metadata.name" -}}
+{{- if or (not (kindIs "string" $waWcNsName)) (empty $waWcNsName) }}{{ fail "processor.writeAuthority.writeCeremonyCallers.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" }}{{ end -}}
+{{- if has $waWcNsName $waReserved }}{{ fail "processor.writeAuthority.writeCeremonyCallers must select a distinct namespace from the release, tokenEntry, walReader and approvalDesk callers" }}{{ end -}}
+{{- if eq $waTgNsName $waWcNsName }}{{ fail "processor.writeAuthority.taskGrantCallers and writeCeremonyCallers must select distinct namespaces" }}{{ end -}}
 {{- end -}}
 {{- end -}}
 {{- $ext := .Values.externalDependencies | default dict -}}
@@ -248,6 +300,23 @@ capabilities: {drop: ["ALL"]}
 {{- $args = concat $args (list "--grant-counter-dir" "/var/lib/tatarus/private/grant-counters") -}}
 {{- else if eq ($gc.mode | default "") "postgres" -}}
 {{- $args = concat $args (list "--grant-counter-postgres" (printf "%s/%s" $c $gc.postgresConfig)) -}}
+{{- end -}}
+{{- $wa := ($v.processor | default dict).writeAuthority | default dict -}}
+{{- if $wa.enabled -}}
+{{- $td := ($v.tokend | default dict).approvalDesk | default dict -}}
+{{- $tdPort := int ($td.port | default 8444) -}}
+{{- $waPort := int ($wa.port | default 9444) -}}
+{{- $args = concat $args (list
+    "--write-authority-listen" (printf "0.0.0.0:%d" $waPort)
+    "--approval-desk-address" (printf "%s-tokend:%d" $p $tdPort)
+    "--approval-origin" $wa.approvalOrigin
+    "--approval-rp-id" $wa.approvalRpId) -}}
+{{- range $id := ($wa.taskGrantSpiffeIds | default list) -}}
+{{- $args = concat $args (list "--task-grant-caller" $id) -}}
+{{- end -}}
+{{- range $id := ($wa.writeCeremonySpiffeIds | default list) -}}
+{{- $args = concat $args (list "--write-ceremony-caller" $id) -}}
+{{- end -}}
 {{- end -}}
 {{- range $n, $id := $v.identities.wal }}{{ $args = concat $args (list "--wal-replica" (printf "%s-wal-%d:8443=%s" $p $n $id)) }}{{ end -}}
 {{ toJson $args }}
