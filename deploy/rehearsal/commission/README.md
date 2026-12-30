@@ -94,6 +94,28 @@ Start the WAL replicas, revocation authority and Token Service. Fetch `GET /v1/t
 
 The chart defaults to manual refresh. [Restage both files](../../helm/tatarusgate/README.md#refresh-working-certificates) after each key rotation or Token Service restart. The `kind_read.py` rehearsal explicitly sets `refreshWorkingCertificates: true` so both programs follow key changes automatically. This allows the entire connector Pod, including the backend and init containers, to reach the Token Service and cluster DNS.
 
+The pull-request rehearsal also measures reads from the commissioned checker Pod.
+Its `commissioned-read.json` artifact contains `read_latency` for healthy operation
+and for each WAL replica paused in turn. Each condition offers 100 reads, one
+every 250 ms, with four workers. Each read obtains a fresh root, negotiates an
+MCP session, calls the tool and checks the seeded record. Latencies start at
+the scheduled offer and include queueing, DNS, TLS and response verification
+inside the Pod. Each ordered sample contains elapsed nanoseconds and a terminal
+outcome. Each scheduled read has a ten-second deadline. A queued read that
+has already expired records a timeout without minting a token. The nearest-rank
+p99 includes failed and timed-out reads. Use the
+success count alongside it. An interrupted batch produces no measurement.
+This fixture characterizes one workload. Release qualification also requires
+a matched baseline, the full dependency matrix and budgets fixed in advance.
+[RC-10 measurement procedure](../../../docs/how-to/measure-route-latency.md)
+
+After the inventory and outage checks, the same PR rehearsal stops the verified
+Token Service container in the disposable kind cluster. It waits for exactly
+one kubelet restart on the original Pod, then obtains a fresh grant and checks
+the seeded record through Envoy. The receipt records elapsed time through that
+successful read. This recovery exercises the existing Pod identity and volume.
+A replacement Pod with a new identity needs separate commissioning.
+
 The source-only smoke client uses the Python standard library. Run it from the authorized client workload with access to the engineering client SVIDs under `$IDENTITIES`. Its `--keys` form emits the public certificate list. Its read form reports the HTTP statuses and whether the returned record ID matched.
 
 ```bash

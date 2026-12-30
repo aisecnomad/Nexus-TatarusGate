@@ -11,6 +11,7 @@ import os
 import re
 import stat
 import subprocess
+import time
 
 import qualify_kind as diagnostic
 
@@ -81,27 +82,35 @@ def _nodes(kube, fixture):
     return nodes
 
 
-def _target(ns, nodes, uids, role):
+def _target(ns, nodes, uids, role, *, restarts=0):
     """Pin both Docker and CRI identities before addressing a task by its full ID."""
-    _require(role in commission.WALS)
+    _require(role in (*commission.WALS, "tokend"))
+    component, binary = ("tokend", "tatarus-tokend") if role == "tokend" else ("wal", "tatarus-wald")
     name = commission.stateful_pod_name(role)
     pod = commission.strict_json(_output(*ns, "get", "pod", name, "-o", "json"))
     meta = pod["metadata"]
     _require(meta["name"] == name and meta["namespace"] == commission.NAMESPACE
              and meta["uid"] == uids[name] and not meta.get("deletionTimestamp")
-             and meta["labels"]["app.kubernetes.io/component"] == "wal"
-             and meta["labels"]["tatarusgate.io/replica"] == role[-1])
+             and meta["labels"]["app.kubernetes.io/component"] == component)
+    if component == "wal":
+        _require(meta["labels"]["tatarusgate.io/replica"] == role[-1])
     spec, = pod["spec"]["containers"]
-    _require(spec["name"] == "wal" and spec["command"] == ["/usr/local/bin/tatarus-wald"])
+    _require(spec["name"] == component and spec["command"] == ["/usr/local/bin/" + binary])
+    if component == "tokend":
+        # With the checked Pod UID these Kubernetes volume bindings are immutable.
+        state, = [v for v in pod["spec"]["volumes"] if v["name"] == "state"]
+        mount, = [m for m in spec["volumeMounts"] if m["mountPath"] == "/var/lib/tatarus"]
+        _require(state["persistentVolumeClaim"]["claimName"] and mount["name"] == "state"
+                 and not mount.get("readOnly") and not state["persistentVolumeClaim"].get("readOnly"))
     node = nodes[pod["spec"]["nodeName"]]
     container, = pod["status"]["containerStatuses"]
     match = re.fullmatch("containerd://([0-9a-f]{64})", container["containerID"])
-    _require(match and container["name"] == "wal" and container["ready"] is True
-             and "running" in container["state"] and container["restartCount"] == 0)
+    _require(match and container["name"] == component and container["ready"] is True
+             and "running" in container["state"] and type(container["restartCount"]) is int and container["restartCount"] == restarts)
     task = match[1]
     info = commission.strict_json(_output("docker", "exec", node, "crictl", "inspect", task))["status"]
     labels = info["labels"]
-    _require(info["id"] == task and info["metadata"]["name"] == "wal" and info["state"] == "CONTAINER_RUNNING"
+    _require(info["id"] == task and info["metadata"]["name"] == component and info["state"] == "CONTAINER_RUNNING"
              and labels["io.kubernetes.pod.uid"] == uids[name]
              and labels["io.kubernetes.pod.name"] == name
              and labels["io.kubernetes.pod.namespace"] == commission.NAMESPACE)
@@ -136,7 +145,23 @@ def _read(kube, fixture, uids, digest):
     return isinstance(payload, dict) and diagnostic.read_succeeded(commission.read_observation(payload))
 
 
-def run(kube, fixture, uids):
+def read_latency(kube, fixture, uids, digest):
+    """Allowlist public observations and recompute p99 over every scheduled attempt."""
+    payload, _ = diagnostic.commissioned_client(
+        kube, fixture, uids, "--record-body-sha256", digest, "--sample-read-latency", timeout=180
+    )
+    _require(isinstance(payload, dict) and payload.keys() == {"samples"})
+    samples = payload["samples"]
+    _require(isinstance(samples, list) and len(samples) == 100)
+    for row in samples:
+        _require(isinstance(row, list) and len(row) == 2 and type(row[0]) is int
+                 and 0 < row[0] <= 180_000_000_000 and row[1] in ("ok", "failed", "timeout"))
+    durations = sorted(row[0] for row in samples)
+    return {"samples": samples, "successes": sum(row[1] == "ok" for row in samples),
+            "p99_ns": durations[98]}
+
+
+def run(kube, fixture, uids, *, measure_latency=False):
     """Suppress raw process errors and keep only counted, verified results."""
     stage = "disposable kind nodes"
     try:
@@ -151,6 +176,10 @@ def run(kube, fixture, uids):
         stage = "initial TLS response"
         for role, target in targets.items():
             _check(ns, role, target, False)
+        measurements = {}
+        if measure_latency:
+            stage = "healthy read latency"
+            measurements["normal"] = read_latency(kube, fixture, uids, digest)
         served = recovered = 0
         for role, target in targets.items():
             node, task = target
@@ -164,6 +193,9 @@ def run(kube, fixture, uids):
                 _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
                 stage = "read during pause"
                 served += _read(kube, fixture, uids, digest)
+                if measure_latency:
+                    stage = "read latency during verified pause"
+                    measurements[role] = read_latency(kube, fixture, uids, digest)
                 _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
                 _check(ns, role, target, True)
             finally:
@@ -177,8 +209,46 @@ def run(kube, fixture, uids):
             _require(target == _target(ns, nodes, uids, role))
             stage = "read after resume"
             recovered += _read(kube, fixture, uids, digest)
-        return {"scope": "single-wal-pause", "replicas_exercised": len(targets),
+        result = {"scope": "single-wal-pause", "replicas_exercised": len(targets),
                 "reads_during_pause": served, "reads_after_resume": recovered}
+        if measure_latency:
+            result["read_latency"] = {
+                "profile": "fresh-root-session-seeded-read", "concurrency": 4, "spacing_ns": 250_000_000,
+                "conditions": measurements,
+            }
+        return result
     except (OSError, subprocess.SubprocessError, KeyError, IndexError, TypeError, ValueError, RuntimeError):
         pass
     raise RuntimeError(f"WAL failover diagnostic failed during {stage}")
+
+
+def token_service_restart(kube, fixture, uids):
+    """Exercise a fresh authorization after one process replacement on its original Pod and disk."""
+    nodes = _nodes(kube, fixture)
+    ns = diagnostic.namespaced(kube)
+    seed = commission.strict_json(diagnostic.read_bounded(fixture / "records.json", 1 << 20))
+    digest = diagnostic.sha256_bytes(seed[0]["body"].encode())
+    node, original = _target(ns, nodes, uids, "tokend")
+    _require(_read(kube, fixture, uids, digest))
+    _require(_target(ns, nodes, uids, "tokend") == (node, original))
+    # The full CRI ID targets just this verified process. The kubelet owns
+    # replacement. Never retry an ambiguous stop or delete the Pod or volume.
+    started = time.monotonic_ns()
+    _output("docker", "exec", node, "crictl", "stop", "--timeout", "2", original)
+    deadline = started + 120_000_000_000
+    while time.monotonic_ns() < deadline:
+        try:
+            replacement = _target(ns, nodes, uids, "tokend", restarts=1)
+        except (KeyError, TypeError, ValueError):
+            # Readiness is reported before application-level recovery.
+            time.sleep(1)
+            continue
+        _require(replacement[0] == node and replacement[1] != original)
+        if _read(kube, fixture, uids, digest):
+            _require(_target(ns, nodes, uids, "tokend", restarts=1) == replacement)
+            elapsed = time.monotonic_ns() - started
+            _require(0 < elapsed <= 120_000_000_000)
+            return {"same_pod": True, "container_restarts": 1, "fresh_authorized_read": True,
+                    "elapsed_until_verified_ns": elapsed}
+        time.sleep(1)
+    raise RuntimeError("Token Service did not serve a verified fresh read after restart")

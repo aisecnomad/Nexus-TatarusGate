@@ -92,6 +92,28 @@ class Failover(unittest.TestCase):
     def exercise(self):
         return failover.run(self.kube, self.fixture, self.uids)
 
+    def test_restart_requires_one_new_process_and_a_verified_read(self):
+        original, replacement = ("node", "original"), ("node", "replacement")
+        with patch.object(failover, "_target", side_effect=[original, original, ValueError(), replacement,
+                                                            replacement]) as target, \
+                patch.object(failover, "_read", side_effect=[True, True]), \
+                patch.object(failover, "_output") as command, \
+                patch.object(failover, "_nodes", return_value=self.nodes), \
+                patch.object(failover.time, "sleep"):
+            result = failover.token_service_restart(self.kube, self.fixture, self.uids)
+        command.assert_called_once_with("docker", "exec", "node", "crictl", "stop", "--timeout", "2", "original")
+        self.assertEqual(target.call_args.kwargs, {"restarts": 1})
+        self.assertTrue(result["same_pod"] and result["fresh_authorized_read"])
+        self.assertGreater(result["elapsed_until_verified_ns"], 0)
+
+    def test_restart_refuses_to_stop_if_the_original_target_changed(self):
+        with patch.object(failover, "_target", side_effect=[("node", "old"), ("node", "different")]), \
+                patch.object(failover, "_read", return_value=True), \
+                patch.object(failover, "_output") as command, patch.object(failover, "_nodes"):
+            with self.assertRaises(ValueError):
+                failover.token_service_restart(self.kube, self.fixture, self.uids)
+        command.assert_not_called()
+
     def test_each_outage_has_a_probe_on_both_sides_and_a_recovery(self):
         observed = self.exercise()
         self.assertEqual(observed, {"scope": "single-wal-pause", "replicas_exercised": 3,
@@ -113,6 +135,44 @@ class Failover(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(observed))
         self.assertEqual(self.client.call_count, 6)
         self.assertFalse(self.paused)
+
+    def test_collects_the_normal_and_each_verified_pause_with_every_outcome_in_p99(self):
+        rows = [[ns, "ok"] for ns in range(98, 0, -1)] + [[100, "timeout"], [99, "failed"]]
+        states = []
+
+        def observe(kube, fixture, uids, *options, **kwargs):
+            self.assertEqual((kube, fixture, uids), (self.kube, self.fixture, self.uids))
+            if "--sample-read-latency" in options:
+                states.append(set(self.paused))
+                self.assertEqual(options[options.index("--record-body-sha256") + 1],
+                                 failover.diagnostic.sha256_bytes(b"secret"))
+                return {"samples": rows}, 500
+            return self.private
+
+        self.client.side_effect = observe
+        result = failover.run(self.kube, self.fixture, self.uids, measure_latency=True)
+        self.assertEqual(states, [set(), *[{task} for task in self.tasks.values()]])
+        conditions = result["read_latency"]["conditions"]
+        self.assertEqual(set(conditions), {"normal", "wal-0", "wal-1", "wal-2"})
+        for observed in conditions.values():
+            self.assertEqual(observed, {"samples": rows, "p99_ns": 99, "successes": 98})
+        self.assertFalse(self.paused)
+        self.assertNotIn("private", json.dumps(result))
+        self.assertNotIn("secret", json.dumps(result))
+
+    def test_incomplete_or_unsanitized_sample_aborts_and_resumes_the_paused_wal(self):
+        rows = [[1, "ok"] for _ in range(100)]
+        for bad in ({"samples": rows[:-1]}, {"samples": rows, "bearer": "private"},
+                    {"samples": [*rows[:-1], [True, "ok"]]}, {"samples": [*rows[:-1], [1, "private"]]},
+                    subprocess.TimeoutExpired("private", 180)):
+            self.client.side_effect = [({"samples": rows}, 1), self.private,
+                                       bad if isinstance(bad, Exception) else (bad, 1)]
+            with self.subTest(payload=type(bad)), self.assertRaises(RuntimeError) as caught:
+                failover.run(self.kube, self.fixture, self.uids, measure_latency=True)
+            self.assertNotIn("private", str(caught.exception))
+            self.assertIsNone(caught.exception.__context__)
+            self.assertFalse(self.paused)
+            self.assertEqual(self.changes[-2:], [("pause", "a" * 64), ("resume", "a" * 64)])
 
     def test_no_other_cluster_or_command_arguments(self):
         original = self.kube
