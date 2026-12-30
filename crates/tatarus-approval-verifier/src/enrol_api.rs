@@ -67,11 +67,9 @@ impl EnrolmentApi {
     {
         let (mut parts, body) = request.into_parts();
         strip_untrusted_headers(&mut parts.headers, &[]);
-        let path = parts.uri.path().to_owned();
-        let segments: Vec<&str> = path
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-            .collect();
+        let Some(segments) = crate::desk_api::parse_path_segments(&parts.uri) else {
+            return error(StatusCode::NOT_FOUND, "no_such_route");
+        };
         self.route(&parts.method, &segments, body, peer.spiffe_id())
             .await
     }

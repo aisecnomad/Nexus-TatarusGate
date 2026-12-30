@@ -1641,6 +1641,13 @@ impl Rules {
                     approvers,
                     approver_count,
                 }) => {
+                    // Only the user in `sub` may satisfy `@approvers("self")`;
+                    // mirror `tatarus-policy`'s `SelfApprovalWithoutUser` deny
+                    // so an advisor hold cannot be cleared or parked on a
+                    // non-user subject.
+                    if approvers == Approvers::SelfUser && req.sub.as_user().is_none() {
+                        return Break(req.deny(Reason::PolicyError, Stage::Authorize));
+                    }
                     // A verified approval for this rule satisfies its hold (POL-049).
                     if !req.approved_rules.contains(&rule_id) {
                         advisor_hold = Some(Box::new(AdvisorHold {

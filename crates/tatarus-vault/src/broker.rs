@@ -377,6 +377,38 @@ impl SecretBindingKey {
     }
 }
 
+/// Reservation returned by [`VaultBroker::begin_release_verified`] so the
+/// caller can release any broker lock before calling [`ExternalVaultPort`],
+/// then finalize via [`VaultBroker::finish_release`] or release the slot via
+/// [`VaultBroker::abort_release`].
+#[derive(Debug)]
+pub struct PendingVaultRelease {
+    single_use: Option<(SingleUseKey, UnixMillis)>,
+    route_kind: RouteKind,
+    target_backend: BackendName,
+    secret_ref: VaultSecretRef,
+    lease_key: ModelLeaseKey,
+    proof_expires_at: UnixMillis,
+    now: UnixMillis,
+    tracker_now: UnixMillis,
+    allow_model_lease: bool,
+    started: Instant,
+}
+
+impl PendingVaultRelease {
+    /// Returns the validated secret reference to fetch from the external vault.
+    #[must_use]
+    pub const fn secret_ref(&self) -> &VaultSecretRef {
+        &self.secret_ref
+    }
+
+    /// Returns the proof expiry timestamp bounding tool-route credential TTLs.
+    #[must_use]
+    pub const fn proof_expires_at(&self) -> UnixMillis {
+        self.proof_expires_at
+    }
+}
+
 /// Egress credential broker coordinating external vault adapters (`PRIN-133`,
 /// `ARCH-071`, `ARCH-072`, `ARCH-176..179`, `DEP-120..122`, `RMP-058`).
 pub struct VaultBroker {
@@ -387,6 +419,11 @@ pub struct VaultBroker {
     approval_required_routes: BTreeSet<(BackendName, SecretBindingKey)>,
     route_approval_digests: BTreeMap<(BackendName, SecretBindingKey), Sha256Digest>,
     consumed_single_use: BTreeMap<SingleUseKey, UnixMillis>,
+    /// Single-use proofs currently reserved while an external vault fetch is
+    /// running without holding the broker lock. Counts toward total and
+    /// per-tenant capacity and blocks concurrent replay until finished,
+    /// aborted, or expired.
+    in_flight_single_use: BTreeMap<SingleUseKey, UnixMillis>,
     tracked_per_tenant: BTreeMap<String, usize>,
     /// The latest `now` of any release that reached the single-use tracker. The
     /// tracker reads time through it, so a caller whose clock reads earlier than
@@ -415,6 +452,7 @@ impl VaultBroker {
             approval_required_routes: BTreeSet::new(),
             route_approval_digests: BTreeMap::new(),
             consumed_single_use: BTreeMap::new(),
+            in_flight_single_use: BTreeMap::new(),
             tracked_per_tenant: BTreeMap::new(),
             tracker_clock: UnixMillis::EPOCH,
             approval_hasher: None,
@@ -559,67 +597,94 @@ impl VaultBroker {
         self.release_with_model_lease(request, vault, now, true)
     }
 
-    fn release_with_model_lease(
+    /// Validates all authorization, binding, approval, and single-use tracker
+    /// invariants without performing external vault I/O. Returns a
+    /// [`PendingVaultRelease`] reservation so callers may drop any broker lock
+    /// before calling [`ExternalVaultPort::fetch_short_lived_credential`], then
+    /// complete via [`Self::finish_release`] or cancel via
+    /// [`Self::abort_release`].
+    ///
+    /// # Errors
+    /// Returns [`ReleaseOutcome::Denied`], [`ReleaseOutcome::Outage`], or
+    /// [`ReleaseOutcome::NotRequired`] when release cannot proceed.
+    pub fn begin_release_verified(
+        &mut self,
+        request: &VerifiedCredentialReleaseRequest<'_>,
+        now: UnixMillis,
+    ) -> Result<PendingVaultRelease, ReleaseOutcome> {
+        let inner_request = CredentialReleaseRequest {
+            caller_role: request.caller_role,
+            route_kind: request.route_kind,
+            target_backend: request.target_backend,
+            requires_brokered_credential: request.requires_brokered_credential,
+            secret_ref: request.secret_ref,
+            proof: request.proof.map(VerifiedReleaseProof::as_proof),
+            required_approval_digest: request.required_approval_digest,
+            action_digest: request.action_digest,
+        };
+        self.begin_release_internal(&inner_request, now, true)
+    }
+
+    fn begin_release_internal(
         &mut self,
         request: &CredentialReleaseRequest<'_>,
-        vault: &mut dyn ExternalVaultPort,
         now: UnixMillis,
         allow_model_lease: bool,
-    ) -> ReleaseOutcome {
+    ) -> Result<PendingVaultRelease, ReleaseOutcome> {
         // 1. Direct agent read is ALWAYS forbidden (`PRIN-133`, `ARCH-072`).
         if !request.caller_role.may_release() {
-            return ReleaseOutcome::Denied {
+            return Err(ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyDenied,
                 detail: VaultDenyReason::DirectAgentReadForbidden,
-            };
+            });
         }
 
         // 2. Uncredentialed route makes zero vault calls (`ARCH-179`).
         if !request.requires_brokered_credential {
-            return ReleaseOutcome::NotRequired;
+            return Err(ReleaseOutcome::NotRequired);
         }
 
         let Some(secret_ref) = request.secret_ref else {
-            return ReleaseOutcome::Denied {
+            return Err(ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyError,
                 detail: VaultDenyReason::MissingSecretRef,
-            };
+            });
         };
 
         // 3. Validate delegation token or call handle (`ARCH-176`).
         let Some(proof) = request.proof else {
-            return ReleaseOutcome::Denied {
+            return Err(ReleaseOutcome::Denied {
                 http_status: 401,
                 reason: Reason::InvalidToken,
                 detail: VaultDenyReason::MissingProof,
-            };
+            });
         };
         if proof.is_revoked() {
-            return ReleaseOutcome::Denied {
+            return Err(ReleaseOutcome::Denied {
                 http_status: 401,
                 reason: Reason::Revoked,
                 detail: VaultDenyReason::RevokedProof,
-            };
+            });
         }
         if now.0 >= proof.expires_at().0 {
-            return ReleaseOutcome::Denied {
+            return Err(ReleaseOutcome::Denied {
                 http_status: 401,
                 reason: Reason::InvalidToken,
                 detail: VaultDenyReason::ExpiredProof,
-            };
+            });
         }
         let proof_id = match proof {
             ReleaseProof::CallHandle(handle) => handle.handle_id.as_str(),
             ReleaseProof::DelegationToken(token) => token.token_id.as_str(),
         };
         if !is_valid_proof_id(proof_id) {
-            return ReleaseOutcome::Denied {
+            return Err(ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyError,
                 detail: VaultDenyReason::MalformedProof,
-            };
+            });
         }
         let single_use = single_use_entry(proof);
         // The tracker's time never runs backwards: an entry evicted at a later
@@ -628,18 +693,18 @@ impl VaultBroker {
         let tracker_now = self.tracker_clock;
         if let Some((_, expires_at)) = &single_use {
             if tracker_now.0 >= expires_at.0 {
-                return ReleaseOutcome::Denied {
+                return Err(ReleaseOutcome::Denied {
                     http_status: 401,
                     reason: Reason::InvalidToken,
                     detail: VaultDenyReason::ExpiredProof,
-                };
+                });
             }
             if expires_at.0 > tracker_now.plus(MAX_SINGLE_USE_PROOF_LIFETIME).0 {
-                return ReleaseOutcome::Denied {
+                return Err(ReleaseOutcome::Denied {
                     http_status: 401,
                     reason: Reason::InvalidToken,
                     detail: VaultDenyReason::ProofOutlivesMintBound,
-                };
+                });
             }
         }
         self.evict_expired_single_use(tracker_now);
@@ -648,35 +713,38 @@ impl VaultBroker {
                 proof,
                 ReleaseProof::CallHandle(handle) if handle.already_consumed
             );
-            if handle_flagged
-                || self
-                    .consumed_single_use
-                    .get(key)
-                    .is_some_and(|exp| exp.0 > tracker_now.0)
-            {
-                return ReleaseOutcome::Denied {
+            let already_consumed = self
+                .consumed_single_use
+                .get(key)
+                .is_some_and(|exp| exp.0 > tracker_now.0);
+            let already_in_flight = self
+                .in_flight_single_use
+                .get(key)
+                .is_some_and(|exp| exp.0 > tracker_now.0);
+            if handle_flagged || already_consumed || already_in_flight {
+                return Err(ReleaseOutcome::Denied {
                     http_status: 401,
                     reason: Reason::InvalidToken,
                     detail: match key.0 {
                         SingleUseKind::CallHandle => VaultDenyReason::ConsumedCallHandle,
                         SingleUseKind::DelegationToken => VaultDenyReason::ConsumedDelegationToken,
                     },
-                };
+                });
             }
         }
         if proof.target_backend() != request.target_backend {
-            return ReleaseOutcome::Denied {
+            return Err(ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyDenied,
                 detail: VaultDenyReason::AudienceMismatch,
-            };
+            });
         }
         if proof.tenant_id() != secret_ref.tenant_id() {
-            return ReleaseOutcome::Denied {
+            return Err(ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyDenied,
                 detail: VaultDenyReason::TenantMismatch,
-            };
+            });
         }
 
         // 3b. Enforce `VaultSecretRef` -> `BackendName` binding (`TG-AUD-017`).
@@ -686,30 +754,30 @@ impl VaultBroker {
         if let Some(bound) = ref_bound_backend
             && bound != request.target_backend
         {
-            return ReleaseOutcome::Denied {
+            return Err(ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyDenied,
                 detail: VaultDenyReason::SecretBackendMismatch,
-            };
+            });
         }
         if let Some(bound) = registered_backend
             && bound != request.target_backend
         {
-            return ReleaseOutcome::Denied {
+            return Err(ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyDenied,
                 detail: VaultDenyReason::SecretBackendMismatch,
-            };
+            });
         }
         if self.strict_backend_binding
             && ref_bound_backend.is_none()
             && registered_backend.is_none()
         {
-            return ReleaseOutcome::Denied {
+            return Err(ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyDenied,
                 detail: VaultDenyReason::SecretBackendMismatch,
-            };
+            });
         }
 
         // 3c. Enforce server-side approval policy (`NTG-SWARM-002`, `CCA-005`).
@@ -724,11 +792,11 @@ impl VaultBroker {
             let (Some(hasher), Some(action_digest)) =
                 (self.approval_hasher, request.action_digest.as_ref())
             else {
-                return ReleaseOutcome::Denied {
+                return Err(ReleaseOutcome::Denied {
                     http_status: 403,
                     reason: Reason::PolicyDenied,
                     detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
-                };
+                });
             };
             let recomputed = compute_call_approval_digest(
                 secret_ref.tenant_id(),
@@ -742,11 +810,11 @@ impl VaultBroker {
                     .required_approval_digest
                     .is_some_and(|echo| echo != recomputed)
             {
-                return ReleaseOutcome::Denied {
+                return Err(ReleaseOutcome::Denied {
                     http_status: 403,
                     reason: Reason::PolicyDenied,
                     detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
-                };
+                });
             }
             Some(recomputed)
         } else {
@@ -756,11 +824,11 @@ impl VaultBroker {
         if let Some(expected_digest) = expected_digest
             && proof.approval_digest() != Some(expected_digest)
         {
-            return ReleaseOutcome::Denied {
+            return Err(ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyDenied,
                 detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
-            };
+            });
         }
 
         // 3d. A new single-use proof cannot be tracked once the tracker, or its
@@ -769,17 +837,66 @@ impl VaultBroker {
         if let Some((key, _)) = &single_use
             && let Some(full) = self.single_use_tracker_refusal_for(key)
         {
-            return ReleaseOutcome::Outage(VaultOutage {
+            return Err(ReleaseOutcome::Outage(VaultOutage {
                 http_status: 503,
                 retry_after_secs: DEFAULT_VAULT_RETRY_AFTER_SECS,
                 reason: Reason::DependencyUnavailable,
                 detail: full,
-            });
+            }));
         }
 
-        // 4. Call external vault with strict 250 ms monotonic deadline (`DEP-120`, `TG-AUD-057`).
-        let started = Instant::now();
-        let live_res = match vault.fetch_short_lived_credential(secret_ref, VAULT_DEADLINE) {
+        if let Some((key, expires_at)) = &single_use {
+            let tenant = key.1.clone();
+            if self
+                .in_flight_single_use
+                .insert(key.clone(), *expires_at)
+                .is_none()
+            {
+                let held = self.tracked_per_tenant.entry(tenant).or_insert(0);
+                *held = held.saturating_add(1);
+            }
+        }
+
+        Ok(PendingVaultRelease {
+            single_use,
+            route_kind: request.route_kind,
+            target_backend: request.target_backend.clone(),
+            secret_ref: secret_ref.clone(),
+            lease_key: ModelLeaseKey::new(request, secret_ref),
+            proof_expires_at: proof.expires_at(),
+            now,
+            tracker_now,
+            allow_model_lease,
+            started: Instant::now(),
+        })
+    }
+
+    /// Completes a [`PendingVaultRelease`] after the caller finishes
+    /// [`ExternalVaultPort::fetch_short_lived_credential`] without holding the
+    /// broker lock.
+    pub fn finish_release(
+        &mut self,
+        pending: PendingVaultRelease,
+        raw_reply: Result<RawVaultReply, VaultError>,
+        finish_now: UnixMillis,
+    ) -> ReleaseOutcome {
+        let PendingVaultRelease {
+            single_use,
+            route_kind,
+            target_backend,
+            secret_ref,
+            lease_key,
+            proof_expires_at,
+            now,
+            tracker_now,
+            allow_model_lease,
+            started,
+        } = pending;
+        let effective_now = UnixMillis(finish_now.0.max(now.0));
+        let proof_expired = effective_now >= proof_expires_at;
+        // 4. Enforce strict 250 ms monotonic deadline and credential compliance
+        //    (`DEP-120`, `TG-AUD-057`, `ARCH-177`).
+        let live_res = match raw_reply {
             Ok(mut raw) if raw.elapsed.max(started.elapsed()) <= VAULT_DEADLINE => {
                 EgressCredential::new(
                     &raw.header_name,
@@ -787,12 +904,12 @@ impl VaultBroker {
                     std::mem::take(&mut raw.secret),
                     raw.kind,
                     raw.expires_at,
-                    now,
+                    effective_now,
                     self.max_credential_ttl,
                 )
                 .map(|mut cred| {
-                    if request.route_kind == RouteKind::ToolBackend || !allow_model_lease {
-                        cred.clamp_expiry(proof.expires_at());
+                    if route_kind == RouteKind::ToolBackend || !allow_model_lease {
+                        cred.clamp_expiry(proof_expires_at);
                     }
                     cred
                 })
@@ -802,18 +919,48 @@ impl VaultBroker {
             Err(err) => Err(err),
         };
 
+        self.tracker_clock = UnixMillis(self.tracker_clock.0.max(tracker_now.0).max(effective_now.0));
+        let finalize_now = self.tracker_clock;
+
+        if let Err(ref err) = live_res
+            && matches!(
+                err,
+                VaultError::SecretNotFound | VaultError::NonCompliantCredential(_)
+            )
+        {
+            // A missing or invalid grant invalidates every role's lease even if the proof expired.
+            self.model_leases
+                .retain(|key, _| key.backend != target_backend || key.secret != secret_ref);
+        }
+
+        if proof_expired {
+            self.release_in_flight_proof(single_use);
+            let detail = match live_res {
+                Err(err @ (VaultError::SecretNotFound | VaultError::NonCompliantCredential(_))) => {
+                    err
+                }
+                _ => VaultError::Timeout,
+            };
+            return ReleaseOutcome::Outage(VaultOutage {
+                http_status: 503,
+                retry_after_secs: DEFAULT_VAULT_RETRY_AFTER_SECS,
+                reason: Reason::DependencyUnavailable,
+                detail,
+            });
+        }
+
         match live_res {
             Ok(cred) => {
-                self.record_consumed_proof(single_use, tracker_now);
+                self.promote_in_flight_proof(single_use, finalize_now);
                 // Only model routes record a single 60-second outage lease (`DEP-122`).
-                if allow_model_lease && request.route_kind == RouteKind::ModelProvider {
-                    let max_lease_end = now.plus(MODEL_ROUTE_OUTAGE_LEASE);
+                if allow_model_lease && route_kind == RouteKind::ModelProvider {
+                    let max_lease_end = effective_now.plus(MODEL_ROUTE_OUTAGE_LEASE);
                     let lease_expires_at = UnixMillis(cred.expires_at().0.min(max_lease_end.0));
                     let lease_cred = cred.clone_for_model_lease(cred.expires_at());
                     self.store_model_lease(
-                        ModelLeaseKey::new(request, secret_ref),
+                        lease_key,
                         ModelLeaseEntry {
-                            issued_at: now,
+                            issued_at: effective_now,
                             credential: lease_cred,
                             lease_expires_at,
                         },
@@ -828,40 +975,29 @@ impl VaultBroker {
                 // 5. Outage handling:
                 //    - Tool routes ALWAYS fail closed 503 (`DEP-121`).
                 //    - Model routes continue on ONE existing 60-second lease
-                //      ONLY while `now <= lease_expires_at` (`DEP-122`).
-                if matches!(
-                    err,
-                    VaultError::SecretNotFound | VaultError::NonCompliantCredential(_)
-                ) {
-                    // A missing or invalid grant invalidates every role's lease.
-                    self.model_leases.retain(|key, _| {
-                        &key.backend != request.target_backend || &key.secret != secret_ref
-                    });
-                }
+                //      ONLY while `effective_now <= lease_expires_at` (`DEP-122`).
                 if allow_model_lease
-                    && request.route_kind == RouteKind::ModelProvider
+                    && route_kind == RouteKind::ModelProvider
                     && matches!(err, VaultError::Unavailable | VaultError::Timeout)
+                    && let Some(entry) = self.model_leases.get(&lease_key)
                 {
-                    let lease_key = ModelLeaseKey::new(request, secret_ref);
-                    if let Some(entry) = self.model_leases.get(&lease_key) {
-                        if now < entry.issued_at
-                            || now > entry.lease_expires_at
-                            || now >= entry.credential.expires_at()
-                        {
-                            self.model_leases.remove(&lease_key);
-                        } else {
-                            let credential = entry
-                                .credential
-                                .clone_for_model_lease(entry.lease_expires_at);
-                            self.record_consumed_proof(single_use, tracker_now);
-                            return ReleaseOutcome::Released {
-                                credential,
-                                served_from_model_lease: true,
-                            };
-                        }
+                    if effective_now < entry.issued_at
+                        || effective_now > entry.lease_expires_at
+                        || effective_now >= entry.credential.expires_at()
+                    {
+                        self.model_leases.remove(&lease_key);
+                    } else {
+                        let credential = entry
+                            .credential
+                            .clone_for_model_lease(entry.lease_expires_at);
+                        self.promote_in_flight_proof(single_use, finalize_now);
+                        return ReleaseOutcome::Released {
+                            credential,
+                            served_from_model_lease: true,
+                        };
                     }
                 }
-
+                self.release_in_flight_proof(single_use);
                 ReleaseOutcome::Outage(VaultOutage {
                     http_status: 503,
                     retry_after_secs: DEFAULT_VAULT_RETRY_AFTER_SECS,
@@ -870,6 +1006,27 @@ impl VaultBroker {
                 })
             }
         }
+    }
+
+    /// Cancels a [`PendingVaultRelease`] before calling [`ExternalVaultPort`],
+    /// immediately freeing its single-use reservation.
+    pub fn abort_release(&mut self, pending: PendingVaultRelease) {
+        self.release_in_flight_proof(pending.single_use);
+    }
+
+    fn release_with_model_lease(
+        &mut self,
+        request: &CredentialReleaseRequest<'_>,
+        vault: &mut dyn ExternalVaultPort,
+        now: UnixMillis,
+        allow_model_lease: bool,
+    ) -> ReleaseOutcome {
+        let pending = match self.begin_release_internal(request, now, allow_model_lease) {
+            Ok(pending) => pending,
+            Err(outcome) => return outcome,
+        };
+        let raw = vault.fetch_short_lived_credential(pending.secret_ref(), VAULT_DEADLINE);
+        self.finish_release(pending, raw, now)
     }
 
     /// Drops the entries that expired by `now`, the tracker's own clock, and
@@ -883,17 +1040,30 @@ impl VaultBroker {
             }
             live
         });
+        self.in_flight_single_use.retain(|(_, tenant, _), exp| {
+            let live = exp.0 > now.0;
+            if !live {
+                release_tenant_entry(per_tenant, tenant);
+            }
+            live
+        });
     }
 
     /// Why recording `key` would be refused: the tracker holds
-    /// [`MAX_TRACKED_CALL_HANDLES`] entries, or the key's tenant holds
-    /// [`MAX_TRACKED_PER_TENANT`]. Callers must have run
+    /// [`MAX_TRACKED_CALL_HANDLES`] entries (consumed plus in-flight), or the
+    /// key's tenant holds [`MAX_TRACKED_PER_TENANT`]. Callers must have run
     /// [`Self::evict_expired_single_use`] first.
     fn single_use_tracker_refusal_for(&self, key: &SingleUseKey) -> Option<VaultError> {
-        if self.consumed_single_use.contains_key(key) {
+        if self.consumed_single_use.contains_key(key) || self.in_flight_single_use.contains_key(key)
+        {
             return None;
         }
-        if self.consumed_single_use.len() >= MAX_TRACKED_CALL_HANDLES {
+        if self
+            .consumed_single_use
+            .len()
+            .saturating_add(self.in_flight_single_use.len())
+            >= MAX_TRACKED_CALL_HANDLES
+        {
             return Some(VaultError::CallHandleTrackerFull);
         }
         let (_, tenant, _) = key;
@@ -903,10 +1073,9 @@ impl VaultBroker {
         None
     }
 
-    /// Records a redeemed single-use proof. Never evicts a live entry: capacity
-    /// is guaranteed by [`Self::single_use_tracker_refusal_for`], checked before
-    /// the credential was released (`CCA-005`, `CCA-015`).
-    fn record_consumed_proof(
+    /// Moves a reserved single-use proof from `in_flight_single_use` to
+    /// `consumed_single_use` without leaking or double-counting tenant share.
+    fn promote_in_flight_proof(
         &mut self,
         single_use: Option<(SingleUseKey, UnixMillis)>,
         now: UnixMillis,
@@ -914,9 +1083,21 @@ impl VaultBroker {
         if let Some((key, expires_at)) = single_use {
             self.evict_expired_single_use(now);
             let tenant = key.1.clone();
-            if self.consumed_single_use.insert(key, expires_at).is_none() {
+            if self.in_flight_single_use.remove(&key).is_some() {
+                release_tenant_entry(&mut self.tracked_per_tenant, &tenant);
+            }
+            if expires_at.0 > now.0 && self.consumed_single_use.insert(key, expires_at).is_none() {
                 let held = self.tracked_per_tenant.entry(tenant).or_insert(0);
                 *held = held.saturating_add(1);
+            }
+        }
+    }
+
+    fn release_in_flight_proof(&mut self, single_use: Option<(SingleUseKey, UnixMillis)>) {
+        if let Some((key, _)) = single_use {
+            let tenant = key.1.clone();
+            if self.in_flight_single_use.remove(&key).is_some() {
+                release_tenant_entry(&mut self.tracked_per_tenant, &tenant);
             }
         }
     }
@@ -1021,5 +1202,157 @@ impl ExternalVaultPort for InMemoryExternalVault {
             expires_at: entry.expires_at,
             elapsed: self.simulated_latency,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{CallHandleProof, ExternalVaultKind};
+    use tatarus_core::{EnforcementMode, Subject};
+
+    fn test_backend() -> BackendName {
+        BackendName::parse("stripe-api").unwrap()
+    }
+
+    fn test_ref() -> VaultSecretRef {
+        VaultSecretRef::new(
+            ExternalVaultKind::HashiCorpVault,
+            "tenant-a",
+            "prod/stripe/api-key",
+        )
+        .unwrap()
+        .with_bound_backend(test_backend())
+    }
+
+    fn test_handle(id: &str, expires_at: UnixMillis) -> ReleaseProof {
+        ReleaseProof::CallHandle(CallHandleProof {
+            handle_id: id.to_owned(),
+            subject: Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap(),
+            tenant_id: "tenant-a".to_owned(),
+            target_backend: test_backend(),
+            expires_at,
+            revoked: false,
+            already_consumed: false,
+            approval_digest: None,
+        })
+    }
+
+    fn make_req<'a>(
+        backend: &'a BackendName,
+        sref: &'a VaultSecretRef,
+        proof: &'a ReleaseProof,
+    ) -> CredentialReleaseRequest<'a> {
+        CredentialReleaseRequest {
+            caller_role: CallerRole::from_authenticated_egress(Some(EnforcementMode::Gateway)),
+            route_kind: RouteKind::ToolBackend,
+            target_backend: backend,
+            requires_brokered_credential: true,
+            secret_ref: Some(sref),
+            proof: Some(proof),
+            required_approval_digest: None,
+            action_digest: None,
+        }
+    }
+
+    fn ok_reply(expires_at: UnixMillis) -> Result<RawVaultReply, VaultError> {
+        Ok(RawVaultReply {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: "ephemeral-secret-value".to_owned(),
+            kind: CredentialKind::ShortLivedAccessToken,
+            expires_at,
+            elapsed: Duration::from_millis(5),
+        })
+    }
+
+    #[test]
+    fn in_flight_reservation_blocks_concurrent_replay_and_frees_on_abort_or_outage() {
+        let t0 = UnixMillis(1_800_000_000_000);
+        let exp = t0.plus(Duration::from_secs(30));
+        let backend = test_backend();
+        let sref = test_ref();
+        let proof = test_handle("hdl-inflight-001", exp);
+        let req = make_req(&backend, &sref, &proof);
+        let mut broker = VaultBroker::default();
+
+        // First caller reserves the handle while fetching without holding the broker lock.
+        let pending = broker
+            .begin_release_internal(&req, t0, true)
+            .expect("first begin should reserve");
+        assert_eq!(broker.in_flight_single_use.len(), 1);
+        assert_eq!(broker.tracked_per_tenant.get("tenant-a").copied(), Some(1));
+
+        // Concurrent replay while in flight must be rejected.
+        let replay = broker.begin_release_internal(&req, t0, true);
+        assert!(matches!(
+            replay,
+            Err(ReleaseOutcome::Denied {
+                detail: VaultDenyReason::ConsumedCallHandle,
+                ..
+            })
+        ));
+
+        // Abort frees the slot immediately without leaking tenant share.
+        broker.abort_release(pending);
+        assert!(broker.in_flight_single_use.is_empty());
+        assert!(!broker.tracked_per_tenant.contains_key("tenant-a"));
+
+        // Transient outage also frees the slot for retry.
+        let pending = broker
+            .begin_release_internal(&req, t0, true)
+            .expect("retry after abort");
+        let outage = broker.finish_release(pending, Err(VaultError::Unavailable));
+        assert!(matches!(outage, ReleaseOutcome::Outage(_)));
+        assert!(broker.in_flight_single_use.is_empty());
+        assert!(!broker.tracked_per_tenant.contains_key("tenant-a"));
+
+        // Success promotes in-flight -> consumed with tenant count staying 1 (no double-count).
+        let pending = broker
+            .begin_release_internal(&req, t0, true)
+            .expect("retry after outage");
+        let released = broker.finish_release(pending, ok_reply(t0.plus(Duration::from_secs(60))));
+        assert!(matches!(released, ReleaseOutcome::Released { .. }));
+        assert!(broker.in_flight_single_use.is_empty());
+        assert_eq!(broker.consumed_single_use.len(), 1);
+        assert_eq!(broker.tracked_per_tenant.get("tenant-a").copied(), Some(1));
+
+        // Replay after completion remains denied.
+        assert!(matches!(
+            broker.begin_release_internal(&req, t0, true),
+            Err(ReleaseOutcome::Denied {
+                detail: VaultDenyReason::ConsumedCallHandle,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn dropped_in_flight_reservation_evicts_after_expiry() {
+        let t0 = UnixMillis(1_800_000_000_000);
+        let exp = t0.plus(Duration::from_secs(10));
+        let backend = test_backend();
+        let sref = test_ref();
+        let proof = test_handle("hdl-dropped-001", exp);
+        let req = make_req(&backend, &sref, &proof);
+        let mut broker = VaultBroker::default();
+
+        // Simulate caller panic/drop without calling finish_release or abort_release.
+        let dropped = broker
+            .begin_release_internal(&req, t0, true)
+            .expect("reserve");
+        drop(dropped);
+        assert_eq!(broker.in_flight_single_use.len(), 1);
+        assert_eq!(broker.tracked_per_tenant.get("tenant-a").copied(), Some(1));
+
+        // Once the tracker clock reaches expiry, eviction frees both map and tenant share.
+        let other = test_handle("hdl-other-002", exp.plus(Duration::from_secs(20)));
+        let other_req = make_req(&backend, &sref, &other);
+        let pending = broker
+            .begin_release_internal(&other_req, exp.plus(Duration::from_secs(1)), true)
+            .expect("expired in-flight entry must not block new proof");
+        broker.abort_release(pending);
+        assert!(broker.in_flight_single_use.is_empty());
+        assert!(!broker.tracked_per_tenant.contains_key("tenant-a"));
     }
 }

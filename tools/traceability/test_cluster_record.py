@@ -440,7 +440,7 @@ class Containers(unittest.TestCase):
         proc = next(p for p in pods["items"] if p["metadata"]["name"] == "gateway-processor-0")
         opa = next(c for c in proc["spec"]["containers"] if c["name"] == "opa")
         opa["args"].append("--set=decision_logs.console=true")
-        with self.assertRaisesRegex(ValueError, "opa passes unexpected override flags"):
+        with self.assertRaisesRegex(ValueError, "opa passes unexpected arguments"):
             cluster.check(nodes, pods, deployment=armed)
 
         # receipt-ledger must keep `serve` directly after `receipt-ledger`.
@@ -448,7 +448,7 @@ class Containers(unittest.TestCase):
         proc = next(p for p in pods["items"] if p["metadata"]["name"] == "gateway-processor-0")
         ledger = next(c for c in proc["spec"]["containers"] if c["name"] == "receipt-ledger")
         ledger["args"] = ["receipt-ledger", "--processor-uid", "10011", "serve"] + ledger["args"][2:]
-        with self.assertRaisesRegex(ValueError, "not started with the chart's subcommand"):
+        with self.assertRaisesRegex(ValueError, "receipt-ledger passes unexpected arguments"):
             cluster.check(nodes, pods, deployment=armed)
 
     def test_the_nodes_run_the_kubernetes_version_of_the_manifest(self):
