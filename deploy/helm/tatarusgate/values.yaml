@@ -19,6 +19,10 @@ revocationCluster: pilot
 refreshWorkingCertificates: false
 # Isolated evaluation only. Log local monotonic timestamps for new durable kills.
 revocationDrillTiming: false
+# Isolated evaluation only. Inspect one verified read with no token export.
+testEnvironmentDelegationCheck: false
+# Only for the disposable test deployment. One pair of policy input digests.
+testEnvironmentPublicationCheck: false
 identities:
   agent: spiffe://tatarus.example/ns/agents/sa/agent
   gateway: spiffe://tatarus.example/ns/gateway/sa/envoy

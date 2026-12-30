@@ -85,6 +85,7 @@ struct PendingList {
     tools: BTreeSet<ToolName>,
     policy: Arc<PolicyStore>,
     token: TokenFacts,
+    publication: Option<Box<super::publication::Observation>>,
 }
 
 /// Gate 4 owns the one verified request and its exact upstream representation.
@@ -714,11 +715,19 @@ impl RoutePorts {
             .map_err(|_| unavailable(trace, 1))?;
         let now = self.still_current(call, &verified.claims)?;
         let candidates = self.callable_tools(call, admitted, resolved, verified, &served, now)?;
+        let mut publication =
+            self.shared.publication.as_ref().and_then(|check| {
+                check.begin(&self.trust.roots, &verified.claims, candidates.len())
+            });
         let visible: BTreeSet<ToolName> = candidates
             .iter()
             .filter(|tool| {
                 let input = self.listing_input(resolved, verified, tool, now);
-                matches!(evaluate(&policy, &input), Decision::Allow(_))
+                let decision = evaluate(&policy, &input);
+                if let Some(sample) = &mut publication {
+                    sample.observe(&input, &decision);
+                }
+                matches!(decision, Decision::Allow(_))
             })
             .map(|tool| tool.name.clone())
             .collect();
@@ -744,6 +753,7 @@ impl RoutePorts {
         self.pending_list = Some(PendingList {
             tools: visible,
             policy,
+            publication,
             token: admitted
                 .token()
                 .cloned()
@@ -1392,6 +1402,11 @@ impl RequestSink for RoutePorts {
         };
         // Keep the list in place so selectors() includes every visible tool.
         let result = self.release_list(call, list);
+        if result.is_ok()
+            && let Some(sample) = &list.publication
+        {
+            sample.publish();
+        }
         self.pending_list = None;
         result
     }

@@ -133,6 +133,50 @@ pub struct Target {
     pub external_sink: bool,
 }
 
+/// Why the final child claims exceed the verified parent or destination grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ChildBoundsError {
+    /// The child belongs to another parent context or destination.
+    #[error("child context or destination differs")]
+    BindingMismatch,
+    /// The destination does not grant the child this scope.
+    #[error("child scope exceeds grant")]
+    ScopeExceedsGrant,
+    /// The child would remain valid after its parent expires.
+    #[error("child expiry exceeds parent")]
+    ExpiryExceedsParent,
+}
+
+impl Target {
+    /// Recheck the final claims before signing. The full exchange additionally
+    /// checks the tree, prior visits to this audience, approvals and hop budget.
+    ///
+    /// # Errors
+    /// Returns the exact binding, scope or expiry violation.
+    pub fn check_child_bounds(
+        &self,
+        parent: &DelegationClaims,
+        child: &DelegationClaims,
+    ) -> Result<(), ChildBoundsError> {
+        if child.aud != self.resource
+            || child.iss != parent.iss
+            || child.txn != parent.txn
+            || child.sub != parent.sub
+        {
+            return Err(ChildBoundsError::BindingMismatch);
+        }
+        if !child.scope.is_within(&self.policy_max)
+            || (child.aud == parent.aud && !child.scope.is_within(&parent.scope))
+        {
+            return Err(ChildBoundsError::ScopeExceedsGrant);
+        }
+        if child.exp > parent.exp {
+            return Err(ChildBoundsError::ExpiryExceedsParent);
+        }
+        Ok(())
+    }
+}
+
 /// What the Token Service read before the exchange.
 ///
 /// Every field is a value already read from its source. A source the Token
@@ -510,6 +554,40 @@ mod tests {
             act: None,
             approval: None,
         }
+    }
+
+    #[test]
+    fn final_child_is_bounded_by_its_own_destination_and_parent() {
+        let parent = parent();
+        let mut child = parent.clone();
+        child.aud = ResourceUri::parse("https://records.internal/mcp").unwrap();
+        child.scope = Scope::parse("records:read").unwrap();
+        let mut target = Target {
+            resource: child.aud.clone(),
+            kind: CalleeKind::ToolServer,
+            policy_max: child.scope.clone(),
+            destructive: BTreeSet::new(),
+            high_assurance: false,
+            external_sink: false,
+        };
+        let check = |candidate: &DelegationClaims| target.check_child_bounds(&parent, candidate);
+        assert_eq!(check(&child), Ok(()));
+        assert_eq!(check(&parent), Err(ChildBoundsError::BindingMismatch));
+        let mut late = child.clone();
+        late.iat = parent.iat + 1;
+        late.exp = parent.exp + 1;
+        assert_eq!(check(&late), Err(ChildBoundsError::ExpiryExceedsParent));
+        child.scope = Scope::parse("records:read records:write").unwrap();
+        assert_eq!(check(&child), Err(ChildBoundsError::ScopeExceedsGrant));
+
+        // A catalog permission cannot restore scope lost at this audience.
+        target.resource = parent.aud.clone();
+        child.aud = parent.aud.clone();
+        target.policy_max = child.scope.clone();
+        assert_eq!(
+            target.check_child_bounds(&parent, &child),
+            Err(ChildBoundsError::ScopeExceedsGrant)
+        );
     }
 
     /// A parent that `verify` would refuse never reaches `exchange` through

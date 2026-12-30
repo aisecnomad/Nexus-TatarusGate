@@ -337,6 +337,30 @@ class CompositeChartTests(unittest.TestCase):
             },
         )
 
+    def test_delegation_checks_are_opt_in_and_confined_to_the_evaluation_connector(self) -> None:
+        def enabled(documents):
+            return [c["name"] for d in documents if d["kind"] in ("StatefulSet", "Deployment")
+                    for c in d["spec"]["template"]["spec"]["containers"]
+                    for arg in c.get("args", []) if arg == "--test-environment-delegation-check"]
+
+        flag = {"testEnvironmentDelegationCheck": True}
+        self.assertEqual(enabled(self.documents), [])
+        self.assertEqual(enabled(render(flag)), ["connector"])
+        self.assertIn("requires an isolated evaluation deployment",
+                      refusal({**flag, "evaluationAdapters": False, "securityAdaptersConfig": "security.json"}))
+
+    def test_publication_checks_are_opt_in_and_confined_to_the_evaluation_processor(self) -> None:
+        def enabled(documents):
+            return [c["name"] for d in documents if d["kind"] in ("StatefulSet", "Deployment")
+                    for c in d["spec"]["template"]["spec"]["containers"]
+                    for arg in c.get("args", []) if arg == "--test-environment-publication-check"]
+
+        flag = {"testEnvironmentPublicationCheck": True}
+        self.assertEqual(enabled(self.documents), [])
+        self.assertEqual(enabled(render(flag)), ["processor"])
+        self.assertIn("requires an isolated evaluation deployment",
+                      refusal({**flag, "evaluationAdapters": False, "securityAdaptersConfig": "security.json"}))
+
     def test_single_chart_isolated_envoy_deployment_and_distroless_workloads(self) -> None:
         self.assertFalse((ROOT / "charts" / "tatarusgate").exists())
         self.assertFalse((ROOT / "deploy" / "helm" / "commissioned-tatarusgate").exists())
@@ -1668,7 +1692,7 @@ class CompositeChartTests(unittest.TestCase):
                 "status": {
                     "conditions": [{"type": "Ready", "status": "True"}],
                     "containerStatuses": [
-                        {"name": name, "ready": True, "imageID": image} for name, image in containers.items()
+                        {"name": name, "ready": True, "imageID": image, "restartCount": 0} for name, image in containers.items()
                     ],
                 },
             }
@@ -1699,6 +1723,15 @@ class CompositeChartTests(unittest.TestCase):
                     set(receipt), {"gateway", "processor", "connector", "tokend", "revocation", "wal-0", "wal-1", "wal-2", "client", "auditor"}
                 )
                 self.assertEqual(receipt["auditor"]["uid"], "auditor-uid")
+                public = kind_read.public_pods(receipt)
+                self.assertTrue(all(set(item) == {"images"} for item in public.values()))
+                self.assertNotIn("auditor-uid", json.dumps(public))
+                process = inventory["r1a-tokend-0"]["status"]["containerStatuses"][0]
+                for count in (False, None, 1):
+                    process["restartCount"] = count
+                    with self.assertRaisesRegex(RuntimeError, "container restarted"):
+                        kind_read.verified_pods({**inventory, "r1a-auditor": pod}, observed, "envoy", images, stage)
+                process["restartCount"] = 0
                 self.assertEqual(
                     set(receipt["auditor"]["images"]), {"wait"} if stage == "waiting" else {"wait", "stage", "export", "reader"}
                 )

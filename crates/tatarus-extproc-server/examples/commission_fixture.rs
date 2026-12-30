@@ -104,6 +104,7 @@ fn issuer() -> ResourceUri {
 enum FixtureMode {
     Read,
     FloorDenial,
+    PolicyReview(Sha256Digest),
     OfflineWrite,
 }
 
@@ -188,6 +189,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new(base: &Path) -> Self {
+        Self::with_test_signers(base, Vec::new())
+    }
+
+    fn with_test_signers(base: &Path, extra: Vec<TrustSigner>) -> Self {
         let policy = AccessPolicy {
             issuer: token_service_id(),
             revocation: spiffe("tatarus-system", "revocation"),
@@ -222,7 +227,7 @@ impl Fixture {
             not_after: now().plus(window),
         };
         let admin = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-        let doc = TrustRootsDocument {
+        let mut doc = TrustRootsDocument {
             schema: TRUST_ROOTS_SCHEMA.to_owned(),
             version: 1,
             trust_domain: domain(),
@@ -239,6 +244,7 @@ impl Fixture {
                 },
             ],
         };
+        doc.signers.extend(extra);
         let roots_bytes = canonical_bytes_of(&doc).unwrap();
         let roots = TrustRoots::load(&roots_bytes, &sha256(&roots_bytes)).unwrap();
 
@@ -279,6 +285,22 @@ impl Fixture {
         } else {
             tool(READ_TOOL, "records:read", Effect::ReadOnly)
         }];
+        if let FixtureMode::PolicyReview(conformance_report) = mode {
+            // Only the isolated negative control exercises the write definition.
+            // Gate 4 needs the same revision's reviewed connector checks. Neither
+            // the catalog nor the backend grants a write in this installation.
+            backend = backend.with_commit_authorization(tatarus_registry::CommitAuthorization {
+                verifies_approval: true,
+                checks_version: true,
+                records_operation_and_approval: true,
+                conformance_report,
+                image_digest,
+                review_due_at,
+            });
+            backend
+                .tools
+                .push(common::deployment::classified_annotation());
+        }
         if mode == FixtureMode::OfflineWrite {
             let mut annotation = tool("annotate_record", "records:write", Effect::Additive);
             annotation.definition = tatarus_canon::from_serde_json(
@@ -302,7 +324,10 @@ impl Fixture {
         .with_state_isolation(StateIsolation::SingleUser);
         agent_entry.grants = vec![Grant {
             backend: BackendName::parse(CONNECTOR_NAME).unwrap(),
-            scopes: if mode == FixtureMode::OfflineWrite {
+            scopes: if matches!(
+                mode,
+                FixtureMode::OfflineWrite | FixtureMode::PolicyReview(_)
+            ) {
                 vec![scope("records:read"), scope("records:write")]
             } else {
                 vec![scope("records:read")]
@@ -608,7 +633,28 @@ fn generate_read_fixture(mode: FixtureMode) -> Result<()> {
             key.public_key().as_bytes(),
         );
     }
-    let fixture = Fixture::new(&output);
+    // Only this disposable rehearsal needs test signers for a publication
+    // after the first real read. Neither key enters any Pod, config, report
+    // or artifact. These are separate identities under one administrator.
+    let fixture = if matches!(mode, FixtureMode::PolicyReview(_)) {
+        let key_dir = output.join("publication-keys");
+        fs::DirBuilder::new().mode(0o700).create(&key_dir)?;
+        let mut people = Vec::new();
+        for (name, subject) in [("first", "person:7f3a9c04"), ("second", "person:7f3a9c05")] {
+            let seed = Zeroizing::new(tatarus_crypto::random::random_array::<32>()?);
+            let signer = signing_key_from_seed(&seed)?;
+            write(key_dir.join(name), seed.as_ref());
+            people.push(TrustSigner {
+                subject: PersonId::parse(subject)?,
+                key: signer.public_key(),
+                roles: BTreeSet::from([Role::PolicySigner]),
+                not_after: now().plus(Duration::from_secs(3 * 3600)),
+            });
+        }
+        Fixture::with_test_signers(&output, people)
+    } else {
+        Fixture::new(&output)
+    };
     let store = |role: &str, name: &str, data: &[u8]| {
         write(output.join("inputs/configs").join(role).join(name), data)
     };
@@ -772,7 +818,7 @@ fn generate_read_fixture(mode: FixtureMode) -> Result<()> {
         "export.json",
         &canonical_bytes_of(&export_config).unwrap(),
     );
-    let token_config = json!({
+    let mut token_config = json!({
         "bind":"0.0.0.0:8443", "identity":identity,
         "trust_roots":"/run/tatarus/config/trust-roots.json", "trust_roots_sha256":pin,
         "issuer":issuer(), "entry_catalog":"/run/tatarus/config/catalog.json",
@@ -796,6 +842,12 @@ fn generate_read_fixture(mode: FixtureMode) -> Result<()> {
         },
         "request_timeout_ms":2000
     });
+    if matches!(mode, FixtureMode::PolicyReview(_)) {
+        token_config
+            .as_object_mut()
+            .context("expected a Token Service configuration object")?
+            .insert("test_environment_delegation_check".to_owned(), json!(true));
+    }
     store(
         "tokend",
         "tokend.json",
@@ -921,12 +973,19 @@ fn issue_workload_identities() -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let mode = args
-        .next()
-        .context("use generate, generate-floor-denial, generate-test-write or issue")?;
+    let mode = args.next().context(
+        "use generate, generate-floor-denial, generate-policy-review, generate-test-write or issue",
+    )?;
     ensure!(args.next().is_none(), "expected exactly one mode");
     if mode == "generate" {
         generate_read_fixture(FixtureMode::Read)
+    } else if mode == "generate-policy-review" {
+        let pin = Sha256Digest::from_hex(&std::env::var("FIXTURE_CONFORMANCE_SHA256")?)?;
+        ensure!(
+            pin != Sha256Digest::from_bytes([0; 32]),
+            "missing conformance pin"
+        );
+        generate_read_fixture(FixtureMode::PolicyReview(pin))
     } else if mode == "generate-floor-denial" {
         generate_read_fixture(FixtureMode::FloorDenial)
     } else if mode == "generate-test-write" {

@@ -1,4 +1,6 @@
-//! `tatarusctl policy` subcommands: `rollback` (`POL-139`, `MODE-158`, `MODE-170`) and `verify`.
+//! `tatarusctl policy` subcommands: `rollback` (`POL-139`, `MODE-158`, `MODE-170`) and verification, including the isolated floor exercise.
+
+mod publication;
 
 use std::io::Read as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
@@ -31,6 +33,8 @@ const ENVELOPE_LIMITS: Limits = Limits::new(MAX_STATEMENT_BYTES, 64, 1_000_000);
 
 #[derive(Subcommand)]
 pub(crate) enum PolicyCommand {
+    /// Recheck the commissioned floor against recorded test decisions. Never installs a bundle.
+    TestPublication(publication::Options),
     /// Re-sign the last good platform bundle's policy content under a strictly higher version
     /// (`POL-139`, `MODE-158`), with both signers' keys on this host. Two people who each keep
     /// their own key use `rollback-propose` and `rollback-cosign` instead.
@@ -153,6 +157,9 @@ pub(crate) enum PolicyCommand {
         /// Path to the DSSE policy bundle JSON to verify.
         #[arg(long)]
         bundle: PathBuf,
+        /// Also require this SHA-256 of the canonical signed DSSE envelope.
+        #[arg(long)]
+        bundle_digest: Option<String>,
         /// Optional `VersionGuard` state file path. Checked against a temporary copy unless
         /// `--advance-version-state` is set (`TG-AUD-055`).
         #[arg(long)]
@@ -242,6 +249,7 @@ fn report_rollback(
 
 pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
     match cmd {
+        PolicyCommand::TestPublication(options) => publication::run(options),
         PolicyCommand::Rollback {
             trust_roots,
             trust_roots_digest,
@@ -374,6 +382,7 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             trust_roots,
             trust_roots_digest,
             bundle,
+            bundle_digest,
             version_state,
             read_only_version_state,
             advance_version_state,
@@ -381,6 +390,12 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
         } => {
             let roots = load_trust_roots(&trust_roots, &trust_roots_digest)?;
             let env = read_envelope(&bundle)?;
+            if let Some(expected) = bundle_digest {
+                ensure!(
+                    sha256(&canonical_bytes_of(&env)?) == Sha256Digest::from_hex(&expected)?,
+                    "the signed bundle differs from the expected publication predecessor"
+                );
+            }
             let as_of = resolve_time(as_of_ms)?;
             let (doc, verified) = verify_policy_bundle_envelope(&env, &roots, as_of)
                 .context("verify policy bundle signature and schema")?;

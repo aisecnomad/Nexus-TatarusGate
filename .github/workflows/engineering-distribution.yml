@@ -392,7 +392,13 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_INCREMENTAL: '0'
         run: |
+          set -euo pipefail
           args=()
+          # Keep the ten-claim diagnostic separate. Only the verified CI
+          # rehearsal on PR and main checks measured partial evidence.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_EVENT_NAME" == push ]]; then
+            args+=(--qualification-report "$RUNNER_TEMP/policy-review.json")
+          fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             args+=(--check-claim-client)
           fi
@@ -412,6 +418,51 @@ jobs:
           jq -e --arg digest "$ARCHIVE_SHA256" --arg run "$GITHUB_RUN_ID" \
             'select(.success == true) | .archive_sha256 = $digest | .run_id = $run' "$receipt" > "$receipt.new"
           mv "$receipt.new" "$receipt"
+      - name: Check measured RC-2 and RC-3 and the RC-8 rehearsal against this installation
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/policy-review.json"
+          [[ -f "$file" && ! -L "$file" && $(stat -c %s "$file") -le 16384 ]]
+          jq -e --arg sha "$GITHUB_SHA" --slurpfile read "$RUNNER_TEMP/commissioned-read.json" '
+            .candidate as $candidate |
+            .schema == "tatarus.test-environment-review.v1" and
+            .profile == "test-environment" and .release_authorized == false and
+            $candidate.commit == $sha and $read[0].source_commit == $sha and $read[0].success == true and
+            $candidate.deployment_sha256 == $read[0].deployment_sha256 and
+            .installation.deployment_sha256 == $candidate.deployment_sha256 and
+            .installation.workloads == 8 and .installation.containers == 18 and
+            .conformance.commit == $sha and .conformance.image == $read[0].service_image and
+            .audit_export == $read[0].audit_export and
+            [.checks[].claim] == ["RC-2","RC-3"] and
+            .checks[0].cluster == .checks[1].cluster and
+            .checks[0].observations.floor_sha256 == $read[0].installed_policy.floor_sha256 and
+            (.publication_rehearsal |
+              .claim == "RC-8" and .accepted == false and .release_authorized == false and
+              .custody == "same-host" and .scope == "rehearsal" and
+              .review.floor_sha256 == $read[0].installed_policy.floor_sha256 and
+              .review.current_sha256 == $read[0].publication.bundle_sha256 and
+              .review.refusals.weaker_probe.refused_by == "probe" and
+              .review.refusals.weaker_corpus.refused_by == "recorded_input" and
+              .review.refusals.weaker_structure.refused_by == "subsumption") and
+            all(.checks[]; .candidate == $candidate and .index.result.candidate == $candidate and
+              .profile == "test-environment" and .release_authorized == false and
+              .index.claim == .claim and .index.result.outcome == "pass" and
+              .index.result.level == "deployed" and .index.capture_sha256 == .capture_sha256)
+          ' "$file" >/dev/null
+          # The bounded public report excludes tokens, private inventories
+          # and Pod logs. Retain its exact pins for the acceptance review.
+          jq -c '.checks[] | {reviewed_claim: .}' "$file"
+          jq -c 'del(.checks)' "$file"
+          sha256sum "$file"
+      - name: Retain partial test-environment observations
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-environment-policy-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/policy-review.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Retain commissioned engineering distribution, scan summary, and public receipts
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

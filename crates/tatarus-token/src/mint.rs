@@ -579,6 +579,14 @@ pub fn mint<P: MintPorts + ?Sized>(
             operation: inputs.operation,
         };
         let minted = exchange(parent, request, &ctx, now).map_err(MintError::Refused)?;
+        // Fail closed before signing or committing if the final child ever
+        // disagrees with the verified parent or destination's policy.
+        if inputs
+            .target
+            .is_none_or(|target| target.check_child_bounds(claims, &minted.claims).is_err())
+        {
+            return Err(MintError::Unsignable(SigningError::OutOfBounds));
+        }
         let totals = match &plan {
             Some(plan) => plan.check(inputs.limits, ports, now)?,
             None => Vec::new(),
