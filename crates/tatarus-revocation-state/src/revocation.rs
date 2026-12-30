@@ -36,6 +36,21 @@ pub const MAX_ENTRIES: usize = 63_200;
 pub const DEFAULT_OPERATOR_RESERVE: usize = MAX_ENTRIES - 8_000;
 /// Slots a default-policy operator drill must leave for real incidents.
 pub const EMERGENCY_RESERVE: usize = 2_000;
+
+/// Returns whether an operator kill reason code designates a drill whose
+/// writes must preserve the automated pool and emergency reserve.
+fn is_drill_reason(reason_code: &str) -> bool {
+    let lower = reason_code.to_ascii_lowercase();
+    lower == "drill"
+        || lower.starts_with("drill-")
+        || lower.starts_with("drill_")
+        || lower.starts_with("drill:")
+        || lower.ends_with("-drill")
+        || lower.ends_with("_drill")
+        || lower.ends_with(":drill")
+        || lower.contains("-drill-")
+        || lower.contains("_drill_")
+}
 /// Default per-tenant cap on automated revocation entries (V22).
 pub const DEFAULT_PER_TENANT_AUTOMATED_CAP: usize = 1_000;
 /// Automated quota at or above this share of the pool, or of one tenant's cap, is alerted.
@@ -811,12 +826,12 @@ impl Authority {
         self.remaining_operator_slots().min(pool)
     }
 
-    /// Capacity for operator kills with reason `drill` at the current head.
-    /// The default leaves room for the unused automated pool and emergencies.
-    /// Explicit non-default policies retain their original operator behavior.
+    /// Capacity for operator kills whose reason designates a drill at the
+    /// current head. Leaves room for the unused automated pool and
+    /// `EMERGENCY_RESERVE` whenever `operator_reserve >= EMERGENCY_RESERVE`.
     #[must_use]
     pub fn remaining_drill_slots(&self) -> usize {
-        if self.capacity != AuthorityCapacity::DEFAULT {
+        if self.capacity.operator_reserve < EMERGENCY_RESERVE {
             return self.remaining_operator_slots();
         }
         drill_slots(
@@ -900,7 +915,7 @@ impl Authority {
                 // The reason can only narrow operator admission. It never
                 // upgrades an automated request or affects verified replay.
                 ensure!(
-                    kill.reason_code != "drill" || self.remaining_drill_slots() > 0,
+                    !is_drill_reason(&kill.reason_code) || self.remaining_drill_slots() > 0,
                     "revocation drill budget exhausted"
                 );
                 Ok(())

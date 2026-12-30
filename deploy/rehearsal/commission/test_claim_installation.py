@@ -63,7 +63,7 @@ class InstalledChart(unittest.TestCase):
         build = {key: self.receipt[key] for key in ("source_commit", "distribution_sha256", "chart_sha256")}
         build["service_image"] = fixtures.distribution()["oci_image"]
         for pod in self.pods["items"]:
-            for status in pod["status"]["containerStatuses"]:
+            for status in (*pod["status"]["containerStatuses"], *pod["status"].get("initContainerStatuses", [])):
                 status["restartCount"] = 0
 
         def snapshot():
@@ -77,6 +77,10 @@ class InstalledChart(unittest.TestCase):
             self.pods["items"][0]["status"]["containerStatuses"][0]["restartCount"] = count
             with self.assertRaises(RuntimeError):
                 snapshot()
+        self.pods["items"][0]["status"]["containerStatuses"][0]["restartCount"] = 0
+        self.pods["items"][0]["status"]["initContainerStatuses"][0]["restartCount"] = 1
+        with self.assertRaises(RuntimeError):
+            snapshot()
 
     def test_all_eight_workloads_and_eighteen_containers_from_unfiltered_live_inventories(self):
         result = self.exercise()

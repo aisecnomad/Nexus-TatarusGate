@@ -106,21 +106,23 @@ def check_success(live, uid, worker, requested, log):
             and not spec.get("ephemeralContainers") and spec["volumes"] == requested["spec"]["volumes"]
             and all(not spec.get(key) for key in ("hostPID", "hostIPC", "hostNetwork"))
             and all(container[k] == expected[k] for k in ("args", "command", "env", "name", "image", "imagePullPolicy"))
-            and observed["name"] == "pilot" and observed["imageID"].split("@")[-1] == expected["image"].split("@")[-1]
+            and observed["name"] == "pilot"
+            and "@" in observed["imageID"]
+            and observed["imageID"].rsplit("@", 1)[1] == expected["image"].rsplit("@", 1)[1]
             and type(observed["restartCount"]) is int and observed["restartCount"] == 0
             and type(observed["state"]["terminated"]["exitCode"]) is int
             and observed["state"]["terminated"]["exitCode"] == 0, "pilot Pod differed or restarted")
-    lines = log.splitlines()
+    lines = log.split(b"\n")
     require(len(log) <= LIMIT and lines.count(b"running 1 test") == 1
             and lines.count(f"test {CASE} ... ok".encode("ascii")) == 1
             and len([s for s in lines if s.startswith(b"test result:")]) == 1
-            and any(s.startswith(b"test result: ok. 1 passed; 0 failed; 0 ignored;") for s in lines),
+            and any(re.fullmatch(rb"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+\.[0-9]+s", s) for s in lines),
             "missing exact approved write result")
 
 
 def run(kube, fixture, archive, base, envoy, review):
     """Create resources only on the disposable cluster and after the prior reviews."""
-    require([r["claim"] for r in review.reports] == ["RC-2", "RC-3"]
+    require(review is not None and [r["claim"] for r in review.reports] == ["RC-2", "RC-3"]
             and review.publication and review.publication["claim"] == "RC-8"
             and review.publication["accepted"] is False and review.publication["scope"] == "rehearsal"
             and review.build["service_image"] == base, "missing preceding deployment checks")
@@ -132,14 +134,21 @@ def run(kube, fixture, archive, base, envoy, review):
             "wrong pilot cluster")
     connector_pin = review.deployment.programs["tatarus-connector"]
     destination = fixture.parent / "pilot.tar"
-    image = write_image.build(archive, base, harness(), envoy, destination)
-    install(worker, image["image"], destination)
+    try:
+        image = write_image.build(archive, base, harness(), envoy, destination)
+        install(worker, image["image"], destination)
+    finally:
+        destination.unlink(missing_ok=True)
     objects = resources(worker, image["image"], connector_pin)
     uid = None
     for obj in objects:
         created = commission.strict_json(commission.output(
             *client, "create", "-f", "-", "-o", "json", input=json.dumps(obj).encode()))
-        if obj["kind"] == "Pod":
+        if obj["kind"] == "Namespace":
+            labels = created["metadata"].get("labels") or {}
+            require(labels.get("pod-security.kubernetes.io/enforce") == "restricted",
+                    "pilot namespace lacks restricted Pod Security enforcement")
+        elif obj["kind"] == "Pod":
             uid = created["metadata"]["uid"]
         elif obj["kind"] == "NetworkPolicy":
             policy = created["spec"]

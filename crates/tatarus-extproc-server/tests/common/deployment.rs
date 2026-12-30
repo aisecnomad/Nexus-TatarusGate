@@ -1203,7 +1203,9 @@ impl World {
         let mut replica = self.replica.lock().unwrap();
         replica.apply_entry(&record).unwrap();
         self.mint_view.apply_entry(&record).unwrap();
-        let now_ms = u64::try_from(self.now.0).unwrap().saturating_add(1_000);
+        let now_ms = u64::try_from(self.clock.now().0)
+            .unwrap()
+            .max(u64::try_from(self.now.0).unwrap().saturating_add(1_000));
         let heartbeat = authority.heartbeat(now_ms).unwrap();
         self.mint_view
             .apply_heartbeat(&heartbeat, now_ms, Instant::now())

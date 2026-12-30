@@ -95,7 +95,9 @@ impl LedgerLink for LocalLink {
     fn close_flushed(&mut self) -> Result<(), LinkError> {
         let mut pin = self.pin.lock().unwrap();
         let mut durable = DurableAuditLedger::open(self.journal.config(), *pin).map_err(refused)?;
-        durable.close_stream_flushed(&self.stream).map_err(refused)?;
+        durable
+            .close_stream_flushed(&self.stream)
+            .map_err(refused)?;
         *pin = durable.head().map_err(refused)?;
         Ok(())
     }

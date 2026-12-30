@@ -63,7 +63,7 @@ def make_fulcio_bundle(
     if include_tlog:
         vm["tlogEntries"] = [{
             "inclusionProof": {
-                "rootHash": "AAAA",
+                "rootHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
                 "hashes": ["BBBB"],
                 "checkpoint": {"envelope": "rekor.sigstore.dev - 1\nAAAA\n"},
             }

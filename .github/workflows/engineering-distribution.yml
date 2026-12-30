@@ -400,8 +400,12 @@ jobs:
             # Verify the executable against examples/envoy-baseline/main.go
             # before adding it to a disposable, network-isolated test image.
             envoy="$RUNNER_TEMP/commission-envoy"
-            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --max-time 120 --max-filesize 536870912 \
               --output "$envoy" https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+            envoy_pin=$(sed -n 's/^[[:space:]]*envoySHA[[:space:]]*=[[:space:]]*"\([0-9a-f]\{64\}\)"$/\1/p' examples/envoy-baseline/main.go)
+            [[ "$envoy_pin" =~ ^[0-9a-f]{64}$ ]]
+            printf '%s  %s\n' "$envoy_pin" "$envoy" | sha256sum --check --strict
             args+=(--qualification-report "$RUNNER_TEMP/policy-review.json" --write-envoy "$envoy")
           fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
@@ -465,13 +469,15 @@ jobs:
         run: |
           set -euo pipefail
           jq -ec --slurpfile policy "$RUNNER_TEMP/policy-review.json" '
+            select(.success == true) |
             .service_image as $base |
             .approved_write_pilot |
             select(.schema == "tatarus.write-pilot.v1" and .success == true and .release_authorized == false and
-              .candidate == $policy[0].candidate and .connector_sha256 == $policy[0].programs["tatarus-connector"] and
+              .candidate == $policy[0].candidate and $policy[0].release_authorized == false and
+              .connector_sha256 == $policy[0].programs["tatarus-connector"] and
               .base_image == $base and .scope == "isolated-engineering-pod" and .approval == "simulated-webauthn" and
               .test == "approved::processes::approved_write_survives_a_backend_process_restart" and
-              (.pilot.image | startswith("ghcr.io/aisecnomad/tatarusgate-write-check@sha256:")) and
+              (.pilot.image | test("^ghcr\\.io/aisecnomad/tatarusgate-write-check@sha256:[0-9a-f]{64}$")) and
               all(.output_sha256, .pilot.envoy_sha256, .pilot.harness_sha256; test("^[0-9a-f]{64}$")))
           ' "$RUNNER_TEMP/commissioned-read.json" | tee "$RUNNER_TEMP/approved-write-pilot.json"
       - name: Retain partial test-environment observations

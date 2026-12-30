@@ -10,10 +10,14 @@ Review a red result before merging. Coverage is an advisory check.
 
 For a pull request, the workflow measures the merge candidate using the
 instrumentation from the pull request's base commit. A separate job reads the
-JSON exports and applies the base commit's comparator and baseline. For a
-scheduled or manual run, the workflow uses the selected revision for both
-the measurement and the policy. To validate proposed changes to the policy
-or instrumentation, review them and run the workflow manually on that branch.
+JSON exports and applies the base commit's comparator and baseline. That split
+isolates policy evaluation from pull-request edits, not the measurement job
+itself: candidate build scripts and tests execute as the runner user and can
+still modify exported JSON before upload, which is why coverage remains an
+advisory check. For a scheduled or manual run, the workflow uses the selected
+revision for both the measurement and the policy. To validate proposed changes
+to the policy or instrumentation, review them and run the workflow manually on
+that branch.
 
 ## Reading a run
 

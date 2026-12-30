@@ -243,6 +243,7 @@ struct PendingCeremony {
     body: Vec<u8>,
     proof: String,
     required_counts: BTreeMap<RuleId, u8>,
+    self_user_rules: BTreeSet<RuleId>,
     supplemental: bool,
 }
 
@@ -261,6 +262,8 @@ enum CeremonySlot {
     /// Currently staging onto `Authority`. Prevents concurrent double-staging
     /// while preserving [`CeremonySlot::Pending`] if staging refuses transiently.
     Committing {
+        caller: SpiffeId,
+        txn: tatarus_core::Txn,
         registry_digest: Sha256Digest,
         expires_at: UnixMillis,
     },
@@ -287,14 +290,14 @@ impl CeremonySlot {
 
     fn caller(&self) -> &SpiffeId {
         match self {
-            Self::Reserving { caller, .. } => caller,
+            Self::Reserving { caller, .. } | Self::Committing { caller, .. } => caller,
             Self::Pending(entry) => &entry.caller,
         }
     }
 
     fn txn(&self) -> &tatarus_core::Txn {
         match self {
-            Self::Reserving { txn, .. } => txn,
+            Self::Reserving { txn, .. } | Self::Committing { txn, .. } => txn,
             Self::Pending(entry) => &entry.subject.txn,
         }
     }
@@ -605,6 +608,12 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             .iter()
             .map(|h| (h.rule.clone(), h.approver_count.get()))
             .collect();
+        let self_user_rules: BTreeSet<RuleId> = assessed
+            .holds
+            .iter()
+            .filter(|h| matches!(h.approvers, tatarus_approval::Approvers::SelfUser))
+            .map(|h| h.rule.clone())
+            .collect();
 
         let subject = ApprovalSubject {
             backend: assessed.backend.clone(),
@@ -775,6 +784,7 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             body: mcp_body,
             proof: req.proof,
             required_counts,
+            self_user_rules,
             supplemental: assessed.supplemental,
         };
         // Re-validate against the live Registry under the trust read lock
@@ -921,7 +931,11 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
 
         // Cross-check that every required holding rule has the required number
         // of distinct recorded approvers in the desk status.
-        if !approvals_satisfy_rules(&snapshot.required_counts, &status.approvals) {
+        if !approvals_satisfy_rules(
+            &snapshot.required_counts,
+            &snapshot.self_user_rules,
+            &status.approvals,
+        ) {
             tracing::warn!("approved status from desk missing required rule approvals");
             return error_reply(StatusCode::BAD_GATEWAY, "approval_desk_mismatch");
         }
@@ -991,6 +1005,8 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
                     guard.insert(
                         ticket_id.clone(),
                         CeremonySlot::Committing {
+                            caller: entry.caller.clone(),
+                            txn: entry.subject.txn.clone(),
                             registry_digest: entry.registry_digest,
                             expires_at: entry.subject.expires_at,
                         },
@@ -1332,25 +1348,44 @@ fn parse_prefixed_sha256(text: &str) -> Result<Sha256Digest, ()> {
 
 fn approvals_satisfy_rules(
     required: &BTreeMap<RuleId, u8>,
+    self_user_rules: &BTreeSet<RuleId>,
     recorded: &[tatarus_approval_verifier::wire::ApprovalWire],
 ) -> bool {
     if required.is_empty() {
         return false;
     }
     let mut by_rule: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-    let mut seen_people: BTreeMap<String, &str> = BTreeMap::new();
+    let mut group_rules_by_person: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    let mut any_rule_by_person: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
     for approval in recorded {
         let person = approval.person.to_ascii_lowercase();
-        if let Some(&first_rule) = seen_people.get(&person)
-            && first_rule != approval.rule.as_str()
-        {
-            return false;
+        let rule = approval.rule.as_str();
+        let is_self = self_user_rules.iter().any(|r| r.as_str() == rule);
+        // Mirror Ticket::record_assertion_inner: only Group holds compete
+        // across rules; a SelfUser person may satisfy multiple SelfUser holds,
+        // while a Group hold refuses any person already recorded under another rule.
+        if is_self {
+            if let Some(rules) = group_rules_by_person.get(&person)
+                && rules.iter().any(|&other| other != rule)
+            {
+                return false;
+            }
+        } else {
+            if let Some(rules) = any_rule_by_person.get(&person)
+                && rules.iter().any(|&other| other != rule)
+            {
+                return false;
+            }
+            group_rules_by_person
+                .entry(person.clone())
+                .or_default()
+                .insert(rule);
         }
-        seen_people.insert(person.clone(), approval.rule.as_str());
-        by_rule
-            .entry(approval.rule.as_str())
+        any_rule_by_person
+            .entry(person.clone())
             .or_default()
-            .insert(person);
+            .insert(rule);
+        by_rule.entry(rule).or_default().insert(person);
     }
     required.iter().all(|(rule, count)| {
         by_rule
@@ -1528,13 +1563,19 @@ mod tests {
             fast_decision: false,
         };
 
+        let empty_self = BTreeSet::new();
+
         // Same person twice on dual-control does not satisfy 2 distinct approvers.
         let duplicate_person = vec![
             entry(r1.as_str(), "person:a"),
             entry(r2.as_str(), "person:b"),
             entry(r2.as_str(), "person:b"),
         ];
-        assert!(!approvals_satisfy_rules(&required, &duplicate_person));
+        assert!(!approvals_satisfy_rules(
+            &required,
+            &empty_self,
+            &duplicate_person
+        ));
 
         // ASCII case-variant of the same person does not satisfy 2 distinct approvers.
         let case_variant_duplicate = vec![
@@ -1542,25 +1583,61 @@ mod tests {
             entry(r2.as_str(), "person:b"),
             entry(r2.as_str(), "PERSON:B"),
         ];
-        assert!(!approvals_satisfy_rules(&required, &case_variant_duplicate));
+        assert!(!approvals_satisfy_rules(
+            &required,
+            &empty_self,
+            &case_variant_duplicate
+        ));
 
-        // Reusing one person across two rules does not satisfy independent rules.
+        // Reusing one person across two Group rules does not satisfy independent rules.
         let cross_rule_reuse = vec![
             entry(r1.as_str(), "person:a"),
             entry(r2.as_str(), "person:a"),
             entry(r2.as_str(), "person:b"),
         ];
-        assert!(!approvals_satisfy_rules(&required, &cross_rule_reuse));
+        assert!(!approvals_satisfy_rules(
+            &required,
+            &empty_self,
+            &cross_rule_reuse
+        ));
 
         let missing_rule = vec![entry(r1.as_str(), "person:a")];
-        assert!(!approvals_satisfy_rules(&required, &missing_rule));
+        assert!(!approvals_satisfy_rules(
+            &required,
+            &empty_self,
+            &missing_rule
+        ));
 
         let satisfied = vec![
             entry(r1.as_str(), "person:a"),
             entry(r2.as_str(), "person:b"),
             entry(r2.as_str(), "person:c"),
         ];
-        assert!(approvals_satisfy_rules(&required, &satisfied));
+        assert!(approvals_satisfy_rules(&required, &empty_self, &satisfied));
+
+        // Two SelfUser rules may be satisfied by the same user (matching TicketSpec).
+        let self_r1 = RuleId::parse("finance::self-one").unwrap();
+        let self_r2 = RuleId::parse("finance::self-two").unwrap();
+        let self_req = BTreeMap::from([(self_r1.clone(), 1), (self_r2.clone(), 1)]);
+        let self_set = BTreeSet::from([self_r1.clone(), self_r2.clone()]);
+        let same_self = vec![
+            entry(self_r1.as_str(), "user:alice"),
+            entry(self_r2.as_str(), "USER:ALICE"),
+        ];
+        assert!(approvals_satisfy_rules(&self_req, &self_set, &same_self));
+
+        // A SelfUser approver still cannot simultaneously satisfy a Group hold.
+        let mixed_req = BTreeMap::from([(self_r1.clone(), 1), (r1.clone(), 1)]);
+        let mixed_self = BTreeSet::from([self_r1.clone()]);
+        let mixed_reuse = vec![
+            entry(self_r1.as_str(), "user:alice"),
+            entry(r1.as_str(), "user:alice"),
+        ];
+        assert!(!approvals_satisfy_rules(
+            &mixed_req,
+            &mixed_self,
+            &mixed_reuse
+        ));
     }
 
     #[test]

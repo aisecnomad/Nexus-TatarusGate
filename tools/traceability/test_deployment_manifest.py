@@ -336,6 +336,7 @@ class WriteAuthority(unittest.TestCase):
                      "ceremonyCallers": selector("verifier")}
         self.settings = {
             "processor": {"writeAuthority": self.control}, "tokend": {"approvalDesk": self.desk},
+            "grantCounter": {"mode": "dir"},
             "trustDomain": "drill.example", "identities": self.roles, "client": selector("agents"),
             "externalDependencies": {"notifier": dict(selector("notifier"), port=8443)},
         }
@@ -348,41 +349,40 @@ class WriteAuthority(unittest.TestCase):
             "--write-ceremony-caller", self.agents[0], "--write-ceremony-caller", self.agents[1],
         ]
 
-    def deployment(self, *, armed=False):
+    def deployment(self, *, armed=True):
         return manifest.check(describe(**(values(armed=armed) | self.settings)), encoded(distribution()))
 
     def test_processor_and_desk_must_bind_the_exact_ports_and_enrolled_callers(self):
-        for armed in (True, False):
-            installed = self.deployment(armed=armed)
-            nodes, pods = inventory(armed=armed)
-            processor = pods["items"][3]["spec"]["containers"][0]
-            desk = pods["items"][6]["spec"]["containers"][0]
-            processor["args"] += self.extra
-            desk["args"] += ["--expected-desk-port", "8445"]
+        installed = self.deployment(armed=True)
+        nodes, pods = inventory(armed=True)
+        processor = pods["items"][3]["spec"]["containers"][0]
+        desk = pods["items"][6]["spec"]["containers"][0]
+        processor["args"] += ["--grant-counter-dir", "/var/lib/tatarus/private/grant-counters"] + self.extra
+        desk["args"] += ["--expected-desk-port", "8445"]
+        cluster.check(nodes, pods, "test-environment", installed)
+        desk["args"][-1] = "8444"
+        with self.assertRaisesRegex(ValueError, "expected-desk-port"):
             cluster.check(nodes, pods, "test-environment", installed)
-            desk["args"][-1] = "8444"
-            with self.assertRaisesRegex(ValueError, "expected-desk-port"):
-                cluster.check(nodes, pods, "test-environment", installed)
-            args = processor["args"]
-            for i in range(len(args) - len(self.extra), len(args), 2):
-                flag, value = args[i:i + 2]
-                for changed in (args[:i] + args[i+2:], args[:i+1] + ["wrong"] + args[i+2:],
-                                args + [flag, value], args + [flag + "=other"],
-                                args[:i] + [flag + "=" + value] + args[i+2:]):
-                    with self.subTest(flag=flag):
-                        self.assertTrue(cluster.check_command("processor", "processor", processor | {"args": changed},
-                                                              installed, "test-environment"))
-            for extra in (["--write-ceremony-caller", self.issuers[0]], ["--task-grant-caller", self.agents[0]],
-                          ["--engineering-approval-pilot", "/private"], ["--annotation-authority=/private"], ["--"]):
-                message = cluster.check_command("processor", "processor", processor | {"args": args + extra},
-                                                installed, "test-environment")
-                self.assertTrue(message)
-                self.assertNotIn("spiffe://", str(message))
+        args = processor["args"]
+        for i in range(len(args) - len(self.extra), len(args), 2):
+            flag, value = args[i:i + 2]
+            for changed in (args[:i] + args[i+2:], args[:i+1] + ["wrong"] + args[i+2:],
+                            args + [flag, value], args + [flag + "=other"],
+                            args[:i] + [flag + "=" + value] + args[i+2:]):
+                with self.subTest(flag=flag):
+                    self.assertTrue(cluster.check_command("processor", "processor", processor | {"args": changed},
+                                                          installed, "test-environment"))
+        for extra in (["--write-ceremony-caller", self.issuers[0]], ["--task-grant-caller", self.agents[0]],
+                      ["--engineering-approval-pilot", "/private"], ["--annotation-authority=/private"], ["--"]):
+            message = cluster.check_command("processor", "processor", processor | {"args": args + extra},
+                                            installed, "test-environment")
+            self.assertTrue(message)
+            self.assertNotIn("spiffe://", str(message))
 
     def test_disabled_and_older_manifests_allow_no_hidden_control_plane(self):
         self.control["enabled"] = False
         processor = inventory()[1]["items"][3]["spec"]["containers"][0]
-        for deployed in (self.deployment(), manifest.check(describe(), encoded(distribution()))):
+        for deployed in (self.deployment(armed=False), manifest.check(describe(), encoded(distribution()))):
             self.assertFalse(cluster.check_command("processor", "processor", processor, deployed, "production"))
             for flag in cluster.WRITE_AUTHORITY_FLAGS | cluster.RELYING_PARTY_FLAGS:
                 for extra in ([flag, "value"], [flag + "=value"]):
@@ -423,9 +423,14 @@ class WriteAuthority(unittest.TestCase):
                 self.settings["tokend"] = {"approvalDesk": self.desk | change}
                 self.deployment()
 
-    def test_only_evaluation_selectors_can_share_a_namespace(self):
+    def test_evaluation_mode_missing_grant_counter_and_shared_namespaces_refused(self):
+        with self.assertRaisesRegex(ValueError, "armed security adapters"):
+            self.deployment(armed=False)
+        del self.settings["grantCounter"]
+        with self.assertRaisesRegex(ValueError, "durable grantCounter.mode"):
+            self.deployment(armed=True)
+        self.settings["grantCounter"] = {"mode": "dir"}
         self.control["taskGrantCallers"] = self.control["writeCeremonyCallers"]
-        self.deployment()
         with self.assertRaisesRegex(ValueError, "distinct caller namespaces"):
             self.deployment(armed=True)
 

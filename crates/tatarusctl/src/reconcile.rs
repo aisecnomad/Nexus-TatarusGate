@@ -652,13 +652,18 @@ fn check_join_budget(
         );
     }
     for mint in &records.mints {
+        let statement = mint.statement();
         references = references.saturating_add(
             receipts
                 .tokens
-                .get(&mint.statement().jti)
+                .get(&statement.jti)
                 .copied()
                 .unwrap_or_default(),
         );
+        if let Some(op_id) = &statement.operation_id {
+            references = references
+                .saturating_add(receipts.operations.get(op_id).copied().unwrap_or_default());
+        }
     }
     // Each referenced SHA-256 digest alone takes 64 hex characters.
     ensure!(

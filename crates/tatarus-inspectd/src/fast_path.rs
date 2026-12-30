@@ -729,14 +729,18 @@ const fn more_restrictive(
 /// normalization before reaching `inspectd`, ensuring they still stay local and
 /// never reach `upstream_classifier`.
 fn contains_normalized_secret(text: &str) -> bool {
-    if let Some(pos) = text.find("-----begin ")
-        && let Some(rest) = text.get(pos..)
-        && rest.contains("private key-----")
-    {
-        return true;
+    for (pos, _) in text.match_indices("-----begin ") {
+        let rest = &text[pos..];
+        let limit = rest.floor_char_boundary(64.min(rest.len()));
+        if rest[..limit].contains("private key-----") {
+            return true;
+        }
     }
 
-    for prefix in ["akia", "asia"] {
+    for prefix in [
+        "abia", "acca", "agpa", "aida", "aipa", "akia", "anpa", "anva", "apka", "aroa", "asca",
+        "asia",
+    ] {
         for (pos, _) in text.match_indices(prefix) {
             let left_ok = pos == 0
                 || !text

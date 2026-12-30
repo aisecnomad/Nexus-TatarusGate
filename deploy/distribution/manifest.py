@@ -116,22 +116,40 @@ def blob(archive, digest):
 
 def programs(archive, layers):
     """Hash each program inside the image, so that the record describes the image and not its inputs."""
+    import posixpath
+
     found = {}
+    ancestors = ("usr", "usr/local", "usr/local/bin")
     for layer in layers:
         seen_in_layer = set()
         with tarfile.open(fileobj=io.BytesIO(blob(archive, layer["digest"])), mode="r:*") as files:
             for member in files:
                 raw_name = member.name
-                if raw_name.startswith("/") or ".." in Path(raw_name).parts:
+                if raw_name.startswith("/") or "\\" in raw_name or "\x00" in raw_name:
                     raise ValueError("unsafe path in OCI image layer")
-                name = raw_name.removeprefix("./").rstrip("/") if member.isdir() else raw_name.removeprefix("./")
-                if name == "usr/local/bin" and member.isdir():
+                parts = [p for p in raw_name.split("/") if p not in ("", ".")]
+                if ".." in parts:
+                    raise ValueError("unsafe path in OCI image layer")
+                if not parts:
+                    continue
+                name = posixpath.normpath("/".join(parts))
+                parent = posixpath.dirname(name)
+                base = posixpath.basename(name)
+                if base == ".wh..wh..opq" and parent in ("", ".", "usr", "usr/local", "usr/local/bin"):
+                    found.clear()
+                    continue
+                if base.startswith(".wh."):
+                    target = base.removeprefix(".wh.")
+                    target_path = target if parent in ("", ".") else f"{parent}/{target}"
+                    if target_path in ancestors:
+                        found.clear()
+                        continue
+                if name in ancestors:
+                    if not member.isdir():
+                        raise ValueError("the image replaces a binary directory with a non-directory")
                     continue
                 if name.startswith("usr/local/bin/"):
                     program = name.removeprefix("usr/local/bin/")
-                    if program == ".wh..wh..opq":
-                        found.clear()
-                        continue
                     if program.startswith(".wh.") and "/" not in program:
                         found.pop(program.removeprefix(".wh."), None)
                         continue

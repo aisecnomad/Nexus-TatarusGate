@@ -1804,6 +1804,7 @@ def check_file(
     in_jobs = False
     job_indent: int | None = None
     job_field_indent: int | None = None
+    service_indent: int | None = None
     current_job: str | None = None
     current_job_field: str | None = None
     idx = 0
@@ -1829,6 +1830,7 @@ def check_file(
                 in_jobs = True
                 job_indent = None
                 job_field_indent = None
+                service_indent = None
                 current_job = None
                 current_job_field = None
                 in_on = False
@@ -1836,6 +1838,7 @@ def check_file(
                 in_jobs = False
                 job_indent = None
                 job_field_indent = None
+                service_indent = None
                 current_job = None
                 current_job_field = None
 
@@ -1852,10 +1855,17 @@ def check_file(
                         job_indent = line_indent
                         current_job = km.group("name")
                         job_field_indent = None
+                        service_indent = None
                         current_job_field = None
                     elif job_field_indent is None or line_indent <= job_field_indent:
                         job_field_indent = line_indent
+                        service_indent = None
                         current_job_field = km.group("name").lower()
+                    elif (
+                        current_job_field == "services"
+                        and (service_indent is None or line_indent <= service_indent)
+                    ):
+                        service_indent = line_indent
 
             if in_on or is_on_header:
                 for tm in FORBIDDEN_TRIGGER_RE.finditer(code):
@@ -1905,8 +1915,8 @@ def check_file(
                             not is_action
                             and in_jobs
                             and current_job_field == "services"
-                            and job_field_indent is not None
-                            and line_indent > job_field_indent
+                            and service_indent is not None
+                            and line_indent == service_indent
                             and km_flow
                         ):
                             flow_ctx = "container"

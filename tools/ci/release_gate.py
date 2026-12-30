@@ -256,21 +256,30 @@ def extract_x509_extensions(der: bytes) -> dict[str, bytes]:
     if tag != 0x30:
         raise ValueError("tbsCertificate must be a DER SEQUENCE")
     pos = 0
-    tag, _, next_pos = _der_read(tbs, pos)
-    if tag == 0xA0:
-        pos = next_pos
+    tag, vbody, next_pos = _der_read(tbs, pos)
+    if tag != 0xA0:
+        raise ValueError("X.509 certificate must declare explicit version v3")
+    if vbody != b"\x02\x01\x02":
+        raise ValueError("X.509 certificate version must be v3")
+    pos = next_pos
     # serialNumber (INTEGER), signature (SEQ), issuer (SEQ), validity (SEQ), subject (SEQ), spki (SEQ)
     for expected_tag in (0x02, 0x30, 0x30, 0x30, 0x30, 0x30):
         tag, _, pos = _der_read(tbs, pos)
         if tag != expected_tag:
             raise ValueError("unexpected tbsCertificate field structure")
     extensions: dict[str, bytes] = {}
+    last_opt_tag = 0
+    saw_extensions = False
     while pos < len(tbs):
         tag, body, pos = _der_read(tbs, pos)
         if tag in (0x81, 0x82):
+            if saw_extensions or tag <= last_opt_tag:
+                raise ValueError("out-of-order or repeated tbsCertificate optional field")
+            last_opt_tag = tag
             continue
-        if tag != 0xA3:
+        if tag != 0xA3 or saw_extensions:
             raise ValueError("unexpected trailing tbsCertificate tag")
+        saw_extensions = True
         seq_tag, ext_seq, seq_end = _der_read(body, 0)
         if seq_tag != 0x30 or seq_end != len(body):
             raise ValueError("malformed X.509 extensions sequence")
@@ -291,7 +300,8 @@ def extract_x509_extensions(der: bytes) -> dict[str, bytes]:
             if vtag != 0x04 or inner != len(ebody):
                 raise ValueError("X.509 extension missing OCTET STRING value")
             extensions[oid] = vraw
-        break
+    if not saw_extensions:
+        raise ValueError("X.509 certificate missing extensions block")
     return extensions
 
 
@@ -323,28 +333,38 @@ def verify_sigstore_blob_bundle(
     tlog = vm.get("tlogEntries")
     if not isinstance(tlog, list) or not tlog:
         raise ValueError("Sigstore bundle missing Rekor transparency log entry")
-    has_proof = False
     for entry in tlog:
         if not isinstance(entry, dict):
             raise ValueError("malformed Rekor tlogEntry")
         proof = entry.get("inclusionProof")
-        if isinstance(proof, dict):
-            cp = proof.get("checkpoint")
-            if (
-                isinstance(proof.get("rootHash"), str)
-                and proof["rootHash"]
-                and isinstance(proof.get("hashes"), list)
-                and isinstance(cp, dict)
-                and isinstance(cp.get("envelope"), str)
-                and cp["envelope"].strip()
-            ):
-                has_proof = True
-    if not has_proof:
-        raise ValueError("Sigstore bundle missing Rekor inclusionProof with checkpoint")
+        if not isinstance(proof, dict):
+            raise ValueError("Sigstore bundle missing Rekor inclusionProof")
+        root_hash = proof.get("rootHash")
+        cp = proof.get("checkpoint")
+        if (
+            not isinstance(root_hash, str)
+            or not root_hash
+            or not isinstance(proof.get("hashes"), list)
+            or not isinstance(cp, dict)
+            or not isinstance(cp.get("envelope"), str)
+            or not cp["envelope"].strip()
+        ):
+            raise ValueError("Sigstore bundle missing Rekor inclusionProof with checkpoint")
+        try:
+            decoded_root = base64.b64decode(root_hash, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("Rekor inclusionProof rootHash is not valid base64") from exc
+        if len(decoded_root) != 32:
+            raise ValueError("Rekor inclusionProof rootHash must be 32 bytes")
+    has_cert = vm.get("certificate") is not None
+    has_chain = vm.get("x509CertificateChain") is not None
+    if has_cert == has_chain:
+        raise ValueError("Sigstore bundle must specify exactly one of certificate or x509CertificateChain")
     cert_raw_b64: str | None = None
-    cert_obj = vm.get("certificate")
-    if isinstance(cert_obj, dict) and isinstance(cert_obj.get("rawBytes"), str):
-        cert_raw_b64 = cert_obj["rawBytes"]
+    if has_cert:
+        cert_obj = vm.get("certificate")
+        if isinstance(cert_obj, dict) and isinstance(cert_obj.get("rawBytes"), str):
+            cert_raw_b64 = cert_obj["rawBytes"]
     else:
         chain = vm.get("x509CertificateChain")
         if isinstance(chain, dict) and isinstance(chain.get("certificates"), list) and chain["certificates"]:

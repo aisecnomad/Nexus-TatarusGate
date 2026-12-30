@@ -255,8 +255,8 @@ def token_service_restart(kube, fixture, uids):
     while time.monotonic_ns() < deadline:
         try:
             replacement = _target(ns, nodes, uids, "tokend", restarts=1)
-        except (KeyError, TypeError, ValueError):
-            # Readiness is reported before application-level recovery.
+        except (KeyError, TypeError, ValueError, subprocess.SubprocessError):
+            # Readiness and crictl inspect can race container replacement.
             time.sleep(1)
             continue
         _require(replacement[0] == node and replacement[1] != original)

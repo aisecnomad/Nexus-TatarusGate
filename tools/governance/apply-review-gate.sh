@@ -24,6 +24,8 @@ set -euo pipefail
 
 REPO="${REPO:-aisecnomad/Nexus-TatarusGate}"
 RULESET_ID="${RULESET_ID:-28669761}"
+[[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "invalid REPO override" >&2; exit 2; }
+[[ "$RULESET_ID" =~ ^[0-9]+$ ]] || { echo "invalid RULESET_ID override" >&2; exit 2; }
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 EXPECTED="${EXPECTED:-$root/docs/governance/recommended-ruleset.json}"

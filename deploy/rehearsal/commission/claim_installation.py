@@ -54,7 +54,11 @@ def _identities(pods, fixture, *, check_restarts=False):
                 or meta["uid"] != uids[key] or not cluster.ready(pod)):
             raise ValueError
         if check_restarts:
-            for status in pod["status"]["containerStatuses"]:
+            statuses = pod["status"].get("containerStatuses")
+            init_statuses = pod["status"].get("initContainerStatuses", [])
+            if not isinstance(statuses, list) or not isinstance(init_statuses, list):
+                raise ValueError
+            for status in (*statuses, *init_statuses):
                 if type(status.get("restartCount")) is not int or status["restartCount"] != 0:
                     raise ValueError
         workloads.remove(key)

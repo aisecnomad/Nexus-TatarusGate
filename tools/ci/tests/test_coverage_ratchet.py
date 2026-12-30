@@ -297,6 +297,10 @@ class TestWorkflowWiring(unittest.TestCase):
             )
         self.assertIn("\npermissions:\n  contents: read\n", measure)
         self.assertNotIn("pull_request_target:", self.code)
+        dynamic_refs = re.findall(r"ref:\s*\$\{\{[^}]*\}\}", self.code)
+        self.assertTrue(dynamic_refs)
+        for expr in dynamic_refs:
+            self.assertEqual(expr, "ref: ${{ env.COVERAGE_POLICY_REF }}")
         self.assertIn(
             "working-directory: policy\n        run: bash tools/ci/fetch_cargo_llvm_cov.sh",
             measure,
