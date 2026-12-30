@@ -6,15 +6,19 @@
 //! path refuses ([`crate::revocation`]), and an intent feed that is down means the service
 //! holds no durable intent to mint a high-impact token against. Neither loop ever widens what
 //! the service allows.
+//!
+//! The intent pump reads every configured replica on a task of its own. A replica that is
+//! down, slow or returning garbage cannot starve the others: each read has its own deadline,
+//! and a statement is registered only after a quorum of replicas has offered the same digest.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tatarus_core::Clock;
 use tatarus_revocation_api::{DistributionClient, ReadError};
 use tatarus_revocation_state::revocation::{StreamEvent, unix_ms};
-use tatarus_token_service::IntentFeed;
+use tatarus_token_service::QuorumIntentFeed;
 use tatarus_wal::{MtlsTransport, ReplicaSpec};
 use tokio::time::sleep;
 
@@ -107,11 +111,11 @@ impl RevocationFollower {
     }
 }
 
-/// Reads dispatch intents and outcomes from a Receipt WAL replica into the service.
+/// Reads dispatch intents and outcomes from every configured Receipt WAL replica.
 pub struct IntentPump {
     transport: Arc<MtlsTransport>,
-    replica: ReplicaSpec,
-    feed: IntentFeed,
+    replicas: Vec<ReplicaSpec>,
+    feed: Arc<Mutex<QuorumIntentFeed>>,
     endpoint: Arc<TokenEndpoint>,
     clock: Arc<dyn Clock>,
     poll: Duration,
@@ -120,68 +124,127 @@ pub struct IntentPump {
 impl std::fmt::Debug for IntentPump {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IntentPump")
-            .field("cursor", &self.feed.cursor())
+            .field("replicas", &self.replicas.len())
             .finish_non_exhaustive()
     }
 }
 
 impl IntentPump {
-    /// A pump over `replica` that hands what it reads to `endpoint`'s service every `poll`.
+    /// A pump over `replicas` that hands what a quorum holds to `endpoint`'s service every
+    /// `poll`.
     #[must_use]
     pub fn new(
         transport: Arc<MtlsTransport>,
-        replica: ReplicaSpec,
-        feed: IntentFeed,
+        replicas: Vec<ReplicaSpec>,
+        feed: QuorumIntentFeed,
         endpoint: Arc<TokenEndpoint>,
         clock: Arc<dyn Clock>,
         poll: Duration,
     ) -> Self {
         Self {
             transport,
-            replica,
-            feed,
+            replicas,
+            feed: Arc::new(Mutex::new(feed)),
             endpoint,
             clock,
             poll,
         }
     }
 
-    /// Pulls pages until the task is dropped. A page that moved the cursor is followed at once
-    /// by the next, so a backlog drains without waiting a poll interval per page.
-    pub async fn run(mut self) {
-        loop {
-            let moved = match self.pull_once().await {
-                Ok(moved) => moved,
-                Err(error) => {
-                    tracing::warn!(%error, "receipt WAL intent feed failed");
-                    false
-                }
-            };
-            if !moved {
-                sleep(self.poll).await;
-            }
+    /// Pulls pages from every replica until the task is dropped. Each replica has its own
+    /// task, so one that is slow or away does not hold the others.
+    pub async fn run(self) {
+        let mut workers = tokio::task::JoinSet::new();
+        for (index, replica) in self.replicas.iter().cloned().enumerate() {
+            let transport = Arc::clone(&self.transport);
+            let feed = Arc::clone(&self.feed);
+            let endpoint = Arc::clone(&self.endpoint);
+            let clock = Arc::clone(&self.clock);
+            let poll = self.poll;
+            workers.spawn(async move {
+                replica_loop(transport, replica, index, feed, endpoint, clock, poll).await;
+            });
         }
+        while workers.join_next().await.is_some() {}
     }
+}
 
-    /// Reads and applies one page. `true` when the cursor moved.
-    async fn pull_once(&mut self) -> Result<bool> {
-        let (after, limit) = self.feed.next_read();
-        let page = self
-            .transport
-            .read_page(&self.replica, after, limit, deadline(READ_TIMEOUT))
-            .await
-            .context("read a page of the receipt WAL")?;
-        let report = self
-            .endpoint
-            .apply_intent_page(&mut self.feed, page, self.clock.now())
-            .context("apply a page of the receipt WAL")?;
-        if report.records_unverified > 0 || !report.intents_refused.is_empty() {
-            tracing::warn!(
-                unverified = report.records_unverified,
-                refused = report.intents_refused.len(),
-                "receipt WAL records were left behind"
-            );
+async fn replica_loop(
+    transport: Arc<MtlsTransport>,
+    replica: ReplicaSpec,
+    index: usize,
+    feed: Arc<Mutex<QuorumIntentFeed>>,
+    endpoint: Arc<TokenEndpoint>,
+    clock: Arc<dyn Clock>,
+    poll: Duration,
+) {
+    loop {
+        let moved = match pull_once(
+            &transport,
+            &replica,
+            index,
+            &feed,
+            &endpoint,
+            clock.as_ref(),
+        )
+        .await
+        {
+            Ok(moved) => moved,
+            Err(error) => {
+                tracing::warn!(
+                    replica = %replica.identity,
+                    %error,
+                    "receipt WAL intent feed failed"
+                );
+                false
+            }
+        };
+        if !moved {
+            sleep(poll).await;
         }
-        Ok(self.feed.cursor() != after)
     }
+}
+
+/// Reads and applies one page from one replica. `true` when that replica's cursor moved.
+async fn pull_once(
+    transport: &MtlsTransport,
+    replica: &ReplicaSpec,
+    index: usize,
+    feed: &Mutex<QuorumIntentFeed>,
+    endpoint: &TokenEndpoint,
+    clock: &dyn Clock,
+) -> Result<bool> {
+    let (after, limit) = {
+        let guard = feed
+            .lock()
+            .map_err(|_| anyhow::anyhow!("intent feed lock poisoned"))?;
+        guard
+            .next_read(index)
+            .context("intent feed has no cursor for this replica")?
+    };
+    let page = transport
+        .read_page(replica, after, limit, deadline(READ_TIMEOUT))
+        .await
+        .context("read a page of the receipt WAL")?;
+    let report = endpoint
+        .apply_quorum_intent_page(feed, index, page, clock.now())
+        .context("apply a page of the receipt WAL")?;
+    if report.page.records_unverified > 0
+        || !report.page.intents_refused.is_empty()
+        || !report.conflicts.is_empty()
+    {
+        tracing::warn!(
+            replica = %replica.identity,
+            unverified = report.page.records_unverified,
+            refused = report.page.intents_refused.len(),
+            conflicts = report.conflicts.len(),
+            "receipt WAL records were left behind"
+        );
+    }
+    let cursor = feed
+        .lock()
+        .map_err(|_| anyhow::anyhow!("intent feed lock poisoned"))?
+        .cursor(index)
+        .unwrap_or(after);
+    Ok(cursor != after)
 }

@@ -97,9 +97,10 @@ restoring an old counter value would lose replay protection.
    stop admissions and drain outstanding proofs before restarting.
    A restart forgets these nonces. Signed cumulative limits require
    [PostgreSQL replay storage](how-to/token-proof-replay.md).
-4. Match `intent_feed.replica` to one entry in `receipt_wal.replicas`
-   by host, port and SPIFFE identity. Match the feed's grants to the
-   replica's signed access document. The processor node identity writes
+4. When `receipt_wal` names one replica, match `intent_feed.replica` to
+   that entry by host, port and SPIFFE identity. When it names several,
+   set `intent_feed.replicas` to every entry. Match the feed's grants to
+   the replica's signed access document. The processor node identity writes
    `dispatch_intent`. Enroll the separate Envoy client identity as a
    forwarding gateway in the signed entry catalog.
 

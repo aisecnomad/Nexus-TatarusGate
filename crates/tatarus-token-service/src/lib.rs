@@ -29,6 +29,7 @@ pub mod claims;
 pub mod entry_file;
 pub mod intent_feed;
 pub mod oidc;
+pub mod quorum_feed;
 pub mod service;
 
 pub use approvals::{ApprovalEvidence, ApprovalRefusal, MAX_TICKETS_HELD};
@@ -44,9 +45,10 @@ pub use entry_file::{
     MinimalBackendEntry, MinimalEntryCatalogDoc, SignedEntryCatalog, sign_minimal_entry_catalog,
 };
 pub use intent_feed::{
-    DEFAULT_PAGE_RECORDS, FeedError, FeedReport, FeedUnavailable, IntentFeed, MAX_PAGE_RECORDS,
-    RecordSource,
+    DEFAULT_PAGE_RECORDS, FeedError, FeedReport, FeedUnavailable, InspectedKind, InspectedPage,
+    InspectedRecord, IntentFeed, MAX_PAGE_RECORDS, RecordSource,
 };
+pub use quorum_feed::{QuorumFeedConfigError, QuorumFeedReport, QuorumIntentFeed};
 pub use service::{
     ADVISORY_LABEL_MAX, CumulativeCharge, ENDED_SESSION_RETENTION, EdgeSession, ExchangeCaller,
     ExchangeRequest, FederatedMint, FederatedRootMintRequest, ForwardedProof,

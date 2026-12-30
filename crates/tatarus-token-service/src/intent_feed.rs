@@ -30,16 +30,13 @@
 
 use tatarus_core::{OperationId, UnixMillis};
 use tatarus_trust::TrustRoots;
-use tatarus_wal::reconcile::VerifiedRecords;
+use tatarus_wal::reconcile::{Attested, VerifiedRecords};
 use tatarus_wal::record::WalRecord;
-use tatarus_wal::statement::DispatchIntent;
-use tatarus_wal::wire::ReadResponse;
+use tatarus_wal::statement::{DispatchIntent, DispatchOutcome};
+use tatarus_wal::wire::{ReadResponse, WireRecord};
 use tatarus_wal::{WalAccess, WalProfile};
 
 use crate::service::{IntentRegistration, MintError, OutcomeRegistration, TokenService};
-
-#[cfg(doc)]
-use tatarus_wal::reconcile::Attested;
 
 /// The most records a pull asks a replica for. The replica caps a page at the same count
 /// ([`tatarus_wal::store::MAX_PAGE_RECORDS`]), so asking for more changes nothing.
@@ -281,9 +278,112 @@ impl IntentFeed {
         report.caught_up = self.cursor >= page.last_position;
         Ok(report)
     }
+
+    /// Verifies one page after the cursor without handing anything to the service and without
+    /// moving the cursor. A quorum reader uses this so that a record seen on one replica is
+    /// not yet authority.
+    ///
+    /// # Errors
+    /// Returns [`FeedError::PageOutOfOrder`] when `page` is not in position order after the
+    /// cursor.
+    pub fn inspect_page(
+        &self,
+        page: &ReadResponse,
+        now: UnixMillis,
+    ) -> Result<InspectedPage, FeedError> {
+        if !in_position_order(self.cursor, page) {
+            return Err(FeedError::PageOutOfOrder);
+        }
+        let mut inspected = InspectedPage {
+            records_read: page.records.len(),
+            last_position: page.last_position,
+            next_after: page.next_after,
+            records: Vec::with_capacity(page.records.len()),
+        };
+        for wire in &page.records {
+            inspected.records.push(self.inspect_record(wire, now));
+        }
+        Ok(inspected)
+    }
+
+    /// Moves the cursor to `position` when that is ahead of it. A quorum reader advances a
+    /// replica only after it has held what that replica offered.
+    pub fn advance_to(&mut self, position: u64) {
+        self.cursor = self.cursor.max(position);
+    }
+
+    fn inspect_record(&self, wire: &WireRecord, now: UnixMillis) -> InspectedRecord {
+        let verified = WalRecord::from_envelope(wire.envelope.clone()).and_then(|record| {
+            record.verify_with_chain_for(&wire.node_chain, &self.roots, now, self.profile)
+        });
+        let Ok(verified) = verified else {
+            return InspectedRecord {
+                position: wire.position,
+                kind: InspectedKind::Unverified,
+            };
+        };
+        let (sorted, refused) = VerifiedRecords::from_verified([verified], &self.grants);
+        if !refused.is_empty() {
+            return InspectedRecord {
+                position: wire.position,
+                kind: InspectedKind::Unverified,
+            };
+        }
+        if let Some(intent) = sorted.intents.into_iter().next() {
+            return InspectedRecord {
+                position: wire.position,
+                kind: InspectedKind::Intent(Box::new(intent)),
+            };
+        }
+        if let Some(outcome) = sorted.outcomes.into_iter().next() {
+            return InspectedRecord {
+                position: wire.position,
+                kind: InspectedKind::Outcome(outcome),
+            };
+        }
+        InspectedRecord {
+            position: wire.position,
+            kind: InspectedKind::Skipped,
+        }
+    }
 }
 
-fn operation_of(intent: &tatarus_wal::reconcile::Attested<DispatchIntent>) -> OperationId {
+/// One verified page, held without registering its statements.
+#[derive(Debug, Clone, Default)]
+pub struct InspectedPage {
+    /// How many records the page held.
+    pub records_read: usize,
+    /// The replica's last durable position when it answered.
+    pub last_position: u64,
+    /// Where the replica says the next read starts.
+    pub next_after: u64,
+    /// Each record, in position order.
+    pub records: Vec<InspectedRecord>,
+}
+
+/// One record of an inspected page.
+#[derive(Debug, Clone)]
+pub struct InspectedRecord {
+    /// The replica's position of this record.
+    pub position: u64,
+    /// What verification and the grants made of it.
+    pub kind: InspectedKind,
+}
+
+/// What a reader made of one record, before any quorum decision.
+#[derive(Debug, Clone)]
+pub enum InspectedKind {
+    /// The envelope, chain or grant failed. The record is left behind.
+    Unverified,
+    /// A verified record of a kind the service does not act on.
+    Skipped,
+    /// A dispatch intent the grants allow.
+    Intent(Box<Attested<DispatchIntent>>),
+    /// A dispatch outcome the grants allow.
+    Outcome(Attested<DispatchOutcome>),
+}
+
+fn operation_of(intent: &Attested<DispatchIntent>) -> OperationId {
     intent.statement().operation_id.clone()
 }
 

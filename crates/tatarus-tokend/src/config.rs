@@ -50,7 +50,7 @@ use tatarus_net::{
 use tatarus_registry::Registry;
 use tatarus_revocation_api::DistributionClient;
 use tatarus_revocation_state::{local_file, revocation::Replica};
-use tatarus_token_service::{SignedEntryCatalog, TokenService};
+use tatarus_token_service::{QuorumIntentFeed, SignedEntryCatalog, TokenService};
 use tatarus_trust::{NodeChain, Role, TrustRoots, VersionGuard};
 use tatarus_wal::{
     MtlsTransport, NodeSigner, ReplicaSpec, Replication, StatementKind, WalAccess, WalClient,
@@ -245,8 +245,13 @@ struct RevocationFiles {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FeedFiles {
-    /// The replica to read from.
-    replica: PeerFiles,
+    /// The replica to read from. Accepted only when `receipt_wal` names that one replica:
+    /// a standalone topology. A quorum deployment names every replica in `replicas`.
+    #[serde(default)]
+    replica: Option<PeerFiles>,
+    /// Every Receipt WAL replica the feed reads. Required with more than one replica.
+    #[serde(default)]
+    replicas: Option<Vec<PeerFiles>>,
     /// Who may write which statements, as the replica holds it. A feed with other grants than
     /// the replica's would attest what the replica refuses.
     grants: Vec<GrantFiles>,
@@ -602,6 +607,7 @@ impl Config {
                 feed.poll_ms.unwrap_or(DEFAULT_FEED_POLL_MS) >= MIN_FEED_POLL_MS,
                 "intent_feed.poll_ms must be at least {MIN_FEED_POLL_MS}"
             );
+            feed.membership(&self.receipt_wal)?;
         }
         if let Some(desk) = &self.approval_desk {
             desk.validate(self.bind, replay_db)?;
@@ -613,14 +619,9 @@ impl Config {
                 .intent_feed
                 .as_ref()
                 .context("approval_desk requires intent_feed")?;
-            ensure!(
-                self.receipt_wal.replicas.iter().any(|peer| {
-                    peer.host == feed.replica.host
-                        && peer.port == feed.replica.port
-                        && peer.identity == feed.replica.identity
-                }),
-                "approval_desk intent_feed must read a configured Receipt WAL replica"
-            );
+            feed.membership(&self.receipt_wal).context(
+                "approval_desk intent_feed must read every configured Receipt WAL replica",
+            )?;
         }
         match (&self.key_store, &self.pkcs11) {
             (Some(_), None) | (None, Some(_)) => {}
@@ -969,14 +970,8 @@ impl Config {
             .intent_feed
             .as_ref()
             .context("approval pilot requires intent_feed")?;
-        ensure!(
-            self.receipt_wal.replicas.iter().any(|peer| {
-                peer.host == feed.replica.host
-                    && peer.port == feed.replica.port
-                    && peer.identity == feed.replica.identity
-            }),
-            "approval pilot intent_feed must read a configured Receipt WAL replica"
-        );
+        feed.membership(&self.receipt_wal)
+            .context("approval pilot intent_feed must read every configured Receipt WAL replica")?;
         let running =
             Box::pin(self.start_inner(Startup::ApprovalPilot(Box::new(registry)))).await?;
         let endpoint = Arc::clone(&running.endpoint);
@@ -1135,6 +1130,7 @@ impl Config {
                 endpoint.clone(),
                 clock,
                 wal_profile,
+                &self.receipt_wal,
             )?),
         };
         Ok(Running {
@@ -1188,6 +1184,65 @@ impl WalFiles {
 }
 
 impl FeedFiles {
+    /// The replicas this feed reads: the standalone `replica`, or every entry of `replicas`.
+    fn peers(&self) -> Result<Vec<&PeerFiles>> {
+        match (&self.replica, &self.replicas) {
+            (Some(replica), None) => Ok(vec![replica]),
+            (None, Some(replicas)) => {
+                ensure!(
+                    !replicas.is_empty(),
+                    "intent_feed.replicas must name every Receipt WAL replica"
+                );
+                Ok(replicas.iter().collect())
+            }
+            (Some(_), Some(_)) => {
+                bail!("intent_feed names replica and replicas; set one of them")
+            }
+            (None, None) => bail!("intent_feed must name replica or replicas"),
+        }
+    }
+
+    fn membership(&self, wal: &WalFiles) -> Result<()> {
+        let peers = self.peers()?;
+        if wal.replicas.len() == 1 {
+            let feed = peers.first().copied();
+            let configured = wal.replicas.first();
+            ensure!(
+                matches!((feed, configured), (Some(feed), Some(configured)) if same_peer(feed, configured)),
+                "intent_feed must read the configured Receipt WAL replica"
+            );
+            return Ok(());
+        }
+        ensure!(
+            self.replica.is_none(),
+            "intent_feed.replica names one replica; with more than one Receipt WAL replica set intent_feed.replicas to every configured replica"
+        );
+        ensure!(
+            peers.len() == wal.replicas.len(),
+            "intent_feed.replicas must name every configured Receipt WAL replica"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for peer in &peers {
+            ensure!(
+                seen.insert(peer.identity.clone()),
+                "intent_feed names the same replica twice"
+            );
+            ensure!(
+                wal.replicas
+                    .iter()
+                    .any(|configured| same_peer(peer, configured)),
+                "intent_feed names a replica that receipt_wal does not"
+            );
+        }
+        for configured in &wal.replicas {
+            ensure!(
+                peers.iter().any(|peer| same_peer(peer, configured)),
+                "intent_feed.replicas must name every configured Receipt WAL replica"
+            );
+        }
+        Ok(())
+    }
+
     fn pump(
         &self,
         roots: &TrustRoots,
@@ -1195,20 +1250,43 @@ impl FeedFiles {
         endpoint: Arc<TokenEndpoint>,
         clock: Arc<dyn Clock>,
         profile: WalProfile,
+        wal: &WalFiles,
     ) -> Result<IntentPump> {
+        self.membership(wal)?;
         let mut grants = WalAccess::new();
         for grant in &self.grants {
             grants = grants.allow_writer(grant.workload.clone(), grant.kinds.iter().copied());
         }
+        let peers = self.peers()?;
+        let replicas = peers
+            .iter()
+            .map(|peer| peer.replica())
+            .collect::<Result<Vec<_>>>()?;
+        let identities = replicas
+            .iter()
+            .map(|replica| replica.identity.clone())
+            .collect();
+        let quorum = wal.replication()?.mode();
+        let needed = match quorum {
+            tatarus_wal::ReplicationMode::Single => 1,
+            tatarus_wal::ReplicationMode::Quorum { quorum, .. } => quorum,
+        };
+        let feed = QuorumIntentFeed::new(roots.clone(), grants, identities, needed)
+            .context("intent_feed replicas and quorum")?
+            .with_profile(profile);
         Ok(IntentPump::new(
             transport,
-            self.replica.replica()?,
-            tatarus_token_service::IntentFeed::new(roots.clone(), grants).with_profile(profile),
+            replicas,
+            feed,
             endpoint,
             clock,
             Duration::from_millis(self.poll_ms.unwrap_or(DEFAULT_FEED_POLL_MS)),
         ))
     }
+}
+
+fn same_peer(left: &PeerFiles, right: &PeerFiles) -> bool {
+    left.host == right.host && left.port == right.port && left.identity == right.identity
 }
 
 fn read_policy_file(path: &Path, what: &str) -> Result<Vec<u8>> {

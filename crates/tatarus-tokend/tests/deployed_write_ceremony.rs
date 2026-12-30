@@ -82,7 +82,7 @@ use tatarus_revocation_state::revocation::{Authority as RevocationAuthority, Rep
 use tatarus_revocation_state::signing_key_from_seed;
 use tatarus_token_service::entry_file::MINIMAL_ENTRY_SCHEMA;
 use tatarus_token_service::{
-    IntentFeed, MinimalAgentEntry, MinimalBackendEntry, MinimalEntryCatalogDoc, TokenService,
+    MinimalAgentEntry, MinimalBackendEntry, MinimalEntryCatalogDoc, TokenService,
     sign_minimal_entry_catalog,
 };
 use tatarus_tokend::config::Config;
@@ -1727,8 +1727,14 @@ async fn hosted_desk_in_process_handoff_redeems_at_exchange_and_writes_durable_a
     // Start live IntentPump pulling from the mTLS WAL replica.
     let pump = IntentPump::new(
         wal_transport.clone(),
-        wal_spec.clone(),
-        IntentFeed::new((*fixture.roots).clone(), wal_access),
+        vec![wal_spec.clone()],
+        tatarus_token_service::QuorumIntentFeed::new(
+            (*fixture.roots).clone(),
+            wal_access,
+            vec![wal_spec.identity.clone()],
+            1,
+        )
+        .unwrap(),
         endpoint.clone(),
         clock_dyn.clone(),
         Duration::from_millis(50),

@@ -69,8 +69,8 @@ use tatarus_net::{
 use tatarus_token_service::{
     AuthFlow, Confirmation, EdgeSession, ExchangeCaller, ExchangeRequest, Expectation,
     FederatedRootMintRequest, FeedError, FeedReport, ForwardedProof, IntentFeed, IssuerName,
-    MintError, MintedToken, PodBindingChange, ProviderKind, RenewalRequest, RevocationSet,
-    RootMintRequest, SessionKey, TokenService, Withdrawn,
+    MintError, MintedToken, PodBindingChange, ProviderKind, QuorumFeedReport, QuorumIntentFeed,
+    RenewalRequest, RevocationSet, RootMintRequest, SessionKey, TokenService, Withdrawn,
 };
 use tatarus_trust::TrustRoots;
 use tatarus_wal::wire::ReadResponse;
@@ -357,6 +357,30 @@ impl TokenEndpoint {
             .map_err(|ServiceUnavailable| IntentPageError::Unavailable)?
             .map_err(IntentPageError::Feed)?;
         if report.intents_stored > 0 {
+            self.intent_changed.notify_waiters();
+        }
+        Ok(report)
+    }
+
+    /// Hands one page from one replica to the quorum reader. A statement is registered only
+    /// after a quorum of replicas has offered the same digest.
+    ///
+    /// # Errors
+    /// [`IntentPageError::Unavailable`] when a lock was poisoned, and
+    /// [`IntentPageError::Feed`] when the page is not a page after that replica's cursor.
+    pub fn apply_quorum_intent_page(
+        &self,
+        feed: &std::sync::Mutex<QuorumIntentFeed>,
+        index: usize,
+        page: ReadResponse,
+        now: UnixMillis,
+    ) -> Result<QuorumFeedReport, IntentPageError> {
+        let mut feed = feed.lock().map_err(|_| IntentPageError::Unavailable)?;
+        let report = self
+            .with_service(|service| feed.apply_page(index, page, service, now))
+            .map_err(|ServiceUnavailable| IntentPageError::Unavailable)?
+            .map_err(IntentPageError::Feed)?;
+        if report.page.intents_stored > 0 {
             self.intent_changed.notify_waiters();
         }
         Ok(report)

@@ -710,7 +710,7 @@ fn generate_read_fixture() -> Result<()> {
             "freshness_key":"/run/tatarus/config/freshness.pub"
         },
         "intent_feed":{
-            "replica":peers.first().context("WAL peer")?,
+            "replicas":peers,
             "grants":[{"workload":engine(),"kinds":["dispatch_intent","dispatch_outcome"]},
                       {"workload":token_service_id(),"kinds":["mint_record","approval_use"]}],
             "poll_ms":200

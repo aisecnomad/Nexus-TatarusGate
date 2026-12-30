@@ -562,14 +562,10 @@ async fn approval_pilot_rejects_invalid_startup_before_recording_versions() {
     }
     let mut wrong = config.clone();
     wrong["intent_feed"]["replica"]["port"] = json!(7001);
-    let result = Box::pin(
-        deployment
-            .load(&wrong)
-            .unwrap()
-            .start_approval_pilot(bind, pilot_registry(&deployment, false)),
-    )
-    .await;
-    assert!(refused(result).contains("configured Receipt WAL replica"));
+    assert!(
+        format!("{:#}", deployment.load(&wrong).err().unwrap())
+            .contains("configured Receipt WAL replica")
+    );
 
     let mut wrong = config.clone();
     wrong["intent_feed"]["grants"][0]["kinds"] = json!(["dispatch_outcome"]);
@@ -1299,6 +1295,64 @@ fn key_store_and_pkcs11_cannot_both_be_set() {
     };
     let message = format!("{err:#}");
     assert!(message.contains("cannot both be set"), "{message}");
+}
+
+fn wal_peer(n: u16) -> Value {
+    json!({
+        "host": "127.0.0.1",
+        "port": 7000_u16.saturating_add(n),
+        "identity": spiffe("tatarus-system", &format!("wal-{n}")),
+    })
+}
+
+fn quorum_feed_config(deployment: &Deployment) -> Value {
+    let mut config = deployment.config();
+    let peers = vec![wal_peer(0), wal_peer(1), wal_peer(2)];
+    config["receipt_wal"]["replicas"] = json!(peers);
+    config["receipt_wal"]["quorum"] = json!(2);
+    config["intent_feed"] = json!({
+        "replicas": peers,
+        "grants": [{
+            "workload": spiffe("gateway", "engine"),
+            "kinds": ["dispatch_intent"],
+        }],
+    });
+    config
+}
+
+#[test]
+fn a_quorum_intent_feed_must_name_every_configured_replica() {
+    let deployment = Deployment::new();
+    let config = quorum_feed_config(&deployment);
+    deployment.load(&config).unwrap();
+
+    let load_error = |cfg: &Value| format!("{:#}", deployment.load(cfg).err().unwrap());
+
+    let mut legacy = config.clone();
+    legacy["intent_feed"] = json!({
+        "replica": wal_peer(0),
+        "grants": config["intent_feed"]["grants"],
+    });
+    assert!(
+        load_error(&legacy).contains("intent_feed.replicas"),
+        "the single-replica form is refused on a quorum deployment"
+    );
+
+    let mut subset = config.clone();
+    subset["intent_feed"]["replicas"] = json!([wal_peer(0), wal_peer(1)]);
+    assert!(load_error(&subset).contains("every configured Receipt WAL replica"));
+
+    let mut duplicate = config.clone();
+    duplicate["intent_feed"]["replicas"] = json!([wal_peer(0), wal_peer(0), wal_peer(2)]);
+    assert!(load_error(&duplicate).contains("same replica twice"));
+
+    let mut unknown = config.clone();
+    unknown["intent_feed"]["replicas"] = json!([wal_peer(0), wal_peer(1), wal_peer(9)]);
+    assert!(load_error(&unknown).contains("receipt_wal does not"));
+
+    let mut both = config.clone();
+    both["intent_feed"]["replica"] = wal_peer(0);
+    assert!(load_error(&both).contains("replica and replicas"));
 }
 
 #[test]

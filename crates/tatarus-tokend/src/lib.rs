@@ -14,8 +14,9 @@
 //! - [`revocation`]: the set the mint path consults is built from the verified revocation list,
 //!   and a mint is refused when the evidence that the list is current is too old for its kind;
 //! - [`mintlog`]: a mint record is durable on the Receipt WAL quorum before the token leaves;
-//! - [`feed`]: dispatch intents are read from a Receipt WAL replica, verified, and offered to the
-//!   service, so that an exchange for a high-impact call is held to the intent on record;
+//! - [`feed`]: dispatch intents are read from every configured Receipt WAL replica, verified, and
+//!   offered to the service only after a quorum holds the same digest, so that an exchange for a
+//!   high-impact call is held to the intent on record;
 //! - [`replay`]: the nonce store of the high-assurance exchange, backed by PostgreSQL or single-process memory.
 //!
 //! The wire messages are in [`wire`], which is `tatarus-token-api`'s, so that a caller needs the

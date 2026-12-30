@@ -68,10 +68,12 @@ names in `dependencies`, no other name, and this outcome in the gateway arm.
 | `connector` | The connector | None succeeds |
 | `backend` | The records backend | None succeeds |
 
-On this version one of the three log replicas cannot meet its row, so RC-10
-cannot pass. The Token Service reads dispatch intents only from the replica that
-its `intent_feed` names, and refuses every new call while that replica is away
-([TD20](../kernel/known-limits.md#tatarus-tokend)).
+The Token Service reads dispatch intents from every replica named in
+`intent_feed.replicas` and holds an intent only after the same digest has been
+read from a quorum. One replica away therefore leaves the other two able to
+serve. Two replicas away leave no quorum, and the service fails closed. Other
+RC-10 limits, including [QL-5](../kernel/known-limits.md#release-artifacts-and-qualification),
+still keep a deployed latency figure from being claimed.
 
 A deployment that sets `securityAdaptersConfig` needs four more. One in evaluation
 mode must leave them out. The [cluster record](qualify-release-1a.md#the-cluster-record)

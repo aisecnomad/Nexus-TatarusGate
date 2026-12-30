@@ -175,6 +175,12 @@ error, so a misspelt setting cannot be ignored.
 }
 ```
 
+A configuration written for the earlier single-replica feed must be migrated
+before a quorum deployment will start. Replace `intent_feed.replica` with
+`intent_feed.replicas` listing every entry of `receipt_wal.replicas`, by host,
+port and SPIFFE identity. Leave `intent_feed.replica` only for a standalone
+Receipt WAL of one replica.
+
 The members that carry a security decision:
 
 | Member | What it decides |
@@ -188,7 +194,7 @@ The members that carry a security decision:
 | `receipt_wal.node_key`, `node_chain` | The chain must certify the key under the pinned roots, and its subject must be this process's own SPIFFE ID. The key is read from a file, so the chain must not claim hardware custody. Otherwise the process does not start. |
 | `revocation.entry_key`, `freshness_key` | Two different keys. The replica refuses a heartbeat that the entry key signed. |
 | `replay` | `"none"` (the default) refuses every gateway-forwarded exchange that carries an agent's proof, so high-assurance routes are not served. `"single_replica_memory"` serves them with a nonce store in memory, which forgets every nonce at restart. Configure the [PostgreSQL writer](token-proof-replay.md) for durable replay protection of proofs and [signed federated roots](configure-federated-roots.md#retain-replay-decisions-across-restarts) ([TD7](../kernel/known-limits.md#tatarus-tokend)). |
-| `intent_feed` | Required for gateway operation exchanges. Configure the Receipt WAL replica and authorised intent writers. The service waits within the request deadline for the exact operation and record digest. An absent or mismatched intent grants no authority. The service reads no other replica, so it refuses every new operation while that one is away ([TD20](../kernel/known-limits.md#tatarus-tokend)). |
+| `intent_feed` | Required for gateway operation exchanges. Name every replica in `receipt_wal.replicas` under `intent_feed.replicas`, and the authorised intent writers under `grants`. The standalone form `intent_feed.replica` is accepted only when `receipt_wal` names that one replica. Duplicate identities, an unknown replica, a subset of a quorum set, or both `replica` and `replicas` are refused. The service reads each replica on its own, verifies the same signature, trust-root, custody, grant and freshness checks as before, and holds an intent only after the same digest has been read from a quorum. One replica that is away, lagging, returning garbage or withholding records neither blocks a quorum-held intent nor supplies one the quorum does not hold. With no quorum available the service fails closed. The service waits within the request deadline for the exact operation and record digest. An absent or mismatched intent grants no authority. |
 | `approval_desk` | Optional. Hosts the mTLS Approval Desk (`DeskApi`) on a dedicated listener distinct from `bind` and transfers approved tickets strictly in-process into `TokenEndpoint::hold_approval_ticket` ([Hosted Approval Desk](#hosted-approval-desk-opt-in)). Requires explicit `replay` and `intent_feed`. |
 | `request_timeout_ms` | The process's own deadline for a whole request, 250 by default, 2000 at most: reading the body, waiting for the service, minting and writing the mint record. The caller's deadline cannot lengthen it. A request that waited for the service past it is shed as `overloaded` and mints nothing, and a token whose record is not acknowledged by it is withheld. `receipt_wal.deadline_ms`, how long the process waits on the log, must be between 1 and this value. |
 
