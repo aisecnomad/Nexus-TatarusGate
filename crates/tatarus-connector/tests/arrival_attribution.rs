@@ -182,15 +182,16 @@ async fn attributed_read_and_write_persist_hash_chained_arrivals_across_restart(
     // Reopen durable backend and verify sequence continues monotonically across restart.
     let reopened =
         MemoryBackend::open_durable(&state_dir, owner, None, Arc::new(SystemClock)).unwrap();
-    assert_eq!(reopened.arrivals().len(), 2);
+    assert_eq!(reopened.arrivals().unwrap(), entries);
     let read_attr_2 = sample_attribution(3, 0x33, "pod-gw-01");
     reopened
         .read_attributed(&rec_id, &read_attr_2)
         .await
         .unwrap();
-    assert_eq!(reopened.arrivals().len(), 3);
-    assert_eq!(reopened.arrivals()[2].record.seq, 3);
-    assert_eq!(reopened.arrivals()[2].prev_sha256, entries[1].entry_sha256);
+    let history = reopened.arrivals().unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[2].record.seq, 3);
+    assert_eq!(history[2].prev_sha256, entries[1].entry_sha256);
     drop(reopened);
 
     // Verify `tatarus-connector export-arrivals` CLI works for both full export and --verify-only.
@@ -368,11 +369,64 @@ async fn adversarial_attribution_smuggling_mismatch_and_missing_fail_closed() {
         StatusCode::UNAUTHORIZED
     );
 
-    assert!(store.arrivals().is_empty());
+    assert!(store.arrivals().unwrap().is_empty());
     assert!(store.journal().is_empty());
 
     stop_tx.send(()).ok();
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn live_inspection_requires_the_complete_recorded_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("store");
+    let record = sample_record();
+    let id = record.id.clone();
+    let backend = MemoryBackend::open_durable(
+        &state,
+        PeerCredPolicy::current_process().unwrap().uid,
+        Some(vec![record]),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    assert!(backend.arrivals().unwrap().is_empty());
+    let log = state.join(ARRIVAL_LOG_FILE);
+    for op in [1, 2] {
+        backend
+            .read_attributed(&id, &sample_attribution(op, 0x55, "pod-gw-01"))
+            .await
+            .unwrap();
+    }
+    let entries = backend.arrivals().unwrap();
+    assert_eq!(entries.len(), 2);
+    let original = fs::read(&log).unwrap();
+    fs::write(&log, b"corrupt\n").unwrap();
+    assert!(backend.arrivals().is_err());
+    let mut prefix = canonical_bytes_of(&entries[0]).unwrap();
+    prefix.push(b'\n');
+    fs::write(&log, &prefix).unwrap();
+    assert!(backend.arrivals().is_err());
+    // A valid two-row chain of the right length still needs the live head.
+    let mut other = entries[1].record.clone();
+    other.attribution = sample_attribution(3, 0x55, "pod-gw-01");
+    let row = tatarus_connector::ChainedArrival::chain(other, entries[0].entry_sha256).unwrap();
+    prefix.extend(canonical_bytes_of(&row).unwrap());
+    prefix.push(b'\n');
+    fs::write(&log, prefix).unwrap();
+    assert!(backend.arrivals().is_err());
+    fs::remove_file(&log).unwrap();
+    assert!(backend.arrivals().is_err());
+    // Even a byte-for-byte replacement leaves the writer on the old inode.
+    fs::write(&log, &original).unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(backend.arrivals().is_err());
+    assert_eq!(
+        backend
+            .read_attributed(&id, &sample_attribution(4, 0x55, "pod-gw-01"))
+            .await,
+        Err(BackendError::Unavailable)
+    );
+    assert_eq!(fs::read(&log).unwrap(), original);
 }
 
 #[tokio::test]

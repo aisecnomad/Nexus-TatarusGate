@@ -97,6 +97,9 @@ impl Snapshot {
                 return Err(io::Error::other("invalid stored record"));
             }
         }
+        if state.pending_arrivals.len() > super::MAX_PENDING_ARRIVALS {
+            return Err(io::Error::other("too many pending arrivals in store"));
+        }
         for (index, pending) in state.pending_arrivals.iter().enumerate() {
             if pending.arrived_at_subsec_ns >= 1_000_000_000
                 || state
