@@ -148,6 +148,17 @@ kind or loopback runs are rehearsals unless the checker is invoked with
    - RC-10: matched baseline and gateway arms, normal and each dependency
      failing, with the plan digest fixed before sampling.
 
+   RC-2, RC-3 and RC-8 can be collected before the write path exists.
+   `deploy/rehearsal/commission/collect_rc238.py` verifies the installed floor
+   with `tatarusctl policy verify`, drives the permitted call, a team permit
+   the floor overrides, and an evaluation error, records one exchange from
+   redacted claims and the matching WAL mint, and runs the publication check
+   for the unchanged floor and the three weaker candidates. Both policy
+   signers sign in that program on one host, so the publication is a
+   rehearsal. A kindnet run is a development check and is not evidence.
+   `qualify_1a.py --claim` judges one of these claims. Without `--claim` the
+   checker still requires all ten captures.
+
 6. Run the checker. Discard incomplete output.
 
    ```sh

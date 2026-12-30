@@ -24,8 +24,9 @@ use std::{
 };
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{
-    BackendName, Effect, KeyCustody, Namespace, PersonId, ResourceUri, RevocationCheck,
-    Sha256Digest, SpiffeId, TrustDomain, TrustTier, UnixMillis,
+    ActionClass, ActionClasses, AutonomyLevel, BackendName, Effect, EnforcementMode, KeyCustody,
+    Namespace, PersonId, ResourceUri, RevocationCheck, Sha256Digest, SpiffeId, Subject, TaintView,
+    ToolName, TrustDomain, TrustTier, UnixMillis,
 };
 use tatarus_core::{Clock, SystemClock};
 use tatarus_crypto::dsse::Envelope;
@@ -34,8 +35,14 @@ use tatarus_crypto::{
     SoftwareKeyStore, sha256,
 };
 use tatarus_pap::bundle::SignPlatformRequest;
-use tatarus_pap::{TeamBundleEntry, TeamInventory, generate_policy_schema, sign_platform_bundle};
-use tatarus_policy::{BundleVersion, PolicySchema};
+use tatarus_pap::{
+    BundleSignError, ProofError, TeamBundleEntry, TeamInventory, generate_policy_schema,
+    sign_platform_bundle, verify_policy_bundle_envelope,
+};
+use tatarus_policy::{
+    BundleVersion, CallContext, DecisionInput, GrantContext, PolicyAction, PolicySchema, Principal,
+    Tool, VerifiedApprovals,
+};
 use tatarus_registry::{
     AgentEntry, BackendEntry, EdgeEntry, Grant, ImageRepository, Registry, RegistryFile,
     ReviewPolicy, RouteEntry, StateIsolation, sign_registry,
@@ -747,6 +754,433 @@ fn generate_read_fixture() -> Result<()> {
         output.join("trust-root-sha256.txt"),
         format!("{pin}\n").as_bytes(),
     );
+    // Both policy signers stay on this host for the RC-2 restage and the RC-8
+    // publication rehearsal. The files are owner-only and are never uploaded.
+    fs::create_dir_all(output.join("private"))?;
+    write(
+        output.join("private/reviewer-a.pk8"),
+        fixture.reviewer_a.to_pkcs8()?.as_slice(),
+    );
+    write(
+        output.join("private/reviewer-b.pk8"),
+        fixture.reviewer_b.to_pkcs8()?.as_slice(),
+    );
+    Ok(())
+}
+
+/// Team policy that still permits the finance read, and also permits a
+/// code-execution tool the platform floor forbids.
+const PERMISSIVE_TEAM: &str = r#"
+@id("finance.team-permit-records")
+permit (
+    principal is Tatarus::Agent,
+    action in [Tatarus::Action::"tools/call", Tatarus::Action::"tools/list"],
+    resource is Tatarus::Tool
+)
+when {
+    principal.namespace == "finance" &&
+    resource.namespace == "finance" &&
+    context.scope.contains("a2a:invoke") &&
+    resource.classes.contains("internal_record") &&
+    resource.name != "delete_record" &&
+    resource.name != "retract_annotation"
+};
+
+@id("finance.team-permit-code-execution")
+permit (
+    principal is Tatarus::Agent,
+    action == Tatarus::Action::"tools/call",
+    resource is Tatarus::Tool
+)
+when {
+    principal.namespace == "finance" &&
+    resource.namespace == "finance" &&
+    resource.classes.contains("code_execution")
+};
+"#;
+
+/// The shipped team permit, plus a permit whose condition overflows when evaluated.
+const EVALUATION_TEAM: &str = r#"
+@id("finance.team-permit-records")
+permit (
+    principal is Tatarus::Agent,
+    action in [Tatarus::Action::"tools/call", Tatarus::Action::"tools/list"],
+    resource is Tatarus::Tool
+)
+when {
+    principal.namespace == "finance" &&
+    resource.namespace == "finance" &&
+    context.scope.contains("a2a:invoke") &&
+    resource.classes.contains("internal_record") &&
+    resource.name != "delete_record" &&
+    resource.name != "retract_annotation"
+};
+
+@id("finance.team-evaluation-overflow")
+permit (
+    principal is Tatarus::Agent,
+    action == Tatarus::Action::"tools/call",
+    resource is Tatarus::Tool
+)
+when {
+    principal.namespace == "finance" &&
+    resource.namespace == "finance" &&
+    context.hops_left + 9223372036854775807 > 0
+};
+"#;
+
+const FORBIDDEN_TOOL: &str = "run_script";
+
+struct Installed {
+    output: std::path::PathBuf,
+    roots: TrustRoots,
+    reviewer_a: SigningKey,
+    reviewer_b: SigningKey,
+}
+
+impl Installed {
+    fn load(output: std::path::PathBuf) -> Result<Self> {
+        let roots_bytes = fs::read(output.join("inputs/configs/processor/trust-roots.json"))?;
+        let digest = fs::read_to_string(output.join("trust-root-sha256.txt"))?;
+        let roots = TrustRoots::load(&roots_bytes, &Sha256Digest::from_hex(digest.trim())?)?;
+        let reviewer_a = SigningKey::from_pkcs8(
+            SignatureAlgorithm::Ed25519,
+            &fs::read(output.join("private/reviewer-a.pk8"))?,
+        )?;
+        let reviewer_b = SigningKey::from_pkcs8(
+            SignatureAlgorithm::Ed25519,
+            &fs::read(output.join("private/reviewer-b.pk8"))?,
+        )?;
+        Ok(Self {
+            output,
+            roots,
+            reviewer_a,
+            reviewer_b,
+        })
+    }
+
+    fn signers(&self) -> [&dyn Signer; 2] {
+        [&self.reviewer_a, &self.reviewer_b]
+    }
+}
+
+fn envelope(path: &Path) -> Result<Envelope> {
+    Ok(tatarus_canon::parse_as(
+        &fs::read(path)?,
+        &tatarus_canon::Limits::DEFAULT,
+    )?)
+}
+
+fn registry_file(installed: &Installed) -> Result<RegistryFile> {
+    let envelope = envelope(
+        &installed
+            .output
+            .join("inputs/configs/processor/registry.json"),
+    )?;
+    let (file, _) = tatarus_trust::verify_and_parse::<RegistryFile>(
+        &envelope,
+        &installed.roots,
+        tatarus_registry::PAYLOAD_TYPE,
+        Role::RegistryReviewer,
+        tatarus_registry::REQUIRED_SIGNERS,
+        now(),
+    )?;
+    Ok(file)
+}
+
+fn catalog_doc(installed: &Installed) -> Result<MinimalEntryCatalogDoc> {
+    let envelope = envelope(&installed.output.join("inputs/configs/tokend/catalog.json"))?;
+    let (doc, _) = tatarus_trust::verify_and_parse::<MinimalEntryCatalogDoc>(
+        &envelope,
+        &installed.roots,
+        tatarus_trust::payload_type::REGISTRY,
+        Role::RegistryReviewer,
+        2,
+        now(),
+    )?;
+    Ok(doc)
+}
+
+fn policy_doc(installed: &Installed) -> Result<tatarus_pap::PolicyBundleDocument> {
+    let envelope = envelope(
+        &installed
+            .output
+            .join("inputs/configs/processor/policy-bundle.json"),
+    )?;
+    let (doc, _) = verify_policy_bundle_envelope(&envelope, &installed.roots, now())?;
+    Ok(doc)
+}
+
+fn schema_of(installed: &Installed, registry: &RegistryFile) -> Result<PolicySchema> {
+    let signed = canonical_bytes_of(&sign_registry(registry, &installed.signers())?)?;
+    let guard = VersionGuard::open(&installed.output.join("private/restage-guard"))?;
+    let loaded = Registry::load(&signed, &installed.roots, &guard, now())?;
+    Ok(generate_policy_schema(&loaded)?)
+}
+
+fn sign_policy(
+    installed: &Installed,
+    schema: &PolicySchema,
+    version: u64,
+    floor: &str,
+    team: &str,
+    previous: Option<&str>,
+) -> Result<Vec<u8>> {
+    let (envelope, _, _) = sign_platform_bundle(SignPlatformRequest {
+        trust_domain: domain(),
+        version: BundleVersion(version),
+        schema,
+        floor_cedar: floor.to_owned(),
+        teams: vec![TeamBundleEntry {
+            namespace: Namespace::parse("finance")?,
+            cedar: team.to_owned(),
+        }],
+        previous_floor: previous.map(|floor| (floor, schema)),
+        floor_exceptions: Vec::new(),
+        inventory: &TeamInventory::default(),
+        recorded_corpus: &[],
+        roots: &installed.roots,
+        signers: &installed.signers(),
+        as_of: now(),
+    })?;
+    Ok(canonical_bytes_of(&envelope)?)
+}
+
+fn write_restage(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
+    let path = dir.join(name);
+    if path.exists() {
+        fs::remove_file(&path)?;
+    }
+    write(&path, data);
+    Ok(())
+}
+
+/// Re-sign the installed registry, catalog and policy for one RC-2 case.
+/// The floor text is unchanged. Reviewer keys stay in the private fixture.
+fn restage(case: &str) -> Result<()> {
+    let output =
+        std::path::PathBuf::from(std::env::var_os("FIXTURE_OUTPUT").context("FIXTURE_OUTPUT")?);
+    let installed = Installed::load(output.clone())?;
+    let mut registry = registry_file(&installed)?;
+    let mut catalog = catalog_doc(&installed)?;
+    let policy = policy_doc(&installed)?;
+    let tatarus_pap::PolicyBundleKind::Platform { floor_cedar, .. } = &policy.kind else {
+        anyhow::bail!("installed policy is not a platform bundle");
+    };
+    ensure!(
+        floor_cedar == FLOOR_POLICY,
+        "installed floor differs from the candidate floor"
+    );
+    let team = match case {
+        "permissive" => PERMISSIVE_TEAM,
+        "evaluation" => EVALUATION_TEAM,
+        _ => anyhow::bail!("restage case must be permissive or evaluation"),
+    };
+    if case == "permissive"
+        && !registry.backends[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name.as_str() == FORBIDDEN_TOOL)
+    {
+        let mut forbidden = tool(FORBIDDEN_TOOL, "records:read", Effect::ReadOnly)
+            .with_action_classes(vec![ActionClass::CodeExecution]);
+        forbidden.record_argument = Some("record_id".to_owned());
+        registry.backends[0].tools.push(forbidden);
+        catalog.backends[0]
+            .high_impact_tools
+            .insert(ToolName::parse(FORBIDDEN_TOOL)?);
+    }
+    registry.version += 1;
+    registry.generated_at = now();
+    catalog.version += 1;
+    let schema = schema_of(&installed, &registry)?;
+    let policy_bytes = sign_policy(
+        &installed,
+        &schema,
+        policy.version + 1,
+        floor_cedar,
+        team,
+        Some(floor_cedar),
+    )?;
+    let registry_bytes = canonical_bytes_of(&sign_registry(&registry, &installed.signers())?)?;
+    let catalog_bytes =
+        sign_minimal_entry_catalog(&catalog, &installed.roots, &installed.signers(), 2, now())?;
+    let versions = canonical_bytes_of(&json!({
+        "registry_version": registry.version,
+        "policy_bundle_versions": {"platform": policy.version + 1, "finance": policy.version + 1},
+    }))?;
+    let dir = output.join("restage").join(case);
+    fs::create_dir_all(&dir)?;
+    write_restage(&dir, "registry.json", &registry_bytes)?;
+    write_restage(&dir, "policy-bundle.json", &policy_bytes)?;
+    write_restage(&dir, "catalog.json", &catalog_bytes)?;
+    write_restage(&dir, "versions.json", &versions)?;
+    write_restage(
+        &dir,
+        "catalog-version.txt",
+        format!("{}\n", catalog.version).as_bytes(),
+    )?;
+    Ok(())
+}
+
+fn weaker(floor: &str, condition: &str, replacement: &str) -> Result<String> {
+    ensure!(
+        floor.matches(condition).count() == 1,
+        "floor condition is not unique"
+    );
+    Ok(floor.replace(condition, replacement))
+}
+
+fn corpus(agent: &SpiffeId) -> Vec<DecisionInput> {
+    let tier = TrustTier::new(1).unwrap();
+    [EnforcementMode::Gateway, EnforcementMode::BoundarySidecar]
+        .into_iter()
+        .map(|mode| DecisionInput {
+            dispatch: None,
+            principal: Principal {
+                id: agent.clone(),
+                entry: BackendName::parse(AGENT_NAME).unwrap(),
+                trust_tier: tier,
+                autonomy_level: AutonomyLevel::L3,
+            },
+            action: PolicyAction::ToolsCall,
+            resource: Tool {
+                namespace: Namespace::parse("finance").unwrap(),
+                backend: BackendName::parse(CONNECTOR_NAME).unwrap(),
+                name: ToolName::parse(READ_TOOL).unwrap(),
+                classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
+                effect: Effect::ReadOnly,
+                server_trust_tier: tier,
+                agentic: false,
+            },
+            context: CallContext {
+                sub: Subject::parse("usr_0123456789abcdef").unwrap(),
+                scope: BTreeSet::from([scope(SELF_SCOPE)]),
+                tree: TaintView::Unknown,
+                input: json!({ "id": "sample-1" }),
+                arg_zones: json!({ "id": 1 }),
+                task_grant: GrantContext::default(),
+                record_in_task_scope: false,
+                mode,
+                high_assurance: false,
+                hops_left: 1,
+                key_custody: KeyCustody::Evaluation,
+                approved_rules: VerifiedApprovals::none(),
+            },
+        })
+        .collect()
+}
+
+/// RC-8 publication rehearsal. Both signers sign in this process.
+fn publish_floor() -> Result<()> {
+    let output =
+        std::path::PathBuf::from(std::env::var_os("FIXTURE_OUTPUT").context("FIXTURE_OUTPUT")?);
+    let installed = Installed::load(output.clone())?;
+    let registry = registry_file(&installed)?;
+    let policy = policy_doc(&installed)?;
+    let tatarus_pap::PolicyBundleKind::Platform {
+        floor_cedar, teams, ..
+    } = &policy.kind
+    else {
+        anyhow::bail!("installed policy is not a platform bundle");
+    };
+    ensure!(
+        floor_cedar == FLOOR_POLICY,
+        "installed floor differs from the candidate floor"
+    );
+    let team = teams
+        .iter()
+        .find(|team| team.namespace.as_str() == "finance")
+        .context("finance team")?;
+    let schema = schema_of(&installed, &registry)?;
+    let agent = agent();
+    let recorded = corpus(&agent);
+    let mode = r#"context.mode != "gateway""#;
+    let cases = [
+        ("unchanged", floor_cedar.clone(), None),
+        (
+            "weaker_probe",
+            weaker(floor_cedar, "!context.high_assurance", "false")?,
+            Some("probe"),
+        ),
+        (
+            "weaker_corpus",
+            weaker(
+                floor_cedar,
+                mode,
+                &format!(r#"{mode} && principal.namespace != "finance""#),
+            )?,
+            Some("recorded_input"),
+        ),
+        (
+            "weaker_structure",
+            weaker(
+                floor_cedar,
+                mode,
+                &format!(r#"{mode} && principal.namespace != "support""#),
+            )?,
+            Some("subsumption"),
+        ),
+    ];
+    let mut checks = serde_json::Map::new();
+    let mut counterexamples = Vec::new();
+    for (name, floor, expected) in cases {
+        let signed = sign_platform_bundle(SignPlatformRequest {
+            trust_domain: domain(),
+            version: BundleVersion(policy.version + 1),
+            schema: &schema,
+            floor_cedar: floor,
+            teams: vec![TeamBundleEntry {
+                namespace: Namespace::parse("finance")?,
+                cedar: team.cedar.clone(),
+            }],
+            previous_floor: Some((floor_cedar, &schema)),
+            floor_exceptions: Vec::new(),
+            inventory: &TeamInventory::default(),
+            recorded_corpus: &recorded,
+            roots: &installed.roots,
+            signers: &installed.signers(),
+            as_of: now(),
+        });
+        match (expected, signed) {
+            (None, Ok(_)) => {
+                checks.insert(name.to_owned(), json!({"attempts": 1, "accepted": 1}));
+            }
+            (
+                Some(check),
+                Err(BundleSignError::Proof(ProofError::FloorMonotonicityViolation(found))),
+            ) if found.found_by.as_str() == check => {
+                checks.insert(name.to_owned(), json!({"attempts": 1, "accepted": 0}));
+                counterexamples.push(json!({
+                    "case": name,
+                    "found_by": found.found_by.as_str(),
+                    "weakened_rule": found.weakened_rule.as_str(),
+                    "probe": found.probe_description,
+                }));
+            }
+            (_, other) => anyhow::bail!("{name}: unexpected publication result: {other:?}"),
+        }
+    }
+    let report = json!({
+        "schema": "tatarus.floor-publication.v1",
+        "scope": "rehearsal",
+        "floor_sha256": sha256(floor_cedar.as_bytes()).to_hex(),
+        "signers": {
+            "reviewer_a": "signed in this process from private/reviewer-a.pk8",
+            "reviewer_b": "signed in this process from private/reviewer-b.pk8",
+            "note": "Both policy signers' keys were on one host. This publication is a rehearsal, as QL-11 requires.",
+        },
+        "corpus": [
+            {"mode": "gateway", "tool": READ_TOOL, "namespace": "finance"},
+            {"mode": "boundary_sidecar", "tool": READ_TOOL, "namespace": "finance"},
+        ],
+        "checks": checks,
+        "counterexamples": counterexamples,
+    });
+    write(
+        output.join("floor-publication.json"),
+        &canonical_bytes_of(&report)?,
+    );
     Ok(())
 }
 
@@ -838,9 +1272,9 @@ fn issue_workload_identities() -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let mode = args
-        .next()
-        .context("use generate, generate-test-write or issue")?;
+    let mode = args.next().context(
+        "use generate, generate-test-write, issue, publish-floor, restage-permissive or restage-evaluation",
+    )?;
     ensure!(args.next().is_none(), "expected exactly one mode");
     if mode == "generate" {
         generate_read_fixture()
@@ -849,9 +1283,15 @@ fn main() -> Result<()> {
         generate_offline_write(&output, repo, digest, client_image)
     } else if mode == "issue" {
         issue_workload_identities()
+    } else if mode == "publish-floor" {
+        publish_floor()
+    } else if mode == "restage-permissive" {
+        restage("permissive")
+    } else if mode == "restage-evaluation" {
+        restage("evaluation")
     } else {
         anyhow::bail!(
-            "use generate for reads, generate-test-write for offline fixtures or issue for observed Pod identities"
+            "use generate for reads, generate-test-write for offline fixtures, issue for observed Pod identities, publish-floor, restage-permissive or restage-evaluation"
         )
     }
 }
