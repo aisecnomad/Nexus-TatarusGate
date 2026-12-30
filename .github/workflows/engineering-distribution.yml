@@ -188,6 +188,8 @@ jobs:
           HELM="$RUNNER_TEMP/helm/helm" CHART_PYTHON="$RUNNER_TEMP/distribution-python/bin/python" \
             bash deploy/helm/tatarusgate/ci/render-check.sh
           "$RUNNER_TEMP/distribution-python/bin/python" -B tools/helm/test_chart.py --helm "$RUNNER_TEMP/helm/helm"
+          HELM="$RUNNER_TEMP/helm/helm" "$RUNNER_TEMP/distribution-python/bin/python" -B \
+            tools/traceability/test_chart_runtime_args.py
           mkdir "$RUNNER_TEMP/chart"
           "$RUNNER_TEMP/helm/helm" package deploy/helm/tatarusgate \
             --destination "$RUNNER_TEMP/chart" \

@@ -1,6 +1,7 @@
 """Synthetic measurement records for offline checks only. Never write to the dashboard."""
 
 import contextlib
+from copy import deepcopy
 import hashlib
 import io
 import json
@@ -8,13 +9,16 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 import acceptance
+import chart_runtime_args
 import deployment_manifest
 import qualify_1a as review
 import release_drills
+import renewal_evidence
 
 
 def write(path, data):
@@ -41,6 +45,27 @@ def day(candidate, start, minutes):
                     "gateways": {"east": sample.copy(), "west": sample.copy()}}
                    for slot in range(minutes)],
     }
+
+
+def renewal_bundle(candidate, start, minutes, *, armed):
+    """Synthetic reported state; no fixture claims independent provenance."""
+    nodes, pods = inventory(armed=armed)
+    installed = values(armed=armed)
+    inputs = dict.fromkeys(renewal_evidence.staged_references(installed, "gateway"), "c" * 64)
+    state = {"values": installed, "nodes": nodes, "pods": pods, "staged_inputs": inputs,
+             "review": {"reviewer": "fixture-reviewer", "record_sha256": "d" * 64}}
+    return {"schema": renewal_evidence.SCHEMA, "candidate": candidate,
+            "scope": "measured", "profile": "production",
+            "states": [dict(deepcopy(state), observed_ms=slot) for slot in (
+                *range(start, start + minutes * release_drills.MINUTE_MS,
+                       renewal_evidence.MAX_GAP_MS),
+                start + minutes * release_drills.MINUTE_MS)]}
+
+
+def write_renewals(path, bundle):
+    raw = renewal_evidence.encode(bundle)
+    path.write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
 
 
 def boundary():
@@ -183,12 +208,69 @@ def distribution(commit="b" * 40):
 def values(*, armed=False):
     """What `helm get values --all -o json` prints, as far as the checks read it."""
     return {"images": {"services": SERVICES, "envoy": ENVOY, "opa": OPA}, "trustRootsSha256": ROOTS,
-            "trustDomain": "drill.example",
+            "trustDomain": "drill.example", "issuer": "https://tokens.tatarus.example",
+            "resource": "https://records.tatarus.example/mcp", "revocationCluster": "pilot",
+            "identities": {
+                "gateway": "spiffe://tatarus.example/ns/gateway/sa/envoy",
+                "tokenService": "spiffe://tatarus.example/ns/identity/sa/token-service",
+                "revocation": "spiffe://tatarus.example/ns/identity/sa/revocation",
+                "wal": [f"spiffe://tatarus.example/ns/audit/sa/wal-{number}" for number in range(3)]},
             "walAccess": {"version": 3, "sha256": ACCESS}, "securityAdaptersConfig": ADAPTERS if armed else "",
             "tokend": {"approvalDesk": {"enabled": False, "port": 8444}},
             "evaluationAdapters": not armed, "storage": {"size": "1Gi"}, "inputRevision": "1",
             "identitySecrets": {"processor": "processor-1"}, "configMaps": {"processor": "processor-1"},
             "bootstrap": {"backend": False, "revocation": False, "notAfter": None}}
+
+
+def set_sources(pods, installed):
+    """Populate the Pod volume references emitted by the chart's active roles."""
+    sources = renewal_evidence.pod_sources(renewal_evidence.effective_references(installed, "gateway"))
+    for item in pods["items"]:
+        role = deployment_manifest.cluster_record.workload(item, "gateway")
+        item["spec"]["volumes"] = [
+            {"name": volume, kind: {"secretName" if kind == "secret" else "name": name}}
+            for mounts in sources.values() for consumer, volume, kind, name in mounts if consumer == role]
+        containers = {container["name"]: container for field in ("initContainers", "containers")
+                      for container in item["spec"][field]}
+        for container in containers.values():
+            container.pop("volumeMounts", None)
+            if container["name"].startswith("stage-"):
+                container["args"] = ["stage-runtime"]
+        copies = {}
+        armed = bool(installed.get("securityAdaptersConfig"))
+        for mounts in sources.values():
+            for consumer, volume, _, _ in mounts:
+                if consumer != role:
+                    continue
+                for stage, path, operation in renewal_evidence.source_usage(role, volume, armed=armed):
+                    containers[stage].setdefault("volumeMounts", []).append(
+                        {"name": volume, "mountPath": path, "readOnly": True})
+                    if operation is not None:
+                        copies.setdefault(stage, []).extend(operation)
+        for stage, args in copies.items():
+            containers[stage]["args"] = chart_runtime_args.expected(role, stage, installed, "gateway")
+            target, service = renewal_evidence.STAGED_TARGET[stage]
+            service = ("wal" if role.startswith("wal-") else role) if service is None else service
+            item["spec"]["volumes"].append({"name": target, "emptyDir": {}})
+            containers[stage].setdefault("volumeMounts", []).append(
+                {"name": target, "mountPath": "/work"})
+            containers[service].setdefault("volumeMounts", []).append(
+                {"name": target, "mountPath": "/run/tatarus", "readOnly": True})
+        if role == "processor" and armed:
+            for vol_name, path, init_c, writer, reader in (
+                ("opa-socket", "/run/opa", "stage-opa", "opa", "processor"),
+                ("receipt-ledger-socket", "/run/receipt-ledger", "stage-receipt-ledger", "receipt-ledger", "processor"),
+            ):
+                item["spec"]["volumes"].append({"name": vol_name, "emptyDir": {}})
+                containers[init_c].setdefault("volumeMounts", []).append({"name": vol_name, "mountPath": path})
+                containers[writer].setdefault("volumeMounts", []).append({"name": vol_name, "mountPath": path})
+                containers[reader].setdefault("volumeMounts", []).append(
+                    {"name": vol_name, "mountPath": path, "readOnly": True})
+        for stage, container in containers.items():
+            if stage.startswith("stage-"):
+                container["args"] = chart_runtime_args.expected(role, stage, installed, "gateway")
+        for container in containers.values():
+            container["args"] = chart_runtime_args.expected(role, container["name"], installed, "gateway")
 
 
 def pod(workload, on, *, armed=False):
@@ -245,7 +327,8 @@ def pod(workload, on, *, armed=False):
                 for container in group]
                for group, state in ((staged, {"terminated": {"exitCode": 0}}), (served, {"running": {}}))]
     return {"apiVersion": "v1", "kind": "Pod",
-            "metadata": {"name": f"gateway-{workload}-0", "namespace": "gateway", "labels": labels},
+            "metadata": {"name": f"gateway-{workload}-0", "uid": f"uid-{workload}",
+                         "namespace": "gateway", "labels": labels},
             "spec": {"nodeName": on, "initContainers": staged, "containers": served},
             "status": {"phase": "Running", "initContainerStatuses": running[0], "containerStatuses": running[1]}}
 
@@ -257,6 +340,7 @@ def inventory(names=("north", "south", "west"), *, armed=False):
         *(pod(f"wal-{index}", name) for index, name in enumerate(names)),
         *(pod(name, names[0], armed=armed) for name in ("processor", "connector", "gateway", "tokend", "revocation")),
     ]}
+    set_sources(pods, values(armed=armed))
     return nodes, pods
 
 
@@ -303,9 +387,11 @@ def stage(root, dashboard, *, armed=False):
         "RC-4": counts(["granted"], ["outside_task", "benign_override"]),
         "RC-5": {"operations": operations,
                  "checks": counts(no=["changed_body", "changed_destination", "changed_operation"])},
-        "RC-6": {"start_ms": 1000, "deadline_ns": 200, "profile": "production",
-                 "boundary_receipt": boundary_receipt(candidate, 1000),
-                 "days": [write(root / "RC-6.00", day(candidate, 1000, 2))]},
+        "RC-6": {"start_ms": 60_000, "deadline_ns": 200, "profile": "production",
+                 "boundary_receipt": boundary_receipt(candidate, 60_000),
+                 "days": [write(root / "RC-6.00", day(candidate, 60_000, 2))],
+                 "renewals_sha256": write_renewals(root / "RC-6.renewals", renewal_bundle(
+                     candidate, 60_000, 2, armed=armed))},
         "RC-7": {"checks": counts(["caller_notified", "restart_reconciled"], ["without_intent_quorum"]),
                  "operation": "retry", "pending": "a" * 64, "recovered": "a" * 64,
                  "missing_before": 1, "missing_after": 0, "backend_effects": 1},
@@ -377,7 +463,8 @@ class Review(unittest.TestCase):
         stage(self.root, {"candidate": self.identity, "gates": self.gates}, armed=self.deployment.adapters)
 
     def check(self):
-        return review.collect(self.root, self.identity, self.deployment, self.gates, series=True)
+        return review.collect(self.root, self.identity, self.deployment, self.gates, series=True,
+                              image_inventory=(self.root / "images").read_bytes())
 
     def change(self, key, edit):
         index = read(self.root / key)
@@ -409,6 +496,238 @@ class Review(unittest.TestCase):
             self.assertEqual(review.main([str(arg) for arg in args]), 1)
             self.assertEqual(out.getvalue(), "")
             self.assertEqual(review.main([str(arg) for arg in args] + ["--claim", "RC-7"]), 0)
+
+    def test_replaced_inputs_and_pods_keep_the_drill_candidate(self):
+        """The qualification flow keeps one candidate across replacement Pods."""
+        images = (self.root / "images").read_bytes()
+        nodes, pods = inventory(armed=True)
+        renewed = values(armed=True) | {
+            "configMaps": {"processor": "processor-config-v2", "connector": "connector-config-v2",
+                           "tokend": "tokend-config-v2"},
+            "identitySecrets": {"processor": "processor-identity-v2", "tokend": "tokend-identity-v2",
+                                "wal-0": "wal-0-identity-v2"},
+            "inputRevision": "2",
+        }
+        # Replacement Pod identities and names are visible to the cluster
+        # checker, while the reviewed candidate's program and authority pins
+        # remain fixed across the capture series.
+        for index, item in enumerate(pods["items"]):
+            item["metadata"]["name"] += "-replacement"
+            item["metadata"]["uid"] = f"replacement-{index}"
+        set_sources(pods, renewed)
+        after = deployment_manifest.describe(images, renewed, nodes, "gateway", "gateway")
+        self.assertEqual(after, (self.root / "deployment").read_bytes())
+        stage_cluster(self.root, self.identity, nodes, pods)
+        with self.assertRaisesRegex(ValueError, "RC-6 observation check failed"):
+            self.check()
+        source = self.root / "RC-6.renewals"
+        bundle = json.loads(source.read_bytes())
+        state = bundle["states"][-1]
+        state.update(values=renewed, nodes=nodes, pods=pods,
+                     staged_inputs=dict.fromkeys(renewal_evidence.staged_references(renewed, "gateway"), "c" * 64),
+                     review={"reviewer": "fixture-reviewer", "record_sha256": "e" * 64})
+        self.change("RC-6", lambda data: data.update(
+            renewals_sha256=write_renewals(source, bundle)))
+        self.assertEqual(self.check()["measurements"]["RC-6"]["drills"], 2)
+
+        changed = deployment_manifest.describe(images, renewed | {"trustRootsSha256": "a" * 64},
+                                               nodes, "gateway", "gateway")
+        self.assertNotEqual(after, changed)
+        with self.assertRaisesRegex(ValueError, "of another candidate"):
+            review.collect(self.root, self.identity, deployment_manifest.check(changed, images),
+                           self.gates, series=True, image_inventory=images)
+
+    def test_production_refuses_missing_or_changed_renewal_evidence(self):
+        source = self.root / "RC-6.renewals"
+        original = source.read_bytes()
+        source.unlink()
+        with self.assertRaisesRegex(ValueError, "RC-6 observation check failed"):
+            self.check()
+        source.write_bytes(original + b" ")
+        with self.assertRaisesRegex(ValueError, "RC-6 observation check failed"):
+            self.check()
+
+        bundle = json.loads(original)
+        bundle["states"][0]["values"]["refreshWorkingCertificates"] = True
+        pin = write_renewals(source, bundle)
+        self.change("RC-6", lambda data: data.update(renewals_sha256=pin))
+        with self.assertRaisesRegex(ValueError, "RC-6 observation check failed"):
+            self.check()
+
+    def test_production_refuses_noncanonical_renewal_evidence_even_with_a_matching_pin(self):
+        source = self.root / "RC-6.renewals"
+        pretty = json.dumps(json.loads(source.read_bytes()), indent=2).encode()
+        source.write_bytes(pretty)
+        self.change("RC-6", lambda data: data.update(
+            renewals_sha256=hashlib.sha256(pretty).hexdigest()))
+        with self.assertRaisesRegex(ValueError, "RC-6 observation check failed"):
+            self.check()
+
+    def test_renewal_snapshot_requires_reviewed_input_pins_and_coverage(self):
+        images = (self.root / "images").read_bytes()
+        bundle = renewal_bundle(self.identity, 1000, 2, armed=True)
+        state = bundle["states"][0]
+        state["values"]["identitySecrets"]["connector"] = "connector-identity-v2"
+        references = renewal_evidence.staged_references(state["values"], "gateway")
+        self.assertTrue({"identitySecrets.processor", "identitySecrets.connector",
+                         "identitySecrets.gateway", "configMaps.processor",
+                         "configMaps.connector", "backendCredentialSecret"} <= references)
+        state["staged_inputs"].pop("configMaps.connector")
+        with self.assertRaisesRegex(ValueError, "staged-input digest"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+        state["staged_inputs"]["configMaps.connector"] = "c" * 64
+        state["staged_inputs"].pop("identitySecrets.processor")
+        with self.assertRaisesRegex(ValueError, "staged-input digest"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+        state["staged_inputs"]["identitySecrets.processor"] = "c" * 64
+        with self.assertRaisesRegex(ValueError, "mounts another staged source"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+        set_sources(state["pods"], state["values"])
+        bundle["states"][-1]["values"]["identitySecrets"]["connector"] = "connector-identity-v2"
+        set_sources(bundle["states"][-1]["pods"], bundle["states"][-1]["values"])
+        bundle["states"][-1]["review"]["record_sha256"] = "e" * 64
+        renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+        next_state = bundle["states"][-1]
+        next_state["staged_inputs"]["identitySecrets.processor"] = "f" * 64
+        next_state["review"]["record_sha256"] = "d" * 64
+        with self.assertRaisesRegex(ValueError, "reused a review record"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+        next_state["review"]["record_sha256"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "did not replace its consuming Pod"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+        for item in next_state["pods"]["items"]:
+            if deployment_manifest.cluster_record.workload(item, "gateway") == "processor":
+                item["metadata"]["uid"] = "processor-replacement"
+        renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+        bundle["states"].pop()
+        with self.assertRaisesRegex(ValueError, "after the drill series"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000,
+                                    121_000)
+
+        bundle["states"].append(dict(state, observed_ms=1000 + renewal_evidence.MAX_GAP_MS + 1))
+        with self.assertRaisesRegex(ValueError, "missing or unordered"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000,
+                                    121_000)
+
+    def test_renewal_stage_uses_each_reviewed_source(self):
+        images = (self.root / "images").read_bytes()
+        bundle = renewal_bundle(self.identity, 1000, 2, armed=True)
+        first = bundle["states"][0]
+        processor = next(item for item in first["pods"]["items"]
+                         if deployment_manifest.cluster_record.workload(item, "gateway") == "processor")
+        stage = next(item for item in processor["spec"]["initContainers"]
+                     if item["name"] == "stage-inputs")
+        stage["args"].append("--copy-dir=/unreviewed:/work/config")
+        with self.assertRaisesRegex(ValueError, "processor/stage-inputs arguments differ"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+        stage["args"].pop()
+        mount = next(item for item in stage["volumeMounts"] if item["name"] == "config-source")
+        mount["name"] = "unreviewed-source"
+        with self.assertRaisesRegex(ValueError, "does not mount the reviewed source"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+
+        mount["name"] = "config-source"
+        service = next(item for item in processor["spec"]["containers"] if item["name"] == "processor")
+        service["volumeMounts"].append({"name": "unreviewed-source",
+                                        "mountPath": "/run/tatarus/config", "readOnly": True})
+        with self.assertRaisesRegex(ValueError, "staged-input destination is not shared"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+        service["volumeMounts"].pop()
+
+        connector = next(item for item in first["pods"]["items"]
+                         if deployment_manifest.cluster_record.workload(item, "gateway") == "connector")
+        stage = next(item for item in connector["spec"]["initContainers"]
+                     if item["name"] == "stage-inputs")
+        mount = next(item for item in stage["volumeMounts"] if item["name"] == "backend-source")
+        mount["name"] = "unreviewed-source"
+        with self.assertRaisesRegex(ValueError, "does not mount the reviewed source"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+
+    def test_renewal_mount_normalization_isolation_and_uid_reuse(self):
+        # Normalized mountPath overlap, subPathExpr, mountPropagation, and non-dict entries fail closed.
+        base = [{"name": "config-source", "mountPath": "/source/config", "readOnly": True}]
+        renewal_evidence.checked_mount(base, "/source/config", "config-source", True)
+        for bad_mounts in (
+            [*base, {"name": "evil", "mountPath": "//source/config/sub", "readOnly": True}],
+            [*base, {"name": "evil", "mountPath": "/source/config/./sub", "readOnly": True}],
+            [*base, {"name": "evil", "mountPath": "/source/../source/config/sub", "readOnly": True}],
+            [{"name": "config-source", "mountPath": "/source/config", "readOnly": True, "subPathExpr": "$(POD)"}],
+            [{"name": "config-source", "mountPath": "/source/config", "readOnly": True, "mountPropagation": "Bidirectional"}],
+            [*base, "not-a-dict"],
+        ):
+            with self.subTest(bad_mounts=bad_mounts), self.assertRaises(ValueError):
+                renewal_evidence.checked_mount(bad_mounts, "/source/config", "config-source", True)
+
+        # env, envFrom, and volumeDevices on any container are rejected.
+        images = (self.root / "images").read_bytes()
+        for field, value in (
+            ("env", [{"name": "INJECT", "value": "1"}]),
+            ("envFrom", [{"configMapRef": {"name": "extra"}}]),
+            ("volumeDevices", [{"name": "dev", "devicePath": "/dev/x"}]),
+        ):
+            bundle = renewal_bundle(self.identity, 60_000, 2, armed=True)
+            proc = next(item for item in bundle["states"][0]["pods"]["items"]
+                        if deployment_manifest.cluster_record.workload(item, "gateway") == "processor")
+            proc["spec"]["containers"][0][field] = value
+            with self.subTest(forbidden=field), self.assertRaisesRegex(ValueError, field):
+                renewal_evidence.verify(bundle, self.identity, self.deployment, images, 60_000, 180_000)
+
+        # Reusing a Pod UID from an earlier snapshot (not only the immediately preceding one) fails closed.
+        bundle = renewal_bundle(self.identity, 60_000, 2, armed=True)
+        mid = deepcopy(bundle["states"][0])
+        mid["observed_ms"] = 120_000
+        mid["staged_inputs"]["configMaps.processor"] = "e" * 64
+        mid["review"] = {"reviewer": "fixture-reviewer", "record_sha256": "e" * 64}
+        mid_proc = next(item for item in mid["pods"]["items"]
+                        if deployment_manifest.cluster_record.workload(item, "gateway") == "processor")
+        mid_proc["metadata"]["uid"] = "uid-processor-v2"
+        end = bundle["states"][1]
+        end["staged_inputs"]["configMaps.processor"] = "f" * 64
+        end["review"] = {"reviewer": "fixture-reviewer", "record_sha256": "f" * 64}
+        # end keeps "uid-processor", which appeared in states[0] before mid ("uid-processor-v2").
+        bundle["states"] = [bundle["states"][0], mid, end]
+        with self.assertRaisesRegex(ValueError, "did not replace its consuming Pod"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 60_000, 180_000)
+
+    def test_backend_cannot_enable_unpinned_bootstrap(self):
+        images = (self.root / "images").read_bytes()
+        bundle = renewal_bundle(self.identity, 1000, 2, armed=True)
+        connector = next(item for item in bundle["states"][0]["pods"]["items"]
+                         if deployment_manifest.cluster_record.workload(item, "gateway") == "connector")
+        backend = next(item for item in connector["spec"]["containers"] if item["name"] == "backend")
+        backend["args"] += ["--bootstrap-seed", "/seed/records.json",
+                            "--bootstrap-not-after", "1800000000000"]
+        with self.assertRaisesRegex(ValueError, "connector/backend arguments differ from the chart"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+
+    def test_processor_cannot_change_wal_quorum_or_replicas(self):
+        images = (self.root / "images").read_bytes()
+        for change in ("quorum", "replicas"):
+            with self.subTest(change=change):
+                bundle = renewal_bundle(self.identity, 1000, 2, armed=True)
+                processor = next(item for item in bundle["states"][0]["pods"]["items"]
+                                 if deployment_manifest.cluster_record.workload(item, "gateway") == "processor")
+                args = next(item for item in processor["spec"]["containers"]
+                            if item["name"] == "processor")["args"]
+                if change == "quorum":
+                    args[args.index("--wal-quorum") + 1] = "3"
+                else:
+                    del args[args.index("--wal-quorum"):args.index("--wal-quorum") + 2]
+                    del args[args.index("--wal-replica") + 2:]
+                with self.assertRaisesRegex(ValueError, "processor/processor arguments differ from the chart"):
+                    renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+
+    def test_final_renewal_snapshot_must_be_observed_after_the_series(self):
+        images = (self.root / "images").read_bytes()
+        end = time.time_ns() // 1_000_000 - 1000
+        start = end - 2 * release_drills.MINUTE_MS
+        bundle = renewal_bundle(self.identity, start, 2, armed=True)
+        bundle["states"][-1]["observed_ms"] = end + release_drills.MINUTE_MS
+        with self.assertRaisesRegex(ValueError, "outside the drill window"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, start, end)
+        bundle["states"].pop()
+        with self.assertRaisesRegex(ValueError, "after the drill series"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, start, end)
 
     def test_each_claim_requires_substantive_evidence_even_with_fresh_hashes(self):
         for key, edit in (
@@ -768,7 +1087,7 @@ class Review(unittest.TestCase):
 
     def test_final_review_rechecks_boundary_even_when_the_capture_digest_matches(self):
         # Both the outer capture and its index are rewritten on every edit.
-        end = 1000 + 2 * release_drills.MINUTE_MS
+        end = 60_000 + 2 * release_drills.MINUTE_MS
         valid = boundary_receipt(self.identity, end - 1)
         self.change("RC-6", lambda row: row.update(boundary_receipt=valid))
         self.assertEqual(self.check()["measurements"]["RC-6"]["read_boundary_gateways"], 2)
@@ -781,9 +1100,9 @@ class Review(unittest.TestCase):
             dict(valid, candidate=dict(self.identity, commit="e" * 40)),
             dict(valid, candidate=dict(self.identity, deployment_sha256="1" * 64)),
             dict(valid, candidate=dict(self.identity, environment="other")),
-            dict(valid, observed_ms=999),
+            dict(valid, observed_ms=59_999),
             dict(valid, observed_ms=end),
-            dict(valid, observed_ms=1000.0),
+            dict(valid, observed_ms=60_000.0),
         ):
             self.change("RC-6", lambda row: row.update(boundary_receipt=replacement))
             with self.subTest(receipt=replacement), self.assertRaisesRegex(ValueError, "RC-6"):
@@ -954,12 +1273,13 @@ class Series(unittest.TestCase):
 
     def test_all_thirty_days_include_outliers_and_separate_stale_population(self):
         pins = [f"{d:064x}" for d in range(30)]
-        manifest = {"start_ms": 1000, "days": pins, "deadline_ns": 200,
-                    "boundary_receipt": boundary_receipt({}, 1000), "profile": "production"}
+        manifest = {"start_ms": 60_000, "days": pins, "deadline_ns": 200,
+                    "boundary_receipt": boundary_receipt({}, 60_000), "profile": "production",
+                    "renewals_sha256": "a" * 64}
 
         def load(index, pin):
             self.assertEqual(pin, pins[index])
-            data = day({}, 1000 + 86_400_000 * index, 1440)
+            data = day({}, 60_000 + 86_400_000 * index, 1440)
             data["drills"][0]["gateways"]["west"] = boundary()["stale"]
             data["drills"][1]["gateways"]["west"].update(
                 last_dispatch_ns=2_000_000_000, first_deny_ns=2_000_000_100,
@@ -977,11 +1297,12 @@ class Series(unittest.TestCase):
     def test_incomplete_or_out_of_bounds_samples(self):
         with patch.object(release_drills.profile, "PRODUCTION_DRILL_DAYS", 1), \
                 patch.object(release_drills.profile, "PRODUCTION_DRILL_MINUTES", 2):
-            manifest = {"start_ms": 1000, "days": ["7" * 64], "deadline_ns": 200,
-                        "boundary_receipt": boundary_receipt({}, 1000), "profile": "production"}
+            manifest = {"start_ms": 60_000, "days": ["7" * 64], "deadline_ns": 200,
+                        "boundary_receipt": boundary_receipt({}, 60_000), "profile": "production",
+                        "renewals_sha256": "a" * 64}
             for edit in (
                 lambda d: d["drills"].pop(),
-                lambda d: d["drills"][1].update(commit_ms=1000),
+                lambda d: d["drills"][1].update(commit_ms=60_000),
                 lambda d: d["drills"][1].update(last_mint_ns=1),
                 lambda d: d["drills"][1]["gateways"].pop("west"),
                 lambda d: d["drills"][1]["gateways"]["west"].update(last_arrival_ns=282),
@@ -992,7 +1313,17 @@ class Series(unittest.TestCase):
                     last_arrival_ns=10**9 + 10),
                 lambda d: d.update(scope="fixture"),
             ):
-                data = day({}, 1000, 2)
+                data = day({}, 60_000, 2)
                 edit(data)
                 with self.assertRaises(ValueError):
                     release_drills.evaluate(manifest, {}, lambda i, p: data)
+
+    def test_production_requires_a_utc_minute_boundary(self):
+        with patch.object(release_drills.profile, "PRODUCTION_DRILL_DAYS", 1), \
+                patch.object(release_drills.profile, "PRODUCTION_DRILL_MINUTES", 2):
+            manifest = {"start_ms": 60_001, "days": ["7" * 64],
+                        "boundary_receipt": boundary_receipt({}, 60_001),
+                        "deadline_ns": 200, "profile": "production", "renewals_sha256": "a" * 64}
+            data = day({}, 60_001, 2)
+            with self.assertRaisesRegex(ValueError, "UTC minute"):
+                release_drills.evaluate(manifest, {}, lambda i, p: data)

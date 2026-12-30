@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import revocation_capture as capture
-from test_qualify_1a import boundary, day, deploy, write
+from test_qualify_1a import boundary, day, deploy, renewal_bundle, write, write_renewals
 
 
 class RevocationCapture(unittest.TestCase):
@@ -69,7 +69,16 @@ class RevocationCapture(unittest.TestCase):
 
     def export(self, refusal=None):
         write(self.source, self.boundaries)
-        return self.cli("export", "--output", self.output, "--boundary", self.source, refusal=refusal)
+        options = []
+        if self.candidate["deployment_sha256"] == self.deployment.sha256 and self.store.name == "production":
+            source = self.root / "renewals"
+            minutes = (capture.drills.profile.PRODUCTION_DRILL_DAYS
+                       * capture.drills.profile.PRODUCTION_DRILL_MINUTES)
+            write_renewals(source, renewal_bundle(self.candidate, self.start, minutes, armed=False))
+            options = ["--renewals", source, "--deployment", self.root / "deployment",
+                       "--image-inventory", self.root / "images"]
+        return self.cli("export", "--output", self.output, "--boundary", self.source,
+                        *options, refusal=refusal)
 
     def test_a_series_starts_only_for_the_manifest_of_the_named_build(self):
         self.assertEqual(self.candidate, {"commit": "b"*40, "environment": "fixture",
@@ -248,6 +257,10 @@ class RevocationCapture(unittest.TestCase):
             self.assertEqual(report["start_ms"], self.start + first*capture.MINUTE)
             self.assertEqual(report["end_exclusive_ms"], self.start + (first + 1440)*capture.MINUTE)
         self.assertTrue(self.cli("status")["complete_population"])
+        write(self.source, self.boundaries)
+        self.cli("export", "--output", self.output, "--boundary", self.source,
+                 refusal="needs renewal evidence")
+        self.assertFalse(self.output.exists())
         self.boundaries["observed_ms"] = self.end
         self.export("outside selected window")
         self.boundaries["observed_ms"] = self.start
@@ -262,6 +275,9 @@ class RevocationCapture(unittest.TestCase):
         self.assertEqual(data["observations"]["profile"], "production")
         self.assertEqual(data["observations"]["boundary_receipt"], self.boundaries)
         self.assertEqual(len(data["observations"]["days"]), 30)
+        self.assertEqual(data["observations"]["renewals_sha256"],
+                         capture.digest((self.output / "RC-6.renewals").read_bytes()))
+        self.assertEqual(report["measurements"]["renewal_evidence"]["snapshots"], 121)
         final, _ = capture.review.document(self.output / "RC-6.29", data["observations"]["days"][-1])
         self.assertEqual(final["drills"][-1]["commit_ms"], self.end - 60_000)
 

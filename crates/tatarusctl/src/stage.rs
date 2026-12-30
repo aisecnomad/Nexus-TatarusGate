@@ -3,8 +3,10 @@
 
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{Mode, OFlags};
@@ -108,13 +110,45 @@ fn run_stage_at(args: StageArgs, clock: &dyn Clock) -> Result<()> {
 }
 
 pub(crate) fn check_socket(path: &Path) -> Result<()> {
+    ensure_canonical_destination(path)?;
+    if let Some(parent) = path.parent() {
+        let mut prefix = PathBuf::new();
+        for component in parent.components() {
+            match component {
+                std::path::Component::RootDir => {
+                    prefix.push(component.as_os_str());
+                }
+                std::path::Component::Normal(part) => {
+                    prefix.push(part);
+                    let meta = fs::symlink_metadata(&prefix)
+                        .with_context(|| format!("inspect socket ancestor {}", prefix.display()))?;
+                    ensure!(
+                        !meta.file_type().is_symlink() && meta.is_dir(),
+                        "socket ancestor {} of {} is not a real directory",
+                        prefix.display(),
+                        path.display()
+                    );
+                }
+                _ => bail!("socket path {} must be canonical", path.display()),
+            }
+        }
+    }
     let metadata =
         fs::symlink_metadata(path).with_context(|| format!("inspect socket {}", path.display()))?;
     ensure!(
-        metadata.file_type().is_socket(),
+        !metadata.file_type().is_symlink() && metadata.file_type().is_socket(),
         "{} is not a Unix domain socket",
         path.display()
     );
+    Ok(())
+}
+
+/// Require the local service listener as well as its Unix socket peers to be up.
+pub(crate) fn check_tcp_loopback(port: u16) -> Result<()> {
+    ensure!(port != 0, "loopback TCP port must be nonzero");
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&address, Duration::from_millis(500))
+        .with_context(|| format!("connect to loopback TCP listener {address}"))?;
     Ok(())
 }
 

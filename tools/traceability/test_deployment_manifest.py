@@ -43,7 +43,9 @@ class Identity(unittest.TestCase):
             "values": {
                 "tokend": values()["tokend"],
                 "images": values()["images"], "trustRootsSha256": ROOTS,
-                "trustDomain": "drill.example",
+                "trustDomain": "drill.example", "issuer": values()["issuer"],
+                "resource": values()["resource"], "revocationCluster": values()["revocationCluster"],
+                "identities": values()["identities"],
                 "walAccess": {"version": 3, "sha256": ACCESS}, "securityAdaptersConfig": "",
                 "evaluationAdapters": True, "storage": {"size": "1Gi"},
                 "bootstrap": {"backend": False, "revocation": False},
@@ -341,8 +343,6 @@ class WriteAuthority(unittest.TestCase):
             "externalDependencies": {"notifier": dict(selector("notifier"), port=8443)},
         }
         self.extra = [
-            "--listen", "0.0.0.0:9443", "--trust-domain", "drill.example", "--envoy", self.roles["gateway"],
-            "--token-service", self.roles["tokenService"], "--token-service-address", "gateway-tokend:8443",
             "--write-authority-listen", "0.0.0.0:9445", "--approval-desk-address", "gateway-tokend:8445",
             "--approval-origin", "https://approve.drill.example:9448", "--approval-rp-id", "approve.drill.example",
             "--task-grant-caller", self.issuers[0], "--task-grant-caller", self.issuers[1],
@@ -361,6 +361,10 @@ class WriteAuthority(unittest.TestCase):
             desk = pods["items"][6]["spec"]["containers"][0]
             if armed:
                 processor["args"] += ["--grant-counter-dir", "/var/lib/tatarus/private/grant-counters"]
+            for flag, value in (("--trust-domain", "drill.example"),
+                                ("--envoy", self.roles["gateway"]),
+                                ("--token-service", self.roles["tokenService"])):
+                processor["args"][processor["args"].index(flag) + 1] = value
             processor["args"] += self.extra
             desk["args"] += ["--expected-desk-port", "8445"]
             cluster.check(nodes, pods, "test-environment", installed)
@@ -459,6 +463,28 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(deployment.sha256, hashlib.sha256(out.encode()).hexdigest())
         cluster.check(self.inputs["nodes"], self.inputs["pods"], deployment=deployment)
 
+    def test_a_restaged_cluster_matches_the_pinned_candidate(self):
+        initial, pinned, error = self.run_cli()
+        self.assertEqual((initial, error), (0, ""))
+        (self.root / "deployment").write_text(pinned)
+        self.inputs["values"].update({
+            "configMaps": {"processor": "processor-config-v2", "connector": "connector-config-v2"},
+            "identitySecrets": {"processor": "processor-identity-v2", "tokend": "tokend-identity-v2"},
+            "inputRevision": "2",
+        })
+        for item in self.inputs["pods"]["items"]:
+            item["metadata"]["name"] += "-replacement"
+        self.assertEqual(self.run_cli("--expected-manifest", str(self.root / "deployment")), (0, pinned, ""))
+
+        self.inputs["values"]["trustRootsSha256"] = "a" * 64
+        for item in self.inputs["pods"]["items"]:
+            for container in item["spec"]["containers"]:
+                if container["name"] in ("processor", "connector"):
+                    container["args"] = ["a" * 64 if arg == ROOTS else arg for arg in container["args"]]
+        status, out, error = self.run_cli("--expected-manifest", str(self.root / "deployment"))
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("deployment candidate changed since the pinned manifest", error)
+
     def test_it_describes_no_cluster_that_runs_something_else(self):
         self.inputs["values"]["walAccess"]["version"] = 4
         self.inputs["pods"]["items"].pop()
@@ -498,11 +524,11 @@ class CommandLine(unittest.TestCase):
             pods=inventory(armed=True)[1],
         )
         processor = self.inputs["pods"]["items"][3]["spec"]["containers"][0]
-        processor["args"] += ["--node-key", "/run/tatarus/identity/node.key"]
+        node_key_idx = processor["args"].index("--node-key")
         code, _, err = self.run_cli("--profile", "production")
         self.assertEqual(code, 1)
         self.assertIn("--node-pkcs11", err)
-        processor["args"][-2:] = ["--node-pkcs11", "/run/tatarus/config/wal-hsm.json"]
+        processor["args"][node_key_idx:node_key_idx + 2] = ["--node-pkcs11", "/run/tatarus/config/wal-hsm.json"]
         self.assertEqual(self.run_cli("--profile", "production")[0], 0)
 
         # Undeclared --write-authority-listen on a live processor pod is refused.

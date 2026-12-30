@@ -20,9 +20,11 @@ from typing import NamedTuple
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import deployment_manifest  # noqa: E402
+import cluster_record  # noqa: E402
 import qualification_profile as profiles  # noqa: E402
 import qualify_1a as review  # noqa: E402
 import release_drills as drills  # noqa: E402
+import renewal_evidence  # noqa: E402
 from reference_rig import MAX_REPORT_BYTES, require  # noqa: E402
 from route_latency import count, fields, identifier  # noqa: E402
 
@@ -278,7 +280,8 @@ def stage(path, data):
     return digest(raw)
 
 
-def export(db, plan, window, boundary, output):
+def export(db, plan, window, boundary, output, renewals=None,
+           deployment_path=None, inventory_path=None):
     require(window["complete_population"], "missing or failed minutes, check status")
     source, boundary_pin = review.document(boundary)
     start = window["start_ms"]
@@ -287,6 +290,23 @@ def export(db, plan, window, boundary, output):
     private_location(output)
     with TemporaryDirectory(dir=output.parent) as work:
         root = Path(work)
+        deployment = image_inventory = None
+        if plan.profile == profiles.PRODUCTION:
+            require(renewals is not None and deployment_path is not None and inventory_path is not None,
+                    "production export needs renewal evidence and candidate build")
+            image_inventory = cluster_record.read(inventory_path)
+            deployment = deployment_manifest.check(cluster_record.read(deployment_path), image_inventory)
+            require(deployment.sha256 == plan.candidate["deployment_sha256"]
+                    and deployment.commit == plan.candidate["commit"],
+                    "production renewal evidence names another candidate build")
+            raw, _ = review.read(renewals)
+            bundle = cluster_record.parse(raw)
+            require(raw == renewal_evidence.encode(bundle),
+                    "renewal evidence must use canonical JSON bytes")
+            renewal_pin = stage(root / "RC-6.renewals", bundle)
+        else:
+            require(renewals is None and deployment_path is None and inventory_path is None,
+                    "test-environment export takes no production renewal evidence")
         pins = []
         days, minutes = plan.window
         for index in range(days):
@@ -294,8 +314,11 @@ def export(db, plan, window, boundary, output):
             pins.append(stage(root / f"RC-6.{index:02d}", day(db, plan, offset)))
         manifest = {"start_ms": start, "deadline_ns": plan.deadline, "days": pins,
                     "boundary_receipt": source, "profile": plan.profile}
+        if plan.profile == profiles.PRODUCTION:
+            manifest["renewals_sha256"] = renewal_pin
         # Use the actual release evaluator, including every gateway, boundary and p99 check.
-        results = review.observations("RC-6", manifest, plan.candidate, root, False, plan.profile)
+        results = review.observations("RC-6", manifest, plan.candidate, root, False, plan.profile,
+                                      deployment, image_inventory)
         capture = {"schema": "tatarus.capture.v1", "candidate": plan.candidate, "scope": "measured",
                    "profile": plan.profile, "claim": "RC-6", "observations": manifest}
         pin = stage(root / "RC-6.capture", capture)
@@ -381,7 +404,8 @@ def run(args):
             if args.action == "status":
                 result = {"candidate": plan.candidate, "deadline_ns": plan.deadline, **window}
             else:
-                result = export(db, plan, window, args.boundary, args.output)
+                result = export(db, plan, window, args.boundary, args.output,
+                                args.renewals, args.deployment, args.image_inventory)
         return {"profile": plan.profile, "legacy_store": plan.legacy, **result}
 
 
@@ -411,6 +435,10 @@ def main(argv=None):
     finish = actions.add_parser("export", help="prepare RC-6.capture and daily files for review")
     finish.add_argument("--boundary", type=Path, required=True)
     finish.add_argument("--output", type=Path, required=True)
+    finish.add_argument("--renewals", type=Path,
+                        help="canonical production deployment snapshots and staged-input review pins")
+    finish.add_argument("--deployment", type=Path, help="pinned production deployment manifest")
+    finish.add_argument("--image-inventory", type=Path, help="distribution.json of its verified build")
     args = parser.parse_args(argv)
     try:
         result = run(args)

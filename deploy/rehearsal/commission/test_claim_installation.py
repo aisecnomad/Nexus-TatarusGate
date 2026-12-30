@@ -44,7 +44,6 @@ class InstalledChart(unittest.TestCase):
             if role == "processor":
                 args = pod["spec"]["containers"][0]["args"]
                 args[args.index("--wal-access-version") + 1] = str(settings["walAccess"]["version"])
-                args += ["--node-key", "/run/tatarus/identity/node.key"]
             if role == "revocation":
                 pod["spec"]["containers"][0]["args"].append("--drill-timing")
         fixtures.write(self.fixture / "pod-uids.json", self.uids)
