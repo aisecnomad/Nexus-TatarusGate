@@ -169,6 +169,45 @@ class CheckExpiringInputsTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("ending in 'Z'", err.getvalue())
 
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixtures(root)
+            (root / "osv-scanner.toml").unlink()
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = mod.main(["--root", str(root)])
+            self.assertEqual(rc, 2)
+            self.assertIn("missing", err.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixtures(root)
+            real_dir = root / "real-ci"
+            (root / "tools/ci").rename(real_dir)
+            os.symlink(real_dir, root / "tools/ci")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = mod.main(["--root", str(root)])
+            self.assertEqual(rc, 2)
+            self.assertIn("symlinks are refused", err.getvalue())
+
+    def test_unrounded_boundary_does_not_fail_early(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixtures(
+                root,
+                exc_expires="2027-01-17T00:05:00Z",
+                osv_until="2027-06-01",
+                floor_ms=1800144300000,
+            )
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = mod.main(
+                    ["--root", str(root), "--as-of", "2027-01-17T00:00:00Z", "--fail-within-days", "0"]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("warning(s), 0 failing", out.getvalue())
+
     def test_rejects_negative_thresholds(self) -> None:
         err = io.StringIO()
         with redirect_stderr(err):
@@ -188,7 +227,16 @@ class CheckExpiringInputsTests(unittest.TestCase):
     def test_live_repository_inputs_parse_cleanly(self) -> None:
         repo_root = Path(__file__).resolve().parents[3]
         items = mod.collect_dated_inputs(repo_root)
-        self.assertGreaterEqual(len(items), 4)
+        sources = {item.source for item in items}
+        self.assertEqual(
+            sources,
+            {
+                "tools/ci/image-scan-exceptions.json",
+                "osv-scanner.toml",
+                "deploy/distribution/policy/engineering/trust-roots.json",
+                "deploy/distribution/policy/engineering/verification.json",
+            },
+        )
         findings = mod.evaluate_inputs(
             items, dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.timezone.utc)
         )

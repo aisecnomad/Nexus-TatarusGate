@@ -159,6 +159,24 @@ impl ApprovalHandoff for EndpointApprovalHandoff {
             .hold_approval_ticket(ticket)
             .map_err(|_| HandoffRefused)
     }
+
+    fn handed_off_state(
+        &self,
+        ticket: &tatarus_core::TicketId,
+        _now: tatarus_core::UnixMillis,
+    ) -> Option<tatarus_approval_verifier::StateWire> {
+        use tatarus_approval::TicketState;
+        use tatarus_approval_verifier::StateWire;
+
+        match self.endpoint.approval_ticket_state(ticket)? {
+            TicketState::Pending => Some(StateWire::Pending),
+            TicketState::Approved => Some(StateWire::Approved),
+            TicketState::Denied { .. } => Some(StateWire::Denied),
+            TicketState::Expired => Some(StateWire::Expired),
+            TicketState::Void(_) => Some(StateWire::Void),
+            TicketState::Redeemed { .. } => Some(StateWire::Redeemed),
+        }
+    }
 }
 
 impl ApprovalDeskFiles {

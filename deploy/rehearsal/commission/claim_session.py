@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import select
+import stat
 import subprocess
 import time
 
@@ -27,6 +28,15 @@ def _require(condition):
 
 
 def _command(kube, fixture, uids, digest):
+    parent = fixture.parent
+    private = parent.parent if parent.name == "read" else parent
+    prefix = "tatarus-kind-read-" if private != parent else "tatarus-kind-diagnostic-"
+    _require(fixture.is_absolute() and fixture.resolve() == fixture and fixture.name == "fixture"
+             and re.fullmatch(prefix + "[a-z0-9_]{8}", private.name))
+    for path in {private, parent, fixture, parent / "kubeconfig"}:
+        info = path.lstat()
+        _require(info.st_uid == os.geteuid() and not info.st_mode & 0o077)
+        _require(stat.S_ISREG(info.st_mode) if path.name == "kubeconfig" else stat.S_ISDIR(info.st_mode))
     _require(isinstance(kube, list) and len(kube) == 7 and type(kube[4]) is str
              and re.fullmatch("kind-tg-read-[0-9a-f]{16}", kube[4])
              and kube == cluster_kube(fixture.parent / "kubeconfig", kube[4]))

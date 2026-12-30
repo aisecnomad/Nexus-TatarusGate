@@ -824,32 +824,45 @@ impl<X: ExchangeSource> Deployment<X> {
         preview: Sha256Digest,
         body: &[u8],
         proof: String,
-    ) -> Result<(), ApprovalError> {
-        let invalid = || ApprovalError::Invalid("unbound write approval");
+    ) -> Result<(), StageRemoteWriteError> {
         if proof.is_empty() || proof.len() > 16 * 1024 {
-            return Err(invalid());
+            return Err(StageRemoteWriteError::StaleOrInvalid);
         }
-        let parsed = parse(body, &Limits::DEFAULT).map_err(|_| invalid())?;
+        let parsed =
+            parse(body, &Limits::DEFAULT).map_err(|_| StageRemoteWriteError::StaleOrInvalid)?;
         if to_canonical_bytes(&parsed) != body
             || parsed.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
             || parsed.get("method").and_then(Value::as_str) != Some("tools/call")
             || parsed.pointer("/params/name").and_then(Value::as_str) != Some(subject.tool.as_str())
         {
-            return Err(invalid());
+            return Err(StageRemoteWriteError::StaleOrInvalid);
         }
-        let actor = subject.actor_chain.last().ok_or_else(invalid)?.clone();
+        let actor = subject
+            .actor_chain
+            .last()
+            .ok_or(StageRemoteWriteError::StaleOrInvalid)?
+            .clone();
         let key = (subject.txn.clone(), actor, sha256(body));
 
-        let trust = self.shared.trust.read().map_err(|_| invalid())?;
+        let trust = self
+            .shared
+            .trust
+            .read()
+            .map_err(|_| StageRemoteWriteError::CapacityOrDuplicate)?;
         let registry = &trust.registry;
-        let mut writes = self.shared.authority.writes.lock().map_err(|_| invalid())?;
+        let mut writes = self
+            .shared
+            .authority
+            .writes
+            .lock()
+            .map_err(|_| StageRemoteWriteError::CapacityOrDuplicate)?;
         let now = self.shared.now();
         if registry_digest != *registry.digest() || subject.expires_at <= now {
-            return Err(invalid());
+            return Err(StageRemoteWriteError::StaleOrInvalid);
         }
         writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
         if writes.len() >= CAPACITY || writes.contains_key(&key) {
-            return Err(invalid());
+            return Err(StageRemoteWriteError::CapacityOrDuplicate);
         }
         writes.insert(
             key,
@@ -864,6 +877,171 @@ impl<X: ExchangeSource> Deployment<X> {
         );
         Ok(())
     }
+
+    /// Cross-checks recorded approvals returned by `tokend`'s Approval Desk
+    /// against the processor's live signed Registry, separation-of-duties
+    /// exclusions (`sub` and `actor_chain` owners on group holds), case-folded
+    /// `PersonId` identity, and disjoint bipartite assignment across group
+    /// holding rules (`SelfUser` holds are verified independently so multiple
+    /// `SelfUser` holds may be satisfied by `sub`, matching
+    /// `Ticket::record_assertion_inner`).
+    pub(crate) fn verify_ceremony_approvals(
+        &self,
+        registry_digest: &Sha256Digest,
+        subject: &ApprovalSubject,
+        holds: &[tatarus_approval::HoldingRule],
+        recorded: &[tatarus_approval_verifier::wire::ApprovalWire],
+    ) -> Result<bool, CeremonyAssessError> {
+        let trust = self
+            .shared
+            .trust
+            .read()
+            .map_err(|_| CeremonyAssessError::Unavailable)?;
+        let registry = &trust.registry;
+        if *registry_digest != *registry.digest() {
+            return Err(CeremonyAssessError::InvalidRequest("stale_registry"));
+        }
+        Ok(approvals_satisfy_holds_in_registry(
+            subject, holds, recorded, registry,
+        ))
+    }
+}
+
+/// Failure category when staging a verified remote write approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageRemoteWriteError {
+    StaleOrInvalid,
+    CapacityOrDuplicate,
+}
+
+fn approvals_satisfy_holds_in_registry(
+    subject: &ApprovalSubject,
+    holds: &[tatarus_approval::HoldingRule],
+    recorded: &[tatarus_approval_verifier::wire::ApprovalWire],
+    registry: &Registry,
+) -> bool {
+    if holds.is_empty() {
+        return false;
+    }
+    let mut chain_owners = std::collections::BTreeSet::new();
+    for spiffe_id in &subject.actor_chain {
+        let Some(agent) = registry.agent_by_spiffe_id(spiffe_id) else {
+            return false;
+        };
+        chain_owners.insert(agent.owner.as_str().to_ascii_lowercase());
+    }
+
+    let mut group_slots: Vec<Vec<usize>> = Vec::new();
+    let mut people_ids: BTreeMap<String, usize> = BTreeMap::new();
+    let mut next_person_id = |canonical: String| -> usize {
+        let len = people_ids.len();
+        *people_ids.entry(canonical).or_insert(len)
+    };
+
+    for hold in holds {
+        let mut candidates = std::collections::BTreeSet::new();
+        for approval in recorded {
+            let Ok(person) = tatarus_core::PersonId::parse(&approval.person) else {
+                return false;
+            };
+            if approval.rule != hold.rule.as_str() {
+                continue;
+            }
+            let Some(entry) = registry.approver_by_person(&person) else {
+                continue;
+            };
+            if entry.revoked {
+                continue;
+            }
+            let canonical_person = entry.person.as_str().to_ascii_lowercase();
+            let eligible = match &hold.approvers {
+                tatarus_policy::Approvers::SelfUser => match &subject.sub {
+                    tatarus_core::Subject::User(sub_user) => entry.user.as_ref() == Some(sub_user),
+                    _ => false,
+                },
+                tatarus_policy::Approvers::Group { group, .. } => {
+                    let sub_ok = match &subject.sub {
+                        tatarus_core::Subject::User(sub_user) => {
+                            entry.user.as_ref().is_some_and(|u| u != sub_user)
+                        }
+                        _ => true,
+                    };
+                    let owner_ok = !chain_owners.contains(&canonical_person);
+                    let in_group = registry.group_members(group).is_some_and(|members| {
+                        members
+                            .iter()
+                            .any(|m| m.as_str().to_ascii_lowercase() == canonical_person)
+                    });
+                    sub_ok && owner_ok && in_group
+                }
+            };
+            if eligible {
+                candidates.insert(canonical_person);
+            }
+        }
+        let needed = usize::from(hold.approver_count.get());
+        if candidates.len() < needed {
+            return false;
+        }
+        // Only Group holds compete across rules for distinct people; SelfUser
+        // holds may all be satisfied by `sub` (who is excluded from Group holds).
+        if matches!(hold.approvers, tatarus_policy::Approvers::Group { .. }) {
+            let slot_candidates: Vec<usize> =
+                candidates.into_iter().map(&mut next_person_id).collect();
+            for _ in 0..needed {
+                group_slots.push(slot_candidates.clone());
+            }
+        }
+    }
+
+    has_disjoint_assignment(&group_slots, people_ids.len())
+}
+
+/// O(V * E) Kuhn DFS augmenting-path bipartite matching verifying every group
+/// approval slot can be assigned a distinct canonical person.
+fn has_disjoint_assignment(slots: &[Vec<usize>], person_count: usize) -> bool {
+    fn try_match(
+        slot: usize,
+        slots: &[Vec<usize>],
+        matched_slot: &mut [Option<usize>],
+        visited: &mut [bool],
+    ) -> bool {
+        let Some(candidates) = slots.get(slot) else {
+            return false;
+        };
+        for &person in candidates {
+            let Some(seen) = visited.get_mut(person) else {
+                return false;
+            };
+            if *seen {
+                continue;
+            }
+            *seen = true;
+            let Some(&current) = matched_slot.get(person) else {
+                return false;
+            };
+            if match current {
+                None => true,
+                Some(prev_slot) => try_match(prev_slot, slots, matched_slot, visited),
+            } {
+                if let Some(entry) = matched_slot.get_mut(person) {
+                    *entry = Some(slot);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    let mut matched_slot = vec![None; person_count];
+    let mut visited = vec![false; person_count];
+    for slot in 0..slots.len() {
+        visited.fill(false);
+        if !try_match(slot, slots, &mut matched_slot, &mut visited) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Verified facts derived exclusively from the processor's own Registry,

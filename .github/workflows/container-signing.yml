@@ -233,6 +233,9 @@ jobs:
                   obj[k] = v
               return obj
 
+          def bad_const(token):
+              raise SystemExit(f"non-standard JSON constant {token!r} in container signing request")
+
           def snapshot(src, dst, limit):
               if src.parent.is_symlink():
                   raise SystemExit("symlinked signing input directory")
@@ -250,6 +253,8 @@ jobs:
                               raise SystemExit("file exceeded byte limit")
                           h.update(chunk)
                           writer.write(chunk)
+                  if total != info.st_size:
+                      raise SystemExit("concurrent size mutation during signing snapshot")
                   return h.hexdigest()
               finally:
                   os.close(fd)
@@ -266,7 +271,7 @@ jobs:
               req_copy = work / "container-request.json"
               if snapshot(stage / "container-request.json", req_copy, 1 << 20) != expected_req:
                   raise SystemExit("container-request.json SHA-256 mismatch")
-              req = json.loads(req_copy.read_text(encoding="utf-8"), object_pairs_hook=unique)
+              req = json.loads(req_copy.read_text(encoding="utf-8"), object_pairs_hook=unique, parse_constant=bad_const)
               if req.get("schema") != "container-signing-request-v1@tatarusgate":
                   raise SystemExit("unexpected container signing request schema")
               if (os.environ.get("GITHUB_REF_PROTECTED") != "true"

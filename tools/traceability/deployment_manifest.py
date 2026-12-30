@@ -180,10 +180,11 @@ def _write_authority_options(values, release, namespace, *, adapters="", gc_mode
             "write authority requires a boolean switch")
     if not control["enabled"]:
         return []
-    require(bool(adapters) and not values["evaluationAdapters"],
-            "processor.writeAuthority requires armed security adapters")
-    require(gc_mode in ("dir", "postgres"),
-            "processor.writeAuthority requires a durable grantCounter.mode (dir or postgres)")
+    if not values["evaluationAdapters"]:
+        require(bool(adapters),
+                "processor.writeAuthority requires armed security adapters")
+        require(gc_mode in ("dir", "postgres"),
+                "processor.writeAuthority requires a durable grantCounter.mode (dir or postgres)")
     desk = values["tokend"]["approvalDesk"]
     require(desk["enabled"] and desk.get("allowProcessorIntake") is True,
             "write authority requires processor intake on the Token Service approval Desk")

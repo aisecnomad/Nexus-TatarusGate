@@ -48,10 +48,17 @@ fn capacity_preflight_uses_verified_head_and_leaves_the_journal_unchanged() -> R
         command.output()
     };
 
-    let impossible = checkpoint(Some("43200"))?;
+    let capacity = tatarus_revocation_state::revocation::AuthorityCapacity::DEFAULT.max_entries;
+    let over_capacity = (capacity + 1).to_string();
+    let full_capacity = capacity.to_string();
+    let after_one = (capacity - 1).to_string();
+    let impossible = checkpoint(Some(&over_capacity))?;
     assert!(!impossible.status.success());
     assert!(impossible.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&impossible.stderr).contains("holds at most 10000 records"));
+    assert!(
+        String::from_utf8_lossy(&impossible.stderr)
+            .contains(&format!("holds at most {capacity} records"))
+    );
 
     for (key, pin) in [
         ("entry.key", "entry.pub"),
@@ -106,7 +113,7 @@ fn capacity_preflight_uses_verified_head_and_leaves_the_journal_unchanged() -> R
     assert!(
         String::from_utf8_lossy(&legacy_empty.stderr).contains("journal has no revocation entries")
     );
-    let empty_preflight = checkpoint(Some("10000"))?;
+    let empty_preflight = checkpoint(Some(&full_capacity))?;
     assert!(
         empty_preflight.status.success(),
         "{}",
@@ -116,9 +123,9 @@ fn capacity_preflight_uses_verified_head_and_leaves_the_journal_unchanged() -> R
         serde_json::from_slice::<Value>(&empty_preflight.stdout)?,
         json!({
             "head": Head::default(),
-            "capacity": 10_000,
-            "free_slots": 10_000,
-            "required_free_slots": 10_000,
+            "capacity": capacity,
+            "free_slots": capacity,
+            "required_free_slots": capacity,
         })
     );
     assert!(fs::read(work.path().join("journal"))?.is_empty());
@@ -150,14 +157,14 @@ fn capacity_preflight_uses_verified_head_and_leaves_the_journal_unchanged() -> R
         String::from_utf8_lossy(&kill.stderr)
     );
     let journal = fs::read(work.path().join("journal"))?;
-    let too_full = checkpoint(Some("10000"))?;
+    let too_full = checkpoint(Some(&full_capacity))?;
     assert!(!too_full.status.success());
     assert!(too_full.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&too_full.stderr)
-            .contains("only 9999 remain at verified sequence 1")
-    );
-    let exact = checkpoint(Some("9999"))?;
+    assert!(String::from_utf8_lossy(&too_full.stderr).contains(&format!(
+        "only {} remain at verified sequence 1",
+        capacity - 1
+    )));
+    let exact = checkpoint(Some(&after_one))?;
     let legacy = checkpoint(None)?;
     assert!(
         exact.status.success(),
@@ -171,9 +178,9 @@ fn capacity_preflight_uses_verified_head_and_leaves_the_journal_unchanged() -> R
         serde_json::from_slice::<Value>(&exact.stdout)?,
         json!({
             "head": head,
-            "capacity": 10_000,
-            "free_slots": 9_999,
-            "required_free_slots": 9_999,
+            "capacity": capacity,
+            "free_slots": capacity - 1,
+            "required_free_slots": capacity - 1,
         })
     );
     assert_eq!(fs::read(work.path().join("journal"))?, journal);

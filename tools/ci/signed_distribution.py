@@ -123,6 +123,21 @@ def differences(left: dict[str, str], right: dict[str, str]) -> str:
     return ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
 
 
+def _strict_json(raw: bytes, label: str) -> object:
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj: dict[str, object] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise Refused(f"duplicate JSON key in {label}")
+            obj[key] = value
+        return obj
+
+    def bad_const(token: str) -> object:
+        raise Refused(f"non-standard JSON constant {token!r} in {label}")
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=bad_const)
+
+
 def check_record(downloads: Path, found: dict[str, str], commit: str, repository: str, run: str) -> None:
     """The build recorded the digest of each file it retained. Require exactly those files."""
     commissioned, prefix = (name + "/" for name in artifacts(commit))
@@ -130,10 +145,10 @@ def check_record(downloads: Path, found: dict[str, str], commit: str, repository
         if name not in found:
             raise Refused(f"the build has no {name.split('/')[1]}")
     try:
-        record = json.loads(bounded(downloads / (prefix + RECORD), MAX_SUMS_BYTES))
+        record = _strict_json(bounded(downloads / (prefix + RECORD), MAX_SUMS_BYTES), RECORD)
         bound = (record["source"]["repository"], record["source"]["commit"], record["execution"]["run_id"])
         recorded = dict(record["sha256"])
-        receipt = json.loads(bounded(downloads / (commissioned + REHEARSAL), MAX_SUMS_BYTES))
+        receipt = _strict_json(bounded(downloads / (commissioned + REHEARSAL), MAX_SUMS_BYTES), REHEARSAL)
         rehearsed = (receipt["source_commit"], receipt["success"])
     except (ValueError, KeyError, TypeError) as error:
         raise Refused(f"{RECORD} or {REHEARSAL} is not a build record") from error

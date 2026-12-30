@@ -2191,62 +2191,96 @@ async fn commit_preserves_pending_ceremony_when_staging_refuses_and_succeeds_on_
         .unwrap()
         .clone();
 
-    // Helper: open, approve (with incrementing sign_count), return (ticket_id, commit_path).
-    let mut tickets = Vec::new();
-    for sign_count in [2_u32, 3_u32] {
-        let (status, resp_bytes) = post_json(
-            &agent_client,
-            &cluster.write_dest,
-            "/v1/write-ceremonies",
-            &open_bytes,
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-        let opened: WriteCeremonyResponse = serde_json::from_slice(&resp_bytes).unwrap();
-        let tid = TicketId::parse(&opened.ticket_id).unwrap();
-        let challenge = cluster
-            .remote_desk
-            .challenge(&tid, &rule, CeremonyDecision::Approve)
-            .await
-            .unwrap();
-        let expected_h = Sha256Digest::from_hex(opened.h.strip_prefix("sha256:").unwrap()).unwrap();
-        let assertion = webauthn::build_es256_assertion(
-            &rp,
-            &cluster.approver_key,
-            &decode_challenge_id(&challenge.challenge_id),
-            &expected_h,
-            0x05,
-            sign_count,
-        );
-        let outcome = cluster
-            .remote_desk
-            .submit(
-                &tid,
-                AssertionSubmission {
-                    rule: rule.as_str().to_owned(),
-                    decision: CeremonyDecision::Approve,
-                    challenge_id: challenge.challenge_id,
-                    credential_id: entry.credentials[0].credential_id.as_str().to_owned(),
-                    authenticator_data: b64url_encode(&assertion.auth_data),
-                    client_data_json: b64url_encode(&assertion.client_data_json),
-                    signature: b64url_encode(&assertion.signature_der),
-                    entry_code: None,
-                    spc_used: false,
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(outcome.outcome, OutcomeKind::Approved);
-        tickets.push(format!("/v1/write-ceremonies/{}/commit", opened.ticket_id));
-    }
-    assert_eq!(cluster.write_api.pending_count(), 2);
-
-    // 1. First ceremony commits and stages `(txn, actor, sha256(body))`.
-    let (status, _) = post_json(&agent_client, &cluster.write_dest, &tickets[0], b"").await;
-    assert_eq!(status, StatusCode::OK);
+    // 1. Open first ceremony, verify duplicate open while pending is rejected
+    //    with 409 ceremony_already_pending, then approve and commit it so
+    //    `(txn, actor, sha256(body))` is actively staged in Authority.
+    let (status, resp_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        "/v1/write-ceremonies",
+        &open_bytes,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let first_opened: WriteCeremonyResponse = serde_json::from_slice(&resp_bytes).unwrap();
+    let (dup_status, dup_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        "/v1/write-ceremonies",
+        &open_bytes,
+    )
+    .await;
+    assert_eq!(dup_status, StatusCode::CONFLICT);
+    let dup_err: ErrorResponse = serde_json::from_slice(&dup_bytes).unwrap();
+    assert_eq!(dup_err.error, "ceremony_already_pending");
     assert_eq!(cluster.write_api.pending_count(), 1);
 
-    // 2. Second ceremony collides on the active staged slot -> 409 staging_refused,
+    let approve_ticket = |opened: &WriteCeremonyResponse, sign_count: u32| {
+        let tid = TicketId::parse(&opened.ticket_id).unwrap();
+        let expected_h = Sha256Digest::from_hex(opened.h.strip_prefix("sha256:").unwrap()).unwrap();
+        let remote_desk = &cluster.remote_desk;
+        let approver_key = &cluster.approver_key;
+        let cred_id = entry.credentials[0].credential_id.as_str().to_owned();
+        let rp = &rp;
+        let rule = &rule;
+        async move {
+            let challenge = remote_desk
+                .challenge(&tid, rule, CeremonyDecision::Approve)
+                .await
+                .unwrap();
+            let assertion = webauthn::build_es256_assertion(
+                rp,
+                approver_key,
+                &decode_challenge_id(&challenge.challenge_id),
+                &expected_h,
+                0x05,
+                sign_count,
+            );
+            let outcome = remote_desk
+                .submit(
+                    &tid,
+                    AssertionSubmission {
+                        rule: rule.as_str().to_owned(),
+                        decision: CeremonyDecision::Approve,
+                        challenge_id: challenge.challenge_id,
+                        credential_id: cred_id,
+                        authenticator_data: b64url_encode(&assertion.auth_data),
+                        client_data_json: b64url_encode(&assertion.client_data_json),
+                        signature: b64url_encode(&assertion.signature_der),
+                        entry_code: None,
+                        spc_used: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome.outcome, OutcomeKind::Approved);
+        }
+    };
+
+    approve_ticket(&first_opened, 2).await;
+    let first_commit = format!("/v1/write-ceremonies/{}/commit", first_opened.ticket_id);
+    let (status, _) = post_json(&agent_client, &cluster.write_dest, &first_commit, b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cluster.write_api.pending_count(), 0);
+
+    // 2. Open and approve a second ceremony after the first leaves `pending`.
+    let (status, resp_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        "/v1/write-ceremonies",
+        &open_bytes,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let second_opened: WriteCeremonyResponse = serde_json::from_slice(&resp_bytes).unwrap();
+    approve_ticket(&second_opened, 3).await;
+    let tickets = [
+        first_commit,
+        format!("/v1/write-ceremonies/{}/commit", second_opened.ticket_id),
+    ];
+    assert_eq!(cluster.write_api.pending_count(), 1);
+
+    // 3. Second ceremony collides on the active staged slot -> 409 staging_refused,
     //    AND its pending ceremony stays intact for retry.
     let (status, resp_bytes) =
         post_json(&agent_client, &cluster.write_dest, &tickets[1], b"").await;

@@ -812,6 +812,10 @@ WORKFLOWS = (
             "        run: python3 tools/ci/check_action_pins.py",
         ],
         [
+            "      - name: Check dated scan exceptions and engineering fixtures (QL-13)",
+            "        run: python3 tools/ci/check_expiring_inputs.py",
+        ],
+        [
             "      - name: The checker's own tests",
             "        run: python3 -m unittest discover -s tools/ci/tests",
         ],

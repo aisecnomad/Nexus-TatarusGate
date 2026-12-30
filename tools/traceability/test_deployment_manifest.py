@@ -381,6 +381,7 @@ class WriteAuthority(unittest.TestCase):
 
     def test_disabled_and_older_manifests_allow_no_hidden_control_plane(self):
         self.control["enabled"] = False
+        self.settings.pop("grantCounter", None)
         processor = inventory()[1]["items"][3]["spec"]["containers"][0]
         for deployed in (self.deployment(armed=False), manifest.check(describe(), encoded(distribution()))):
             self.assertFalse(cluster.check_command("processor", "processor", processor, deployed, "production"))
@@ -424,13 +425,14 @@ class WriteAuthority(unittest.TestCase):
                 self.deployment()
 
     def test_evaluation_mode_missing_grant_counter_and_shared_namespaces_refused(self):
-        with self.assertRaisesRegex(ValueError, "armed security adapters"):
-            self.deployment(armed=False)
+        # Isolated evaluation rehearsals allow writeAuthority without durable grantCounter or separate namespaces.
         del self.settings["grantCounter"]
+        self.control["taskGrantCallers"] = self.control["writeCeremonyCallers"]
+        self.deployment(armed=False)
+        # Armed deployments strictly require both durable grantCounter and distinct caller namespaces.
         with self.assertRaisesRegex(ValueError, "durable grantCounter.mode"):
             self.deployment(armed=True)
         self.settings["grantCounter"] = {"mode": "dir"}
-        self.control["taskGrantCallers"] = self.control["writeCeremonyCallers"]
         with self.assertRaisesRegex(ValueError, "distinct caller namespaces"):
             self.deployment(armed=True)
 

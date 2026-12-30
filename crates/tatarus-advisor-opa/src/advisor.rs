@@ -48,8 +48,12 @@ use crate::contract::{
 /// single-slot head-of-line blocking under gateway concurrency.
 pub const MAX_IN_FLIGHT: usize = 32;
 
-/// Bounded queue depth ahead of the concurrency semaphore.
+/// Total bounded waiting job depth ahead of the concurrency semaphore.
 const QUEUE_CAPACITY: usize = MAX_IN_FLIGHT * 2;
+/// Ingress channel capacity (absorbs a full concurrent burst of `MAX_IN_FLIGHT`).
+const CHANNEL_CAPACITY: usize = MAX_IN_FLIGHT;
+/// EDF scheduler buffer capacity so `channel + pending <= QUEUE_CAPACITY`.
+const PENDING_CAPACITY: usize = QUEUE_CAPACITY - CHANNEL_CAPACITY;
 
 /// Where the advisor is and what is expected of it.
 #[derive(Debug, Clone)]
@@ -159,7 +163,7 @@ impl OpaAdvisor {
         if config.max_input_bytes == 0 || config.max_input_bytes > MAX_INPUT_BYTES {
             return Err(OpaAdvisorError::InputLimit);
         }
-        let (jobs, mut queue) = tokio::sync::mpsc::channel::<Job>(QUEUE_CAPACITY);
+        let (jobs, mut queue) = tokio::sync::mpsc::channel::<Job>(CHANNEL_CAPACITY);
         let (started, ready) = mpsc::sync_channel::<std::io::Result<()>>(1);
         let worker = Arc::new(Worker {
             client: UdsClient::new(config.socket, config.server),
@@ -230,7 +234,7 @@ impl OpaAdvisor {
                             break;
                         }
                         let next_expiry = pending.first_key_value().map(|((d, _), _)| *d);
-                        let can_recv = !closed && pending.len() < QUEUE_CAPACITY;
+                        let can_recv = !closed && pending.len() < PENDING_CAPACITY;
                         tokio::select! {
                             () = &mut notified, if !pending.is_empty() => {}
                             () = async {

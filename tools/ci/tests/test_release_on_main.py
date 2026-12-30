@@ -854,6 +854,10 @@ class NothingBeforeTheConditionCanChangeWhatItRuns(unittest.TestCase):
         SCRIPT.parent / "read_lock.sh",
         SCRIPT.parent / "release_gate.py",
         SCRIPT.parent / "release_tag_class.py",
+        SCRIPT.parents[1] / "traceability" / "build_candidate.py",
+        SCRIPT.parents[1] / "traceability" / "release_candidate.py",
+        SCRIPT.parents[1] / "traceability" / "release_distribution.py",
+        SCRIPT.parents[1] / "traceability" / "release_sbom.py",
         SCRIPT.parents[1] / "traceability" / "release_signing.py",
         # Both locks are read by read_lock.sh and never sourced; they are held
         # to the same rules, so that a reader of the diff reads them as it does.
