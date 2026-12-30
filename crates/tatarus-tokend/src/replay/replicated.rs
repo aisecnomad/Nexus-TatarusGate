@@ -339,7 +339,20 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
         .unwrap();
     let expiry = SystemClock.now().plus(Duration::from_secs(60));
     let nonce = Jti::from_random([3; 16]);
-    writer.consume(&actor, &nonce, expiry).await.unwrap();
+    // A write can be durable even when its acknowledgement misses the
+    // deadline. Report only the stage, verdict and elapsed time. Never
+    // retry it or treat a later successful read as an acknowledgement.
+    let commit_once = async |writer: &Writer, nonce: &Jti, stage: &str| {
+        let started = Instant::now();
+        let result = writer.consume(&actor, nonce, expiry).await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            result,
+            Ok(()),
+            "{stage} nonce admission took {elapsed:?} with a {POSTGRES:?} budget"
+        );
+    };
+    commit_once(&writer, &nonce, "initial").await;
     drop(writer);
     let restart = preflight(original, &server, Requirements::default())
         .await
@@ -365,10 +378,7 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
     )
     .await;
     assert_eq!(db.sql("SELECT count(*) FROM tatarus_proof.nonce"), "1");
-    restart
-        .consume(&actor, &Jti::from_random([5; 16]), expiry)
-        .await
-        .unwrap();
+    commit_once(&restart, &Jti::from_random([5; 16]), "post-reconnect").await;
     assert_eq!(db.sql("SELECT count(*) FROM tatarus_proof.nonce"), "2");
     drop(restart);
     let federation = Requirements {
@@ -394,14 +404,19 @@ async fn postgres_nonce_survives_writer_restart_and_refuses_lost_session() {
     let second = open().await;
     let key = sha256(b"test federation admission");
     let until = SystemClock.now().plus(Duration::from_secs(3500));
+    let started = Instant::now();
     let (a, b) = tokio::join!(
         first.admit_federated(key, until),
         second.admit_federated(key, until)
     );
-    assert!(matches!(
-        (a, b),
-        (Ok(()), Err(ReplayError::AlreadyUsed)) | (Err(ReplayError::AlreadyUsed), Ok(()))
-    ));
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            (&a, &b),
+            (Ok(()), Err(ReplayError::AlreadyUsed)) | (Err(ReplayError::AlreadyUsed), Ok(()))
+        ),
+        "concurrent federation admissions took {elapsed:?} with a {POSTGRES:?} budget each, results {a:?} and {b:?}"
+    );
     drop((first, second));
     let restarted = open().await;
     assert_eq!(
