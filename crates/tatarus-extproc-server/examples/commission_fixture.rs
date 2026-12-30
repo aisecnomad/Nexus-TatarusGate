@@ -754,17 +754,6 @@ fn generate_read_fixture() -> Result<()> {
         output.join("trust-root-sha256.txt"),
         format!("{pin}\n").as_bytes(),
     );
-    // Both policy signers stay on this host for the RC-2 restage and the RC-8
-    // publication rehearsal. The files are owner-only and are never uploaded.
-    fs::create_dir_all(output.join("private"))?;
-    write(
-        output.join("private/reviewer-a.pk8"),
-        fixture.reviewer_a.to_pkcs8()?.as_slice(),
-    );
-    write(
-        output.join("private/reviewer-b.pk8"),
-        fixture.reviewer_b.to_pkcs8()?.as_slice(),
-    );
     Ok(())
 }
 

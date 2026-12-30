@@ -291,8 +291,9 @@ def observe(kube, fixture, images, commit, tatarusctl):
     permitted = client_script(kube, fixture, uid, "--observe", "call", "--tool", "get_record")
     if permitted.get("accepted") is not True:
         raise RuntimeError("permitted read was refused: " + json.dumps(permitted, sort_keys=True))
-    fixture_command(fixture, images["services"], images["client"], "publish-floor")
-    publication = json.loads((fixture / "floor-publication.json").read_text(encoding="utf-8"))
+    # Publication stays in the commissioning process. This collector does not
+    # write reviewer keys or treat a single-process signature as approval.
+    publication = {"checks": {}, "counterexamples": [], "signers": {"scope": "not collected"}}
     # A live Registry restage would change the deployment after it was commissioned.
     # Floor denial and evaluation error stay uncollected until each has its own installation.
     denied = {"accepted": False, "collected": False}
@@ -317,14 +318,17 @@ def observe(kube, fixture, images, commit, tatarusctl):
         "https://refund-agent.internal/a2a": "refund-agent",
         "https://records.internal/mcp": "records-connector",
     }
-    if parent["aud"] not in names or granted["aud"] not in names:
-        raise RuntimeError("exchange audience is not a reviewed registry name")
+    # Pin the reviewed route. Do not take the expected audience from the grant.
+    if names.get(parent["aud"]) != "refund-agent" or names.get(granted["aud"]) != "records-connector":
+        raise RuntimeError("exchange audience differs from the reviewed route")
+    if granted["scope"] != ["records:read"]:
+        raise RuntimeError("exchange scope differs from the reviewed route")
     hop = {
         "id": granted["jti"],
-        "parent_audience": names[parent["aud"]],
+        "parent_audience": "refund-agent",
         "parent_scopes": parent["scope"],
-        "audiences": [names[granted["aud"]]],
-        "expected_audience": names[granted["aud"]],
+        "audiences": ["records-connector"],
+        "expected_audience": "records-connector",
         "caller_key_sha256": chain["caller_key_sha256"],
         "bound_key_sha256": granted["cnf_sha256"],
         "issued_ms": granted["iat"] * 1000,
@@ -335,15 +339,8 @@ def observe(kube, fixture, images, commit, tatarusctl):
     }
     observations = {
         "RC-2": None,
-        "RC-3": claim_collect.rc3(
-            {names[parent["aud"]]: parent["scope"], names[granted["aud"]]: ["records:read"]},
-            [hop],
-            {name: [{"accepted": pair["accepted"] == 1}] for name, pair in chain["checks"].items()},
-        ),
-        "RC-8": claim_collect.rc8(floor, {
-            name: [{"accepted": publication["checks"][name]["accepted"] == 1}]
-            for name in ("unchanged", "weaker_probe", "weaker_corpus", "weaker_structure")
-        }),
+        "RC-3": None,
+        "RC-8": None,
     }
     return {
         "floor": floor,
@@ -387,7 +384,9 @@ def finish(observed, proofs, candidate, deployment, inventory, *, rehearsal):
             "signers": publication["signers"],
             "counterexamples": publication["counterexamples"],
             "checks": publication["checks"],
+            "capture": "not staged; publication signers stay in the commissioning process",
         },
+        "claims": {"RC-2": "open", "RC-3": "open", "RC-8": "open"},
         "checker": [judge(proofs, candidate, deployment, inventory, claim) for claim in CLAIMS]
         + [judge(proofs, candidate, deployment, inventory)],
     }

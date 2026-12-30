@@ -103,7 +103,8 @@ def token_exchange(args, identity, token, audience, scope, tool=None):
         body,
     )
     issued = response.get("access_token") if isinstance(response, dict) else None
-    return status, issued if isinstance(issued, str) else None
+    reason = response.get("reason") if isinstance(response, dict) else None
+    return status, issued if isinstance(issued, str) else None, reason
 
 
 def renew(args, identity, token, audience):
@@ -116,7 +117,15 @@ def renew(args, identity, token, audience):
         {"subject_token": token, "audience": audience},
     )
     issued = response.get("access_token") if isinstance(response, dict) else None
-    return status, issued if isinstance(issued, str) else None
+    reason = response.get("reason") if isinstance(response, dict) else None
+    return status, issued if isinstance(issued, str) else None, reason
+
+
+def refused(status, issued, reason):
+    """A negative control counts only as an explicit refusal with no mint."""
+    if issued is not None or status != 403 or not isinstance(reason, str) or not reason:
+        raise SystemExit("negative control was inconclusive")
+    return {"attempts": 1, "accepted": 0, "status": status, "reason": reason}
 
 
 def call_tool(args, agent, token, tool, argument):
@@ -149,7 +158,7 @@ def call_tool(args, agent, token, tool, argument):
 def observe_chain(args, edge, agent):
     root = mint_root(args, edge, agent)
     parent = claims_of(root)
-    status, child = token_exchange(
+    status, child, _reason = token_exchange(
         args, agent, root, "records-connector", ["records:read"], "get_record"
     )
     if status != 200 or child is None:
@@ -161,15 +170,13 @@ def observe_chain(args, edge, agent):
         "wider_scope": token_exchange(args, agent, root, "records-connector", ["records:write"], "get_record"),
         "wrong_key": token_exchange(args, edge, root, "records-connector", ["records:read"], "get_record"),
     }
-    renew_status, renewed = renew(args, agent, child, "records-connector")
-    later = False
-    if renew_status == 200 and renewed is not None:
-        # Renewal may replace the child expiry with min(now + 60s, tree end).
-        # A later child expiry is not an expansion past the parent.
-        later = claims_of(renewed)["exp"] > parent["exp"]
-    refusals["later_expiry"] = {"attempts": 1, "accepted": 1 if later else 0}
-    for name, (code, issued) in attempts.items():
-        refusals[name] = {"attempts": 1, "accepted": 1 if code == 200 and issued else 0}
+    renew_status, renewed, renew_reason = renew(args, agent, child, "records-connector")
+    # A successful renewal is not a later-expiry refusal. The renew API cannot
+    # request an expiry, so this control stays inconclusive unless the service
+    # explicitly refuses and issues no token.
+    refusals["later_expiry"] = refused(renew_status, renewed, renew_reason)
+    for name, (code, issued, reason) in attempts.items():
+        refusals[name] = refused(code, issued, reason)
     caller = cert_digest(agent)
     return {
         "parent": parent,
