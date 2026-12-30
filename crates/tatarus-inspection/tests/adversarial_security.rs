@@ -2008,3 +2008,129 @@ fn fast_path_distinguishes_benign_multilingual_emoji_from_stealth_and_trojan_bid
         );
     }
 }
+
+#[tokio::test]
+async fn media_inspector_enforces_post_conversion_domain_check_and_restricted_list() {
+    use tatarus_inspection::{
+        Conversion, ConversionRequest, ConversionUnavailable, ConversionWorker, ExtractedMedia,
+        MediaError, MediaFormat, MediaInput, MediaInspector, MediaPayload,
+    };
+
+    struct StubWorker {
+        domain: String,
+        text: String,
+    }
+
+    impl ConversionWorker for StubWorker {
+        fn domain(&self) -> &str {
+            &self.domain
+        }
+
+        async fn convert(
+            &self,
+            request: ConversionRequest<'_>,
+        ) -> Result<Conversion, ConversionUnavailable> {
+            Ok(Conversion {
+                format: request.format,
+                source_digest: request.source_digest,
+                extracted: ExtractedMedia::Image {
+                    text: self.text.clone(),
+                },
+            })
+        }
+    }
+
+    const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\nstub";
+    let clock = ManualClock::new(UnixMillis(10_000));
+    let pin = default_pin();
+    let bundle = sha256(b"bundle-media-domain");
+    let mut matrix = DomainMatrix::new();
+    matrix.register_domain(ProcessingDomain {
+        id: "cloud-no-mnpi".to_owned(),
+        jurisdiction: "US".to_owned(),
+        provider_class: ProviderClass::SharedCloud,
+        retention_policy: RetentionPolicy::ZeroRetention,
+        isolation_tier: IsolationTier::Standard,
+    });
+    matrix.allow(DataClass::Public, "cloud-no-mnpi");
+
+    let mut list = ComplianceList::new(UnixMillis(10_000), Duration::from_secs(600));
+    list.add_restricted("orion");
+    list.add_ambiguous("apollo");
+
+    let mut classes = BTreeSet::new();
+    classes.insert(DataClass::Public);
+    let inspector = MediaInspector {
+        matrix: &matrix,
+        classes: &classes,
+        domain: "cloud-no-mnpi",
+        deadline: Duration::from_secs(1),
+        detector: &pin,
+        compliance: Some(&list),
+        tenant: "acme",
+        policy_digest: bundle,
+    };
+    let input = MediaInput {
+        source_zone: DataZone::Zone3,
+        high_impact: false,
+        taint: TaintView::Known(TaintFlags::CLEAN),
+        payload: MediaPayload::Recorded {
+            format: MediaFormat::Png,
+            bytes: PNG_HEADER,
+        },
+    };
+
+    // Ambiguous MNPI yields RequireApproval (non-Block) with DataClass::Mnpi, which is
+    // disallowed in `cloud-no-mnpi`. Standalone `inspect()` MUST fail closed with Domain,
+    // while `inspect_labeled()` still surfaces `(inspection, Some(scan))` for live_taint.
+    let ambiguous_worker = StubWorker {
+        domain: "cloud-no-mnpi".to_owned(),
+        text: "discussing apollo roadmap".to_owned(),
+    };
+    assert!(matches!(
+        inspector.inspect(&clock, input, &ambiguous_worker).await,
+        Err(MediaError::Domain)
+    ));
+    let (labeled, scan) = inspector
+        .inspect_labeled(
+            &clock,
+            MediaInput {
+                source_zone: DataZone::Zone3,
+                high_impact: false,
+                taint: TaintView::Known(TaintFlags::CLEAN),
+                payload: MediaPayload::Recorded {
+                    format: MediaFormat::Png,
+                    bytes: PNG_HEADER,
+                },
+            },
+            &ambiguous_worker,
+        )
+        .await
+        .unwrap();
+    assert_eq!(labeled.decision.action, InspectionAction::RequireApproval);
+    assert!(scan.unwrap().detected_classes.contains(&DataClass::Mnpi));
+
+    // Restricted MNPI inside an image always blocks with withheld auditor text (`INS-231`).
+    let restricted_worker = StubWorker {
+        domain: "cloud-no-mnpi".to_owned(),
+        text: "project orion details".to_owned(),
+    };
+    let blocked = inspector
+        .inspect(
+            &clock,
+            MediaInput {
+                source_zone: DataZone::Zone3,
+                high_impact: false,
+                taint: TaintView::Known(TaintFlags::CLEAN),
+                payload: MediaPayload::Recorded {
+                    format: MediaFormat::Png,
+                    bytes: PNG_HEADER,
+                },
+            },
+            &restricted_worker,
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.decision.action, InspectionAction::Block);
+    assert!(blocked.auditor_text.is_none());
+}

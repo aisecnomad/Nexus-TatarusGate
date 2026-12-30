@@ -148,8 +148,8 @@ caller namespace must not also be allowed to reach the token listener. */ -}}
 {{- if and (not .Values.evaluationAdapters) (not (empty ($avIng.namespaceLabels | default dict))) -}}
 {{- $avNs := get $avIng.namespaceLabels "kubernetes.io/metadata.name" -}}
 {{- if or (not (kindIs "string" $avNs)) (empty $avNs) }}{{ fail "approvalVerifier.ingress.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" }}{{ end -}}
-{{- if eq $avNs .Release.Namespace }}{{ fail "approvalVerifier.ingress.namespaceLabels must not select the release namespace" }}{{ end -}}
-{{- if eq $avNs (get ($walReader.namespaceLabels | default dict) "kubernetes.io/metadata.name") }}{{ fail "walReader and approvalVerifier.ingress must select distinct namespaces" }}{{ end -}}
+{{- $avReserved := list .Release.Namespace (get .Values.client.namespaceLabels "kubernetes.io/metadata.name") (get .Values.tokenEntry.namespaceLabels "kubernetes.io/metadata.name") (get ($walReader.namespaceLabels | default dict) "kubernetes.io/metadata.name") (get $tdIntakeNs "kubernetes.io/metadata.name") (get $tdCeremonyNs "kubernetes.io/metadata.name") -}}
+{{- if has $avNs $avReserved }}{{ fail "approvalVerifier.ingress.namespaceLabels must select a distinct namespace from the release, client, tokenEntry, walReader and approvalDesk callers" }}{{ end -}}
 {{- end -}}
 {{- end -}}
 {{- $rec := .Values.reconciler | default dict -}}
@@ -212,7 +212,9 @@ caller namespace must not also be allowed to reach the token listener. */ -}}
 {{- $waWcPods := $waWc.podLabels | default dict -}}
 {{- if or (empty $waWcNs) (empty $waWcPods) }}{{ fail "processor.writeAuthority requires non-empty writeCeremonyCallers namespaceLabels and podLabels" }}{{ end -}}
 {{- if not .Values.evaluationAdapters -}}
+{{- $avIngNs := get (($av.ingress | default dict).namespaceLabels | default dict) "kubernetes.io/metadata.name" -}}
 {{- $waReserved := list .Release.Namespace (get .Values.tokenEntry.namespaceLabels "kubernetes.io/metadata.name") (get ($walReader.namespaceLabels | default dict) "kubernetes.io/metadata.name") (get $tdIntakeNs "kubernetes.io/metadata.name") (get $tdCeremonyNs "kubernetes.io/metadata.name") -}}
+{{- if and ($av.enabled | default false) (not (empty $avIngNs)) }}{{- $waReserved = append $waReserved $avIngNs -}}{{- end -}}
 {{- $waTgNsName := get $waTgNs "kubernetes.io/metadata.name" -}}
 {{- if or (not (kindIs "string" $waTgNsName)) (empty $waTgNsName) }}{{ fail "processor.writeAuthority.taskGrantCallers.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" }}{{ end -}}
 {{- if or (has $waTgNsName $waReserved) (eq $waTgNsName (get .Values.client.namespaceLabels "kubernetes.io/metadata.name")) }}{{ fail "processor.writeAuthority.taskGrantCallers must select a distinct namespace from the release, client, tokenEntry, walReader and approvalDesk callers" }}{{ end -}}

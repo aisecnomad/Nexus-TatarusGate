@@ -415,3 +415,25 @@ fn module_under_writable_ancestor_directory_is_refused() {
         );
     });
 }
+
+#[test]
+fn a_second_open_with_wrong_pin_is_refused_on_logged_in_token() {
+    with_token(|token| {
+        Pkcs11KeyManager::provision(&token.config).unwrap();
+        let manager = Pkcs11KeyManager::open(&token.config).unwrap();
+
+        let dir = token.config.pin_file.parent().unwrap();
+        let bad_pin = dir.join("wrong-pin");
+        fs::write(&bad_pin, "999999\n").unwrap();
+        fs::set_permissions(&bad_pin, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut wrong = token.config.clone();
+        wrong.pin_file = bad_pin;
+        let err = Pkcs11KeyManager::open(&wrong).unwrap_err();
+        assert!(
+            matches!(err, Pkcs11Error::Token),
+            "wrong PIN must be refused on an already-logged-in process token: {err:?}"
+        );
+        drop(manager);
+    });
+}

@@ -3115,6 +3115,46 @@ class CompositeChartTests(unittest.TestCase):
                     "podLabels": {"app": "wal-reader"},
                 }
             }),
+            deep_merge(base, {
+                "client": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "clients-ns"},
+                    "podLabels": {"app": "client"},
+                },
+                "approvalVerifier": {
+                    "ingress": {
+                        "namespaceLabels": {"kubernetes.io/metadata.name": "clients-ns"},
+                        "podLabels": {"app": "browser-proxy"},
+                    }
+                },
+            }),
+            deep_merge(base, {
+                "tokenEntry": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "entry-ns"},
+                    "podLabels": {"app": "edge-entry"},
+                },
+                "approvalVerifier": {
+                    "ingress": {
+                        "namespaceLabels": {"kubernetes.io/metadata.name": "entry-ns"},
+                        "podLabels": {"app": "browser-proxy"},
+                    }
+                },
+            }),
+            deep_merge(base, {
+                "approvalVerifier": {
+                    "ingress": {
+                        "namespaceLabels": {"kubernetes.io/metadata.name": "grants-ns"},
+                        "podLabels": {"app": "browser-proxy"},
+                    }
+                }
+            }),
+            deep_merge(base, {
+                "approvalVerifier": {
+                    "ingress": {
+                        "namespaceLabels": {"kubernetes.io/metadata.name": "agents-ns"},
+                        "podLabels": {"app": "browser-proxy"},
+                    }
+                }
+            }),
         ]
         for bad in bad_cases:
             with self.subTest(bad=bad):

@@ -405,7 +405,11 @@ impl FastPath {
                 &input,
             )
             .map_err(|_| ClassifyRefusal::Unscreenable)?;
-            let (verdict, score_bps) = verdict_for(&result);
+            let (mut verdict, mut score_bps) = verdict_for(&result);
+            if contains_normalized_secret(&window.text) {
+                verdict = ContentClassifierVerdict::MaliciousBlock;
+                score_bps = tatarus_inspection::MAX_SCORE_BPS;
+            }
             verdicts.push(VerdictWire {
                 index: window.index,
                 verdict,
@@ -720,6 +724,92 @@ const fn more_restrictive(
     if rank(b) > rank(a) { b } else { a }
 }
 
+/// Detects secret patterns whose mixed/uppercase prefixes (`AKIA`, `ASIA`,
+/// `-----BEGIN ... PRIVATE KEY-----`, `eyJ`) were lowercased by client
+/// normalization before reaching `inspectd`, ensuring they still stay local and
+/// never reach `upstream_classifier`.
+fn contains_normalized_secret(text: &str) -> bool {
+    if let Some(pos) = text.find("-----begin ")
+        && let Some(rest) = text.get(pos..)
+        && rest.contains("private key-----")
+    {
+        return true;
+    }
+
+    for prefix in ["akia", "asia"] {
+        for (pos, _) in text.match_indices(prefix) {
+            let left_ok = pos == 0
+                || !text
+                    .as_bytes()
+                    .get(pos.saturating_sub(1))
+                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+            let end = pos.saturating_add(20);
+            let right_ok = !text
+                .as_bytes()
+                .get(end)
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+            if left_ok
+                && right_ok
+                && let Some(cand) = text.get(pos..end)
+                && cand
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+
+    for (pos, _) in text.match_indices("eyj") {
+        let left_ok = pos == 0
+            || !text
+                .as_bytes()
+                .get(pos.saturating_sub(1))
+                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'));
+        if !left_ok {
+            continue;
+        }
+        let Some(len) =
+            normalized_jwt_candidate_len(text.as_bytes().get(pos..).unwrap_or_default())
+        else {
+            continue;
+        };
+        let cand = text
+            .get(pos..pos.saturating_add(len))
+            .unwrap_or("")
+            .trim_end_matches('.');
+        let mut parts = cand.split('.');
+        if let (Some(h), Some(p), Some(sig), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && h.len() >= 10
+            && p.len() >= 10
+            && sig.len() >= 16
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn normalized_jwt_candidate_len(bytes: &[u8]) -> Option<usize> {
+    let mut dots = 0usize;
+    let mut len = 0usize;
+    for &b in bytes {
+        if b == b'.' {
+            dots = dots.saturating_add(1);
+        } else if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_') {
+            if dots >= 3 {
+                return None;
+            }
+        } else {
+            break;
+        }
+        len = len.saturating_add(1);
+    }
+    Some(len)
+}
+
 /// Takes the cache lock, recovering a poisoned one: the cache holds only
 /// verdicts, and a panic elsewhere must not stop classification.
 fn lock(cache: &Mutex<WindowCache>) -> MutexGuard<'_, WindowCache> {
@@ -955,5 +1045,25 @@ mod tests {
             ClassifyRefusal::DuplicateIndex
         );
         assert_eq!(fast_path.windows_screened(), 0, "nothing was scanned");
+    }
+
+    #[test]
+    fn normalized_secret_guard_catches_case_folded_credentials_without_false_positives() {
+        assert!(contains_normalized_secret(
+            "use key akiaiosfodnn7example to read"
+        ));
+        assert!(contains_normalized_secret("temp asia1234567890abcdef"));
+        assert!(contains_normalized_secret(
+            "-----begin rsa private key----- body -----end rsa private key-----"
+        ));
+        assert!(contains_normalized_secret(
+            "token=eyjhbgcioijiuzi1niis.eyjzdwiioiixmjq1nje2in0.abcdefghijklmnopqrstuvwxyz1234"
+        ));
+        assert!(!contains_normalized_secret(
+            "asiatic trade policy and routine quarterly review notes"
+        ));
+        assert!(!contains_normalized_secret(
+            "please begin reviewing the private keystrokes policy document"
+        ));
     }
 }
