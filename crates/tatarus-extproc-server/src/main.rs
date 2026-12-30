@@ -213,8 +213,9 @@ struct ServeArgs {
     #[arg(long = "write-ceremony-caller", requires = "write_authority_listen")]
     write_ceremony_caller: Vec<String>,
     /// Isolated engineering only. Share process authority with the Token
-    /// Service for one supervised annotation. Both listeners default to
-    /// loopback-only admission unless the test Pod listener is enabled.
+    /// Service for one supervised annotation. Use an absolute private
+    /// directory path. Both listeners default to loopback-only admission
+    /// unless the test Pod listener is enabled.
     #[arg(long, requires_all = ["annotation_authority", "refresh_working_certificates",
         "envoy_client_certificate_chain", "envoy_client_private_key", "security_adapters"],
         conflicts_with = "evaluation_adapters")]
