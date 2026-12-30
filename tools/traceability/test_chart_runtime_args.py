@@ -79,6 +79,35 @@ class ExpectedRuntimeArgs(unittest.TestCase):
                  "namespaceLabels": {"kubernetes.io/metadata.name": "notifications"},
                  "podLabels": {"app": "notifier"}, "port": 8443}}},
             {"grantCounter": {"mode": "postgres", "postgresConfig": "counter.json"}},
+            {"processor": {"writeAuthority": {
+                "enabled": True, "port": 9444,
+                "approvalOrigin": "https://approve.example.org",
+                "approvalRpId": "approve.example.org",
+                "taskGrantSpiffeIds": [
+                    "spiffe://tatarus.example/ns/grants/sa/issuer",
+                    "spiffe://tatarus.example/ns/grants/sa/other",
+                ],
+                "writeCeremonySpiffeIds": ["spiffe://tatarus.example/ns/agents/sa/agent"],
+                "taskGrantCallers": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "grants-ns"},
+                    "podLabels": {"app": "task-grant-issuer"},
+                },
+                "writeCeremonyCallers": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "agents-ns"},
+                    "podLabels": {"app": "agent"},
+                },
+            }},
+             "tokend": {"approvalDesk": {
+                 "enabled": True, "port": 8444, "allowProcessorIntake": True,
+                 "ceremonyCallers": {
+                     "namespaceLabels": {"kubernetes.io/metadata.name": "desk-ceremony"},
+                     "podLabels": {"app": "ceremony"},
+                 },
+             }},
+             "externalDependencies": {"notifier": {
+                 "namespaceLabels": {"kubernetes.io/metadata.name": "notifications"},
+                 "podLabels": {"app": "notifier"}, "port": 8443,
+             }}},
         )
         for variant in variants:
             with self.subTest(variant=variant):
