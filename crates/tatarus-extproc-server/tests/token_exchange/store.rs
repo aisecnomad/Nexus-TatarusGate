@@ -29,13 +29,12 @@ pub(super) struct Files {
 }
 
 impl Files {
+    pub(super) fn state_dir(&self) -> std::path::PathBuf {
+        self.dir.path().join("store")
+    }
+
     fn open(&self, seed: Option<Vec<Record>>) -> io::Result<MemoryBackend> {
-        MemoryBackend::open_durable(
-            &self.dir.path().join("store"),
-            self.owner,
-            seed,
-            self.clock.clone(),
-        )
+        MemoryBackend::open_durable(&self.state_dir(), self.owner, seed, self.clock.clone())
     }
 
     /// Opens the stopped store again to read what it recovered.

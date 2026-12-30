@@ -1957,7 +1957,7 @@ def prepare_installation(fixture, images, *, denial_only=False, authority=False,
     return roots, config
 
 
-def run_installation(private, chart, archive, images, revision, manifest_sha, *, denial_only, check_client, distribution, review=None):
+def run_installation(private, chart, archive, images, revision, manifest_sha, *, denial_only, check_client, distribution, review=None, write_envoy=None):
     """Commission one disposable installation. Never change a live Registry to trigger a denial."""
     private.mkdir(mode=0o700)
     service = images["services"]
@@ -2033,6 +2033,10 @@ def run_installation(private, chart, archive, images, revision, manifest_sha, *,
             print(json.dumps({"write_authority": checks["write_authority"],
                               "gateway_after_ack": checks["gateway_after_ack"],
                               "wal_failover": checks["wal_failover"]}, sort_keys=True))
+        if receipt["success"] and write_envoy is not None:
+            import write_pilot
+
+            receipt["approved_write_pilot"] = write_pilot.run(kube, fixture, archive, service, write_envoy, review)
     return receipt
 
 
@@ -2040,10 +2044,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("distribution", type=Path)
     parser.add_argument("--report", type=Path, required=True, help="new path for a sanitized read receipt")
+    parser.add_argument("--write-envoy", type=Path, help="pinned stock executable for the disposable approval pilot")
     parser.add_argument("--qualification-report", type=Path, help="fresh path for partial test-environment review")
     parser.add_argument("--check-claim-client", action="store_true",
                         help="check the refusal and one transaction on the disposable PR fixture")
     args = parser.parse_args()
+    if args.write_envoy and not args.qualification_report:
+        parser.error("run the policy, delegation and publication controls before the approval pilot")
     if args.report.exists() or args.report.is_symlink():
         raise ValueError("report path already exists")
     os.umask(0o077)
@@ -2066,7 +2073,8 @@ def main():
                                                   manifest_sha)
         inputs = (chart, archive, images, revision, manifest_sha)
         receipt = run_installation(private / "read", *inputs, denial_only=False,
-                                   check_client=args.check_claim_client, distribution=args.distribution.resolve(), review=review)
+                                   check_client=args.check_claim_client, distribution=args.distribution.resolve(),
+                                   review=review, write_envoy=args.write_envoy)
         if receipt["success"]:
             denial = run_installation(private / "denial", *inputs, denial_only=True,
                                       check_client=False, distribution=args.distribution.resolve())

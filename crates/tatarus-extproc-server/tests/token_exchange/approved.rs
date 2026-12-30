@@ -1,6 +1,8 @@
 //! An approved write through the gateway, the Token Service and the connector.
 //! A test authenticator supplies the owner's assertions. The optional stock Envoy
-//! test also exercises the proxy and live connector inventory over mutual TLS.
+//! test drives the pilot supervisor protocol, authenticated session and
+//! delivery services, proxy and live connector inventory. It uses disposable
+//! local identities and never provides human approval or release evidence.
 
 use super::store::SocketStore;
 use super::*;
@@ -31,6 +33,9 @@ use tatarus_wal::outbox::OutcomeJournal;
 
 #[path = "approved/supervisor.rs"]
 mod supervisor;
+
+#[path = "approved/processes.rs"]
+mod processes;
 
 #[path = "approved/recovery.rs"]
 mod recovery;
@@ -83,7 +88,7 @@ fn registry_file(world: &World, key: &SigningKey) -> RegistryFile {
         credential_id: CredentialId::parse(&b64url_encode(&[seed; 16])).unwrap(),
         public_key: key.public_key(),
         rp_id: webauthn::RP_ID.to_owned(),
-        enrolled_at: NOW,
+        enrolled_at: world.now,
     };
     file.with_approver(ApproverEntry {
         person: PersonId::parse("person:requester").unwrap(),
@@ -111,6 +116,7 @@ fn signed_scope(
     annotation: Arc<tatarus_token_service::annotation::AnnotationGrant>,
     gateway: Sha256Digest,
 ) -> (AnnotationAdmission, u32) {
+    let now = annotation.task().issued;
     let entry = registry
         .approver_by_person(&PersonId::parse("person:requester").unwrap())
         .unwrap();
@@ -136,8 +142,8 @@ fn signed_scope(
         root.claims.txn.clone(),
         root.claims.sub.clone(),
         agent(),
-        NOW,
-        NOW.plus(common::HOUR),
+        now,
+        now.plus(common::HOUR),
         clauses,
     )
     .unwrap();
@@ -154,13 +160,13 @@ fn signed_scope(
                 signature: &assertion.signature_der,
             },
             0,
-            NOW,
+            now,
         )
         .unwrap();
     let ingress = private_dir();
     write_inputs(ingress.path(), grant.record(), body);
     let checked =
-        AnnotationAdmission::load(ingress.path(), annotation, &rp, registry, gateway, NOW).unwrap();
+        AnnotationAdmission::load(ingress.path(), annotation, &rp, registry, gateway, now).unwrap();
     assert_eq!(checked.grant().digest(), grant.digest());
     (checked, counter)
 }
@@ -252,6 +258,14 @@ async fn annotation_requires_the_exact_signed_task_private_files_and_current_sen
     assert!(load(gateway, NOW).is_err());
 }
 
+#[derive(Clone, Copy)]
+enum Handoff {
+    Supervisor,
+    Direct,
+    DuplicateTicket,
+    Retry,
+}
+
 // The signed grant and the individual approval are distinct ceremonies. Both
 // must bind the same user, agent, transaction and exact argument values.
 #[allow(clippy::too_many_arguments)]
@@ -268,11 +282,11 @@ async fn authorize(
     preview_summary: String,
     body: Vec<u8>,
     proof: String,
-    duplicate_ticket: bool,
+    handoff: Handoff,
     annotation: Arc<tatarus_token_service::annotation::AnnotationGrant>,
     grant_state: &std::path::Path,
-    preinstall: bool,
 ) -> Result<(Sha256Digest, Sha256Digest), HostError> {
+    let now = clock.now();
     let loaded = deployment.trust();
     let registry = &loaded.registry;
     let entry = registry
@@ -293,6 +307,7 @@ async fn authorize(
     );
     let grant = checked.grant().clone();
     let grant_digest = grant.digest();
+    let preinstall = matches!(handoff, Handoff::Supervisor | Handoff::Direct);
     if preinstall {
         assert!(deployment.install_task_grant(grant.clone()));
     }
@@ -307,12 +322,12 @@ async fn authorize(
     let rule = hold.rule.clone();
     let versions = decision_versions(2);
     let approved_scope = registry
-        .tool_at(&backend, &tool, NOW)
+        .tool_at(&backend, &tool, now)
         .unwrap()
         .scope
         .clone();
     let subject = ApprovalSubject {
-        tool_pin: registry.tool_at(&backend, &tool, NOW).unwrap().pin.digest,
+        tool_pin: registry.tool_at(&backend, &tool, now).unwrap().pin.digest,
         backend,
         tool,
         idempotency_key: Some("k1".to_owned()),
@@ -326,7 +341,7 @@ async fn authorize(
         holding_rules: BTreeSet::from([rule.clone()]),
         scopes: BTreeSet::from([approved_scope]),
         ticket_nonce: random_array().unwrap(),
-        expires_at: NOW.plus(SINGLE_APPROVER_TTL),
+        expires_at: now.plus(SINGLE_APPROVER_TTL),
         preview: PreviewBinding::Digest {
             digest: preview,
             enforced_at_commit: true,
@@ -339,7 +354,7 @@ async fn authorize(
         action_classes: ActionClasses::try_from(vec![WRITE.class()]).unwrap(),
         effect: WRITE.effect(),
         holds: vec![hold],
-        created_at: NOW,
+        created_at: now,
         async_ttl: None,
         max_wrong_code_attempts: 3,
         min_read_duration: Duration::ZERO,
@@ -350,14 +365,14 @@ async fn authorize(
     let mut counters = DurableCounters::create(dir.path()).unwrap();
     counters.enroll(&credential.credential_id).unwrap();
     assert!(counters.advance(&credential.credential_id, 0, counter));
-    let mut adapters = network_adapters::Adapters::start(ca, source, clock.clone()).await;
+    let mut adapters = network_adapters::Adapters::start(ca, source.clone(), clock.clone()).await;
     let exclusions = ExclusionContext::default();
-    if duplicate_ticket {
+    if matches!(handoff, Handoff::DuplicateTicket) {
         // The real Token Service rejects a second handoff of this ID.
         let held = tatarus_approval::Ticket::register(spec.clone(), registry, &exclusions).unwrap();
         endpoint.hold_approval_ticket(held).unwrap();
     }
-    let mut host = ApprovalHost::new(deployment, endpoint, rp.clone(), clock, counters);
+    let mut host = ApprovalHost::new(deployment, endpoint, rp.clone(), clock.clone(), counters);
     let original_nonce = spec.subject.ticket_nonce;
     let display = DisplayInput {
         preview_summary: Some(preview_summary),
@@ -391,9 +406,29 @@ async fn authorize(
         .is_err(),
         "an adapter cannot relax separation of duties"
     );
+    if matches!(handoff, Handoff::Supervisor) {
+        let next = counter.checked_add(1).unwrap();
+        let client = supervisor::SigningClient {
+            key,
+            credential: &credential.credential_id,
+            counter: next,
+            args: &spec.subject.arguments,
+            scope: spec.subject.scopes.first().unwrap().as_str(),
+            clock: &clock,
+        };
+        let preview = display.preview_summary.as_deref().unwrap().as_bytes();
+        let h = Box::pin(client.confirm(host, &checked, preview, &proof, source, &adapters)).await;
+        assert_eq!(
+            DurableCounters::open(dir.path())
+                .unwrap()
+                .current(&credential.credential_id),
+            Some(next)
+        );
+        adapters.stop().await;
+        return Ok((h, grant_digest));
+    }
     let (registered, rule) = if preinstall {
-        // Use the packaged pilot's supplemental self-confirmation through
-        // actual dispatch, including recovery and stock Envoy cases.
+        // The direct-host cases also exercise negative login and replay checks.
         let summary = display.preview_summary.as_deref().unwrap();
         let (registered, rule) = host.register_annotation(&checked, summary.as_bytes(), proof)?;
         assert_eq!(
@@ -547,6 +582,7 @@ struct Pilot {
     body: Vec<u8>,
     grant: Sha256Digest,
     approval: Sha256Digest,
+    task: TempDir,
     _state: TempDir,
     _grant_state: TempDir,
 }
@@ -561,7 +597,7 @@ impl Pilot {
         recover: bool,
         configure: impl FnOnce(&mut RegistryFile),
     ) -> Self {
-        Self::with_handoff(live_backend, recover, configure, false).await
+        Self::with_handoff(live_backend, recover, configure, false, NOW).await
     }
 
     async fn with_handoff(
@@ -569,8 +605,9 @@ impl Pilot {
         recover: bool,
         configure: impl FnOnce(&mut RegistryFile),
         retry_after_refusal: bool,
+        now: tatarus_core::UnixMillis,
     ) -> Self {
-        let mut world = World::new();
+        let mut world = World::new_at(now);
         world.annotation = true;
         let ca = world.take_ca();
         let (source, start, life) = if let Some((dir, port)) = live_backend {
@@ -590,12 +627,12 @@ impl Pilot {
             ));
             let current = tatarus_core::SystemClock.now();
             let life =
-                Duration::from_millis(current.0.abs_diff(NOW.0)).saturating_add(common::HOUR);
-            (source, current.min(NOW), life)
+                Duration::from_millis(current.0.abs_diff(now.0)).saturating_add(common::HOUR);
+            (source, current.min(now), life)
         } else {
             (
                 identity_of(&ca, &engine(), Some(&pod(GATEWAY_POD)), &world.clock),
-                NOW,
+                now,
                 common::HOUR,
             )
         };
@@ -620,14 +657,15 @@ impl Pilot {
         let dir = private_dir();
         let guard = VersionGuard::open(&dir.path().join("versions.json")).unwrap();
         let registry =
-            Registry::load(&world.signed_registry(&file), &world.roots, &guard, NOW).unwrap();
+            Registry::load(&world.signed_registry(&file), &world.roots, &guard, now).unwrap();
         let mut service = world.another_token_service();
         let working = service.published_working_certificates().to_vec();
         let mut req = root_request(&pod(AGENT_POD), world.agent_thumbprint);
         req.sub = Subject::User(user());
-        req.session_started_at = Some(NOW);
+        req.session_started_at = Some(now);
+        req.session_ends_at = Some(now.plus(common::HOUR));
         let root = service
-            .mint_root(req, &world.roots, &RevocationSet::new(), NOW)
+            .mint_root(req, &world.roots, &RevocationSet::new(), now)
             .unwrap();
         service.set_approver_registry(registry);
 
@@ -652,7 +690,12 @@ impl Pilot {
             "params":{"name":WRITE.name(),"arguments":args}
         }))
         .unwrap();
-        let annotation = live::task(&root, &body, *source.current().certificate_thumbprint());
+        let (annotation, task) = live::task_at(
+            &root,
+            &body,
+            *source.current().certificate_thumbprint(),
+            now,
+        );
         let connector = Connector::new(
             Authorizer::new(backend(), trust),
             Arc::new(port),
@@ -702,8 +745,8 @@ impl Pilot {
         let target = ResourceUri::parse(CONNECTOR_RESOURCE).unwrap();
         let request =
             ExchangeRequest::new(&target, &http::Method::POST, &body, &root.compact_jws).unwrap();
-        let proof = sign(&key, &leaf, &request, NOW).unwrap();
-        let ceremony = |duplicate| {
+        let proof = sign(&key, &leaf, &request, now).unwrap();
+        let ceremony = |handoff| {
             Box::pin(authorize(
                 deployment.clone(),
                 tokens.endpoint.clone(),
@@ -717,18 +760,33 @@ impl Pilot {
                 preview_summary.clone(),
                 body.clone(),
                 proof.clone(),
-                duplicate,
+                handoff,
                 annotation.clone(),
                 grant_state.path(),
-                !retry_after_refusal,
             ))
         };
-        if retry_after_refusal {
-            assert!(matches!(ceremony(true).await, Err(HostError::TokenService)));
-        }
+        let handoff = if retry_after_refusal {
+            assert!(matches!(
+                ceremony(Handoff::DuplicateTicket).await,
+                Err(HostError::TokenService)
+            ));
+            Handoff::Retry
+        } else if live_backend.is_some() {
+            Handoff::Supervisor
+        } else {
+            Handoff::Direct
+        };
         // A new owner nonce and approval for the same exact request must
         // succeed. A leaked grant or a staged write would each prevent this.
-        let (approval, grant) = ceremony(false).await.unwrap();
+        let (approval, grant) = ceremony(handoff).await.unwrap();
+        assert!(
+            tokens.records().is_empty(),
+            "confirmation alone must not mint"
+        );
+        assert!(
+            store.data.journal().is_empty(),
+            "confirmation alone must not write"
+        );
         Self {
             world,
             ca,
@@ -743,6 +801,7 @@ impl Pilot {
             body,
             grant,
             approval,
+            task,
             _state: dir,
             _grant_state: grant_state,
         }
@@ -751,7 +810,7 @@ impl Pilot {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_ticket_handoff_leaves_both_local_slots_free() {
-    let pilot = Box::pin(Pilot::with_handoff(None, false, |_| {}, true)).await;
+    let pilot = Box::pin(Pilot::with_handoff(None, false, |_| {}, true, NOW)).await;
     assert!(pilot.store.data.journal().is_empty());
     assert!(pilot.tokens.records().is_empty());
     pilot.tokens.stop().await;
@@ -1245,6 +1304,28 @@ async fn run_write_pilot(scenario: WriteCase) {
             )
             .await;
     }
+    let commit = verify_commit(
+        world,
+        &pilot.store.data,
+        &pilot.body,
+        pilot.grant,
+        pilot.approval,
+    );
+    let before = pilot.store.data.read(&commit.record).await.unwrap();
+    assert_eq!(before.notes.as_slice(), std::slice::from_ref(&commit.note));
+    let files = pilot.store.stop().await;
+    world.replicas.verify_recovery(2).await;
+
+    verify_retraction(&files, commit, before).await;
+}
+
+fn verify_commit(
+    world: &World,
+    store: &MemoryBackend,
+    body: &[u8],
+    grant: Sha256Digest,
+    approval: Sha256Digest,
+) -> tatarus_connector::JournalEntry {
     let sorted = world.replicas.sorted(&world.pki.roots);
     assert_eq!(sorted.intents.len(), 1);
     assert!(sorted.task_grant_for(&sorted.intents[0]).is_some());
@@ -1252,22 +1333,29 @@ async fn run_write_pilot(scenario: WriteCase) {
     assert_eq!(sorted.mints.len(), 1);
     assert_eq!(sorted.outcomes.len(), 1);
     let intent = sorted.intents[0].statement();
-    assert_eq!(intent.task_grant_digest, Some(pilot.grant));
-    assert_eq!(intent.approval_h, Some(pilot.approval));
-    assert_eq!(intent.request_digest, sha256(&pilot.body));
+    assert_eq!(intent.task_grant_digest, Some(grant));
+    assert_eq!(intent.approval_h, Some(approval));
+    assert_eq!(intent.request_digest, sha256(body));
+    // The digest came from the signing page delivered over the Unix socket.
+    // Verify it independently in each signed record and the durable effect.
+    assert_eq!(sorted.approval_uses[0].statement().h, approval);
+    assert_eq!(sorted.mints[0].statement().approval_h, Some(approval));
     assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::Committed);
-    assert_eq!(pilot.store.data.journal().len(), 1);
-    let commit = pilot.store.data.commit(&intent.operation_id).unwrap();
-    assert_eq!(commit.evidence.approval_h, pilot.approval);
+    assert_eq!(store.journal().len(), 1);
+    let commit = store.commit(&intent.operation_id).unwrap();
+    assert_eq!(commit.evidence.approval_h, approval);
     assert_eq!(commit.evidence.request_digest, intent.request_digest);
     assert_eq!(commit.record.as_str(), RECORD);
     assert_eq!(commit.note.text.as_str(), "paid");
     assert_eq!(commit.note.key.as_str(), "k1");
-    let before = pilot.store.data.read(&commit.record).await.unwrap();
-    assert_eq!(before.notes.as_slice(), std::slice::from_ref(&commit.note));
-    let files = pilot.store.stop().await;
-    world.replicas.verify_recovery(2).await;
+    commit
+}
 
+async fn verify_retraction(
+    files: &super::store::Files,
+    commit: tatarus_connector::JournalEntry,
+    before: Record,
+) {
     // Reconcile the recovered transaction with the gateway's evidence.
     // The operator retracts the note only after this first restart.
     let restored = files.reopen().await;
@@ -1291,7 +1379,12 @@ async fn run_write_pilot(scenario: WriteCase) {
             .notes
             .is_empty()
     );
-    assert!(restored.commit(&intent.operation_id).unwrap().retracted);
+    assert!(
+        restored
+            .commit(&commit.evidence.operation)
+            .unwrap()
+            .retracted
+    );
     assert!(restored.retract(&commit.record, commit.note.id).is_err());
     let mut expected = commit;
     expected.retracted = true;

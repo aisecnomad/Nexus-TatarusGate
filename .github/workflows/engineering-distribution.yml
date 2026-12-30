@@ -397,7 +397,12 @@ jobs:
           # Keep the ten-claim diagnostic separate. Only the verified CI
           # rehearsal on PR and main checks measured partial evidence.
           if [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_EVENT_NAME" == push ]]; then
-            args+=(--qualification-report "$RUNNER_TEMP/policy-review.json")
+            # Verify the executable against examples/envoy-baseline/main.go
+            # before adding it to a disposable, network-isolated test image.
+            envoy="$RUNNER_TEMP/commission-envoy"
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+              --output "$envoy" https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+            args+=(--qualification-report "$RUNNER_TEMP/policy-review.json" --write-envoy "$envoy")
           fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             args+=(--check-claim-client)
@@ -455,12 +460,28 @@ jobs:
           jq -c '.checks[] | {reviewed_claim: .}' "$file"
           jq -c 'del(.checks)' "$file"
           sha256sum "$file"
+      - name: Verify the isolated approval pilot on the same candidate
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          jq -ec --slurpfile policy "$RUNNER_TEMP/policy-review.json" '
+            .service_image as $base |
+            .approved_write_pilot |
+            select(.schema == "tatarus.write-pilot.v1" and .success == true and .release_authorized == false and
+              .candidate == $policy[0].candidate and .connector_sha256 == $policy[0].programs["tatarus-connector"] and
+              .base_image == $base and .scope == "isolated-engineering-pod" and .approval == "simulated-webauthn" and
+              .test == "approved::processes::approved_write_survives_a_backend_process_restart" and
+              (.pilot.image | startswith("ghcr.io/aisecnomad/tatarusgate-write-check@sha256:")) and
+              all(.output_sha256, .pilot.envoy_sha256, .pilot.harness_sha256; test("^[0-9a-f]{64}$")))
+          ' "$RUNNER_TEMP/commissioned-read.json" | tee "$RUNNER_TEMP/approved-write-pilot.json"
       - name: Retain partial test-environment observations
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-environment-policy-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/policy-review.json
+          path: |
+            ${{ runner.temp }}/policy-review.json
+            ${{ runner.temp }}/approved-write-pilot.json
           if-no-files-found: error
           retention-days: 14
       - name: Retain commissioned engineering distribution, scan summary, and public receipts
