@@ -36,7 +36,8 @@ def pod(name):
                 "args": ["serve", "--trust-domain", "drill.example", "--trust-roots", floor.ROOTS,
                          "--trust-roots-sha256", ROOTS, "--policy-bundle", floor.BUNDLE],
                 "volumeMounts": [{"name": "inputs", "mountPath": "/run/tatarus", "readOnly": True},
-                                 {"name": "state", "mountPath": "/var/lib/tatarus"}],
+                                 {"name": "state", "mountPath": "/var/lib/tatarus/private",
+                                  "subPath": "private"}],
             }],
         },
         "status": {
@@ -103,6 +104,31 @@ class InstalledFloor(unittest.TestCase):
         for n in range(len(results) + 1):
             with self.subTest(n=n), self.assertRaisesRegex(RuntimeError, "^" + floor.REFUSED + "$"):
                 self.verify()
+
+    def test_only_the_exact_writable_private_state_bind_can_invoke_the_policy_cli(self):
+        self.assertEqual(self.verify()["processors"], 1)
+        self.run.assert_called_once()
+        self.run.reset_mock()
+        exact = {"name": "state", "mountPath": "/var/lib/tatarus/private", "subPath": "private"}
+        refused = [
+            {"name": "state", "mountPath": "/var/lib/tatarus"},
+            exact | {"mountPath": "/var/lib/tatarus"},
+            exact | {"mountPath": "/var/lib/tatarus/other"},
+            {"name": "state", "mountPath": "/var/lib/tatarus/private"},
+            exact | {"subPath": "other"},
+            exact | {"subPath": None},
+            exact | {"subPathExpr": "private"},
+            {"name": "state", "mountPath": "/var/lib/tatarus/private", "subPathExpr": "private"},
+            exact | {"readOnly": True},
+            exact | {"readOnly": False},
+            exact | {"mountPropagation": "Bidirectional"},
+        ]
+        for binding in refused:
+            self.pods[NAME] = pod(NAME)
+            self.pods[NAME]["spec"]["containers"][0]["volumeMounts"][1] = binding
+            with self.subTest(binding=binding), self.assertRaisesRegex(RuntimeError, "^" + floor.REFUSED + "$"):
+                self.verify()
+            self.run.assert_not_called()
 
     def test_changed_inputs_never_run_a_command_in_the_pod(self):
         for path, value in (

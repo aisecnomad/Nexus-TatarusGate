@@ -1088,6 +1088,43 @@ class CompositeChartTests(unittest.TestCase):
             with self.subTest(path=path, value=value), self.assertRaises(kind_read.ExportRefused):
                 audit(listing)
 
+    def test_the_floor_verifier_accepts_the_rendered_commissioned_processor_private_bind(self) -> None:
+        import claim_floor
+        import test_claim_floor as floor_fixture
+
+        settings = kind_read.values(floor_fixture.IMAGE, kind_read.ENVOY, floor_fixture.ROOTS, ACCESS_DIGEST)
+        documents = render(settings)
+        workload, = (item for item in by_kind(documents, "StatefulSet")
+                     if item["metadata"]["name"] == "r1a-processor")
+        template = workload["spec"]["template"]
+        pod = floor_fixture.pod(floor_fixture.NAME)
+        pod["metadata"]["labels"] = copy.deepcopy(template["metadata"]["labels"])
+        pod["spec"] = copy.deepcopy(template["spec"])
+
+        def verify():
+            return claim_floor.verify_installed_floor(
+                floor_fixture.KUBE, {floor_fixture.NAME: pod},
+                {floor_fixture.NAME: pod["metadata"]["uid"]}, {"services": floor_fixture.IMAGE},
+                floor_fixture.COMMIT, floor_fixture.ROOTS,
+            )
+
+        with (
+            mock.patch.object(claim_floor.review, "floor_sha256_for_commit", return_value=floor_fixture.FLOOR),
+            mock.patch.object(kind_read, "bounded_output",
+                              return_value=(0, json.dumps(floor_fixture.SUMMARY).encode())) as policy,
+        ):
+            self.assertEqual(verify(), {"floor_sha256": floor_fixture.FLOOR, "processors": 1,
+                                        "version": 1, "verified_distinct_signers": 2})
+            policy.assert_called_once()
+            policy.reset_mock()
+            state = next(mount for mount in pod["spec"]["containers"][0]["volumeMounts"]
+                         if mount["name"] == "state")
+            state["mountPath"] = "/var/lib/tatarus"
+            state.pop("subPath")
+            with self.assertRaisesRegex(RuntimeError, "^" + claim_floor.REFUSED + "$"):
+                verify()
+            policy.assert_not_called()
+
     def test_floor_denial_receipt_only_confirms_a_verified_root(self) -> None:
         def observe(listing, code=0):
             with mock.patch.multiple(
