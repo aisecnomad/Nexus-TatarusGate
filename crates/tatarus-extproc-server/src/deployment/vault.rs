@@ -16,10 +16,11 @@
 //!    exchange request, or has passed its sealed deadline. No field of the
 //!    proof is invented here.
 //! 2. The deployment's [`GatewayReleaseAuthority`] HMAC grant: after acquiring
-//!    both the broker and external-vault locks (`G2-04`), the authority checks
-//!    the live local signed revocation replica against all authenticated
-//!    selectors and consumes the single-use grant, ensuring a kill published
-//!    while a call waited for the locks prevents credential release.
+//!    the external-vault lock (`G2-04`), the authority checks the live local
+//!    signed revocation replica against all authenticated selectors and consumes
+//!    the single-use grant, ensuring a kill published while waiting prevents
+//!    credential release. The shared [`VaultBroker`] lock is held only for
+//!    in-memory validation and completion, never across external vault I/O.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -315,9 +316,9 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
         if intent.approval_h.is_some() {
             return Err(PortFailure::Malformed);
         }
-        // Wait for the shared broker and adapter before the final replica
-        // check. Never carry a pre-wait revocation decision into release (`G2-04`).
-        let mut broker = self.broker.lock().map_err(|_| PortFailure::Unavailable)?;
+        // Wait for the external-vault lock before the final replica check so a
+        // kill published while waiting prevents credential release (`G2-04`).
+        // The shared broker lock is never held across external vault I/O.
         let mut vault = self.vault.lock().map_err(|_| PortFailure::Unavailable)?;
         let now = self.clock.now();
         if now >= intent.call_deadline {
@@ -359,38 +360,81 @@ impl<P: TokenExchangePort> TokenExchangePort for VaultExchangePort<P> {
         if release_at >= verified_proof.as_proof().expires_at() {
             return Err(PortFailure::DeadlineExceeded);
         }
-        match broker.release_for_egress_verified(&release_request, &mut **vault, release_at) {
-            ReleaseOutcome::Released { credential, .. } => {
-                if !credential
-                    .header_name()
-                    .eq_ignore_ascii_case("authorization")
-                {
-                    return Err(PortFailure::Malformed);
-                }
-                let header_value = credential.format_zeroizing_header_value();
-                let raw_token = header_value
-                    .strip_prefix("Bearer ")
-                    .ok_or(PortFailure::Malformed)?;
-                ExchangedCredential::bound(
-                    raw_token,
-                    request.audience.clone(),
-                    Some(token.txn.clone()),
-                    *request.sender_cnf_thumbprint,
-                )
-                .map_err(|_| PortFailure::Malformed)
+        let pending = {
+            let mut broker = self.broker.lock().map_err(|_| PortFailure::Unavailable)?;
+            broker.begin_release_verified(&release_request, release_at)
+        };
+        let pending = match pending {
+            Ok(pending) => pending,
+            Err(outcome) => {
+                return map_release_outcome(outcome, request, token);
             }
-            ReleaseOutcome::Outage(outage) => match outage.detail {
-                VaultError::Timeout => Err(PortFailure::DeadlineExceeded),
-                VaultError::Unavailable
-                | VaultError::SecretNotFound
-                | VaultError::NonCompliantCredential(_)
-                | VaultError::CallHandleTrackerFull
-                | VaultError::TenantTrackerShareFull => Err(PortFailure::Unavailable),
-            },
-            ReleaseOutcome::Denied { .. } | ReleaseOutcome::NotRequired => {
-                Err(PortFailure::Malformed)
+        };
+        let fetch_at = self.clock.now();
+        let remaining_ms = pending.proof_expires_at().0.saturating_sub(fetch_at.0);
+        let Ok(remaining_ms) = u64::try_from(remaining_ms) else {
+            if let Ok(mut broker) = self.broker.lock() {
+                broker.abort_release(pending);
             }
+            return Err(PortFailure::DeadlineExceeded);
+        };
+        if remaining_ms == 0 {
+            if let Ok(mut broker) = self.broker.lock() {
+                broker.abort_release(pending);
+            }
+            return Err(PortFailure::DeadlineExceeded);
         }
+        let fetch_deadline =
+            std::time::Duration::from_millis(remaining_ms).min(tatarus_vault::VAULT_DEADLINE);
+        let raw_reply = vault.fetch_short_lived_credential(pending.secret_ref(), fetch_deadline);
+        drop(vault);
+        let raw_reply = if self.clock.now() >= pending.proof_expires_at() {
+            Err(VaultError::Timeout)
+        } else {
+            raw_reply
+        };
+        let outcome = {
+            let mut broker = self.broker.lock().map_err(|_| PortFailure::Unavailable)?;
+            broker.finish_release(pending, raw_reply)
+        };
+        map_release_outcome(outcome, request, token)
+    }
+}
+
+fn map_release_outcome(
+    outcome: ReleaseOutcome,
+    request: &TokenExchangeRequest<'_>,
+    token: &TokenFacts,
+) -> Port<ExchangedCredential> {
+    match outcome {
+        ReleaseOutcome::Released { credential, .. } => {
+            if !credential
+                .header_name()
+                .eq_ignore_ascii_case("authorization")
+            {
+                return Err(PortFailure::Malformed);
+            }
+            let header_value = credential.format_zeroizing_header_value();
+            let raw_token = header_value
+                .strip_prefix("Bearer ")
+                .ok_or(PortFailure::Malformed)?;
+            ExchangedCredential::bound(
+                raw_token,
+                request.audience.clone(),
+                Some(token.txn.clone()),
+                *request.sender_cnf_thumbprint,
+            )
+            .map_err(|_| PortFailure::Malformed)
+        }
+        ReleaseOutcome::Outage(outage) => match outage.detail {
+            VaultError::Timeout => Err(PortFailure::DeadlineExceeded),
+            VaultError::Unavailable
+            | VaultError::SecretNotFound
+            | VaultError::NonCompliantCredential(_)
+            | VaultError::CallHandleTrackerFull
+            | VaultError::TenantTrackerShareFull => Err(PortFailure::Unavailable),
+        },
+        ReleaseOutcome::Denied { .. } | ReleaseOutcome::NotRequired => Err(PortFailure::Malformed),
     }
 }
 
