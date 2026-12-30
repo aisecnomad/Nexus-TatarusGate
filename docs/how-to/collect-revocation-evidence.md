@@ -68,7 +68,7 @@ heartbeat age. Use opaque labels and keep secrets out of these files.
 | --- | --- | --- |
 | `tatarus.drill-roster.v1` | `effective_ms`, unique inventory label `roster` and nonempty array `gateways` of distinct gateway labels | Authenticated fleet inventory, including disconnected members |
 | `tatarus.drill-minute.v1` | `deadline_ns` and a single `drill` object | One durable drill commit joined to every gateway and the resource |
-| `tatarus.drill-boundary.v1` | `observed_ms` within the selected period and the `boundary` object | Separate stale and never-verified heartbeat checks |
+| `tatarus.drill-boundary.v2` | `observed_ms` within the selected period and the `boundary` object | Per-gateway read probes and separate stale and never-verified checks |
 
 The [drill row and boundary definitions](qualify-release-1a.md#rc-6-drill-series)
 apply unchanged. A `drill` contains `commit_ms`, `roster`, `last_mint_ns` and

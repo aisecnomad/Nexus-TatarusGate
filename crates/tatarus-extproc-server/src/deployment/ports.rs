@@ -57,6 +57,17 @@ use super::{Shared, TrustState};
 use crate::gateway::{LocalAnswer, RequestSink};
 use crate::peer::PresentedPeer;
 
+/// Release 1a has no partition mode (ADR 0036). Never grant the reusable
+/// PEP's stale-read exception, even if a future token proves a live tree.
+/// Preserve a positive kill so the caller still gets the revocation reason.
+fn release_view(view: RevocationView) -> Port<RevocationView> {
+    if view.listed || matches!(view.freshness, Freshness::Fresh | Freshness::Warning) {
+        Ok(view)
+    } else {
+        Err(PortFailure::Unavailable)
+    }
+}
+
 /// Only the authenticated root session start can satisfy a session cutoff.
 /// The current JWT profile does not carry that timestamp. Keep it unknown
 /// in that case so a renewed token's issue time cannot lift a cutoff.
@@ -370,6 +381,7 @@ impl RoutePorts {
             .with_replica(|replica| replica.view(&selectors, tree_started, Instant::now()))
             .map_err(|_| PortFailure::Unavailable)?
             .map_err(|_blocked| PortFailure::Unavailable)
+            .and_then(release_view)
     }
 
     fn resolved_route(&self, route: &RouteId) -> Option<&Resolved> {
@@ -1439,9 +1451,6 @@ impl RoutePorts {
         if view.listed {
             return Err(refuse(Reason::Revoked));
         }
-        if !matches!(view.freshness, Freshness::Fresh | Freshness::Warning) {
-            return Err(refuse(Reason::StaleFreshness));
-        }
         // Check trust, expiry and route assurance after both waits.
         let now = self.still_current(call, &verified.claims)?;
         if resolved.backend.review_status(now).tools_hidden()
@@ -1685,6 +1694,46 @@ fn spiffe_namespace(id: &tatarus_core::SpiffeId) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_reads_require_a_current_heartbeat_even_on_a_live_tree() {
+        use std::time::Duration;
+
+        use tatarus_revocation_state::revocation::{Authority, Replica};
+        use tatarus_revocation_state::signing_key_from_seed;
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("kills");
+        Authority::initialize(&journal).unwrap();
+        let entry = || signing_key_from_seed(&[47; 32]).unwrap();
+        let freshness = || signing_key_from_seed(&[83; 32]).unwrap();
+        let authority = Authority::open(&journal, "cluster-a", entry(), freshness()).unwrap();
+        let mut replica =
+            Replica::new("cluster-a", entry().public_key(), freshness().public_key()).unwrap();
+        let selectors = [Selector {
+            tenant: "finance".into(),
+            kind: Kind::Tenant,
+            value: "finance".into(),
+        }];
+        let time = 1_796_309_511_000;
+        let now = Instant::now();
+        let live = Some(1_796_309_510_999);
+        assert!(release_view(replica.view(&selectors, live, now).unwrap()).is_err());
+        replica
+            .apply_heartbeat(&authority.heartbeat(time).unwrap(), time, now)
+            .unwrap();
+        for start in [live, Some(time), None] {
+            let at = |ms| {
+                let observed = now.checked_add(Duration::from_millis(ms)).unwrap();
+                replica.view(&selectors, start, observed).unwrap()
+            };
+            assert_eq!(at(4_999).tree_predates_heartbeat, start == live);
+            assert!(release_view(at(4_999)).is_ok());
+            for age in [5_000, 5_001, 30_000, 900_000] {
+                assert!(release_view(at(age)).is_err());
+            }
+        }
+    }
 
     /// One kill, written once by an operator, must stop the tool at the
     /// enforcement point and at the Token Service. Both read the entry the

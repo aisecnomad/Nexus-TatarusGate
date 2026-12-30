@@ -162,7 +162,9 @@ class Review(unittest.TestCase):
                 capture = read(path) | {"profile": qualification}
                 if claim == "RC-6":
                     pin = write(self.root / "RC-6.00", day(identity, 60_000, 60))
-                    capture["observations"].update(profile=qualification, start_ms=60_000, days=[pin])
+                    capture["observations"].update(
+                        profile=qualification, start_ms=60_000, days=[pin],
+                        boundary_receipt=test_qualify_1a.boundary_receipt(identity, 60_000, qualification))
             index = self.root / claim
             write(index, read(index) | {"capture_sha256": write(path, capture)})
         with self.assertRaisesRegex(ValueError, "cluster inventory"):

@@ -45,8 +45,21 @@ def day(candidate, start, minutes):
 
 def boundary():
     values = {"writes": 0, "high_impact": 0, "delegations": 0, "new_trees": 0}
-    return {"stale": dict(values, state="stale", age_ms=5000, existing_reads=1),
-            "unverified": dict(values, state="unverified", age_ms=None, existing_reads=0)}
+
+    def probe(age, allowed):
+        result = dict(attempts=1, accepted=int(allowed), stale_freshness=int(not allowed))
+        return {"age_ms": age, "existing": result, "new": result.copy()}
+
+    probes = {name: {"control": probe(4999, True), "stale": probe(5000, False),
+                     "unverified": probe(None, False)} for name in ("east", "west")}
+    return {"stale": dict(values, state="stale", age_ms=5000, existing_reads=0),
+            "unverified": dict(values, state="unverified", age_ms=None, existing_reads=0),
+            "read_probes": probes}
+
+
+def boundary_receipt(candidate, start, profile="production"):
+    return {"schema": "tatarus.drill-boundary.v2", "candidate": candidate, "scope": "measured",
+            "profile": profile, "observed_ms": start, "boundary": boundary()}
 
 
 def route(root, candidate, qualification="production", *, armed=False):
@@ -227,8 +240,8 @@ def stage(root, dashboard, *, armed=False):
         "RC-4": counts(["granted"], ["outside_task", "benign_override"]),
         "RC-5": {"operations": operations,
                  "checks": counts(no=["changed_body", "changed_destination", "changed_operation"])},
-        "RC-6": {"start_ms": 1000, "deadline_ns": 200, "boundary": boundary(),
-                 "profile": "production",
+        "RC-6": {"start_ms": 1000, "deadline_ns": 200, "profile": "production",
+                 "boundary_receipt": boundary_receipt(candidate, 1000),
                  "days": [write(root / "RC-6.00", day(candidate, 1000, 2))]},
         "RC-7": {"checks": counts(["caller_notified", "restart_reconciled"], ["without_intent_quorum"]),
                  "operation": "retry", "pending": "a" * 64, "recovered": "a" * 64,
@@ -347,7 +360,7 @@ class Review(unittest.TestCase):
             ("RC-3", lambda x: x["hops"][0].update(bound_key_sha256="1" * 64)),
             ("RC-4", lambda x: x["outside_task"].update(accepted=False)),
             ("RC-5", lambda x: x["operations"]["read"]["backend"].update(audience="other")),
-            ("RC-6", lambda x: x["boundary"]["stale"].update(age_ms=4999)),
+            ("RC-6", lambda x: x["boundary_receipt"]["boundary"]["stale"].update(age_ms=4999)),
             ("RC-7", lambda x: x.update(backend_effects=2)),
             ("RC-7", lambda x: x.update(recovered="b" * 64)),
             ("RC-8", lambda x: x["checks"]["weaker_structure"].update(attempts=0)),
@@ -638,9 +651,33 @@ class Review(unittest.TestCase):
         report = self.check()["measurements"]["RC-6"]
         self.assertEqual(report["connected_pairs"], 2)
         self.assertEqual(report["other_pairs"], {"stale": 1, "unverified": 1})
-        self.change("RC-6", lambda entry: entry["boundary"]["stale"].update(existing_reads=0))
+        self.change("RC-6", lambda entry: entry["boundary_receipt"]["boundary"]["stale"].update(
+            existing_reads=1))
         with self.assertRaisesRegex(ValueError, "RC-6"):
             self.check()
+
+    def test_final_review_rechecks_boundary_even_when_the_capture_digest_matches(self):
+        # Both the outer capture and its index are rewritten on every edit.
+        end = 1000 + 2 * release_drills.MINUTE_MS
+        valid = boundary_receipt(self.identity, end - 1)
+        self.change("RC-6", lambda row: row.update(boundary_receipt=valid))
+        self.assertEqual(self.check()["measurements"]["RC-6"]["read_boundary_gateways"], 2)
+        for replacement in (
+            boundary(),
+            {k: v for k, v in valid.items() if k != "profile"},
+            dict(valid, schema="tatarus.drill-boundary.v1"),
+            dict(valid, scope="fixture"),
+            dict(valid, profile="test-environment"),
+            dict(valid, candidate=dict(self.identity, commit="e" * 40)),
+            dict(valid, candidate=dict(self.identity, deployment_sha256="1" * 64)),
+            dict(valid, candidate=dict(self.identity, environment="other")),
+            dict(valid, observed_ms=999),
+            dict(valid, observed_ms=end),
+            dict(valid, observed_ms=1000.0),
+        ):
+            self.change("RC-6", lambda row: row.update(boundary_receipt=replacement))
+            with self.subTest(receipt=replacement), self.assertRaisesRegex(ValueError, "RC-6"):
+                self.check()
 
     def test_evidence_must_join_across_exercises(self):
         self.change("RC-7", lambda x: x.update(operation="unrelated"))
@@ -711,8 +748,9 @@ class Review(unittest.TestCase):
 
 class TestEnvironmentSeries(unittest.TestCase):
     def setUp(self):
-        self.manifest = {"start_ms": 60_000, "days": ["7" * 64], "boundary": boundary(),
-                         "deadline_ns": 200, "profile": "test-environment"}
+        self.manifest = {"start_ms": 60_000, "days": ["7" * 64], "deadline_ns": 200,
+                         "boundary_receipt": boundary_receipt({}, 60_000, "test-environment"),
+                         "profile": "test-environment"}
         self.data = day({}, self.manifest["start_ms"], 60)
 
     def evaluate(self):
@@ -744,14 +782,58 @@ class TestEnvironmentSeries(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "connected sample per gateway"):
             self.evaluate()
 
+    def test_short_window_rejects_reused_or_untagged_boundary_receipts(self):
+        for receipt in (
+            boundary_receipt({}, 60_000),
+            boundary_receipt({}, 59_999, "test-environment"),
+            boundary_receipt({}, 61 * 60_000, "test-environment"),
+            boundary(),
+        ):
+            self.manifest["boundary_receipt"] = receipt
+            with self.subTest(receipt=receipt), self.assertRaises(ValueError):
+                self.evaluate()
+
+    def test_each_read_probe_needs_a_real_outcome_for_each_observed_gateway(self):
+        self.assertEqual(self.evaluate()["read_boundary_gateways"], 2)
+        receipt = self.manifest["boundary_receipt"]
+        for change in (
+            lambda b: b.pop("read_probes"),
+            lambda b: b["read_probes"].pop("west"),
+            lambda b: b["read_probes"].update(other=b["read_probes"]["west"]),
+            lambda b: b["read_probes"]["east"]["stale"].update(age_ms=5000.0),
+            lambda b: b["read_probes"]["west"]["control"].update(age_ms=4998),
+            lambda b: b["read_probes"]["west"]["unverified"].update(age_ms=0),
+            lambda b: b["stale"].update(existing_reads=1),
+        ):
+            receipt["boundary"] = boundary()
+            change(receipt["boundary"])
+            with self.assertRaises(ValueError):
+                self.evaluate()
+        for state in ("stale", "unverified", "control"):
+            for tree in ("existing", "new"):
+                for values in (dict(attempts=0, accepted=0, stale_freshness=0),
+                               dict(attempts=True), dict(attempts=2),
+                               dict(accepted=0, stale_freshness=0),
+                               dict(accepted=1, stale_freshness=1),
+                               dict(accepted=int(state != "control"), stale_freshness=int(state == "control"))):
+                    receipt["boundary"] = boundary()
+                    receipt["boundary"]["read_probes"]["west"][state][tree].update(values)
+                    with self.subTest(state=state, tree=tree, values=values), self.assertRaises(ValueError):
+                        self.evaluate()
+
+    def test_stale_reads_anywhere_in_the_fleet_invalidate_the_window(self):
+        self.data["drills"][9]["gateways"]["west"] = boundary()["stale"] | {"existing_reads": 1}
+        with self.assertRaisesRegex(ValueError, "admitted new work"):
+            self.evaluate()
+
     def test_requires_consecutive_utc_minutes_and_both_boundary_checks(self):
         self.manifest["start_ms"] -= 1
         with self.assertRaisesRegex(ValueError, "UTC minute"):
             self.evaluate()
         self.manifest["start_ms"] += 1
         for state in ("stale", "unverified"):
-            self.manifest["boundary"] = boundary()
-            self.manifest["boundary"][state]["writes"] = 1
+            self.manifest["boundary_receipt"]["boundary"] = boundary()
+            self.manifest["boundary_receipt"]["boundary"][state]["writes"] = 1
             with self.subTest(state=state), self.assertRaisesRegex(ValueError, "admitted new work"):
                 self.evaluate()
 
@@ -762,8 +844,8 @@ class Series(unittest.TestCase):
 
     def test_all_thirty_days_include_outliers_and_separate_stale_population(self):
         pins = [f"{d:064x}" for d in range(30)]
-        manifest = {"start_ms": 1000, "days": pins, "boundary": boundary(), "deadline_ns": 200,
-                    "profile": "production"}
+        manifest = {"start_ms": 1000, "days": pins, "deadline_ns": 200,
+                    "boundary_receipt": boundary_receipt({}, 1000), "profile": "production"}
 
         def load(index, pin):
             self.assertEqual(pin, pins[index])
@@ -785,8 +867,8 @@ class Series(unittest.TestCase):
     def test_incomplete_or_out_of_bounds_samples(self):
         with patch.object(release_drills.profile, "PRODUCTION_DRILL_DAYS", 1), \
                 patch.object(release_drills.profile, "PRODUCTION_DRILL_MINUTES", 2):
-            manifest = {"start_ms": 1000, "days": ["7" * 64], "boundary": boundary(), "deadline_ns": 200,
-                        "profile": "production"}
+            manifest = {"start_ms": 1000, "days": ["7" * 64], "deadline_ns": 200,
+                        "boundary_receipt": boundary_receipt({}, 1000), "profile": "production"}
             for edit in (
                 lambda d: d["drills"].pop(),
                 lambda d: d["drills"][1].update(commit_ms=1000),
