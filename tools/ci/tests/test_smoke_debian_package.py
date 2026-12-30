@@ -168,7 +168,7 @@ class ProcessBounds(unittest.TestCase):
         while time.monotonic() < deadline:
             try:
                 state = path.read_text().split()[2]
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 break
             if state == "Z":
                 break

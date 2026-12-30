@@ -1,6 +1,6 @@
 # Security Policy
 
-> **Pre-Release 1a.** GitHub hosts a Linux amd64 binary archive, Debian package, and single-host evaluation bundle. The recorded run passed **10 of 10** single-host evaluation checks. The signatures let evaluators verify the packages and evidence against a disposable test key. [Pre-Release 1a.2](https://github.com/aisecnomad/Nexus-TatarusGate/releases/tag/v0.1.0-pre.1a.2)
+> **Pre-Release 1a.** GitHub prereleases [`v0.1.0-pre.1a.1`](https://github.com/aisecnomad/Nexus-TatarusGate/releases/tag/v0.1.0-pre.1a.1) and [`v0.1.0-pre.1a.2`](https://github.com/aisecnomad/Nexus-TatarusGate/releases/tag/v0.1.0-pre.1a.2) publish a Linux amd64 binary archive, a Debian package, and a single-host evaluation bundle (**10 of 10** single-host evaluation checks). Those files are prereleases. They are not a production release, they carry no deployment qualification, and their signatures use a disposable evaluation key. There is still no production-signed container image, package, Helm chart, or prebuilt binary. Build the CLI from source with `cargo run --locked -p tatarusctl`.
 >
 > Test-environment qualification and production qualification each stand at **0 of 10**. The contract defines the evidence each deployment must provide. [Release 1a contract](docs/release-contract.md) · [Test-environment profile](docs/adr/0035-pre-release-1a-test-environment-qualification.md)
 
