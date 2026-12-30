@@ -159,12 +159,18 @@ class ProcessBounds(unittest.TestCase):
                   "child=subprocess.Popen([sys.executable,'-I','-c','import time; time.sleep(30)']); "
                   "print(child.pid,flush=True)")
         with self.assertRaisesRegex(ValueError, "time budget"):
-            smoke.execute([sys.executable, "-I", "-c", parent], log, timeout=0.2)
-        child = int(log.read_text().strip())
+            # Give the parent time to start its child on a busy test runner.
+            smoke.execute([sys.executable, "-I", "-c", parent], log, timeout=2)
+        pid = log.read_text().strip()
+        self.assertTrue(pid.isdecimal(), "fixture timed out before reporting the child PID")
+        path = Path("/proc") / pid / "stat"
         deadline = time.monotonic() + 1
         while time.monotonic() < deadline:
-            path = Path("/proc") / str(child) / "stat"
-            if not path.exists() or path.read_text().split()[2] == "Z":
+            try:
+                state = path.read_text().split()[2]
+            except FileNotFoundError:
+                break
+            if state == "Z":
                 break
             time.sleep(0.01)
         else:
