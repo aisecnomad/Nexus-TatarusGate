@@ -630,7 +630,9 @@
       "license": "MIT-CMU",
       "sha256": "42d63be3af4f9b951b199b0a9d23365d37ab14687e6d77b74940432c8515c4ca",
       "advisory_source": "https://pypi.org/pypi/pillow/13.0.0/json",
-      "published_advisories": []
+      "published_advisories": ["GHSA-rr9w-vmjp-9cg9"],
+      "advisory_review_date": "2026-12-30",
+      "disposition": "Open. CVE-2026-137940 affects ImageMath. PyPI lists no fixed release. The isolated CrewAI compatibility process blocks PIL.ImageMath and PIL._imagingmath before importing the framework. Review and pin a fixed wheel when available."
     },
     {
       "name": "platformdirs",
