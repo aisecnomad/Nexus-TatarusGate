@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
 from qualify_1a import document, read  # noqa: E402
 from reference_rig import MAX_REPORT_BYTES, hex_value, require  # noqa: E402
-from route_latency import compare, count, fields, identifier, validate_plan  # noqa: E402
+from route_latency import WITNESSED_CAPTURE, compare, count, fields, identifier, profiled_plan, validate_plan  # noqa: E402
 
 NS_PER_MS = 1_000_000
 ARMS = ("baseline", "gateway")
@@ -151,7 +151,7 @@ def measured_arm(plan, pin, run_id, witness, trace):
     return {"deployment_sha256": trace["deployment_sha256"], "samples": samples}
 
 
-def assemble(plan, pin, windows, directory):
+def assemble(plan, pin, windows, directory, *, windows_sha256=None):
     """Build the existing route-capture format only from a full cross-product of observed runs."""
     validate_plan(plan)
     fields(windows, {"schema", "scope", "plan_sha256", "runs"})
@@ -161,17 +161,27 @@ def assemble(plan, pin, windows, directory):
             and windows["plan_sha256"] == pin and isinstance(runs, dict)
             and len(runs) == 2 * len(conditions), "incomplete or mismatched run inventory")
     pairs = {name: {} for name in conditions}
+    witnessed = windows_sha256 is not None and profiled_plan(plan)
     for run_id, witness in runs.items():
-        fields(witness, {"arm", "condition", "trace_sha256", "deployment_sha256",
-                         "from_ns", "through_ns", "unavailable"})
+        names = {"arm", "condition", "trace_sha256", "deployment_sha256", "from_ns", "through_ns", "unavailable"}
+        fields(witness, names | {"evidence_sha256"} if witnessed else names)
         condition, arm = witness["condition"], witness["arm"]
         require(identifier(run_id) and hex_value(witness["trace_sha256"], 64)
                 and identifier(condition) and condition in pairs and arm in ARMS
                 and arm not in pairs[condition], "unknown or duplicate run")
         trace, _ = document(directory / f"{run_id}.trace", witness["trace_sha256"])
         pairs[condition][arm] = measured_arm(plan, pin, run_id, witness, trace)
+        if witnessed:
+            require(hex_value(witness["evidence_sha256"], 64), "missing monitor evidence pin")
+            evidence, _ = read(directory / f"{run_id}.monitor", witness["evidence_sha256"])
+            require(bool(evidence), "empty monitor evidence")
+            if condition in ("revocation", "openfga"):
+                require(trace["start_ns"] - witness["from_ns"] > (5_000 + plan["warmup_ms"]) * NS_PER_MS,
+                        "unobserved cache expiry before warmup")
     capture = {"schema": "tatarus.route-capture.v1", "scope": plan["scope"],
                "candidate": plan["candidate"], "plan_sha256": pin, "runs": pairs}
+    if witnessed:
+        capture.update(schema=WITNESSED_CAPTURE, sources_sha256=windows_sha256)
     # Reuse the qualifier's schedule, outcome and percentile checks.
     return capture, compare(plan, capture, pin)
 
@@ -192,7 +202,7 @@ def main(argv=None):
         require(plan["candidate"] == candidate and plan["scope"] == args.scope
                 and plan["baseline_sha256"] == read(args.baseline)[1], "unexpected deployment")
         windows, digest = document(args.windows, args.windows_sha256)
-        capture, report = assemble(plan, pin, windows, args.traces)
+        capture, report = assemble(plan, pin, windows, args.traces, windows_sha256=digest)
         capture_digest = save(args.output, capture)
     except (ValueError, OSError, RecursionError, OverflowError):
         parser.exit(1, "Refused route capture. Check reviewed inputs, traces, windows and output.\n")

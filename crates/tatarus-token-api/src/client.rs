@@ -7,7 +7,7 @@ use http_body_util::Full;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
-use tatarus_core::limits::delegation::TOKEN_MAX_TTL;
+use tatarus_core::limits::delegation::{HOPS_CEILING, HOPS_DEFAULT, TOKEN_MAX_TTL};
 use tatarus_core::{Jti, Refusal, ResourceUri, ScopeName, SpiffeId, Txn};
 use tatarus_net::{
     Address, BodyError, Client, ClientError, Destination, ExpectedServer, read_limited_within,
@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::wire::{
     ACCESS_TOKEN_TYPE, ConfirmationBody, EXCHANGE_PATH, ExchangeBody, HEALTH_PATH, HealthBody,
-    KEYS_LIMITS, KEYS_PATH, KeysBody, MAX_REQUEST_BYTES, TokenResponse,
+    KEYS_LIMITS, KEYS_PATH, KeysBody, MAX_REQUEST_BYTES, ROOT_PATH, RootBody, TokenResponse,
 };
 
 /// The limits for reading a token. A token is a few hundred bytes; the rest is the room a long
@@ -194,6 +194,46 @@ impl TokenServiceClient {
             .call(Method::POST, EXCHANGE_PATH, body, &ANSWER_LIMITS, deadline)
             .await?;
         issued(response, &request.scope).map_err(CallError::Protocol)
+    }
+
+    /// Opens a new tree from authority independently verified by an authorized edge.
+    /// `audience` is the resource URI the edge expects for the request's Registry name.
+    /// The service assigns a new tree ID. Calling this method is an explicit decision
+    /// by the edge, including when an earlier tree ended at restart.
+    ///
+    /// # Errors
+    /// Returns the service's refusal or a transport or protocol error (see [`CallError`]).
+    /// The request is sent once. A lost reply can leave the pod bound to the new tree.
+    pub async fn mint_root(
+        &self,
+        request: &RootBody,
+        audience: &ResourceUri,
+        deadline: Instant,
+    ) -> Result<Issued, CallError> {
+        let response: TokenResponse = self
+            .call(
+                Method::POST,
+                ROOT_PATH,
+                encode(request)?,
+                &ANSWER_LIMITS,
+                deadline,
+            )
+            .await?;
+        let root = issued(response, &request.scope).map_err(CallError::Protocol)?;
+        if &root.audience != audience
+            || root.cnf != request.agent_cnf
+            || root.hops_left
+                > request
+                    .requested_hops
+                    .unwrap_or(HOPS_DEFAULT)
+                    .min(HOPS_CEILING)
+            || request
+                .requested_tree_ttl_secs
+                .is_some_and(|secs| root.expires_in > secs)
+        {
+            return Err(CallError::Protocol(AnswerFault::Body));
+        }
+        Ok(root)
     }
 
     /// The certificates of the working keys that sign the service's tokens

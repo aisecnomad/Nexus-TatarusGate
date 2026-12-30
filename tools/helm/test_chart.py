@@ -489,6 +489,13 @@ class CompositeChartTests(unittest.TestCase):
         self.assertTrue(permits(policies, self.pod("processor"), self.pod("wal"), 8443))
         self.assertFalse(permits(policies, self.pod("processor"), self.pod("gateway"), 8443))
 
+        # The Token Service reaches revocation and every WAL replica, and nothing else new.
+        self.assertTrue(permits(policies, self.pod("tokend"), self.pod("revocation"), 8443))
+        self.assertTrue(permits(policies, self.pod("tokend"), self.pod("wal"), 8443))
+        self.assertFalse(permits(policies, self.pod("tokend"), self.pod("processor"), 9443))
+        self.assertFalse(permits(policies, self.pod("tokend"), self.pod("gateway"), 8443))
+        self.assertFalse(permits(policies, self.pod("tokend"), self.pod("connector"), 8443))
+
         # Connector, revocation, and WAL have zero lateral egress by default.
         for isolated in ("connector", "revocation", "wal"):
             for target, port in (

@@ -97,15 +97,18 @@ def save_inventory(kube, proofs, candidate):
     return {"accepted": checked.returncode == 0}
 
 
-def commissioned_client(kube, fixture, logical_uids, *options):
+def commissioned_client(kube, fixture, logical_uids, *options, timeout=45):
     """Keep raw client output private to the calling diagnostic."""
     issued = json.loads(read_bounded(fixture / "pod-uids.json", 1 << 20))
     uid = logical_uids[commission.CHECKER]
     if issued[commission.CHECKER] != uid:
         raise RuntimeError("smoke client changed since identity issuance")
     script = (HERE / "read_smoke.py").read_bytes()
+    command = commission.observer_kube(namespaced(kube))
+    if timeout != 45:
+        command = [*command, f"--request-timeout={timeout}s"]
     command = [
-        *commission.observer_kube(namespaced(kube)), "exec", "-i", commission.CHECKER, "--",
+        *command, "exec", "-i", commission.CHECKER, "--",
         "python3", "-I", "-B", "-",
         "--secrets", "/identities",
         "--token-host", commission.service_host("tokend"),
@@ -116,7 +119,7 @@ def commissioned_client(kube, fixture, logical_uids, *options):
     ]
     started = time.monotonic_ns()
     result = subprocess.run(
-        command, input=script, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=45, check=False
+        command, input=script, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=False
     )
     elapsed = time.monotonic_ns() - started
     try:

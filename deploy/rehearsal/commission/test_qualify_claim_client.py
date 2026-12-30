@@ -166,6 +166,47 @@ class ClaimClient(unittest.TestCase):
         self.flow[-1] = reply(403, refusal())
         self.invoke(*READ, REPORT, fails=True)
 
+    def test_sampler_retains_each_terminal_outcome_without_printing_credentials(self):
+        valid = self.flow
+        self.flow = [
+            *valid, *valid[:-1], reply(200, [TOKEN]), *valid[:-1],
+            reply(403, dict(refusal(), reason=TOKEN)), TimeoutError(TOKEN),
+        ]
+        with (patch.object(client, "LATENCY_ATTEMPTS", 4),
+              patch.object(client, "LATENCY_CONCURRENCY", 1),
+              patch.object(client, "LATENCY_SPACING_NS", 0)):
+            result = self.invoke(*READ, "--sample-read-latency")
+        # invoke() parses stdout as one JSON document and inspects both output streams.
+        self.assertEqual(set(result), {"samples"})
+        self.assertEqual([outcome for _, outcome in result["samples"]], ["ok", "failed", "failed", "timeout"])
+        self.assertTrue(all(type(ns) is int and ns > 0 for ns, _ in result["samples"]))
+        roots = [call for call in self.calls if call[4] == "/v1/token/root"]
+        self.assertEqual(len(roots), 4)
+        self.assertTrue(all(call[5]["agent_pod_uid"] == "checker-uid" for call in roots))
+        self.assertNotIn(TXN, json.dumps(result))
+
+    def test_elapsed_time_starts_at_the_offer_even_when_one_worker_is_busy(self):
+        now = 1000
+
+        def finish(*args):
+            nonlocal now
+            now += 10
+            return {"record_content_matched": True}
+
+        with (patch.object(client, "LATENCY_ATTEMPTS", 3),
+              patch.object(client, "LATENCY_CONCURRENCY", 1),
+              patch.object(client, "LATENCY_SPACING_NS", 0),
+              patch.object(client.time, "monotonic_ns", side_effect=lambda: now),
+              patch.object(client, "run", side_effect=finish)):
+            self.assertEqual(client.sample_reads(None), [[10, "ok"], [20, "ok"], [30, "ok"]])
+
+    def test_offer_that_expired_in_the_queue_counts_as_timeout_before_any_request(self):
+        delay = 600_000_000_000
+        with (patch.object(client.time, "monotonic_ns", return_value=delay + 100),
+              patch.object(client, "run") as read):
+            self.assertEqual(client.sample_read(None, 100), [delay, "timeout"])
+        read.assert_not_called()
+
     def test_denial_requires_the_exact_policy_response(self):
         flags = (REPORT, "--expect-floor-denial")
         self.invoke(*flags, fails=True)

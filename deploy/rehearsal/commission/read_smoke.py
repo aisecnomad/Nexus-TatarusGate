@@ -2,6 +2,8 @@
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 import hashlib
 import http.client
 import json
@@ -23,6 +25,21 @@ PROTOCOL = "2025-11-25"
 TXN = re.compile(r"del-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
+# Each sampling worker shares one deadline across the root, initialization and
+# tool HTTP calls. Ordinary one-shot CLI requests use the original socket timeout.
+READ_DEADLINE = ContextVar("read_deadline", default=None)
+
+
+def socket_timeout():
+    deadline = READ_DEADLINE.get()
+    if deadline is None:
+        return 10
+    remaining = (deadline - time.monotonic_ns()) / 1_000_000_000
+    if remaining <= 0:
+        raise TimeoutError("read deadline expired")
+    return min(10, remaining)
+
+
 def exchange(host, port, identity, peer, path, body=None, headers=None):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(str(identity / "ca.crt"))
@@ -32,7 +49,7 @@ def exchange(host, port, identity, peer, path, body=None, headers=None):
     context.check_hostname = False
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.set_alpn_protocols(["http/1.1"])
-    connection = http.client.HTTPSConnection(host, port, context=context, timeout=10)
+    connection = http.client.HTTPSConnection(host, port, context=context, timeout=socket_timeout())
     try:
         connection.connect()
         names = connection.sock.getpeercert().get("subjectAltName", ())
@@ -40,12 +57,25 @@ def exchange(host, port, identity, peer, path, body=None, headers=None):
             raise ValueError("unexpected workload identity")
         content = None if body is None else json.dumps(body, separators=(",", ":")).encode()
         method = "GET" if body is None else "POST"
+        connection.sock.settimeout(socket_timeout())
         connection.request(method, path, content, {"content-type": "application/json", **(headers or {})})
+        connection.sock.settimeout(socket_timeout())
+        sock = connection.sock
         response = connection.getresponse()
-        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        if READ_DEADLINE.get() is None:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+        else:
+            raw = bytearray()
+            while not response.isclosed() and len(raw) <= MAX_RESPONSE_BYTES:
+                sock.settimeout(socket_timeout())
+                block = response.read1(min(65_536, MAX_RESPONSE_BYTES + 1 - len(raw)))
+                if not block:
+                    break
+                raw.extend(block)
+            socket_timeout()
         if len(raw) > MAX_RESPONSE_BYTES:
             raise ValueError("response size limit")
-        return response.status, raw, response.headers
+        return response.status, bytes(raw), response.headers
     finally:
         connection.close()
 
@@ -257,6 +287,43 @@ def after_ack(args, agent, headers, call, txn, deadline):
     print(json.dumps({"challenge": challenge[:-1].decode("ascii"), "status": status, "allowed": allowed}))
 
 
+# Fixed before collection. Each arrival gets its own root, MCP session and seeded read.
+# Latency starts at the scheduled offer, so a saturated worker pool cannot hide queueing.
+LATENCY_ATTEMPTS = 100
+LATENCY_CONCURRENCY = 4
+LATENCY_SPACING_NS = 250_000_000
+
+
+def sample_read(args, due):
+    deadline = READ_DEADLINE.set(due + 10_000_000_000)
+    try:
+        socket_timeout()
+        report = run(args)
+        socket_timeout()
+        if report is None or report.get("record_content_matched") is not True:
+            raise ValueError("unverified record")
+        outcome = "ok"
+    except TimeoutError:
+        outcome = "timeout"
+    except (SystemExit, OSError, http.client.HTTPException, ValueError, KeyError, TypeError, RecursionError):
+        outcome = "failed"
+    finally:
+        READ_DEADLINE.reset(deadline)
+    return [time.monotonic_ns() - due, outcome]
+
+
+def sample_reads(args):
+    with ThreadPoolExecutor(max_workers=LATENCY_CONCURRENCY) as pool:
+        start = time.monotonic_ns()
+        futures = []
+        for attempt in range(LATENCY_ATTEMPTS):
+            due = start + attempt * LATENCY_SPACING_NS
+            while (remaining := due - time.monotonic_ns()) > 0:
+                time.sleep(remaining / 1_000_000_000)
+            futures.append(pool.submit(sample_read, args, due))
+        return [future.result() for future in futures]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--secrets", type=Path, required=True, help="Directory with edge/ and agent/ SVIDs")
@@ -268,6 +335,8 @@ def main():
     parser.add_argument("--record", default="sample-1")
     parser.add_argument("--record-body-sha256", help="Require this SHA-256 of the seeded UTF-8 body and zero notes")
     operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--sample-read-latency", action="store_true",
+                           help="measure 100 independently authorized reads in the commissioned fixture")
     operation.add_argument("--keys", action="store_true", help="Return only the public working certificates")
     operation.add_argument("--health", action="store_true", help="Verify the engineering Token Service's health")
     operation.add_argument("--authority-check", action="store_true",
@@ -299,6 +368,22 @@ def main():
             parser.error("--record-body-sha256 applies only to a record read")
         if not re.fullmatch(r"[0-9a-fA-F]{64}", args.record_body_sha256):
             parser.error("--record-body-sha256 requires exactly 64 hexadecimal characters")
+    if not (args.keys or args.health or (args.pod_uid and args.gateway_host)):
+        parser.error("an MCP call requires --pod-uid and --gateway-host")
+    if args.sample_read_latency:
+        if not args.record_body_sha256 or args.expect_evaluation_error or args.expect_floor_denial or args.after_ack:
+            parser.error("latency sampling requires only the commissioned read, Pod UID and seed digest")
+        # Use the existing verification path. It refuses malformed grants, handshakes and records
+        # before reporting success and keeps every credential inside the checker.
+        args.report_transaction = True
+        print(json.dumps({"samples": sample_reads(args)}, separators=(",", ":")))
+        return
+    result = run(args)
+    if result is not None:
+        print(json.dumps(result))
+
+
+def run(args):
     edge, agent = args.secrets / "edge", args.secrets / "agent"
     if args.authority_check:
         if not authority_refusals(agent):
@@ -322,8 +407,6 @@ def main():
             raise ValueError("working certificate retrieval failed")
         print(json.dumps(response["certificates"], sort_keys=True, separators=(",", ":")))
         return
-    if not args.pod_uid or not args.gateway_host:
-        parser.error("an MCP call requires --pod-uid and --gateway-host")
     thumbprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert((agent / "tls.crt").read_text())).hexdigest()
     root = {
         "client_id": "edge-web",
@@ -383,6 +466,8 @@ def main():
     if args.expect_evaluation_error:
         check_evaluation_error(args, agent, headers)
     status, response = request(args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp", call, headers)
+    if not isinstance(response, dict):
+        raise ValueError("invalid tool response")
     if args.expect_floor_denial:
         if not explicit_refusal(status, response, 1, (("policy_denied", "gate5"),)):
             raise SystemExit("missing expected policy denial")
@@ -416,9 +501,10 @@ def main():
         if args.policy_review:
             report["classified_annotation_refused"] = True
             report["parent"] = verified_parent(token, txn, args.pod_uid, thumbprint)
-    print(json.dumps(report))
     if status != 200 or not matched:
+        print(json.dumps(report))
         raise SystemExit(1)
+    return report
 
 
 if __name__ == "__main__":
