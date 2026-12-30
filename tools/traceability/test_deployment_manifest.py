@@ -318,6 +318,121 @@ class Check(unittest.TestCase):
             cluster.check(nodes, pods, deployment=deployment)
 
 
+class WriteAuthority(unittest.TestCase):
+    def setUp(self):
+        def selector(name):
+            return {"namespaceLabels": {"kubernetes.io/metadata.name": name}, "podLabels": {"role": name}}
+
+        prefix = "spiffe://drill.example/ns/drill/sa/"
+        self.roles = {name: prefix + name for name in (
+            "agent", "gateway", "processor", "envoyClient", "connector", "tokenService", "revocation")}
+        self.roles["wal"] = [prefix + f"wal-{i}" for i in range(3)]
+        self.issuers = [prefix + "grants", prefix + "grants-two"]
+        self.agents = [self.roles["agent"], prefix + "agent-two"]
+        self.control = {
+            "enabled": True, "port": 9445, "approvalOrigin": "https://approve.drill.example:9448",
+            "approvalRpId": "approve.drill.example", "taskGrantSpiffeIds": self.issuers,
+            "writeCeremonySpiffeIds": self.agents, "taskGrantCallers": selector("issuers"),
+            "writeCeremonyCallers": selector("agents"),
+        }
+        self.desk = {"enabled": True, "port": 8445, "allowProcessorIntake": True,
+                     "ceremonyCallers": selector("verifier")}
+        self.settings = {
+            "processor": {"writeAuthority": self.control}, "tokend": {"approvalDesk": self.desk},
+            "trustDomain": "drill.example", "identities": self.roles, "client": selector("agents"),
+            "externalDependencies": {"notifier": dict(selector("notifier"), port=8443)},
+        }
+        self.extra = [
+            "--listen", "0.0.0.0:9443", "--trust-domain", "drill.example", "--envoy", self.roles["gateway"],
+            "--token-service", self.roles["tokenService"], "--token-service-address", "gateway-tokend:8443",
+            "--write-authority-listen", "0.0.0.0:9445", "--approval-desk-address", "gateway-tokend:8445",
+            "--approval-origin", "https://approve.drill.example:9448", "--approval-rp-id", "approve.drill.example",
+            "--task-grant-caller", self.issuers[0], "--task-grant-caller", self.issuers[1],
+            "--write-ceremony-caller", self.agents[0], "--write-ceremony-caller", self.agents[1],
+        ]
+
+    def deployment(self, *, armed=False):
+        return manifest.check(describe(**(values(armed=armed) | self.settings)), encoded(distribution()))
+
+    def test_processor_and_desk_must_bind_the_exact_ports_and_enrolled_callers(self):
+        for armed in (True, False):
+            installed = self.deployment(armed=armed)
+            nodes, pods = inventory(armed=armed)
+            processor = pods["items"][3]["spec"]["containers"][0]
+            desk = pods["items"][6]["spec"]["containers"][0]
+            processor["args"] += self.extra
+            desk["args"] += ["--expected-desk-port", "8445"]
+            cluster.check(nodes, pods, "test-environment", installed)
+            desk["args"][-1] = "8444"
+            with self.assertRaisesRegex(ValueError, "expected-desk-port"):
+                cluster.check(nodes, pods, "test-environment", installed)
+            args = processor["args"]
+            for i in range(len(args) - len(self.extra), len(args), 2):
+                flag, value = args[i:i + 2]
+                for changed in (args[:i] + args[i+2:], args[:i+1] + ["wrong"] + args[i+2:],
+                                args + [flag, value], args + [flag + "=other"],
+                                args[:i] + [flag + "=" + value] + args[i+2:]):
+                    with self.subTest(flag=flag):
+                        self.assertTrue(cluster.check_command("processor", "processor", processor | {"args": changed},
+                                                              installed, "test-environment"))
+            for extra in (["--write-ceremony-caller", self.issuers[0]], ["--task-grant-caller", self.agents[0]],
+                          ["--engineering-approval-pilot", "/private"], ["--annotation-authority=/private"], ["--"]):
+                message = cluster.check_command("processor", "processor", processor | {"args": args + extra},
+                                                installed, "test-environment")
+                self.assertTrue(message)
+                self.assertNotIn("spiffe://", str(message))
+
+    def test_disabled_and_older_manifests_allow_no_hidden_control_plane(self):
+        self.control["enabled"] = False
+        processor = inventory()[1]["items"][3]["spec"]["containers"][0]
+        for deployed in (self.deployment(), manifest.check(describe(), encoded(distribution()))):
+            self.assertFalse(cluster.check_command("processor", "processor", processor, deployed, "production"))
+            for flag in cluster.WRITE_AUTHORITY_FLAGS | cluster.RELYING_PARTY_FLAGS:
+                for extra in ([flag, "value"], [flag + "=value"]):
+                    changed = processor | {"args": processor["args"] + extra}
+                    self.assertTrue(cluster.check_command("processor", "processor", changed, deployed, "production"))
+
+    def test_an_armed_legacy_pilot_can_use_the_relying_party_without_the_new_listener(self):
+        deployed = manifest.check(describe(**values(armed=True)), encoded(distribution()))
+        processor = inventory(armed=True)[1]["items"][3]["spec"]["containers"][0]
+        processor["args"] += [
+            "--engineering-approval-pilot", "/private/pilot", "--annotation-authority", "/private/authority",
+            "--annotation-task", "/private/task", "--approval-origin", "https://approve.drill.example",
+            "--approval-rp-id", "approve.drill.example",
+        ]
+        self.assertFalse(cluster.check_command("processor", "processor", processor, deployed, "test-environment"))
+        processor["args"].append("--write-authority-listen=0.0.0.0:9444")
+        self.assertTrue(cluster.check_command("processor", "processor", processor, deployed, "test-environment"))
+
+    def test_bad_relying_party_desk_or_identity_is_refused_before_reading_pods(self):
+        for field, invalid in (
+            ("enabled", [1, "false"]), ("port", [True, 9443, 1023, 65536]),
+            ("approvalOrigin", ["http://approve.drill.example", "https://approve.drill.example:65536",
+                                "https://approve.drill.example/", "https://different.drill.example"]),
+            ("approvalRpId", ["drill.example", "approve.drill.example:9448", ""]),
+            ("taskGrantSpiffeIds", [[], [self.roles["agent"]], self.agents, self.issuers * 2, [None],
+                                   ["spiffe://foreign.example/issuer"], ["spiffe://drill.example/a/../issuer"]]),
+            ("writeCeremonySpiffeIds", [[], self.agents * 2, self.issuers, [self.roles["wal"][1]]]),
+            ("taskGrantCallers", [{}]), ("writeCeremonyCallers", [{"podLabels": {"role": "caller"}}]),
+        ):
+            for value in invalid:
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    self.settings["processor"] = {"writeAuthority": self.control | {field: value}}
+                    self.deployment()
+        self.settings["processor"] = {"writeAuthority": self.control}
+        for change in ({"enabled": False}, {"allowProcessorIntake": False}, {"allowProcessorIntake": 1},
+                       {"ceremonyCallers": {}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.settings["tokend"] = {"approvalDesk": self.desk | change}
+                self.deployment()
+
+    def test_only_evaluation_selectors_can_share_a_namespace(self):
+        self.control["taskGrantCallers"] = self.control["writeCeremonyCallers"]
+        self.deployment()
+        with self.assertRaisesRegex(ValueError, "distinct caller namespaces"):
+            self.deployment(armed=True)
+
+
 class CommandLine(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))

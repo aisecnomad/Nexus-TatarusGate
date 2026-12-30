@@ -329,6 +329,8 @@ This table summarizes the [proposed editions](docs/background.md#proposed-editio
 
 The [GitHub Actions workflow](https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/test-environment-claims.yml) runs the [engineering suite](.github/workflows/engineering-claims.yml) and the cluster checks against the same commit. Its two reports separate local test results from observations on a three-node kind cluster. The cluster job verifies the installed images and commands, checks all ten evidence requirements and records any missing evidence.
 
+The cluster job checks policy enforcement (RC-2) and delegation (RC-3) on the same installation. It starts the processor’s write authority and the Token Service’s Approval Desk, then checks that the agent cannot issue a task grant or commit an unknown ticket. The test discards the approver’s private key at setup and the token catalog permits reads only. A successful write still needs human approval.
+
 For one hour, the client repeats a read after each minute’s signed revocation acknowledgement. The report counts HTTP responses and successful reads while each WAL replica is paused and after it resumes. Measuring when dispatch stopped still requires independent gateway and backend timestamps. The [latency check](docs/how-to/measure-route-latency.md) requires a paired baseline and predeclared budgets.
 
 - [Release 1a contract](docs/release-contract.md) · [Acceptance dashboard](docs/traceability/acceptance.md) · [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md) · [Qualification guide](docs/how-to/qualify-release-1a.md) · [Candidate review](docs/how-to/review-release-candidate.md)
