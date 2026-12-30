@@ -31,7 +31,10 @@ jobs:
           [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/test-environment/* ]]
           [[ "$GITHUB_REPOSITORY" == aisecnomad/Nexus-TatarusGate ]]
           [[ "$GITHUB_REPOSITORY_ID" == 1481738990 && "$GITHUB_REPOSITORY_OWNER_ID" == 193167434 ]]
-          [[ "$GITHUB_ACTOR_ID" == "$GITHUB_REPOSITORY_OWNER_ID" && "$GITHUB_TRIGGERING_ACTOR_ID" == "$GITHUB_REPOSITORY_OWNER_ID" && "$GITHUB_TRIGGERING_ACTOR" == "$GITHUB_REPOSITORY_OWNER" ]]
+          [[ "$GITHUB_ACTOR_ID" == "$GITHUB_REPOSITORY_OWNER_ID" && "$GITHUB_ACTOR" == "$GITHUB_REPOSITORY_OWNER" ]]
+          # The runner exports the rerun initiator's login. Check an ID too if supplied.
+          [[ "$GITHUB_TRIGGERING_ACTOR" == "$GITHUB_REPOSITORY_OWNER" ]]
+          [[ ! -v GITHUB_TRIGGERING_ACTOR_ID || "$GITHUB_TRIGGERING_ACTOR_ID" == "$GITHUB_REPOSITORY_OWNER_ID" ]]
 
   diagnostics:
     needs: preflight

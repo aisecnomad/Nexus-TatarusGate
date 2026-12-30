@@ -14,6 +14,46 @@ BUILDER = (WORKFLOWS / "engineering-distribution.yml").read_text()
 
 
 class ReadDiagnostics(unittest.TestCase):
+    def test_owner_preflight_uses_runner_identity_and_rejects_untrusted_dispatches(self):
+        preflight, diagnostics = CALLER.split("\n  diagnostics:\n", 1)
+        self.assertIn("    needs: preflight\n", diagnostics)
+        self.assertNotIn("uses:", preflight)
+        script = textwrap.dedent(preflight.split("        run: |\n", 1)[1])
+        owner = {
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF_PROTECTED": "true",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REPOSITORY": "aisecnomad/Nexus-TatarusGate",
+            "GITHUB_REPOSITORY_ID": "1481738990",
+            "GITHUB_REPOSITORY_OWNER": "aisecnomad",
+            "GITHUB_REPOSITORY_OWNER_ID": "193167434",
+            "GITHUB_ACTOR": "aisecnomad",
+            "GITHUB_ACTOR_ID": "193167434",
+            "GITHUB_TRIGGERING_ACTOR": "aisecnomad",
+        }
+
+        def accepted(env):
+            result = subprocess.run(["bash", "--noprofile", "--norc", "-c", script],
+                                    env=env, capture_output=True, timeout=5, check=False)
+            return result.returncode == 0
+
+        self.assertTrue(accepted(owner))
+        self.assertTrue(accepted(dict(owner, GITHUB_REF="refs/heads/test-environment/candidate")))
+        self.assertTrue(accepted(dict(owner, GITHUB_TRIGGERING_ACTOR_ID="193167434")))
+        for key in owner:
+            with self.subTest(missing=key):
+                self.assertFalse(accepted({k: v for k, v in owner.items() if k != key}))
+        for key, value in (
+            ("GITHUB_ACTOR_ID", "1"), ("GITHUB_ACTOR", "another-user"),
+            ("GITHUB_TRIGGERING_ACTOR", "another-user"), ("GITHUB_TRIGGERING_ACTOR_ID", "1"),
+            ("GITHUB_TRIGGERING_ACTOR_ID", ""), ("GITHUB_REF_PROTECTED", "false"),
+            ("GITHUB_REF", "refs/heads/feature"), ("GITHUB_REF", "refs/tags/test-environment/candidate"),
+            ("GITHUB_REPOSITORY_ID", "1"), ("GITHUB_REPOSITORY_OWNER_ID", "1"),
+            ("GITHUB_REPOSITORY", "elsewhere/Nexus-TatarusGate"), ("GITHUB_EVENT_NAME", "pull_request"),
+        ):
+            with self.subTest(changed=key, value=value):
+                self.assertFalse(accepted({**owner, key: value}))
+
     def test_string_input_is_preserved_until_argparse(self):
         for source in (CALLER, BUILDER):
             declaration = source.split("      sample_minutes:\n", 1)[1].split("\n\n", 1)[0]
