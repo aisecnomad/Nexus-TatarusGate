@@ -405,9 +405,10 @@ def run(distribution, output, minutes=0, *, extra_checks=None, drill_timing=Fals
                     measured = json.loads(policy.public_report())
                     for check in measured["checks"]:
                         row = report["claims"][check["claim"]]
-                        if row["evidence_check"] != "requires-joint-review":
+                        if row["evidence_check"] != "missing-index":
                             raise RuntimeError("measured claim missing from final inventory review")
-                        row["reason"] = "Deployed check passed. Independent acceptance review is pending."
+                        row["reason"] = ("Deployed measurements passed the checker. "
+                                         "Independent acceptance review is pending.")
                     report["policy_review"] = measured
     # A failed diagnostic or cleanup never leaves a successful run report.
     write_json(output / "run-report.json", report)

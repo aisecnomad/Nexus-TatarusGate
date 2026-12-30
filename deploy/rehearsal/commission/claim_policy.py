@@ -133,21 +133,26 @@ class InstalledReview:
         expected = ("RC-2", "RC-3")
         if tuple(r["claim"] for r in self.reports) != expected:
             raise ValueError("expected the policy and delegation checks in order")
-        result = claim_review.checker.collect(self.proofs, self.candidate, self.deployment, selected=expected,
-                                              qualification=claim_review.PROFILE)
-        if (result["reports_sha256"] != {r["claim"]: r["index_sha256"] for r in self.reports}
-                or result["release_authorized"] is not False
-                or any(result["cluster"]["record_sha256"] != r["cluster"]["record_sha256"]
-                       or result["results"][r["claim"]] != r["index"]["result"] for r in self.reports)):
-            raise ValueError("the deployment review changed during the drill")
-
+        if any((self.proofs / claim).exists() for claim in expected):
+            raise ValueError("collector must not publish a reviewer index")
         for report in self.reports:
             claim = report["claim"]
-            index, _ = claim_review.checker.document(self.proofs / claim, report["index_sha256"])
-            capture, _ = claim_review.checker.document(self.proofs / (claim + ".capture"), index["capture_sha256"])
-            if (index != report["index"] or index["capture_sha256"] != report["capture_sha256"]
-                    or capture["observations"] != report["observations"]):
+            proposal, _ = claim_review.checker.document(self.proofs / (claim + ".proposal"),
+                                                        report["proposal_sha256"])
+            capture, _ = claim_review.checker.document(self.proofs / (claim + ".capture"),
+                                                       report["capture_sha256"])
+            record, _ = claim_review.checker.document(self.proofs / "cluster", report["cluster"]["record_sha256"])
+            if (proposal != report["proposal"] or proposal["capture_sha256"] != report["capture_sha256"]
+                    or proposal.get("schema") != claim_review.PROPOSAL_SCHEMA
+                    or proposal.get("producer") != "ci-collector" or proposal.get("status") != "proposed"
+                    or set(proposal) != claim_review.PROPOSAL_FIELDS
+                    or proposal.get("release_authorized") is not False
+                    or capture["observations"] != report["observations"]
+                    or record["nodes_sha256"] != report["cluster"]["nodes_sha256"]
+                    or record["pods_sha256"] != report["cluster"]["pods_sha256"]):
                 raise ValueError("public observations differ from the verified deployment records")
+            claim_review.recheck_capture(self.proofs, self.candidate, self.deployment, claim,
+                                         report["observations"], report["capture_sha256"])
 
     def public_report(self):
         if [r["claim"] for r in self.reports] != ["RC-2", "RC-3"]:

@@ -40,10 +40,19 @@ kind or loopback runs are rehearsals unless the checker is invoked with
 The [commissioning runner](../../deploy/rehearsal/commission/README.md)
 uses the test-environment checker for RC-2 and then RC-3 during distribution
 CI. Review the public `policy-review.json` for the exact run and candidate.
-Check the installed floor against the candidate, both index digests and the
-matching cluster, deployment and program identities. Keep results for
-different installations separate. The runner leaves release authorization
-false. The complete qualification still requires the following procedure.
+The runner writes each measured capture and a machine proposal
+(`tatarus.machine-proposal.v1`, `producer` `ci-collector`, `status`
+`proposed`). That proposal is not a reviewer index. `qualify_1a.py` accepts
+only a file named `RC-2` or `RC-3` with schema `tatarus.release-evidence.v1`
+and a passing result. Copying the proposal onto that name fails the checker.
+
+Two maintainers review the capture, the proposal digests, the installed
+floor, and the matching cluster, deployment and program identities. After
+both accept the same candidate, they write the reviewer index described in
+[Check Release 1a observations](qualify-release-1a.md#files-in-proofs).
+Keep results for different installations separate. The runner leaves
+release authorization false and does not edit `acceptance.json`. The
+complete qualification still requires the following procedure.
 
 ## Ordered steps
 

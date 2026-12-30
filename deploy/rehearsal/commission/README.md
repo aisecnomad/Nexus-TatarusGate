@@ -241,10 +241,13 @@ The runner checks both certificate digests against the issued leaves and
 joins the token IDs and times to the audited mints.
 
 The runner checks the full installation before and after the calls and
-runs the test-environment checker on each claim in order. Only the public
-summary and digests leave the private working directory. Recheck the
-candidate, build, installation pins and control outcomes before recording
-a result. The diagnostic workflow and the full release gate stay separate.
+runs the test-environment checker on each claim in order. It publishes the
+capture and a machine proposal. It does not write the reviewer index named
+`RC-2` or `RC-3`. Only the public summary and digests leave the private
+working directory. Two maintainers recheck the candidate, build,
+installation pins and control outcomes, then write that index if they
+accept the capture. The diagnostic workflow and the full release gate stay
+separate.
 
 The same run records a tool-list decision for each of the two registered
 tools and exercises a successor publication after RC-3. This uses the

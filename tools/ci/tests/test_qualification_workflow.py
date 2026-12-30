@@ -111,12 +111,14 @@ class ReadDiagnostics(unittest.TestCase):
             pins = {"record_sha256": "7" * 64}
             cases = []
             for claim in ("RC-2", "RC-3"):
-                report["claims"][claim]["evidence_check"] = "requires-joint-review"
-                result = {"outcome": "pass", "candidate": candidate, "level": "deployed"}
-                index = {"claim": claim, "capture_sha256": "3" * 64, "result": result}
+                report["claims"][claim]["evidence_check"] = "missing-index"
+                proposal = {"schema": "tatarus.machine-proposal.v1", "claim": claim,
+                            "producer": "ci-collector", "status": "proposed",
+                            "profile": "test-environment", "candidate": candidate,
+                            "capture_sha256": "3" * 64, "release_authorized": False}
                 cases.append({"claim": claim, "candidate": candidate, "profile": "test-environment",
-                              "index": index, "capture_sha256": index["capture_sha256"], "observations": policy,
-                              "cluster": pins, "release_authorized": False})
+                              "proposal": proposal, "capture_sha256": proposal["capture_sha256"],
+                              "observations": policy, "cluster": pins, "release_authorized": False})
             rehearsal = {"claim": "RC-8", "accepted": False, "scope": "rehearsal", "custody": "same-host",
                          "release_authorized": False, "review": policy}
             report["policy_review"] = {"schema": "tatarus.test-environment-review.v1", "profile": "test-environment",
@@ -140,7 +142,7 @@ class ReadDiagnostics(unittest.TestCase):
                                      (wal, "replicas_exercised", 2), (wal, "reads_during_pause", 4),
                                      (receipt, "floor_sha256", "e" * 64),
                                      (cases[0], "cluster", {}), (cases[1], "capture_sha256", "e" * 64),
-                                     (cases[0]["index"]["result"], "level", "library"),
+                                     (cases[0]["proposal"], "status", "pass"),
                                      (cases[1], "candidate", {}), (rehearsal, "accepted", True),
                                      (report["claims"]["RC-2"], "evidence_check", "receipt-adapters-disabled"),
                                      (report, "claims", {}), (report, "accepted_claims", 1),
