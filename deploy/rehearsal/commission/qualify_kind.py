@@ -105,11 +105,11 @@ def commissioned_client(kube, fixture, logical_uids, *options):
         raise RuntimeError("smoke client changed since identity issuance")
     script = (HERE / "read_smoke.py").read_bytes()
     command = [
-        *namespaced(kube), "exec", "-i", commission.CHECKER, "--",
+        *commission.observer_kube(namespaced(kube)), "exec", "-i", commission.CHECKER, "--",
         "python3", "-I", "-B", "-",
         "--secrets", "/identities",
-        "--token-host", commission.RELEASE + "-tokend",
-        "--gateway-host", commission.RELEASE + "-gateway",
+        "--token-host", commission.service_host("tokend"),
+        "--gateway-host", commission.service_host("gateway"),
         "--pod-uid", uid,
         "--record", "sample-1",
         *options,
@@ -169,15 +169,15 @@ def delete_probe(kube, name):
 
 OPEN_CLAIMS = {
     "RC-1": "No approved annotation, credential replay or backend arrival evidence.",
-    "RC-2": "No floor-denial or evaluation-error exercise.",
+    "RC-2": "No reviewed floor denial and evaluation error on this deployment.",
     "RC-3": "No complete delegation or binding observations at each hop.",
     "RC-4": "No task grant or approval ceremony on the read fixture.",
     "RC-5": "No operation and request binding across all dispatch stages.",
-    "RC-6": "Read samples do not measure durable revocation or disconnected gateways.",
+    "RC-6": "Missing independent dispatch, mint and arrival times, stale and never-verified cases.",
     "RC-7": "No recovery exercise for an unrecorded write outcome.",
-    "RC-8": "No weaker publication probes against the installed floor.",
+    "RC-8": "Missing reviewed publication evidence for the installed floor.",
     "RC-9": "No reconciliation of deployed WAL records and receipts.",
-    "RC-10": "No paired baseline, fixed budgets or dependency-failure arms.",
+    "RC-10": "Missing fixed budgets, 100 paired samples and the full dependency outage matrix.",
 }
 
 
@@ -226,9 +226,10 @@ def check_connectivity(kube, pods, image):
     target = pods[commission.stateful_pod_name("connector")]["status"]["podIP"]
     try:
         start_probe(kube, probe, "gateway", image)
+        ns = namespaced(kube)
         states = [
-            commission.tcp_probe(namespaced(kube), caller, target, 8443)
-            for caller in (probe, commission.CHECKER, probe)
+            commission.tcp_probe(side, caller, target, 8443)
+            for side, caller in ((ns, probe), (commission.observer_kube(ns), commission.CHECKER), (ns, probe))
         ]
         if states != ["open", "timeout", "open"]:
             raise RuntimeError("connector isolation diagnostic failed")
@@ -264,7 +265,7 @@ def read_samples(kube, fixture, uids, minutes):
     return samples
 
 
-def exercise(kube, fixture, images, receipt, private, settings_path, minutes, *, extra_checks=None):
+def exercise(kube, fixture, images, receipt, private, settings_path, minutes, *, extra_checks=None, installation=None):
     ns = namespaced(kube)
     uids = json.loads(read_bounded(fixture / "pod-uids.json", 1 << 20))
     observed, gateway = commission.observed_identities(ns)
@@ -287,6 +288,8 @@ def exercise(kube, fixture, images, receipt, private, settings_path, minutes, *,
         "deployment_sha256": sha256_bytes(json.dumps(deployment, sort_keys=True).encode()),
         "environment": ENVIRONMENT,
     }
+    if installation is not None:
+        candidate["deployment_sha256"] = installation["deployment_sha256"]
     if save_inventory(kube, private, candidate)["accepted"] is not True:
         raise RuntimeError("cluster inventory diagnostic failed")
     check_connectivity(kube, pods, images["client"])
@@ -355,10 +358,12 @@ def run(distribution, output, minutes=0, *, extra_checks=None, drill_timing=Fals
             checker["spec"]["containers"][0]["command"] = [
                 "python3", "-I", "-B", "-c", "import time; time.sleep(10800)"
             ]
-            commission.checked(*ns, "create", "-f", "-", input=json.dumps(checker).encode())
+            commission.checked(*kube, "create", "namespace", commission.OBSERVERS_NAMESPACE)
+            observers = commission.observer_kube(ns)
+            commission.checked(*observers, "create", "-f", "-", input=json.dumps(checker).encode())
             # The audit reader exists before identities are issued too. It lists the
             # commissioned read's records once, and no diagnostic read after that.
-            commission.create_auditor(ns, service, images["client"])
+            commission.create_auditor(observers, service, images["client"])
             commission.checked(
                 os.environ.get("HELM", "helm"), "install", commission.RELEASE, chart,
                 "--kubeconfig", kubeconfig, "--kube-context", context,
@@ -367,10 +372,26 @@ def run(distribution, output, minutes=0, *, extra_checks=None, drill_timing=Fals
             )
             result = commission.commission(ns, fixture, images, calico_lock, revision, roots)
             receipt = read_receipt(result, revision, manifest_sha, commission.digest(chart))
+            if extra_checks is not None:
+                receipt["floor_sha256"] = result["installed_policy"]["floor_sha256"]
             write_json(output / "commissioned-read.json", receipt)
             if not receipt["success"]:
                 raise SystemExit("the commissioned read diagnostic failed")
-            report = exercise(kube, fixture, images, receipt, private, values_path, minutes, extra_checks=extra_checks)
+            installation = None
+            if extra_checks is not None:
+                import claim_installation
+
+                installation = claim_installation.run(kube, fixture, distribution, receipt)
+            report = exercise(kube, fixture, images, receipt, private, values_path, minutes,
+                              extra_checks=extra_checks, installation=installation)
+            if installation is not None:
+                after = claim_installation.run(kube, fixture, distribution, receipt, candidate=report["candidate"])
+                outcomes = after.pop("evidence_checks")
+                if after != installation or set(outcomes) != set(report["claims"]):
+                    raise RuntimeError("deployment changed or claim checks incomplete")
+                report["installation"] = installation
+                for claim, outcome in outcomes.items():
+                    report["claims"][claim]["evidence_check"] = outcome
     # A failed diagnostic or cleanup never leaves a successful run report.
     write_json(output / "run-report.json", report)
 

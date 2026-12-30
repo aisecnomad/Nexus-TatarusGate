@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import claim_installation
 import qualify_kind as diagnostic
 from qualify_kind import commission
 
@@ -33,6 +34,7 @@ class KindDiagnostics(unittest.TestCase):
         self.receipt = {
             "success": True,
             "read": self.read,
+            "installed_policy": {"floor_sha256": "1" * 64},
             "pods": self.uids,
             "audit_export": {
                 "refusal": None, "exit_code": 0, "replicas": 3,
@@ -65,6 +67,9 @@ class KindDiagnostics(unittest.TestCase):
         self.verify = self.mock(commission, "verified_pods")
         self.mock(commission, "service_ports")
         self.inventory = self.mock(diagnostic, "save_inventory", return_value={"accepted": True, "raw": "private"})
+        self.installed = {"deployment_sha256": "a" * 64, "nodes": 3}
+        self.assessed = {**self.installed, "evidence_checks": dict.fromkeys(diagnostic.OPEN_CLAIMS, "missing-index")}
+        self.installation = self.mock(claim_installation, "run", side_effect=[self.installed, self.assessed])
         self.start = self.mock(diagnostic, "start_probe")
         self.delete = self.mock(diagnostic, "delete_probe")
         self.tcp = self.mock(commission, "tcp_probe", side_effect=["open", "timeout", "open"])
@@ -96,9 +101,20 @@ class KindDiagnostics(unittest.TestCase):
         self.assertEqual({p.name for p in self.out.iterdir()}, {"run-report.json", "commissioned-read.json"})
         report = json.loads((self.out / "run-report.json").read_bytes())
         self.assertEqual(report["claim_diagnostics"], {"annotation_refused": True})
+        self.assertEqual(report["installation"], self.installed)
+        self.assertEqual(report["candidate"]["deployment_sha256"], self.installed["deployment_sha256"])
+        self.assertEqual(self.installation.call_args.kwargs["candidate"], report["candidate"])
+        self.assertEqual(len(report["claims"]), 10)
+        self.assertTrue(all(c["evidence_check"] == "missing-index" for c in report["claims"].values()))
         self.assertFalse(report["release_authorized"])
         self.assertEqual(report["accepted_claims"], 0)
         self.assertNotIn("private", json.dumps(report))
+
+    def test_changed_deployment_during_drill_never_yields_a_report(self):
+        self.assessed["deployment_sha256"] = "c" * 64
+        with patch.dict(os.environ), patch.object(os, "umask"), self.assertRaisesRegex(RuntimeError, "changed"):
+            diagnostic.run(self.root, self.out, extra_checks=lambda *_: {})
+        self.assertFalse((self.out / "run-report.json").exists())
 
     def test_only_sanitized_diagnostics_and_all_claims_open(self):
         report = self.run_cli()
@@ -124,8 +140,8 @@ class KindDiagnostics(unittest.TestCase):
         self.assertFalse(self.start.call_args.kwargs)
         self.delete.assert_called_once()
         self.assertNotIn("d" * 64, json.dumps(receipt))
-        self.assertEqual(self.checked.call_count, 5)  # namespace, checker, auditor policy, auditor, chart
-        created = [json.loads(call.kwargs["input"]) for call in self.checked.call_args_list[1:4]]
+        self.assertEqual(self.checked.call_count, 6)  # two namespaces, checker, auditor policy, auditor, chart
+        created = [json.loads(call.kwargs["input"]) for call in self.checked.call_args_list[2:5]]
         self.assertEqual(created[1], commission.auditor_policy())
         self.assertEqual([created[0]["metadata"]["name"], created[2]["metadata"]["name"]],
                          [commission.CHECKER, commission.AUDITOR])

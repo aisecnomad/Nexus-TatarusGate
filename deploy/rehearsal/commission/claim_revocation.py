@@ -143,7 +143,7 @@ def _read_timing(kube, sequence, digest):
     raise RuntimeError(TIMING_REFUSED)
 
 
-def run_window(kube, read_transaction, minutes, *, timing=False):
+def run_window(kube, read_transaction, minutes, *, timing=False, after_ack=None):
     """Acknowledge one fresh governed read per UTC minute, including the final full slot."""
     if type(minutes) is not int or not 1 <= minutes <= 60:
         raise ValueError("expected 1 to 60 whole minutes")
@@ -206,6 +206,9 @@ def run_window(kube, read_transaction, minutes, *, timing=False):
         if sequences and sequence <= sequences[-1]:
             raise RuntimeError("revocation sequence did not advance")
         sequences.append(sequence)
+        if after_ack is not None:
+            after_ack(txn)
+            check_slot(slot + MINUTE_NS)
     duration = minutes * MINUTE_NS
     ended = wait_until(start + duration, started + duration)
     report = {

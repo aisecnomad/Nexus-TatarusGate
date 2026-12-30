@@ -467,6 +467,28 @@ jobs:
                  .record_id_matched == true and .record_content_matched == true))) and
             (if $mode == "true" then
                $minutes == "0" and $report.claim_diagnostics.annotation_refused == true and
+               $build.evaluation_error_refused == true and
+               $build.installed_policy.floor_sha256 == $fresh.floor_sha256 and
+               ($fresh.floor_sha256 | test("^[0-9a-f]{64}$")) and
+               $build.floor_denial_control.installed_policy == $build.installed_policy and
+               ($build.floor_denial_control | .success == true and .read.reason == "policy_denied" and
+                 .read.stage == "gate5" and .read.gateway_status == 403 and .audit_export.root_mint_only == true) and
+               ($build.publication | .floor_sha256 == $fresh.floor_sha256 and .corpus == "synthetic" and
+                 .results == {"unchanged":"signed","weaker_probe":"probe","weaker_corpus":"recorded_input",
+                              "weaker_structure":"subsumption"}) and
+               ($report.installation | .profile == "test-environment" and .nodes == 3 and .log_replica_nodes == 3 and
+                 .workloads == 8 and .containers == 18 and (.deployment_sha256 | test("^[0-9a-f]{64}$")) and
+                 .deployment_sha256 == $report.candidate.deployment_sha256) and
+               ($report.claims | to_entries | all(.[];
+                 .value.evidence_check == "missing-index" or .value.evidence_check == "requires-joint-review" or
+                 (.key == "RC-9" and .value.evidence_check == "receipt-adapters-disabled"))) and
+               ($report.claim_diagnostics.gateway_after_ack |
+                 keys == ["allowed","other","probes","unauthorized"] and
+                 all(.[]; type == "number" and . >= 0 and . == floor) and
+                 .probes == 60 and .allowed + .other + .unauthorized == .probes) and
+               ($report.claim_diagnostics.wal_failover |
+                 .scope == "single-wal-pause" and .replicas_exercised == 3 and
+                 all(.reads_during_pause, .reads_after_resume; type == "number" and . >= 0 and . <= 3 and . == floor)) and
                ($report.claim_diagnostics.revocation |
                  .scope == "acknowledgements-only" and .minutes == 60 and
                  .acknowledgements == 60 and .timing_samples == 60 and
@@ -476,6 +498,36 @@ jobs:
              else $mode == "false" and ($report | has("claim_diagnostics") | not) end)
           ' "$RUNNER_TEMP/commissioned-read.json" "$reports/commissioned-read.json" "$reports/run-report.json" >/dev/null
           printf '%s\n' 'The diagnostic window and build match. No release claims were awarded.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Summarize the deployment checks without exporting the private inventory
+        if: inputs.claim_diagnostics
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/qualification/run-report.json"
+          jq -ce '{
+            commit: .candidate.commit, profile, accepted_claims, release_authorized,
+            evidence: (.claims | map_values(.evidence_check)),
+            installation: (.installation | {deployment_sha256,nodes,log_replica_nodes,workloads,containers}),
+            acknowledgements: .claim_diagnostics.revocation.acknowledgements,
+            gateway: .claim_diagnostics.gateway_after_ack,
+            wal: (.claim_diagnostics.wal_failover | {replicas_exercised,reads_during_pause,reads_after_resume})
+          }' "$report"
+          jq -r '
+            "## Release 1a cluster checks",
+            "The inventory matched all 18 containers across eight workloads on three kind nodes.",
+            "A separate installation checked the classified denial. The publication corpus was synthetic.",
+            (.claim_diagnostics.gateway_after_ack |
+              "After 60 revocation acknowledgements, the gateway returned HTTP 401 for " +
+              "\(.unauthorized) probes, served \(.allowed) verified reads and gave \(.other) other responses."),
+            (.claim_diagnostics.wal_failover |
+              "Reads succeeded during \(.reads_during_pause)/3 WAL pauses and after \(.reads_after_resume)/3 resumes."),
+            "",
+            "| Claim | Evidence check |",
+            "| --- | --- |",
+            (range(1;11) as $n | "RC-\($n)" as $id | "| \($id) | \(.claims[$id].evidence_check) |"),
+            "",
+            "These probes do not measure last dispatch, last arrival or paired p99 latency."
+          ' "$report" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Retain only public read diagnostics
         if: ${{ success() && inputs.read_diagnostics }}

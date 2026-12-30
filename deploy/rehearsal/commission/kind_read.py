@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 RELEASE = "r1a"
 NAMESPACE = "commissioned-read"
+OBSERVERS_NAMESPACE = "commissioned-observers"
 NODE = "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
 ENVOY = "docker.io/envoyproxy/envoy@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded"
 CLIENT = "docker.io/library/python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
@@ -317,13 +318,13 @@ def new_cluster(private):
 
 def values(service, envoy, roots, wal_access, *, drill_timing=False):
     selectors = {
-        "namespaceLabels": {"kubernetes.io/metadata.name": NAMESPACE},
+        "namespaceLabels": {"kubernetes.io/metadata.name": OBSERVERS_NAMESPACE},
         "podLabels": {"tatarusgate.io/commission-caller": "true"},
     }
     # The auditor Pod carries its own label and not the callers' one. The chart
     # opens the three WAL replicas to it and nothing else.
     reader = {
-        "namespaceLabels": {"kubernetes.io/metadata.name": NAMESPACE},
+        "namespaceLabels": {"kubernetes.io/metadata.name": OBSERVERS_NAMESPACE},
         "podLabels": dict(AUDITOR_LABELS),
     }
     return {
@@ -368,6 +369,22 @@ def values(service, envoy, roots, wal_access, *, drill_timing=False):
         "tokenEntry": selectors,
         "walReader": reader,
     }
+
+
+def observer_kube(kube):
+    """Use the same explicit cluster, with a different namespace for the two clients."""
+    args = list(kube)
+    if "--namespace" not in args:
+        return [*args, "--namespace", OBSERVERS_NAMESPACE]
+    index = args.index("--namespace") + 1
+    if args.count("--namespace") != 1 or args[index] != NAMESPACE:
+        raise ValueError("expected the release namespace")
+    args[index] = OBSERVERS_NAMESPACE
+    return args
+
+
+def service_host(role):
+    return f"{RELEASE}-{role}.{NAMESPACE}.svc.cluster.local"
 
 
 def checker(image):
@@ -439,11 +456,14 @@ def auditor_policy():
                     "ports": [{"protocol": protocol, "port": 53} for protocol in ("UDP", "TCP")],
                 },
                 {
-                    "to": [{"podSelector": {"matchLabels": {
-                        "app.kubernetes.io/name": "tatarusgate",
-                        "app.kubernetes.io/instance": RELEASE,
-                        "app.kubernetes.io/component": "wal",
-                    }}}],
+                    "to": [{
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": NAMESPACE}},
+                        "podSelector": {"matchLabels": {
+                            "app.kubernetes.io/name": "tatarusgate",
+                            "app.kubernetes.io/instance": RELEASE,
+                            "app.kubernetes.io/component": "wal",
+                        }},
+                    }],
                     "ports": [{"protocol": "TCP", "port": 8443}],
                 },
             ],
@@ -711,11 +731,26 @@ def wait_ready(kube, pod_names):
     )
 
 
+def unique_pod_keys(pairs):
+    result = dict(pairs)
+    if len(pairs) != len(result):
+        raise ValueError("duplicate Kubernetes record member")
+    return result
+
+
 def snapshot(kube):
-    return {
-        pod["metadata"]["name"]: pod
-        for pod in json.loads(output(*kube, "get", "pods", "-o", "json"))["items"]
-    }
+    # This joined snapshot is only for pinning identities and probing connectivity.
+    # The deployment checker reads the release namespace directly and unfiltered.
+    pods = {}
+    for cmd, namespace in ((kube, NAMESPACE), (observer_kube(kube), OBSERVERS_NAMESPACE)):
+        for pod in json.loads(output(*cmd, "get", "pods", "-o", "json"), object_pairs_hook=unique_pod_keys)["items"]:
+            name = pod["metadata"]["name"]
+            observer = name in (CHECKER, AUDITOR)
+            if (name in pods or pod["metadata"]["namespace"] != namespace
+                    or observer != (namespace == OBSERVERS_NAMESPACE)):
+                raise RuntimeError("misplaced or duplicate commissioned workload")
+            pods[name] = pod
+    return pods
 
 
 def observed_identities(kube):
@@ -1025,7 +1060,8 @@ def verify_network_isolation(kube, pods, gateway_pod_name, client_image):
         def expect(label, src_pod, target_role, expected_state):
             # The auditor Pod waits in its first init container until the read is done.
             container = "wait" if src_pod == AUDITOR else None
-            state = tcp_probe(kube, src_pod, ips[target_role], ports[target_role], container)
+            source = observer_kube(kube) if src_pod in (CHECKER, AUDITOR) else kube
+            state = tcp_probe(source, src_pod, ips[target_role], ports[target_role], container)
             observed[label] = state
             if state != expected_state:
                 raise RuntimeError(
@@ -1632,6 +1668,7 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
     sys.path.insert(0, str(HERE))
     from claim_floor import verify_installed_floor
 
+    observers = observer_kube(kube)
     logical_uids, gateway_pod_name = observed_identities(kube)
     check_auditor_spec(snapshot(kube)[AUDITOR], logical_uids[AUDITOR], images)
     (fixture / "pod-uids.json").write_text(json.dumps(logical_uids), encoding="utf-8")
@@ -1642,7 +1679,7 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
     config = fixture / "inputs/configs"
     secret = fixture / "inputs/secrets"
     # The auditor's Secret holds its SVID alone. The fixture gives it no other key.
-    create_files(kube, "secret", "auditor-identity",
+    create_files(observers, "secret", "auditor-identity",
                  {name: certificates / "auditor" / name for name in ("ca.crt", "tls.crt", "tls.key")})
     for role in (*ROLES, "envoy-client"):
         material = files(certificates / role)
@@ -1651,7 +1688,7 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
         create_files(kube, "secret", role + "-identity", material)
     create_files(kube, "secret", "tokend-keystore", files(secret / "tokend-keystore"))
     create_files(
-        kube,
+        observers,
         "secret",
         "client",
         {r + "." + key: path for r in ("agent", "edge") for key, path in files(certificates / r).items()},
@@ -1663,14 +1700,15 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
     body = secrets.token_hex(32)
     seed.write_text(json.dumps([{"id": "sample-1", "body": body, "notes": []}]), encoding="utf-8")
     create_files(kube, "configmap", "backend-seed", {"records.json": seed})
-    create_files(kube, "configmap", "auditor-config",
+    create_files(observers, "configmap", "auditor-config",
                  {name: config / "auditor" / name for name in ("access.json", "trust-roots.json", "export.json")})
     for role in ("tokend", "revocation", *WALS):
         create_files(kube, "configmap", role + "-config", files(config / role))
-    wait_ready(kube, [CHECKER, *(stateful_pod_name(role) for role in ("tokend", "revocation", *WALS))])
+    wait_ready(observers, [CHECKER])
+    wait_ready(kube, [stateful_pod_name(role) for role in ("tokend", "revocation", *WALS)])
     script = (HERE / "read_smoke.py").read_bytes()
     command = [
-        *kube,
+        *observers,
         "exec",
         "-i",
         CHECKER,
@@ -1682,7 +1720,7 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
         "--secrets",
         "/identities",
         "--token-host",
-        RELEASE + "-tokend",
+        service_host("tokend"),
     ]
 
     def call(*flags):
@@ -1696,10 +1734,10 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
     for role in ("connector", "processor"):
         (config / role / "working-certificates.json").write_bytes(contents)
         create_files(kube, "configmap", role + "-config", files(config / role))
-    all_pod_names = [CHECKER, gateway_pod_name, *(stateful_pod_name(r) for r in STATEFUL_ROLES)]
+    all_pod_names = [gateway_pod_name, *(stateful_pod_name(r) for r in STATEFUL_ROLES)]
     wait_ready(kube, all_pod_names)
     # The auditor is never Ready before the read: it waits in its first init container.
-    await_auditor(kube)
+    await_auditor(observers)
     current_pods = snapshot(kube)
     verified = verified_pods(current_pods, logical_uids, gateway_pod_name, images, "waiting")
     floor = verify_installed_floor(kube, current_pods, logical_uids, images, revision, roots_sha256)
@@ -1748,7 +1786,7 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
     }
     rc, contents = call(
         "--gateway-host",
-        RELEASE + "-gateway",
+        service_host("gateway"),
         "--pod-uid",
         logical_uids[CHECKER],
         "--record",
@@ -1778,7 +1816,7 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
     # Never treat a failed call, stale token or missing reply as proof of a refusal.
     report["audit_export"] = (
         observe_export(
-            kube,
+            observers,
             (fixture / "wal-access-sha256.txt").read_text(encoding="utf-8").strip(),
             report["trust_roots_sha256"],
             transaction,
@@ -1808,7 +1846,7 @@ def commission(kube, fixture, images, calico_lock, revision, roots_sha256, *, de
     return report
 
 
-def run_installation(private, chart, archive, images, revision, manifest_sha, *, denial_only, check_client):
+def run_installation(private, chart, archive, images, revision, manifest_sha, *, denial_only, check_client, distribution):
     """Commission one disposable installation. Never change a live Registry to trigger a denial."""
     private.mkdir(mode=0o700)
     service = images["services"]
@@ -1835,10 +1873,10 @@ def run_installation(private, chart, archive, images, revision, manifest_sha, *,
             "30s",
         ]
         checked(*kube, "create", "namespace", NAMESPACE)
-        checked(*kube, "create", "-f", "-", input=json.dumps(checker(images["client"])).encode())
-        # Created before the chart, as the smoke client is, so that its UID exists
-        # when identities are issued. It starts once its Secret and ConfigMap exist.
-        create_auditor(kube, service, images["client"])
+        checked(*kube, "create", "namespace", OBSERVERS_NAMESPACE)
+        observers = observer_kube(kube)
+        checked(*observers, "create", "-f", "-", input=json.dumps(checker(images["client"])).encode())
+        create_auditor(observers, service, images["client"])
         checked(
             os.environ.get("HELM", "helm"),
             "install",
@@ -1861,15 +1899,27 @@ def run_installation(private, chart, archive, images, revision, manifest_sha, *,
         if receipt["success"] and check_client:
             # Keep the original read receipt unchanged. This regression is
             # confined to the disposable fixture and grants no claim credit.
+            import claim_installation
             import qualify_claims
             import qualify_kind
 
             uids, gateway = observed_identities(kube)
             client = qualify_kind.cluster_kube(kubeconfig, context)
-            qualify_claims.exercise_claims(client, fixture, uids, minutes=1)
+            before = claim_installation.run(client, fixture, distribution, receipt)
+            candidate = {"commit": revision, "deployment_sha256": before["deployment_sha256"],
+                         "environment": qualify_kind.ENVIRONMENT}
+            if not qualify_kind.save_inventory(client, private, candidate)["accepted"]:
+                raise RuntimeError("cluster inventory diagnostic failed")
+            checks = qualify_claims.exercise_claims(client, fixture, uids, minutes=1)
             qualify_kind.read_samples(client, fixture, uids, 0)
             verified_pods(snapshot(kube), uids, gateway, images)
-            print("Verified annotation refusal, timed transaction acknowledgement and a fresh read.")
+            after = claim_installation.run(client, fixture, distribution, receipt, candidate=candidate)
+            outcomes = after.pop("evidence_checks")
+            if before != after or set(outcomes) != set(qualify_kind.OPEN_CLAIMS):
+                raise RuntimeError("deployment changed or claim checks incomplete")
+            print("Verified the installed workloads and ran all ten evidence checks.")
+            print(json.dumps({"gateway_after_ack": checks["gateway_after_ack"],
+                              "wal_failover": checks["wal_failover"]}, sort_keys=True))
     return receipt
 
 
@@ -1894,9 +1944,11 @@ def main():
         )
         images = {"services": service, "envoy": public_image(ENVOY), "client": public_image(CLIENT)}
         inputs = (chart, archive, images, revision, manifest_sha)
-        receipt = run_installation(private / "read", *inputs, denial_only=False, check_client=args.check_claim_client)
+        receipt = run_installation(private / "read", *inputs, denial_only=False,
+                                   check_client=args.check_claim_client, distribution=args.distribution.resolve())
         if receipt["success"]:
-            denial = run_installation(private / "denial", *inputs, denial_only=True, check_client=False)
+            denial = run_installation(private / "denial", *inputs, denial_only=True,
+                                      check_client=False, distribution=args.distribution.resolve())
             if denial["installed_policy"] != receipt["installed_policy"]:
                 raise RuntimeError("different signed floor in the denial control")
             receipt["floor_denial_control"] = denial
